@@ -133,6 +133,11 @@ pub fn Tree(comptime Leaf: type) type {
             return null;
         }
 
+        /// Whether `leaf` is in the tree.
+        pub fn contains(self: *const Self, leaf: Leaf) bool {
+            return self.find(leaf) != null;
+        }
+
         /// The leaves in order, first to last.
         pub fn leaves(self: *const Self, gpa: std.mem.Allocator) ![]Leaf {
             var out: std.ArrayList(Leaf) = .empty;

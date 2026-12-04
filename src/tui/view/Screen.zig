@@ -15,6 +15,7 @@ const editors = @import("../editor.zig");
 const transcripts = @import("../transcript.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
+const layout = @import("../layout.zig");
 
 io: std.Io,
 arena: std.heap.ArenaAllocator,
@@ -30,8 +31,8 @@ key_hints_prefix: []const u8 = "",
 key_hints: []const KeyHint = &.{},
 /// The last frame.
 last: ?vxfw.Surface = null,
-/// The pane of the frame being drawn.
-pane: ?*View = null,
+/// The panes of the frame being drawn.
+panes: []const Pane = &.{},
 
 /// One next-key entry shown in the pending-sequence popup.
 pub const KeyHint = struct {
@@ -45,6 +46,12 @@ pub const Pane = struct {
     view: *View,
     transcript: *transcripts.Transcript,
     editor: *editors.Editor,
+    /// Where the pane goes within `area`.
+    rect: layout.Rect = .{ .x = 0, .y = 0, .width = std.math.maxInt(u16), .height = std.math.maxInt(u16) },
+    /// The row above the pane. Null for none.
+    bar: ?[]const row_view.Segment = null,
+    /// Whether the pane has the focus, the cursor and the highlighted bar.
+    focused: bool = true,
 };
 
 const frame_retain_bytes = 1 << 20;
@@ -69,17 +76,31 @@ pub fn widget(self: *Screen) vxfw.Widget {
     return .{ .userdata = self, .drawFn = typeErasedDrawFn };
 }
 
-/// Draws one frame of `pane` and the footer into the window.
-pub fn render(self: *Screen, win: vaxis.Window, pane: Pane) !void {
+/// The part of a window of `width` by `height` cells that the panes share.
+/// The footer takes the rest.
+pub fn area(self: *const Screen, width: u16, height: u16) layout.Rect {
+    const footer: u16 = @intCast(@min(self.footer_rows.len, height -| 4));
+    return .{ .x = 0, .y = 0, .width = width, .height = height - footer };
+}
+
+/// Draws one frame of `panes` and the footer into the window.
+pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
+    std.debug.assert(panes.len > 0);
     self.last = null;
     _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
     const screen = win.screen;
     vxfw.DrawContext.init(screen.width_method);
-    try pane.view.prepare(pane.transcript, pane.editor, win.width, screen.width_method);
-    pane.view.overlaid = self.overlaid();
-    pane.view.prompt.cursor = self.look.cursor;
-    self.pane = pane.view;
-    defer self.pane = null;
+    const covered = self.overlaid();
+    var focused = &panes[0];
+    for (panes) |*pane| {
+        const rect = clip(pane.rect, self.area(win.width, win.height));
+        try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
+        pane.view.overlaid = covered;
+        pane.view.prompt.cursor = self.look.cursor;
+        if (pane.focused) focused = pane;
+    }
+    self.panes = panes;
+    defer self.panes = &.{};
     const surface = try self.widget().draw(.{
         .arena = self.arena.allocator(),
         .min = .{},
@@ -99,16 +120,33 @@ pub fn render(self: *Screen, win: vaxis.Window, pane: Pane) !void {
     win.hideCursor();
     // When a dialog is open, its topmost input owns the terminal cursor.
     const typing = if (self.dialogs) |set| set.isEmpty() else true;
-    drawSurface(surface, win, if (typing) pane.view.prompt.widget() else self.widget(), canvas);
+    drawSurface(surface, win, if (typing) focused.view.prompt.widget() else self.widget(), canvas);
     self.last = surface;
-    if (surface.children.len == 0) return pane.view.finish(null, win);
-    const placed = surface.children[0];
-    try pane.view.finish(placed.surface, win.child(.{
-        .x_off = @intCast(placed.origin.col),
-        .y_off = @intCast(placed.origin.row),
-        .width = placed.surface.size.width,
-        .height = placed.surface.size.height,
-    }));
+    for (panes) |pane| {
+        const placed = for (surface.children) |child| {
+            if (child.surface.widget.eql(pane.view.widget())) break child;
+        } else {
+            try pane.view.finish(null, win);
+            continue;
+        };
+        try pane.view.finish(placed.surface, win.child(.{
+            .x_off = @intCast(placed.origin.col),
+            .y_off = @intCast(placed.origin.row),
+            .width = placed.surface.size.width,
+            .height = placed.surface.size.height,
+        }));
+    }
+}
+
+fn clip(rect: layout.Rect, bounds: layout.Rect) layout.Rect {
+    const x = @min(rect.x, bounds.width);
+    const y = @min(rect.y, bounds.height);
+    return .{
+        .x = x,
+        .y = y,
+        .width = @min(rect.width, bounds.width - x),
+        .height = @min(rect.height, bounds.height - y),
+    };
 }
 
 /// Appends the widgets under a point from the last frame, innermost last.
@@ -152,17 +190,44 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     if (size.height < 5 or size.width < 2) {
         return surface;
     }
-    const footer_height: u16 = @intCast(@min(self.footer_rows.len, size.height - 4));
-    const pane_rows = size.height - footer_height;
+    const bounds = self.area(size.width, size.height);
+    const pane_rows = bounds.height;
+    const footer_height = size.height - pane_rows;
 
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
-    const pane = self.pane.?;
-    var pane_ctx = ctx.withConstraints(
-        .{ .width = size.width, .height = pane_rows },
-        .{ .width = size.width, .height = pane_rows },
-    );
-    pane_ctx.arena = pane.arena.allocator();
-    try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = try pane.draw(pane_ctx) });
+    var hints_bottom: u16 = 0;
+    var now_ms: i64 = 0;
+    for (self.panes) |pane| {
+        const rect = clip(pane.rect, bounds);
+        const bar_rows: u16 = @intFromBool(pane.bar != null and rect.height > 0);
+        if (pane.bar) |bar| if (bar_rows > 0) {
+            var style = self.theme.footer;
+            style.reverse = pane.focused;
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = rect.y, .col = rect.x },
+                .surface = try row_view.row(ctx, self.widget(), &self.theme, rect.width, bar, .{
+                    .fill = " ",
+                    .pad = 1,
+                    .now_ms = pane.view.builder.now_ms,
+                    .style = style,
+                }),
+            });
+        };
+        const view = pane.view;
+        var pane_ctx = ctx.withConstraints(
+            .{ .width = rect.width, .height = rect.height - bar_rows },
+            .{ .width = rect.width, .height = rect.height - bar_rows },
+        );
+        pane_ctx.arena = view.arena.allocator();
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = rect.y + bar_rows, .col = rect.x },
+            .surface = try view.draw(pane_ctx),
+        });
+        if (pane.focused) {
+            hints_bottom = rect.y + bar_rows + view.hints_bottom;
+            now_ms = view.builder.now_ms;
+        }
+    }
     for (0..footer_height) |index| {
         try children.append(ctx.arena, .{
             .origin = .{ .row = @intCast(pane_rows + index), .col = 0 },
@@ -172,14 +237,14 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
                 &self.theme,
                 size.width,
                 self.footer_rows[index],
-                .{ .now_ms = pane.builder.now_ms, .style = self.theme.footer },
+                .{ .now_ms = now_ms, .style = self.theme.footer },
             ),
         });
     }
 
     const dialog_open = if (self.dialogs) |set| !set.isEmpty() else false;
     if (self.key_hints.len > 0 and !dialog_open) {
-        if (try self.drawKeyHints(ctx, size.width, pane.hints_bottom)) |popup| {
+        if (try self.drawKeyHints(ctx, size.width, hints_bottom)) |popup| {
             try children.append(ctx.arena, popup);
         }
     }

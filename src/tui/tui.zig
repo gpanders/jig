@@ -24,6 +24,7 @@ const View = @import("view/root.zig").View;
 const Screen = @import("view/Screen.zig");
 const Pane = @import("Pane.zig");
 const Feed = @import("Feed.zig");
+const layout = @import("layout.zig");
 const view_theme = @import("view/theme.zig");
 const row_view = @import("view/row.zig");
 const view_tool = @import("view/tool.zig");
@@ -161,6 +162,9 @@ const UiAction = enum {
     rename_session,
     open_agent,
     close_pane,
+    close_other_panes,
+    focus_pane,
+    zoom_pane,
     pick_model,
     pick_thinking,
     cycle_tools,
@@ -197,7 +201,9 @@ const TuiActionSpec = struct {
     label: []const u8 = "",
     hint: []const u8 = "",
     description: []const u8 = "",
-    when: enum { always, has_models, multi_models, has_levels, multi_levels, has_agents, multi_panes } = .always,
+    when: When = .always,
+
+    const When = enum { always, has_models, multi_models, has_levels, multi_levels, has_agents, multi_panes };
 
     fn name(self: TuiActionSpec) []const u8 {
         return @tagName(self.action);
@@ -244,6 +250,19 @@ const tui_actions = [_]TuiActionSpec{
         .description = "Close the pane with the focus",
         .when = .multi_panes,
     },
+    .{
+        .action = .close_other_panes,
+        .label = "Close other panes",
+        .description = "Close every pane but the one with the focus",
+        .when = .multi_panes,
+    },
+    .{
+        .action = .zoom_pane,
+        .label = "Zoom pane",
+        .description = "Show the pane with the focus alone, or show every pane again",
+        .when = .multi_panes,
+    },
+    .{ .action = .focus_pane, .hint = "Focus pane", .when = .multi_panes },
     .{
         .action = .pick_model,
         .label = "Change model",
@@ -496,6 +515,12 @@ pub const Tui = struct {
     panes: std.ArrayList(*Pane) = .empty,
     /// The pane with the focus.
     pane: *Pane,
+    /// Where each pane shows.
+    layout: layout.Tree(*Pane) = undefined,
+    /// Whether the focused pane shows alone.
+    zoomed: bool = false,
+    /// The axis of the split that the open agent picker makes.
+    picker_axis: layout.Axis = .vertical,
     screen: Screen,
     paste: PasteBuffer,
     /// The editor with the open paste in it, for the frames until it ends.
@@ -526,6 +551,8 @@ pub const Tui = struct {
     last_frame_ns: i96 = 0,
     /// Terminal columns, from the last resize.
     width: u16 = 0,
+    /// Terminal rows, from the last resize.
+    height: u16 = 0,
     session: ?protocol.Session = null,
     /// The user's home directory, which shortens the paths that the TUI shows.
     home: ?[]const u8 = null,
@@ -600,8 +627,8 @@ pub const Tui = struct {
     tty_buffer: [65536]u8 = undefined,
     tty: vaxis.Tty = undefined,
     vx: vaxis.Vaxis = undefined,
-    /// The images that the terminal holds.
-    uploads: images.Uploads = .{},
+    /// The image id base of the next feed.
+    image_base: u32 = images.Images.span,
     /// Its queue is the one queue the TUI reads, also before `open`.
     loop: vaxis.Loop(Event),
     /// Dedicated tty input loop so pausing terminal input for an external editor
@@ -692,6 +719,7 @@ pub const Tui = struct {
             return err;
         };
         self.pane = pane;
+        self.layout = try .init(self.gpa, pane);
     }
 
     fn initLanguages(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!syntax.Languages {
@@ -803,7 +831,14 @@ pub const Tui = struct {
     const Pending = struct {
         id: protocol.RequestId,
         /// The text of a submit, kept until the core answers.
-        prompt: ?[]const u8 = null,
+        prompt: ?Prompt = null,
+    };
+
+    const Prompt = struct {
+        text: []const u8,
+        /// The feed of the agent that the prompt went to, or null after the
+        /// feed is freed.
+        feed: ?*Feed,
     };
 
     /// Frees the TUI, its state and the events nobody read.
@@ -815,7 +850,6 @@ pub const Tui = struct {
     pub fn deinit(self: *Tui) void {
         self.languages.stopAsync();
         self.timers.deinit();
-        self.uploads.deinit(self.gpa);
         while (self.loop.queue.tryPop() catch null) |event| switch (event) {
             .core => |unread| unread.deinit(self.gpa),
             .core_ended => |output| self.gpa.free(output),
@@ -826,6 +860,7 @@ pub const Tui = struct {
         self.preview.deinit();
         self.clearJobs();
         self.jobs.deinit(self.gpa);
+        if (self.panes.items.len > 0) self.layout.deinit(self.gpa);
         for (self.panes.items) |pane| pane.destroy(self.gpa);
         self.panes.deinit(self.gpa);
         for (self.feeds.items) |feed| feed.destroy(self.gpa);
@@ -949,7 +984,7 @@ pub const Tui = struct {
         if (self.signal_resize) {
             try self.tty_loop.installResizeHandler();
         }
-        self.uploads.forget();
+        for (self.feeds.items) |feed| feed.uploads.forget();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -979,7 +1014,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
-        self.uploads.forget();
+        for (self.feeds.items) |feed| feed.uploads.forget();
         // The shell, not jig, got the signals of a resize while jig was stopped.
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
@@ -992,6 +1027,7 @@ pub const Tui = struct {
         // Selection rows wrap at the old width.
         if (size.cols != self.width) self.pane.view.unselect();
         self.width = size.cols;
+        self.height = size.rows;
     }
 
     /// Stops the timers and the input and restores the terminal.
@@ -1124,11 +1160,11 @@ pub const Tui = struct {
             }
 
             if (self.languages.drainReady()) {
-                self.pane.view.clearMemo();
+                self.clearMemos();
                 self.dirty = true;
                 self.urgent_frame = true;
             }
-            self.pane.feed.transcript.drainSyntaxNotice();
+            _ = self.drainSyntaxNotices();
             if (!self.pane.feed.replaying) try self.reportStatus();
             if (!self.needsFrame()) {
                 continue;
@@ -1150,8 +1186,10 @@ pub const Tui = struct {
             }
             self.vx.setMouseShape(self.mouse_shape);
             if (self.vx.caps.kitty_graphics) {
-                const shown = &self.pane.feed.transcript.images;
-                try self.uploads.send(self.gpa, self.tty.writer(), shown, self.vx.screen.buf);
+                for (self.panes.items) |pane| if (self.shows(pane)) {
+                    const feed = pane.feed;
+                    try feed.uploads.send(self.gpa, self.tty.writer(), &feed.transcript.images, self.vx.screen.buf);
+                };
             }
             const span = trace.begin("tui.render");
             defer span.end();
@@ -1457,21 +1495,25 @@ pub const Tui = struct {
                     const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
                     const going = if (self.wheel) |wheel| now - wheel.at_ms <= Wheel.gap_ms else false;
                     const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null);
+                    const pane = try self.paneAt(mouse) orelse self.pane;
                     if (call) |index| {
                         if (going) _ = try self.wheelCall(mouse, index);
                     } else if (button == .wheel_up) {
-                        self.pane.view.scrollUp(3);
-                        try self.maybeLoadEarlier();
+                        pane.view.scrollUp(3);
+                        try self.maybeLoadEarlier(pane);
                     } else {
-                        self.pane.view.scrollDown(3);
+                        pane.view.scrollDown(3);
                     }
                     self.wheel = .{ .call = call, .at_ms = now };
                     self.dirty = true;
                     self.urgent_frame = true;
                 },
                 else => {
+                    if (mouse.type == .press) {
+                        if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
+                    }
                     try self.route(mouse);
-                    try self.maybeLoadEarlier();
+                    try self.maybeLoadEarlier(self.pane);
                     if (self.dirty) self.urgent_frame = true;
                 },
             },
@@ -1737,6 +1779,7 @@ pub const Tui = struct {
                     .status,
                     .vars,
                     .agent_update,
+                    .agent_end,
                     .job_start,
                     .job_end,
                     .job_remove,
@@ -1760,6 +1803,7 @@ pub const Tui = struct {
                 self.clearAgents();
                 self.clearJobs();
                 try self.coreEnded(output);
+                try self.showChrome();
                 return false;
             },
             .tick => |widget| {
@@ -1770,8 +1814,8 @@ pub const Tui = struct {
                 try self.runCommands();
             },
             .syntax_ready => {
-                if (self.languages.drainReady()) self.pane.view.clearMemo();
-                self.pane.feed.transcript.drainSyntaxNotice();
+                if (self.languages.drainReady()) self.clearMemos();
+                _ = self.drainSyntaxNotices();
             },
         }
         return true;
@@ -1797,8 +1841,9 @@ pub const Tui = struct {
                 defer self.gpa.free(err.message);
                 // A prompt that the core did not take goes back to the editor.
                 if (sent.prompt) |prompt| {
-                    defer self.gpa.free(prompt);
-                    try self.pane.restore(prompt);
+                    defer self.gpa.free(prompt.text);
+                    const pane = if (prompt.feed) |feed| self.promptPane(feed) else self.pane;
+                    try pane.restore(prompt.text);
                 }
                 switch (err.code) {
                     .already_attached => return error.AlreadyAttached,
@@ -1835,7 +1880,7 @@ pub const Tui = struct {
                     try self.useSnapshot(attached);
                     for (self.feeds.items) |feed| try self.subscribe(feed);
                 },
-                .submit => self.gpa.free(sent.prompt.?),
+                .submit => self.gpa.free(sent.prompt.?.text),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |info| info.deinit(self.gpa),
                 .restart => |r| {
@@ -2044,8 +2089,7 @@ pub const Tui = struct {
         };
     }
 
-    fn maybeLoadEarlier(self: *Tui) !void {
-        const pane = self.pane;
+    fn maybeLoadEarlier(self: *Tui, pane: *Pane) !void {
         const feed = pane.feed;
         if (feed.replay_cursor == null or feed.loading_replay_id != null or feed.replaying or !self.attached) return;
         if (!pane.view.follow and pane.view.bars.scroll_view.scroll.top <= replay_preload_items) {
@@ -2082,20 +2126,13 @@ pub const Tui = struct {
         _ = self.screen.animate(null);
     }
 
-    /// Detaches the core, restores unrun prompts to the editor oldest-first
-    /// and displays the core's final output as a notice.
+    /// Detaches the core, restores unrun prompts to their agents' editors
+    /// oldest-first and displays the core's final output as a notice.
     fn coreEnded(self: *Tui, output: []const u8) !void {
         self.resetConnection();
-
-        var waiting: std.ArrayList(u8) = .empty;
-        defer waiting.deinit(self.gpa);
-        for (self.pane.feed.queued.items) |prompt| {
-            try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
-        }
-        for (self.pane.feed.queued.items) |prompt| self.gpa.free(prompt);
-        self.pane.feed.queued.clearRetainingCapacity();
-        try self.takePending(&waiting);
-        try self.pane.restore(waiting.items);
+        for (self.feeds.items) |feed| try self.returnPrompts(feed);
+        try self.returnPrompts(null);
+        self.clearPending();
 
         const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
         const text = if (shown.len == 0)
@@ -2110,13 +2147,25 @@ pub const Tui = struct {
         self.ended_notice = copy;
     }
 
-    /// Moves prompts from unanswered requests into `waiting` oldest-first and
-    /// clears pending requests.
-    fn takePending(self: *Tui, waiting: *std.ArrayList(u8)) !void {
+    /// Moves the prompts for `feed` that did not run to a pane on it, oldest
+    /// first: the queued prompts, then the unanswered ones. A null `feed`
+    /// moves the unanswered prompts whose feed was freed to the focused pane.
+    fn returnPrompts(self: *Tui, feed: ?*Feed) !void {
+        var waiting: std.ArrayList(u8) = .empty;
+        defer waiting.deinit(self.gpa);
+        if (feed) |shown| {
+            for (shown.queued.items) |prompt| {
+                try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
+            }
+            for (shown.queued.items) |prompt| self.gpa.free(prompt);
+            shown.queued.clearRetainingCapacity();
+        }
         for (self.pending.items) |sent| if (sent.prompt) |prompt| {
-            try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
+            if (prompt.feed != feed) continue;
+            try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
         };
-        self.clearPending();
+        const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
+        try pane.restore(waiting.items);
     }
 
     /// Detaches from the core and frees the core messages that arrive until
@@ -2141,8 +2190,12 @@ pub const Tui = struct {
                 switch (delivery.message) {
                     .response => |response| if (response.id == id) return,
                     // An interrupt just before the detach returned these, and the core forgot them.
-                    // ziglint-ignore: Z026
-                    .prompts_returned => |returned| self.pane.restore(returned.text) catch {},
+                    .prompts_returned => |returned| {
+                        const feed = if (delivery.agent) |agent| self.feedOf(agent) else null;
+                        const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
+                        // ziglint-ignore: Z026
+                        pane.restore(returned.text) catch {};
+                    },
                     else => {},
                 }
             },
@@ -2160,7 +2213,7 @@ pub const Tui = struct {
         self.clearRestartPending();
         for (self.pending.items) |sent| {
             if (sent.prompt) |prompt| {
-                self.gpa.free(prompt);
+                self.gpa.free(prompt.text);
             }
         }
         self.pending.clearRetainingCapacity();
@@ -2180,9 +2233,11 @@ pub const Tui = struct {
         return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
-    /// Opens a new pane on the agent with id `agent` and gives it the focus.
-    /// The pane shares the feed of any other pane on that agent.
-    pub fn openPane(self: *Tui, agent: []const u8) !void {
+    /// Opens a new pane on the agent with id `agent` next to the focused
+    /// pane along `axis` and gives it the focus. The pane shares the feed of
+    /// any other pane on that agent. Refuses a split that leaves a pane too
+    /// small, with a notice.
+    pub fn openPane(self: *Tui, agent: []const u8, axis: layout.Axis) !void {
         const shared = self.feedOf(agent);
         const feed = shared orelse try self.addFeed(agent);
         errdefer if (shared == null) self.dropFeed(feed);
@@ -2190,15 +2245,93 @@ pub const Tui = struct {
         errdefer pane.destroy(self.gpa);
         pane.view.setLook(self.pane.view.look);
         if (shared != null) pane.view.follow = self.firstPaneOn(feed).?.view.follow;
-        try self.panes.append(self.gpa, pane);
+        try self.layout.split(self.gpa, self.pane, pane, axis);
+        if (!try self.fits()) {
+            self.layout.remove(self.gpa, pane);
+            pane.destroy(self.gpa);
+            if (shared == null) self.dropFeed(feed);
+            return self.notify("the screen has no room for another pane there");
+        }
+        self.panes.append(self.gpa, pane) catch |err| {
+            self.layout.remove(self.gpa, pane);
+            return err;
+        };
+        self.zoomed = false;
         try self.focusPane(pane);
         if (shared == null) try self.subscribe(feed);
     }
+
+    const min_pane_width = 20;
+    /// A bar, four transcript rows and a prompt box of one line.
+    const min_pane_height = 1 + 4 + 3;
+
+    /// Whether every pane of the layout has room, on a screen of known size.
+    fn fits(self: *const Tui) !bool {
+        if (self.width == 0 or self.height == 0) return true;
+        const placed = try self.layout.place(self.gpa, self.screen.area(self.width, self.height));
+        defer self.gpa.free(placed);
+        for (placed) |entry| {
+            if (entry.rect.width < min_pane_width or entry.rect.height < min_pane_height) return false;
+        }
+        return true;
+    }
+
+    /// Where each pane shows on the screen, in layout order. With a zoom,
+    /// only the focused pane shows.
+    pub fn placement(self: *const Tui, gpa: std.mem.Allocator) ![]layout.Tree(*Pane).Placed {
+        return self.placementIn(gpa, self.width, self.height);
+    }
+
+    fn placementIn(self: *const Tui, gpa: std.mem.Allocator, width: u16, height: u16) ![]layout.Tree(*Pane).Placed {
+        const area = self.screen.area(width, height);
+        if (self.zoomed) {
+            const one = try gpa.alloc(layout.Tree(*Pane).Placed, 1);
+            one[0] = .{ .leaf = self.pane, .rect = area };
+            return one;
+        }
+        return self.layout.place(gpa, area);
+    }
+
+    /// The pane under the pointer while several panes show.
+    fn paneAt(self: *const Tui, mouse: vaxis.Mouse) !?*Pane {
+        if (self.panes.items.len < 2 or mouse.row < 0 or mouse.col < 0) return null;
+        const placed = try self.placement(self.gpa);
+        defer self.gpa.free(placed);
+        for (placed) |entry| {
+            if (entry.rect.contains(@intCast(mouse.col), @intCast(mouse.row))) return entry.leaf;
+        }
+        return null;
+    }
+
+    /// Moves the focus to the pane in `direction` from the focused one, or
+    /// to the next one in layout order.
+    fn focusToward(self: *Tui, to: FocusTarget) !void {
+        const placed = try self.layout.place(self.gpa, self.screen.area(self.width, self.height));
+        defer self.gpa.free(placed);
+        const from = for (placed, 0..) |entry, index| {
+            if (entry.leaf == self.pane) break index;
+        } else return;
+        const target = switch (to) {
+            .next => (from + 1) % placed.len,
+            inline else => |tag| target: {
+                const rects = try self.gpa.alloc(layout.Rect, placed.len);
+                defer self.gpa.free(rects);
+                for (placed, rects) |entry, *rect| rect.* = entry.rect;
+                break :target layout.neighbor(rects, from, @field(layout.Direction, @tagName(tag))) orelse return;
+            },
+        };
+        self.zoomed = false;
+        try self.focusPane(placed[target].leaf);
+    }
+
+    const FocusTarget = enum { left, right, up, down, next };
 
     fn addFeed(self: *Tui, agent: []const u8) !*Feed {
         const feed = try Feed.create(self.gpa, &self.languages);
         errdefer feed.destroy(self.gpa);
         feed.agent = try self.gpa.dupe(u8, agent);
+        feed.transcript.images.base = self.image_base;
+        self.image_base +%= images.Images.span;
         feed.activity.timing = .{ .delay_ms = self.pane.feed.activity.timing.delay_ms };
         feed.hints_timing = .{ .delay_ms = self.pane.feed.hints_timing.delay_ms };
         try self.feeds.append(self.gpa, feed);
@@ -2206,20 +2339,28 @@ pub const Tui = struct {
     }
 
     fn dropFeed(self: *Tui, feed: *Feed) void {
+        for (self.pending.items) |*sent| if (sent.prompt) |*prompt| {
+            if (prompt.feed == feed) prompt.feed = null;
+        };
         const index = std.mem.findScalar(*Feed, self.feeds.items, feed).?;
         _ = self.feeds.orderedRemove(index);
         feed.destroy(self.gpa);
     }
 
-    /// Closes `pane`. The focus moves to the pane before it. The last pane
-    /// stays open. Closing the last pane on an agent stops the subscription
+    /// Closes `pane`. The focus moves to the pane before it in layout order.
+    /// The last pane stays open. Closing the last pane on an agent stops the subscription
     /// to it.
     pub fn closePane(self: *Tui, pane: *Pane) !void {
         if (self.panes.items.len == 1) return;
+        const order = try self.layout.leaves(self.gpa);
+        defer self.gpa.free(order);
+        const at = std.mem.findScalar(*Pane, order, pane).?;
         const index = std.mem.findScalar(*Pane, self.panes.items, pane).?;
         _ = self.panes.orderedRemove(index);
+        self.layout.remove(self.gpa, pane);
+        if (self.panes.items.len == 1) self.zoomed = false;
         if (self.pane == pane) {
-            try self.focusPane(self.panes.items[index -| 1]);
+            try self.focusPane(order[if (at > 0) at - 1 else 1]);
             self.wheel = null;
         }
         self.screen.last = null;
@@ -2294,7 +2435,7 @@ pub const Tui = struct {
 
     /// Sends a request and keeps it, with the text of a submit, until the
     /// response. Returns false when the core refused it.
-    fn request(self: *Tui, method: protocol.Request.Method, prompt: ?[]const u8) bool {
+    fn request(self: *Tui, method: protocol.Request.Method, prompt: ?Prompt) bool {
         if (!self.core.send(.{ .id = self.next_id, .method = method })) {
             return false;
         }
@@ -2339,7 +2480,7 @@ pub const Tui = struct {
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
                 .{ .submit = .{ .agent = agent, .text = copy, .interrupt = mode == .interrupt } },
-                prompt,
+                .{ .text = prompt, .feed = self.pane.feed },
             )) {
                 self.pane.editor.clear();
                 break :send true;
@@ -2357,11 +2498,14 @@ pub const Tui = struct {
 
     fn resetChrome(self: *Tui) void {
         self.screen.footer_rows = &.{};
-        self.pane.view.borders = .{ &.{}, &.{} };
-        self.pane.view.job_rows = &.{};
-        self.pane.view.job_rows_collapsible = false;
-        self.pane.view.job_rows_toggled = false;
-        self.pane.view.retry_text = null;
+        for (self.panes.items) |pane| {
+            pane.view.borders = .{ &.{}, &.{} };
+            pane.view.job_rows = &.{};
+            pane.view.job_rows_collapsible = false;
+            pane.view.job_rows_toggled = false;
+            pane.view.retry_text = null;
+            pane.bar = &.{};
+        }
         self.screen.key_hints = &.{};
         self.screen.key_hints_prefix = "";
         _ = self.chrome_arena.reset(.retain_capacity);
@@ -2388,6 +2532,7 @@ pub const Tui = struct {
                 try chrome.expandRow(arena, editor.bottom, shown),
             };
             pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
+            pane.bar = try self.paneBar(arena, pane.feed, status.now_ms, &changes_at);
             pane.view.retry_text = if (self.restart_pending) |reason|
                 try formatRestartPending(arena, reason)
             else if (pane.feed.status.retry) |retry|
@@ -2413,6 +2558,45 @@ pub const Tui = struct {
             // ziglint-ignore: Z026
             self.writeWindowTitle(arena, self.tty.writer(), status) catch {};
         }
+    }
+
+    /// The bar of a pane on `feed`: the agent's title, then its name, state
+    /// and run time.
+    fn paneBar(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        feed: *const Feed,
+        now_ms: i64,
+        changes_at: *?i64,
+    ) ![]const row_view.Segment {
+        const id = self.agentOf(feed);
+        const agent: ?protocol.Agent = for (self.agents.items) |agent| {
+            if (std.mem.eql(u8, agent.id, id)) break agent;
+        } else null;
+        const title = if (agent) |found| (if (found.title.len > 0) found.title else found.name) else id;
+        const state = if (feed.status.blocked != null)
+            "waiting"
+        else if (feed.status.run != null)
+            "running"
+        else if (agent == null and feed.agent.len > 0)
+            "ended"
+        else if (feed.failure != null)
+            "failed"
+        else
+            "idle";
+        var right: std.ArrayList(u8) = .empty;
+        if (agent) |found| try right.print(arena, "{s} \u{b7} ", .{found.name});
+        try right.appendSlice(arena, state);
+        if (feed.status.run) |current| {
+            const started = current.started_ms;
+            try right.print(arena, " {s}", .{try ui_status.formatElapsed(arena, now_ms - started)});
+            const elapsed_s = @divFloor(@max(now_ms - started, 0), std.time.ms_per_s);
+            const next_tick = started + (elapsed_s + 1) * std.time.ms_per_s;
+            changes_at.* = if (changes_at.*) |prev| @min(prev, next_tick) else next_tick;
+        }
+        const left = try arena.dupe(row_view.Span, &.{.{ .text = title, .style = .{ .bold = true } }});
+        const rest = try arena.dupe(row_view.Span, &.{.{ .text = right.items }});
+        return arena.dupe(row_view.Segment, &.{ left, rest });
     }
 
     fn setRestartPending(self: *Tui, reason: []const u8) !void {
@@ -2533,23 +2717,27 @@ pub const Tui = struct {
         args: []const u8,
     ) std.mem.Allocator.Error!?[]const u8 {
         if (ownAction(action_name)) |name| {
-            if (std.mem.eql(u8, name, "enter_mode") and args.len > 0) {
-                const parsed = std.json.parseFromSliceLeaky(
-                    struct { name: ?[]const u8 = null },
-                    arena,
-                    args,
-                    .{ .ignore_unknown_fields = true },
-                ) catch null;
-                if (parsed) |val| if (val.name) |mode_name| {
-                    return try arena.print("{s} mode", .{mode_name});
-                };
+            const Args = struct { name: ?[]const u8 = null, to: ?FocusTarget = null, split: ?layout.Axis = null };
+            const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+            const json = if (args.len == 0) "{}" else args;
+            const parsed = std.json.parseFromSliceLeaky(Args, arena, json, options) catch Args{};
+            const action = std.meta.stringToEnum(UiAction, name) orelse return name;
+            for (tui_actions) |spec| {
+                if (spec.action == action and !self.applies(spec.when)) return null;
+            }
+            switch (action) {
+                .enter_mode => if (parsed.name) |mode_name| return try arena.print("{s} mode", .{mode_name}),
+                .focus_pane => if (parsed.to) |to| return try arena.print("Focus {t}", .{to}),
+                .open_agent => if (parsed.split) |axis| return switch (axis) {
+                    .vertical => "Split right",
+                    .horizontal => "Split below",
+                },
+                else => {},
             }
             for (tui_actions) |spec| {
-                if (std.mem.eql(u8, spec.name(), name)) {
-                    if (spec.label.len > 0) return spec.label;
-                    if (spec.hint.len > 0) return spec.hint;
-                    return spec.name();
-                }
+                if (spec.action != action) continue;
+                if (spec.label.len > 0) return spec.label;
+                if (spec.hint.len > 0) return spec.hint;
             }
             return try arena.dupe(u8, name);
         }
@@ -2673,23 +2861,34 @@ pub const Tui = struct {
 
     fn armGroupReveal(self: *Tui) !void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        const at = self.pane.feed.transcript.nextGroupRevealAt(now_ms) orelse return;
-        try self.armTimer(at - now_ms, onGroupTick);
+        var earliest: ?i64 = null;
+        for (self.panes.items) |pane| {
+            if (!self.shows(pane)) continue;
+            const at = pane.feed.transcript.nextGroupRevealAt(now_ms) orelse continue;
+            earliest = @min(at, earliest orelse at);
+        }
+        try self.armTimer((earliest orelse return) - now_ms, onGroupTick);
     }
 
     /// How often the fastest spinner turns: one in a widget, or the mark of a
     /// call that runs. Null when none shows.
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
-        const view = &self.pane.view;
-        for ([_][]const chrome.Row{ self.screen.footer_rows, &view.borders, view.job_rows }) |rows| {
-            for (rows) |row| for (row) |segment| for (segment) |span| {
-                const ms = span.spinner_ms orelse continue;
-                fastest = @min(ms, fastest orelse ms);
-            };
+        for (self.screen.footer_rows) |row| fastest = fastestIn(row, fastest);
+        for (self.panes.items) |pane| {
+            if (self.shows(pane)) fastest = paneSpinInterval(pane, fastest);
         }
+        return fastest;
+    }
+
+    fn paneSpinInterval(pane: *const Pane, faster: ?u16) ?u16 {
+        var fastest = faster;
+        const view = &pane.view;
+        for (view.borders) |row| fastest = fastestIn(row, fastest);
+        for (view.job_rows) |row| fastest = fastestIn(row, fastest);
+        const items = pane.feed.transcript.items.items;
         if (view.look.background.interval_ms) |bg_ms| {
-            for (self.pane.feed.transcript.items.items) |item| switch (item) {
+            for (items) |item| switch (item) {
                 .tool => |tool| if (tool.visualState() == .background) {
                     fastest = @min(bg_ms, fastest orelse bg_ms);
                     break;
@@ -2698,15 +2897,45 @@ pub const Tui = struct {
             };
         }
         // Outside a run, a call that still shows as running is stale.
-        if (!self.pane.view.working) return fastest;
-        for (self.pane.feed.transcript.items.items) |item| switch (item) {
+        if (!view.working) return fastest;
+        for (items) |item| switch (item) {
             .tool => |tool| if (tool.state == .running) {
-                const ms = self.pane.view.look.running.interval_ms;
+                const ms = view.look.running.interval_ms;
                 return @min(ms, fastest orelse ms);
             },
             else => {},
         };
         return fastest;
+    }
+
+    fn fastestIn(row: chrome.Row, faster: ?u16) ?u16 {
+        var fastest = faster;
+        for (row) |segment| for (segment) |span| {
+            const ms = span.spinner_ms orelse continue;
+            fastest = @min(ms, fastest orelse ms);
+        };
+        return fastest;
+    }
+
+    fn clearMemos(self: *Tui) void {
+        for (self.panes.items) |pane| pane.view.clearMemo();
+    }
+
+    /// Moves the notices that highlighting left into their transcripts.
+    /// Returns whether a transcript changed.
+    fn drainSyntaxNotices(self: *Tui) bool {
+        var changed = false;
+        for (self.feeds.items) |feed| {
+            const generation = feed.transcript.generation;
+            feed.transcript.drainSyntaxNotice();
+            changed = changed or feed.transcript.generation != generation;
+        }
+        return changed;
+    }
+
+    /// Whether `pane` is on the screen.
+    fn shows(self: *const Tui, pane: *Pane) bool {
+        return self.layout.contains(pane);
     }
 
     /// Shows a new selection in the transcript. Takes ownership of the
@@ -2990,10 +3219,12 @@ pub const Tui = struct {
         for (self.jobs.items) |job| job.deinit(self.gpa);
         self.jobs.clearRetainingCapacity();
         self.jobs_selected = 0;
-        for (self.panes.items) |pane| pane.jobs_expanded = false;
-        self.pane.view.job_rows = &.{};
-        self.pane.view.job_rows_collapsible = false;
-        self.pane.view.job_rows_toggled = false;
+        for (self.panes.items) |pane| {
+            pane.jobs_expanded = false;
+            pane.view.job_rows = &.{};
+            pane.view.job_rows_collapsible = false;
+            pane.view.job_rows_toggled = false;
+        }
     }
 
     fn runningJobsCount(self: *const Tui) usize {
@@ -3760,7 +3991,7 @@ pub const Tui = struct {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
-                        try self.openPane(id);
+                        try self.openPane(id, self.picker_axis);
                     }
                 }
             },
@@ -3835,6 +4066,29 @@ pub const Tui = struct {
         const copy = try dialog.dupe(self.gpa);
         errdefer copy.deinit(self.gpa);
         try self.dialogs.show(copy, source);
+    }
+
+    /// Opens a pane on the agent that `args` names, or a picker of the
+    /// agents. Returns false when there is no agent to pick.
+    fn openAgent(self: *Tui, args: []const u8) !bool {
+        const Args = struct { id: ?[]const u8 = null, split: layout.Axis = .vertical };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const json = if (args.len == 0) "{}" else args;
+        const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            try self.note(self.pane.feed, .err, "open_agent takes { id?, split = \"vertical\" or \"horizontal\" }");
+            return true;
+        };
+        if (parsed.id) |id| {
+            try self.openPane(id, parsed.split);
+            return true;
+        }
+        if (!self.hasChildren()) return false;
+        self.picker_axis = parsed.split;
+        try self.openAgentPicker();
+        return true;
     }
 
     fn openAgentPicker(self: *Tui) !void {
@@ -3920,6 +4174,20 @@ pub const Tui = struct {
         return arena.dupe(u8, description);
     }
 
+    fn applies(self: *const Tui, when: TuiActionSpec.When) bool {
+        const model_count = if (self.session) |session| session.models.len else 0;
+        const level_count = self.activeModelLevels().len;
+        return switch (when) {
+            .always => true,
+            .has_models => model_count > 0,
+            .multi_models => model_count >= 2,
+            .has_levels => level_count > 0,
+            .multi_levels => level_count >= 2,
+            .has_agents => self.hasChildren(),
+            .multi_panes => self.panes.items.len > 1,
+        };
+    }
+
     /// Opens the command palette listing user-facing TUI, core, tool and extension actions.
     fn openCommandPalette(self: *Tui) !void {
         self.clearPaletteEntries();
@@ -3929,21 +4197,10 @@ pub const Tui = struct {
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
-        const model_count = if (self.session) |session| session.models.len else 0;
-        const level_count = self.activeModelLevels().len;
 
         for (tui_actions) |spec| {
             if (spec.label.len == 0) continue;
-            const visible = switch (spec.when) {
-                .always => true,
-                .has_models => model_count > 0,
-                .multi_models => model_count >= 2,
-                .has_levels => level_count > 0,
-                .multi_levels => level_count >= 2,
-                .has_agents => self.hasChildren(),
-                .multi_panes => self.panes.items.len > 1,
-            };
-            if (!visible) continue;
+            if (!self.applies(spec.when)) continue;
             var name_buf: [64]u8 = undefined;
             const full_name = std.mem.print(
                 &name_buf,
@@ -4432,8 +4689,33 @@ pub const Tui = struct {
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
             .rename_session => try self.openRenameInput(),
-            .open_agent => if (self.hasChildren()) try self.openAgentPicker() else return .passed,
+            .open_agent => if (!try self.openAgent(args)) return .passed,
             .close_pane => if (self.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
+            .close_other_panes => {
+                if (self.panes.items.len == 1) return .passed;
+                while (self.panes.items.len > 1) {
+                    const other = if (self.panes.items[0] == self.pane) self.panes.items[1] else self.panes.items[0];
+                    try self.closePane(other);
+                }
+            },
+            .focus_pane => {
+                const Args = struct { to: FocusTarget = .next };
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena_state.deinit();
+                const json = if (args.len == 0) "{}" else args;
+                const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+                const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, options) catch {
+                    try self.notify("focus_pane takes { to = \"left\", \"right\", \"up\", \"down\" or \"next\" }");
+                    return .handled;
+                };
+                if (self.panes.items.len == 1) return .passed;
+                try self.focusToward(parsed.to);
+            },
+            .zoom_pane => {
+                if (self.panes.items.len == 1) return .passed;
+                self.zoomed = !self.zoomed;
+                self.dirty = true;
+            },
             .restart => {
                 const id = self.next_id;
                 const force = self.restart_pending != null;
@@ -4444,7 +4726,7 @@ pub const Tui = struct {
             .open_editor => try self.openEditor(args),
             .page_up => {
                 self.pane.view.pageUp();
-                try self.maybeLoadEarlier();
+                try self.maybeLoadEarlier(self.pane);
             },
             .page_down => self.pane.view.pageDown(),
             .scroll_bottom => {
@@ -4482,11 +4764,11 @@ pub const Tui = struct {
             .focus_next => _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .next),
             .focus_prev => {
                 _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .prev);
-                try self.maybeLoadEarlier();
+                try self.maybeLoadEarlier(self.pane);
             },
             .focus_first => {
                 _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .first);
-                try self.maybeLoadEarlier();
+                try self.maybeLoadEarlier(self.pane);
             },
             .focus_last => _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .last),
             .toggle_focused => {
@@ -4570,30 +4852,44 @@ pub const Tui = struct {
         try self.render(win);
         // Drawing an open call can highlight it, which can leave a notice.
         // The notice joins the transcript after the items are unlocked.
-        const generation = self.pane.feed.transcript.generation;
-        self.pane.feed.transcript.drainSyntaxNotice();
-        if (self.pane.feed.transcript.generation != generation) self.dirty = true;
-        try self.maybeLoadEarlier();
+        if (self.drainSyntaxNotices()) self.dirty = true;
+        try self.maybeLoadEarlier(self.pane);
     }
 
     fn render(self: *Tui, win: vaxis.Window) !void {
-        self.pane.feed.queued.lockPointers();
-        defer self.pane.feed.queued.unlockPointers();
-        self.pane.feed.transcript.items.lockPointers();
-        defer self.pane.feed.transcript.items.unlockPointers();
+        for (self.feeds.items) |feed| {
+            feed.queued.lockPointers();
+            feed.transcript.items.lockPointers();
+        }
+        defer for (self.feeds.items) |feed| {
+            feed.queued.unlockPointers();
+            feed.transcript.items.unlockPointers();
+        };
         self.dialogs.open.lockPointers();
         defer self.dialogs.open.unlockPointers();
-        self.pane.view.queued = self.pane.feed.queued.items;
         self.screen.dialogs = &self.dialogs;
-        const editor = if (self.showsPaste()) preview: {
-            try self.paste.show(&self.pane.editor, &self.preview);
-            break :preview &self.preview;
-        } else &self.pane.editor;
-        try self.screen.render(win, .{
-            .view = &self.pane.view,
-            .transcript = &self.pane.feed.transcript,
-            .editor = editor,
-        });
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const placed = try self.placementIn(arena, win.width, win.height);
+        const panes = try arena.alloc(Screen.Pane, placed.len);
+        for (placed, panes) |entry, *out| {
+            const pane = entry.leaf;
+            pane.view.queued = pane.feed.queued.items;
+            const editor = if (pane == self.pane and self.showsPaste()) preview: {
+                try self.paste.show(&pane.editor, &self.preview);
+                break :preview &self.preview;
+            } else &pane.editor;
+            out.* = .{
+                .view = &pane.view,
+                .transcript = &pane.feed.transcript,
+                .editor = editor,
+                .rect = entry.rect,
+                .bar = if (placed.len > 1) pane.bar else null,
+                .focused = pane == self.pane,
+            };
+        }
+        try self.screen.render(win, panes);
     }
 };
 
@@ -5240,7 +5536,7 @@ test "the end of a child's subscription keeps every pane's transcript" {
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     const root = tui.pane;
 
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     const child = tui.pane;
     try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("to the child"), .time = 0 } });
@@ -5253,6 +5549,21 @@ test "the end of a child's subscription keeps every pane's transcript" {
     try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
+test "a pane on the root's /0 id shows the root's feed" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    const sent = harness.sent.requests.items.len;
+
+    try tui.openPane("s/0", .vertical);
+    try testing.expectEqual(root.feed, tui.pane.feed);
+    try testing.expectEqual(1, tui.feeds.items.len);
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+}
+
 test "messages for two agents go to their own panes" {
     var harness: Harness = undefined;
     try harness.init();
@@ -5261,7 +5572,7 @@ test "messages for two agents go to their own panes" {
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     const root = tui.pane;
 
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     const child = tui.pane;
     try testing.expect(child != root);
     const requests = harness.sent.requests.items;
@@ -5283,7 +5594,7 @@ test "a prompt from a child agent's pane is submitted to that agent" {
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
 
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     try tui.pane.editor.insert("hi");
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"hi"});
@@ -5298,7 +5609,7 @@ test "a draft stays in its pane when the focus moves" {
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     const root = tui.pane;
 
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     const child = tui.pane;
     try child.editor.insert("draft");
     try tui.focusPane(root);
@@ -5648,10 +5959,10 @@ test "two panes on one agent show the same messages and keep their own draft and
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     const first = tui.pane;
     const sent = harness.sent.requests.items.len;
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     const second = tui.pane;
     try testing.expectEqual(sent, harness.sent.requests.items.len);
 
@@ -5690,7 +6001,7 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
     }
     try harness.key(vaxis.Key.escape);
 
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "close pane");
     try harness.key(vaxis.Key.enter);
@@ -5700,6 +6011,208 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
 
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("late"), .time = 0 } });
     try testing.expectEqual(0, root.feed.transcript.items.items.len);
+}
+
+test "a pane's bar names an ended agent by its id" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try tui.openPane("s/1", .vertical);
+    const one = tui.pane;
+    try tui.openPane("s/2", .vertical);
+    const two = tui.pane;
+    try testing.expectEqualStrings("one", one.bar[0][0].text);
+
+    try harness.apply(.{ .agent_end = try dupe("s/1") });
+    try testing.expectEqualStrings("s/1", one.bar[0][0].text);
+    try testing.expectEqualStrings("ended", one.bar[1][0].text);
+
+    try testing.expectEqualStrings("two", two.bar[0][0].text);
+    try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
+    try testing.expectEqualStrings("s/2", two.bar[0][0].text);
+}
+
+/// A harness with session "s", a 24 by 80 terminal and child agents "s/1"
+/// and "s/2".
+fn splitHarness(harness: *Harness) !void {
+    try harness.init();
+    errdefer harness.deinit();
+    harness.tui.height = 24;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    for ([_][]const u8{ "s/1", "s/2" }, [_][]const u8{ "one", "two" }) |id, title| {
+        try harness.apply(.{ .agent_start = .{
+            .id = try dupe(id),
+            .call = try dupe(""),
+            .parent = try dupe("s"),
+            .name = try dupe("default"),
+            .title = try dupe(title),
+            .cwd = try dupe(""),
+        } });
+    }
+}
+
+/// Opens the agent titled `title` with `ctrl+s` then `key`.
+fn splitWith(harness: *Harness, key: u21, title: []const u8) !void {
+    try testing.expect(try harness.tui.handle(ctrl('s')));
+    try harness.key(key);
+    try testing.expectEqual(dialog_view.Source.agent_picker, harness.tui.dialogs.focused().?.source);
+    try typeFilter(harness.tui, title);
+    try harness.key(vaxis.Key.enter);
+}
+
+fn rectOf(tui: *Tui, pane: *const Pane) !layout.Rect {
+    const placed = try tui.placement(testing.allocator);
+    defer testing.allocator.free(placed);
+    for (placed) |entry| if (entry.leaf == pane) return entry.rect;
+    return error.TestUnexpectedResult;
+}
+
+test "ctrl+s v opens an agent beside the focused pane and ctrl+s s below it" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+
+    try splitWith(&harness, 'v', "one");
+    const one = tui.pane;
+    try testing.expectEqualStrings("s/1", tui.agentOf(one.feed));
+    try testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 40, .height = 24 }, try rectOf(tui, root));
+    try testing.expectEqual(layout.Rect{ .x = 41, .y = 0, .width = 39, .height = 24 }, try rectOf(tui, one));
+
+    try splitWith(&harness, 's', "two");
+    const two = tui.pane;
+    try testing.expectEqual(layout.Rect{ .x = 41, .y = 0, .width = 39, .height = 12 }, try rectOf(tui, one));
+    try testing.expectEqual(layout.Rect{ .x = 41, .y = 12, .width = 39, .height = 12 }, try rectOf(tui, two));
+}
+
+test "ctrl+s with a direction or w moves the focus between panes" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try splitWith(&harness, 'v', "one");
+    const one = tui.pane;
+    try splitWith(&harness, 's', "two");
+    const two = tui.pane;
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('k');
+    try testing.expectEqual(one, tui.pane);
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('h');
+    try testing.expectEqual(root, tui.pane);
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key(vaxis.Key.right);
+    try testing.expectEqual(one, tui.pane);
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('w');
+    try testing.expectEqual(two, tui.pane);
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('w');
+    try testing.expectEqual(root, tui.pane);
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
+    var labels: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer labels.deinit(testing.allocator);
+    for (tui.screen.key_hints) |hint| try labels.put(testing.allocator, hint.key, hint.label);
+    try testing.expectEqualStrings("Focus left", labels.get("h").?);
+    try testing.expectEqualStrings("Focus next", labels.get("w").?);
+    try testing.expectEqualStrings("Split right", labels.get("v").?);
+    try testing.expectEqualStrings("Split below", labels.get("s").?);
+}
+
+test "ctrl+s q closes the focused pane and ctrl+s o closes the others" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try splitWith(&harness, 'v', "one");
+    try splitWith(&harness, 's', "two");
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('q');
+    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(layout.Rect{ .x = 41, .y = 0, .width = 39, .height = 24 }, try rectOf(tui, tui.pane));
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('h');
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('o');
+    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(root, tui.pane);
+    try testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 80, .height = 24 }, try rectOf(tui, root));
+}
+
+test "ctrl+s z shows the focused pane alone until pressed again" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try splitWith(&harness, 'v', "one");
+    const one = tui.pane;
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('z');
+    const zoomed = try tui.placement(testing.allocator);
+    defer testing.allocator.free(zoomed);
+    try testing.expectEqual(1, zoomed.len);
+    try testing.expectEqual(one, zoomed[0].leaf);
+    try testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 80, .height = 24 }, zoomed[0].rect);
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('z');
+    const shown = try tui.placement(testing.allocator);
+    defer testing.allocator.free(shown);
+    try testing.expectEqual(2, shown.len);
+}
+
+test "a click focuses the pane under the pointer and the wheel scrolls it in place" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try splitWith(&harness, 'v', "one");
+    const one = tui.pane;
+    for (0..60) |index| {
+        const text = try testing.allocator.print("line {d}", .{index});
+        defer testing.allocator.free(text);
+        try tui.note(root.feed, .info, text);
+    }
+    var screen: Fixture = undefined;
+    try screen.init(24, 80);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    const wheel: vaxis.Mouse = .{ .col = 5, .row = 5, .button = .wheel_up, .mods = .{}, .type = .press };
+    try testing.expect(try tui.handle(.{ .mouse = wheel }));
+    try testing.expectEqual(one, tui.pane);
+    try testing.expect(!root.view.follow);
+    try testing.expect(one.view.follow);
+
+    try click(tui, 5, 5);
+    try testing.expectEqual(root, tui.pane);
+}
+
+test "a split that leaves a pane too small is refused with a notice" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 30;
+    const root = tui.pane;
+
+    try splitWith(&harness, 'v', "one");
+    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(root, tui.pane);
+    const items = root.feed.transcript.items.items;
+    try testing.expectEqualStrings("the screen has no room for another pane there", items[items.len - 1].notice.text);
 }
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {
@@ -5981,7 +6494,7 @@ test "each pane's border shows its own agent's activity" {
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     const root = tui.pane;
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     const child = tui.pane;
 
     try harness.applyFor("s/1", .{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Reading") } } });
@@ -6137,6 +6650,38 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
     try testing.expect(harness.tui.ctx.redraw);
     const after = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try testing.expectEqual(@as(?i64, null), harness.tui.pane.feed.transcript.nextGroupRevealAt(after));
+}
+
+test "panes on two agents number their images apart" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    const first = (try root.feed.transcript.images.add(testing.allocator, images.test_png)).?;
+    const second = (try tui.pane.feed.transcript.images.add(testing.allocator, images.test_png)).?;
+    try testing.expect(first.id != second.id);
+}
+
+test "a call that runs in a pane without the focus turns the spinner" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    try tui.focusPane(root);
+    const gpa = testing.allocator;
+
+    try harness.applyFor("s/1", .{ .status = .{ .run = test_run } });
+    try harness.applyFor("s/1", .{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
+    } });
+    try harness.applyFor("s/1", .{ .tool_start = .{ .call_id = try dupe("c1"), .started_ms = 0, .actions = &.{} } });
+    try testing.expect(tui.spinInterval() != null);
 }
 
 test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
@@ -6453,6 +6998,30 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try testing.expectEqualStrings("second", tui.pane.feed.transcript.items.items[2].user.text);
 }
 
+test "a refused prompt goes back to a pane on the agent it was sent to" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane;
+    while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
+
+    try child.editor.insert("go");
+    try harness.key(vaxis.Key.enter);
+    try tui.focusPane(root);
+    try harness.respond(.{ .err = .refused });
+    try testing.expectEqualStrings("go", child.editor.slice());
+    try testing.expect(root.editor.isEmpty());
+
+    try tui.focusPane(child);
+    try harness.key(vaxis.Key.enter);
+    try tui.closePane(child);
+    try harness.respond(.{ .err = .refused });
+    try testing.expectEqualStrings("go", root.editor.slice());
+}
+
 test "a prompt that the core has no room or no model for goes back to the editor with a notice" {
     var harness: Harness = undefined;
     try harness.init();
@@ -6603,6 +7172,28 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     } } });
     tui.detach();
     try testing.expectEqual(1, harness.sent.count(.detach));
+}
+
+test "core exit returns each agent's prompts to a pane on that agent" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane;
+    while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
+
+    try harness.applyFor("s/1", .{ .queued_prompt = try dupe("queued") });
+    try child.editor.insert("sent");
+    try harness.key(vaxis.Key.enter);
+    try tui.focusPane(root);
+    try root.editor.insert("root");
+    try harness.key(vaxis.Key.enter);
+
+    try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
+    try testing.expectEqualStrings("queued\n\nsent", child.editor.slice());
+    try testing.expectEqualStrings("root", root.editor.slice());
 }
 
 test "core exit shows stderr notice, restores queued prompts and stops spinner" {
@@ -7226,6 +7817,29 @@ test "prompts that come back while a detach waits go to the editor" {
     tui.detach();
 
     try testing.expectEqualStrings("two\n\ndraft", tui.pane.editor.slice());
+}
+
+test "prompts that come back while a detach waits go to a pane on their agent" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane;
+    while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
+    try tui.focusPane(root);
+
+    try tui.loop.queue.push(.{ .core = .{ .agent = try dupe("s/1"), .message = .{
+        .prompts_returned = .{ .count = 1, .text = try dupe("two") },
+    } } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{
+        .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
+    } } });
+    tui.detach();
+
+    try testing.expectEqualStrings("two", child.editor.slice());
+    try testing.expect(root.editor.isEmpty());
 }
 
 test "returned prompts replace a draft that is only whitespace" {
@@ -8931,7 +9545,7 @@ test "each pane's jobs strip lists the jobs that its agent started" {
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     const root = tui.pane;
-    try tui.openPane("s/1");
+    try tui.openPane("s/1", .vertical);
     const child = tui.pane;
 
     const old_ms = std.Io.Clock.real.now(testing.io).toMilliseconds() - 500;

@@ -7,12 +7,15 @@ const std = @import("std");
 const protocol = @import("../protocol.zig");
 const actions = @import("../ui/actions.zig");
 const ui_status = @import("../ui/status.zig");
+const images = @import("images.zig");
 const transcripts = @import("transcript.zig");
 const syntax = @import("syntax.zig");
 
 /// The id of the agent. Empty for the feed that follows the session's root. Owned.
 agent: []const u8 = "",
 transcript: transcripts.Transcript,
+/// The transcript's images that the terminal holds.
+uploads: images.Uploads = .{},
 /// Prompts that wait to run, in queue order.
 queued: std.ArrayList([]const u8) = .empty,
 /// The agent's status, as the core sent it last.
@@ -53,6 +56,7 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     self.discardPrepend(gpa);
     if (self.agent.len > 0) gpa.free(self.agent);
     self.transcript.deinit();
+    self.uploads.deinit(gpa);
     for (self.queued.items) |prompt| gpa.free(prompt);
     self.queued.deinit(gpa);
     self.status.deinit(gpa);

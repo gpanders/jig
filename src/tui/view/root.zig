@@ -1265,11 +1265,11 @@ const Draw = struct {
     }
 
     fn redraw(self: *Draw) !void {
-        try self.screen.render(self.fixture.win, .{
+        try self.screen.render(self.fixture.win, &.{.{
             .view = &self.view,
             .transcript = &self.transcript,
             .editor = &self.editor,
-        });
+        }});
     }
 
     fn setLook(self: *Draw, look: Look) void {

@@ -119,6 +119,12 @@ More examples:
 - [examples/tui/footer.lua](../examples/tui/footer.lua) sets a two-row footer with directory, usage, cache hit rate, and model.
 - [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the editor's top border.
 
+## Panes
+
+Each pane shows one agent's transcript and prompt box. See `tui.open_agent` in [Keys and actions](keys.md#ui-actions) to open more panes.
+
+While more than one pane is open, a bar row sits above each pane. The left side shows the agent's title, or its name or ID when it has no title. The right side shows the agent's name, its state (`waiting`, `running`, `ended`, `failed` or `idle`) and the time since its run started. The bar uses the `footer` theme slot. The bar of the pane with the focus is drawn in reverse.
+
 ## Themes
 
 The TUI uses a 16-color terminal-palette theme by default. Override individual slots or assign a Lua module in a `ui_attach` hook:

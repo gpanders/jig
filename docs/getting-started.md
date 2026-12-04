@@ -107,6 +107,10 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `ctrl+z` | Suspend Jig and return to the shell. Run `fg` to resume it. |
 | `ctrl+s>t` | Enter `transcript` mode (navigate, expand, and copy transcript items). |
 | `ctrl+s>b` | Enter `jobs` mode (inspect and stop background jobs). |
+| `ctrl+s>v`, `ctrl+s>s` | Open an agent in a new pane to the right or below. |
+| `ctrl+s>h`, `ctrl+s>j`, `ctrl+s>k`, `ctrl+s>l`, `ctrl+s>w` | Move the focus to the pane on the left, below, above, on the right, or next. |
+| `ctrl+s>q`, `ctrl+s>o` | Close the pane with the focus, or every other pane. |
+| `ctrl+s>z` | Show the pane with the focus on the full screen, or show every pane again. |
 | `pageup`, `pagedown` | Scroll the transcript. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |
 

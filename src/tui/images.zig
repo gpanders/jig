@@ -16,10 +16,12 @@ pub const Picture = struct {
     height: u16,
 };
 
-/// The images of a transcript, as base64 PNG data. An image's id is its
-/// index plus one, so ids start again after `clear`.
+/// The images of a transcript, as base64 PNG data. An image's id is
+/// `base` plus its index plus one, so ids start again after `clear`.
 pub const Images = struct {
     data: std.ArrayList([]const u8) = .empty,
+    /// Stores that show at the same time need bases at least `span` apart.
+    base: u32 = 0,
     /// Counts the times the store emptied, so a terminal can drop its copies.
     epoch: u32 = 0,
 
@@ -29,17 +31,23 @@ pub const Images = struct {
         self.* = undefined;
     }
 
-    /// Stores a copy of `png` (base64). Returns null when `png` is not a PNG.
+    /// The most images that a store holds.
+    pub const span: u32 = 1 << 20;
+
+    /// Stores a copy of `png` (base64). Returns null when `png` is not a PNG
+    /// or the store is full.
     pub fn add(self: *Images, gpa: Allocator, png: []const u8) Allocator.Error!?Picture {
         const size = pngSize(png) orelse return null;
+        if (self.data.items.len >= span) return null;
         try self.data.ensureUnusedCapacity(gpa, 1);
         self.data.appendAssumeCapacity(try gpa.dupe(u8, png));
-        return .{ .id = @intCast(self.data.items.len), .width = size.width, .height = size.height };
+        const index: u32 = @intCast(self.data.items.len);
+        return .{ .id = self.base + index, .width = size.width, .height = size.height };
     }
 
     pub fn get(self: *const Images, id: u32) ?[]const u8 {
-        if (id == 0 or id > self.data.items.len) return null;
-        return self.data.items[id - 1];
+        if (id <= self.base or id - self.base > self.data.items.len) return null;
+        return self.data.items[id - self.base - 1];
     }
 
     pub fn clear(self: *Images, gpa: Allocator) void {
@@ -89,7 +97,7 @@ pub fn transmit(writer: *std.Io.Writer, id: u32, png: []const u8) std.Io.Writer.
 /// Deletes every image in the terminal and frees its data.
 pub const delete_all = "\x1b_Ga=D,d=A,q=2\x1b\\";
 
-/// Which images the terminal holds.
+/// Which images of one store the terminal holds.
 pub const Uploads = struct {
     sent: std.DynamicBitSetUnmanaged = .{},
     epoch: u32 = 0,
@@ -104,8 +112,9 @@ pub const Uploads = struct {
         self.sent.unsetAll();
     }
 
-    /// Sends each image that `cells` place and the terminal lacks. When the
-    /// store emptied since the last call, first deletes the terminal's images.
+    /// Sends each image of `images` that `cells` place and the terminal
+    /// lacks. When the store emptied since the last call, first deletes the
+    /// terminal's images in the store's ids.
     pub fn send(
         self: *Uploads,
         gpa: Allocator,
@@ -116,16 +125,19 @@ pub const Uploads = struct {
         if (self.epoch != images.epoch) {
             self.epoch = images.epoch;
             self.sent.unsetAll();
-            try writer.writeAll(delete_all);
+            try writer.print("\x1b_Ga=d,d=R,x={d},y={d},q=2\x1b\\", .{ images.base + 1, images.base + Images.span });
         }
         for (cells) |cell| {
             const placement = cell.image orelse continue;
             const id = placement.img_id;
             const png = images.get(id) orelse continue;
-            if (id >= self.sent.bit_length) try self.sent.resize(gpa, @max(id + 1, self.sent.bit_length * 2), false);
-            if (self.sent.isSet(id)) continue;
+            const index = id - images.base;
+            if (index >= self.sent.bit_length) {
+                try self.sent.resize(gpa, @max(index + 1, self.sent.bit_length * 2), false);
+            }
+            if (self.sent.isSet(index)) continue;
             try transmit(writer, id, png);
-            self.sent.set(id);
+            self.sent.set(index);
         }
     }
 };
@@ -159,6 +171,19 @@ test "the store keeps a copy of each PNG and numbers them from one" {
     images.clear(testing.allocator);
     try testing.expectEqual(null, images.get(1));
     try testing.expectEqual(1, (try images.add(testing.allocator, test_png)).?.id);
+}
+
+test "stores with different bases number their images apart" {
+    var first: Images = .{};
+    defer first.deinit(testing.allocator);
+    var second: Images = .{ .base = Images.span };
+    defer second.deinit(testing.allocator);
+    try testing.expectEqual(1, (try first.add(testing.allocator, test_png)).?.id);
+    const picture = (try second.add(testing.allocator, test_png)).?;
+    try testing.expectEqual(Images.span + 1, picture.id);
+    try testing.expectEqualStrings(test_png, second.get(picture.id).?);
+    try testing.expectEqual(null, second.get(1));
+    try testing.expectEqual(null, first.get(picture.id));
 }
 
 test "a long image goes to the terminal in chunks" {
@@ -195,7 +220,7 @@ test "each placed image goes to the terminal once, and again after the store emp
     _ = try images.add(testing.allocator, test_png);
     try uploads.send(testing.allocator, &out.writer, &images, &cells);
     try testing.expectEqualStrings(
-        delete_all ++ "\x1b_Ga=t,f=100,q=2,i=1,m=0;" ++ test_png ++ "\x1b\\",
+        "\x1b_Ga=d,d=R,x=1,y=1048576,q=2\x1b\\" ++ "\x1b_Ga=t,f=100,q=2,i=1,m=0;" ++ test_png ++ "\x1b\\",
         out.written(),
     );
 
