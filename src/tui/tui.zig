@@ -158,7 +158,7 @@ const UiAction = enum {
     new_session,
     resume_session,
     rename_session,
-    stop_agent,
+    open_agent,
     pick_model,
     pick_thinking,
     cycle_tools,
@@ -231,9 +231,9 @@ const tui_actions = [_]TuiActionSpec{
     .{ .action = .resume_session, .label = "Resume session", .description = "Switch to a saved session" },
     .{ .action = .rename_session, .label = "Rename session", .description = "Set or clear the session title" },
     .{
-        .action = .stop_agent,
-        .label = "Stop agent",
-        .description = "Stop a running child agent",
+        .action = .open_agent,
+        .label = "Open agent",
+        .description = "Show an agent's transcript and prompt in a pane",
         .when = .has_agents,
     },
     .{
@@ -3621,11 +3621,7 @@ pub const Tui = struct {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
-                        if (self.canRequest() and self.request(.{ .interrupt = id }, null)) {
-                            self.agent_choices[index] = "";
-                        } else {
-                            try self.notify(busy);
-                        }
+                        if (self.paneOf(id)) |pane| self.focusPane(pane) else try self.openPane(id);
                     }
                 }
             },
@@ -3701,7 +3697,6 @@ pub const Tui = struct {
         var ids_buf: std.ArrayList([]const u8) = .empty;
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
         for (self.agents.items) |agent| {
-            if (agent.parent.len == 0) continue;
             try ids_buf.append(arena, agent.id);
             try items.append(arena, .{
                 .label = agent.title,
@@ -3712,7 +3707,7 @@ pub const Tui = struct {
         errdefer owned.deinit(self.gpa, ids);
         self.dialogs.close(.agent_picker, 0);
         try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Stop an agent", .options = items.items }} },
+            .{ .id = 0, .questions = &.{.{ .header = "Open an agent", .options = items.items }} },
             .agent_picker,
         );
         self.clearAgentChoices();
@@ -4289,7 +4284,7 @@ pub const Tui = struct {
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
             .rename_session => try self.openRenameInput(),
-            .stop_agent => if (self.hasChildren()) try self.openAgentPicker() else return .passed,
+            .open_agent => if (self.hasChildren()) try self.openAgentPicker() else return .passed,
             .restart => {
                 const id = self.next_id;
                 const force = self.restart_pending != null;
@@ -5421,17 +5416,27 @@ fn typeFilter(tui: *Tui, text: []const u8) !void {
 
 const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true, .shift = true } } };
 
-test "Stop agent lists the running child agents and interrupts the chosen one" {
+test "Open agent lists the agents and opens a pane on the chosen one" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
 
     try testing.expect(try tui.handle(palette_key));
     for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
-        try testing.expect(!std.mem.eql(u8, item.label, "Stop agent"));
+        try testing.expect(!std.mem.eql(u8, item.label, "Open agent"));
     }
     try harness.key(vaxis.Key.escape);
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s"),
+        .call = try dupe(""),
+        .parent = try dupe(""),
+        .name = try dupe("default"),
+        .title = try dupe("main"),
+        .cwd = try dupe(""),
+    } });
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("a"),
         .call = try dupe("x"),
@@ -5459,20 +5464,32 @@ test "Stop agent lists the running child agents and interrupts the chosen one" {
     try harness.apply(.{ .agent_end = try dupe("c") });
 
     try testing.expect(try tui.handle(palette_key));
-    try typeFilter(tui, "stop agent");
+    try typeFilter(tui, "open agent");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
     const items = tui.dialogs.top().?.dialog.questions[0].options;
-    try testing.expectEqual(2, items.len);
-    try testing.expectEqualStrings("look", items[0].label);
-    try testing.expectEqualStrings("default a", items[0].detail);
-    try testing.expectEqualStrings("check the diff", items[1].label);
-    try testing.expectEqualStrings("reviewer a/b", items[1].detail);
+    try testing.expectEqual(3, items.len);
+    try testing.expectEqualStrings("main", items[0].label);
+    try testing.expectEqualStrings("default s", items[0].detail);
+    try testing.expectEqualStrings("look", items[1].label);
+    try testing.expectEqualStrings("default a", items[1].detail);
+    try testing.expectEqualStrings("check the diff", items[2].label);
+    try testing.expectEqualStrings("reviewer a/b", items[2].detail);
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("a/b", lastMethod(&harness).interrupt);
     try testing.expect(tui.dialogs.isEmpty());
-    try harness.respond(.ok);
+    try testing.expectEqualStrings("a/b", tui.agentOf(tui.pane));
+    try testing.expectEqualStrings("a/b", lastMethod(&harness).replay.agent);
+
+    const sent = harness.sent.requests.items.len;
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "open agent");
+    try harness.key(vaxis.Key.enter);
+    try typeFilter(tui, "main");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(root, tui.pane);
+    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {

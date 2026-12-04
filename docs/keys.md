@@ -71,7 +71,7 @@ table.insert(event.options.keys, {
 - `tui.cycle_model` (`ctrl+p`), `tui.cycle_level` (`ctrl+t`), `tui.pick_model` (`ctrl+l`), `tui.pick_thinking` (unbound)
 - `tui.command_palette` (`ctrl+shift+p`)
 - `tui.new_session`, `tui.resume_session`, `tui.rename_session` (unbound, also in the command palette): start a new session in a fresh core, open the session picker to switch to another saved or live session without stopping the current run, or set and clear the current session title.
-- `tui.stop_agent` (unbound, also in the command palette): available while a child agent runs. Opens a list of the running child agents. Interrupts the chosen child agent's run; child agents that it started keep running until they end. See [Child agents](configuration.md#child-agents).
+- `tui.open_agent` (unbound, also in the command palette): available while a child agent runs. Opens a list of the root agent and the running child agents. Shows the chosen agent's transcript and prompt box in a pane and moves the focus to that pane. If a pane already shows that agent, moves the focus to it. A prompt, an action, `esc` and the model and level pickers apply to the agent of the pane with the focus. See [Child agents](configuration.md#child-agents).
 - `tui.restart` (`ctrl+shift+r`)
 - `tui.suspend` (`ctrl+z`)
 - `tui.open_editor` (`ctrl+s>e`, also in the command palette): suspends the TUI, opens `$VISUAL` (falling back to `$EDITOR`), and restores the TUI on exit. With no arguments, edits the current prompt in a temporary Markdown file and replaces the prompt when the editor exits with status 0. With `{ path = "..." }`, opens that file directly (relative paths resolve from the session working directory).
