@@ -159,6 +159,7 @@ const UiAction = enum {
     resume_session,
     rename_session,
     open_agent,
+    close_pane,
     pick_model,
     pick_thinking,
     cycle_tools,
@@ -195,7 +196,7 @@ const TuiActionSpec = struct {
     label: []const u8 = "",
     hint: []const u8 = "",
     description: []const u8 = "",
-    when: enum { always, has_models, multi_models, has_levels, multi_levels, has_agents } = .always,
+    when: enum { always, has_models, multi_models, has_levels, multi_levels, has_agents, multi_panes } = .always,
 
     fn name(self: TuiActionSpec) []const u8 {
         return @tagName(self.action);
@@ -235,6 +236,12 @@ const tui_actions = [_]TuiActionSpec{
         .label = "Open agent",
         .description = "Show an agent's transcript and prompt in a pane",
         .when = .has_agents,
+    },
+    .{
+        .action = .close_pane,
+        .label = "Close pane",
+        .description = "Close the pane with the focus",
+        .when = .multi_panes,
     },
     .{
         .action = .pick_model,
@@ -2135,6 +2142,24 @@ pub const Tui = struct {
         try self.subscribe(pane);
     }
 
+    /// Closes `pane` and stops the subscription to its agent. The focus moves
+    /// to the pane before it. The last pane stays open.
+    pub fn closePane(self: *Tui, pane: *Pane) !void {
+        if (self.panes.items.len == 1) return;
+        const index = std.mem.findScalar(*Pane, self.panes.items, pane).?;
+        if (self.session != null) {
+            const method: protocol.Request.Method = .{ .unsubscribe = try self.gpa.dupe(u8, self.agentOf(pane)) };
+            if (!self.request(method, null)) (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
+        }
+        _ = self.panes.orderedRemove(index);
+        if (self.pane == pane) {
+            self.focusPane(self.panes.items[index -| 1]);
+            self.wheel = null;
+        }
+        self.screen.last = null;
+        pane.destroy(self.gpa);
+    }
+
     /// Gives the focus to `pane`.
     pub fn focusPane(self: *Tui, pane: *Pane) void {
         self.pane = pane;
@@ -3794,6 +3819,7 @@ pub const Tui = struct {
                 .has_levels => level_count > 0,
                 .multi_levels => level_count >= 2,
                 .has_agents => self.hasChildren(),
+                .multi_panes => self.panes.items.len > 1,
             };
             if (!visible) continue;
             var name_buf: [64]u8 = undefined;
@@ -4285,6 +4311,7 @@ pub const Tui = struct {
             .resume_session => try self.openSessions(false),
             .rename_session => try self.openRenameInput(),
             .open_agent => if (self.hasChildren()) try self.openAgentPicker() else return .passed,
+            .close_pane => if (self.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
             .restart => {
                 const id = self.next_id;
                 const force = self.restart_pending != null;
@@ -5490,6 +5517,32 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
     try testing.expectEqual(root, tui.pane);
     try testing.expectEqual(2, tui.panes.items.len);
     try testing.expectEqual(sent, harness.sent.requests.items.len);
+}
+
+test "Close pane unsubscribes from its agent and the last pane stays open" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+
+    try testing.expect(try tui.handle(palette_key));
+    for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
+        try testing.expect(!std.mem.eql(u8, item.label, "Close pane"));
+    }
+    try harness.key(vaxis.Key.escape);
+
+    try tui.openPane("s/1");
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "close pane");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
+    try testing.expectEqual(root, tui.pane);
+    try testing.expectEqual(1, tui.panes.items.len);
+
+    try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("late"), .time = 0 } });
+    try testing.expectEqual(0, root.transcript.items.items.len);
 }
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {
