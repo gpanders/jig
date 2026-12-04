@@ -408,6 +408,8 @@ const Runner = struct {
     truncated: bool = false,
     line_capped: bool = false,
     format_truncated: bool = false,
+    streamed: bool = false,
+    last_byte_newline: bool = true,
     nested: std.ArrayList(tools.NestedCall) = .empty,
     offered_tools: []const *const tools.Tool = &.{},
     call_seq: u32 = 0,
@@ -655,15 +657,28 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const count = lua.c.lua_gettop(state);
+        if (count > 0 and lua.c.lua_checkstack(state, count) == 0) {
+            return lua.raise(state, "not enough stack space", .{});
+        }
         var index: c_int = 1;
         while (index <= count) : (index += 1) {
-            if (index > 1) self.append(state, "\t");
-            var len: usize = 0;
-            const ptr = lua.c.luaL_tolstring(state, index, &len);
-            self.append(state, ptr[0..len]);
-            lua.c.lua_settop(state, -2);
+            _ = lua.c.luaL_tolstring(state, index, null);
+        }
+        var stream: StreamBuffer = .{ .runner = self };
+        index = 1;
+        while (index <= count) : (index += 1) {
+            if (index > 1) {
+                self.append(state, "\t");
+                stream.write("\t");
+            }
+            const text = lua.string(state, count + index) orelse "";
+            self.append(state, text);
+            stream.write(text);
         }
         self.append(state, "\n");
+        stream.write("\n");
+        stream.flush();
+        lua.c.lua_settop(state, count);
         return 0;
     }
 
@@ -673,13 +688,49 @@ const Runner = struct {
         const count = lua.c.lua_gettop(state);
         var index: c_int = 1;
         while (index <= count) : (index += 1) {
-            var len: usize = 0;
-            const ptr = lua.c.luaL_checklstring(state, index, &len);
-            self.append(state, ptr[0..len]);
+            _ = lua.c.luaL_checklstring(state, index, null);
         }
+        var stream: StreamBuffer = .{ .runner = self };
+        index = 1;
+        while (index <= count) : (index += 1) {
+            const text = lua.string(state, index) orelse "";
+            self.append(state, text);
+            stream.write(text);
+        }
+        stream.flush();
         lua.c.lua_pushboolean(state, 1);
         return 1;
     }
+
+    fn emitStream(self: *Runner, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        self.streamed = true;
+        self.last_byte_newline = bytes[bytes.len - 1] == '\n';
+        self.ctx.show(bytes);
+    }
+
+    const StreamBuffer = struct {
+        runner: *Runner,
+        buf: [4096]u8 = undefined,
+        len: usize = 0,
+
+        fn write(self: *StreamBuffer, bytes: []const u8) void {
+            if (self.runner.ctx.output == null or bytes.len == 0) return;
+            if (bytes.len > self.buf.len - self.len) self.flush();
+            if (bytes.len >= self.buf.len) {
+                self.runner.emitStream(bytes);
+                return;
+            }
+            @memcpy(self.buf[self.len .. self.len + bytes.len], bytes);
+            self.len += bytes.len;
+        }
+
+        fn flush(self: *StreamBuffer) void {
+            if (self.len == 0) return;
+            self.runner.emitStream(self.buf[0..self.len]);
+            self.len = 0;
+        }
+    };
 
     fn findOffered(self: *const Runner, name: []const u8) ?*const tools.Tool {
         const index = std.sort.binarySearch(*const tools.Tool, self.offered_tools, name, struct {
@@ -1263,7 +1314,11 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     while (true) {
         switch (vm.resumeRaw(thread, resume_args)) {
             .finished => |count| {
-                const ret_budget = limits.output_bytes -| runner.output.items.len +| 1;
+                const bg_stream = ctx.background and ctx.output != null;
+                const ret_budget = if (bg_stream)
+                    limits.output_bytes +| 1
+                else
+                    limits.output_bytes -| runner.output.items.len +| 1;
                 var ret_buf: std.ArrayList(u8) = .empty;
                 const fmt_truncated = try appendReturnValues(arena, thread.state, count, &ret_buf, ret_budget);
                 if (ret_buf.items.len > 0) {
@@ -1271,10 +1326,21 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                         try runner.appendBounded("\n");
                     }
                     try runner.appendBounded(ret_buf.items);
+                    if (bg_stream) {
+                        if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
+                        runner.emitStream(ret_buf.items);
+                    }
                 }
                 if (fmt_truncated) {
                     runner.format_truncated = true;
                     runner.truncated = true;
+                    if (bg_stream) {
+                        if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
+                        runner.emitStream("[output truncated: output limit reached]");
+                    }
+                }
+                if (bg_stream) {
+                    return .{ .text = "", .nested = runner.nested.items };
                 }
                 return .{ .text = try runner.finishOutput(), .nested = runner.nested.items };
             },
@@ -1342,6 +1408,12 @@ fn failProtected(vm: *lua.Vm, runner: *Runner, thread: lua.State) Allocator.Erro
 }
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
+    if (runner.ctx.background and runner.ctx.output != null) {
+        const err_only = try formatError(vm, runner.arena, "", message, thread);
+        if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
+        runner.emitStream(err_only);
+        return .{ .text = "", .is_error = true, .nested = runner.nested.items };
+    }
     const text = try formatError(vm, runner.arena, try runner.errorPrefix(), message, thread);
     return .{ .text = text, .is_error = true, .nested = runner.nested.items };
 }
@@ -2721,6 +2793,114 @@ test "lua tool runs .always background tools synchronously by default and detach
     try testing.expect(std.mem.find(u8, bg_res.text, "\"background\"") == null);
     try testing.expectEqual(@as(u32, 2), probe.calls);
     try testing.expect(probe.last_background);
+}
+
+test "lua tool streams print and io.write live and avoids duplicating output in background jobs" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Gate = struct {
+        const Self = @This();
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.entered.set(ctx.io);
+            self.release.waitUncancelable(ctx.io);
+            return tools.plainResult(arena, "go", false);
+        }
+    };
+
+    var gate: Gate = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "wait_gate",
+        .description = "Blocks until test releases it.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &gate,
+        .execute = Gate.exec,
+    });
+    const registry = builder.registry();
+
+    var jobs = tools.Jobs.init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    defer gate.release.set(testing.io);
+
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+    ctx.jobs = &jobs;
+
+    const script =
+        \\print("step", 1)
+        \\jig.tools.wait_gate{}
+        \\io.write("step 2\n")
+        \\return "final"
+    ;
+    const bg_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script = script,
+        .background = true,
+    }, .{});
+    const started = registry.call(ctx, dir.arena(), "lua", bg_args);
+    try testing.expect(!started.is_error);
+
+    gate.entered.waitUncancelable(testing.io);
+    const mid = registry.call(ctx, dir.arena(), "job", "{\"action\":\"output\",\"id\":1}");
+    try testing.expect(!mid.is_error);
+    try testing.expect(std.mem.find(u8, mid.text, "step\t1\n") != null);
+
+    gate.release.set(testing.io);
+    const done = registry.call(ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    try testing.expect(!done.is_error);
+    try testing.expect(std.mem.find(u8, done.text, "step 2\nfinal") != null);
+    try testing.expect(std.mem.find(u8, done.text, "step\t1") == null);
+
+    const inspected = (try jobs.inspect(dir.arena(), "", 1)).?;
+    try testing.expectEqualStrings("step\t1\nstep 2\nfinal", inspected.output);
+
+    // Background script that prints before raising an error shows printed lines once plus traceback.
+    const err_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\print("before")
+        \\error("boom")
+        ,
+        .background = true,
+    }, .{});
+    const err_started = registry.call(ctx, dir.arena(), "lua", err_args);
+    try testing.expect(!err_started.is_error);
+    const err_done = registry.call(ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}");
+    try testing.expect(!err_done.is_error);
+    try testing.expect(std.mem.find(u8, err_done.text, "failed") != null);
+    const err_inspected = (try jobs.inspect(dir.arena(), "", 2)).?;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, err_inspected.output, "before"));
+    try testing.expect(std.mem.find(u8, err_inspected.output, "boom") != null);
+
+    // Background script that prints past output_bytes still streams its full return value,
+    // and oversized return values emit a truncation marker.
+    var small_ctx = ctx;
+    small_ctx.lua.output_bytes = 64;
+    const after_big_print = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\print(string.rep("p", 128))
+        \\return "summary-ok"
+        ,
+        .background = true,
+    }, .{});
+    const big_started = registry.call(small_ctx, dir.arena(), "lua", after_big_print);
+    try testing.expect(!big_started.is_error);
+    _ = registry.call(small_ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":3,\"timeout\":5}");
+    const big_inspected = (try jobs.inspect(dir.arena(), "", 3)).?;
+    try testing.expect(std.mem.endsWith(u8, big_inspected.output, "\nsummary-ok"));
+
+    const big_ret_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script = "return string.rep('r', 128)",
+        .background = true,
+    }, .{});
+    const ret_started = registry.call(small_ctx, dir.arena(), "lua", big_ret_args);
+    try testing.expect(!ret_started.is_error);
+    _ = registry.call(small_ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":4,\"timeout\":5}");
+    const ret_inspected = (try jobs.inspect(dir.arena(), "", 4)).?;
+    try testing.expect(std.mem.find(u8, ret_inspected.output, "[output truncated: output limit reached]") != null);
 }
 
 test "lua tool timeout argument overrides default, allows large or zero values, and rejects negative" {
