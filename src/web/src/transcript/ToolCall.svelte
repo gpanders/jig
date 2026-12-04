@@ -1,7 +1,6 @@
 <script lang="ts">
   import Block from "../Block.svelte";
-  import { request } from "../rpc.ts";
-  import { viewed } from "../state.svelte.ts";
+  import { usePane } from "../context.ts";
   import { formatElapsed, formatElapsedTenths, ticker } from "../time.svelte.ts";
   import Body from "./Body.svelte";
   import { jobOf, stateOf } from "./model.svelte.ts";
@@ -11,8 +10,9 @@
 
   let { tool }: { tool: Tool } = $props();
 
-  const job = $derived(jobOf(tool.call.id));
-  const state = $derived(stateOf(tool));
+  const pane = usePane();
+  const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
+  const state = $derived(stateOf(pane.connection.jobs, tool));
   const clock = ticker(() => state === "running" && tool.startedMs != null);
   const marks = { pending: "○", running: "●", done: "✓", failed: "✗" };
 
@@ -55,7 +55,7 @@
         title={action.description || action.name}
         onclick={(event) => {
           event.preventDefault();
-          request("run_action", { agent: viewed(), name: action.name });
+          pane.run(action.name);
         }}>{action.label}</button
       >
     {/each}

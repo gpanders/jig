@@ -1,0 +1,254 @@
+import { SvelteMap } from "svelte/reactivity";
+import { Feed } from "./feed.svelte.ts";
+import type { Pane } from "./pane.svelte.ts";
+import type { Agent, Attached, Dialog, Job, Level, Session, SessionChoice, UsageReport } from "./protocol.ts";
+import type { Notification, request as send } from "./rpc.ts";
+import { expandProject, listSessions, rootId, sessionOf, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
+import { app, readOptions } from "./state.svelte.ts";
+import { accepts, REPLAY_PAGE } from "./transcript/model.svelte.ts";
+
+/** The panes that show a connection's agents. */
+export interface PaneHost {
+  panes(): Iterable<Pane>;
+  focused(): Pane | undefined;
+}
+
+/**
+ * The state of one session's core: the attach result, models, agent index,
+ * jobs, usage and dialogs, and a feed for each agent that a pane shows.
+ */
+export class Connection {
+  session = $state<Session | null>(null);
+  /** The session that the page attaches to before the core confirms it. */
+  connecting = $state("");
+  agents = $state(new SvelteMap<string, Agent>());
+  models = $state<SessionChoice[]>([]);
+  usage = $state<UsageReport | null>(null);
+  jobs = $state(new SvelteMap<string, Job>());
+  dialogs = $state<Dialog[]>([]);
+  /** Replaces the status line, for states of the connection. */
+  line = $state<{ text: string; kind: string } | null>({ text: "connecting", kind: "" });
+  restartPending = $state("");
+  /** The feeds by agent ID, one for each agent that a pane shows. */
+  readonly feeds = new SvelteMap<string, Feed>();
+  /** Whether the core attached, so that subscriptions go to it. */
+  #live = false;
+  #counts = new Map<string, number>();
+  #selection = { model: "", level: null as Level | null };
+
+  constructor(readonly request: typeof send, readonly host: PaneHost) {}
+
+  /** The ID of the session's root agent. */
+  get root() {
+    return this.session?.id ?? this.connecting;
+  }
+
+  feed(agent: string) {
+    return this.feeds.get(rootId(agent));
+  }
+
+  /** The agent's title, kept after it leaves the index. */
+  title(agent: string) {
+    const info = this.agents.get(rootId(agent));
+    if (!info) return this.feed(agent)?.endedTitle ?? "";
+    return info.parent ? info.title || info.name : info.title;
+  }
+
+  /** Whether the agent can take a prompt now or after it loads. */
+  known(agent: string) {
+    const key = rootId(agent);
+    return key === this.root || this.agents.has(key);
+  }
+
+  /** Subscribes to `agent` for one more pane, and returns its feed. */
+  retain(agent: string): Feed {
+    const key = rootId(agent);
+    this.#counts.set(key, (this.#counts.get(key) ?? 0) + 1);
+    let feed = this.feeds.get(key);
+    if (feed) return feed;
+    feed = new Feed(key, (cursor, failed) =>
+      this.request("replay", { agent: key, before: cursor, limit: REPLAY_PAGE }, (_, error) => error && failed()));
+    feed.selection = { ...this.#selection };
+    this.feeds.set(key, feed);
+    if (this.#live) this.#subscribe(feed);
+    return feed;
+  }
+
+  /** Lets go of `agent` for one pane, and unsubscribes when no pane shows it. */
+  release(agent: string) {
+    const key = rootId(agent);
+    const count = (this.#counts.get(key) ?? 0) - 1;
+    if (count > 0) {
+      this.#counts.set(key, count);
+      return;
+    }
+    this.#counts.delete(key);
+    const feed = this.feeds.get(key);
+    if (!feed) return;
+    this.feeds.delete(key);
+    feed.dispose();
+    if (this.#live) this.request("unsubscribe", key);
+  }
+
+  #subscribe(feed: Feed) {
+    if (this.agents.has(feed.agent)) this.request("subscribe", feed.agent);
+    this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
+  }
+
+  /**
+   * Starts again on the session `id` before its core attaches. Panes on
+   * other sessions show its root agent.
+   */
+  open(id: string) {
+    this.#live = false;
+    if (id !== this.session?.id) {
+      this.session = null;
+      this.agents = new SvelteMap();
+      this.jobs = new SvelteMap();
+      this.usage = null;
+    }
+    this.connecting = id;
+    this.restartPending = "";
+    this.dialogs = [];
+    for (const pane of [...this.host.panes()]) if (sessionOf(pane.agent) !== id) pane.show(id);
+    for (const feed of this.feeds.values()) feed.clear();
+  }
+
+  /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
+  attached(result: Attached) {
+    const { options, invalid } = readOptions(result.options);
+    app.options = options;
+    this.session = result.session;
+    this.connecting = result.session.id;
+    this.agents = new SvelteMap(result.agents.map((agent) => [rootId(agent.id), agent]));
+    this.models = result.session.models;
+    this.#selection = { model: result.session.model, level: result.session.level };
+    for (const feed of this.feeds.values()) feed.selection = { ...this.#selection };
+    this.jobs = new SvelteMap(result.jobs.map((job) => [job.id, { ...job }]));
+    this.usage = result.usage;
+    for (const dialog of result.dialogs) this.#openDialog(dialog);
+    for (const text of invalid) this.note("err", text);
+    listSessions().then(() => {
+      const current = sidebar.list.find((entry) => entry.id === result.session.id);
+      if (current) expandProject(sessionProject(current));
+    });
+    this.#live = true;
+    const root = result.session.id;
+    for (const feed of this.feeds.values()) if (feed.agent !== root) this.#subscribe(feed);
+    if (!this.feeds.has(root)) this.request("unsubscribe", root);
+  }
+
+  /** Shows a line in the focused pane. */
+  note(level: string, text: string) {
+    const feed = this.#fallback();
+    if (feed) feed.transcript.note(level, text);
+    else console.warn(text);
+  }
+
+  #fallback() {
+    const focused = this.host.focused();
+    return focused ? this.feed(focused.agent) : this.feeds.get(this.root);
+  }
+
+  handle(message: Notification) {
+    if (message.method === "tool_progress") {
+      for (const job of this.jobs.values()) {
+        if (!job.status && job.call === message.params.call_id) {
+          this.jobs.set(job.id, { ...job, progress: message.params.text, display: message.params.display });
+        }
+      }
+    }
+    if (message.agent) {
+      const feed = this.feed(message.agent);
+      if (!feed || this.#handleFeed(feed, message)) return;
+    } else if (accepts(message)) {
+      const feed = this.#fallback();
+      if (feed) this.#handleFeed(feed, message);
+      return;
+    }
+    switch (message.method) {
+      case "resync":
+        for (const feed of this.feeds.values()) feed.clear();
+        this.jobs.clear();
+        break;
+      case "session":
+        if (this.session) this.session = { ...this.session, ...message.params };
+        listSessions();
+        break;
+      case "selection": {
+        const feed = this.feed(message.params.agent);
+        if (feed) feed.selection = { model: message.params.model, level: message.params.level };
+        break;
+      }
+      case "models": this.models = message.params; break;
+      case "usage": this.usage = message.params; break;
+      case "dialog_open": this.#openDialog(message.params); break;
+      case "dialog_close": this.dialogs = this.dialogs.filter((dialog) => dialog.id !== message.params); break;
+      case "restart_pending": this.restartPending = message.params || ""; break;
+      case "agent_start":
+      case "agent_update":
+        this.agents.set(rootId(message.params.id), message.params);
+        if (!message.params.parent) listSessions();
+        break;
+      case "agent_end": {
+        const key = rootId(message.params);
+        const feed = this.feeds.get(key);
+        if (feed) feed.endedTitle = this.title(key);
+        this.agents.delete(key);
+        break;
+      }
+      case "job_start": this.jobs.set(message.params.id, { ...message.params }); break;
+      case "job_end": {
+        const job = this.jobs.get(message.params.id);
+        if (job) this.jobs.set(job.id, { ...job, ...message.params, progress: "", display: { text: "", runs: [] } });
+        break;
+      }
+      case "job_remove": this.jobs.delete(message.params); break;
+      case "vars": break;
+      case "run_action": break;
+      case "subscription_end": break;
+      default: console.warn("unknown message", message);
+    }
+  }
+
+  /** Handles a message of the agent that `feed` shows. Returns false for a message of the session. */
+  #handleFeed(feed: Feed, message: Notification): boolean {
+    if (accepts(message)) {
+      if (message.method === "replay_start" && !message.params.prepend) feed.queued = [];
+      feed.transcript.handle(message);
+      return true;
+    }
+    switch (message.method) {
+      case "queued_prompt": feed.queued.push(message.params); break;
+      case "prompt_start":
+        feed.queued.shift();
+        feed.transcript.prompt(message.params.text, message.params.time);
+        break;
+      case "prompts_returned":
+        feed.queued.splice(0, message.params.count);
+        if (message.params.text) this.#returnPrompts(feed.agent, message.params.text);
+        break;
+      case "actions": feed.available = new SvelteMap(message.params.map((action) => [action.name, action])); break;
+      case "status": {
+        const ended = feed.running && !message.params.run;
+        feed.setStatus(message.params);
+        this.line = null;
+        if (ended) listSessions();
+        break;
+      }
+      default: return false;
+    }
+    return true;
+  }
+
+  // Returned prompts go back to the focused pane's prompt box when it shows the agent.
+  #returnPrompts(agent: string, text: string) {
+    const focused = this.host.focused();
+    const pane = focused?.agent === agent ? focused : [...this.host.panes()].find((pane) => pane.agent === agent);
+    if (pane) pane.prompt = text + (pane.prompt ? `\n\n${pane.prompt}` : "");
+  }
+
+  #openDialog(dialog: Dialog) {
+    if (!this.dialogs.some((open) => open.id === dialog.id)) this.dialogs.push(dialog);
+  }
+}

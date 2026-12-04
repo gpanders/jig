@@ -1,14 +1,15 @@
 <script lang="ts">
-  import { request } from "../rpc.ts";
-  import { app, viewed } from "../state.svelte.ts";
+  import { usePane } from "../context.ts";
 
-  const recall = $derived(app.queued.length > 0 && app.available.has("recall"));
-  const sendNow = $derived(app.queued.length > 0 && app.available.has("send_now"));
+  const pane = usePane();
+  const feed = $derived(pane.feed);
+  const recall = $derived(feed.queued.length > 0 && feed.available.has("recall"));
+  const sendNow = $derived(feed.queued.length > 0 && feed.available.has("send_now"));
 </script>
 
-{#if app.queued.length > 0}
+{#if feed.queued.length > 0}
   <div class="queue">
-    {#each app.queued as text, index (index)}
+    {#each feed.queued as text, index (index)}
       <div class="queued">{text}</div>
     {/each}
     {#if recall || sendNow}
@@ -17,7 +18,7 @@
           <button
             class="icon-button"
             title="Move the queued prompts back to the message box"
-            onclick={() => request("run_action", { agent: viewed(), name: "recall" })}
+            onclick={() => pane.run("recall")}
           >
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 16l1-4 8.5-8.5 3 3L8 15z" /></svg>
           </button>
@@ -26,7 +27,7 @@
           <button
             class="link"
             title="Interrupt the current turn and send the queued prompts (Alt+Enter)"
-            onclick={() => request("run_action", { agent: viewed(), name: "send_now" })}>Send now</button
+            onclick={() => pane.run("send_now")}>Send now</button
           >
         {/if}
       </div>

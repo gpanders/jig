@@ -1,21 +1,25 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { connectSidebar, narrow, sidebar } from "./sidebar/store.svelte.ts";
-  import Sidebar from "./sidebar/Sidebar.svelte";
-  import { openSession, showSidebar, start, view } from "./connection.ts";
-  import Footer from "./footer/Footer.svelte";
   import DirPicker from "./header/DirPicker.svelte";
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
   import Settings from "./header/Settings.svelte";
+  import { layout } from "./layout.svelte.ts";
+  import { Pane } from "./pane.svelte.ts";
+  import PaneView from "./PaneView.svelte";
+  import Sidebar from "./sidebar/Sidebar.svelte";
+  import { connectSidebar, narrow, rootId, sidebar } from "./sidebar/store.svelte.ts";
   import { app, startsOpen } from "./state.svelte.ts";
-  import Transcript from "./transcript/Transcript.svelte";
-  import * as transcript from "./transcript/model.svelte.ts";
+  import { connection, openSession, sessionInHash, showSidebar, start, view } from "./stream.ts";
 
   const dark = matchMedia("(prefers-color-scheme: dark)");
   let systemDark = $state(dark.matches);
 
   sidebar.open = startsOpen();
+
+  const first = new Pane(connection, sessionInHash() === "new" ? "" : sessionInHash());
+  layout.panes = [first];
+  layout.focused = first;
 
   connectSidebar({
     open: openSession,
@@ -26,7 +30,7 @@
       if (done) app.look.sidebarWidth = width;
       else document.body.style.setProperty("--sidebar-width", `${width}px`);
     },
-    fail: (text) => transcript.note("err", text),
+    fail: (text) => connection.note("err", text),
   });
 
   $effect(() => {
@@ -39,7 +43,11 @@
   });
 
   $effect(() => {
-    sidebar.cwd = app.session?.cwd ?? "";
+    sidebar.cwd = connection.session?.cwd ?? "";
+    sidebar.current = connection.session?.id ?? "";
+    const agent = layout.focused?.agent ?? "";
+    sidebar.viewing = agent && rootId(agent) !== connection.root ? agent : null;
+    sidebar.agents = [...connection.agents.values()];
   });
 
   onMount(() => {
@@ -62,8 +70,7 @@
   <Settings />
   <Palette />
   <DirPicker />
-  <Transcript />
-  <Footer />
+  {#each layout.panes as pane (pane.id)}<PaneView {pane} />{/each}
 </div>
 
 <style>

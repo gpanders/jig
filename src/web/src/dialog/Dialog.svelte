@@ -1,9 +1,12 @@
 <script lang="ts">
   import Block from "../Block.svelte";
-  import type { Choice, Dialog, Option, Question } from "../protocol.ts";
-  import { reply } from "./store.svelte.ts";
+  import { usePane } from "../context.ts";
+  import type { Answer, Choice, Dialog, Option, Question } from "../protocol.ts";
 
   let { dialog }: { dialog: Dialog } = $props();
+
+  const pane = usePane();
+  const reply = (id: number, answer: Answer) => pane.connection.request("dialog_reply", { id, answer });
 
   const isField = (question: Question) => question.options.length === 1 && question.options[0].input != null;
 

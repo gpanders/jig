@@ -1,14 +1,15 @@
 <script lang="ts">
-  import { request } from "../rpc.ts";
-  import { showSidebar, view } from "../connection.ts";
+  import { layout } from "../layout.svelte.ts";
   import { sidebar } from "../sidebar/store.svelte.ts";
-  import { app, viewed, viewedTitle } from "../state.svelte.ts";
+  import { app } from "../state.svelte.ts";
+  import { connection, showSidebar, view } from "../stream.ts";
 
-  const title = $derived(viewedTitle());
+  const agent = $derived(layout.focused?.agent ?? connection.root);
+  const title = $derived(connection.title(agent));
   let input = $state<HTMLInputElement>();
 
   $effect(() => {
-    const cwd = app.session?.cwd ?? "";
+    const cwd = connection.session?.cwd ?? "";
     const label = title || cwd.replace(/\/+$/, "").split("/").pop() || cwd;
     document.title = label ? `${label} · jig` : "jig";
   });
@@ -21,7 +22,7 @@
   });
 
   function rename() {
-    if (app.session) app.renaming = true;
+    if (connection.session) app.renaming = true;
   }
 
   function keydown(event: KeyboardEvent) {
@@ -32,7 +33,7 @@
       event.preventDefault();
       const next = input!.value.trim();
       app.renaming = false;
-      request("set_title", { agent: viewed(), title: next });
+      connection.request("set_title", { agent, title: next });
     }
   }
 </script>
@@ -51,8 +52,8 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
     </button>
   {/if}
-  {#if app.viewing}
-    <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{app.sessionTitle || "Untitled"}</button>
+  {#if agent !== connection.root}
+    <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{connection.title(connection.root) || "Untitled"}</button>
   {/if}
   {#if app.renaming}
     <input class="title-input" bind:this={input} placeholder="Session title (empty clears)" onkeydown={keydown} onblur={() => (app.renaming = false)} />
@@ -60,7 +61,7 @@
     <button
       class="title"
       class:untitled={!title}
-      title={app.session?.id ? `Rename session ${app.session.id}` : "Rename session"}
+      title={connection.session?.id ? `Rename session ${connection.session.id}` : "Rename session"}
       onclick={rename}>{title || "Untitled"}</button
     >
   {/if}

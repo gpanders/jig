@@ -1,12 +1,12 @@
 <script lang="ts">
   import Block from "../Block.svelte";
+  import { usePane } from "../context.ts";
   import type { Job } from "../protocol.ts";
-  import { request } from "../rpc.ts";
-  import { app } from "../state.svelte.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
-  import * as transcript from "../transcript/model.svelte.ts";
 
-  const running = $derived([...app.jobs.values()].filter((job) => !job.status));
+  const pane = usePane();
+  const connection = $derived(pane.connection);
+  const running = $derived([...connection.jobs.values()].filter((job) => !job.status));
   let expanded = $state(false);
   $effect(() => {
     if (running.length <= 1) expanded = false;
@@ -15,7 +15,7 @@
 
   // The transcript's calls are not reactive, so the check runs again on each tick.
   function openable(call: string, now: number) {
-    return now > 0 && transcript.hasTool(call);
+    return now > 0 && pane.feed.transcript.tools.has(call);
   }
 
   function short(id: string) {
@@ -28,7 +28,7 @@
   <div class="job">
     <span class="mark running">●</span>
     <span class="muted">#{short(job.id)}</span>
-    {#if app.session?.id && job.agent && job.agent !== app.session.id}
+    {#if connection.session?.id && job.agent && job.agent !== connection.session.id}
       <span class="muted">agent {short(job.agent)} ·</span>
     {/if}
     <span class="bold">{job.tool}</span>
@@ -41,9 +41,9 @@
     </span>
     <span class="elapsed">{formatElapsed(clock.now - job.started_ms)}</span>
     {#if openable(job.call, clock.now)}
-      <button onclick={() => transcript.showTool(job.call)}>Open</button>
+      <button onclick={() => pane.feed.transcript.showTool(job.call, pane.element ?? document)}>Open</button>
     {/if}
-    <button onclick={() => request("stop_job", { id: job.id })}>Stop</button>
+    <button onclick={() => connection.request("stop_job", { id: job.id })}>Stop</button>
   </div>
 {/snippet}
 

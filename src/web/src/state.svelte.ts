@@ -1,6 +1,5 @@
-import { SvelteMap } from "svelte/reactivity";
-import type { Agent, Available, Job, Level, Session, SessionChoice, Status, UsageReport } from "./protocol.ts";
-import { narrow, rootId } from "./sidebar/store.svelte.ts";
+import type { Level, SessionChoice } from "./protocol.ts";
+import { narrow } from "./sidebar/store.svelte.ts";
 
 export const token = new URLSearchParams(location.search).get("token") ?? "";
 
@@ -54,39 +53,8 @@ function loadLook(): Look {
   return look;
 }
 
-export interface Attachment {
-  id: number;
-  name: string;
-  previewUrl: string;
-  path: string;
-  error: string;
-  uploading: boolean;
-  done: Promise<void>;
-}
-
+/** The page's own state, the same for every pane. */
 export const app = $state({
-  session: null as Session | null,
-  /** The session that the page attaches to before the core confirms it. */
-  connecting: "",
-  sessionTitle: "",
-  agents: new SvelteMap<string, Agent>(),
-  /** The child agent in view, or null for the main agent. */
-  viewing: null as string | null,
-  /** The title of the agent in view, kept after the agent ends. */
-  viewingTitle: "",
-  models: [] as SessionChoice[],
-  selection: { model: "", level: null as Level | null },
-  usage: null as UsageReport | null,
-  status: null as Status | null,
-  running: false,
-  /** Replaces the status line, for states of the connection. */
-  line: { text: "connecting", kind: "" } as { text: string; kind: string } | null,
-  available: new SvelteMap<string, Available>(),
-  jobs: new SvelteMap<string, Job>(),
-  queued: [] as string[],
-  prompt: "",
-  attachments: [] as Attachment[],
-  restartPending: "",
   options: { ...defaults } as Options,
   look: loadLook(),
   settingsOpen: false,
@@ -110,27 +78,9 @@ export function readOptions(given: unknown): { options: Options; invalid: string
   return { options, invalid };
 }
 
-/** The ID of the agent in view. */
-export function viewed() {
-  return app.viewing ?? app.session?.id ?? app.connecting;
-}
-
-export function viewedAgent() {
-  return app.viewing ? app.agents.get(app.viewing) : undefined;
-}
-
-export function viewedTitle() {
-  if (!app.viewing) return app.sessionTitle;
-  const agent = viewedAgent();
-  return agent ? agent.title || agent.name : app.viewingTitle;
-}
-
-export function levels(): Level[] {
-  return app.models.find((choice) => choice.name === app.selection.model)?.levels ?? [];
-}
-
-export function isViewed(agent: string) {
-  return rootId(agent) === rootId(viewed());
+/** The thinking levels of the model `model`. */
+export function levels(models: SessionChoice[], model: string): Level[] {
+  return models.find((choice) => choice.name === model)?.levels ?? [];
 }
 
 export function startsOpen() {

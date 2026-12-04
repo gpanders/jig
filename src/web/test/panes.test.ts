@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Connection } from "../src/connection.svelte.ts";
+import { Pane } from "../src/pane.svelte.ts";
+
+function setup() {
+  const sent: { method: string; params: unknown }[] = [];
+  const panes: Pane[] = [];
+  const host = { panes: () => panes, focused: () => panes[0] };
+  const connection = new Connection((method: string, params?: unknown) => {
+    sent.push({ method, params });
+    return 0;
+  }, host);
+  connection.connecting = "s";
+  const open = (agent: string) => {
+    const pane = new Pane(connection, agent);
+    panes.push(pane);
+    return pane;
+  };
+  const attach = () => connection.attached({
+    session: { id: "s", model: "m", level: null, cwd: "/", models: [], vars: null },
+    options: {},
+    dialogs: [],
+    agents: [
+      { id: "s/0", parent: "", call: "", name: "main", title: "" },
+      { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "" },
+    ],
+    jobs: [],
+    usage: null,
+  });
+  return { connection, sent, panes, open, attach };
+}
+
+function texts(pane: Pane) {
+  return pane.feed.transcript.items.map((item) => ("text" in item ? item.text : item.kind));
+}
+
+test("two panes on two agents get their own transcripts", () => {
+  const { connection, open, attach } = setup();
+  const main = open("s");
+  const child = open("s/1");
+  attach();
+  connection.handle({ method: "user_message", params: { text: "to main", time: 1 }, agent: "s" });
+  connection.handle({ method: "user_message", params: { text: "to child", time: 2 }, agent: "s/1" });
+  connection.handle({ method: "queued_prompt", params: "queued", agent: "s/1" });
+  assert.deepEqual(texts(main), ["to main"]);
+  assert.deepEqual(texts(child), ["to child"]);
+  assert.deepEqual(main.feed.queued, []);
+  assert.deepEqual(child.feed.queued, ["queued"]);
+});
+
+test("the root's messages reach a pane on it under either of its ids", () => {
+  const { connection, open, attach } = setup();
+  const main = open("s");
+  attach();
+  connection.handle({ method: "user_message", params: { text: "hi", time: 1 }, agent: "s/0" });
+  assert.deepEqual(texts(main), ["hi"]);
+});
+
+test("a submit from a pane names its agent", async () => {
+  const { sent, open, attach } = setup();
+  open("s");
+  const child = open("s/1");
+  attach();
+  child.prompt = "hello";
+  await child.submit(false);
+  assert.deepEqual(sent.at(-1), { method: "submit", params: { agent: "s/1", text: "hello" } });
+  assert.equal(child.prompt, "");
+});
+
+test("panes on one agent share one subscription", () => {
+  const { sent, open, attach } = setup();
+  open("s");
+  const first = open("s/1");
+  const second = open("s/1");
+  attach();
+  const calls = (method: string) => sent.filter((call) => call.method === method && call.params === "s/1").length;
+  assert.equal(calls("subscribe"), 1);
+  assert.equal(first.feed, second.feed);
+  first.close();
+  assert.equal(calls("unsubscribe"), 0);
+  second.close();
+  assert.equal(calls("unsubscribe"), 1);
+});
+
+test("showing an agent in a pane moves the pane's subscription", () => {
+  const { sent, open, attach } = setup();
+  const pane = open("s");
+  attach();
+  pane.show("s/1");
+  assert.equal(pane.agent, "s/1");
+  assert.deepEqual(sent.slice(-3).map((call) => [call.method, call.params]), [
+    ["unsubscribe", "s"],
+    ["subscribe", "s/1"],
+    ["replay", { agent: "s/1", limit: 120 }],
+  ]);
+});

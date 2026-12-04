@@ -38,4 +38,5 @@ depends = ["test", "lint"]
 run = "bs build && zig-out/bin/jig web"
 
 [tasks.test-web]
-run = "bs build test -Dtest-filter=web:"
+depends = ["web-deps"]
+run = ["bs build test -Dtest-filter=web:", "pnpm --dir src/web run test"]

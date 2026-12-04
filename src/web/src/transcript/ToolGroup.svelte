@@ -1,5 +1,6 @@
 <script lang="ts">
   import Block from "../Block.svelte";
+  import { usePane } from "../context.ts";
   import { app } from "../state.svelte.ts";
   import { ticker } from "../time.svelte.ts";
   import { stateOf } from "./model.svelte.ts";
@@ -13,7 +14,8 @@
 
   let { group }: { group: Group } = $props();
 
-  const states = $derived(group.calls.map(stateOf));
+  const pane = usePane();
+  const states = $derived(group.calls.map((tool) => stateOf(pane.connection.jobs, tool)));
   const running = $derived(states.includes("running"));
   const failed = $derived(states.filter((state) => state === "failed").length);
   const clock = ticker(() => running, 100);

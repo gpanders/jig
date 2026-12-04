@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { reloadAll } from "../connection.ts";
+  import { reloadAll } from "../stream.ts";
   import { app, choices, lookChoices } from "../state.svelte.ts";
   import Segmented from "./Segmented.svelte";
 

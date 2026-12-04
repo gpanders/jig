@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { usePane } from "../context.ts";
   import Dialog from "./Dialog.svelte";
-  import { dialogs } from "./store.svelte.ts";
+
+  const pane = usePane();
 </script>
 
-{#each dialogs as dialog (dialog.id)}
+{#each pane.connection.dialogs as dialog (dialog.id)}
   <Dialog {dialog} />
 {/each}

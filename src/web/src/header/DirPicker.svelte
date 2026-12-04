@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { openSession } from "../connection.ts";
+  import { openSession } from "../stream.ts";
   import { listDirs, projectLabels, sessionProject, sidebar } from "../sidebar/store.svelte.ts";
   import { app } from "../state.svelte.ts";
 

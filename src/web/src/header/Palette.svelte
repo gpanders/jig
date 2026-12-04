@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { openSession, reloadAll, showSidebar, view } from "../connection.ts";
-  import { request } from "../rpc.ts";
+  import { layout } from "../layout.svelte.ts";
   import {
     archiveSession,
     projectLabels,
@@ -15,8 +14,8 @@
     toggleSortReverse,
     unarchiveSession,
   } from "../sidebar/store.svelte.ts";
-  import { app, levels, viewed } from "../state.svelte.ts";
-  import { transcript } from "../transcript/model.svelte.ts";
+  import { app, levels } from "../state.svelte.ts";
+  import { connection, openSession, reloadAll, showSidebar, view } from "../stream.ts";
 
   interface Command {
     label: string;
@@ -62,21 +61,24 @@
     const add = (label: string, run: () => void, hint = "") => result.push({ label, run, hint });
     const pick = (label: string, placeholder: string, list: () => Command[]) =>
       result.push({ label: `${label}…`, placeholder, list });
-    for (const action of app.available.values()) {
-      add(action.label, () => request("run_action", { agent: viewed(), name: action.name }), action.description);
-    }
+    const pane = layout.focused;
+    if (!pane) return result;
+    const { feed, agent } = pane;
+    const request = connection.request;
+    const choices = levels(connection.models, feed.selection.model);
+    for (const action of feed.available.values()) add(action.label, () => pane.run(action.name), action.description);
     add("New session", () => openSession("new"));
     add("New session in directory…", () => (app.dirPickerOpen = true));
-    if (app.session) {
-      const sid = app.session.id;
+    if (connection.session) {
+      const sid = connection.session.id;
       add("Rename session", () => (app.renaming = true));
       if (sidebar.pinnedSessions.has(sid)) add("Unpin session", () => togglePinSession(sid));
       else add("Pin session", () => togglePinSession(sid));
       if (sidebar.archived.has(sid)) add("Unarchive session", () => unarchiveSession(sid));
       else add("Archive session", () => archiveSession(sid));
     }
-    if (app.viewing) add("Show the main agent", () => view(null));
-    const others = sidebar.list.filter((entry) => entry.id !== app.session?.id);
+    if (agent !== connection.root) add("Show the main agent", () => view(null));
+    const others = sidebar.list.filter((entry) => entry.id !== connection.session?.id);
     if (others.length > 0) {
       const labels = projectLabels(others.map(sessionProject));
       pick("Open session", "Open a session", () => others.map((entry) => {
@@ -89,18 +91,18 @@
         };
       }));
     }
-    if (app.models.length > 1) {
-      pick("Switch model", "Choose a model", () => app.models.map((choice) => ({
+    if (connection.models.length > 1) {
+      pick("Switch model", "Choose a model", () => connection.models.map((choice) => ({
         label: choice.name,
-        hint: choice.name === app.selection.model ? "current" : "",
-        run: () => request("set_model", { agent: viewed(), model: choice.name }),
+        hint: choice.name === feed.selection.model ? "current" : "",
+        run: () => request("set_model", { agent, model: choice.name }),
       })));
     }
-    if (levels().length > 1) {
-      pick("Thinking level", "Choose a thinking level", () => levels().map((level) => ({
+    if (choices.length > 1) {
+      pick("Thinking level", "Choose a thinking level", () => choices.map((level) => ({
         label: level,
-        hint: level === app.selection.level ? "current" : "",
-        run: () => request("set_thinking", { agent: viewed(), level }),
+        hint: level === feed.selection.level ? "current" : "",
+        run: () => request("set_thinking", { agent, level }),
       })));
     }
     add(sidebar.open ? "Hide sessions" : "Show sessions", () => showSidebar(!sidebar.open));
@@ -116,7 +118,7 @@
       });
     }
     add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => (app.options.timestamps = !app.options.timestamps));
-    add("Jump to bottom", () => (transcript.pinned = true));
+    add("Jump to bottom", () => (pane.pinned = true));
     add("Settings", () => (app.settingsOpen = true));
     add("Reload", () => reloadAll());
     return result;

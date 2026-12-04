@@ -1,8 +1,7 @@
 import { tick, untrack } from "svelte";
 import type { Available, Block, Compaction, Job, Notifications, Part } from "../protocol.ts";
-import { request } from "../rpc.ts";
 import type { Notification } from "../rpc.ts";
-import { app, viewed } from "../state.svelte.ts";
+import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
 
 type Call = Notifications["tool_call"];
@@ -97,29 +96,8 @@ interface Chunk {
   latest: number;
 }
 
-export const transcript = $state({
-  items: [] as Item[],
-  /** Whether the view follows the end of the transcript. */
-  pinned: true,
-  /** Whether output arrived below the view since the user scrolled up. */
-  unseen: false,
-  /** Whether a replay is in progress. Its messages build when it ends. */
-  replaying: false,
-  /** Older chunks that wait to be built, or -1 when there are none and none to fetch. */
-  older: -1,
-  /** Increments on each older-history state change so the edge observer re-checks. */
-  olderTick: 0,
-});
-
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const tools = new Map<string, Tool>();
-
-let prepending = false;
-let buffer: Built[] | null = null;
-let older: Chunk[] = [];
-let cursor: number | null = null;
-let fetching = false;
 
 // Text and output update once a frame, however many deltas arrive.
 const dirty = new Set<Text | Tool>();
@@ -143,7 +121,12 @@ class Builder {
   run: { calls: Tool[]; group: Group | null } | null = null;
   replyTime = 0;
 
-  constructor(readonly items: Item[], public latest: number, public streaming: boolean) {}
+  constructor(
+    readonly owner: Transcript,
+    readonly items: Item[],
+    public latest: number,
+    public streaming: boolean,
+  ) {}
 
   handle(message: Built) {
     switch (message.method) {
@@ -186,7 +169,7 @@ class Builder {
 
   // A notice that arrives while a reply streams waits below it.
   aside(item: Item) {
-    if (this.streaming && app.running && this.open) {
+    if (this.streaming && this.owner.host.running() && this.open) {
       this.held.push(item);
       return;
     }
@@ -231,8 +214,8 @@ class Builder {
 
   call(call: Call) {
     const tool = new Tool(call);
-    tools.set(call.id, tool);
-    const parent = call.parent ? tools.get(call.parent) : undefined;
+    this.owner.tools.set(call.id, tool);
+    const parent = call.parent ? this.owner.tools.get(call.parent) : undefined;
     if (parent) {
       parent.children.push(tool);
       return;
@@ -259,7 +242,7 @@ class Builder {
   }
 
   start(start: Notifications["tool_start"]) {
-    const tool = tools.get(start.call_id);
+    const tool = this.owner.tools.get(start.call_id);
     if (!tool) return;
     tool.state = "running";
     tool.time = start.started_ms;
@@ -269,7 +252,7 @@ class Builder {
   }
 
   output(call: string, text: string) {
-    const tool = tools.get(call);
+    const tool = this.owner.tools.get(call);
     if (!tool) return;
     tool.raw += text;
     if (this.streaming) schedule(tool);
@@ -277,14 +260,14 @@ class Builder {
   }
 
   progress(update: Notifications["tool_progress"]) {
-    const tool = tools.get(update.call_id);
+    const tool = this.owner.tools.get(update.call_id);
     if (!tool) return;
     tool.progress = update.text;
     tool.progressDisplay = update.display.text ? update.display : null;
   }
 
   result(result: Notifications["tool_result"]) {
-    const tool = tools.get(result.call_id);
+    const tool = this.owner.tools.get(result.call_id);
     if (!tool) return;
     tool.time ||= result.time;
     tool.elapsedMs = result.elapsed_ms;
@@ -298,100 +281,18 @@ class Builder {
   }
 }
 
-let main = new Builder(transcript.items, 0, true);
-
-// A change of the options opens or closes every call and thought.
-$effect.root(() => {
-  $effect(() => {
-    const expanded = app.options.tools === "expanded";
-    const grouped = app.options.tools === "coalesced";
-    const open = (calls: Tool[]) => {
-      for (const tool of calls) {
-        tool.open = expanded;
-        open(tool.children);
-      }
-    };
-    untrack(() => {
-      for (const item of transcript.items) {
-        if (item.kind === "tool") open([item]);
-        else if (item.kind === "group") {
-          item.open = !grouped;
-          open(item.calls);
-        }
-      }
-    });
-  });
-  $effect(() => {
-    const expanded = app.options.thinking === "expanded";
-    untrack(() => {
-      for (const item of transcript.items) if (item.kind === "thinking") item.open = expanded;
-    });
-  });
-});
-
 export function accepts(message: Notification): message is TranscriptMessage {
   return METHODS.has(message.method) || message.method === "replay_start" || message.method === "replay_end";
 }
 
-export function handle(message: TranscriptMessage) {
-  if (message.method === "replay_start") return replayStart(message.params.prepend);
-  if (message.method === "replay_end") return replayEnd(message.params.cursor);
-  if (buffer) buffer.push(message);
-  else main.handle(message);
-}
-
-export function clear() {
-  flush();
-  tools.clear();
-  transcript.items = [];
-  transcript.pinned = true;
-  transcript.unseen = false;
-  transcript.replaying = false;
-  main = new Builder(transcript.items, 0, true);
-  prepending = false;
-  buffer = null;
-  older = [];
-  cursor = null;
-  fetching = false;
-  countOlder();
-}
-
-export function note(level: string, text: string) {
-  main.aside(new Notice(level, text));
-}
-
-/** Ends the text in progress, since the run that streamed it ended. */
-export function endRun() {
-  flush();
-  main.open = null;
-  main.release();
-}
-
-export function prompt(text: string, time: number) {
-  main.user(text, time);
-}
-
-export function hasTool(id: string) {
-  return tools.has(id);
-}
-
-export async function showTool(id: string) {
-  const tool = tools.get(id);
-  if (!tool) return;
-  if (tool.group) tool.group.open = true;
-  tool.open = true;
-  await tick();
-  document.querySelector(`[data-call="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
-}
-
 /** The job that runs the call `id` in the background, if any. */
-export function jobOf(id: string): Job | undefined {
-  for (const job of app.jobs.values()) if (job.call === id) return job;
+export function jobOf(jobs: Map<string, Job>, id: string): Job | undefined {
+  for (const job of jobs.values()) if (job.call === id) return job;
 }
 
 /** A call's state, counting the job that it moved to the background. */
-export function stateOf(tool: Tool): Tool["state"] {
-  const job = jobOf(tool.call.id);
+export function stateOf(jobs: Map<string, Job>, tool: Tool): Tool["state"] {
+  const job = jobOf(jobs, tool.call.id);
   if (!job) return tool.state;
   if (!job.status) return "running";
   return jobFailed(job) ? "failed" : "done";
@@ -401,72 +302,183 @@ export function jobFailed(job: Job) {
   return job.status === "failed" || job.status === "signal" || (job.status === "exited" && (job.code ?? 0) !== 0);
 }
 
-/**
- * Builds the next batch of older chunks above the transcript, or fetches
- * the next page. Returns whether the transcript grew.
- */
-export function buildOlder(): boolean {
-  if (older.length === 0) {
-    if (cursor !== null && !fetching) {
-      fetching = true;
-      request("replay", { agent: viewed(), before: cursor, limit: REPLAY_PAGE }, (_, error) => {
-        if (error) fetching = false;
+export interface TranscriptHost {
+  /** Whether the agent runs. */
+  running(): boolean;
+  /** Requests the page of the replay before `cursor`. `failed` runs when the request fails. */
+  fetch(cursor: number, failed: () => void): void;
+}
+
+/** The transcript of one agent, built from its messages. */
+export class Transcript {
+  items = $state<Item[]>([]);
+  /** Whether a replay is in progress. Its messages build when it ends. */
+  replaying = $state(false);
+  /** Older chunks that wait to be built, or -1 when there are none and none to fetch. */
+  older = $state(-1);
+  /** Increments on each change of the older history, so that the edge observer checks again. */
+  olderTick = $state(0);
+  /** Counts the times the transcript started again, after which a view goes to its end. */
+  resets = $state(0);
+  readonly tools = new Map<string, Tool>();
+
+  #main: Builder;
+  #prepending = false;
+  #buffer: Built[] | null = null;
+  #chunks: Chunk[] = [];
+  #cursor: number | null = null;
+  #fetching = false;
+  #stop: () => void;
+
+  constructor(readonly host: TranscriptHost) {
+    this.#main = new Builder(this, this.items, 0, true);
+    // A change of the options opens or closes every call and thought.
+    this.#stop = $effect.root(() => {
+      $effect(() => {
+        const expanded = app.options.tools === "expanded";
+        const grouped = app.options.tools === "coalesced";
+        const open = (calls: Tool[]) => {
+          for (const tool of calls) {
+            tool.open = expanded;
+            open(tool.children);
+          }
+        };
+        untrack(() => {
+          for (const item of this.items) {
+            if (item.kind === "tool") open([item]);
+            else if (item.kind === "group") {
+              item.open = !grouped;
+              open(item.calls);
+            }
+          }
+        });
       });
+      $effect(() => {
+        const expanded = app.options.thinking === "expanded";
+        untrack(() => {
+          for (const item of this.items) if (item.kind === "thinking") item.open = expanded;
+        });
+      });
+    });
+  }
+
+  dispose() {
+    this.#stop();
+  }
+
+  handle(message: TranscriptMessage) {
+    if (message.method === "replay_start") return this.#replayStart(message.params.prepend);
+    if (message.method === "replay_end") return this.#replayEnd(message.params.cursor);
+    if (this.#buffer) this.#buffer.push(message);
+    else this.#main.handle(message);
+  }
+
+  clear() {
+    flush();
+    this.tools.clear();
+    this.items = [];
+    this.replaying = false;
+    this.resets += 1;
+    this.#main = new Builder(this, this.items, 0, true);
+    this.#prepending = false;
+    this.#buffer = null;
+    this.#chunks = [];
+    this.#cursor = null;
+    this.#fetching = false;
+    this.#countOlder();
+  }
+
+  note(level: string, text: string) {
+    this.#main.aside(new Notice(level, text));
+  }
+
+  /** Ends the text in progress, since the run that streamed it ended. */
+  endRun() {
+    flush();
+    this.#main.open = null;
+    this.#main.release();
+  }
+
+  prompt(text: string, time: number) {
+    this.#main.user(text, time);
+  }
+
+  /** Opens the call `id` and scrolls it into view within `root`. */
+  async showTool(id: string, root: ParentNode = document) {
+    const tool = this.tools.get(id);
+    if (!tool) return;
+    if (tool.group) tool.group.open = true;
+    tool.open = true;
+    await tick();
+    root.querySelector(`[data-call="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+
+  /**
+   * Builds the next batch of older chunks above the transcript, or fetches
+   * the next page. Returns whether the transcript grew.
+   */
+  buildOlder(): boolean {
+    if (this.#chunks.length === 0) {
+      if (this.#cursor !== null && !this.#fetching) {
+        this.#fetching = true;
+        this.host.fetch(this.#cursor, () => (this.#fetching = false));
+      }
+      return false;
     }
-    return false;
+    const built: Item[] = [];
+    for (let count = 0; this.#chunks.length > 0 && (built.length === 0 || count < REPLAY_PAGE);) {
+      const chunk = this.#chunks.pop()!;
+      const items: Item[] = [];
+      const builder = new Builder(this, items, chunk.latest, false);
+      for (const message of chunk.messages) builder.handle(message);
+      built.unshift(...items);
+      count += chunk.messages.length;
+    }
+    this.items.unshift(...built);
+    this.#countOlder();
+    return true;
   }
-  const built: Item[] = [];
-  for (let count = 0; older.length > 0 && (built.length === 0 || count < REPLAY_PAGE);) {
-    const chunk = older.pop()!;
-    const items: Item[] = [];
-    const builder = new Builder(items, chunk.latest, false);
-    for (const message of chunk.messages) builder.handle(message);
-    built.unshift(...items);
-    count += chunk.messages.length;
-  }
-  transcript.items.unshift(...built);
-  countOlder();
-  return true;
-}
 
-function countOlder() {
-  transcript.older = older.length > 0 || cursor !== null ? older.length : -1;
-  transcript.olderTick += 1;
-}
-
-function replayStart(prepend: boolean) {
-  if (!prepend) {
-    const notices = transcript.items.concat(main.held).filter((item) => item.kind === "notice");
-    clear();
-    main.held = notices;
-    transcript.replaying = true;
+  #countOlder() {
+    this.older = this.#chunks.length > 0 || this.#cursor !== null ? this.#chunks.length : -1;
+    this.olderTick += 1;
   }
-  prepending = prepend;
-  buffer = [];
-}
 
-function replayEnd(next: number | null) {
-  const chunks = chunkReplay(buffer ?? []);
-  buffer = null;
-  cursor = next;
-  if (prepending) {
-    prepending = false;
-    fetching = false;
-    older = chunks.concat(older);
-    countOlder();
-    return;
+  #replayStart(prepend: boolean) {
+    if (!prepend) {
+      const notices = this.items.concat(this.#main.held).filter((item) => item.kind === "notice");
+      this.clear();
+      this.#main.held = notices;
+      this.replaying = true;
+    }
+    this.#prepending = prepend;
+    this.#buffer = [];
   }
-  let first = chunks.length;
-  for (let count = 0; first > 0 && count < REPLAY_TAIL;) count += chunks[--first].messages.length;
-  older = chunks.slice(0, first);
-  if (first < chunks.length) main.latest = chunks[first].latest;
-  main.streaming = false;
-  for (const chunk of chunks.slice(first)) for (const message of chunk.messages) main.handle(message);
-  main.streaming = true;
-  transcript.replaying = false;
-  main.release();
-  transcript.pinned = true;
-  countOlder();
+
+  #replayEnd(next: number | null) {
+    const chunks = chunkReplay(this.#buffer ?? []);
+    this.#buffer = null;
+    this.#cursor = next;
+    if (this.#prepending) {
+      this.#prepending = false;
+      this.#fetching = false;
+      this.#chunks = chunks.concat(this.#chunks);
+      this.#countOlder();
+      return;
+    }
+    let first = chunks.length;
+    for (let count = 0; first > 0 && count < REPLAY_TAIL;) count += chunks[--first].messages.length;
+    this.#chunks = chunks.slice(0, first);
+    const main = this.#main;
+    if (first < chunks.length) main.latest = chunks[first].latest;
+    main.streaming = false;
+    for (const chunk of chunks.slice(first)) for (const message of chunk.messages) main.handle(message);
+    main.streaming = true;
+    this.replaying = false;
+    main.release();
+    this.resets += 1;
+    this.#countOlder();
+  }
 }
 
 // Splits the messages where the builder's state starts again: at a prompt,

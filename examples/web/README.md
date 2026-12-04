@@ -36,7 +36,9 @@ The web UI is a Svelte and TypeScript app in `src/web`. The build installs the p
 
 - `mise run web-dev` serves the UI at `http://localhost:5173` and reloads it on every change. It sends the other requests to `jig web` on port `7419`. Set `JIG_WEB` to use another address. Open the page with the token of `jig web`: `http://localhost:5173/?token=TOKEN`.
 - `mise run lint` type-checks the UI.
-- `src/web/src/transcript/model.svelte.ts` turns transcript messages into reactive items. Svelte components show them. A replay shows the latest messages first. Older items build when you scroll up.
+- `src/web/src/connection.svelte.ts` holds the state of a session's core: the attach result, models, agent index, jobs, usage and dialogs. It keeps one subscription and one feed for each agent that a pane shows, and sends each message to the feed of the agent that the message names.
+- `src/web/src/pane.svelte.ts` holds a pane: the agent that it shows, its scroll, its prompt and its images. Components get their pane from `usePane()` in `src/web/src/context.ts`.
+- `src/web/src/transcript/model.svelte.ts` turns an agent's transcript messages into reactive items. Svelte components show them. A replay shows the latest messages first. Older items build when you scroll up.
 - `src/web/src/protocol.ts` holds the protocol's TypeScript types. A test generates them from the Zig types. Run `mise run web-types` after a change to the protocol.
 
 ## Vendored libraries
@@ -52,3 +54,5 @@ Markdown and syntax highlighting use local copies in `src/web/public/vendor/` em
 ```sh
 mise run test-web
 ```
+
+The tests in `src/web/test` run with Node.js. They load the UI's modules directly, and drive the built UI in headless Chromium against `jig web` with the fake model. Set `CHROMIUM` to the browser's executable when it is not at `/Applications/Chromium.app`. Without Chromium, the browser tests are skipped.

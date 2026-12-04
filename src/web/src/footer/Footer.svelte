@@ -3,20 +3,25 @@
   import Composer from "./Composer.svelte";
   import Jobs from "./Jobs.svelte";
   import Queue from "./Queue.svelte";
-  import { reloadAll } from "../connection.ts";
-  import { app } from "../state.svelte.ts";
+  import { usePane } from "../context.ts";
+  import { layout } from "../layout.svelte.ts";
+  import { reloadAll } from "../stream.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
+
+  const pane = usePane();
+  const feed = $derived(pane.feed);
+  const connection = $derived(pane.connection);
 
   let runSince = $state(0);
 
   $effect.pre(() => {
-    if (app.running) runSince = Date.now();
+    if (feed.running) runSince = Date.now();
   });
 
-  const retry = $derived(app.status?.retry ?? null);
+  const retry = $derived(feed.status?.retry ?? null);
   const waiting = $derived(retry?.next_attempt_ms != null);
   const retryClock = ticker(() => waiting, 250);
-  const runClock = ticker(() => app.running && !app.status?.blocked && !app.status?.activity);
+  const runClock = ticker(() => feed.running && !feed.status?.blocked && !feed.status?.activity);
 
   const retryText = $derived.by(() => {
     if (!retry) return "";
@@ -29,27 +34,27 @@
   });
 
   const line = $derived.by(() => {
-    if (app.line) return app.line;
-    const status = app.status;
+    if (connection.line) return connection.line;
+    const status = feed.status;
     if (status?.blocked) return { text: `Waiting: ${status.blocked}`, kind: "blocked" };
     if (status?.activity) {
       const { text, progress } = status.activity;
       return { text: progress == null ? text : `${text} ${progress}%`, kind: "working" };
     }
-    if (app.running) return { text: `Working · ${formatElapsed(runClock.now - runSince)}`, kind: "working" };
+    if (feed.running) return { text: `Working · ${formatElapsed(runClock.now - runSince)}`, kind: "working" };
     return { text: "Ready", kind: "" };
   });
 </script>
 
 <footer>
-  <div class="dialogs"><Dialogs /></div>
+  {#if layout.focused === pane}<div class="dialogs"><Dialogs /></div>{/if}
   <Jobs />
-  {#if app.restartPending}
+  {#if connection.restartPending}
     <div class="restart">
-      {#if app.restartPending === "forcing restart"}
+      {#if connection.restartPending === "forcing restart"}
         <span>Restarting now…</span>
       {:else}
-        <span>Pending restart ({app.restartPending})</span>
+        <span>Pending restart ({connection.restartPending})</span>
         <button type="button" onclick={() => reloadAll(true)}>Restart now</button>
       {/if}
     </div>

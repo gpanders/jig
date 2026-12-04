@@ -1,0 +1,166 @@
+// Drives the built web UI in headless Chromium against `jig web` with the
+// fake model. Set JIG to the jig executable and CHROMIUM to the browser's
+// executable when they are not at their default paths.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { after, before, test } from "node:test";
+
+const jig = resolve(process.env.JIG ?? new URL("../../../zig-out/bin/jig", import.meta.url).pathname);
+const chromium = process.env.CHROMIUM ?? "/Applications/Chromium.app/Contents/MacOS/Chromium";
+const skip = !existsSync(jig) ? `no jig at ${jig}` : !existsSync(chromium) ? `no Chromium at ${chromium}` : false;
+
+class Devtools {
+  constructor(url) {
+    this.socket = new WebSocket(url);
+    this.nextId = 1;
+    this.calls = new Map();
+    this.socket.onmessage = (event) => {
+      const message = JSON.parse(event.data);
+      const call = this.calls.get(message.id);
+      if (!call) return;
+      this.calls.delete(message.id);
+      if (message.error) call.reject(new Error(message.error.message));
+      else call.resolve(message.result);
+    };
+  }
+
+  open() {
+    return new Promise((resolve, reject) => {
+      this.socket.onopen = resolve;
+      this.socket.onerror = reject;
+    });
+  }
+
+  send(method, params = {}, sessionId) {
+    const id = this.nextId++;
+    this.socket.send(JSON.stringify({ id, method, params, sessionId }));
+    return new Promise((resolve, reject) => this.calls.set(id, { resolve, reject }));
+  }
+}
+
+function lineFrom(stream, pattern) {
+  return new Promise((resolve, reject) => {
+    let text = "";
+    stream.on("data", (chunk) => {
+      text += chunk;
+      const match = text.match(pattern);
+      if (match) resolve(match[1]);
+    });
+    stream.on("end", () => reject(new Error(`no line matched ${pattern}: ${text}`)));
+  });
+}
+
+// Helpers that run in the page. Panes are numbered in page order.
+const helpers = `
+  window.paneAt = (index) => document.querySelectorAll(".pane")[index];
+  window.paneText = (index) => paneAt(index)?.querySelector(".list")?.innerText ?? "";
+  window.send = (index, text) => {
+    const box = paneAt(index).querySelector("textarea");
+    box.value = text;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  };
+  window.press = (index, label) => {
+    const button = [...paneAt(index).querySelectorAll("button")].find((button) => button.title === label);
+    button.click();
+  };
+`;
+
+let root;
+let web;
+let browser;
+let devtools;
+let session;
+let page;
+
+async function evaluate(expression) {
+  const { result, exceptionDetails } = await devtools.send("Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  }, session);
+  if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+  return result.value;
+}
+
+async function until(expression, timeout = 15000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const value = await evaluate(expression);
+    if (value) return value;
+    if (Date.now() > deadline) {
+      const shown = await evaluate(`location.href + "\\n" + document.body.innerText`);
+      throw new Error(`timed out waiting for ${expression}\n${shown}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+async function load() {
+  await devtools.send("Page.navigate", { url: "about:blank" }, session);
+  await devtools.send("Page.navigate", { url: `${page}#new` }, session);
+  await until(`typeof paneAt === "function" && paneAt(0)?.querySelector("textarea") && document.body.innerText.includes("Ready")`);
+}
+
+before(async () => {
+  if (skip) return;
+  // macOS limits a socket's path to 104 bytes, which its temporary directory nearly fills.
+  root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "jw-"));
+  const env = {
+    ...process.env,
+    HOME: root,
+    TMPDIR: root,
+    XDG_RUNTIME_DIR: root,
+    XDG_STATE_HOME: join(root, "state"),
+    XDG_CONFIG_HOME: join(root, "config"),
+  };
+  web = spawn(jig, ["web", "--port", "0", "--token-file", join(root, "token"), "--", "--no-init", "--model", "fake"], {
+    cwd: root,
+    env,
+    detached: true,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  browser = spawn(chromium, [
+    "--headless=new",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${join(root, "chromium")}`,
+    "--window-size=1400,1000",
+    "--no-first-run",
+    "about:blank",
+  ], { detached: true, stdio: ["ignore", "ignore", "pipe"] });
+  page = await lineFrom(web.stdout, /(http:\/\/127\.0\.0\.1:\d+\/\?token=\S+)/);
+  devtools = new Devtools(await lineFrom(browser.stderr, /DevTools listening on (ws:\S+)/));
+  await devtools.open();
+  const { targetId } = await devtools.send("Target.createTarget", { url: "about:blank" });
+  ({ sessionId: session } = await devtools.send("Target.attachToTarget", { targetId, flatten: true }));
+  await devtools.send("Page.enable", {}, session);
+  await devtools.send("Page.addScriptToEvaluateOnNewDocument", { source: helpers }, session);
+});
+
+after(() => {
+  devtools?.socket.close();
+  for (const child of [browser, web]) {
+    try {
+      if (child) process.kill(-child.pid, "SIGKILL");
+    } catch {}
+  }
+  if (root) rmSync(root, { recursive: true, force: true });
+});
+
+test("a prompt goes to the pane's agent", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "ping")`);
+  await until(`paneText(0).includes("pong")`);
+});
+
+test("a child agent picked in the sidebar shows in the focused pane", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector(".session.agent")`);
+  await evaluate(`document.querySelector(".session.agent").click()`);
+  await until(`paneText(0).includes("slow")`);
+  assert.ok(!(await evaluate(`paneText(0).includes("starting a child agent")`)));
+});

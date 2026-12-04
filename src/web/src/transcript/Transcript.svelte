@@ -1,7 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { usePane } from "../context.ts";
   import Item from "./Item.svelte";
-  import { buildOlder, transcript } from "./model.svelte.ts";
+
+  const pane = usePane();
+  const transcript = $derived(pane.feed.transcript);
 
   // How far above the view older history builds, in pixels.
   const OLDER_MARGIN_PX = 1500;
@@ -19,32 +22,39 @@
   function measure() {
     lastBelow = below();
     atEnd = lastBelow < 40;
-    if (atEnd) transcript.unseen = false;
+    if (atEnd) pane.unseen = false;
   }
 
   // Scrolling up unpins the view, and reaching the end pins it again.
   function scrolled() {
     const top = view.scrollTop;
     measure();
-    if (atEnd) transcript.pinned = true;
-    else if (top < lastTop) transcript.pinned = false;
+    if (atEnd) pane.pinned = true;
+    else if (top < lastTop) pane.pinned = false;
     lastTop = top;
   }
 
   // The list grows as output streams, and the view shrinks as the footer
   // grows. Either way a pinned view keeps the end in sight.
   function resized() {
-    if (transcript.pinned) {
+    if (pane.pinned) {
       view.scrollTop = view.scrollHeight;
       lastTop = view.scrollTop;
     } else if (below() > lastBelow) {
-      transcript.unseen = true;
+      pane.unseen = true;
     }
     measure();
   }
 
+  // A transcript that starts again shows its end.
+  $effect.pre(() => {
+    void transcript.resets;
+    pane.pinned = true;
+    pane.unseen = false;
+  });
+
   $effect(() => {
-    if (transcript.pinned) {
+    if (pane.pinned) {
       view.scrollTop = view.scrollHeight;
       lastTop = view.scrollTop;
     }
@@ -54,7 +64,7 @@
     if (building) return;
     building = true;
     const height = view.scrollHeight;
-    if (buildOlder()) {
+    if (transcript.buildOlder()) {
       await tick();
       view.scrollTop += view.scrollHeight - height;
       lastTop = view.scrollTop;
@@ -99,8 +109,8 @@
     </div>
   </main>
   {#if !atEnd}
-    <button class="jump" class:unseen={transcript.unseen} onclick={() => (transcript.pinned = true)}>
-      {transcript.unseen ? "↓ New output" : "↓ Jump to bottom"}
+    <button class="jump" class:unseen={pane.unseen} onclick={() => (pane.pinned = true)}>
+      {pane.unseen ? "↓ New output" : "↓ Jump to bottom"}
     </button>
   {/if}
 </div>
