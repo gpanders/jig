@@ -14,7 +14,6 @@ const models = @import("models.zig");
 const provider = @import("provider.zig");
 const trace = @import("trace.zig");
 const tripwire = @import("tripwire.zig");
-const tools = @import("tools.zig");
 const Message = provider.Message;
 
 const Allocator = std.mem.Allocator;
@@ -161,7 +160,7 @@ pub const ToolResult = struct {
     is_error: bool,
     /// Result text sent to the model.
     text: []const u8,
-    images: []const tools.Image = &.{},
+    images: []const content.Image = &.{},
     /// Result content rendered in the UI.
     summary: content.Block = .{},
     body: content.Body = &.{},
@@ -764,7 +763,7 @@ const HistoryToolResult = struct {
     call_id: []const u8,
     is_error: bool = false,
     text: []const u8,
-    images: []const tools.Image = &.{},
+    images: []const content.Image = &.{},
 
     fn toToolResult(self: HistoryToolResult) ToolResult {
         return .{
@@ -1915,7 +1914,7 @@ pub fn toolResult(
     call_id: []const u8,
     is_error: bool,
     text: []const u8,
-    images: []const tools.Image,
+    images: []const content.Image,
     summary: content.Block,
     body: content.Body,
     time: i64,

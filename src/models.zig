@@ -1,7 +1,29 @@
 //! The models built into jig, as plain data.
 
 const std = @import("std");
-const Usage = @import("provider.zig").Usage;
+
+/// The tokens one reply was billed for, or the sum over several replies.
+pub const Usage = struct {
+    /// Prompt tokens that were not read from a cache.
+    input: u64 = 0,
+    /// Includes reasoning tokens.
+    output: u64 = 0,
+    /// Prompt tokens read from a cache.
+    cache_read: u64 = 0,
+    /// Prompt tokens written to a cache.
+    cache_write: u64 = 0,
+
+    pub fn total(self: Usage) u64 {
+        return self.input + self.output + self.cache_read + self.cache_write;
+    }
+
+    pub fn add(self: *Usage, other: Usage) void {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
+};
 
 /// How much the model reasons before it answers.
 pub const Level = enum { off, low, medium, high, max };

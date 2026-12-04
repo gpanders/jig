@@ -1,8 +1,50 @@
 const std = @import("std");
 const models = @import("models.zig");
-const tools = @import("tools.zig");
+const content = @import("ui/content.zig");
 const compaction = @import("compaction.zig");
 const Latch = @import("Latch.zig");
+
+/// Where a registered tool is exposed to the model.
+pub const ToolVisibility = enum {
+    /// Exposed both as a direct model tool and inside `lua`.
+    both,
+    /// Exposed as a direct model tool only; omitted from `lua`.
+    direct,
+    /// Exposed inside `lua` only; omitted from direct tool calls.
+    lua,
+    /// Omitted from both direct tool calls and `lua` until discovered.
+    deferred,
+
+    pub fn inDirect(self: ToolVisibility) bool {
+        return self == .both or self == .direct;
+    }
+
+    pub fn inLua(self: ToolVisibility) bool {
+        return self == .both or self == .lua;
+    }
+};
+
+pub const ToolBackground = enum {
+    /// Always runs as a background job.
+    always,
+    /// Runs in the foreground by default, or as a job when `background=true`.
+    allowed,
+    /// Cannot run as a background job; no `background` argument is offered.
+    never,
+};
+
+pub const ToolDefinition = struct {
+    description: []const u8,
+    parameters_json: []const u8,
+    /// Guidelines added to the system prompt when this tool is offered.
+    prompt: []const []const u8 = &.{},
+    visibility: ToolVisibility = .both,
+    background: ToolBackground = .never,
+    /// Optional summary of the tool's namespace (the prefix before `__`).
+    namespace_description: ?[]const u8 = null,
+};
+
+pub const ToolSet = std.array_hash_map.String(ToolDefinition);
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -57,7 +99,7 @@ pub const State = struct {
 pub const ToolResult = struct {
     call_id: []const u8,
     text: []const u8,
-    images: []const tools.Image = &.{},
+    images: []const content.Image = &.{},
 };
 
 /// Placeholder text sent to models that do not support images.
@@ -69,8 +111,8 @@ pub fn textParts(result: ToolResult) [2][]const u8 {
 }
 
 /// A copy of `images` that `gpa` owns.
-pub fn dupeImages(gpa: std.mem.Allocator, images: []const tools.Image) std.mem.Allocator.Error![]const tools.Image {
-    const copies = try gpa.alloc(tools.Image, images.len);
+pub fn dupeImages(gpa: std.mem.Allocator, images: []const content.Image) std.mem.Allocator.Error![]const content.Image {
+    const copies = try gpa.alloc(content.Image, images.len);
     var done: usize = 0;
     errdefer {
         for (copies[0..done]) |image| {
@@ -152,7 +194,7 @@ pub fn summaryParts(text: []const u8) [4][]const u8 {
 pub const Request = struct {
     system: []const u8,
     messages: []const Message,
-    tools: tools.Set,
+    tools: ToolSet,
     model: *const models.Entry,
     /// A level that the model supports, or `off` for a model without reasoning.
     level: models.Level = .off,
@@ -198,27 +240,7 @@ pub const ChatOutcome = union(enum) {
 };
 
 /// The tokens one reply was billed for, or the sum over several replies.
-pub const Usage = struct {
-    /// Prompt tokens that were not read from a cache.
-    input: u64 = 0,
-    /// Includes reasoning tokens.
-    output: u64 = 0,
-    /// Prompt tokens read from a cache.
-    cache_read: u64 = 0,
-    /// Prompt tokens written to a cache.
-    cache_write: u64 = 0,
-
-    pub fn total(self: Usage) u64 {
-        return self.input + self.output + self.cache_read + self.cache_write;
-    }
-
-    pub fn add(self: *Usage, other: Usage) void {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-    }
-};
+pub const Usage = models.Usage;
 
 pub const Finish = enum {
     stop,

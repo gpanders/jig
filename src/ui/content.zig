@@ -708,6 +708,30 @@ pub fn diffPart(
     };
 }
 
+/// An image payload for a model.
+pub const Image = struct {
+    /// Such as `image/png`.
+    media_type: []const u8,
+    /// The bytes of the image in base64.
+    data: []const u8,
+};
+
+/// The most an image may hold. APIs take no more than 5 MB.
+pub const max_image_bytes = 5 * 1024 * 1024;
+
+/// The media type of an image that starts with `bytes`, or null.
+pub fn imageType(bytes: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
+    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
+    if (bytes.len >= 12 and std.mem.eql(
+        u8,
+        bytes[0..4],
+        "RIFF",
+    ) and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
 /// Builds an image `Part` carrying `<media_type>` (base64 data) and a `text/plain`
 /// fallback (the given `caption`, or a short `[image: <subtype>]` placeholder).
 pub fn imagePart(

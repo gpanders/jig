@@ -5,8 +5,6 @@ const std = @import("std");
 const owned = @import("owned.zig");
 
 const models = @import("models.zig");
-const tools = @import("tools.zig");
-const provider = @import("provider.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
 pub const ui_content = @import("ui/content.zig");
@@ -72,7 +70,7 @@ pub const Content = ui_content.Content;
 pub const Part = ui_content.Part;
 pub const Body = ui_content.Body;
 pub const Bundle = ui_content.Bundle;
-pub const Usage = provider.Usage;
+pub const Usage = models.Usage;
 pub const Used = models.Used;
 
 /// Usage for one provider request, cumulative session totals and what they
@@ -149,7 +147,7 @@ pub const Status = struct {
 };
 
 pub const Level = models.Level;
-pub const Action = tools.Action;
+pub const Action = Available;
 pub const Dialog = dialogs.Dialog;
 /// An action of the core that can run now.
 pub const Available = actions.Available;

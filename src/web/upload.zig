@@ -4,12 +4,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const read_tool = @import("../tools/read.zig");
+const content = @import("../ui/content.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const max_image_bytes: usize = read_tool.max_image_bytes;
+pub const max_image_bytes: usize = content.max_image_bytes;
 pub const max_upload_bytes: usize = 15 * 1024 * 1024;
 
 pub const private_dir: Io.File.Permissions = .fromMode(0o700);
@@ -55,7 +55,7 @@ pub fn save(
 }
 
 fn extensionFor(data: []const u8) ?[]const u8 {
-    const media = read_tool.imageType(data) orelse return null;
+    const media = content.imageType(data) orelse return null;
     if (std.mem.eql(u8, media, "image/png")) return ".png";
     if (std.mem.eql(u8, media, "image/jpeg")) return ".jpg";
     if (std.mem.eql(u8, media, "image/gif")) return ".gif";

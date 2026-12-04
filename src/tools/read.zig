@@ -4,7 +4,7 @@ const schema = @import("schema.zig");
 
 const default_limit = tools.max_output_lines;
 /// The most an image may hold. APIs take no more than 5 MB.
-pub const max_image_bytes = 5 * 1024 * 1024;
+pub const max_image_bytes = tools.content.max_image_bytes;
 const capped_note = std.fmt.comptimePrint("output capped at {d} KB", .{tools.max_output_bytes / 1024});
 
 pub const definition = .{
@@ -183,17 +183,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 }
 
 /// The media type of an image that starts with `bytes`, or null.
-pub fn imageType(bytes: []const u8) ?[]const u8 {
-    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
-    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
-    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
-    if (bytes.len >= 12 and std.mem.eql(
-        u8,
-        bytes[0..4],
-        "RIFF",
-    ) and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
-    return null;
-}
+pub const imageType = tools.content.imageType;
 
 /// Structured read result: raw lines, start/end line numbers and whether more
 /// lines follow.

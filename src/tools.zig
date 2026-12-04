@@ -15,6 +15,7 @@ pub const agent = @import("tools/agent.zig");
 pub const schema = @import("tools/schema.zig");
 pub const diff = @import("tools/diff.zig");
 pub const content = @import("ui/content.zig");
+const provider = @import("provider.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
 const agents = @import("agents.zig");
@@ -273,12 +274,7 @@ pub const Notify = struct {
 };
 
 /// An image payload for a model.
-pub const Image = struct {
-    /// Such as `image/png`.
-    media_type: []const u8,
-    /// The bytes of the image in base64.
-    data: []const u8,
-};
+pub const Image = content.Image;
 
 /// One completed nested call made by a tool, recorded in the session journal
 /// for UI replay without entering the model's history.
@@ -374,37 +370,11 @@ pub const RenderContext = struct {
 };
 
 /// Controls where a tool is offered to the model.
-pub const Visibility = enum {
-    /// Offered directly to the model and exposed inside `lua`.
-    both,
-    /// Offered directly to the model only; unavailable inside `lua`.
-    direct,
-    /// Exposed inside `lua` only; omitted from direct tool calls.
-    lua,
-    /// Omitted from both direct tool calls and `lua` until discovered.
-    deferred,
+pub const Visibility = provider.ToolVisibility;
 
-    pub fn inDirect(self: Visibility) bool {
-        return self == .both or self == .direct;
-    }
+pub const Definition = provider.ToolDefinition;
 
-    pub fn inLua(self: Visibility) bool {
-        return self == .both or self == .lua;
-    }
-};
-
-pub const Definition = struct {
-    description: []const u8,
-    parameters_json: []const u8,
-    /// Guidelines added to the system prompt when this tool is offered.
-    prompt: []const []const u8 = &.{},
-    visibility: Visibility = .both,
-    background: Tool.Background = .never,
-    /// Optional summary of the tool's namespace (the prefix before `__`).
-    namespace_description: ?[]const u8 = null,
-};
-
-pub const Set = std.array_hash_map.String(Definition);
+pub const Set = provider.ToolSet;
 
 /// Interactive action offered by a running tool. The core prefixes the tool name.
 pub const Action = @import("ui/actions.zig").Available;
@@ -465,14 +435,7 @@ pub const Tool = struct {
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
 
-    pub const Background = enum {
-        /// Always runs as a background job.
-        always,
-        /// Runs in the foreground by default, or as a job when `background=true`.
-        allowed,
-        /// Cannot run as a background job; no `background` argument is offered.
-        never,
-    };
+    pub const Background = provider.ToolBackground;
 
     pub const Concurrency = enum {
         /// Runs alone in call order.
