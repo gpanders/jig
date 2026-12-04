@@ -552,6 +552,12 @@ pub const Host = struct {
     }
 
     /// The root session's selection. Empty before a session runs.
+    /// The metadata of the agent `agent`, or none when it does not run.
+    fn metadataOf(self: *const Host, arena: Allocator, agent: []const u8) Allocator.Error!tools.Context.Metadata {
+        const get = self.core.agent_metadata orelse return .{};
+        return try get(self.core.ctx, arena, agent) orelse .{};
+    }
+
     fn current(self: *const Host) CoreHooks.Current {
         if (self.core.get_selection) |get| return get(self.core.ctx, @constCast(self).jobArena());
         return .{ .model = "", .level = models.default_level, .reasons = false };
@@ -1713,6 +1719,7 @@ pub const Host = struct {
         function: i32,
         args_json: []const u8,
         peer: ?u32,
+        agent: []const u8,
         ended: Ended,
     ) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
@@ -1724,6 +1731,7 @@ pub const Host = struct {
             .host = self,
             .function = function,
             .args_json = try arena.dupe(u8, args_json),
+            .agent_id = try arena.dupe(u8, agent),
             .arena = arena,
         } };
         self.post(posted, BoundRun, &posted.run.key);
@@ -4533,12 +4541,14 @@ const BoundRun = struct {
     host: *const Host,
     function: i32,
     args_json: []const u8,
+    /// The agent that the action runs for.
+    agent_id: []const u8,
     arena: Allocator,
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *BoundRun = @ptrCast(@alignCast(ctx));
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, .{}, 0);
+        pushBase(state, self.host, self.host.metadataOf(self.arena, self.agent_id) catch outOfMemory(state), 0);
         if (self.args_json.len == 0) {
             c.lua_pushnil(state);
         } else {
@@ -10200,7 +10210,7 @@ fn callAction(t: *TestHost, function: i32, args_json: []const u8) !void {
 fn callActionFrom(t: *TestHost, function: i32, args_json: []const u8, peer: ?u32) !void {
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, function, args_json, peer, endedBy(&ended));
+    try caller.call(caller.ctx, function, args_json, peer, "", endedBy(&ended));
     try ended.wait(testing.io);
 }
 
@@ -10227,11 +10237,50 @@ test "the function of an action runs until it is stopped" {
     );
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", endedBy(&ended));
     try waitForFile(&t, "started");
     caller.stop(caller.ctx);
     try ended.wait(testing.io);
     try testing.expect(std.mem.find(u8, t.lastNotice(), "interrupted") != null);
+}
+
+test "the function of an action gets the context of the agent that runs it" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Agents = struct {
+        const Self = @This();
+        def: agents.Definition = .{ .name = "default", .description = "" },
+
+        fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (!std.mem.eql(u8, id, "s/2")) return null;
+            return .{
+                .session = "s",
+                .cwd = try arena.dupe(u8, "/work/child"),
+                .agent = &self.def,
+                .agent_id = try arena.dupe(u8, "s/2"),
+                .parent = "s",
+                .model = "fake/child",
+            };
+        }
+    };
+    var fake: Agents = .{};
+    t.host.core = .{ .ctx = &fake, .agent_metadata = Agents.metadata };
+    try t.loadClean(
+        \\jig.action { name = 'who', label = 'Who', execute = function(ctx)
+        \\  seen = { id = ctx.agent and ctx.agent.id, cwd = ctx.cwd, model = ctx.model }
+        \\end }
+    );
+    var ended: Io.Event = .unset;
+    const caller = t.host.caller();
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", endedBy(&ended));
+    try ended.wait(testing.io);
+    try t.host.vm.run(
+        \\assert(seen.id == "s/2", tostring(seen.id))
+        \\assert(seen.cwd == "/work/child", seen.cwd)
+        \\assert(seen.model == "fake/child", tostring(seen.model))
+    , "=test");
 }
 
 test "the host stops the functions of actions that run when it ends" {
@@ -10240,7 +10289,7 @@ test "the host stops the functions of actions that run when it ends" {
     try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", endedBy(&ended));
     t.deinit();
     try testing.expect(ended.isSet());
 }

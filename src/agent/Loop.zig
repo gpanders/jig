@@ -2227,7 +2227,7 @@ fn runNamedAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u
         .core => null,
         .client => |client| client.serial,
     };
-    caller.call(caller.ctx, function, args_json, peer, core.endedAction()) catch return .busy;
+    caller.call(caller.ctx, function, args_json, peer, agent.id, core.endedAction()) catch return .busy;
     self.functions += 1;
     self.publish();
     return .ran;

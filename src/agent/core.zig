@@ -7933,6 +7933,7 @@ test "run_action invokes core and custom extension actions by name" {
             function: i32,
             args_json: []const u8,
             _: ?u32,
+            _: []const u8,
             ended: actions.Ended,
         ) error{OutOfMemory}!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
@@ -8023,6 +8024,7 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
             function: i32,
             args_json: []const u8,
             _: ?u32,
+            _: []const u8,
             ended: actions.Ended,
         ) error{OutOfMemory}!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
@@ -12925,7 +12927,14 @@ const Holding = struct {
         return if (std.mem.eql(u8, name, "hold")) 1 else null;
     }
 
-    fn call(ctx: *anyopaque, _: i32, _: []const u8, _: ?u32, ended: actions.Ended) error{OutOfMemory}!void {
+    fn call(
+        ctx: *anyopaque,
+        _: i32,
+        _: []const u8,
+        _: ?u32,
+        _: []const u8,
+        ended: actions.Ended,
+    ) error{OutOfMemory}!void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
         {
             self.mutex.lockUncancelable(testing.io);
@@ -12977,10 +12986,11 @@ const Late = struct {
         function: i32,
         args_json: []const u8,
         peer: ?u32,
+        _: []const u8,
         ended: actions.Ended,
     ) error{OutOfMemory}!void {
         const self: *Late = @ptrCast(@alignCast(ctx));
-        try Holding.call(&self.holding, function, args_json, peer, ended);
+        try Holding.call(&self.holding, function, args_json, peer, "", ended);
     }
 
     fn stop(ctx: *anyopaque) void {

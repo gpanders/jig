@@ -176,14 +176,16 @@ pub const Caller = struct {
     };
 
     ctx: *anyopaque,
-    /// Starts `function` with optional `args_json` and the invoking client's
-    /// serial (null when triggered internally) without blocking. Invokes
-    /// `ended` from any task when finished.
+    /// Starts `function` with optional `args_json`, the invoking client's
+    /// serial (null when triggered internally) and the id of the agent
+    /// that it runs for, without blocking. Invokes `ended` from any task
+    /// when finished.
     call: *const fn (
         ctx: *anyopaque,
         function: i32,
         args_json: []const u8,
         peer: ?u32,
+        agent: []const u8,
         ended: Ended,
     ) error{OutOfMemory}!void,
     /// Stops all running action functions.
