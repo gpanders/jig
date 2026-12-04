@@ -304,13 +304,13 @@ pub const Calls = struct {
         return self.limits[index];
     }
 
-    /// The id of the agent that made `call`. Empty when it does not run or
-    /// no agent made it.
-    pub fn agentOf(self: *Calls, io: Io, call: u64) []const u8 {
+    /// The id of the agent that made `call`, in `arena`. Empty when it
+    /// does not run or no agent made it.
+    pub fn agentOf(self: *Calls, arena: Allocator, io: Io, call: u64) Allocator.Error![]const u8 {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         const index = std.mem.findScalar(u64, self.started[0..self.count], call) orelse return "";
-        return self.agents[index];
+        return arena.dupe(u8, self.agents[index]);
     }
 
     /// Ends `call` and the checks that wait for it.

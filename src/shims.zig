@@ -52,13 +52,15 @@ pub const Decider = struct {
 /// Evaluates function-valued entries in `jig.sandbox.commands`.
 pub const Judge = struct {
     ctx: *anyopaque,
-    /// Runs the Lua decision callback `function` for `check` (allocating in
-    /// `arena`). Returns null if abandoned or canceled while waiting.
+    /// Runs the Lua decision callback `function` for `check` of the agent
+    /// `agent`, or of none when it is empty (allocating in `arena`).
+    /// Returns null if abandoned or canceled while waiting.
     decide: *const fn (
         ctx: *anyopaque,
         arena: Allocator,
         function: u32,
         check: Check,
+        agent: []const u8,
         abandoned: *const Abandoned,
     ) Allocator.Error!?sandbox.Decision,
 };
@@ -428,10 +430,11 @@ pub const Policies = struct {
         const command = for (self.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
         } else return denied(arena, "the sandbox has no entry for {s}", .{request.command});
+        const agent = if (self.calls) |calls| try calls.agentOf(arena, self.io, request.call) else "";
         const decision = switch (command.decision) {
             .function => |function| decision: {
                 const judge = self.judge orelse return denied(arena, "nothing can decide for {s}", .{command.name});
-                break :decision try judge.decide(judge.ctx, arena, function, request, abandoned) orelse
+                break :decision try judge.decide(judge.ctx, arena, function, request, agent, abandoned) orelse
                     return denied(arena, "{s} ended before jig decided", .{command.name});
             },
             else => command.decision,
@@ -459,7 +462,6 @@ pub const Policies = struct {
                 var wait: sandbox.Calls.Wait = .{ .call = request.call, .ended = &call_ended };
                 if (self.calls) |calls| if (request.call != 0) calls.follow(self.io, &wait);
                 defer if (self.calls) |calls| calls.unfollow(self.io, &wait);
-                const agent = if (self.calls) |calls| calls.agentOf(self.io, request.call) else "";
                 const yes = !abandoned.isSet() and !call_ended.isSet() and
                     asker.ask(asker.ctx, agent, question, &.{ abandoned, &call_ended });
                 // A yes after the command or its call ended allows nothing.
@@ -1154,6 +1156,7 @@ test "shim function entries decide each run dynamically" {
             _: Allocator,
             function: u32,
             check: Check,
+            _: []const u8,
             _: *const Abandoned,
         ) Allocator.Error!?sandbox.Decision {
             std.debug.assert(function == 7);

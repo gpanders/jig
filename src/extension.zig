@@ -2173,11 +2173,12 @@ pub const Host = struct {
         arena: Allocator,
         function: u32,
         check: shims.Check,
+        agent: []const u8,
         abandoned: *const shims.Abandoned,
     ) Allocator.Error!?sandbox.Decision {
         const self: *Host = @ptrCast(@alignCast(ctx));
         if (abandoned.isSet()) return null;
-        var run: SandboxRun = .{ .host = self, .arena = arena, .function = function, .check = check };
+        var run: SandboxRun = .{ .host = self, .arena = arena, .function = function, .check = check, .agent = agent };
         defer {
             if (run.wait) |id| self.dropWait(id);
             if (run.pending_dialog) |id| if (self.awaitedBy(id) == null) {
@@ -4014,6 +4015,8 @@ const SandboxRun = struct {
     arena: Allocator,
     function: u32,
     check: shims.Check,
+    /// The agent whose call runs the command. Empty for none.
+    agent: []const u8,
     decision: sandbox.Decision = undefined,
     wait: ?u32 = null,
     /// Dialog ID being validated alongside rules; closed if `readRules` raises.
@@ -4024,7 +4027,11 @@ const SandboxRun = struct {
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *SandboxRun = @ptrCast(@alignCast(ctx));
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, .{}, 0);
+        const meta: tools.Context.Metadata = if (self.agent.len > 0)
+            self.host.metadataOf(self.arena, self.agent) catch outOfMemory(state)
+        else
+            .{};
+        pushBase(state, self.host, meta, 0);
         lua.push(state, .{
             .command = self.check.command,
             .args = self.check.args,
@@ -8899,7 +8906,7 @@ test "a function of the sandbox decides each run from its arguments and director
     const decide = struct {
         fn decide(j: shims.Judge, a: Allocator, f: u32, args: []const []const u8, cwd: []const u8) !sandbox.Decision {
             var live: shims.Abandoned = .{};
-            return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, &live)).?;
+            return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, "", &live)).?;
         }
     }.decide;
 
@@ -8927,7 +8934,43 @@ test "a function of the sandbox decides each run from its arguments and director
     // A run that no one waits for gets no decision.
     var gone: shims.Abandoned = .{};
     gone.set(testing.io);
-    try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, &gone));
+    try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, "", &gone));
+}
+
+test "a function of the sandbox gets the context of the agent whose call runs the command" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Agents = struct {
+        const def: agents.Definition = .{ .name = "default", .description = "" };
+
+        fn metadata(_: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+            if (!std.mem.eql(u8, id, "s/2")) return null;
+            return .{ .agent = &def, .agent_id = try arena.dupe(u8, "s/2"), .parent = "s", .cwd = "/work/child" };
+        }
+    };
+    t.host.core.agent_metadata = Agents.metadata;
+    try t.loadClean(
+        \\jig.sandbox = {
+        \\  commands = {
+        \\    jj = function(ctx)
+        \\      return { "deny", { reason = tostring(ctx.agent and ctx.agent.id) .. " " .. ctx.cwd } }
+        \\    end,
+        \\  },
+        \\}
+    );
+    const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
+    const judge = t.host.judge();
+    var live: shims.Abandoned = .{};
+    const decision = try judge.decide(
+        judge.ctx,
+        t.dir.arena(),
+        commands[0].decision.function,
+        .{ .command = "jj" },
+        "s/2",
+        &live,
+    );
+    try testing.expectEqualStrings("s/2 /work/child", decision.?.deny);
 }
 
 test "a function of the sandbox decides while a Lua tool runs the tool that it replaced" {
@@ -8946,6 +8989,7 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
                 arena,
                 function,
                 .{ .command = "jj", .args = &.{"log"} },
+                "",
                 &live,
             ) catch null) orelse
                 return tools.plainResult(arena, "no decision", true);
@@ -11493,6 +11537,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         arena,
         function,
         .{ .command = "jj", .args = &.{"meta"}, .cwd = "/w", .call = 42 },
+        "",
         &live,
     )).?;
     try testing.expectEqualStrings("jj:42", with_call.deny);
@@ -11502,6 +11547,7 @@ test "sandbox command function receives command and call, yields on wait, and st
             arena,
             function,
             .{ .command = "jj", .args = &.{"meta"}, .cwd = "/w", .call = call_id },
+            "",
             &live,
         )).?;
         try testing.expectEqualStrings("jj:nil", without_call.deny);
@@ -11524,6 +11570,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         wait_arena.allocator(),
         function,
         shims.Check{ .command = "jj", .args = &.{"wait"}, .cwd = "/w", .call = 7 },
+        "",
         &live,
     });
     try waitFile(ready);
@@ -11539,6 +11586,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         sleep_arena.allocator(),
         function,
         shims.Check{ .command = "jj", .args = &.{"sleep"}, .cwd = "/w", .call = 9 },
+        "",
         &abandoned,
     });
     try waitFile(sleep_ready);
@@ -11621,6 +11669,7 @@ test "sandbox command function can return a dialog with or without rules and clo
                 call_arena.allocator(),
                 fn_id,
                 shims.Check{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+                "",
                 &live,
             });
             const id = waitOpen(f, before) catch |err| {
@@ -11660,6 +11709,7 @@ test "sandbox command function can return a dialog with or without rules and clo
             call_arena.allocator(),
             function,
             shims.Check{ .command = "jj", .args = &.{"plain"}, .cwd = "/w" },
+            "",
             &abandoned,
         });
         const id = RunDialog.waitOpen(&fake, before) catch |err| {
@@ -11683,6 +11733,7 @@ test "sandbox command function can return a dialog with or without rules and clo
             arena,
             function,
             .{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+            "",
             &live,
         )).?;
         try testing.expectStringStartsWith(decision.deny, "jig.sandbox.commands.jj");
