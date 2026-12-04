@@ -5012,17 +5012,21 @@ test "a replay leaves out the running calls of child agents" {
 
     try harness.submit("go");
     held.entered.waitUncancelable(testing.io);
+    try harness.log.waitFor(.tool_output, 1);
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.subscribeFrom(second.deliveries());
     try second.waitFor(.replay_end, 1);
 
+    var in_replay = false;
     for (second.events.items) |event| switch (event) {
+        .replay_start => in_replay = true,
         .replay_end => break,
-        .tool_output => return error.TestUnexpectedResult,
-        .tool_start => |start| try testing.expect(!std.mem.startsWith(u8, start.call_id, "call-1/")),
+        .tool_output => if (in_replay) return error.TestUnexpectedResult,
+        .tool_start => |start| if (in_replay) try testing.expect(!std.mem.startsWith(u8, start.call_id, "call-1/")),
         else => {},
     };
+    try testing.expect(in_replay);
 }
 
 test "an attach after a failed stream does not replay partial deltas" {
