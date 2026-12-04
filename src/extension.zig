@@ -4983,7 +4983,14 @@ const DeliverRun = struct {
             return null;
         }
         self.has_fn = true;
-        pushBase(state, self.host, .{}, 0);
+        const asker = if (c.lua_getfield(state, entry, "agent") == c.LUA_TSTRING) lua.string(state, -1).? else "";
+        const arena = self.host.jobArena();
+        const meta: tools.Context.Metadata = if (asker.len > 0)
+            self.host.metadataOf(arena, asker) catch outOfMemory(state)
+        else
+            .{};
+        c.lua_settop(state, -2);
+        pushBase(state, self.host, meta, 0);
         _ = c.lua_getfield(state, entry, "answer");
         return 2;
     }
@@ -5048,7 +5055,7 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         // No UI before the core runs, so it is cancelled at once.
         if (has_fn) {
             c.lua_pushvalue(state, 2);
-            pushBase(state, host, .{}, 0);
+            pushBase(state, host, if (running) |call| call.ctx.metadata else .{}, 0);
             c.lua_pushnil(state);
             c.lua_callk(state, 2, 0, 0, null);
         }
@@ -5057,9 +5064,10 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     }
 
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
-    c.lua_createtable(state, 0, 3);
+    c.lua_createtable(state, 0, 4);
     c.lua_pushvalue(state, list);
     c.lua_setfield(state, -2, "questions");
+    if (asker.len > 0) setString(state, "agent", asker);
     c.lua_pushboolean(state, @intFromBool(many));
     c.lua_setfield(state, -2, "many");
     if (has_fn) {
@@ -10691,6 +10699,34 @@ test "the dialogs answer through their function once" {
 
     try t.loadClean("local d = jig.ui.dialog({ options = { 'note' } }); d:close(); d:close()");
     try testing.expectEqualDeep(@as([]const u32, &.{7}), fake.closed.items);
+}
+
+test "a dialog's function gets the context of the agent that opened the dialog" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeDialoger = .{};
+    defer fake.deinit();
+    const Agents = struct {
+        const def: agents.Definition = .{ .name = "default", .description = "" };
+
+        fn metadata(_: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+            if (!std.mem.eql(u8, id, "s/2")) return null;
+            return .{ .agent = &def, .agent_id = try arena.dupe(u8, "s/2"), .parent = "s", .cwd = "/work/child" };
+        }
+    };
+    t.host.core = fake.coreHooks();
+    t.host.core.agent_metadata = Agents.metadata;
+    try t.loadClean(
+        \\jig.tool { name = "ask", execute = function()
+        \\  jig.ui.dialog({ options = { "a" } }, function(ctx) seen = ctx.agent and ctx.agent.id end)
+        \\  return "asked"
+        \\end }
+    );
+    t.dir.metadata.agent_id = "s/2";
+    try testing.expectEqualStrings("asked", t.call("ask", "{}").text);
+    deliver(&t, .{ .id = 1, .answer = pickOption(0) });
+    try t.host.vm.run("assert(seen == 's/2', tostring(seen))", "=test");
 }
 
 test "a tool waits for the answers of its dialogs" {
