@@ -251,7 +251,7 @@ const tui_actions = [_]TuiActionSpec{
     },
     .{ .action = .new_session, .label = "New session", .description = "Start a fresh conversation" },
     .{ .action = .resume_session, .label = "Resume session", .description = "Switch to a saved session" },
-    .{ .action = .rename_session, .label = "Rename session", .description = "Set or clear the session title" },
+    .{ .action = .rename_session, .label = "Rename", .description = "Set or clear the title of the focused agent" },
     .{
         .action = .open_agent,
         .label = "Open agent",
@@ -4264,7 +4264,7 @@ pub const Tui = struct {
                     try self.notify(busy);
                     return .handled;
                 }
-                const agent = self.gpa.dupe(u8, self.rootId()) catch |err| {
+                const agent = self.gpa.dupe(u8, self.agentOf(self.pane.feed)) catch |err| {
                     self.gpa.free(title);
                     return err;
                 };
@@ -4543,11 +4543,13 @@ pub const Tui = struct {
 
     fn openRenameInput(self: *Tui) !void {
         if (self.session == null) return;
+        const root = self.pane.feed.agent.len == 0;
+        const title = if (self.agentInfo(self.pane.feed)) |agent| agent.title else "";
         try self.showDialog(.{ .id = 0, .questions = &.{.{
-            .header = "Session title",
+            .header = if (root) "Session title" else "Agent title",
             .options = &.{.{
                 .label = "",
-                .input = .{ .value = self.rootTitle(), .placeholder = "Leave empty to clear" },
+                .input = .{ .value = title, .placeholder = "Leave empty to clear" },
             }},
         }} }, .rename_session);
     }
@@ -8756,7 +8758,7 @@ test "status.retry shows live countdown in view and clears when retry becomes nu
     try testing.expectEqual(@as(?[]const u8, null), tui.pane.view.retry_text);
 }
 
-test "tui.rename_session pre-fills current title and sends set_title" {
+test "tui.rename_session pre-fills the focused agent's title and sends set_title for it" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -8801,6 +8803,25 @@ test "tui.rename_session pre-fills current title and sends set_title" {
     const cleared = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.set_title;
     try testing.expectEqualStrings(tui.rootId(), cleared.agent);
     try testing.expectEqualStrings("", cleared.title);
+    try harness.respond(.ok);
+
+    // In a pane on a child agent, the dialog renames that agent.
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s/1"),
+        .call = try dupe("c1"),
+        .parent = try dupe(tui.rootId()),
+        .name = try dupe("default"),
+        .title = try dupe("look"),
+        .cwd = try dupe("/work"),
+    } });
+    try tui.openPane("s/1", .vertical);
+    try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
+    try testing.expectEqualStrings("Agent title", tui.dialogs.top().?.dialog.questions[0].header);
+    try testing.expectEqualStrings("look", tui.dialogs.top().?.dialog.questions[0].options[0].input.?.value);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    const child = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.set_title;
+    try testing.expectEqualStrings("s/1", child.agent);
+    try testing.expectEqualStrings("look", child.title);
 }
 
 test "window title pushes, writes deduplicated OSC 2, respects empty option, and pops" {
