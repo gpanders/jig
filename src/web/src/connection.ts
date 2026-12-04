@@ -1,14 +1,27 @@
 import { SvelteMap } from "svelte/reactivity";
 import { clearDialogs, closeDialog, onReply, openDialog } from "./dialog/store.svelte.ts";
-import type { Attached, Status } from "./protocol.ts";
+import type { Attached, Requests, Status } from "./protocol.ts";
 import { ATTACH_ID, clearPending, expectAttach, failPending, onRequestError, request, setClient, settle } from "./rpc.ts";
 import type { Notification, Response } from "./rpc.ts";
 import { listSessions, narrow, rootId, sidebar } from "./sidebar/store.svelte.ts";
-import { app, isViewed, readOptions, token, viewed, viewedAgent } from "./state.svelte.ts";
+import { app, defaults, isViewed, readOptions, token, viewed, viewedAgent } from "./state.svelte.ts";
 import * as transcript from "./transcript/model.svelte.ts";
 
 // Display records requested per replay page.
 const REPLAY_PAGE = 120;
+
+const ATTACH: Requests["attach"] = {
+  version: 1,
+  name: "web",
+  options: defaults,
+  accept: [
+    "application/vnd.jig.code+json", "text/x-diff", "application/vnd.jig.segments+json", "text/*",
+    "application/json", "application/javascript", "application/x-javascript", "application/ecmascript",
+    "application/x-sh", "application/x-shellscript", "application/x-lua", "application/x-python",
+    "application/x-ruby", "application/typescript", "application/yaml", "application/x-yaml",
+    "application/toml", "application/xml", "application/sql", "image/*",
+  ],
+};
 
 let events: EventSource | null = null;
 let reloading = false;
@@ -245,7 +258,7 @@ export function connect(id: string, fallbackToOpen = false) {
   if (id !== app.session?.id) app.viewing = null;
   app.connecting = id;
   let opened = false;
-  const params = new URLSearchParams({ token, session: id, bootstrap: "1", limit: String(REPLAY_PAGE) });
+  const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
   clearView();
   expectAttach(applyAttach);
   const source = new EventSource(`/events?${params}`);

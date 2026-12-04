@@ -18,15 +18,6 @@ const max_rpc_body_bytes: usize = 4 * 1024 * 1024;
 const max_sse_batch_events: usize = 256;
 const max_sse_batch_bytes: usize = 256 * 1024;
 
-const web_bootstrap_attach =
-    "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"web\"," ++
-    "\"options\":{\"thinking\":\"hidden\",\"tools\":\"coalesced\",\"divider\":900,\"timestamps\":false}," ++
-    "\"accept\":[\"application/vnd.jig.code+json\",\"text/x-diff\",\"application/vnd.jig.segments+json\"," ++
-    "\"text/*\",\"application/json\",\"application/javascript\",\"application/x-javascript\"," ++
-    "\"application/ecmascript\",\"application/x-sh\",\"application/x-shellscript\",\"application/x-lua\"," ++
-    "\"application/x-python\",\"application/x-ruby\",\"application/typescript\",\"application/yaml\"," ++
-    "\"application/x-yaml\",\"application/toml\",\"application/xml\",\"application/sql\",\"image/*\"]}}";
-
 const EmbeddedAsset = struct {
     gzip: []const u8,
     content_type: []const u8,
@@ -758,8 +749,8 @@ pub const App = struct {
 
     fn handleEvents(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
         const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
-        const bootstrap_val = (queryParam(arena, query_raw, "bootstrap") catch null) orelse "";
-        const do_bootstrap = sid.len > 0 and std.mem.eql(u8, bootstrap_val, "1");
+        const attach = (queryParam(arena, query_raw, "attach") catch null) orelse "";
+        const do_bootstrap = sid.len > 0 and attach.len > 0;
         const limit_param: ?u32 = blk: {
             const raw = (queryParam(arena, query_raw, "limit") catch null) orelse break :blk null;
             const parsed = std.fmt.parseInt(u32, raw, 10) catch break :blk null;
@@ -773,8 +764,11 @@ pub const App = struct {
         };
         defer self.bridge.disconnect(client);
 
-        if (do_bootstrap and !self.bootstrapClient(arena, client.tokenSlice(), sid, limit_param)) {
-            return respondText(req, .service_unavailable, "core unavailable\n");
+        if (do_bootstrap) {
+            self.bootstrapClient(arena, client.tokenSlice(), sid, attach, limit_param) catch |err| switch (err) {
+                error.InvalidAttach => return respondText(req, .bad_request, "invalid attach\n"),
+                error.Unavailable => return respondText(req, .service_unavailable, "core unavailable\n"),
+            };
         }
 
         const use_gzip = acceptsGzip(req);
@@ -853,22 +847,32 @@ pub const App = struct {
         arena: Allocator,
         client_token: []const u8,
         sid: []const u8,
+        attach: []const u8,
         limit: ?u32,
-    ) bool {
-        if (!self.bridge.send(client_token, web_bootstrap_attach)) return false;
+    ) error{ InvalidAttach, Unavailable }!void {
+        const params = std.json.parseFromSliceLeaky(std.json.Value, arena, attach, .{}) catch
+            return error.InvalidAttach;
+        if (params != .object) return error.InvalidAttach;
+        const attach_json = std.json.Stringify.valueAlloc(
+            arena,
+            .{ .id = @as(u32, 1), .method = "attach", .params = params },
+            .{},
+        ) catch return error.Unavailable;
+        if (!self.bridge.send(client_token, attach_json)) return error.Unavailable;
+
         const sub_json = std.json.Stringify.valueAlloc(
             arena,
             .{ .id = @as(u32, 2), .method = "subscribe", .params = sid },
             .{},
-        ) catch return false;
-        if (!self.bridge.send(client_token, sub_json)) return false;
+        ) catch return error.Unavailable;
+        if (!self.bridge.send(client_token, sub_json)) return error.Unavailable;
 
         const rep_json = std.json.Stringify.valueAlloc(
             arena,
             .{ .id = @as(u32, 3), .method = "replay", .params = .{ .agent = sid, .limit = limit } },
             .{ .emit_null_optional_fields = false },
-        ) catch return false;
-        return self.bridge.send(client_token, rep_json);
+        ) catch return error.Unavailable;
+        if (!self.bridge.send(client_token, rep_json)) return error.Unavailable;
     }
 
     fn connectEventsClient(
@@ -1873,7 +1877,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
     try testing.expect(std.mem.find(u8, plain.written(), "event: reload\ndata: {}\n\n") != null);
 }
 
-test "web: /events with bootstrap=1 pipelines attach, subscribe, and replay over local socket" {
+test "web: /events with attach pipelines the client's attach, subscribe, and replay over local socket" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1964,7 +1968,8 @@ test "web: /events with bootstrap=1 pipelines attach, subscribe, and replay over
     var sse_wbuf: [512]u8 = undefined;
     var sse_w = sse_stream.writer(io, &sse_wbuf);
     try sse_w.interface.print(
-        "GET /events?token=tok123&session={s}&bootstrap=1&limit=120 HTTP/1.1\r\nHost: {s}\r\n\r\n",
+        "GET /events?token=tok123&session={s}&attach=%7B%22name%22%3A%22custom%22%7D&limit=120 HTTP/1.1\r\n" ++
+            "Host: {s}\r\n\r\n",
         .{ sid, host },
     );
     try sse_w.interface.flush();
@@ -1975,7 +1980,7 @@ test "web: /events with bootstrap=1 pipelines attach, subscribe, and replay over
     const m1 = try readSseEventData(arena, &sse_r.interface, "message");
     const m2 = try readSseEventData(arena, &sse_r.interface, "message");
     const m3 = try readSseEventData(arena, &sse_r.interface, "message");
-    try testing.expect(std.mem.find(u8, m1, "\"method\":\"attach\"") != null);
+    try testing.expectEqualStrings("{\"id\":1,\"method\":\"attach\",\"params\":{\"name\":\"custom\"}}", m1);
     try testing.expect(std.mem.find(u8, m2, "\"method\":\"subscribe\"") != null);
     try testing.expect(std.mem.find(u8, m3, "\"method\":\"replay\"") != null);
     try testing.expect(std.mem.find(u8, m3, "\"limit\":120") != null);

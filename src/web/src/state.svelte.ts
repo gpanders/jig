@@ -4,7 +4,7 @@ import { narrow, rootId } from "./sidebar/store.svelte.ts";
 
 export const token = new URLSearchParams(location.search).get("token") ?? "";
 
-const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
+export const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
 
 export const choices = {
   thinking: ["hidden", "collapsed", "expanded"],

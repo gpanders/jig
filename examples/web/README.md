@@ -40,7 +40,7 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 - The browser reads core messages from `/events` as server-sent events (gzip-compressed when accepted).
 - The browser sends each request as a POST to `/rpc`.
 - The browser reads saved and live sessions from `/sessions`.
-- Opening a URL with a session ID in the fragment connects straight to `/events?session=ID&bootstrap=1&limit=120`, where the proxy opens the saved session on demand and pipelines `attach`, `subscribe`, and paginated `replay`. Switching or creating a session POSTs to `/open` first and then opens `/events` the same way.
+- Opening a URL with a session ID in the fragment connects straight to `/events?session=ID&attach=PARAMS&limit=120`. The proxy opens the saved session on demand and sends `attach` with the UI's parameters, `subscribe`, and paginated `replay`. Switching or creating a session POSTs to `/open` first and then opens `/events` the same way.
 - Each browser tab is a separate UI on its core's socket, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each tab reconnects and attaches to the new core.
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
