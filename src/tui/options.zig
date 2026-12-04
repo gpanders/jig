@@ -442,9 +442,10 @@ pub const Row = struct {
 };
 
 pub const Jobs = struct {
-    /// Maximum running jobs shown automatically in the strip above the editor.
-    /// 0 hides the automatic strip while keeping `$jobs` and `jobs` mode.
-    max_rows: u16 = 3,
+    /// Maximum running jobs shown directly in the strip above the editor before
+    /// collapsing into one expandable summary row. 0 hides the automatic strip
+    /// while keeping `$jobs` and `jobs` mode.
+    max_rows: u16 = 1,
 };
 
 pub const Editor = struct {

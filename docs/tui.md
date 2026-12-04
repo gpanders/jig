@@ -41,7 +41,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `theme` | 16-color defaults | Grouped color and style overrides (`roles`, `syntax`, `markdown`, `ui`). See [Themes](#themes). |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
 | `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
-| `jobs.max_rows` | `3` | Maximum running background job rows shown above the editor. Set to `0` to hide the automatic strip. |
+| `jobs.max_rows` | `1` | Running background job rows shown directly above the editor before collapsing into one expandable summary row. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. `marks.running` and `marks.background` animate a spinner when `spinner` is set.

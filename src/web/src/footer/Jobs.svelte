@@ -1,11 +1,16 @@
 <script lang="ts">
+  import type { Job } from "../protocol.ts";
   import { request } from "../rpc.ts";
   import { app } from "../state.svelte.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
   import * as transcript from "../transcript/model.svelte.ts";
 
   const running = $derived([...app.jobs.values()].filter((job) => !job.status));
-  const clock = ticker(() => running.length > 0);
+  let expanded = $state(false);
+  $effect(() => {
+    if (running.length <= 1) expanded = false;
+  });
+  const clock = ticker(() => running.length === 1 || (running.length > 1 && expanded));
 
   // The transcript's calls are not reactive, so the check runs again on each tick.
   function openable(call: string, now: number) {
@@ -17,30 +22,53 @@
   }
 </script>
 
-{#if running.length > 0}
-  <div class="jobs">
-    {#each running as job (job.id)}
-      {@const line = job.summary.split("\n")[0]}
-      <div class="job">
-        <span class="mark running">●</span>
-        <span class="muted">#{short(job.id)}</span>
-        {#if app.session?.id && job.agent && job.agent !== app.session.id}
-          <span class="muted">agent {short(job.agent)} ·</span>
-        {/if}
-        <span class="bold">{job.tool}</span>
-        <span class="summary">{line !== job.tool ? line : ""}</span>
-        <span class="elapsed">{formatElapsed(clock.now - job.started_ms)}</span>
-        {#if openable(job.call, clock.now)}
-          <button onclick={() => transcript.showTool(job.call)}>Open</button>
-        {/if}
-        <button onclick={() => request("stop_job", { id: job.id })}>Stop</button>
-      </div>
-    {/each}
+{#snippet jobRow(job: Job)}
+  {@const line = job.summary.split("\n")[0]}
+  <div class="job">
+    <span class="mark running">●</span>
+    <span class="muted">#{short(job.id)}</span>
+    {#if app.session?.id && job.agent && job.agent !== app.session.id}
+      <span class="muted">agent {short(job.agent)} ·</span>
+    {/if}
+    <span class="bold">{job.tool}</span>
+    <span class="summary">{line !== job.tool ? line : ""}</span>
+    <span class="elapsed">{formatElapsed(clock.now - job.started_ms)}</span>
+    {#if openable(job.call, clock.now)}
+      <button onclick={() => transcript.showTool(job.call)}>Open</button>
+    {/if}
+    <button onclick={() => request("stop_job", { id: job.id })}>Stop</button>
   </div>
+{/snippet}
+
+{#if running.length === 1}
+  <div class="jobs">
+    {@render jobRow(running[0])}
+  </div>
+{:else if running.length > 1}
+  <details class="jobs" bind:open={expanded}>
+    <summary class="jobs-summary">
+      <span class="mark running">●</span>
+      <span>{running.length} background jobs running</span>
+      <span class="expander">{expanded ? "▾" : "▸"}</span>
+    </summary>
+    {#if expanded}
+      <div class="job-list">
+        {#each running as job (job.id)}
+          {@render jobRow(job)}
+        {/each}
+      </div>
+    {/if}
+  </details>
 {/if}
 
 <style>
   .jobs { display: flex; flex-direction: column; gap: 4px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; }
+  .jobs-summary {
+    display: flex; align-items: center; gap: 8px; font-size: var(--small); cursor: pointer; list-style: none;
+  }
+  .jobs-summary::-webkit-details-marker { display: none; }
+  .expander { color: var(--muted); }
+  .job-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: 16px; }
   .job { display: flex; align-items: center; gap: 8px; font-size: var(--small); }
   .summary {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

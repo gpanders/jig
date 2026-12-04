@@ -596,6 +596,8 @@ pub const Tui = struct {
     jobs: std.ArrayList(protocol.Job) = .empty,
     /// Selected index in the ordered jobs list while `jobs` mode is active.
     jobs_selected: usize = 0,
+    /// True when the automatic multi-job summary strip is expanded to show all running jobs.
+    jobs_expanded: bool = false,
     /// Milliseconds a running job must last before appearing in the automatic strip.
     jobs_delay_ms: i64 = 200,
     /// The ids of the agents that the open agent picker shows. Owned.
@@ -2215,6 +2217,8 @@ pub const Tui = struct {
         self.view.footer_rows = &.{};
         self.view.borders = .{ &.{}, &.{} };
         self.view.job_rows = &.{};
+        self.view.job_rows_collapsible = false;
+        self.view.job_rows_toggled = false;
         self.view.retry_text = null;
         self.view.key_hints = &.{};
         self.view.key_hints_prefix = "";
@@ -2683,20 +2687,24 @@ pub const Tui = struct {
         }
         self.ctx.phase = .at_target;
         try target.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, target) });
-        if (self.ctx.consume_event) {
-            try self.runCommands();
-            if (self.hasActiveMode("transcript") and self.view.focus == null) {
-                self.popModeNamed("transcript");
-                try self.showChrome();
+        if (!self.ctx.consume_event) {
+            self.ctx.phase = .bubbling;
+            while (hits.pop()) |hit| {
+                try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
+                if (self.ctx.consume_event) break;
             }
-            return;
-        }
-        self.ctx.phase = .bubbling;
-        while (hits.pop()) |hit| {
-            try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
-            if (self.ctx.consume_event) break;
         }
         try self.runCommands();
+        if (self.view.job_rows_toggled) {
+            self.view.job_rows_toggled = false;
+            self.jobs_expanded = !self.jobs_expanded;
+            try self.showChrome();
+            try self.animate();
+        }
+        if (self.ctx.consume_event and self.hasActiveMode("transcript") and self.view.focus == null) {
+            self.popModeNamed("transcript");
+            try self.showChrome();
+        }
     }
 
     /// Gives the wheel to the open call under the pointer, when it is the
@@ -2847,7 +2855,10 @@ pub const Tui = struct {
         for (self.jobs.items) |job| job.deinit(self.gpa);
         self.jobs.clearRetainingCapacity();
         self.jobs_selected = 0;
+        self.jobs_expanded = false;
         self.view.job_rows = &.{};
+        self.view.job_rows_collapsible = false;
+        self.view.job_rows_toggled = false;
     }
 
     fn runningJobsCount(self: *const Tui) usize {
@@ -2948,38 +2959,106 @@ pub const Tui = struct {
         now_ms: i64,
         changes_at: *?i64,
     ) std.mem.Allocator.Error![]const chrome.Row {
+        self.view.job_rows_collapsible = false;
         const in_jobs_mode = self.hasActiveMode("jobs");
-        if (!in_jobs_mode and self.options.jobs.max_rows == 0) return &.{};
-        const ordered = try self.orderedJobIndices(arena, in_jobs_mode, now_ms);
-        if (ordered.len == 0) return &.{};
-
-        const limit: usize = if (in_jobs_mode) 10 else self.options.jobs.max_rows;
-        if (in_jobs_mode and self.jobs_selected >= ordered.len) self.jobs_selected = ordered.len - 1;
-        var window_start: usize = 0;
-        var window_len: usize = @min(ordered.len, limit);
-        if (in_jobs_mode and ordered.len > limit) {
-            if (self.jobs_selected >= limit) window_start = self.jobs_selected - limit + 1;
-            window_len = @min(ordered.len - window_start, limit);
+        if (!in_jobs_mode and self.options.jobs.max_rows == 0) {
+            self.jobs_expanded = false;
+            return &.{};
         }
-        const extra = if (!in_jobs_mode and ordered.len > limit) ordered.len - limit else 0;
-        const rows = try arena.alloc(chrome.Row, window_len + @intFromBool(extra > 0));
-        for (ordered[window_start .. window_start + window_len], 0..) |job_idx, row_i| {
-            const selected = in_jobs_mode and (window_start + row_i == self.jobs_selected);
-            rows[row_i] = try self.formatJobRow(
+        const ordered = try self.orderedJobIndices(arena, in_jobs_mode, now_ms);
+        if (ordered.len == 0) {
+            if (!in_jobs_mode) self.jobs_expanded = false;
+            return &.{};
+        }
+
+        if (in_jobs_mode) {
+            const limit: usize = 10;
+            if (self.jobs_selected >= ordered.len) self.jobs_selected = ordered.len - 1;
+            var window_start: usize = 0;
+            var window_len: usize = @min(ordered.len, limit);
+            if (ordered.len > limit) {
+                if (self.jobs_selected >= limit) window_start = self.jobs_selected - limit + 1;
+                window_len = @min(ordered.len - window_start, limit);
+            }
+            const rows = try arena.alloc(chrome.Row, window_len);
+            for (ordered[window_start .. window_start + window_len], 0..) |job_idx, row_i| {
+                const selected = window_start + row_i == self.jobs_selected;
+                rows[row_i] = try self.formatJobRow(
+                    arena,
+                    &self.jobs.items[job_idx],
+                    now_ms,
+                    true,
+                    selected,
+                    false,
+                    changes_at,
+                );
+            }
+            return rows;
+        }
+
+        if (ordered.len <= self.options.jobs.max_rows) {
+            self.jobs_expanded = false;
+            const rows = try arena.alloc(chrome.Row, ordered.len);
+            for (ordered, 0..) |job_idx, row_i| {
+                rows[row_i] = try self.formatJobRow(
+                    arena,
+                    &self.jobs.items[job_idx],
+                    now_ms,
+                    false,
+                    false,
+                    false,
+                    changes_at,
+                );
+            }
+            return rows;
+        }
+
+        std.debug.assert(ordered.len >= 2);
+        self.view.job_rows_collapsible = true;
+        const summary = try self.formatJobsSummaryRow(arena, ordered.len, self.jobs_expanded);
+        if (!self.jobs_expanded) {
+            return try arena.dupe(chrome.Row, &.{summary});
+        }
+        const rows = try arena.alloc(chrome.Row, 1 + ordered.len);
+        rows[0] = summary;
+        for (ordered, 0..) |job_idx, row_i| {
+            rows[row_i + 1] = try self.formatJobRow(
                 arena,
                 &self.jobs.items[job_idx],
                 now_ms,
-                in_jobs_mode,
-                selected,
+                false,
+                false,
+                true,
                 changes_at,
             );
         }
-        if (extra > 0) {
-            const more = try arena.print("+{d} more (ctrl+s b)", .{extra});
-            const seg = try arena.dupe(row_view.Span, &.{.{ .text = more, .style = .{ .role = .muted } }});
-            rows[window_len] = try arena.dupe(row_view.Segment, &.{seg});
-        }
         return rows;
+    }
+
+    fn formatJobsSummaryRow(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        count: usize,
+        expanded: bool,
+    ) std.mem.Allocator.Error!chrome.Row {
+        std.debug.assert(count >= 2);
+        const theme = &self.view.theme;
+        const left = try arena.dupe(row_view.Span, &.{
+            .{
+                .text = ui_spinner.default.frames,
+                .resolved = theme.running,
+                .spinner_ms = ui_spinner.default.interval_ms,
+            },
+            .{
+                .text = try arena.print(" {d} background jobs running", .{count}),
+                .resolved = theme.tool_running,
+            },
+            .{
+                .text = if (expanded) " \u{25be}" else " \u{25b8}",
+                .resolved = theme.decoration,
+            },
+        });
+        return try arena.dupe(row_view.Segment, &.{left});
     }
 
     fn formatJobRow(
@@ -2989,6 +3068,7 @@ pub const Tui = struct {
         now_ms: i64,
         in_jobs_mode: bool,
         selected: bool,
+        indent: bool,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!chrome.Row {
         const theme = &self.view.theme;
@@ -2998,6 +3078,8 @@ pub const Tui = struct {
                 .text = if (selected) "\u{25b8} " else "  ",
                 .resolved = if (selected) theme.focus else null,
             });
+        } else if (indent) {
+            try left.append(arena, .{ .text = "  " });
         }
         if (job.status == null) {
             try left.append(arena, .{
@@ -8397,7 +8479,7 @@ fn makeJob(
     };
 }
 
-test "background jobs strip debounces reveal, caps rows, hides ended jobs, and honors max_rows=0" {
+test "background jobs strip debounces reveal, collapses with click-to-expand, and honors max_rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8406,14 +8488,23 @@ test "background jobs strip debounces reveal, caps rows, hides ended jobs, and h
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(24, 80);
+    defer screen.deinit();
 
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
     // Fresh job (started now) is hidden until jobs_delay_ms has elapsed.
     try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms) });
     try testing.expectEqual(@as(usize, 0), tui.view.job_rows.len);
 
-    // Jobs older than jobs_delay_ms appear, capped at max_rows (default 3) with a "+N more" row.
+    // One revealed job renders directly as a single non-collapsible row.
     tui.jobs.items[0].started_ms = now_ms - 500;
+    try tui.showChrome();
+    try testing.expectEqual(@as(usize, 1), tui.view.job_rows.len);
+    try testing.expect(!tui.view.job_rows_collapsible);
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, tui.view.job_rows[0][0]), "#1") != null);
+
+    // Adding more revealed jobs collapses to one summary row with an expander by default.
     for ([_]struct { []const u8, []const u8 }{
         .{ "s1/2", "c2" },
         .{ "s1/3", "c3" },
@@ -8422,17 +8513,84 @@ test "background jobs strip debounces reveal, caps rows, hides ended jobs, and h
         const job = try makeJob(testing.allocator, entry[0], entry[1], "bash", "work", now_ms - 500);
         try harness.apply(.{ .job_start = job });
     }
-    try testing.expectEqual(@as(usize, 4), tui.view.job_rows.len);
-    try testing.expectEqualStrings("+1 more (ctrl+s b)", try row_view.plain(arena, tui.view.job_rows[3][0]));
+    try testing.expectEqual(@as(usize, 1), tui.view.job_rows.len);
+    try testing.expect(tui.view.job_rows_collapsible);
+    try testing.expectEqualStrings(
+        " 4 background jobs running \u{25b8}",
+        try row_view.plain(arena, tui.view.job_rows[0][0]),
+    );
 
-    // Ending a job immediately removes it from the automatic strip.
-    try harness.apply(.{ .job_end = .{
-        .id = try testing.allocator.dupe(u8, "s1/4"),
-        .status = .exited,
-        .code = 0,
-        .ended_ms = now_ms,
-    } });
-    try testing.expectEqual(@as(usize, 3), tui.view.job_rows.len);
+    // Hovering and clicking the summary row sets pointer shape and expands to show all running jobs.
+    try tui.draw(screen.win);
+    var summary_y: ?u16 = null;
+    for (0..24) |idx| {
+        const y: u16 = @intCast(idx);
+        const line = try screen.row(y, arena);
+        if (std.mem.find(u8, line, "4 background jobs running") != null) {
+            summary_y = y;
+            break;
+        }
+    }
+    const y0: i16 = @intCast(summary_y orelse return error.TestUnexpectedResult);
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .none, .mods = .{}, .type = .motion } });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqual(@as(usize, 5), tui.view.job_rows.len);
+    try testing.expect(tui.view.job_rows_collapsible);
+    try testing.expectEqualStrings(
+        " 4 background jobs running \u{25be}",
+        try row_view.plain(arena, tui.view.job_rows[0][0]),
+    );
+    try testing.expect(std.mem.startsWith(u8, try row_view.plain(arena, tui.view.job_rows[1][0]), "  "));
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, tui.view.job_rows[4][0]), "#4") != null);
+
+    // Clicking an expanded child job row does not collapse the strip.
+    try tui.draw(screen.win);
+    const expanded_y = y0 - 4;
+    const child_y = expanded_y + 1;
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = child_y, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = child_y, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqual(@as(usize, 5), tui.view.job_rows.len);
+
+    // Clicking the trailing space of the expanded header row collapses back to one row.
+    _ = try tui.handle(.{ .mouse = .{ .col = 60, .row = expanded_y, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 60, .row = expanded_y, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqual(@as(usize, 1), tui.view.job_rows.len);
+    try testing.expectEqualStrings(
+        " 4 background jobs running \u{25b8}",
+        try row_view.plain(arena, tui.view.job_rows[0][0]),
+    );
+
+    // Expand again, then end jobs down to 1: drops back to single job row and resets expanded state.
+    try tui.draw(screen.win);
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqual(@as(usize, 5), tui.view.job_rows.len);
+    for ([_][]const u8{ "s1/4", "s1/3", "s1/2" }) |id| {
+        try harness.apply(.{ .job_end = .{
+            .id = try testing.allocator.dupe(u8, id),
+            .status = .exited,
+            .code = 0,
+            .ended_ms = now_ms,
+        } });
+    }
+    try testing.expectEqual(@as(usize, 1), tui.view.job_rows.len);
+    try testing.expect(!tui.view.job_rows_collapsible);
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, tui.view.job_rows[0][0]), "#1") != null);
+
+    // Starting another job starts collapsed again.
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/5", "c5", "bash", "work", now_ms - 500) });
+    try testing.expectEqual(@as(usize, 1), tui.view.job_rows.len);
+    try testing.expectEqualStrings(
+        " 2 background jobs running \u{25b8}",
+        try row_view.plain(arena, tui.view.job_rows[0][0]),
+    );
+
+    // Raising jobs.max_rows shows up to that many jobs directly without collapsing.
+    try harness.setOptions("{\"jobs\": {\"max_rows\": 3}}");
+    try testing.expectEqual(@as(usize, 2), tui.view.job_rows.len);
+    try testing.expect(!tui.view.job_rows_collapsible);
 
     // Setting jobs.max_rows = 0 disables the automatic strip.
     try harness.setOptions("{\"jobs\": {\"max_rows\": 0}}");

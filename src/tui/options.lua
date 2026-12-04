@@ -129,7 +129,7 @@
 ---@field exclusive boolean? When true, unbound keys do not fall through to outside bindings or the editor.
 
 ---@class jig.ui.TuiJobs Background jobs strip options.
----@field max_rows integer Maximum running job rows shown above the editor (`0` hides the strip). Defaults to `3`.
+---@field max_rows integer Running job rows shown directly above the editor before collapsing into one expandable summary row (`0` hides the strip). Defaults to `1`.
 
 ---@class jig.ui.TuiAttrs: jig.Attrs
 ---@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds.

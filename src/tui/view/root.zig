@@ -383,6 +383,10 @@ pub const View = struct {
     retry_text: ?[]const u8 = null,
     /// Running-jobs strip or `jobs` mode rows shown above the editor box.
     job_rows: []const []const row_view.Segment = &.{},
+    /// True when `job_rows[0]` is a clickable summary header that toggles expansion.
+    job_rows_collapsible: bool = false,
+    /// Set by clicking `job_rows[0]` when `job_rows_collapsible` is true; consumed by the TUI.
+    job_rows_toggled: bool = false,
     /// Footer rows of segments (defaults to one empty row).
     footer_rows: []const []const row_view.Segment = &.{},
     /// The open dialogs, drawn above the rest.
@@ -781,12 +785,16 @@ pub const View = struct {
                 .surface = try marked.draw(rowContext(ctx, size.width, 1)),
             });
         }
-        for (self.job_rows[0..jobs_rows], jobs_top..) |segments, row| {
+        for (self.job_rows[0..jobs_rows], jobs_top.., 0..) |segments, row, idx| {
+            const owner = if (idx == 0 and self.job_rows_collapsible)
+                self.jobsToggleWidget()
+            else
+                self.widget();
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(row), .col = 0 },
                 .surface = try row_view.row(
                     ctx,
-                    self.widget(),
+                    owner,
                     &self.theme,
                     size.width,
                     segments,
@@ -907,6 +915,28 @@ pub const View = struct {
     fn inPill(self: *const View, row: i32, col: i32) bool {
         const rect = self.pill orelse return false;
         return row == rect.row and col >= rect.col and col < @as(i32, rect.col) + rect.width;
+    }
+
+    fn jobsToggleWidget(self: *View) vxfw.Widget {
+        return .{
+            .userdata = self,
+            .eventHandler = jobsToggleEvent,
+            .drawFn = drawNothing,
+        };
+    }
+
+    fn jobsToggleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *View = @ptrCast(@alignCast(ptr));
+        if (event != .mouse) return;
+        const mouse = event.mouse;
+        // Not setMouseShape, which asks for a frame on each motion.
+        try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+        if (mouse.button != .left) return ctx.consumeEvent();
+        if (mouse.type == .press) return ctx.consumeEvent();
+        if (mouse.type == .release) {
+            self.job_rows_toggled = true;
+            ctx.consumeAndRedraw();
+        }
     }
 
     fn pillWidget(self: *View) vxfw.Widget {
