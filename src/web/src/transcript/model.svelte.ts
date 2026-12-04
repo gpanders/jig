@@ -227,8 +227,6 @@ class Builder {
   }
 
   call(call: Call) {
-    this.open = null;
-    this.release();
     const tool = new Tool(call);
     tools.set(call.id, tool);
     const parent = call.parent ? tools.get(call.parent) : undefined;
@@ -236,6 +234,8 @@ class Builder {
       parent.children.push(tool);
       return;
     }
+    this.open = null;
+    this.release();
     this.run ??= { calls: [], group: null };
     this.run.calls.push(tool);
     if (this.run.calls.length === 2) this.run.group = this.group(this.run.calls[0]);

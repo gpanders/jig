@@ -242,10 +242,15 @@ pub const Transcript = struct {
             .thinking_delta => |text| self.appendThinking(text),
             .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
             .tool_call => |call| {
-                self.open_kind = null;
-                self.release();
+                const placed = if (call.parent != null) self.placeOf(call.parent) else self.items.items.len;
+                const nested = call.parent != null and placed < self.items.items.len;
+                if (!nested) {
+                    self.open_kind = null;
+                    self.release();
+                }
+                const pos = if (nested) placed else self.items.items.len;
                 const rendered = body_view.render(self.gpa, null, call.body) catch body_view.Rendered{};
-                self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
+                self.items.insert(self.gpa, pos, .{ .tool = .{
                     .id = call.id,
                     .parent = call.parent,
                     .name = call.name,
@@ -1201,6 +1206,33 @@ test "nested calls arriving after assistant text for a coalesced parent stay nes
         .{ .depth = 3, .hidden = true },
         .{},
     }, try transcript.places(arena));
+}
+
+test "nested calls arriving during streaming do not split assistant text, thinking, or release held asides" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.setRunning(true);
+    transcript.apply(try nestedCall(gpa, "l1", null));
+
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "plan ") });
+    transcript.apply(try nestedCall(gpa, "l1/1", "l1"));
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "more") });
+
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "finished (`ef43480") });
+    transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "aside") } });
+    transcript.apply(try nestedCall(gpa, "l1/2", "l1"));
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "9`, `ok`)") });
+
+    // Order before run ends: l1, l1/1, l1/2, thinking, assistant (notice still held).
+    try testing.expectEqual(@as(usize, 5), transcript.items.items.len);
+    try testing.expectEqualStrings("plan more", transcript.items.items[3].thinking.text.items);
+    try testing.expectEqualStrings("finished (`ef434809`, `ok`)", transcript.items.items[4].assistant.text.items);
+
+    transcript.setRunning(false);
+    try testing.expectEqual(@as(usize, 6), transcript.items.items.len);
+    try testing.expectEqualStrings("aside", transcript.items.items[5].notice.text);
 }
 
 test "the calls between two replies make one group, which a reply ends" {
