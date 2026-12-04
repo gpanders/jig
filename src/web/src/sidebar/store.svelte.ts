@@ -3,8 +3,37 @@ import type { Agent, LiveState, LiveStatus, SessionEntry } from "../protocol.ts"
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
 const COLLAPSED_KEY = "jig.web.collapsedProjects";
+const SORT_KEY = "jig.web.sidebarSort";
+
+export const sortChoices = ["created", "updated", "name"] as const;
+export type SortBy = (typeof sortChoices)[number];
+
+export const sortLabels: Record<SortBy, string> = {
+  created: "Created",
+  updated: "Updated",
+  name: "Name",
+};
 
 export const narrow = matchMedia("(max-width: 760px)");
+
+function loadSort(): { by: SortBy; reverse: boolean } {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SORT_KEY) ?? "{}");
+    const by: SortBy = (sortChoices as readonly unknown[]).includes(saved?.by) ? saved.by : "created";
+    const reverse = typeof saved?.reverse === "boolean" ? saved.reverse : false;
+    return { by, reverse };
+  } catch {
+    return { by: "created", reverse: false };
+  }
+}
+
+function saveSort() {
+  try {
+    localStorage.setItem(SORT_KEY, JSON.stringify({ by: sidebar.sortBy, reverse: sidebar.sortReverse }));
+  } catch {}
+}
+
+const initialSort = loadSort();
 
 function loadCollapsed(): SvelteSet<string> {
   try {
@@ -30,9 +59,21 @@ export const sidebar = $state({
   agents: [] as Agent[],
   agentsOpen: true,
   filter: "",
+  sortBy: initialSort.by,
+  sortReverse: initialSort.reverse,
   collapsed: loadCollapsed(),
   expanded: new SvelteSet<string>(),
 });
+
+export function setSortBy(by: SortBy) {
+  sidebar.sortBy = by;
+  saveSort();
+}
+
+export function toggleSortReverse() {
+  sidebar.sortReverse = !sidebar.sortReverse;
+  saveSort();
+}
 
 export interface SidebarActions {
   open(id: string, cwd?: string): void;
@@ -101,6 +142,14 @@ async function pollStatus() {
 
 setInterval(listSessions, 30000);
 setInterval(pollStatus, 2000);
+
+/** Parses the UTC creation timestamp (ms since epoch) from a `YYYYMMDDTHHMMSS-...` session ID. */
+export function sessionCreatedMs(id: string): number | null {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})-/.exec(id);
+  if (!m) return null;
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  return Number.isFinite(ms) ? ms : null;
+}
 
 /** A short age, such as "now", "5m", "3h" or a date. */
 export function sessionWhen(ms: number) {

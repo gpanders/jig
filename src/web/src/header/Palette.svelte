@@ -2,7 +2,16 @@
   import { tick } from "svelte";
   import { openSession, reloadAll, showSidebar, view } from "../connection.ts";
   import { request } from "../rpc.ts";
-  import { projectLabels, sessionProject, sessionWhen, sidebar } from "../sidebar/store.svelte.ts";
+  import {
+    projectLabels,
+    sessionProject,
+    sessionWhen,
+    setSortBy,
+    sidebar,
+    sortChoices,
+    sortLabels,
+    toggleSortReverse,
+  } from "../sidebar/store.svelte.ts";
   import { app, levels, viewed } from "../state.svelte.ts";
   import { transcript } from "../transcript/model.svelte.ts";
 
@@ -85,6 +94,12 @@
       })));
     }
     add(sidebar.open ? "Hide sessions" : "Show sessions", () => showSidebar(!sidebar.open));
+    pick("Sort sessions", "Choose session sort order", () => sortChoices.map((choice) => ({
+      label: sortLabels[choice],
+      hint: choice === sidebar.sortBy ? "current" : "",
+      run: () => setSortBy(choice),
+    })));
+    add("Reverse session sort order", () => toggleSortReverse());
     add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => (app.options.timestamps = !app.options.timestamps));
     add("Jump to bottom", () => (transcript.pinned = true));
     add("Settings", () => (app.settingsOpen = true));

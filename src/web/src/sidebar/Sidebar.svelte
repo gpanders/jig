@@ -7,11 +7,17 @@
     narrow,
     projectLabels,
     rootId,
+    sessionCreatedMs,
     sessionProject,
     sessionWhen,
+    setSortBy,
     sidebar,
+    sortChoices,
+    sortLabels,
     toggleProject,
+    toggleSortReverse,
     workspaceLabel,
+    type SortBy,
   } from "./store.svelte.ts";
 
   const MAX_PER_PROJECT = 5;
@@ -28,7 +34,47 @@
     label: string;
     entries: SessionEntry[];
     liveState: LiveState | null;
+    newestId: string;
+    newestMtime: number;
   }
+
+  function cmpIdDesc(a: string, b: string): number {
+    return a === b ? 0 : a > b ? -1 : 1;
+  }
+
+  function compareSessions(a: SessionEntry, b: SessionEntry): number {
+    const dir = sidebar.sortReverse ? -1 : 1;
+    if (sidebar.sortBy === "updated" && a.mtime_ms !== b.mtime_ms) {
+      return (b.mtime_ms - a.mtime_ms) * dir;
+    }
+    return cmpIdDesc(a.id, b.id) * dir;
+  }
+
+  function compareGroups(a: ProjectGroup, b: ProjectGroup): number {
+    const dir = sidebar.sortReverse ? -1 : 1;
+    if (sidebar.sortBy === "name") {
+      const byLabel = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+      if (byLabel !== 0) return byLabel * dir;
+      return a.project.localeCompare(b.project) * dir;
+    }
+    if (sidebar.sortBy === "updated" && a.newestMtime !== b.newestMtime) {
+      return (b.newestMtime - a.newestMtime) * dir;
+    }
+    const byId = cmpIdDesc(a.newestId, b.newestId);
+    if (byId !== 0) return byId * dir;
+    return a.project.localeCompare(b.project) * dir;
+  }
+
+  function entryTimestamp(entry: SessionEntry): number {
+    if (sidebar.sortBy === "updated") return entry.mtime_ms;
+    return sessionCreatedMs(entry.id) ?? entry.mtime_ms;
+  }
+
+  const sortDirectionLabel = $derived(
+    sidebar.sortBy === "name"
+      ? sidebar.sortReverse ? "Z to A (click to reverse)" : "A to Z (click to reverse)"
+      : sidebar.sortReverse ? "Oldest first (click to reverse)" : "Newest first (click to reverse)",
+  );
 
   const nested = $derived(sidebar.agents.some((agent) => agent.parent));
 
@@ -70,13 +116,23 @@
             return filterWords.every((word) => haystack.includes(word));
           });
       if (matched.length === 0) continue;
+      const sorted = [...matched].sort(compareSessions);
+      let newestId = "";
+      let newestMtime = -Infinity;
+      for (const entry of entries) {
+        if (entry.id > newestId) newestId = entry.id;
+        if (entry.mtime_ms > newestMtime) newestMtime = entry.mtime_ms;
+      }
       result.push({
         project,
         label,
-        entries: matched,
+        entries: sorted,
         liveState: groupLiveState(matched, sidebar.live),
+        newestId,
+        newestMtime,
       });
     }
+    result.sort(compareGroups);
     return result;
   });
 
@@ -186,6 +242,31 @@
       spellcheck="false"
     />
   </div>
+  <div class="sort-bar">
+    <span class="sort-label">Sort</span>
+    <select
+      class="sort-select"
+      aria-label="Sort sessions by"
+      value={sidebar.sortBy}
+      onchange={(event) => setSortBy((event.currentTarget as HTMLSelectElement).value as SortBy)}
+    >
+      {#each sortChoices as choice (choice)}
+        <option value={choice}>{sortLabels[choice]}</option>
+      {/each}
+    </select>
+    <button
+      type="button"
+      class="icon-button sort-dir"
+      class:reversed={sidebar.sortReverse}
+      title={sortDirectionLabel}
+      aria-label={sortDirectionLabel}
+      onclick={toggleSortReverse}
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+        ><path d="M12 5v14M6 13l6 6 6-6" /></svg
+      >
+    </button>
+  </div>
   <nav>
     {#each groups as group (group.project)}
       {@const collapsed = filterWords.length === 0 && sidebar.collapsed.has(group.project)}
@@ -257,7 +338,7 @@
                   onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event)}>›</span
                 >
               {/if}
-              <span class="when">{sessionWhen(entry.mtime_ms)}</span>
+              <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
             </button>
             {#if current && nested && sidebar.agentsOpen}
               {#each agentRows as row (row.agent.id)}
@@ -318,11 +399,24 @@
   :global(body.resizing) { cursor: col-resize; user-select: none; }
   .brand { display: flex; align-items: center; gap: 2px; padding: 10px 10px 6px 16px; font-weight: 600; }
   .grow { flex: 1; }
-  .filter { padding: 0 10px 8px; }
+  .filter { padding: 0 10px 4px; }
   .filter input {
     width: 100%; font-size: var(--smaller); padding: 4px 8px;
     background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
   }
+  .sort-bar {
+    display: flex; align-items: center; gap: 4px; padding: 0 10px 6px 14px;
+    color: var(--muted); font-size: var(--tiny);
+  }
+  .sort-label { flex-shrink: 0; }
+  .sort-select {
+    flex: 1; min-width: 0; border: 0; background: transparent; color: var(--muted);
+    font-size: var(--tiny); padding: 2px 4px; border-radius: 5px; cursor: pointer;
+  }
+  .sort-select:hover { background: var(--hover); color: var(--fg); }
+  .sort-dir { padding: 3px; flex-shrink: 0; }
+  .sort-dir svg { width: 13px; height: 13px; transition: transform .12s; }
+  .sort-dir.reversed svg { transform: rotate(180deg); }
   nav { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
   .project + .project { margin-top: 6px; }
   .project-row { display: flex; align-items: center; gap: 2px; }
