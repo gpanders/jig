@@ -3,6 +3,7 @@
   import { openSession, reloadAll, showSidebar, view } from "../connection.ts";
   import { request } from "../rpc.ts";
   import {
+    archiveSession,
     projectLabels,
     sessionProject,
     sessionWhen,
@@ -11,6 +12,7 @@
     sortChoices,
     sortLabels,
     toggleSortReverse,
+    unarchiveSession,
   } from "../sidebar/store.svelte.ts";
   import { app, levels, viewed } from "../state.svelte.ts";
   import { transcript } from "../transcript/model.svelte.ts";
@@ -64,7 +66,12 @@
     }
     add("New session", () => openSession("new"));
     add("New session in directory…", () => (app.dirPickerOpen = true));
-    if (app.session) add("Rename session", () => (app.renaming = true));
+    if (app.session) {
+      const sid = app.session.id;
+      add("Rename session", () => (app.renaming = true));
+      if (sidebar.archived.has(sid)) add("Unarchive session", () => unarchiveSession(sid));
+      else add("Archive session", () => archiveSession(sid));
+    }
     if (app.viewing) add("Show the main agent", () => view(null));
     const others = sidebar.list.filter((entry) => entry.id !== app.session?.id);
     if (others.length > 0) {
@@ -100,6 +107,11 @@
       run: () => setSortBy(choice),
     })));
     add("Reverse session sort order", () => toggleSortReverse());
+    if (sidebar.archived.size > 0) {
+      add(sidebar.showArchived ? "Hide archived sessions" : "Show archived sessions", () => {
+        sidebar.showArchived = !sidebar.showArchived;
+      });
+    }
     add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => (app.options.timestamps = !app.options.timestamps));
     add("Jump to bottom", () => (transcript.pinned = true));
     add("Settings", () => (app.settingsOpen = true));

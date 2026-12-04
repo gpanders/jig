@@ -2,6 +2,8 @@
   import type { Agent, LiveState, SessionEntry } from "../protocol.ts";
   import {
     act,
+    archiveSession,
+    deleteSession,
     entryLive,
     groupLiveState,
     narrow,
@@ -16,6 +18,7 @@
     sortLabels,
     toggleProject,
     toggleSortReverse,
+    unarchiveSession,
     workspaceLabel,
     type SortBy,
   } from "./store.svelte.ts";
@@ -98,10 +101,14 @@
   });
 
   const filterWords = $derived(sidebar.filter.trim().toLowerCase().split(/\s+/).filter(Boolean));
+  const archivedCount = $derived(sidebar.list.filter((entry) => sidebar.archived.has(entry.id)).length);
+  let confirmingDelete = $state<string | null>(null);
+  let deleting = $state<string | null>(null);
 
   const groups = $derived.by((): ProjectGroup[] => {
     const byProject = new Map<string, SessionEntry[]>();
     for (const entry of sidebar.list) {
+      if (!sidebar.showArchived && sidebar.archived.has(entry.id) && entry.id !== sidebar.current) continue;
       const project = sessionProject(entry);
       byProject.set(project, [...(byProject.get(project) ?? []), entry]);
     }
@@ -165,6 +172,14 @@
   function newIn(cwd?: string) {
     act().open("new", cwd);
     picked();
+  }
+
+  async function confirmDelete(id: string) {
+    deleting = id;
+    const err = await deleteSession(id);
+    deleting = null;
+    confirmingDelete = null;
+    if (err) act().fail(`cannot delete session: ${err}`);
   }
 
   function toggleAgents(event: Event) {
@@ -308,38 +323,98 @@
             {@const current = entry.id === sidebar.current}
             {@const status = entryLive(entry, sidebar.live)}
             {@const ws = workspaceLabel(entry.cwd, group.project)}
-            <button
-              type="button"
-              class="session"
-              class:current={current && !sidebar.viewing}
-              title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
-              onclick={() => choose(entry)}
-            >
-              <span class="live {status?.state ?? 'none'}" title={status ? titles[status.state] : undefined}></span>
-              <span class="text">
-                <span class="name" class:untitled={!entry.title && !entry.preview}
-                  >{entry.title || entry.preview || "Untitled"}</span
+            {@const archived = sidebar.archived.has(entry.id)}
+            {@const canDelete = !status && !entry.locked && !current}
+            {#if confirmingDelete === entry.id}
+              <div class="confirm-row">
+                <span class="confirm-text">Delete session?</span>
+                <button
+                  type="button"
+                  class="confirm-yes"
+                  disabled={deleting === entry.id}
+                  onclick={() => confirmDelete(entry.id)}
                 >
-                {#if status?.activity}
-                  <span class="activity" class:error={status.state === "error"}>{status.activity}</span>
-                {/if}
-                {#if ws}
-                  <span class="where" title={entry.cwd}>{ws}</span>
-                {/if}
-              </span>
-              {#if current && nested}
-                <span
-                  class="twisty"
-                  class:open={sidebar.agentsOpen}
-                  role="button"
-                  tabindex="0"
-                  title={sidebar.agentsOpen ? "Hide child agents" : "Show child agents"}
-                  onclick={toggleAgents}
-                  onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event)}>›</span
+                  {deleting === entry.id ? "Deleting…" : "Delete"}
+                </button>
+                <button type="button" class="confirm-no" onclick={() => (confirmingDelete = null)}>Cancel</button>
+              </div>
+            {:else}
+              <div class="session-row" class:current={current && !sidebar.viewing} class:archived>
+                <button
+                  type="button"
+                  class="session"
+                  title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
+                  onclick={() => choose(entry)}
                 >
-              {/if}
-              <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
-            </button>
+                  <span class="live {status?.state ?? 'none'}" title={status ? titles[status.state] : undefined}></span>
+                  <span class="text">
+                    <span class="name" class:untitled={!entry.title && !entry.preview}
+                      >{entry.title || entry.preview || "Untitled"}</span
+                    >
+                    {#if status?.activity}
+                      <span class="activity" class:error={status.state === "error"}>{status.activity}</span>
+                    {/if}
+                    {#if ws}
+                      <span class="where" title={entry.cwd}>{ws}</span>
+                    {/if}
+                  </span>
+                  {#if current && nested}
+                    <span
+                      class="twisty"
+                      class:open={sidebar.agentsOpen}
+                      role="button"
+                      tabindex="0"
+                      title={sidebar.agentsOpen ? "Hide child agents" : "Show child agents"}
+                      onclick={toggleAgents}
+                      onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event)}>›</span
+                    >
+                  {/if}
+                  <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
+                </button>
+                <div class="session-actions">
+                  {#if archived}
+                    <button
+                      type="button"
+                      class="icon-button row-action"
+                      title="Unarchive session"
+                      aria-label="Unarchive session"
+                      onclick={() => unarchiveSession(entry.id)}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
+                        <path d="M12 17v-5M9.5 14.5 12 12l2.5 2.5" />
+                      </svg>
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="icon-button row-action"
+                      title="Archive session"
+                      aria-label="Archive session"
+                      onclick={() => archiveSession(entry.id)}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
+                        <path d="M10 12h4" />
+                      </svg>
+                    </button>
+                  {/if}
+                  {#if canDelete}
+                    <button
+                      type="button"
+                      class="icon-button row-action danger"
+                      title="Delete session"
+                      aria-label="Delete session"
+                      onclick={() => (confirmingDelete = entry.id)}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
+                      </svg>
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
             {#if current && nested && sidebar.agentsOpen}
               {#each agentRows as row (row.agent.id)}
                 <button
@@ -367,12 +442,29 @@
             >
               Show {page.hidden} more
             </button>
+          {:else if filterWords.length === 0 && sidebar.expanded.has(group.project) && group.entries.length > MAX_PER_PROJECT}
+            <button
+              type="button"
+              class="more"
+              onclick={() => sidebar.expanded.delete(group.project)}
+            >
+              Show less
+            </button>
           {/if}
         {/if}
       </div>
     {:else}
       <div class="empty">{filterWords.length > 0 ? "No matching sessions" : "No sessions yet"}</div>
     {/each}
+    {#if archivedCount > 0}
+      <button
+        type="button"
+        class="archived-toggle"
+        onclick={() => (sidebar.showArchived = !sidebar.showArchived)}
+      >
+        {sidebar.showArchived ? "Hide archived" : `Show ${archivedCount} archived`}
+      </button>
+    {/if}
   </nav>
   <div
     class="edge"
@@ -432,11 +524,40 @@
   @media (hover: none) {
     .project-add { opacity: 1; }
   }
+  .session-row { position: relative; display: flex; align-items: center; border-radius: 6px; }
+  .session-row:hover { background: var(--hover); }
+  .session-row.current { background: var(--hover); }
+  .session-row.archived { opacity: .6; }
+  .session-row .session { flex: 1; min-width: 0; background: transparent; }
+  .session-row .session:hover { background: transparent; }
   .session {
     display: flex; align-items: center; gap: 7px; width: 100%; text-align: left;
     border: 0; border-radius: 6px; padding: 5px 8px;
   }
   .session.current { background: var(--hover); }
+  .session-actions {
+    display: none; align-items: center; gap: 1px; padding-right: 4px; flex-shrink: 0;
+  }
+  .session-row:hover .session-actions, .session-row:focus-within .session-actions { display: flex; }
+  .session-row:hover .when, .session-row:focus-within .when { display: none; }
+  .row-action { padding: 3px; }
+  .row-action svg { width: 14px; height: 14px; }
+  .row-action.danger:hover { color: var(--error); }
+  @media (hover: none) {
+    .session-actions { display: flex; }
+  }
+  .confirm-row {
+    display: flex; align-items: center; gap: 6px; padding: 5px 8px;
+    border-radius: 6px; background: var(--soft); font-size: var(--tiny);
+  }
+  .confirm-text { flex: 1; color: var(--error); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .confirm-yes { border-color: var(--error); color: var(--error); padding: 1px 7px; font-size: var(--tiny); }
+  .confirm-yes:hover { background: var(--removed-bg); }
+  .confirm-no { border: 0; color: var(--muted); padding: 1px 6px; font-size: var(--tiny); }
+  .archived-toggle {
+    display: block; width: 100%; margin-top: 10px; text-align: left; border: 0; border-radius: 6px;
+    padding: 5px 8px; color: var(--muted); font-size: var(--tiny);
+  }
   .live { width: 7px; height: 7px; border-radius: 50%; background: var(--added); flex-shrink: 0; }
   .live.none { background: transparent; }
   .live.working { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }

@@ -3,6 +3,7 @@ import type { Agent, LiveState, LiveStatus, SessionEntry } from "../protocol.ts"
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
 const COLLAPSED_KEY = "jig.web.collapsedProjects";
+const ARCHIVED_KEY = "jig.web.archivedSessions";
 const SORT_KEY = "jig.web.sidebarSort";
 
 export const sortChoices = ["created", "updated", "name"] as const;
@@ -35,17 +36,17 @@ function saveSort() {
 
 const initialSort = loadSort();
 
-function loadCollapsed(): SvelteSet<string> {
+function loadSet(key: string): SvelteSet<string> {
   try {
-    const saved = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    const saved = JSON.parse(localStorage.getItem(key) ?? "[]");
     if (Array.isArray(saved)) return new SvelteSet(saved.filter((item): item is string => typeof item === "string"));
   } catch {}
   return new SvelteSet<string>();
 }
 
-function saveCollapsed() {
+function saveSet(key: string, values: SvelteSet<string>) {
   try {
-    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...sidebar.collapsed]));
+    localStorage.setItem(key, JSON.stringify([...values]));
   } catch {}
 }
 
@@ -61,7 +62,9 @@ export const sidebar = $state({
   filter: "",
   sortBy: initialSort.by,
   sortReverse: initialSort.reverse,
-  collapsed: loadCollapsed(),
+  collapsed: loadSet(COLLAPSED_KEY),
+  archived: loadSet(ARCHIVED_KEY),
+  showArchived: false,
   expanded: new SvelteSet<string>(),
 });
 
@@ -73,6 +76,29 @@ export function setSortBy(by: SortBy) {
 export function toggleSortReverse() {
   sidebar.sortReverse = !sidebar.sortReverse;
   saveSort();
+}
+
+export function archiveSession(id: string) {
+  if (!id || sidebar.archived.has(id)) return;
+  sidebar.archived.add(id);
+  saveSet(ARCHIVED_KEY, sidebar.archived);
+}
+
+export function unarchiveSession(id: string) {
+  if (!sidebar.archived.has(id)) return;
+  sidebar.archived.delete(id);
+  saveSet(ARCHIVED_KEY, sidebar.archived);
+}
+
+export async function deleteSession(id: string): Promise<string | null> {
+  const params = new URLSearchParams({ token, session: id });
+  const response = await fetch(`/sessions?${params}`, { method: "DELETE" }).catch(() => null);
+  if (!response) return "the proxy is not reachable";
+  if (!response.ok) return (await response.text()).trim() || "failed to delete session";
+  sidebar.list = sidebar.list.filter((entry) => entry.id !== id);
+  unarchiveSession(id);
+  listSessions();
+  return null;
 }
 
 export interface SidebarActions {
@@ -98,13 +124,13 @@ export function act(): SidebarActions {
 export function toggleProject(project: string) {
   if (sidebar.collapsed.has(project)) sidebar.collapsed.delete(project);
   else sidebar.collapsed.add(project);
-  saveCollapsed();
+  saveSet(COLLAPSED_KEY, sidebar.collapsed);
 }
 
 export function expandProject(project: string) {
   if (!project || !sidebar.collapsed.has(project)) return;
   sidebar.collapsed.delete(project);
-  saveCollapsed();
+  saveSet(COLLAPSED_KEY, sidebar.collapsed);
 }
 
 export async function listSessions() {
