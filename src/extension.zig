@@ -66,11 +66,7 @@ const timer_meta = "jig.timer";
 pub const max_timers: u32 = 256;
 
 /// The functions of the `jig.json` table.
-pub const json_functions = .{
-    .{ "encode", jsonEncode },
-    .{ "decode", jsonDecode },
-    .{ "array", jsonArray },
-};
+pub const json_functions = lua.json_functions;
 
 /// The functions of the `jig.model` table.
 pub const model_functions = .{
@@ -659,10 +655,7 @@ pub const Host = struct {
         const state = vm.state;
         c.lua_createtable(state, 0, functions.len + 1);
         registerFunctions(state, self, functions);
-        c.lua_createtable(state, 0, json_functions.len + 1);
-        registerFunctions(state, self, json_functions);
-        lua.pushNull(state);
-        c.lua_setfield(state, -2, "null");
+        lua.pushJsonTable(state);
         c.lua_setfield(state, -2, "json");
         c.lua_createtable(state, 0, ui_functions.len);
         registerFunctions(state, self, ui_functions);
@@ -6213,39 +6206,6 @@ fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
     if (std.mem.eql(u8, key, "actions")) lua.raise(state, "jig.actions cannot be set", .{});
     c.lua_rawset(state, 1);
     return 0;
-}
-
-fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    c.luaL_checkany(state, 1);
-    lua.pushString(state, encode(state, Host.of(state).jobArena(), 1, "jig.json.encode"));
-    return 1;
-}
-
-fn jsonDecode(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    var len: usize = 0;
-    const text = c.luaL_checklstring(state, 1, &len)[0..len];
-    const arena = Host.of(state).jobArena();
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => outOfMemory(state),
-        else => lua.raise(state, "jig.json.decode: the text is not JSON", .{}),
-    };
-    if (value == .null) lua.pushNull(state) else lua.pushJson(state, value);
-    return 1;
-}
-
-fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    if (c.lua_type(state, 1) <= c.LUA_TNIL) {
-        c.lua_settop(state, 0);
-        c.lua_createtable(state, 0, 0);
-    } else {
-        c.luaL_checktype(state, 1, c.LUA_TTABLE);
-        c.lua_settop(state, 1);
-    }
-    lua.markArray(state, 1);
-    return 1;
 }
 
 const testing = std.testing;

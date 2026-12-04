@@ -278,6 +278,67 @@ pub const Vm = struct {
         return new;
     }
 
+    /// Returns an `Allocator` whose allocations count against the VM's memory limit.
+    pub fn allocator(self: *Vm) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &allocator_vtable,
+        };
+    }
+
+    const allocator_vtable: Allocator.VTable = .{
+        .alloc = zigAlloc,
+        .resize = zigResize,
+        .remap = zigRemap,
+        .free = zigFree,
+    };
+
+    fn zigAlloc(ctx: *anyopaque, len: usize, align_val: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Vm = @ptrCast(@alignCast(ctx));
+        std.debug.assert(self.used <= self.limit);
+        if (len > self.limit - self.used) return null;
+        const ptr = self.gpa.rawAlloc(len, align_val, ret_addr) orelse return null;
+        self.used += len;
+        return ptr;
+    }
+
+    fn zigResize(
+        ctx: *anyopaque,
+        memory: []u8,
+        align_val: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
+        const self: *Vm = @ptrCast(@alignCast(ctx));
+        std.debug.assert(memory.len <= self.used);
+        if (new_len > memory.len and new_len - memory.len > self.limit - self.used) return false;
+        if (!self.gpa.rawResize(memory, align_val, new_len, ret_addr)) return false;
+        self.used = self.used - memory.len + new_len;
+        return true;
+    }
+
+    fn zigRemap(
+        ctx: *anyopaque,
+        memory: []u8,
+        align_val: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
+        const self: *Vm = @ptrCast(@alignCast(ctx));
+        std.debug.assert(memory.len <= self.used);
+        if (new_len > memory.len and new_len - memory.len > self.limit - self.used) return null;
+        const ptr = self.gpa.rawRemap(memory, align_val, new_len, ret_addr) orelse return null;
+        self.used = self.used - memory.len + new_len;
+        return ptr;
+    }
+
+    fn zigFree(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, ret_addr: usize) void {
+        const self: *Vm = @ptrCast(@alignCast(ctx));
+        std.debug.assert(memory.len <= self.used);
+        self.gpa.rawFree(memory, align_val, ret_addr);
+        self.used -= memory.len;
+    }
+
     fn checkAbort(state: ?State, _: [*c]c.lua_Debug) callconv(.c) void {
         const self = of(state.?);
         const stop = self.stopNow() orelse return;
@@ -653,6 +714,104 @@ pub fn toJson(
         },
     };
     return out.written();
+}
+
+/// The functions of the `jig.json` table.
+pub const json_functions = .{
+    .{ "encode", jsonEncode },
+    .{ "decode", jsonDecode },
+    .{ "array", jsonArray },
+};
+
+/// Pushes a `jig.json` table containing `encode`, `decode`, `array`, and `null`.
+pub fn pushJsonTable(state: State) void {
+    c.lua_createtable(state, 0, json_functions.len + 1);
+    inline for (json_functions) |entry| {
+        c.lua_pushcclosure(state, entry[1], 0);
+        c.lua_setfield(state, -2, entry[0]);
+    }
+    pushNull(state);
+    c.lua_setfield(state, -2, "null");
+}
+
+fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    c.luaL_checkany(state, 1);
+    const vm = Vm.of(state);
+    var out: Io.Writer.Allocating = .init(vm.allocator());
+    var encoder: Encoder = .init(&out.writer);
+    encoder.write(state, 1) catch |err| {
+        out.deinit();
+        switch (err) {
+            error.WriteFailed => return outOfMemory(state),
+            error.Unsupported => return raise(state, "jig.json.encode: {s}", .{encoder.problem}),
+        }
+    };
+    if (c.lua_checkstack(state, 2) == 0) {
+        out.deinit();
+        return raise(state, "not enough stack space", .{});
+    }
+    const Push = struct {
+        bytes: []const u8,
+        const Self = @This();
+        fn run(s: ?State) callconv(.c) c_int {
+            const payload: *const Self = @ptrCast(@alignCast(c.lua_touserdata(s, 1).?));
+            pushString(s.?, payload.bytes);
+            return 1;
+        }
+    };
+    var payload: Push = .{ .bytes = out.written() };
+    c.lua_pushcclosure(state, Push.run, 0);
+    c.lua_pushlightuserdata(state, &payload);
+    const status = c.lua_pcallk(state, 1, 1, 0, 0, null);
+    out.deinit();
+    if (status != c.LUA_OK) return c.lua_error(state);
+    return 1;
+}
+
+fn jsonDecode(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    var len: usize = 0;
+    const text = c.luaL_checklstring(state, 1, &len)[0..len];
+    const vm = Vm.of(state);
+    var scratch: std.heap.ArenaAllocator = .init(vm.allocator());
+    var value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, .{}) catch |err| {
+        scratch.deinit();
+        switch (err) {
+            error.OutOfMemory => return outOfMemory(state),
+            else => return raise(state, "jig.json.decode: the text is not JSON", .{}),
+        }
+    };
+    if (c.lua_checkstack(state, 2) == 0) {
+        scratch.deinit();
+        return raise(state, "not enough stack space", .{});
+    }
+    const Push = struct {
+        fn run(s: ?State) callconv(.c) c_int {
+            const ptr: *const std.json.Value = @ptrCast(@alignCast(c.lua_touserdata(s, 1).?));
+            if (ptr.* == .null) pushNull(s.?) else pushJson(s.?, ptr.*);
+            return 1;
+        }
+    };
+    c.lua_pushcclosure(state, Push.run, 0);
+    c.lua_pushlightuserdata(state, &value);
+    const status = c.lua_pcallk(state, 1, 1, 0, 0, null);
+    scratch.deinit();
+    if (status != c.LUA_OK) return c.lua_error(state);
+    return 1;
+}
+
+fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (c.lua_type(state, 1) <= c.LUA_TNIL) {
+        c.lua_settop(state, 0);
+        c.lua_createtable(state, 0, 0);
+    } else {
+        c.luaL_checktype(state, 1, c.LUA_TTABLE);
+        c.lua_settop(state, 1);
+    }
+    markArray(state, 1);
+    return 1;
 }
 
 const testing = std.testing;

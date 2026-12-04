@@ -101,7 +101,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "`jig`. No `os`, file `io`, `require`, or `debug`.\n" ++
             "Call tools with `local text, err, details = jig.tools.<name>(args)`. Run calls concurrently with " ++
             "`local results, errors = jig.parallel(f1, f2, ...)` (up to 16 at once).\n" ++
-            "Discover unlisted tools with `jig.catalog.search`, `jig.catalog.describe`, and `jig.catalog.list`.\n" ++
+            "Discover unlisted tools with `jig.catalog.search`, `jig.catalog.describe`, and `jig.catalog.list`. " ++
+            "JSON: `jig.json.encode`, `decode`, `array`, `null`.\n" ++
             "Limits: {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "---@param ... fun(): any\n" ++
@@ -421,7 +422,10 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "write");
         lua.c.lua_setglobal(state, "io");
 
-        lua.c.lua_createtable(state, 0, 3);
+        lua.c.lua_createtable(state, 0, 4);
+
+        lua.pushJsonTable(state);
+        lua.c.lua_setfield(state, -2, "json");
 
         lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
         for (self.offered_tools) |tool| {
@@ -2329,6 +2333,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
 
     const desc = try describe(arena, offered, .{});
     try testing.expect(std.mem.find(u8, desc, "jig.parallel") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.json") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.search") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.describe") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.list") != null);
@@ -2556,6 +2561,67 @@ test "lua renderCall emits a lua code part with the script lines" {
     try testing.expectEqual(null, code.lines[0].number);
     try testing.expectEqualStrings("local x = \"hi\"", code.lines[0].text);
     try testing.expectEqualStrings("return x", code.lines[1].text);
+}
+
+test "lua tool exposes jig.json encode, decode, array, and null within the VM memory limit" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const round_trip = dir.call("lua", .{
+        .script =
+        \\local json = jig.json
+        \\assert(json.encode({}) == "{}")
+        \\assert(json.encode(json.array()) == "[]")
+        \\assert(json.encode(json.array({})) == "[]")
+        \\assert(json.encode({ 1, "a", false }) == '[1,"a",false]')
+        \\assert(json.encode({ a = { 1.5 } }) == '{"a":[1.5]}')
+        \\assert(json.encode("x") == '"x"')
+        \\assert(json.encode({ json.null }) == "[null]")
+        \\for _, text in ipairs({ "{}", "[]", "null", "true", "42", '"hi"' }) do
+        \\  assert(json.encode(json.decode(text)) == text, text)
+        \\end
+        \\local value = json.decode('{"list":[1,null,3],"gone":null}')
+        \\assert(#value.list == 3 and value.list[2] == json.null and value.gone == nil)
+        \\assert(not pcall(json.encode, { [1.5] = "x" }))
+        \\assert(not pcall(json.decode, "{"))
+        \\assert(not pcall(json.encode, function() end))
+        \\return json.encode({ ok = true })
+        ,
+    });
+    try testing.expect(!round_trip.is_error);
+    try testing.expectEqualStrings("{\"ok\":true}", round_trip.text);
+
+    // Repeated encode/decode loops must not accumulate memory outside the VM cap.
+    var capped_ctx = dir.context();
+    capped_ctx.lua.memory = 512 * 1024;
+    const loop_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\local payload = string.rep("x", 16 * 1024)
+        \\for _ = 1, 64 do
+        \\  local encoded = jig.json.encode({ data = payload })
+        \\  local decoded = jig.json.decode(encoded)
+        \\  assert(decoded.data == payload)
+        \\end
+        \\return "ok"
+        ,
+    }, .{});
+    const looped = dir.registry.call(capped_ctx, dir.arena(), "lua", loop_args);
+    try testing.expect(!looped.is_error);
+    try testing.expectEqualStrings("ok", looped.text);
+
+    // Decoding JSON exceeding the VM memory limit fails cleanly without leaking.
+    const big_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\local items = {}
+        \\for i = 1, 4000 do items[i] = '{"a":1,"b":"hello"}' end
+        \\local huge = "[" .. table.concat(items, ",") .. "]"
+        \\local ok = pcall(jig.json.decode, huge)
+        \\return ok
+        ,
+    }, .{});
+    const big = dir.registry.call(capped_ctx, dir.arena(), "lua", big_args);
+    try testing.expect(!big.is_error);
+    try testing.expectEqualStrings("false", big.text);
 }
 
 test "lua tool timeout argument overrides default, allows large or zero values, and rejects negative" {
