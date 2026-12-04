@@ -56,6 +56,7 @@ The web UI is a Svelte and TypeScript app in `src/web`. The build installs the p
 
 - `mise run web-dev` serves the UI at `http://localhost:5173` and reloads it on every change. It sends the other requests to `jig web` on port `7419`. Set `JIG_WEB` to use another address. Open the page with the token of `jig web`: `http://localhost:5173/?token=TOKEN`.
 - `mise run lint` type-checks the UI.
+- `src/web/src/transcript/transcript.ts` builds the transcript's DOM without Svelte, so that a long session replays fast. Svelte components make the rest of the page.
 - `src/web/src/protocol.ts` holds the protocol's TypeScript types. A test generates them from the Zig types. Run `mise run web-types` after a change to the protocol.
 
 ## Vendored libraries

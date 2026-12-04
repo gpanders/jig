@@ -1,0 +1,67 @@
+import { token } from "../state.svelte.ts";
+
+const DIRECT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const IMAGE_NAME_RE = /\.(png|jpe?g|gif|webp|tiff?|heic|heif|bmp|avif)$/i;
+
+function isImage(file: File, mime: string) {
+  return (mime || file.type || "").toLowerCase().startsWith("image/") || IMAGE_NAME_RE.test(file.name);
+}
+
+export function imageFiles(transfer: DataTransfer | null): File[] {
+  if (!transfer) return [];
+  const files: File[] = [];
+  for (const item of transfer.items ?? []) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file && isImage(file, item.type)) files.push(file);
+  }
+  if (files.length > 0) return files;
+  return [...(transfer.files ?? [])].filter((file) => isImage(file, file.type));
+}
+
+// A model takes PNG, JPEG, GIF and WebP up to a size limit. Other images
+// convert to PNG, then to smaller JPEGs until one fits.
+async function prepare(file: File): Promise<Blob> {
+  if (DIRECT_IMAGE_TYPES.has(file.type.toLowerCase()) && file.size <= MAX_IMAGE_BYTES) return file;
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return file;
+  }
+  try {
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d");
+    if (!context) return file;
+    const render = (scale: number, type: string, quality?: number) => {
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, quality));
+    };
+    const png = await render(1, "image/png");
+    if (png && png.size <= MAX_IMAGE_BYTES) return png;
+    for (const scale of [1, 0.75, 0.5, 0.35]) {
+      const jpeg = await render(scale, "image/jpeg", 0.85);
+      if (jpeg && jpeg.size <= MAX_IMAGE_BYTES) return jpeg;
+    }
+    return file;
+  } finally {
+    bitmap.close();
+  }
+}
+
+/** Uploads an image, and returns the path where the core can read it. */
+export async function upload(file: File): Promise<string> {
+  const payload = await prepare(file);
+  const response = await fetch(`/upload?token=${encodeURIComponent(token)}`, {
+    method: "POST",
+    headers: { "Content-Type": payload.type || file.type || "application/octet-stream" },
+    body: payload,
+  });
+  if (!response.ok) throw new Error((await response.text()).trim() || `upload failed (${response.status})`);
+  const path: string = (await response.json()).path || "";
+  if (!path) throw new Error("upload returned no path");
+  return path;
+}
