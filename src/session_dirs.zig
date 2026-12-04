@@ -124,6 +124,55 @@ pub fn findSessionCwd(arena: Allocator, io: Io, root_path: []const u8, id: []con
     return null;
 }
 
+pub const DeleteError = error{ NotFound, Busy, AccessDenied, Unexpected };
+
+/// Permanently removes the saved journal and companion directory for `sid`.
+/// Returns `error.Busy` if a core holds the journal lock, or `error.NotFound`
+/// if no saved journal matches `sid`.
+pub fn deleteSession(io: Io, root_path: []const u8, sid: []const u8) DeleteError!void {
+    if (!validSessionId(sid)) return error.NotFound;
+    var root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.NotFound,
+        error.AccessDenied => return error.AccessDenied,
+        else => return error.Unexpected,
+    };
+    defer root_dir.close(io);
+
+    var name_buf: [Journal.id_len + Journal.extension.len]u8 = undefined;
+    const filename = std.mem.print(&name_buf, "{s}" ++ Journal.extension, .{sid}) catch return error.NotFound;
+
+    var entries = root_dir.iterate();
+    while (entries.next(io) catch return error.Unexpected) |entry| {
+        if (entry.kind != .directory) continue;
+        var sub = root_dir.openDir(io, entry.name, .{}) catch continue;
+        defer sub.close(io);
+
+        const file = sub.openFile(io, filename, .{
+            .mode = .read_write,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            error.WouldBlock => return error.Busy,
+            error.AccessDenied => return error.AccessDenied,
+            else => return error.Unexpected,
+        };
+        defer file.close(io);
+
+        sub.deleteFile(io, filename) catch |err| switch (err) {
+            error.FileNotFound => {},
+            error.AccessDenied => return error.AccessDenied,
+            else => return error.Unexpected,
+        };
+        sub.deleteTree(io, sid) catch |err| switch (err) {
+            error.AccessDenied => return error.AccessDenied,
+            else => return error.Unexpected,
+        };
+        return;
+    }
+    return error.NotFound;
+}
+
 /// Lists non-empty saved sessions under `root_path`, newest first.
 /// When `cwd` is non-null, lists only that project's directory.
 /// Returns an empty slice when the target directory does not exist.
@@ -657,4 +706,42 @@ test "findSessionCwd locates a saved session across project directories" {
     try testing.expectEqualStrings(proj, found.?);
     try testing.expectEqual(@as(?[]const u8, null), try findSessionCwd(arena, io, state, "missing"));
     try testing.expectEqual(@as(?[]const u8, null), try findSessionCwd(arena, io, state, "../escape"));
+}
+
+test "deleteSession removes journal and companion directory, and refuses locked or missing sessions" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "my-project" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    var j: Journal = undefined;
+    const sid = "20260102T050000-abcdef02";
+    try j.create(io, dir, sid, proj);
+    _ = try j.user("hello", 0);
+    try dir.createDirPath(io, sid ++ "/output");
+    try dir.writeFile(io, .{ .sub_path = sid ++ "/output/call.txt", .data = "out" });
+
+    // Locked journal cannot be deleted.
+    try testing.expectError(error.Busy, deleteSession(io, state, sid));
+    j.close();
+
+    // Invalid or unknown IDs return NotFound.
+    try testing.expectError(error.NotFound, deleteSession(io, state, "../escape"));
+    try testing.expectError(error.NotFound, deleteSession(io, state, "20260102T050000-00000000"));
+
+    // Unlocked journal and its companion directory are removed.
+    try deleteSession(io, state, sid);
+    try testing.expectError(error.FileNotFound, dir.statFile(io, sid ++ Journal.extension, .{}));
+    try testing.expectError(error.FileNotFound, dir.statFile(io, sid, .{}));
+    try testing.expectError(error.NotFound, deleteSession(io, state, sid));
 }

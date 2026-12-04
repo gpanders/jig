@@ -37,6 +37,7 @@ const api_get_paths: std.StaticStringMap(void) = .initComptime(.{
     .{ "/events", {} },
     .{ "/sessions", {} },
     .{ "/status", {} },
+    .{ "/dirs", {} },
 });
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
@@ -614,6 +615,10 @@ pub const App = struct {
             self.handlePost(arena, req, path, query_raw);
             return req.head.keep_alive and !self.stop_requested.load(.acquire);
         }
+        if (method == .DELETE) {
+            self.handleDelete(arena, req, path, query_raw);
+            return req.head.keep_alive;
+        }
         respondText(req, .method_not_allowed, "method not allowed\n");
         return false;
     }
@@ -755,6 +760,28 @@ pub const App = struct {
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         jw.write(.{ .session = opened }) catch return respondText(req, .internal_server_error, "encode failed\n");
         respondJson(req, .ok, out.written());
+    }
+
+    fn handleDelete(
+        self: *App,
+        arena: Allocator,
+        req: *http.Server.Request,
+        path: []const u8,
+        query_raw: []const u8,
+    ) void {
+        if (!std.mem.eql(u8, path, "/sessions")) {
+            return respondText(req, .not_found, "not found\n");
+        }
+        const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
+        if (sid.len == 0) return respondText(req, .bad_request, "missing session\n");
+        self.cores.deleteSession(arena, sid) catch |err| switch (err) {
+            error.NotFound => return respondText(req, .not_found, "unknown session\n"),
+            error.Busy => return respondText(req, .conflict, "session is active\n"),
+            error.Failed, error.OutOfMemory => {
+                return respondText(req, .internal_server_error, "failed to delete session\n");
+            },
+        };
+        respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
 
     fn handleUpload(self: *App, arena: Allocator, req: *http.Server.Request) void {
@@ -2228,6 +2255,10 @@ test "web: /dirs lists matching subdirectories and /open validates cwd" {
 
     const host = try arena.print("127.0.0.1:{d}", .{port});
 
+    // /dirs requires the token.
+    const no_tok = try rawHttp(arena, io, port, "GET", "/dirs?path=~", host, "");
+    try testing.expectEqual(@as(u16, 403), no_tok.status);
+
     // Listing tmp/ returns sorted visible subdirectories (excluding note.txt and .hidden).
     const list_all = try rawHttp(
         arena,
@@ -2317,6 +2348,74 @@ test "web: /dirs lists matching subdirectories and /open validates cwd" {
         try arena.print("{{\"session\":\"new\",\"cwd\":\"{s}/note.txt\"}}", .{tmp.path()}),
     );
     try testing.expectEqual(@as(u16, 400), open_file.status);
+}
+
+test "web: DELETE /sessions removes unlocked sessions and rejects locked, missing, or unauthenticated requests" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sessions_root = try Io.Dir.path.join(arena, &.{ tmp.path(), "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ tmp.path(), "proj" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const sdir = try session_dirs.openDir(io, sessions_root, proj);
+    defer sdir.close(io);
+
+    const Journal = @import("Journal.zig");
+    var j: Journal = undefined;
+    const sid = "20260102T060000-abcdef03";
+    try j.create(io, sdir, sid, proj);
+    _ = try j.user("hello", 0);
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env = try tmp.env(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = sessions_root,
+        .assets_dir = null,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+    defer {
+        app.requestReload();
+        _ = run_task.await(io);
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+
+    const del_url = try arena.print("/sessions?token=tok123&session={s}", .{sid});
+
+    const no_tok = try rawHttp(arena, io, port, "DELETE", try arena.print("/sessions?session={s}", .{sid}), host, "");
+    try testing.expectEqual(@as(u16, 403), no_tok.status);
+
+    const no_sid = try rawHttp(arena, io, port, "DELETE", "/sessions?token=tok123", host, "");
+    try testing.expectEqual(@as(u16, 400), no_sid.status);
+
+    const locked = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
+    try testing.expectEqual(@as(u16, 409), locked.status);
+
+    j.close();
+
+    const deleted = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
+    try testing.expectEqual(@as(u16, 204), deleted.status);
+
+    const gone = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
+    try testing.expectEqual(@as(u16, 404), gone.status);
 }
 
 test "web: connectEventsClient returns Unavailable while stopping without opening a session" {

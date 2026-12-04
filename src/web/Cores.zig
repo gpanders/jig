@@ -433,6 +433,26 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]cons
     return core.currentId(arena) orelse error.Unavailable;
 }
 
+pub const DeleteError = error{ NotFound, Busy, Failed, OutOfMemory };
+
+/// Deletes the saved session `sid` from disk when no live core holds it.
+pub fn deleteSession(self: *Cores, arena: Allocator, sid: []const u8) DeleteError!void {
+    self.open_lock.lockUncancelable(self.io);
+    defer self.open_lock.unlock(self.io);
+
+    if (!session_dirs.validSessionId(sid)) return error.NotFound;
+    if (self.findSpawned(sid) != null) return error.Busy;
+    const sock = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
+    if (socketAccepts(self.io, sock)) return error.Busy;
+
+    const root = self.sessions_root orelse return error.NotFound;
+    session_dirs.deleteSession(self.io, root, sid) catch |err| switch (err) {
+        error.NotFound => return error.NotFound,
+        error.Busy => return error.Busy,
+        error.AccessDenied, error.Unexpected => return error.Failed,
+    };
+}
+
 fn openDefault(self: *Cores, arena: Allocator) OpenError!?[]const u8 {
     const first = self.first orelse {
         const entries = self.collectSessions(arena, true, "") catch |err| switch (err) {
