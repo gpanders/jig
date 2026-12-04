@@ -85,6 +85,7 @@ function handle(message: Notification) {
       app.restartPending = "";
       reloadProxy();
       break;
+    case "run_action": break;
     case "agent_start":
     case "agent_update":
       app.agents.set(message.params.id, message.params);

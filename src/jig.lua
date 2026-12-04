@@ -545,6 +545,15 @@ jig.ui = {}
 ---@return jig.Dialog
 function jig.ui.dialog(questions, fn) end
 
+---Invokes a UI action named `"<ui>:<action>"` (such as `"tui:open_editor"`)
+---with optional JSON-encodable `args`. Inside a `jig.action` callback invoked
+---by a UI, targets that UI; otherwise targets every matching attached UI that
+---declared the action. Returns false when no matching attached UI declares it.
+---@param name string
+---@param args? table
+---@return boolean
+function jig.ui.action(name, args) end
+
 ---@class jig.Action Currently available action.
 ---@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.
 ---@field label string Human-readable label.

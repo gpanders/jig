@@ -158,3 +158,11 @@ end
 ```
 
 `trigger()` takes no arguments and returns `false` if the action is no longer available when invoked.
+
+To invoke a UI's own action from Lua, call `jig.ui.action(name, args?)` with `"<ui>:<action>"` and an optional JSON-encodable table of arguments:
+
+```lua
+jig.ui.action("tui:set_view", { thinking = "expanded" })
+```
+
+Inside a `jig.action` callback triggered by a UI, `jig.ui.action` targets that UI. Outside one, it targets every matching attached UI that declared the action. It returns `false` when no matching attached UI declares the action.

@@ -143,6 +143,7 @@ export interface Notifications {
   prompts_returned: { count: number; text: string };
   restart_pending: string;
   restarting: null;
+  run_action: { name: string; args: unknown };
 }
 
 export interface Requests {

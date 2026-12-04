@@ -498,6 +498,7 @@ test "every message is one line and reads back as the same message" {
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .{ .restart_pending = "end of turn" },
         .restarting,
+        .{ .run_action = .{ .name = "open_editor", .args = .{ .text = "{\"path\":\"init.lua\"}" } } },
     };
     const MessageTag = std.meta.Tag(Message);
     var seen_messages: std.EnumSet(MessageTag) = .empty;

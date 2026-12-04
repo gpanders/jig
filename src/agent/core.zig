@@ -130,6 +130,9 @@ pub const Core = struct {
     /// Number of contextual core/tool actions at the front of `available`.
     /// Guarded by `status_lock`.
     core_actions: usize = 0,
+    /// Snapshot of currently attached UIs and their declared actions.
+    /// Guarded by `status_lock`.
+    attached_uis: []const AttachedUi = &.{},
     /// The values that extensions publish. Must outlive the core.
     vars: ?*Vars,
     /// Runs the functions of extension actions.
@@ -144,6 +147,19 @@ pub const Core = struct {
     pub const AgentEnded = struct {
         ctx: *anyopaque,
         call: *const fn (ctx: *anyopaque, agent: []const u8) void,
+    };
+
+    pub const AttachedUi = struct {
+        serial: u32,
+        name: []const u8,
+        actions: []const []const u8 = &.{},
+
+        pub fn hasAction(self: AttachedUi, name: []const u8) bool {
+            for (self.actions) |entry| {
+                if (std.mem.eql(u8, entry, name)) return true;
+            }
+            return false;
+        }
     };
 
     pub const Wake = struct {
@@ -239,6 +255,14 @@ pub const Core = struct {
         catalog: CatalogState,
         /// `trigger` asks for an action by name. The loop owns the name.
         trigger: []const u8,
+        /// `runUiAction` asks matching attached UI(s) to run a UI action.
+        /// The loop owns the strings.
+        ui_action: struct {
+            target_serial: ?u32,
+            ui: []const u8,
+            name: []const u8,
+            args: []const u8,
+        },
         /// `compactAgent` asks to compact the root with optional `instructions`.
         /// The loop owns the string.
         compact: []const u8,
@@ -1472,6 +1496,11 @@ pub const Core = struct {
             .job_output => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
             .trigger => |text| self.gpa.free(text),
+            .ui_action => |req| {
+                self.gpa.free(req.ui);
+                self.gpa.free(req.name);
+                self.gpa.free(req.args);
+            },
             .compact => |instructions| self.gpa.free(instructions),
             .activity => |set| {
                 self.gpa.free(set.agent);
@@ -1504,6 +1533,7 @@ pub const Core = struct {
         if (self.caller) |caller| if (caller.set_changed) |set| set(caller.ctx, null);
         if (self.vars) |vars| vars.changed = null;
         actions.freeList(self.gpa, self.available);
+        owned_mem.deinit(self.gpa, self.attached_uis);
         self.root.deinit();
         self.gpa.free(self.id);
         models.freeUsed(self.gpa, &self.used);
@@ -1580,6 +1610,58 @@ pub const Core = struct {
         }
         const copy = self.gpa.dupe(u8, name) catch return false;
         self.events.putUncancelable(self.io, .{ .trigger = copy }) catch unreachable;
+        return true;
+    }
+
+    /// Replaces the attached-UI snapshot used by `runUiAction`. Owned by the loop.
+    pub fn setAttachedUis(self: *Core, snapshot: []const AttachedUi) void {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        owned_mem.deinit(self.gpa, self.attached_uis);
+        self.attached_uis = snapshot;
+    }
+
+    /// Asks matching attached UI(s) to run `action_name` with optional JSON
+    /// `args_json`. When `target_serial` is set, routes only to that UI.
+    /// Returns false when the core is not running or no matching attached UI
+    /// declares `action_name`.
+    pub fn runUiAction(
+        self: *Core,
+        target_serial: ?u32,
+        ui_name: []const u8,
+        action_name: []const u8,
+        args_json: []const u8,
+    ) bool {
+        if (!self.loop_running.load(.acquire)) return false;
+        {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            var matched = false;
+            for (self.attached_uis) |ui| {
+                if (target_serial) |wanted| if (ui.serial != wanted) continue;
+                if (std.mem.eql(u8, ui.name, ui_name) and ui.hasAction(action_name)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        const owned_ui = self.gpa.dupe(u8, ui_name) catch return false;
+        const owned_name = self.gpa.dupe(u8, action_name) catch {
+            self.gpa.free(owned_ui);
+            return false;
+        };
+        const owned_args = self.gpa.dupe(u8, args_json) catch {
+            self.gpa.free(owned_ui);
+            self.gpa.free(owned_name);
+            return false;
+        };
+        self.events.putUncancelable(self.io, .{ .ui_action = .{
+            .target_serial = target_serial,
+            .ui = owned_ui,
+            .name = owned_name,
+            .args = owned_args,
+        } }) catch unreachable;
         return true;
     }
 
@@ -7375,7 +7457,13 @@ test "run_action invokes core and custom extension actions by name" {
             return .{ .ctx = self, .call = call, .stop = stop, .list = list, .lookup = lookup };
         }
 
-        fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
+        fn call(
+            ctx: *anyopaque,
+            function: i32,
+            args_json: []const u8,
+            _: ?u32,
+            ended: actions.Ended,
+        ) error{OutOfMemory}!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             defer ended.call();
             try self.called.print(testing.allocator, "{d}:{s};", .{ function, args_json });
@@ -7460,7 +7548,13 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
             };
         }
 
-        fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
+        fn call(
+            ctx: *anyopaque,
+            function: i32,
+            args_json: []const u8,
+            _: ?u32,
+            ended: actions.Ended,
+        ) error{OutOfMemory}!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             defer ended.call();
             try self.called.print(testing.allocator, "{d}:{s};", .{ function, args_json });
@@ -7615,6 +7709,67 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
     try web_log.waitFor(.actions, web_before + 1);
     try testing.expect(!hasAvailable(lastActions(&tui_log), "tui.only"));
     try testing.expect(hasAvailable(lastActions(&web_log), "tui.only"));
+}
+
+test "runUiAction routes to matching attached UIs and targets invoking peer" {
+    var tui1: EventLog = .{};
+    defer tui1.deinit();
+    var tui2: EventLog = .{};
+    defer tui2.deinit();
+    var web: EventLog = .{};
+    defer web.deinit();
+
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+
+    // Attach two TUIs declaring `open_editor` and one web UI without it.
+    try harness.sendFrom(tui1.deliveries(), .{ .attach = .{
+        .name = try testing.allocator.dupe(u8, "tui"),
+        .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "open_editor" }}),
+    } });
+    try tui1.waitFor(.response, 1);
+
+    try harness.sendFrom(tui2.deliveries(), .{ .attach = .{
+        .name = try testing.allocator.dupe(u8, "tui"),
+        .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "open_editor" }}),
+    } });
+    try tui2.waitFor(.response, 1);
+
+    try harness.sendFrom(web.deliveries(), .{ .attach = .{
+        .name = try testing.allocator.dupe(u8, "web"),
+    } });
+    try web.waitFor(.response, 1);
+
+    // Undeclared action or mismatched UI returns false.
+    try testing.expect(!harness.core.runUiAction(null, "tui", "missing", ""));
+    try testing.expect(!harness.core.runUiAction(null, "web", "open_editor", ""));
+
+    // Unscoped target broadcasts to both matching TUIs.
+    try testing.expect(harness.core.runUiAction(null, "tui", "open_editor", "{\"path\":\"a.lua\"}"));
+    try tui1.waitFor(.run_action, 1);
+    try tui2.waitFor(.run_action, 1);
+    try testing.expectEqual(@as(usize, 0), web.count(.run_action));
+
+    // Peer-targeted call routes only to the first TUI.
+    const first_serial = blk: {
+        harness.core.status_lock.lockUncancelable(testing.io);
+        defer harness.core.status_lock.unlock(testing.io);
+        for (harness.core.attached_uis) |ui| {
+            if (std.mem.eql(u8, ui.name, "tui")) break :blk ui.serial;
+        }
+        unreachable;
+    };
+    try testing.expect(harness.core.runUiAction(first_serial, "tui", "open_editor", "{\"path\":\"b.lua\"}"));
+    try tui1.waitFor(.run_action, 2);
+    // Round-trip a status request on tui2 to confirm no second run_action was queued for it.
+    try harness.sendFrom(tui2.deliveries(), .status);
+    try tui2.waitFor(.response, 2);
+    try testing.expectEqual(@as(usize, 1), tui2.count(.run_action));
+
+    const last = tui1.events.items[tui1.events.items.len - 1].run_action;
+    try testing.expectEqualStrings("open_editor", last.name);
+    try testing.expectEqualStrings("{\"path\":\"b.lua\"}", last.args.text);
 }
 
 test "a dialog stays open while no UI is attached and opens again in the next UI" {
@@ -11593,7 +11748,7 @@ const Holding = struct {
         return if (std.mem.eql(u8, name, "hold")) 1 else null;
     }
 
-    fn call(ctx: *anyopaque, _: i32, _: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
+    fn call(ctx: *anyopaque, _: i32, _: []const u8, _: ?u32, ended: actions.Ended) error{OutOfMemory}!void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
         {
             self.mutex.lockUncancelable(testing.io);
@@ -11640,9 +11795,15 @@ const Late = struct {
         return .{ .ctx = self, .call = call, .stop = stop, .lookup = Holding.lookup };
     }
 
-    fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
+    fn call(
+        ctx: *anyopaque,
+        function: i32,
+        args_json: []const u8,
+        peer: ?u32,
+        ended: actions.Ended,
+    ) error{OutOfMemory}!void {
         const self: *Late = @ptrCast(@alignCast(ctx));
-        try Holding.call(&self.holding, function, args_json, ended);
+        try Holding.call(&self.holding, function, args_json, peer, ended);
     }
 
     fn stop(ctx: *anyopaque) void {

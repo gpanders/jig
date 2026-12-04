@@ -602,6 +602,8 @@ pub const Message = union(enum) {
     /// The core is replacing itself with the binary on disk now. Attached UIs
     /// detach and re-attach on the same connection.
     restarting,
+    /// Asks an attached UI to run one of its own actions (declared in `attach.actions`).
+    run_action: struct { name: []const u8, args: Json = .{} },
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);

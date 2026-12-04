@@ -1412,6 +1412,26 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
+                    .run_action => |action| {
+                        defer self.gpa.free(action.name);
+                        defer self.gpa.free(action.args.text);
+                        switch (try self.runUiAction(action.name, action.args.text)) {
+                            .quit => {
+                                self.outcome = .quit;
+                                return false;
+                            },
+                            .new_session => {
+                                self.outcome = .new_session;
+                                return false;
+                            },
+                            .switch_session => {
+                                self.outcome = .switch_session;
+                                return false;
+                            },
+                            .@"suspend" => try self.suspendProcess(),
+                            .passed, .handled => {},
+                        }
+                    },
                     .replay_start => |rs| {
                         if (rs.prepend) {
                             self.beginPrepend();
@@ -7139,6 +7159,24 @@ test "clicking not-tailing pill and tui:scroll_bottom jump back to live tailing"
     try tui.draw(screen.win);
     try testing.expect(!tui.hasActiveMode("transcript"));
     try testing.expect(tui.view.follow);
+}
+
+test "core run_action message executes a TUI action with args" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    try testing.expect(!harness.tui.view.timestamps);
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .run_action = .{
+        .name = try testing.allocator.dupe(u8, "toggle_timestamps"),
+    } } }));
+    try testing.expect(harness.tui.view.timestamps);
+
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .run_action = .{
+        .name = try testing.allocator.dupe(u8, "set_view"),
+        .args = .{ .text = try testing.allocator.dupe(u8, "{\"thinking\":\"expanded\"}") },
+    } } }));
+    try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.transcript.thinking);
 }
 
 test "clicking open call icon toggles between full output and row limit" {

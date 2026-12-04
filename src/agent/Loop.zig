@@ -109,12 +109,22 @@ const Clients = struct {
         name: []const u8 = "",
         /// Priority-ordered MIME types accepted by this UI in tool bodies (`text/plain` is the fallback). Owned.
         accept: []const []const u8 = &.{},
+        /// UI actions declared in `attach.actions`. Owned.
+        actions: []const actions.UiAction = &.{},
         /// Notices from its attach, for its first subscription. Owned.
         notes: []const Notice = &.{},
+
+        fn hasAction(self: Ui, name: []const u8) bool {
+            for (self.actions) |entry| {
+                if (std.mem.eql(u8, entry.name, name)) return true;
+            }
+            return false;
+        }
 
         fn deinit(self: Ui, gpa: Allocator) void {
             gpa.free(self.name);
             freeAccept(gpa, self.accept);
+            actions.freeUiActions(gpa, self.actions);
             freeNotes(gpa, self.notes);
         }
     };
@@ -162,10 +172,13 @@ const Clients = struct {
         name: []const u8 = "",
         /// Owned until moved into `Ui` or freed on cancel/drop.
         accept: []const []const u8 = &.{},
+        /// UI actions declared in `attach.actions`. Owned until moved into `Ui`.
+        actions: []const actions.UiAction = &.{},
 
         fn deinit(self: PendingAttach, gpa: Allocator) void {
             gpa.free(self.name);
             freeAccept(gpa, self.accept);
+            actions.freeUiActions(gpa, self.actions);
         }
     };
 
@@ -266,11 +279,21 @@ const Clients = struct {
         peer: Peer,
         name: []const u8,
         accept: []const []const u8,
+        ui_actions: []const actions.UiAction,
     ) Allocator.Error!u32 {
         const owned_name = try gpa.dupe(u8, name);
         errdefer gpa.free(owned_name);
+        const owned_actions = try actions.dupeUiActions(gpa, ui_actions);
+        errdefer actions.freeUiActions(gpa, owned_actions);
         const seq = self.attach_seq +% 1;
-        try self.pending.append(gpa, .{ .id = id, .peer = peer, .seq = seq, .name = owned_name, .accept = accept });
+        try self.pending.append(gpa, .{
+            .id = id,
+            .peer = peer,
+            .seq = seq,
+            .name = owned_name,
+            .accept = accept,
+            .actions = owned_actions,
+        });
         self.attach_seq = seq;
         return seq;
     }
@@ -1253,6 +1276,12 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(name);
                 _ = self.runNamedAction(self.rootAgent(), .core, name, "");
             },
+            .ui_action => |req| {
+                defer core.gpa.free(req.ui);
+                defer core.gpa.free(req.name);
+                defer core.gpa.free(req.args);
+                self.dispatchUiAction(req.target_serial, req.ui, req.name, req.args);
+            },
             .compact => |instructions| {
                 defer core.gpa.free(instructions);
                 const target = self.rootAgent();
@@ -1289,12 +1318,14 @@ fn shouldContinue(self: *Loop) bool {
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
     if (self.childCount() > 0) return true;
     self.clients.close(self.core.gpa);
+    self.syncAttachedUis();
     return false;
 }
 
 /// Drops every reference to the connection `serial`.
 fn forget(self: *Loop, serial: u32) void {
     self.clients.forget(self.core.gpa, serial);
+    self.syncAttachedUis();
     self.endIfAlone();
     if (self.removeRestartMark(serial)) {
         if (self.restarting_requester == serial) {
@@ -1890,25 +1921,96 @@ const ActionRun = enum { ran, unknown, busy };
 
 const ActionCaller = union(enum) {
     core,
-    client: ?[]const u8,
+    client: struct {
+        serial: u32,
+        ui_name: ?[]const u8,
+    },
 };
 
 fn runNamedAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, args_json: []const u8) ActionRun {
     if (self.runAction(agent, name, args_json)) return .ran;
     switch (from) {
         .core => {},
-        .client => |ui_name| for (self.custom_actions) |entry| {
-            if (std.mem.eql(u8, entry.available.name, name) and !entry.allows(ui_name)) return .unknown;
+        .client => |client| for (self.custom_actions) |entry| {
+            if (std.mem.eql(u8, entry.available.name, name) and !entry.allows(client.ui_name)) return .unknown;
         },
     }
     const core = self.core;
     const caller = core.caller orelse return .unknown;
     const lookup = caller.lookup orelse return .unknown;
     const function = lookup(caller.ctx, name) orelse return .unknown;
-    caller.call(caller.ctx, function, args_json, core.endedAction()) catch return .busy;
+    const peer: ?u32 = switch (from) {
+        .core => null,
+        .client => |client| client.serial,
+    };
+    caller.call(caller.ctx, function, args_json, peer, core.endedAction()) catch return .busy;
     self.functions += 1;
     self.publish();
     return .ran;
+}
+
+fn dispatchUiAction(
+    self: *Loop,
+    target_serial: ?u32,
+    ui_name: []const u8,
+    action_name: []const u8,
+    args_json: []const u8,
+) void {
+    const gpa = self.core.gpa;
+    self.clients.uis.lockPointers();
+    defer self.clients.uis.unlockPointers();
+    for (self.clients.uis.items) |ui| {
+        if (target_serial) |serial| if (ui.peer.serial != serial) continue;
+        if (!std.mem.eql(u8, ui.name, ui_name) or !ui.hasAction(action_name)) continue;
+        const owned_name = gpa.dupe(u8, action_name) catch continue;
+        const owned_args = gpa.dupe(u8, args_json) catch {
+            gpa.free(owned_name);
+            continue;
+        };
+        ui.peer.send(.{ .run_action = .{ .name = owned_name, .args = .{ .text = owned_args } } }, .exempt);
+        if (target_serial != null) return;
+    }
+}
+
+fn syncAttachedUis(self: *Loop) void {
+    const gpa = self.core.gpa;
+    const uis = self.clients.uis.items;
+    const entries = gpa.alloc(Core.AttachedUi, uis.len) catch return;
+    var made: usize = 0;
+    for (uis) |ui| {
+        const name = gpa.dupe(u8, ui.name) catch {
+            freeAttachedSlice(gpa, entries[0..made], entries);
+            return;
+        };
+        const acts = gpa.alloc([]const u8, ui.actions.len) catch {
+            gpa.free(name);
+            freeAttachedSlice(gpa, entries[0..made], entries);
+            return;
+        };
+        var act_made: usize = 0;
+        for (ui.actions, acts) |act, *dst| {
+            dst.* = gpa.dupe(u8, act.name) catch {
+                for (acts[0..act_made]) |s| gpa.free(s);
+                gpa.free(acts);
+                gpa.free(name);
+                freeAttachedSlice(gpa, entries[0..made], entries);
+                return;
+            };
+            act_made += 1;
+        }
+        entries[made] = .{ .serial = ui.peer.serial, .name = name, .actions = acts };
+        made += 1;
+    }
+    self.core.setAttachedUis(entries);
+}
+
+fn freeAttachedSlice(gpa: Allocator, built: []const Core.AttachedUi, full: []Core.AttachedUi) void {
+    for (built) |entry| {
+        gpa.free(entry.name);
+        for (entry.actions) |act| gpa.free(act);
+        gpa.free(entry.actions);
+    }
+    gpa.free(full);
 }
 
 fn handle(self: *Loop, incoming: connection.Incoming) void {
@@ -1957,6 +2059,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .stop => {
             self.answer(reply, .stop);
             self.clients.removeUi(self.core.gpa, reply.to.serial);
+            self.syncAttachedUis();
             self.clients.unsubscribe(self.core.gpa, reply.to.serial, null);
             self.stop();
             self.core.end();
@@ -1967,7 +2070,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             defer self.core.gpa.free(action.args.text);
             const agent = self.agentWith(action.agent) orelse return self.fail(reply, .unknown_agent);
             const ui_name = self.clients.uiName(reply.to.serial);
-            switch (self.runNamedAction(agent, .{ .client = ui_name }, action.name, action.args.text)) {
+            switch (self.runNamedAction(
+                agent,
+                .{ .client = .{ .serial = reply.to.serial, .ui_name = ui_name } },
+                action.name,
+                action.args.text,
+            )) {
                 .ran => self.answer(reply, .run_action),
                 .busy => self.fail(reply, .busy),
                 .unknown => self.fail(reply, .unknown_action),
@@ -2156,6 +2264,7 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
     }
     if (reply) |direct| {
         self.clients.removeUi(self.core.gpa, direct.to.serial);
+        self.syncAttachedUis();
         self.clients.unsubscribe(self.core.gpa, direct.to.serial, null);
     }
     if (self.restarting_marks.items.len == 0) {
@@ -2552,7 +2661,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
     }
     var req = request;
     const accept = req.accept;
-    const seq = self.clients.queueAttach(gpa, id, reply.to, req.name, accept) catch {
+    const seq = self.clients.queueAttach(gpa, id, reply.to, req.name, accept, req.actions) catch {
         (Request{ .id = id, .method = .{ .attach = req } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
@@ -2637,8 +2746,10 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
         .peer = pending.peer,
         .name = pending.name,
         .accept = pending.accept,
+        .actions = pending.actions,
         .notes = notes,
     });
+    self.syncAttachedUis();
     if (self.restart_pending and self.restart_reason_len > 0) {
         if (gpa.dupe(u8, self.restart_reason_buf[0..self.restart_reason_len])) |copy| {
             pending.peer.send(.{ .restart_pending = copy }, .exempt);
@@ -2760,6 +2871,7 @@ fn detach(self: *Loop, reply: Reply) void {
     const gpa = self.core.gpa;
     if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(gpa, index);
     self.clients.removeUi(gpa, reply.to.serial);
+    self.syncAttachedUis();
     self.clients.unsubscribe(gpa, reply.to.serial, null);
     reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
 }

@@ -352,6 +352,7 @@ fn canDrop(message: Message) bool {
         .job_remove,
         .restart_pending,
         .restarting,
+        .run_action,
         => false,
         else => true,
     };

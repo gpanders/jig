@@ -310,6 +310,7 @@ pub const Transcript = struct {
             .prompts_returned,
             .restart_pending,
             .restarting,
+            .run_action,
             => event.deinit(self.gpa),
         }
     }

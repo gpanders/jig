@@ -53,6 +53,7 @@ pub const functions = .{
 /// The functions of the `jig.ui` table.
 pub const ui_functions = .{
     .{ "dialog", uiDialog },
+    .{ "action", uiAction },
 };
 
 /// The name of the metatable of the handle of a dialog.
@@ -192,6 +193,7 @@ pub const Host = struct {
         running: ?*Running = null,
         rendering: ?Rendering = null,
         delivering: ?u32 = null,
+        peer: ?u32 = null,
         arg: *anyopaque = undefined,
 
         pub fn init(self: *Job, host: *Host, kind: LuaActor.Kind, abort: ?*const Latch) void {
@@ -326,6 +328,13 @@ pub const Host = struct {
         ) HistoryError!?[]const Journal.Snapshot = null,
         list_actions: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint = null,
         trigger_action: ?*const fn (ctx: *anyopaque, name: []const u8) bool = null,
+        run_ui_action: ?*const fn (
+            ctx: *anyopaque,
+            peer: ?u32,
+            ui_name: []const u8,
+            action_name: []const u8,
+            args_json: []const u8,
+        ) bool = null,
         compact: ?*const fn (ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool = null,
         interrupt: ?*const fn (ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool = null,
         open_dialog: ?*const fn (
@@ -377,6 +386,7 @@ pub const Host = struct {
                 .read_history = readHistory,
                 .list_actions = listActions,
                 .trigger_action = runTriggerAction,
+                .run_ui_action = runUiAction,
                 .compact = runCompact,
                 .interrupt = runInterrupt,
                 .open_dialog = runOpenDialog,
@@ -440,6 +450,16 @@ pub const Host = struct {
 
         fn runTriggerAction(ctx: *anyopaque, name: []const u8) bool {
             return coreOf(ctx).trigger(name);
+        }
+
+        fn runUiAction(
+            ctx: *anyopaque,
+            peer: ?u32,
+            ui_name: []const u8,
+            action_name: []const u8,
+            args_json: []const u8,
+        ) bool {
+            return coreOf(ctx).runUiAction(peer, ui_name, action_name, args_json);
         }
 
         fn runCompact(ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool {
@@ -1668,11 +1688,18 @@ pub const Host = struct {
         return null;
     }
 
-    fn callBound(ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void {
+    fn callBound(
+        ctx: *anyopaque,
+        function: i32,
+        args_json: []const u8,
+        peer: ?u32,
+        ended: Ended,
+    ) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
         const posted = try Posted.create(self, .task, null, ended);
         errdefer posted.destroy();
         const arena = posted.work.scratch.allocator();
+        posted.work.peer = peer;
         posted.run = .{ .key = .{
             .host = self,
             .function = function,
@@ -4386,6 +4413,35 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const name = lua.string(state, c.lua_upvalueindex(2)).?;
     const ran = if (host.core.trigger_action) |trigger| trigger(host.core.ctx, name) else false;
+    c.lua_pushboolean(state, @intFromBool(ran));
+    return 1;
+}
+
+fn uiAction(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) {
+        lua.raise(state, "jig.ui.action: name must be a string", .{});
+    }
+    const full = lua.string(state, 1).?;
+    const colon = std.mem.findScalar(u8, full, ':') orelse
+        lua.raise(state, "jig.ui.action: name must be '<ui>:<action>'", .{});
+    const ui_name = full[0..colon];
+    const action_name = full[colon + 1 ..];
+    if (ui_name.len == 0 or action_name.len == 0 or std.mem.findScalar(u8, action_name, ':') != null) {
+        lua.raise(state, "jig.ui.action: name must be '<ui>:<action>'", .{});
+    }
+    const args_json: []const u8 = switch (c.lua_type(state, 2)) {
+        c.LUA_TNONE, c.LUA_TNIL => "",
+        c.LUA_TTABLE => encode(state, arena, 2, "jig.ui.action"),
+        else => lua.raise(state, "jig.ui.action: args must be a table or nil", .{}),
+    };
+    const peer = if (host.job()) |work| work.peer else null;
+    const ran = if (host.core.run_ui_action) |run|
+        run(host.core.ctx, peer, ui_name, action_name, args_json)
+    else
+        false;
     c.lua_pushboolean(state, @intFromBool(ran));
     return 1;
 }
@@ -9414,9 +9470,13 @@ test "an action that fails gives a notice" {
 
 /// Runs the function `function` of a key and waits until it ended.
 fn callAction(t: *TestHost, function: i32, args_json: []const u8) !void {
+    return callActionFrom(t, function, args_json, null);
+}
+
+fn callActionFrom(t: *TestHost, function: i32, args_json: []const u8, peer: ?u32) !void {
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, function, args_json, endedBy(&ended));
+    try caller.call(caller.ctx, function, args_json, peer, endedBy(&ended));
     try ended.wait(testing.io);
 }
 
@@ -9443,7 +9503,7 @@ test "the function of an action runs until it is stopped" {
     );
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, endedBy(&ended));
     try waitForFile(&t, "started");
     caller.stop(caller.ctx);
     try ended.wait(testing.io);
@@ -9456,7 +9516,7 @@ test "the host stops the functions of actions that run when it ends" {
     try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, endedBy(&ended));
     t.deinit();
     try testing.expect(ended.isSet());
 }
@@ -9577,6 +9637,63 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
         "jig.action { name = 'ok', label = 'Ok', ui = { '' }, execute = function() end }",
         "jig.action { name = 'ok', label = 'Ok', ui = { 1 }, execute = function() end }",
         "jig.action { name = 'ok', label = 'Ok', ui = 42, execute = function() end }",
+    };
+    for (invalid) |code| {
+        const before = t.host.notices.items.len;
+        try t.load(code);
+        try testing.expect(t.host.notices.items.len > before);
+    }
+}
+
+test "jig.ui.action validates name/args and forwards invoking peer" {
+    const Recorder = struct {
+        const Self = @This();
+        calls: std.ArrayList(u8) = .empty,
+        allow: bool = true,
+
+        fn run(ctx: *anyopaque, peer: ?u32, ui: []const u8, name: []const u8, args: []const u8) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
+            return self.allow;
+        }
+    };
+    var rec: Recorder = .{};
+    defer rec.calls.deinit(testing.allocator);
+
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.core = .{ .ctx = &rec, .run_ui_action = Recorder.run };
+
+    try t.loadClean(
+        \\assert(jig.ui.action("tui:open_editor", { path = "init.lua" }) == true)
+        \\assert(jig.ui.action("tui:suspend") == true)
+        \\jig.action {
+        \\  name = "edit.cfg",
+        \\  label = "Edit",
+        \\  ui = "tui",
+        \\  execute = function()
+        \\    assert(jig.ui.action("tui:open_editor", { path = "a.lua" }) == true)
+        \\  end,
+        \\}
+    );
+    const caller = t.host.caller();
+    try callActionFrom(&t, caller.lookup.?(caller.ctx, "edit.cfg").?, "", 7);
+    try testing.expectEqualStrings(
+        "null|tui|open_editor|{\"path\":\"init.lua\"};null|tui|suspend|;7|tui|open_editor|{\"path\":\"a.lua\"};",
+        rec.calls.items,
+    );
+
+    rec.allow = false;
+    try t.loadClean("assert(jig.ui.action('tui:nope') == false)");
+
+    const invalid = [_][]const u8{
+        "jig.ui.action(1)",
+        "jig.ui.action('no_colon')",
+        "jig.ui.action(':action')",
+        "jig.ui.action('tui:')",
+        "jig.ui.action('tui:a:b')",
+        "jig.ui.action('tui:ok', 'bad')",
     };
     for (invalid) |code| {
         const before = t.host.notices.items.len;
