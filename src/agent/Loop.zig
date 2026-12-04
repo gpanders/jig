@@ -6,6 +6,7 @@ const provider = @import("../provider.zig");
 const trace = @import("../trace.zig");
 const models = @import("../models.zig");
 const protocol = @import("../protocol.zig");
+const agents = @import("../agents.zig");
 const content = @import("../ui/content.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
@@ -857,6 +858,22 @@ pub const Node = struct {
     }
 
     /// What UIs learn of an agent. Borrows from it.
+    /// A node for `session` below `parent`, with no title or cwd yet.
+    fn init(loop: *Loop, session: *Session, parent: ?*Node) Node {
+        return .{
+            .loop = loop,
+            .session = session,
+            .machine = .{ .max_retries = loop.core.retry.max_retries },
+            .id = session.id,
+            .call = session.call_id,
+            .name = if (session.agent) |definition| definition.name else agents.default.name,
+            .abort = &session.abort,
+            .call_actions = &session.call_actions,
+            .parent = parent,
+            .journal = if (parent == null) null else session.journal,
+        };
+    }
+
     fn describe(self: *const Node) protocol.Agent {
         return .{
             .id = self.id,
@@ -1073,18 +1090,10 @@ const Dialogs = struct {
 pub fn main(core: *Core, root: *Session) void {
     var buffer: [Core.max_queued][]const u8 = undefined;
     var self: Loop = .{ .core = core };
-    var root_agent: Node = .{
-        .loop = &self,
-        .session = root,
-        .machine = .{ .max_retries = core.retry.max_retries },
-        .id = root.id,
-        .name = "default",
-        .title = core.gpa.dupe(u8, root.title) catch &.{},
-        .cwd = core.gpa.dupe(u8, root.place.cwd) catch &.{},
-        .abort = &root.abort,
-        .call_actions = &root.call_actions,
-        .queued = .initBuffer(&buffer),
-    };
+    var root_agent: Node = .init(&self, root, null);
+    root_agent.title = core.gpa.dupe(u8, root.title) catch &.{};
+    root_agent.cwd = core.gpa.dupe(u8, root.place.cwd) catch &.{};
+    root_agent.queued = .initBuffer(&buffer);
     defer core.gpa.free(root_agent.title);
     defer core.gpa.free(root_agent.cwd);
     root.out = root_agent.directSink();
@@ -3051,21 +3060,10 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
-    child.* = .{
-        .loop = self,
-        .session = session,
-        .machine = .{ .max_retries = core.retry.max_retries },
-        .id = id,
-        .call = session.call_id,
-        .name = session.agent.?.name,
-        .title = child_title,
-        .cwd = child_cwd,
-        .abort = &session.abort,
-        .call_actions = &session.call_actions,
-        .parent = parent,
-        .journal = session.journal,
-        .waiter = spawn.waiter,
-    };
+    child.* = .init(self, session, parent);
+    child.title = child_title;
+    child.cwd = child_cwd;
+    child.waiter = spawn.waiter;
     session.out = child.directSink();
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.free(child.title);
