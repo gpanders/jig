@@ -25,6 +25,8 @@ status: protocol.Status = .{},
 activity: ui_status.ActivityDisplay = .{},
 /// The first line of the error that ended the agent's last run.
 failure: ?[]u8 = null,
+/// The agent's usage, as the core sent it last.
+usage: ?protocol.Message = null,
 /// The actions of the core that the agent can run now, as the core sent
 /// them last.
 available: ?protocol.Message = null,
@@ -61,6 +63,7 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     self.queued.deinit(gpa);
     self.status.deinit(gpa);
     if (self.failure) |text| gpa.free(text);
+    if (self.usage) |message| message.deinit(gpa);
     if (self.available) |message| message.deinit(gpa);
     actions.freeList(gpa, self.hints);
     gpa.destroy(self);

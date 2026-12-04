@@ -581,8 +581,6 @@ pub const Tui = struct {
     options_arena: std.heap.ArenaAllocator,
     /// Most recent options received from the core.
     options: tui_options.Options = .{},
-    /// Most recent usage report from the core.
-    usage: ?protocol.Message = null,
     /// The JSON text of each value that the core published, by name.
     vars: std.array_hash_map.String([]const u8) = .empty,
     /// Arena owning TUI-generated footer and editor borders.
@@ -906,7 +904,6 @@ pub const Tui = struct {
         if (self.session) |session| {
             session.deinit(self.gpa);
         }
-        if (self.usage) |usage| usage.deinit(self.gpa);
         self.clearVars();
         self.vars.deinit(self.gpa);
         self.dialogs.deinit();
@@ -1659,8 +1656,8 @@ pub const Tui = struct {
                         };
                     },
                     .usage => {
-                        if (self.usage) |old| old.deinit(self.gpa);
-                        self.usage = update;
+                        if (feed.usage) |old| old.deinit(self.gpa);
+                        feed.usage = update;
                     },
                     .vars => |json| {
                         defer self.gpa.free(json.text);
@@ -1987,10 +1984,10 @@ pub const Tui = struct {
 
     /// Clears transcript, usage, and queue state before a fresh attach or resync.
     fn clearTranscript(self: *Tui) void {
-        for (self.feeds.items) |feed| self.resetTranscript(feed, .all);
-        if (self.usage) |old| {
-            old.deinit(self.gpa);
-            self.usage = null;
+        for (self.feeds.items) |feed| {
+            self.resetTranscript(feed, .all);
+            if (feed.usage) |old| old.deinit(self.gpa);
+            feed.usage = null;
         }
     }
 
@@ -2024,11 +2021,11 @@ pub const Tui = struct {
         defer rest.deinit(gpa);
         if (self.pane.feed.available) |old| old.deinit(gpa);
         self.pane.feed.available = null;
-        if (rest.usage) |usage| {
-            if (self.usage) |old| old.deinit(gpa);
-            self.usage = .{ .usage = usage };
+        if (rest.usage) |usage| if (self.feedOf(self.rootId())) |feed| {
+            if (feed.usage) |old| old.deinit(gpa);
+            feed.usage = .{ .usage = usage };
             rest.usage = null;
-        }
+        };
         self.clearAgents();
         try self.agents.appendSlice(gpa, rest.agents);
         gpa.free(rest.agents);
@@ -3049,11 +3046,13 @@ pub const Tui = struct {
             .keys = pending_text,
             .mode = mode_text,
         };
+        const agent = self.agentInfo(feed);
+        const selected = self.selectionOf(feed);
         var status: ui_status.Status = .{
-            .model = session.model,
-            .level = session.level,
-            .cwd = session.cwd,
-            .title = self.rootTitle(),
+            .model = selected.model,
+            .level = selected.level,
+            .cwd = if (agent) |found| if (found.cwd.len > 0) found.cwd else session.cwd else session.cwd,
+            .title = if (agent) |found| found.title else "",
             .home = self.home,
             .vars = self.vars,
             .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
@@ -3061,7 +3060,7 @@ pub const Tui = struct {
             .keys = pending_text,
             .mode = mode_text,
         };
-        if (self.usage) |message| {
+        if (feed.usage) |message| {
             const report = message.usage;
             status.usage = models.totalOf(report.session);
             status.cost = report.cost;
@@ -3185,21 +3184,32 @@ pub const Tui = struct {
     /// model name.
     fn select(self: *Tui, selection: protocol.Selection) !void {
         defer self.gpa.free(selection.agent);
-        const session = if (self.session) |*session| session else {
-            self.gpa.free(selection.model);
-            return;
-        };
-        if (!std.mem.eql(u8, selection.agent, session.id)) return self.gpa.free(selection.model);
-        self.gpa.free(session.model);
-        session.model = selection.model;
-        session.level = selection.level;
+        var unused: ?[]const u8 = selection.model;
+        defer if (unused) |model| self.gpa.free(model);
+        const session = if (self.session) |*session| session else return;
+        if (std.mem.eql(u8, selection.agent, session.id)) {
+            self.gpa.free(session.model);
+            session.model = selection.model;
+            session.level = selection.level;
+            unused = null;
+        }
 
+        const feed = self.feedOf(selection.agent) orelse return;
         const text = if (selection.level) |level|
             try self.gpa.print("{s} • {t}", .{ selection.model, level })
         else
             try self.gpa.dupe(u8, selection.model);
         errdefer self.gpa.free(text);
-        try self.pane.feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
+        try feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
+    }
+
+    const Selected = struct { model: []const u8, level: ?protocol.Level };
+
+    /// The model and reasoning level of the agent of `feed`.
+    fn selectionOf(self: *const Tui, feed: *const Feed) Selected {
+        if (self.agentInfo(feed)) |agent| return .{ .model = agent.model, .level = agent.level };
+        const session = self.session orelse return .{ .model = "", .level = null };
+        return .{ .model = session.model, .level = session.level };
     }
 
     /// Applies options JSON from the core, falling back to defaults if invalid.
@@ -4378,8 +4388,9 @@ pub const Tui = struct {
 
     fn activeModelLevels(self: *const Tui) []const protocol.Level {
         const session = self.session orelse return &.{};
+        const model = self.selectionOf(self.pane.feed).model;
         for (session.models) |choice| {
-            if (std.mem.eql(u8, choice.name, session.model)) return choice.levels;
+            if (std.mem.eql(u8, choice.name, model)) return choice.levels;
         }
         return &.{};
     }
@@ -4503,7 +4514,8 @@ pub const Tui = struct {
 
     /// Opens a picker for the active model's supported thinking levels.
     fn pickThinking(self: *Tui) !void {
-        const session = self.session orelse return;
+        if (self.session == null) return;
+        const current = self.selectionOf(self.pane.feed).level;
         const levels = self.activeModelLevels();
         if (levels.len == 0) return;
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -4513,7 +4525,7 @@ pub const Tui = struct {
         var selected: u32 = 0;
         for (levels, items, 0..) |level, *item, index| {
             item.* = .{ .label = @tagName(level) };
-            if (session.level == level) selected = @intCast(index);
+            if (current == level) selected = @intCast(index);
         }
         try self.showDialog(
             .{ .id = 0, .questions = &.{.{ .header = "Thinking level", .options = items, .selected = &.{selected} }} },
@@ -4602,10 +4614,11 @@ pub const Tui = struct {
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
         const items = try arena.alloc(dialogs_ui.Option, session.models.len);
+        const current = self.selectionOf(self.pane.feed).model;
         var selected: u32 = 0;
         for (session.models, items, 0..) |choice, *item, index| {
             item.* = .{ .label = choice.name };
-            if (std.mem.eql(u8, choice.name, session.model)) selected = @intCast(index);
+            if (std.mem.eql(u8, choice.name, current)) selected = @intCast(index);
         }
         try self.showDialog(
             .{ .id = 0, .questions = &.{.{ .header = "Model", .options = items, .selected = &.{selected} }} },
@@ -4626,8 +4639,9 @@ pub const Tui = struct {
         const session = self.session orelse return;
         const choices = session.models;
         if (choices.len < 2) return;
+        const current = self.selectionOf(self.pane.feed).model;
         const at = for (choices, 0..) |choice, index| {
-            if (std.mem.eql(u8, choice.name, session.model)) break index;
+            if (std.mem.eql(u8, choice.name, current)) break index;
         } else choices.len - 1;
         try self.setModel(choices[(at + 1) % choices.len].name);
     }
@@ -4657,8 +4671,8 @@ pub const Tui = struct {
 
     /// Cycles to the next supported thinking level, wrapping to the first.
     fn cycleLevel(self: *Tui) !void {
-        const session = self.session orelse return;
-        const current = session.level orelse return;
+        if (self.session == null) return;
+        const current = self.selectionOf(self.pane.feed).level orelse return;
         const levels = self.activeModelLevels();
         if (levels.len < 2) return;
         const at = std.mem.findScalar(protocol.Level, levels, current) orelse levels.len - 1;
@@ -6995,6 +7009,67 @@ test "each pane's border shows its own agent's activity" {
     try testing.expectEqual(0, root.view.borders[0][0].len);
 }
 
+test "the footer shows the focused pane's agent with its model, cwd and usage" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setOptions("{\"footer\":[[\"$title\",\"$model\",\"$thinking\",\"$cwd\",\"(↑$usage.input)\"]]}");
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s"),
+        .call = try dupe(""),
+        .parent = try dupe(""),
+        .name = try dupe("default"),
+        .title = try dupe("main"),
+        .cwd = try dupe("/tmp"),
+        .model = try dupe("fake/wide"),
+        .level = .high,
+    } });
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s/1"),
+        .call = try dupe("c"),
+        .parent = try dupe("s"),
+        .name = try dupe("default"),
+        .title = try dupe("look"),
+        .cwd = try dupe("/work"),
+        .model = try dupe("fake/narrow"),
+    } });
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    try harness.applyFor("s", .{ .usage = try usageOf("fake/wide", 1000) });
+    try harness.applyFor("s/1", .{ .usage = try usageOf("fake/narrow", 2000) });
+
+    try expectFooter(tui, &.{ "look", "fake/narrow", "/work", "↑2k" });
+    try tui.focusPane(root);
+    try expectFooter(tui, &.{ "main", "fake/wide", "high", "/tmp", "↑1k" });
+}
+
+fn usageOf(model: []const u8, input: u64) !protocol.UsageReport {
+    var used: models.Used = .{};
+    try used.map.put(testing.allocator, try dupe(model), .{ .input = input });
+    return .{
+        .model = try dupe(model),
+        .request = .{ .input = input },
+        .session = used,
+        .context_tokens = input,
+        .context_window = 100_000,
+    };
+}
+
+fn expectFooter(tui: *const Tui, want: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var shown: std.ArrayList([]const u8) = .empty;
+    for (tui.screen.footer_rows[0]) |segment| {
+        const text = try row_view.plain(arena, segment);
+        if (text.len > 0) try shown.append(arena, text);
+    }
+    try testing.expectEqual(want.len, shown.items.len);
+    for (want, shown.items) |text, got| try testing.expectEqualStrings(text, got);
+}
+
 test "action hints change once the new hints last their delay" {
     var harness: Harness = undefined;
     try harness.init();
@@ -7224,15 +7299,40 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     try harness.respond(.ok);
 }
 
-test "a selection for another agent changes nothing" {
+test "a child agent's selection shows in its pane, where ctrl+t steps from its level" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    const gpa = testing.allocator;
+    const choices = try gpa.alloc(protocol.Session.Choice, 2);
+    choices[0] = .{ .name = try dupe("fake") };
+    choices[1] = .{ .name = try dupe("kimi"), .levels = try gpa.dupe(protocol.Level, &.{ .low, .high }) };
+    tui.session.?.models = choices;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane;
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s/1"),
+        .call = try dupe("c"),
+        .parent = try dupe("s"),
+        .name = try dupe("default"),
+        .title = try dupe("look"),
+        .cwd = try dupe(""),
+        .model = try dupe("kimi"),
+        .level = .high,
+    } });
 
-    try harness.apply(.{ .selection = .{ .agent = try dupe("call-1"), .model = try dupe("kimi"), .level = .high } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe("s/1"), .model = try dupe("kimi"), .level = .high } });
     try testing.expectEqualStrings("fake", tui.session.?.model);
-    try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
+    try testing.expectEqual(0, root.feed.transcript.items.items.len);
+    try testing.expectEqualStrings("kimi • high", child.feed.transcript.items.items[0].notice.text);
+
+    try testing.expect(try tui.handle(ctrl('t')));
+    const sent = lastMethod(&harness).set_thinking;
+    try testing.expectEqualStrings("s/1", sent.agent);
+    try testing.expectEqual(protocol.Level.low, sent.level);
 }
 
 test "a new selection shows as a notice" {
@@ -8630,6 +8730,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("sess-1"), .cwd = try dupe("/tmp") } });
 
     var buf: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buf.deinit();

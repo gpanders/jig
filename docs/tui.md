@@ -67,18 +67,18 @@ The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills ea
 - `\` escapes `$`, `(`, `)`, and `\`.
 - A span's `role` attribute can also be a `$name` variable, such as `{ "($usage.context.percent%/$usage.context.window)", { role = "$usage.context.role" } }`.
 
-The table lists the template variables. In an editor border, `$activity`, `$run`, `$spinner` and `$hints` come from the pane's agent. In the footer, they come from the agent of the pane with the focus.
+The table lists the template variables. In an editor border, the variables of an agent come from the pane's agent. In the footer, they come from the agent of the pane with the focus. `$keys`, `$mode`, `$jobs` and `$var.name` are the same in all panes.
 
 | Variable | Value |
 | --- | --- |
-| `$cwd` | Working directory with `~` for `$HOME`. |
-| `$title` | Session title, or empty when unset. |
-| `$model` | Active model (`"provider/name"`). |
-| `$thinking` | Active thinking level, or empty when unsupported. |
-| `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted session token counts, or empty when zero. |
+| `$cwd` | The agent's working directory, with `~` for `$HOME`. |
+| `$title` | The agent's title, or empty when unset. |
+| `$model` | The agent's model (`"provider/name"`). |
+| `$thinking` | The agent's thinking level, or empty when its model does not reason. |
+| `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted token counts of the agent and its child agents, or empty when zero. |
 | `$usage.cache_hit` | Integer cache hit percentage, or empty with no prompt tokens. |
-| `$usage.cost` | Session USD cost (`"0.012"` or `"0.012+"` with unpriced turns), or empty when zero. |
-| `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent` | Last turn's context size, window, and percentage. |
+| `$usage.cost` | USD cost of the agent and its child agents (`"0.012"` or `"0.012+"` with unpriced turns), or empty when zero. |
+| `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent` | The agent's context size after its last request, its model's window, and the percentage. |
 | `$usage.context.role` | `"normal"`, `"warning"` (>70%), or `"error"` (>90%). |
 | `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |
 | `$run.started` | When the run started, in Unix milliseconds, or empty when idle. Use `${run.started\|elapsed}` to show how long the run takes. |
