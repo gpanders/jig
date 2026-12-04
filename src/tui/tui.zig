@@ -1674,9 +1674,12 @@ pub const Tui = struct {
                         if (had_pending) try self.showChrome();
                     },
                     .dialog_close => |id| self.dialogs.close(.core, id),
-                    .agent_start => |agent| self.agents.append(self.gpa, agent) catch |err| {
-                        agent.deinit(self.gpa);
-                        return err;
+                    .agent_start => |agent| {
+                        self.agents.append(self.gpa, agent) catch |err| {
+                            agent.deinit(self.gpa);
+                            return err;
+                        };
+                        if (self.feedOf(agent.id)) |shown| if (shown.ended) try self.resubscribe(shown);
                     },
                     .agent_update => |agent| {
                         var replaced = false;
@@ -1739,8 +1742,11 @@ pub const Tui = struct {
                         self.clearTranscript();
                         self.clearJobs();
                     },
-                    // A pane on an agent that ended keeps what it shows.
-                    .subscription_end => |id| self.gpa.free(id),
+                    .subscription_end => |id| {
+                        defer self.gpa.free(id);
+                        // A pane on an agent that ended keeps what it shows until the agent runs again.
+                        if (self.feedOf(id)) |ended| ended.ended = true;
+                    },
                     .tool_call => |call| {
                         self.screen.last = null;
                         self.forgetFrames(feed);
@@ -2053,6 +2059,14 @@ pub const Tui = struct {
     }
 
     /// Subscribes to live events and replays the latest page of the root agent's transcript.
+    fn resubscribe(self: *Tui, feed: *Feed) !void {
+        feed.ended = false;
+        self.resetTranscript(feed, .all);
+        if (feed.usage) |old| old.deinit(self.gpa);
+        feed.usage = null;
+        try self.subscribe(feed);
+    }
+
     fn subscribe(self: *Tui, feed: *Feed) !void {
         if (self.session == null) return;
         feed.replay_cursor = null;
@@ -10291,6 +10305,37 @@ test "each pane's jobs strip lists the jobs that its agent started" {
     try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.job_rows[0][0]), "child work") != null);
     try testing.expectEqual(1, (try tui.feedStatus(arena, root.feed)).jobs);
     try testing.expectEqual(1, (try tui.feedStatus(arena, child.feed)).jobs);
+}
+
+test "a pane on a child agent that ends keeps its transcript and follows the agent when it runs again" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane;
+    try harness.applyFor("s/1", .{ .text_delta = try dupe("found") });
+    try tui.focusPane(root);
+
+    try harness.apply(.{ .agent_end = try dupe("s/1") });
+    try harness.apply(.{ .subscription_end = try dupe("s/1") });
+    try testing.expectEqual(1, child.feed.transcript.items.items.len);
+    try testing.expectEqual(0, root.feed.transcript.items.items.len);
+    const subscribed = harness.sent.count(.subscribe);
+
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s/1"),
+        .call = try dupe("c1"),
+        .parent = try dupe("s"),
+        .name = try dupe("default"),
+        .title = try dupe("look"),
+        .cwd = try dupe("/work"),
+    } });
+    try testing.expectEqual(subscribed + 1, harness.sent.count(.subscribe));
+    try testing.expectEqual(0, child.feed.transcript.items.items.len);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).replay.agent);
 }
 
 test "a job marks its call row in the transcript of its agent, whichever pane has focus" {

@@ -101,6 +101,12 @@ export class Connection {
     if (this.#live) this.request("unsubscribe", key);
   }
 
+  #resubscribe(feed: Feed) {
+    feed.ended = false;
+    feed.clear();
+    this.#subscribe(feed);
+  }
+
   #subscribe(feed: Feed) {
     if (this.agents.has(feed.agent)) this.request("subscribe", feed.agent);
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
@@ -172,6 +178,11 @@ export class Connection {
         for (const feed of this.feeds.values()) feed.clear();
         this.jobs.clear();
         break;
+      case "subscription_end": {
+        const feed = this.feed(message.params);
+        if (feed) feed.ended = true;
+        break;
+      }
       case "session":
         if (this.session) this.session = { ...this.session, ...message.params };
         listSessions();
@@ -196,6 +207,7 @@ export class Connection {
         this.agents.set(key, message.params);
         const feed = this.feeds.get(key);
         if (feed) feed.selection = this.#selectionOf(key);
+        if (feed?.ended) this.#resubscribe(feed);
         if (!message.params.parent) listSessions();
         break;
       }
@@ -215,7 +227,6 @@ export class Connection {
       case "job_remove": this.jobs.delete(message.params); break;
       case "vars": break;
       case "run_action": break;
-      case "subscription_end": break;
       default: console.warn("unknown message", message);
     }
   }

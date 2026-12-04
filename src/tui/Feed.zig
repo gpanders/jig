@@ -35,6 +35,8 @@ hints: []const protocol.Available = &.{},
 hints_timing: ui_status.Debounce = .{},
 /// True between the start and the end of a replay, which draws no frames.
 replaying: bool = false,
+/// Whether the core ended the subscription when the agent ended.
+ended: bool = false,
 /// Cursor for the next earlier replay page, or null when history start is loaded.
 replay_cursor: ?u64 = null,
 /// Request id of an in-flight earlier replay page, or null when idle.

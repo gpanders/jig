@@ -13,6 +13,8 @@ export class Feed {
   usage = $state<UsageReport | null>(null);
   /** The agent's title when it left the agent index. */
   endedTitle = $state("");
+  /** Whether the core ended the subscription when the agent ended. */
+  ended = false;
 
   constructor(readonly agent: string, fetch: (cursor: number, failed: () => void) => void) {
     this.transcript = new Transcript({ running: () => this.running, fetch });
