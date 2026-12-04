@@ -2391,7 +2391,7 @@ const SessionPool = struct {
                 .id = session.id,
                 .cwd = session.cwd,
                 .title = self.ui.rootTitle(),
-                .state = .fromStatus(self.ui.core_status),
+                .state = .fromStatus(self.ui.pane.status),
             };
             known_len = 1;
         };
@@ -2649,7 +2649,7 @@ fn runUi(
                     arena,
                     "the core uses a different protocol version than this UI; restart jig",
                     "",
-                    ui.editor.slice(),
+                    ui.pane.editor.slice(),
                 ),
             },
             else => |other| return other,
@@ -2689,7 +2689,7 @@ fn runUi(
                 return .{
                     .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                     .session_cwd = next_cwd,
-                    .failure = try stopReason(arena, what, "", ui.editor.slice()),
+                    .failure = try stopReason(arena, what, "", ui.pane.editor.slice()),
                 };
             },
             .new_session => {
@@ -2766,7 +2766,7 @@ fn runUi(
                         arena,
                         "the core stopped, and the session was not saved",
                         output,
-                        ui.editor.slice(),
+                        ui.pane.editor.slice(),
                     ) };
                 }
                 const soon = started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s;
@@ -2778,7 +2778,7 @@ fn runUi(
                             arena,
                             "the core stopped again soon after it started",
                             output,
-                            ui.editor.slice(),
+                            ui.pane.editor.slice(),
                         ),
                     };
                 }
@@ -2813,7 +2813,7 @@ fn runUi(
                 return .{
                     .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                     .session_cwd = try sessionCwd(arena, ui.session),
-                    .failure = try stopReason(arena, "the core did not start", output, ui.editor.slice()),
+                    .failure = try stopReason(arena, "the core did not start", output, ui.pane.editor.slice()),
                 };
             },
         }
@@ -4496,21 +4496,21 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     defer ui.detach();
     try ui.awaitAttach();
 
-    try ui.editor.insert("tools");
+    try ui.pane.editor.insert("tools");
     try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
         var watchdog: Watchdog(tui.Queue) = try .start(&ui.loop.queue);
         defer watchdog.stop();
         while (true) {
             _ = try ui.handle(try ui.loop.queue.pop());
-            const items = ui.transcript.items.items;
+            const items = ui.pane.transcript.items.items;
             const last = if (items.len > 0) items[items.len - 1] else null;
             const answered = last != null and last.? == .assistant and std.mem.eql(
                 u8,
                 last.?.assistant.text.items,
                 "done",
             );
-            if (answered and !ui.view.working) {
+            if (answered and !ui.pane.view.working) {
                 break;
             }
         }
@@ -4557,7 +4557,7 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
     defer ui.detach();
     if (prompt) |text| {
         try ui.awaitAttach();
-        try ui.editor.insert(text);
+        try ui.pane.editor.insert(text);
         try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     }
     {
@@ -4577,7 +4577,7 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
         }
     }
     // Each call and its result shows.
-    ui.transcript.setTools(.expanded);
+    ui.pane.transcript.setTools(.expanded);
     var screen: Fixture = undefined;
     try screen.init(40, 120);
     defer screen.deinit();

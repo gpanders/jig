@@ -1092,7 +1092,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
 
     try tui.attach(link.client_end.sink());
     try tui.awaitAttach();
-    try tui.editor.insert("ping");
+    try tui.pane.editor.insert("ping");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
         var watchdog: helpers.Watchdog(tuis.Queue) = try .start(&tui.loop.queue);
@@ -1109,7 +1109,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
         }
     }
 
-    const items = tui.transcript.items.items;
+    const items = tui.pane.transcript.items.items;
     try testing.expectEqual(2, items.len);
     try testing.expectEqualStrings("ping", items[0].user.text);
     try testing.expectEqualStrings("pong", items[1].assistant.text.items);
