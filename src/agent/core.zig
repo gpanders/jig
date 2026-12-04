@@ -28,6 +28,7 @@ const dialogs = @import("../ui/dialog.zig");
 const ui_content = @import("../ui/content.zig");
 const ui_options = @import("../ui/options.zig");
 const Journal = @import("../Journal.zig");
+const tripwire = @import("../tripwire.zig");
 const session_dirs = @import("../session_dirs.zig");
 const compaction = @import("../compaction.zig");
 const agents = @import("../agents.zig");
@@ -1363,15 +1364,33 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .message = .{ .job_start = job } }) catch unreachable;
     }
 
+    const job_output_tw = tripwire.Module(enum {
+        wire_id,
+        call,
+        clean,
+    }, std.mem.Allocator.Error);
+
+    const job_finished_tw = tripwire.Module(enum {
+        dupe_body,
+    }, std.mem.Allocator.Error);
+
     fn jobOutput(ctx: *anyopaque, agent_id: []const u8, id: u32, call_id: []const u8, text: []const u8) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const owner = self.gpa.dupe(u8, agent_id) catch return;
+        // ziglint-ignore: Z026
+        self.postJobOutput(agent_id, id, call_id, text) catch {};
+    }
+
+    fn postJobOutput(self: *Core, agent_id: []const u8, id: u32, call_id: []const u8, text: []const u8) !void {
+        const owner = try self.gpa.dupe(u8, agent_id);
         errdefer self.gpa.free(owner);
-        const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
+        try job_output_tw.check(.wire_id);
+        const wire_id = try self.gpa.print("{s}/{d}", .{ self.id, id });
         errdefer self.gpa.free(wire_id);
-        const call = self.gpa.dupe(u8, call_id) catch return;
+        try job_output_tw.check(.call);
+        const call = try self.gpa.dupe(u8, call_id);
         errdefer self.gpa.free(call);
-        const clean = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+        try job_output_tw.check(.clean);
+        const clean = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)});
         self.events.putUncancelable(self.io, .{ .job_output = .{
             .agent = owner,
             .message = .{ .job_output = .{ .id = wire_id, .call = call, .text = clean } },
@@ -1386,9 +1405,21 @@ pub const Core = struct {
         ended_ms: i64,
     ) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
+        // ziglint-ignore: Z026
+        self.postJobFinished(id, status, result, ended_ms) catch {};
+    }
+
+    fn postJobFinished(
+        self: *Core,
+        id: u32,
+        status: Jobs.Status,
+        result: tools.content.Body,
+        ended_ms: i64,
+    ) !void {
+        const wire_id = try self.gpa.print("{s}/{d}", .{ self.id, id });
         errdefer self.gpa.free(wire_id);
-        const body = tools.content.dupeBody(self.gpa, result) catch return;
+        try job_finished_tw.check(.dupe_body);
+        const body = try tools.content.dupeBody(self.gpa, result);
         const mapped = mapJobStatus(status);
         self.events.putUncancelable(self.io, .{ .message = .{ .job_end = .{
             .id = wire_id,
@@ -14129,4 +14160,91 @@ test "replay paginates with before and limit and sets prepend and cursor" {
     try testing.expect(page2_start.?.prepend);
     try testing.expectEqual(@as(?u64, null), page2_end.?.cursor);
     try testing.expect(saw_u1 and saw_u2);
+}
+
+test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {
+    const DummyTool = struct {
+        const tool_actions = [_]tools.Action{
+            .{ .name = "stop", .label = "Stop" },
+            .{ .name = "retry", .label = "Retry" },
+        };
+        fn exec(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
+            return .{ .text = "ok" };
+        }
+        const tool: tools.Tool = .{
+            .name = "demo",
+            .description = "demo",
+            .parameters_json = "{}",
+            .actions = &tool_actions,
+            .execute = exec,
+        };
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(DummyTool.tool);
+
+    const registry = builder.registry();
+
+    var harness: Harness = undefined;
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    // Session.create must destroy *Session on failure.
+    {
+        defer Session.create_tw.reset();
+        Session.create_tw.errorAlways(.append_session, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, Session.create(harness.core, .{
+            .caller = null,
+            .call_id = "c1",
+            .depth = 1,
+            .quiet = false,
+            .title = "Helper",
+            .agent = .{ .name = "helper", .description = "Helper", .prompt = "Help" },
+            .selection = harness.core.root.selection,
+            .place = harness.core.root.place,
+            .task = "help",
+            .number = 1,
+        }));
+        try Session.create_tw.end(.reset);
+    }
+
+    // Session.sendStart must free offered slice safely at done == 0, 0 < done < len, and done == len.
+    {
+        var stream: Session.Stream = .{
+            .session = &harness.core.root,
+            .arena = .init(testing.allocator),
+            .model = "fake/fake",
+        };
+        defer stream.deinit();
+        const call: ToolCall = .{ .id = "c1", .name = "demo", .args_json = "{}" };
+        defer Session.send_start_tw.reset();
+        for ([_]usize{ 0, 1 }) |after| {
+            Session.send_start_tw.errorAfter(.action_name, error.OutOfMemory, after);
+            try testing.expectError(error.OutOfMemory, harness.core.root.sendStart(&stream, call));
+            try Session.send_start_tw.end(.reset);
+        }
+        Session.send_start_tw.errorAlways(.wire_id, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, harness.core.root.sendStart(&stream, call));
+        try Session.send_start_tw.end(.reset);
+    }
+
+    // Core.jobOutput and Core.jobFinished must free partial allocations on OOM.
+    {
+        defer Core.job_output_tw.reset();
+        for (std.meta.tags(Core.job_output_tw.FailPoint)) |point| {
+            Core.job_output_tw.errorAlways(point, error.OutOfMemory);
+            Core.jobOutput(harness.core, harness.core.id, 1, "c1", "chunk");
+            try Core.job_output_tw.end(.reset);
+        }
+    }
+    {
+        defer Core.job_finished_tw.reset();
+        Core.job_finished_tw.errorAlways(.dupe_body, error.OutOfMemory);
+        Core.jobFinished(harness.core, 1, .completed, &.{}, 0);
+        try Core.job_finished_tw.end(.reset);
+    }
 }

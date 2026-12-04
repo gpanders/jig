@@ -10,6 +10,7 @@ const log = logging.Scoped(.session);
 
 const provider = @import("../provider.zig");
 const trace = @import("../trace.zig");
+const tripwire = @import("../tripwire.zig");
 const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const protocol = @import("../protocol.zig");
@@ -173,16 +174,29 @@ fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
     return self;
 }
 
+pub const create_tw = tripwire.Module(enum {
+    append_session,
+}, error{OutOfMemory});
+
+pub const send_start_tw = tripwire.Module(enum {
+    action_name,
+    wire_id,
+}, error{OutOfMemory});
+
 /// Starts the session of a new child agent and adds it to the core's
 /// sessions. `destroy` frees it.
 pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
     const self = try initChild(core, options);
-    errdefer self.deinit();
+    errdefer {
+        self.deinit();
+        gpa.destroy(self);
+    }
     try self.assignId(options.number);
     try self.addPrompt(try gpa.dupe(u8, options.task), self.clock());
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
+    try create_tw.check(.append_session);
     try core.sessions.append(gpa, self);
     return self;
 }
@@ -193,7 +207,10 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
 pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
     const self = try initChild(core, options);
-    errdefer self.deinit();
+    errdefer {
+        self.deinit();
+        gpa.destroy(self);
+    }
     self.number = options.number;
     self.next_id = nextId(options.loaded.history, options.file);
     self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
@@ -1673,13 +1690,18 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     const declared: []const tools.Action = if (tool) |found| found.actions else &.{};
     const offered = try gpa.alloc(tools.Action, declared.len);
     var done: usize = 0;
-    errdefer actions.freeList(gpa, offered[0..done]);
+    errdefer {
+        for (offered[0..done]) |action| deep.deinit(gpa, action);
+        gpa.free(offered);
+    }
     for (declared, offered) |source, *action| {
+        try send_start_tw.check(.action_name);
         const name = try gpa.print("{s}.{s}", .{ call.name, source.name });
         errdefer gpa.free(name);
         action.* = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
         done += 1;
     }
+    try send_start_tw.check(.wire_id);
     const id = try self.wireId(call.id);
     const now = std.Io.Clock.real.now(core.io);
     const started_ms: i64 = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms));

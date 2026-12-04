@@ -13,6 +13,7 @@ const tools = @import("tools.zig");
 const registry = @import("registry.zig");
 const sse = @import("providers/sse.zig");
 const helpers = @import("testing.zig");
+const tripwire = @import("tripwire.zig");
 const Latch = @import("Latch.zig");
 const Pending = @import("pending.zig").Pending;
 
@@ -105,6 +106,12 @@ pub const Servers = struct {
         sandbox: ?*const sandbox.Sandbox = null,
     };
 
+    const init_tw = tripwire.Module(enum {
+        dupe_auth_path,
+        dupe_cwd,
+        init_connection,
+    }, Allocator.Error);
+
     /// Expands URLs, headers, and env vars with `env`. Config errors are
     /// reported as notices when `start` runs.
     pub fn init(
@@ -117,24 +124,29 @@ pub const Servers = struct {
         const self = try gpa.create(Servers);
         errdefer gpa.destroy(self);
         const connections = try gpa.alloc(Connection, servers.len);
-        self.* = .{
-            .gpa = gpa,
-            .io = io,
-            .connections = connections,
-            .auth_path = if (options.auth_path) |p| try gpa.dupe(u8, p) else null,
-            .login_timeout = options.login_timeout,
-            .shutdown_wait = options.shutdown_wait,
-            .cwd = if (options.cwd.len > 0) try gpa.dupe(u8, options.cwd) else "",
-            .sandbox = options.sandbox,
-        };
-        errdefer if (self.auth_path) |p| gpa.free(p);
-        errdefer if (self.cwd.len > 0) gpa.free(self.cwd);
         var made: usize = 0;
         errdefer {
             for (connections[0..made]) |*connection| connection.deinit();
             gpa.free(connections);
         }
+        try init_tw.check(.dupe_auth_path);
+        const auth_path = if (options.auth_path) |p| try gpa.dupe(u8, p) else null;
+        errdefer if (auth_path) |p| gpa.free(p);
+        try init_tw.check(.dupe_cwd);
+        const cwd = if (options.cwd.len > 0) try gpa.dupe(u8, options.cwd) else "";
+        errdefer if (cwd.len > 0) gpa.free(cwd);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .connections = connections,
+            .auth_path = auth_path,
+            .login_timeout = options.login_timeout,
+            .shutdown_wait = options.shutdown_wait,
+            .cwd = cwd,
+            .sandbox = options.sandbox,
+        };
         for (servers, connections) |server, *connection| {
+            try init_tw.check(.init_connection);
             try connection.init(self, server, env);
             made += 1;
         }
@@ -3214,5 +3226,28 @@ test "parseAnnotations ignores absent and non-object annotations" {
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
         const got = try Connection.parseAnnotations(arena, parsed);
         try testing.expectEqualDeep(tools.Annotations{}, got);
+    }
+}
+
+test "Servers.init frees partial allocations across all tripwire failure points" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var env: std.process.Environ.Map = .init(arena_state.allocator());
+    const specs = [_]Server{
+        .{ .name = "s1", .transport = .{ .http = .{ .url = "https://example.test/mcp" } } },
+        .{ .name = "s2", .transport = .{ .http = .{ .url = "https://example.test/mcp2" } } },
+    };
+
+    defer Servers.init_tw.reset();
+    for (std.meta.tags(Servers.init_tw.FailPoint)) |point| {
+        Servers.init_tw.errorAlways(point, error.OutOfMemory);
+        try testing.expectError(
+            error.OutOfMemory,
+            Servers.init(testing.allocator, testing.io, &specs, &env, .{
+                .auth_path = "/tmp/auth.json",
+                .cwd = "/tmp/work",
+            }),
+        );
+        try Servers.init_tw.end(.reset);
     }
 }

@@ -13,6 +13,7 @@ const CountingAllocator = @import("CountingAllocator.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
 const trace = @import("trace.zig");
+const tripwire = @import("tripwire.zig");
 const tools = @import("tools.zig");
 const Message = provider.Message;
 
@@ -1595,6 +1596,10 @@ pub fn createDeferred(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: [
 /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
 /// with `error.PathAlreadyExists` when the file exists. Do not move the
 /// journal after this.
+const create_agent_tw = tripwire.Module(enum {
+    write_header,
+}, Error);
+
 pub fn createAgent(
     self: *Journal,
     io: Io,
@@ -1622,8 +1627,14 @@ pub fn createAgent(
         path.items,
         .{ .exclusive = true, .read = true, .permissions = private_file },
     );
-    errdefer file.close(io);
+    errdefer {
+        file.close(io);
+        // ziglint-ignore: Z026
+        dir.deleteFile(io, path.items) catch {};
+        self.storage = .closed;
+    }
     self.begin(io, file, 0, null);
+    try create_agent_tw.check(.write_header);
     try self.write(Header{
         .type = "session",
         .version = version,
@@ -1716,6 +1727,10 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     return self.openPath(gpa, io, dir, name, damage, false);
 }
 
+const open_path_tw = tripwire.Module(enum {
+    write_missing_result,
+}, Error);
+
 fn openPath(
     self: *Journal,
     gpa: Allocator,
@@ -1726,7 +1741,10 @@ fn openPath(
     load_meta: bool,
 ) !Loaded {
     const file = try dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
-    errdefer file.close(io);
+    errdefer {
+        file.close(io);
+        self.storage = .closed;
+    }
     var buffer: [65536]u8 = undefined;
     var reader = file.reader(io, &buffer);
     const linear = parseLinearReader(gpa, &reader.interface, damage, load_meta) catch |err| switch (err) {
@@ -1754,6 +1772,7 @@ fn openPath(
         const unknown_body = [_]content.Part{.{
             .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = result_unknown } }} },
         }};
+        try open_path_tw.check(.write_missing_result);
         const written_id = try self.toolResult(
             message.tool_result.call_id,
             true,
@@ -3060,4 +3079,58 @@ test "restart record carries resume_run until a new message or idle restart clea
         defer loaded.deinit(testing.allocator);
         try testing.expect(!loaded.resume_run);
     }
+}
+
+test "Journal.createAgent removes partial file and closes storage on write failure" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal: Journal = undefined;
+
+    defer create_agent_tw.reset();
+    create_agent_tw.errorAlways(.write_header, error.WriteFailed);
+    try testing.expectError(
+        error.WriteFailed,
+        journal.createAgent(io, tmp.dir, "20260102T030405-0123abcd", 1, "/work", .{
+            .parent = "20260102T030405-0123abcd",
+            .agent = "helper",
+            .title = "Helper",
+            .depth = 1,
+        }),
+    );
+    try create_agent_tw.end(.reset);
+    try testing.expect(journal.storage == .closed);
+    journal.close();
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "20260102T030405-0123abcd/agents/1.jsonl", .{}),
+    );
+}
+
+test "Journal.openPath closes storage and frees loaded history on repair write failure" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sid = "20260102T030405-0123abcd";
+    {
+        var writer: Journal = undefined;
+        try writer.create(io, tmp.dir, sid, "/work");
+        defer writer.close();
+        _ = try writer.user("run tool", 0);
+        _ = try writer.assistant("fake/fake", .{
+            .text = "",
+            .tool_calls = &.{.{ .id = "c1", .name = "echo", .args_json = "{}" }},
+        }, &.{}, 0);
+    }
+
+    var reopened: Journal = undefined;
+
+    defer open_path_tw.reset();
+    open_path_tw.errorAlways(.write_missing_result, error.WriteFailed);
+    try testing.expectError(error.WriteFailed, reopened.open(testing.allocator, io, tmp.dir, sid, null));
+    try open_path_tw.end(.reset);
+    try testing.expect(reopened.storage == .closed);
+    reopened.close();
 }
