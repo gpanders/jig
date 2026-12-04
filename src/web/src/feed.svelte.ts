@@ -1,8 +1,8 @@
 import { SvelteMap } from "svelte/reactivity";
-import type { Available, Level, Status } from "./protocol.ts";
+import type { Available, Level, Status, UsageReport } from "./protocol.ts";
 import { Transcript } from "./transcript/model.svelte.ts";
 
-/** What one subscribed agent shows: its transcript, queue, status, actions and selection. */
+/** What one subscribed agent shows: its transcript, queue, status, actions, selection and usage. */
 export class Feed {
   readonly transcript: Transcript;
   queued = $state<string[]>([]);
@@ -10,6 +10,7 @@ export class Feed {
   running = $state(false);
   available = $state(new SvelteMap<string, Available>());
   selection = $state({ model: "", level: null as Level | null });
+  usage = $state<UsageReport | null>(null);
   /** The agent's title when it left the agent index. */
   endedTitle = $state("");
 
@@ -26,6 +27,7 @@ export class Feed {
   clear() {
     this.transcript.clear();
     this.queued = [];
+    this.usage = null;
   }
 
   dispose() {

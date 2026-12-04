@@ -1,7 +1,7 @@
 import { SvelteMap } from "svelte/reactivity";
 import { Feed } from "./feed.svelte.ts";
 import type { Pane } from "./pane.svelte.ts";
-import type { Agent, Attached, Dialog, Job, Level, Session, SessionChoice, UsageReport } from "./protocol.ts";
+import type { Agent, Attached, Dialog, Job, Level, Session, SessionChoice } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
 import { expandProject, listSessions, rootId, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
@@ -15,7 +15,7 @@ export interface PaneHost {
 
 /**
  * The state of one session's core: the attach result, models, agent index,
- * jobs, usage and dialogs, and a feed for each agent that a pane shows.
+ * jobs and dialogs, and a feed for each agent that a pane shows.
  */
 export class Connection {
   session = $state<Session | null>(null);
@@ -23,7 +23,6 @@ export class Connection {
   connecting = $state("");
   agents = $state(new SvelteMap<string, Agent>());
   models = $state<SessionChoice[]>([]);
-  usage = $state<UsageReport | null>(null);
   jobs = $state(new SvelteMap<string, Job>());
   dialogs = $state<Dialog[]>([]);
   /** Replaces the status line, for states of the connection. */
@@ -54,6 +53,11 @@ export class Connection {
     return info.parent ? info.title || info.name : info.title;
   }
 
+  #selectionOf(agent: string) {
+    const info = this.agents.get(agent);
+    return info ? { model: info.model, level: info.level } : { ...this.#selection };
+  }
+
   /** Whether the agent can take a prompt now or after it loads. */
   known(agent: string) {
     const key = rootId(agent);
@@ -68,7 +72,7 @@ export class Connection {
     if (feed) return feed;
     feed = new Feed(key, (cursor, failed) =>
       this.request("replay", { agent: key, before: cursor, limit: REPLAY_PAGE }, (_, error) => error && failed()));
-    feed.selection = { ...this.#selection };
+    feed.selection = this.#selectionOf(key);
     this.feeds.set(key, feed);
     if (this.#live) this.#subscribe(feed);
     return feed;
@@ -112,9 +116,10 @@ export class Connection {
     this.agents = new SvelteMap(result.agents.map((agent) => [rootId(agent.id), agent]));
     this.models = result.session.models;
     this.#selection = { model: result.session.model, level: result.session.level };
-    for (const feed of this.feeds.values()) feed.selection = { ...this.#selection };
+    for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
     this.jobs = new SvelteMap(result.jobs.map((job) => [job.id, { ...job }]));
-    this.usage = result.usage;
+    const main = this.feeds.get(result.session.id);
+    if (main) main.usage = result.usage;
     for (const dialog of result.dialogs) this.#openDialog(dialog);
     for (const text of invalid) this.note("err", text);
     listSessions().then(() => {
@@ -170,15 +175,23 @@ export class Connection {
         break;
       }
       case "models": this.models = message.params; break;
-      case "usage": this.usage = message.params; break;
+      case "usage": {
+        const feed = this.feeds.get(this.root);
+        if (feed) feed.usage = message.params;
+        break;
+      }
       case "dialog_open": this.#openDialog(message.params); break;
       case "dialog_close": this.dialogs = this.dialogs.filter((dialog) => dialog.id !== message.params); break;
       case "restart_pending": this.restartPending = message.params || ""; break;
       case "agent_start":
-      case "agent_update":
-        this.agents.set(rootId(message.params.id), message.params);
+      case "agent_update": {
+        const key = rootId(message.params.id);
+        this.agents.set(key, message.params);
+        const feed = this.feeds.get(key);
+        if (feed) feed.selection = this.#selectionOf(key);
         if (!message.params.parent) listSessions();
         break;
+      }
       case "agent_end": {
         const key = rootId(message.params);
         const feed = this.feeds.get(key);
@@ -217,6 +230,7 @@ export class Connection {
         feed.queued.splice(0, message.params.count);
         if (message.params.text) this.#returnPrompts(feed.agent, message.params.text);
         break;
+      case "usage": feed.usage = message.params; break;
       case "actions": feed.available = new SvelteMap(message.params.map((action) => [action.name, action])); break;
       case "status": {
         const ended = feed.running && !message.params.run;

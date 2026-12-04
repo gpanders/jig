@@ -24,13 +24,13 @@
   const placeholder = $derived(connection.known(pane.agent) ? "Message jig" : "This agent ended");
 
   const cost = $derived.by(() => {
-    if (!connection.usage) return "";
-    const { usd, unpriced } = connection.usage.cost;
+    if (!feed.usage) return "";
+    const { usd, unpriced } = feed.usage.cost;
     return usd || unpriced ? `$${usd.toFixed(2)}${unpriced ? "+" : ""}` : "";
   });
 
   const context = $derived.by(() => {
-    const usage = connection.usage;
+    const usage = feed.usage;
     if (!usage?.context_window) return null;
     const percent = Math.min(100, Math.round((100 * usage.context_tokens) / usage.context_window));
     const k = (n: number) => `${Math.round(n / 1000)}k`;

@@ -22,8 +22,8 @@ function setup() {
     options: {},
     dialogs: [],
     agents: [
-      { id: "s/0", parent: "", call: "", name: "main", title: "" },
-      { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "" },
+      { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null },
+      { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low" },
     ],
     jobs: [],
     usage: null,
@@ -47,6 +47,31 @@ test("two panes on two agents get their own transcripts", () => {
   assert.deepEqual(texts(child), ["to child"]);
   assert.deepEqual(main.feed.queued, []);
   assert.deepEqual(child.feed.queued, ["queued"]);
+});
+
+test("each pane shows its own agent's usage", () => {
+  const { connection, open, attach } = setup();
+  const main = open("s");
+  const child = open("s/1");
+  attach();
+  const usage = { model: "n", request: {}, session: {}, cost: { usd: 1, unpriced: false }, costs: {}, context_tokens: 5, context_window: 10 };
+  connection.handle({ method: "usage", params: usage, agent: "s/1" });
+  assert.deepEqual(child.feed.usage, usage);
+  assert.equal(main.feed.usage, null);
+});
+
+test("a pane on a child agent starts with and follows that agent's selection", () => {
+  const { connection, open, attach } = setup();
+  const main = open("s");
+  attach();
+  const child = open("s/1");
+  assert.deepEqual(main.feed.selection, { model: "m", level: null });
+  assert.deepEqual(child.feed.selection, { model: "n", level: "low" });
+  connection.handle({
+    method: "agent_update",
+    params: { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "high" },
+  });
+  assert.deepEqual(child.feed.selection, { model: "n", level: "high" });
 });
 
 test("the root's messages reach a pane on it under either of its ids", () => {

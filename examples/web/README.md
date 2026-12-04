@@ -18,7 +18,7 @@ The sidebar groups sessions by project (resolving jj workspaces and git worktree
 
 ### Panes and tabs
 
-The page shows one pane at first. A pane shows one agent: its transcript, its queue, its background jobs and its own prompt box. Prompts, actions, Stop, the model and the thinking level in a pane go to that pane's agent. Any pane can show any agent of any session, and several panes can show the same agent. A click in a pane focuses it. The header's title and the sidebar follow the focused pane.
+The page shows one pane at first. A pane shows one agent: its transcript, its queue, its background jobs, its usage and its own prompt box. Prompts, actions, Stop, the model and the thinking level in a pane go to that pane's agent. Any pane can show any agent of any session, and several panes can show the same agent. A click in a pane focuses it. The header's title and the sidebar follow the focused pane.
 
 - While a tab has more than one pane, each pane has a header with the agent's name, title, state and run time, and buttons to split it right or down, zoom it and close it.
 - A split gives each pane an equal share. Splits in the other direction nest.
@@ -51,7 +51,7 @@ The web UI is a Svelte and TypeScript app in `src/web`. The build installs the p
 
 - `mise run web-dev` serves the UI at `http://localhost:5173` and reloads it on every change. It sends the other requests to `jig web` on port `7419`. Set `JIG_WEB` to use another address. Open the page with the token of `jig web`: `http://localhost:5173/?token=TOKEN`.
 - `mise run lint` type-checks the UI.
-- `src/web/src/connection.svelte.ts` holds the state of one session's core: the attach result, models, agent index, jobs, usage and dialogs. It keeps one subscription and one feed for each agent that a pane shows, and sends each message to the feed of the agent that the message names.
+- `src/web/src/connection.svelte.ts` holds the state of one session's core: the attach result, models, agent index, jobs and dialogs. It keeps one subscription and one feed for each agent that a pane shows, and sends each message to the feed of the agent that the message names.
 - `src/web/src/pane.svelte.ts` holds a pane: the agent that it shows, its scroll, its prompt and its images. Components get their pane from `usePane()` in `src/web/src/context.ts`.
 - `src/web/src/layout.ts` holds the tabs and the split tree of each tab, by pane number. `src/web/src/workspace.svelte.ts` holds the panes, the layout and one connection for each session that a pane shows. It keeps the layout in `sessionStorage`.
 - `src/web/src/transcript/model.svelte.ts` turns an agent's transcript messages into reactive items. Svelte components show them. A replay shows the latest messages first. Older items build when you scroll up.
