@@ -47,8 +47,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - Use `testing.TempDir` (`src/testing.zig`) instead of `std.testing.tmpDir` in tests that spawn `jig` or bind Unix sockets, so paths stay under macOS's 104-byte `sun_path` limit in nested workspaces.
 - On Linux, `zig build test -Dsingle-cpu` runs the tests on one CPU. One CPU changes the order in which tasks run and exposes races that more CPUs hide.
 - Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
-- Never assert an ungated multi-run count (such as `waitForRunEnds(2)`) when an async job can finish either before or after the current turn ends; gate the job on a `Latch`/`Event` or synchronize with `job wait`.
-- Test cross-task snapshots (`Context.snapshot`, `Jobs.startCall`, `Pending`, `LuaActor`) by gating the worker on a `Latch`, freeing caller-owned buffers before opening the gate, and asserting the worker reads unpoisoned values.
+- Gate async work on synchronization primitives rather than asserting racy completion counts. When testing values copied across lifetime boundaries, free the caller's buffers before use and assert exact values.
 - Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.
 - Use `src/tripwire.zig` (`tripwire.Module`) to inject errors into multi-resource `errdefer` setup paths (fds, processes, maps, `io.concurrent` tasks). Always pair `defer tw.reset();` with `try tw.end(.reset);` in tests so armed points never leak across tests.
 
@@ -67,7 +66,8 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - Complete each accepted request exactly once by ID. Fail pending requests when the connection closes.
 - On shutdown, stop accepting new work and cancel pending waits. Keep the tasks that settle those waits running until the callers finish. Join callers before freeing state they can access.
 - When passing a pointer to a local stack variable to another task, use a `defer` in the same scope to either join that task (`await`/`cancel`) or acquire and release the mutex the task holds while accessing it. Allocate on the heap with explicit ownership when the task can outlive the scope.
-- Snapshot and `dupe` functions that cross task or lifetime boundaries (`tools.Context.snapshot`, `Metadata.dupe`, `agents.Definition.dupe`, `sandbox.Sandbox.dupe`) must build the copy via an exhaustive `switch` on `std.meta.FieldEnum(T)` instead of `var copy = self;` with a denylist, so adding a field fails to compile until its lifetime is classified.
+- Build cross-task snapshots and deep copies via an exhaustive `switch` on `std.meta.FieldEnum(T)` instead of copying and patching fields, so new fields require explicit lifetime handling.
+- Keep arena-backed caches self-contained: copy borrowed slices into the arena and clear exposed pointers whenever the arena resets.
 - Use `Pending` (`src/pending.zig`) for ID-keyed cross-task request/reply tables instead of hand-rolling a mutex, map, and event waiter.
 - Prefer `std.Io.Event` over sleep-polling, and wake waiters on EOF or early exit. When a wrapper shell starts a background child whose pipe you read, close that descriptor in the wrapper (`exec >&-`) so an early child exit delivers EOF immediately.
 

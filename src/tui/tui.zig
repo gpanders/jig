@@ -8437,6 +8437,66 @@ test "core_ended clears job_rows so redrawing before reattach does not read free
     try testing.expectEqual(@as(usize, 0), tui.view.job_rows.len);
 }
 
+test "showChrome output survives freeing jobs, available actions, vars, and connection state" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(80, 24);
+    defer screen.deinit();
+
+    try harness.setOptions(
+        \\{
+        \\  "footer": [["$var.badge $var.plain"]],
+        \\  "keys": [
+        \\    { "key": "ctrl+s>x", "action": "ext.ping" }
+        \\  ]
+        \\}
+    );
+    try harness.apply(.{ .vars = .{ .text = try testing.allocator.dupe(
+        u8,
+        "{\"badge\":[\"READY\",{\"role\":\"accent\"}],\"plain\":\"ok\"}",
+    ) } });
+    const action_list = try testing.allocator.alloc(protocol.Action, 1);
+    action_list[0] = .{
+        .name = try testing.allocator.dupe(u8, "ext.ping"),
+        .label = try testing.allocator.dupe(u8, "Ping extension"),
+        .description = try testing.allocator.dupe(u8, ""),
+    };
+    try harness.apply(.{ .actions = action_list });
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "build", now_ms - 500) });
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    tui.key_hints_visible = true;
+    try tui.showChrome();
+
+    const saved_job_rows = tui.view.job_rows;
+    try testing.expectEqual(@as(usize, 1), saved_job_rows.len);
+    try testing.expectEqual(@as(usize, 1), tui.view.key_hints.len);
+    try testing.expectEqual(@as(usize, 1), tui.view.footer_rows.len);
+
+    // Free all source containers without re-running showChrome; every slice in
+    // chrome_arena must remain intact and unpoisoned.
+    tui.clearJobs();
+    tui.clearVars();
+    if (tui.available) |old| old.deinit(testing.allocator);
+    tui.available = null;
+    tui.resetConnection();
+
+    const job_text = try row_view.plain(arena, saved_job_rows[0][0]);
+    try testing.expect(std.mem.find(u8, job_text, "bash") != null);
+    try testing.expectEqualStrings("Ping extension", tui.view.key_hints[0].label);
+    const footer_text = try row_view.plain(arena, tui.view.footer_rows[0][0]);
+    try testing.expectEqualStrings("READY ok", footer_text);
+    try tui.draw(screen.win);
+}
+
 test "jobs mode lists running and ended jobs, stops a job, opens its call row, and streams job_output" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

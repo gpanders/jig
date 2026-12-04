@@ -518,9 +518,8 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const command = args.command.value;
     const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
     if (ctx.background) {
-        if (ctx.job) |job_handle| return handoffJob(ctx, arena, job_handle, command, cwd);
-        const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
-        return startJob(ctx, arena, jobs, command, cwd);
+        const job_handle = ctx.job orelse return invalid(ctx, "background jobs are not available here");
+        return handoffJob(ctx, arena, job_handle, command, cwd);
     }
     const timeout = if (args.timeout) |given| given.value else default_timeout;
     return runCommand(ctx, arena, command, cwd, timeout);
@@ -866,55 +865,6 @@ fn handoffJob(
         return err;
     };
     return .{ .text = "" };
-}
-
-fn startJob(
-    ctx: tools.Context,
-    arena: std.mem.Allocator,
-    jobs: *Jobs,
-    command: []const u8,
-    cwd: []const u8,
-) !Output {
-    const file: ?OutputFile = if (ctx.spill) |spill|
-        try .init(arena, spill, ctx.call_id)
-    else
-        null;
-    const spawned = try spawn(ctx, arena, command, cwd);
-    const id = DetachedProcess.start(
-        jobs,
-        ctx.metadata.agent_id orelse "",
-        ctx.call_id,
-        if (ctx.call_summary.len > 0) ctx.call_summary else command,
-        spawned,
-        "",
-        0,
-        std.Io.Clock.awake.now(ctx.io),
-        file,
-    ) catch |err| {
-        killGroup(spawned.pid);
-        var child = spawned.child();
-        child.kill(ctx.io);
-        spawned.output.close(ctx.io);
-        spawned.call.end(ctx.io);
-        return switch (err) {
-            error.JobsDisabled => invalid(ctx, "background jobs are disabled (jig.limits.jobs is 0)"),
-            error.JobsFull => invalid(
-                ctx,
-                try arena.print(
-                    "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
-                    .{jobs.max_per_agent orelse 0},
-                ),
-            ),
-            else => err,
-        };
-    };
-    return .{
-        .text = try arena.print(
-            "[started job {d} in the background; read or stop it with the job tool]",
-            .{id},
-        ),
-        .job = .{ .id = id, .state = .started },
-    };
 }
 
 fn runCommand(
@@ -2039,19 +1989,14 @@ test "failed job startup reaps the command without publishing a job" {
     var jobs: Jobs = .init(testing.allocator, threaded.io());
     defer jobs.deinit();
     ctx.jobs = &jobs;
-    for ([_]bool{ false, true }) |move| {
-        Reap.pid = null;
-        if (move) try actions.putOne(ctx.io, actionIndex("background"));
-        const result = if (move)
-            runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60)
-        else
-            startJob(ctx, dir.arena(), &jobs, "exec sleep 30", dir.root);
-        try testing.expectError(error.ConcurrencyUnavailable, result);
-        try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
-        var status: c_int = undefined;
-        const pid = Reap.pid orelse return error.ChildNotReaped;
-        try testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
-    }
+    Reap.pid = null;
+    try actions.putOne(ctx.io, actionIndex("background"));
+    const result = runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60);
+    try testing.expectError(error.ConcurrencyUnavailable, result);
+    try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
+    var status: c_int = undefined;
+    const pid = Reap.pid orelse return error.ChildNotReaped;
+    try testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
 }
 
 test "a job finishes when its leader exits but another writer holds the pipe open" {
@@ -2254,12 +2199,15 @@ test "a command in the background keeps all of its long output in a file" {
         if (jobs.running() == 0) break;
         sleepMs(10);
     }
+    const expected_path_2 = try std.Io.Dir.path.join(arena, &.{ dir.spill.?.path, "call_2.txt" });
+    const expected_note_2 = try arena.print("first 1000 bytes: {s}", .{expected_path_2});
     const capped = dir.call("job", .{ .action = "output", .id = 2 });
     const capped_shown = capped.body[0].bundle.segments().?.text;
-    try testing.expect(std.mem.find(u8, capped_shown, "first 1000 bytes: ") != null);
+    try testing.expect(std.mem.find(u8, capped_shown, expected_note_2) != null);
     const tail_read = dir.call("job", .{ .action = "output", .id = 2 });
     const tail_shown = tail_read.body[0].bundle.segments().?.text;
-    try testing.expect(std.mem.find(u8, tail_shown, "first 1000 bytes: ") != null);
+    try testing.expect(std.mem.find(u8, tail_shown, expected_note_2) != null);
+    try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_2.txt")).len);
 }
 
 test "background bash handoff spills output after CallState.arena is freed" {
@@ -2302,9 +2250,12 @@ test "background bash handoff spills output after CallState.arena is freed" {
         if (jobs.running() == 0) break;
         sleepMs(10);
     }
+    const expected_path = try std.Io.Dir.path.join(dir.arena(), &.{ spill_path, "call_handoff.txt" });
+    const expected_note = try dir.arena().print("first 1000 bytes: {s}", .{expected_path});
     const out = dir.call("job", .{ .action = "output", .id = job_id });
     const shown = out.body[0].bundle.segments().?.text;
-    try testing.expect(std.mem.find(u8, shown, "first 1000 bytes: ") != null);
+    try testing.expect(std.mem.find(u8, shown, expected_note) != null);
+    try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_handoff.txt")).len);
 }
 
 test "a job reads again the start of a character that the output before it ends with" {
