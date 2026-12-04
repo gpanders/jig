@@ -672,6 +672,11 @@ pub const Core = struct {
             .on_output = jobOutput,
             .on_end = jobFinished,
             .on_remove = jobRemoved,
+            .nested = .{
+                .on_call = jobNestedCall,
+                .on_start = jobNestedStart,
+                .on_result = jobNestedResult,
+            },
         });
     }
 
@@ -1451,6 +1456,53 @@ pub const Core = struct {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
         self.events.putUncancelable(self.io, .{ .message = .{ .job_remove = wire_id } }) catch unreachable;
+    }
+
+    fn postAgentMessage(self: *Core, agent_id: []const u8, message: protocol.Message) void {
+        const owner = self.gpa.dupe(u8, agent_id) catch {
+            message.deinit(self.gpa);
+            return;
+        };
+        const posted: JobOutput = .{ .agent = owner, .message = message };
+        self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
+    }
+
+    fn jobNestedCall(
+        ctx: *anyopaque,
+        agent_id: []const u8,
+        call_id: []const u8,
+        parent_call_id: []const u8,
+        name: []const u8,
+        rendered: tools.RenderedCall,
+    ) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const message = Session.buildNestedCall(self.gpa, call_id, parent_call_id, name, rendered) catch return;
+        self.postAgentMessage(agent_id, message);
+    }
+
+    fn jobNestedStart(
+        ctx: *anyopaque,
+        agent_id: []const u8,
+        call_id: []const u8,
+        started_ms: i64,
+        call_actions: []const tools.Action,
+    ) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const message = Session.buildNestedStart(self.gpa, call_id, started_ms, call_actions) catch return;
+        self.postAgentMessage(agent_id, message);
+    }
+
+    fn jobNestedResult(
+        ctx: *anyopaque,
+        agent_id: []const u8,
+        call_id: []const u8,
+        result: tools.Result,
+        time: i64,
+        elapsed_ms: ?u64,
+    ) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const message = Session.buildNestedResult(self.gpa, call_id, result, time, elapsed_ms) catch return;
+        self.postAgentMessage(agent_id, message);
     }
 
     fn jobEnded(
@@ -9760,6 +9812,89 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
         Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
         woken[woken.len - 1],
     );
+}
+
+test "background lua nests its tool calls and child agent tool calls under the lua call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const file_path = try dir.write("note.txt", "hello\n");
+    const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+
+    const lua_script =
+        \\local reply, err = jig.tools.agent({ description = "worker", prompt = "read note" })
+        \\assert(err == nil, tostring(err))
+        \\return reply
+    ;
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = lua_script,
+        .background = true,
+    }, .{});
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("l1", "lua", lua_args)},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"launched"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("r1", "read", read_args)},
+            .finish = .tool_calls,
+            .prompt = "read note",
+        },
+        .{ .text = &.{"read ok"}, .prompt = "read note" },
+        .{ .text = &.{"all done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(2);
+
+    var saw_lua = false;
+    var saw_nested_agent = false;
+    var saw_nested_agent_start = false;
+    var saw_nested_agent_result = false;
+    var saw_child_read = false;
+    for (harness.log.events.items) |ev| {
+        switch (ev) {
+            .tool_call => |call| {
+                if (std.mem.eql(u8, call.id, "l1")) {
+                    try testing.expectEqual(@as(?[]const u8, null), call.parent);
+                    saw_lua = true;
+                } else if (std.mem.eql(u8, call.id, "l1/1")) {
+                    try testing.expectEqualStrings("l1", call.parent.?);
+                    try testing.expectEqualStrings("agent", call.name);
+                    saw_nested_agent = true;
+                } else if (std.mem.endsWith(u8, call.id, "/r1")) {
+                    try testing.expectEqualStrings("l1/1", call.parent.?);
+                    saw_child_read = true;
+                }
+            },
+            .tool_start => |start| {
+                if (std.mem.eql(u8, start.call_id, "l1/1")) saw_nested_agent_start = true;
+            },
+            .tool_result => |res| {
+                if (std.mem.eql(u8, res.call_id, "l1/1")) saw_nested_agent_result = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_lua);
+    try testing.expect(saw_nested_agent);
+    try testing.expect(saw_nested_agent_start);
+    try testing.expect(saw_nested_agent_result);
+    try testing.expect(saw_child_read);
 }
 
 test "a new child agent skips ids whose files exist" {

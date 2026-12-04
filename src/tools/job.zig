@@ -277,6 +277,33 @@ pub const Jobs = struct {
             ended_ms: i64,
         ) void = null,
         on_remove: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+        nested: ?NestedCallbacks = null,
+    };
+
+    pub const NestedCallbacks = struct {
+        on_call: *const fn (
+            ctx: *anyopaque,
+            agent_id: []const u8,
+            call_id: []const u8,
+            parent_call_id: []const u8,
+            name: []const u8,
+            rendered: tools.RenderedCall,
+        ) void,
+        on_start: *const fn (
+            ctx: *anyopaque,
+            agent_id: []const u8,
+            call_id: []const u8,
+            started_ms: i64,
+            actions: []const tools.Action,
+        ) void,
+        on_result: *const fn (
+            ctx: *anyopaque,
+            agent_id: []const u8,
+            call_id: []const u8,
+            result: tools.Result,
+            time: i64,
+            elapsed_ms: ?u64,
+        ) void,
     };
 
     pub const Snapshot = struct {
@@ -906,6 +933,14 @@ const CallState = struct {
         self.ctx.background = true;
         self.ctx.job = handle;
         self.ctx.output = .{ .ctx = handle.job, .send = Job.sendOutput };
+        if (!self.ctx.hidden) {
+            self.ctx.nested = .{
+                .ctx = handle.job,
+                .on_call = Job.sendNestedCall,
+                .on_start = Job.sendNestedStart,
+                .on_result = Job.sendNestedResult,
+            };
+        }
         if (self.ctx.tools != null and self.allowed.len > 0) {
             self.ctx.tools.?.ctx = self;
             self.ctx.tools.?.allows = allows;
@@ -1103,6 +1138,56 @@ const Job = struct {
     fn sendOutput(ctx: *anyopaque, _: []const u8, text: []const u8) void {
         const self: *Job = @ptrCast(@alignCast(ctx));
         self.append(text);
+    }
+
+    const ActiveNested = struct { ctx: *anyopaque, cb: Jobs.NestedCallbacks };
+
+    fn acquireNested(self: *Job) ?ActiveNested {
+        const jobs = self.jobs;
+        jobs.mutex.lockUncancelable(jobs.io);
+        defer jobs.mutex.unlock(jobs.io);
+        const ended = jobs.ended orelse return null;
+        const cb = ended.nested orelse return null;
+        jobs.sending += 1;
+        return .{ .ctx = ended.ctx, .cb = cb };
+    }
+
+    fn sendNestedCall(
+        ctx: *anyopaque,
+        call_id: []const u8,
+        parent_call_id: []const u8,
+        name: []const u8,
+        rendered: tools.RenderedCall,
+    ) void {
+        const self: *Job = @ptrCast(@alignCast(ctx));
+        const active = self.acquireNested() orelse return;
+        defer self.jobs.finishSending();
+        active.cb.on_call(active.ctx, self.agent_id, call_id, parent_call_id, name, rendered);
+    }
+
+    fn sendNestedStart(
+        ctx: *anyopaque,
+        call_id: []const u8,
+        started_ms: i64,
+        call_actions: []const tools.Action,
+    ) void {
+        const self: *Job = @ptrCast(@alignCast(ctx));
+        const active = self.acquireNested() orelse return;
+        defer self.jobs.finishSending();
+        active.cb.on_start(active.ctx, self.agent_id, call_id, started_ms, call_actions);
+    }
+
+    fn sendNestedResult(
+        ctx: *anyopaque,
+        call_id: []const u8,
+        result: tools.Result,
+        time: i64,
+        elapsed_ms: ?u64,
+    ) void {
+        const self: *Job = @ptrCast(@alignCast(ctx));
+        const active = self.acquireNested() orelse return;
+        defer self.jobs.finishSending();
+        active.cb.on_result(active.ctx, self.agent_id, call_id, result, time, elapsed_ms);
     }
 
     fn runTask(self: *Job) void {

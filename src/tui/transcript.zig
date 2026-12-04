@@ -1176,6 +1176,33 @@ test "the calls of a child agent nest under the call that started it" {
     );
 }
 
+test "nested calls arriving after assistant text for a coalesced parent stay nested and hidden" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    transcript.apply(try nestedCall(gpa, "l1", null));
+    transcript.apply(try nestedCall(gpa, "l2", null));
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "running in background") });
+    transcript.apply(try nestedCall(gpa, "l2/1", "l2"));
+    transcript.apply(try nestedCall(gpa, "s/1/r1", "l2/1"));
+
+    // Order is l1, l2, l2/1, s/1/r1, text.
+    try testing.expectEqualStrings("l2/1", transcript.items.items[2].tool.id);
+    try testing.expectEqualStrings("s/1/r1", transcript.items.items[3].tool.id);
+    // While coalesced and closed, nested calls stay hidden under l2 instead of showing at top level.
+    try testing.expectEqualSlices(Place, &.{
+        .{ .group = .{ .last = 1, .open = false } },
+        .{ .hidden = true, .children = 1 },
+        .{ .depth = 2, .hidden = true, .children = 1 },
+        .{ .depth = 3, .hidden = true },
+        .{},
+    }, try transcript.places(arena));
+}
+
 test "the calls between two replies make one group, which a reply ends" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);

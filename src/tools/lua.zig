@@ -1150,17 +1150,17 @@ fn executeNestedCall(
     };
     const rendered = try available.registry.renderCall(arena, render_ctx, name, args_json);
     const hidden = ctx.hidden or rendered == null;
+    const emitted = !hidden and ctx.nested != null;
     const started = std.Io.Timestamp.now(ctx.io, .awake);
-    if (!hidden) {
-        if (ctx.nested) |nested| {
-            nested.on_call(nested.ctx, child_id, ctx.call_id, name, rendered.?);
-            const started_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
-            nested.on_start(nested.ctx, child_id, started_ms, &.{});
-        }
+    if (emitted) {
+        const nested = ctx.nested.?;
+        nested.on_call(nested.ctx, child_id, ctx.call_id, name, rendered.?);
+        const started_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
+        nested.on_start(nested.ctx, child_id, started_ms, &.{});
     }
 
     var child_ctx = ctx;
-    child_ctx.call_id = child_id;
+    child_ctx.call_id = if (emitted) child_id else ctx.call_id;
     child_ctx.call_summary = "";
     child_ctx.hidden = hidden;
     child_ctx.actions = null;
@@ -3357,6 +3357,43 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
     });
     try testing.expect(!bad_tostring.is_error);
     try testing.expectEqualStrings("clean", bad_tostring.text);
+}
+
+test "lua tool keeps parent call_id on child calls when no nested reporter is attached" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Probe = struct {
+        const Self = @This();
+        seen_id: []const u8 = "",
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.seen_id = arena.dupe(u8, ctx.call_id) catch "";
+            return tools.plainResult(arena, self.seen_id, false);
+        }
+    };
+    var probe: Probe = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "probe_id",
+        .description = "Returns ctx.call_id.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &probe,
+        .execute = Probe.exec,
+    });
+    const registry = builder.registry();
+
+    var ctx = dir.context();
+    ctx.call_id = "lua-parent";
+    ctx.tools = .{ .registry = &registry };
+    ctx.nested = null;
+
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script = "return assert(jig.tools.probe_id{})",
+    }, .{});
+    const res = registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("lua-parent", res.text);
 }
 
 test "lua tool timeout argument overrides default, allows large or zero values, and rejects negative" {

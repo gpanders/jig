@@ -1419,7 +1419,7 @@ fn nestedOnCall(
     self.send(message);
 }
 
-fn buildNestedCall(
+pub fn buildNestedCall(
     gpa: std.mem.Allocator,
     call_id: []const u8,
     parent_call_id: []const u8,
@@ -1455,7 +1455,7 @@ fn nestedOnStart(
     self.send(message);
 }
 
-fn buildNestedStart(
+pub fn buildNestedStart(
     gpa: std.mem.Allocator,
     call_id: []const u8,
     started_ms: i64,
@@ -1478,7 +1478,7 @@ fn nestedOnResult(
     self.send(message);
 }
 
-fn buildNestedResult(
+pub fn buildNestedResult(
     gpa: std.mem.Allocator,
     call_id: []const u8,
     result: tools.Result,
