@@ -191,6 +191,7 @@ pub const Host = struct {
         rendering: ?Rendering = null,
         delivering: ?u32 = null,
         peer: ?u32 = null,
+        agent: ?[]const u8 = null,
         arg: *anyopaque = undefined,
 
         pub fn init(self: *Job, host: *Host, kind: LuaActor.Kind, abort: ?*const Latch) void {
@@ -2819,6 +2820,9 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_setfield(state, -2, "jobs");
     bindContextMethods(state, host, run);
     const agent_id = run.agent_id orelse return;
+    if (@constCast(host).job()) |work| if (work.agent == null) {
+        work.agent = work.scratch.allocator().dupe(u8, agent_id) catch outOfMemory(state);
+    };
     lua.pushString(state, agent_id);
     c.lua_rawsetp(state, -2, &ctx_agent_key);
     const title = if (host.core.title) |get_title|
@@ -3175,6 +3179,7 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
             .thinking = thinking,
             .max_output = max_output,
             .timeout_ns = @intFromFloat(timeout_seconds * std.time.ns_per_s),
+            .agent = if (host.job()) |work| work.agent else null,
             .abort = host.vm.abort,
             .cancel = host.vm.cancel,
         },
@@ -11226,6 +11231,37 @@ test "the type definitions have an entry for every function of jig" {
         library.crypto_functions.len,
         model_functions.len,
     }));
+}
+
+test "jig.model.chat asks for the agent of the callback that calls it" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { name = "ask", execute = function()
+        \\  local reply, e = jig.model.chat({ prompt = "hi" })
+        \\  return reply and reply.text or e
+        \\end }
+    );
+    const FakeModel = struct {
+        agent: [16]u8 = undefined,
+        agent_len: usize = 0,
+
+        const Self = @This();
+
+        fn chat(ctx: *anyopaque, _: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const agent = req.agent orelse "";
+            self.agent_len = @min(agent.len, self.agent.len);
+            @memcpy(self.agent[0..self.agent_len], agent[0..self.agent_len]);
+            return .{ .ok = .{ .text = "ok", .thinking = "", .finish = .stop, .model = "m", .usage = .{} } };
+        }
+    };
+    var fake: FakeModel = .{};
+    t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
+    t.dir.metadata.agent_id = "s/2";
+    try testing.expectEqualStrings("ok", t.call("ask", "{}").text);
+    try testing.expectEqualStrings("s/2", fake.agent[0..fake.agent_len]);
 }
 
 test "jig.model.chat validates args, returns reply or nil+err, and yields for other hooks" {

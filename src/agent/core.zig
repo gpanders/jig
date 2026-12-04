@@ -1005,8 +1005,8 @@ pub const Core = struct {
 
     /// Runs a one-shot chat completion without tools, agent history, or
     /// hooks, on `req.model` or else the model of `req.agent`.
-    /// Records token usage into the session's totals without changing the
-    /// conversation's context window size. Safe from any task.
+    /// Records token usage into the usage of `req.agent`, if any, without
+    /// changing its context window size. Safe from any task.
     pub fn chat(
         self: *Core,
         arena: std.mem.Allocator,
@@ -1031,7 +1031,8 @@ pub const Core = struct {
                 }
                 break :idx found;
             } else idx: {
-                const session = self.sessionWith(req.agent) orelse return .{ .err = "the agent does not run" };
+                const agent = req.agent orelse return .{ .err = "name a model when no agent asks" };
+                const session = self.sessionWith(agent) orelse return .{ .err = "the agent does not run" };
                 const selected = session.selection;
                 if (selected.isNone()) return .{ .err = "no model is available" };
                 break :idx selected.model;
@@ -1133,7 +1134,9 @@ pub const Core = struct {
             &call_abort,
             &diag,
         ) catch |err| {
-            if (collector.usage.total() > 0) self.chatUsage(req.agent, resolved.full_name, collector.usage);
+            if (req.agent) |agent| {
+                if (collector.usage.total() > 0) self.chatUsage(agent, resolved.full_name, collector.usage);
+            }
             return switch (err) {
                 error.OutOfMemory => .oom,
                 error.Aborted => .{ .err = if (timed_out.load(.acquire)) "request timed out" else "request aborted" },
@@ -1145,7 +1148,9 @@ pub const Core = struct {
             };
         };
 
-        if (collector.usage.total() > 0) self.chatUsage(req.agent, resolved.full_name, collector.usage);
+        if (req.agent) |agent| {
+            if (collector.usage.total() > 0) self.chatUsage(agent, resolved.full_name, collector.usage);
+        }
         if (collector.oom) return .oom;
         const text = arena.dupe(u8, collector.text.items) catch return .oom;
         const thinking = arena.dupe(u8, collector.thinking.items) catch return .oom;
@@ -11990,7 +11995,9 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
     defer harness.deinit();
 
     const messages = [_]Message{.{ .user = "Fix session title persistence" }};
+    const root = harness.core.root.agentId();
     const outcome = harness.core.chat(arena, .{
+        .agent = root,
         .system = "Write a title.",
         .messages = &messages,
         .thinking = .off,
@@ -12022,14 +12029,19 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
     });
     try testing.expectEqualStrings("unknown model nope/model", unknown.err);
 
+    // Without an agent, the request must name a model.
+    const agentless = harness.core.chat(arena, .{ .messages = &messages });
+    try testing.expectEqualStrings("name a model when no agent asks", agentless.err);
+
     // Provider error surfaces its diagnostic message.
-    const failed = harness.core.chat(arena, .{ .messages = &messages });
+    const failed = harness.core.chat(arena, .{ .agent = root, .messages = &messages });
     try testing.expectEqualStrings("upstream overloaded", failed.err);
 
     // Pre-set abort latch aborts immediately.
     var aborted: Latch = .{};
     aborted.set(testing.io);
     const canceled = harness.core.chat(arena, .{
+        .agent = root,
         .messages = &messages,
         .abort = &aborted,
     });

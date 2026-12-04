@@ -834,7 +834,7 @@ function jig.fs.path.temp() end
 ---@field text string
 
 ---@class jig.ChatRequest Input table for `jig.model.chat`.
----@field model? string `"provider/name"` or unique model name. Omit to use the session's active model.
+---@field model? string `"provider/name"` or unique model name. Omit to use the model of the calling agent. Required when no agent calls.
 ---@field system? string Optional system prompt.
 ---@field prompt? string Shorthand for a single user message. Mutually exclusive with `messages`.
 ---@field messages? jig.ChatMessage[] Non-empty conversation messages. Mutually exclusive with `prompt`.
@@ -860,7 +860,7 @@ jig.model = {}
 
 ---Runs a one-shot chat completion without tools, agent history, or hooks.
 ---Yields while waiting so other Lua hooks continue running. Usage counts toward
----the session totals without changing the conversation context window.
+---the calling agent's usage without changing its context window.
 ---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
 ---@param req jig.ChatRequest
 ---@return jig.ChatReply?, string?
