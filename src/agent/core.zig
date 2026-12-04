@@ -824,16 +824,18 @@ pub const Core = struct {
         reasons: bool,
     };
 
-    /// The model and the level of the root session's next request. From
-    /// any task.
-    pub fn current(self: *Core) Current {
-        const now = self.chosen(&self.root) orelse {
-            return .{ .model = "", .level = self.selectionOf(&self.root).level, .reasons = false };
-        };
+    /// The model and the level of the next request of the agent `agent`,
+    /// from any task. An empty model when it has none or does not run.
+    pub fn current(self: *Core, agent: []const u8) Current {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return .{ .model = "", .level = .off, .reasons = false };
+        const selected = session.selection;
+        if (selected.isNone()) return .{ .model = "", .level = selected.level, .reasons = false };
         return .{
-            .model = now.name,
-            .level = now.selection.level,
-            .reasons = models.reasons(now.entry),
+            .model = self.full_names[selected.model],
+            .level = selected.level,
+            .reasons = models.reasons(&self.models[selected.model]),
         };
     }
 
@@ -976,7 +978,8 @@ pub const Core = struct {
         return try gpa.dupe(u8, session.title);
     }
 
-    /// Runs a one-shot chat completion without tools, agent history, or hooks.
+    /// Runs a one-shot chat completion without tools, agent history, or
+    /// hooks, on `req.model` or else the model of `req.agent`.
     /// Records token usage into the session's totals without changing the
     /// conversation's context window size. Safe from any task.
     pub fn chat(
@@ -1003,7 +1006,8 @@ pub const Core = struct {
                 }
                 break :idx found;
             } else idx: {
-                const selected = self.root.selection;
+                const session = self.sessionWith(req.agent) orelse return .{ .err = "the agent does not run" };
+                const selected = session.selection;
                 if (selected.isNone()) return .{ .err = "no model is available" };
                 break :idx selected.model;
             };
@@ -2128,7 +2132,7 @@ pub const Core = struct {
         if (parent.thinking) |text| above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
         const inherited = agents.inherit(arena, definition.*, above) catch
             return tools.plainResult(arena, out_of_memory, true);
-        const selection = self.selectionFor(&inherited) orelse {
+        const selection = self.selectionFor(&inherited, caller_id) orelse {
             const text = arena.print(
                 "not run: the model {s} of the agent {s} is not available",
                 .{ inherited.model.?, inherited.name },
@@ -2232,7 +2236,7 @@ pub const Core = struct {
             &agents.default;
         const inherited = agents.inherit(arena, def.*, above) catch
             return tools.plainResult(arena, out_of_memory, true);
-        var selection = self.selectionFor(&inherited) orelse {
+        var selection = self.selectionFor(&inherited, caller_id) orelse {
             const text = arena.print(
                 "not run: the model {s} of the agent {s} is not available",
                 .{ inherited.model.?, inherited.name },
@@ -2416,10 +2420,14 @@ pub const Core = struct {
     /// The selection of a child agent: the model and level of its definition,
     /// or else those of the root session. Null when its model cannot be
     /// used.
-    fn selectionFor(self: *Core, definition: *const agents.Definition) ?Selection {
+    /// The selection of a child of `parent` that runs `definition`: its
+    /// own model and level, else those of `parent`. Null when the model is
+    /// not available or `parent` does not run.
+    fn selectionFor(self: *Core, definition: *const agents.Definition, parent: []const u8) ?Selection {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
-        var selected = self.root.selection;
+        var selected = (self.sessionWith(parent) orelse return null).selection;
+        if (selected.isNone()) return null;
         if (definition.model) |name| {
             const index = models.indexOf(self.models, name) orelse return null;
             if (!self.usable(&self.models[index])) return null;
@@ -8830,7 +8838,15 @@ test "an agent with no model of its own runs on its parent's model and level" {
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.runAndWake("go");
+    try harness.run("go");
+    try harness.script.waitForCount(5);
+    try testing.expectEqualStrings("fake/narrow", harness.core.current("s/1").model);
+    try testing.expectEqual(models.Level.low, harness.core.current("s/1").level);
+    try testing.expectEqualStrings("fake/narrow", harness.core.current("s/2").model);
+    try testing.expect(!std.mem.eql(u8, "fake/narrow", harness.core.current("").model));
+    harness.script.release();
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+    harness.script.released.reset();
     try testing.expectEqualStrings("narrow", harness.script.answered(2).?.model);
     try testing.expectEqualStrings("narrow", harness.script.answered(4).?.model);
     try testing.expectEqual(models.Level.low, harness.script.answered(4).?.level);
@@ -11668,8 +11684,8 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
     try testing.expectEqual(3, names.len);
     try testing.expectEqualStrings("fake/c", names[0]);
     try testing.expectEqualStrings("fake/b", names[2]);
-    try testing.expectEqualStrings("fake/b", harness.core.current().model);
-    try testing.expectEqual(models.Level.high, harness.core.current().level);
+    try testing.expectEqualStrings("fake/b", harness.core.current("").model);
+    try testing.expectEqual(models.Level.high, harness.core.current("").level);
     try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.id, "later", null));
 
     try harness.run("go");
@@ -11687,7 +11703,7 @@ test "core without a model refuses work until models arrive" {
     try harness.initOptions(&.{.{ .text = &.{"hi"} }}, options);
     defer harness.deinit();
 
-    try testing.expectEqualStrings("", harness.core.current().model);
+    try testing.expectEqualStrings("", harness.core.current("").model);
     try testing.expectEqual(.no_model, try harness.roundTrip(try harness.rootPrompt("go")));
     try testing.expectEqual(.no_model, try harness.setThinking(.high));
     try testing.expectError(error.NoModel, harness.core.choose(harness.core.id, null, .high));
@@ -11695,7 +11711,7 @@ test "core without a model refuses work until models arrive" {
 
     try replaceWith(arena, harness.core, &catalog_models, "fake/b");
     _ = try lastModels(&harness, arena);
-    try testing.expectEqualStrings("fake/b", harness.core.current().model);
+    try testing.expectEqualStrings("fake/b", harness.core.current("").model);
     try testing.expectEqual(0, (try noticeTexts(&harness, arena)).len);
     var tries: usize = 0;
     while (!hasAction(try harness.core.actionList(arena, ""), actions.compact.name)) : (tries += 1) {
@@ -11751,7 +11767,7 @@ test "prompt waits for a pending model and runs once it arrives" {
     _ = try harness.roundTrip(.status);
     harness.log.collect();
     try testing.expectEqual(0, harness.log.runEnds());
-    try testing.expectEqualStrings("fake/late", harness.core.current().model);
+    try testing.expectEqualStrings("fake/late", harness.core.current("").model);
 
     const came = [_]models.Entry{ catalog_models[0], catalog_models[1], late_came };
     try replaceWith(arena, harness.core, &came, "fake/a");
@@ -11780,7 +11796,7 @@ test "prompt for a missing pending model emits notice and falls back to default"
     try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts[0]);
     try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
     try testing.expectEqual(0, harness.script.requests.items.len);
-    try testing.expectEqualStrings("fake/a", harness.core.current().model);
+    try testing.expectEqualStrings("fake/a", harness.core.current("").model);
 }
 
 test "interrupt ends a prompt waiting on a pending model" {
@@ -12048,7 +12064,7 @@ test "notices that come while no client subscribes reach the next client that su
     try replaceWith(arena, harness.core, catalog_models[0..1], "fake/a");
     // The notices are on their way before the next UI asks.
     const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-    while (!std.mem.eql(u8, harness.core.current().model, "fake/a")) {
+    while (!std.mem.eql(u8, harness.core.current("").model, "fake/a")) {
         if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -12180,8 +12196,8 @@ test "external model choice notifies UI and applies to next request" {
 
     try harness.core.choose(harness.core.id, "narrow", null);
     // Seen at once by the one that chose.
-    try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
-    try testing.expectEqual(models.Level.medium, harness.core.current().level);
+    try testing.expectEqualStrings("fake/narrow", harness.core.current("").model);
+    try testing.expectEqual(models.Level.medium, harness.core.current("").level);
     try harness.log.waitFor(.selection, 1);
     try expectSelection(&harness, "fake/narrow", .medium);
 
@@ -12191,7 +12207,7 @@ test "external model choice notifies UI and applies to next request" {
 
     try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.id, "nope", null));
     try testing.expectError(error.ProviderUnavailable, harness.core.choose(harness.core.id, "away", null));
-    try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
+    try testing.expectEqualStrings("fake/narrow", harness.core.current("").model);
 
     try harness.run("go");
     try testing.expectEqualStrings("narrow", harness.request(0).model);

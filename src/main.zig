@@ -4104,7 +4104,7 @@ test "failed catalog fetch clears pending wait or falls back to cached copy" {
             texts[0],
         );
         try testing.expectEqualStrings("the model mock/late is not known any more; using mock/s1", texts[1]);
-        try testing.expectEqualStrings("mock/s1", t.core.current().model);
+        try testing.expectEqualStrings("mock/s1", t.core.current("").model);
     }
     {
         var t: CatalogTest = undefined;
@@ -4137,7 +4137,7 @@ test "a catalog whose body cannot be read, or a 304 without a copy, ends the wai
             "the catalog of mock could not be fetched: HTTP 304 without a copy; it has no models yet",
             texts[0],
         );
-        try testing.expectEqualStrings("mock/s1", t.core.current().model);
+        try testing.expectEqualStrings("mock/s1", t.core.current("").model);
     }
 }
 
@@ -4309,7 +4309,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer commands.stop();
         catalogs.run(core);
         try log.waitFor(.models, 1);
-        try testing.expectEqualStrings("mock/s1", core.current().model);
+        try testing.expectEqualStrings("mock/s1", core.current("").model);
         try testing.expectEqual(0, catalogs.pending.items.len);
         try log.waitFor(.notice, 1);
     }

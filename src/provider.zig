@@ -168,7 +168,11 @@ pub const Request = struct {
 
 /// One-shot model request from an extension, without tools or agent history.
 pub const ChatRequest = struct {
+    /// The model. Null uses the model of `agent`.
     model: ?[]const u8 = null,
+    /// The id of the agent whose model answers when `model` is null.
+    /// Empty names the root.
+    agent: []const u8 = "",
     system: []const u8 = "",
     messages: []const Message,
     thinking: models.Level = .off,

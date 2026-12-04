@@ -407,7 +407,7 @@ pub const Host = struct {
 
         fn getSelection(ctx: *anyopaque, arena: Allocator) Current {
             const c_ptr = coreOf(ctx);
-            const selected = c_ptr.current();
+            const selected = c_ptr.current("");
             return .{
                 .model = selected.model,
                 .level = selected.level,

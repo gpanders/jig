@@ -1288,7 +1288,8 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(asked.agent);
                 defer core.gpa.free(asked.instructions);
                 const target = self.agentWith(asked.agent) orelse continue;
-                if (target.isActive() or target.session == null or self.stopping or self.selection().isNone()) continue;
+                if (target.isActive() or target.session == null or self.stopping) continue;
+                if (self.selectionOf(target).isNone()) continue;
                 _ = self.startCompactWith(target, asked.instructions);
             },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
@@ -1733,7 +1734,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         buffer[count] = action;
         count += 1;
     };
-    if (self.selection().isNone()) {
+    if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
             count += 1;
@@ -1826,7 +1827,8 @@ fn runAction(self: *Loop, agent: *Node, name: []const u8, args_json: []const u8)
         return self.steer(agent);
     }
     if (std.mem.eql(u8, name, actions.compact.name)) {
-        if (agent.isActive() or agent.session == null or self.stopping or self.selection().isNone()) return false;
+        if (agent.isActive() or agent.session == null or self.stopping) return false;
+        if (self.selectionOf(agent).isNone()) return false;
         return self.startCompact(agent, args_json);
     }
     const call = self.calls.newest(agent) orelse return false;
@@ -1908,7 +1910,7 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
             }
         },
         .prompt => |text| {
-            if (self.stopping or self.selection().isNone()) return gpa.free(text);
+            if (self.stopping or self.selectionOf(agent).isNone()) return gpa.free(text);
             if (!self.enqueue(agent, text)) return gpa.free(text);
             if (!agent.manual_compact and !(agent.parent == null and self.changing_dir)) {
                 self.advanceAgent(agent, .{ .prompted = 1 });
@@ -2376,6 +2378,16 @@ fn clearRestartState(self: *Loop) void {
 
 fn selection(self: *Loop) Core.Selection {
     return self.core.selectionOf(&self.core.root);
+}
+
+/// The selection of `agent`. An agent that does not run has that of its
+/// nearest ancestor that runs, as its next run would.
+fn selectionOf(self: *Loop, agent: *const Node) Core.Selection {
+    var at: ?*const Node = agent;
+    while (at) |node| : (at = node.parent) {
+        if (self.core.selectionWith(node.id)) |selected| return selected;
+    }
+    return self.selection();
 }
 
 fn selectable(self: *Loop, index: usize) bool {
@@ -2925,7 +2937,7 @@ fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
 
 /// Whether the events of `agent` wait instead of starting a run.
 fn holdsEvents(self: *Loop, agent: *const Node) bool {
-    if (agent.manual_compact or self.isRestarting() or self.selection().isNone()) return true;
+    if (agent.manual_compact or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
     // A restart waits for every child to end, so only the root's events
     // wait for it.
     return agent.parent == null and (self.changing_dir or self.restart_pending);
@@ -3647,7 +3659,7 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: []const u8, interrupt
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     }
-    if (self.selection().isNone()) {
+    if (self.selectionOf(agent).isNone()) {
         self.core.gpa.free(prompt);
         return self.fail(reply, .no_model);
     }
