@@ -1861,6 +1861,7 @@ const FakeServer = struct {
     /// One line for each request: its method, its session and its `x-team` header.
     seen: std.ArrayList(u8) = .empty,
     url_buffer: [64]u8 = undefined,
+    url_len: usize = 0,
     repeat_cursor: bool = false,
     rotate_session: bool = false,
     session_seq: std.atomic.Value(u32) = .init(1),
@@ -1870,13 +1871,10 @@ const FakeServer = struct {
     refresh_delay_ms: u32 = 0,
     instructions: ?[]const u8 = null,
     base_buf: [64]u8 = undefined,
+    base_len: usize = 0,
 
-    fn baseUrl(self: *FakeServer) []const u8 {
-        return std.mem.print(
-            &self.base_buf,
-            "http://127.0.0.1:{d}",
-            .{self.server.socket.address.getPort()},
-        ) catch unreachable;
+    fn baseUrl(self: *const FakeServer) []const u8 {
+        return self.base_buf[0..self.base_len];
     }
 
     fn start(self: *FakeServer) !void {
@@ -1888,6 +1886,9 @@ const FakeServer = struct {
             },
             .task = undefined,
         };
+        const port = self.server.socket.address.getPort();
+        self.base_len = (std.mem.print(&self.base_buf, "http://127.0.0.1:{d}", .{port}) catch unreachable).len;
+        self.url_len = (std.mem.print(&self.url_buffer, "http://127.0.0.1:{d}/mcp", .{port}) catch unreachable).len;
         self.task = try testing.io.concurrent(serve, .{self});
     }
 
@@ -1900,12 +1901,8 @@ const FakeServer = struct {
         self.* = undefined;
     }
 
-    fn url(self: *FakeServer) []const u8 {
-        return std.mem.print(
-            &self.url_buffer,
-            "http://127.0.0.1:{d}/mcp",
-            .{self.server.socket.address.getPort()},
-        ) catch unreachable;
+    fn url(self: *const FakeServer) []const u8 {
+        return self.url_buffer[0..self.url_len];
     }
 
     fn serve(self: *FakeServer) void {
