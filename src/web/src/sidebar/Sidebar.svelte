@@ -245,7 +245,7 @@
   let aside: HTMLElement;
 
   function outside(event: MouseEvent) {
-    if (narrow.matches && !aside.contains(event.target as Node)) act().show(false);
+    if (narrow.matches && !event.composedPath().includes(aside)) act().show(false);
   }
 </script>
 
