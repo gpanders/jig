@@ -7383,11 +7383,14 @@ test "run_action invokes core and custom extension actions by name" {
 
         fn stop(_: *anyopaque) void {}
 
-        fn list(_: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Available {
-            return arena.dupe(actions.Available, &.{.{
-                .name = "custom.greet",
-                .label = "Greet",
-                .description = "Say hello",
+        fn list(_: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Scoped {
+            return arena.dupe(actions.Scoped, &.{.{
+                .available = .{
+                    .name = "custom.greet",
+                    .label = "Greet",
+                    .description = "Say hello",
+                    .source = .extension,
+                },
             }});
         }
 
@@ -7437,6 +7440,181 @@ test "run_action invokes core and custom extension actions by name" {
     const status_hints = try harness.core.statusActions(arena_state.allocator());
     try testing.expect(hasAction(all_hints, "custom.greet"));
     try testing.expect(!hasAction(status_hints, "custom.greet"));
+}
+
+test "ui-scoped extension actions filter per attached UI and reject mismatched run_action" {
+    const ScopedCaller = struct {
+        const Self = @This();
+        called: std.ArrayList(u8) = .empty,
+        changed: ?actions.Caller.Changed = null,
+        tui_only_for_web: bool = false,
+
+        fn caller(self: *Self) actions.Caller {
+            return .{
+                .ctx = self,
+                .call = call,
+                .stop = stop,
+                .list = list,
+                .lookup = lookup,
+                .set_changed = setChanged,
+            };
+        }
+
+        fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            defer ended.call();
+            try self.called.print(testing.allocator, "{d}:{s};", .{ function, args_json });
+        }
+
+        fn stop(_: *anyopaque) void {}
+
+        fn setChanged(ctx: *anyopaque, cb: ?actions.Caller.Changed) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.changed = cb;
+        }
+
+        fn list(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Scoped {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return arena.dupe(actions.Scoped, &.{
+                .{
+                    .available = .{ .name = "tui.only", .label = "TUI only", .source = .extension },
+                    .ui = if (self.tui_only_for_web) &.{"web"} else &.{"tui"},
+                },
+                .{
+                    .available = .{ .name = "both.uis", .label = "Both", .source = .extension },
+                    .ui = &.{ "tui", "web" },
+                },
+                .{
+                    .available = .{ .name = "any.ui", .label = "Any", .source = .extension },
+                    .ui = &.{},
+                },
+            });
+        }
+
+        fn lookup(_: *anyopaque, name: []const u8) ?i32 {
+            if (std.mem.eql(u8, name, "tui.only")) return 1;
+            if (std.mem.eql(u8, name, "both.uis")) return 2;
+            if (std.mem.eql(u8, name, "any.ui")) return 3;
+            return null;
+        }
+    };
+
+    const lastActions = struct {
+        fn get(log: *EventLog) []const actions.Available {
+            var i = log.events.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (log.events.items[i] == .actions) return log.events.items[i].actions;
+            }
+            return &.{};
+        }
+    }.get;
+
+    var custom: ScopedCaller = .{};
+    defer custom.called.deinit(testing.allocator);
+
+    var tui_log: EventLog = .{};
+    defer tui_log.deinit();
+    var web_log: EventLog = .{};
+    defer web_log.deinit();
+    var raw_log: EventLog = .{};
+    defer raw_log.deinit();
+
+    var options = testOptions(&.{});
+    options.caller = custom.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    // First client is attached as "tui".
+    try harness.sendFrom(tui_log.deliveries(), .{ .attach = .{ .name = try testing.allocator.dupe(u8, "tui") } });
+    try tui_log.waitFor(.response, 1);
+    try harness.subscribeFrom(tui_log.deliveries());
+    try tui_log.waitFor(.replay_end, 1);
+
+    // Second client is attached as "web".
+    try harness.sendFrom(web_log.deliveries(), .{ .attach = .{ .name = try testing.allocator.dupe(u8, "web") } });
+    try web_log.waitFor(.response, 1);
+    try harness.subscribeFrom(web_log.deliveries());
+    try web_log.waitFor(.replay_end, 1);
+
+    // Third client subscribes without attaching.
+    try harness.subscribeFrom(raw_log.deliveries());
+    try raw_log.waitFor(.replay_end, 1);
+
+    const hasAvailable = struct {
+        fn check(list: []const actions.Available, name: []const u8) bool {
+            for (list) |entry| {
+                if (std.mem.eql(u8, entry.name, name)) return true;
+            }
+            return false;
+        }
+    }.check;
+
+    const tui_acts = lastActions(&tui_log);
+    try testing.expect(hasAvailable(tui_acts, "tui.only"));
+    try testing.expect(hasAvailable(tui_acts, "both.uis"));
+    try testing.expect(hasAvailable(tui_acts, "any.ui"));
+
+    const web_acts = lastActions(&web_log);
+    try testing.expect(!hasAvailable(web_acts, "tui.only"));
+    try testing.expect(hasAvailable(web_acts, "both.uis"));
+    try testing.expect(hasAvailable(web_acts, "any.ui"));
+
+    const raw_acts = lastActions(&raw_log);
+    try testing.expect(!hasAvailable(raw_acts, "tui.only"));
+    try testing.expect(!hasAvailable(raw_acts, "both.uis"));
+    try testing.expect(hasAvailable(raw_acts, "any.ui"));
+
+    const lastResponse = struct {
+        fn get(log: *EventLog) protocol.Response.Outcome {
+            var i = log.events.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (log.events.items[i] == .response) return log.events.items[i].response.outcome;
+            }
+            unreachable;
+        }
+    }.get;
+
+    // TUI can run tui.only; web gets unknown_action.
+    const tui_resp_before = tui_log.count(.response);
+    try harness.sendFrom(tui_log.deliveries(), .{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
+        .name = try testing.allocator.dupe(u8, "tui.only"),
+    } });
+    try tui_log.waitFor(.response, tui_resp_before + 1);
+    try testing.expect(lastResponse(&tui_log) == .result);
+    try testing.expectEqualStrings("1:;", custom.called.items);
+
+    const web_resp_before = web_log.count(.response);
+    try harness.sendFrom(web_log.deliveries(), .{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
+        .name = try testing.allocator.dupe(u8, "tui.only"),
+    } });
+    try web_log.waitFor(.response, web_resp_before + 1);
+    try testing.expectEqual(.unknown_action, lastResponse(&web_log).err.code);
+
+    // Changing only the ui scope re-publishes filtered actions to all subscribers.
+    // Wait for the earlier run_action's start/finish action updates to settle first.
+    var tui_wait = tui_log.count(.actions);
+    while (!hasAvailable(lastActions(&tui_log), "compact")) {
+        tui_wait += 1;
+        try tui_log.waitFor(.actions, tui_wait);
+    }
+    var web_wait = web_log.count(.actions);
+    while (!hasAvailable(lastActions(&web_log), "compact")) {
+        web_wait += 1;
+        try web_log.waitFor(.actions, web_wait);
+    }
+    const tui_before = tui_log.count(.actions);
+    const web_before = web_log.count(.actions);
+    custom.tui_only_for_web = true;
+    custom.changed.?.notify(custom.changed.?.ctx);
+    try tui_log.waitFor(.actions, tui_before + 1);
+    try web_log.waitFor(.actions, web_before + 1);
+    try testing.expect(!hasAvailable(lastActions(&tui_log), "tui.only"));
+    try testing.expect(hasAvailable(lastActions(&web_log), "tui.only"));
 }
 
 test "a dialog stays open while no UI is attached and opens again in the next UI" {

@@ -170,12 +170,15 @@ pub const Host = struct {
         name: []const u8,
         label: []const u8,
         description: []const u8,
+        ui: []const []const u8 = &.{},
         function: i32,
 
         fn deinit(self: CustomAction, gpa: Allocator) void {
             gpa.free(self.name);
             gpa.free(self.label);
             gpa.free(self.description);
+            for (self.ui) |name| gpa.free(name);
+            gpa.free(self.ui);
         }
     };
 
@@ -1634,17 +1637,22 @@ pub const Host = struct {
         self.actions_changed = changed;
     }
 
-    fn listCustomActions(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const actions.Available {
+    fn listCustomActions(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const actions.Scoped {
         const self: *Host = @ptrCast(@alignCast(ctx));
         self.custom_actions_lock.lockUncancelable(self.io);
         defer self.custom_actions_lock.unlock(self.io);
-        const out = try arena.alloc(actions.Available, self.custom_actions.items.len);
+        const out = try arena.alloc(actions.Scoped, self.custom_actions.items.len);
         for (self.custom_actions.items, out) |entry, *dst| {
+            const ui = try arena.alloc([]const u8, entry.ui.len);
+            for (entry.ui, ui) |name, *ui_dst| ui_dst.* = try arena.dupe(u8, name);
             dst.* = .{
-                .name = try arena.dupe(u8, entry.name),
-                .label = try arena.dupe(u8, entry.label),
-                .description = try arena.dupe(u8, entry.description),
-                .source = .extension,
+                .available = .{
+                    .name = try arena.dupe(u8, entry.name),
+                    .label = try arena.dupe(u8, entry.label),
+                    .description = try arena.dupe(u8, entry.description),
+                    .source = .extension,
+                },
+                .ui = ui,
             };
         }
         return out;
@@ -4234,11 +4242,12 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     const label = textField(state, arena, 1, "jig.action", "label", true).?;
     if (label.len == 0) lua.raise(state, "jig.action: label must not be empty", .{});
     const description = textField(state, arena, 1, "jig.action", "description", false) orelse "";
+    const ui = readActionUi(state, arena, 1);
     if (c.lua_getfield(state, 1, "execute") != c.LUA_TFUNCTION) {
         lua.raise(state, "jig.action: execute must be a function", .{});
     }
     const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
-    storeCustomAction(host, name, label, description, ref) catch {
+    storeCustomAction(host, name, label, description, ui, ref) catch {
         c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
         outOfMemory(state);
     };
@@ -4251,11 +4260,45 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
+fn readActionUi(state: State, arena: Allocator, index: c_int) []const []const u8 {
+    const kind = c.lua_getfield(state, index, "ui");
+    defer c.lua_settop(state, -2);
+    switch (kind) {
+        c.LUA_TNIL => return &.{},
+        c.LUA_TSTRING => {
+            const name = lua.string(state, -1).?;
+            if (name.len == 0) lua.raise(state, "jig.action: ui name must not be empty", .{});
+            const list = arena.alloc([]const u8, 1) catch outOfMemory(state);
+            list[0] = arena.dupe(u8, name) catch outOfMemory(state);
+            return list;
+        },
+        c.LUA_TTABLE => {
+            const len = c.lua_rawlen(state, -1);
+            if (len == 0) lua.raise(state, "jig.action: ui list must not be empty", .{});
+            const list = arena.alloc([]const u8, len) catch outOfMemory(state);
+            for (list, 1..) |*dst, pos| {
+                const elem = c.lua_rawgeti(state, -1, @intCast(pos));
+                if (elem != c.LUA_TSTRING) {
+                    c.lua_settop(state, -2);
+                    lua.raise(state, "jig.action: ui entries must be non-empty strings", .{});
+                }
+                const name = lua.string(state, -1).?;
+                c.lua_settop(state, -2);
+                if (name.len == 0) lua.raise(state, "jig.action: ui entries must be non-empty strings", .{});
+                dst.* = arena.dupe(u8, name) catch outOfMemory(state);
+            }
+            return list;
+        },
+        else => lua.raise(state, "jig.action: ui must be a string or list of strings", .{}),
+    }
+}
+
 fn storeCustomAction(
     host: *Host,
     name: []const u8,
     label: []const u8,
     description: []const u8,
+    ui: []const []const u8,
     ref: i32,
 ) Allocator.Error!void {
     const owned_name = try host.gpa.dupe(u8, name);
@@ -4264,6 +4307,16 @@ fn storeCustomAction(
     errdefer host.gpa.free(owned_label);
     const owned_desc = try host.gpa.dupe(u8, description);
     errdefer host.gpa.free(owned_desc);
+    const owned_ui = try host.gpa.alloc([]const u8, ui.len);
+    var ui_done: usize = 0;
+    errdefer {
+        for (owned_ui[0..ui_done]) |entry| host.gpa.free(entry);
+        host.gpa.free(owned_ui);
+    }
+    for (ui, owned_ui) |entry, *dst| {
+        dst.* = try host.gpa.dupe(u8, entry);
+        ui_done += 1;
+    }
 
     host.custom_actions_lock.lockUncancelable(host.io);
     defer host.custom_actions_lock.unlock(host.io);
@@ -4271,13 +4324,20 @@ fn storeCustomAction(
         if (!std.mem.eql(u8, existing.name, owned_name)) continue;
         // Keep the old Lua registry ref alive in case a queued run still holds it.
         existing.deinit(host.gpa);
-        existing.* = .{ .name = owned_name, .label = owned_label, .description = owned_desc, .function = ref };
+        existing.* = .{
+            .name = owned_name,
+            .label = owned_label,
+            .description = owned_desc,
+            .ui = owned_ui,
+            .function = ref,
+        };
         return;
     }
     try host.custom_actions.append(host.gpa, .{
         .name = owned_name,
         .label = owned_label,
         .description = owned_desc,
+        .ui = owned_ui,
         .function = ref,
     });
 }
@@ -9468,26 +9528,39 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
     defer arena_state.deinit();
     const list = try caller.list.?(caller.ctx, arena_state.allocator());
     try testing.expectEqual(@as(usize, 1), list.len);
-    try testing.expectEqualStrings("git.status", list[0].name);
-    try testing.expectEqualStrings("Git status", list[0].label);
-    try testing.expectEqualStrings("Show working tree changes", list[0].description);
+    try testing.expectEqualStrings("git.status", list[0].available.name);
+    try testing.expectEqualStrings("Git status", list[0].available.label);
+    try testing.expectEqualStrings("Show working tree changes", list[0].available.description);
+    try testing.expectEqual(@as(usize, 0), list[0].ui.len);
 
     const ref = caller.lookup.?(caller.ctx, "git.status").?;
     try callAction(&t, ref, "{\"mode\":\"short\"}");
     try t.loadClean("assert(#calls == 1 and calls[1] == 'short')");
 
-    // Replacing an action with the same name updates its metadata and function.
+    // Replacing an action with the same name updates its metadata, ui scope, and function.
     try t.loadClean(
         \\jig.action {
         \\  name = "git.status",
         \\  label = "Status",
+        \\  ui = "tui",
         \\  execute = function() calls[#calls + 1] = "v2" end,
+        \\}
+        \\jig.action {
+        \\  name = "multi.ui",
+        \\  label = "Multi",
+        \\  ui = { "tui", "web" },
+        \\  execute = function() end,
         \\}
     );
     const updated = try caller.list.?(caller.ctx, arena_state.allocator());
-    try testing.expectEqual(@as(usize, 1), updated.len);
-    try testing.expectEqualStrings("Status", updated[0].label);
-    try testing.expectEqualStrings("", updated[0].description);
+    try testing.expectEqual(@as(usize, 2), updated.len);
+    try testing.expectEqualStrings("Status", updated[0].available.label);
+    try testing.expectEqualStrings("", updated[0].available.description);
+    try testing.expectEqual(@as(usize, 1), updated[0].ui.len);
+    try testing.expectEqualStrings("tui", updated[0].ui[0]);
+    try testing.expectEqual(@as(usize, 2), updated[1].ui.len);
+    try testing.expectEqualStrings("tui", updated[1].ui[0]);
+    try testing.expectEqualStrings("web", updated[1].ui[1]);
     try callAction(&t, caller.lookup.?(caller.ctx, "git.status").?, "");
     try t.loadClean("assert(#calls == 2 and calls[2] == 'v2')");
 
@@ -9499,6 +9572,11 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
         "jig.action { name = 'compact', label = 'x', execute = function() end }",
         "jig.action { name = 'ok', label = '', execute = function() end }",
         "jig.action { name = 'ok', label = 'Ok', execute = 1 }",
+        "jig.action { name = 'ok', label = 'Ok', ui = '', execute = function() end }",
+        "jig.action { name = 'ok', label = 'Ok', ui = {}, execute = function() end }",
+        "jig.action { name = 'ok', label = 'Ok', ui = { '' }, execute = function() end }",
+        "jig.action { name = 'ok', label = 'Ok', ui = { 1 }, execute = function() end }",
+        "jig.action { name = 'ok', label = 'Ok', ui = 42, execute = function() end }",
     };
     for (invalid) |code| {
         const before = t.host.notices.items.len;

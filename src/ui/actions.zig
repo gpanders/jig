@@ -29,15 +29,86 @@ pub const Available = struct {
     };
 };
 
+/// One extension action with its optional UI name scope (empty means every UI).
+pub const Scoped = struct {
+    available: Available,
+    ui: []const []const u8 = &.{},
+
+    pub fn allows(self: Scoped, ui_name: ?[]const u8) bool {
+        if (self.ui.len == 0) return true;
+        const name = ui_name orelse return false;
+        for (self.ui) |allowed| {
+            if (std.mem.eql(u8, allowed, name)) return true;
+        }
+        return false;
+    }
+};
+
+pub fn sameAvailable(x: Available, y: Available) bool {
+    return std.mem.eql(u8, x.name, y.name) and
+        std.mem.eql(u8, x.label, y.label) and
+        std.mem.eql(u8, x.description, y.description) and
+        x.source == y.source;
+}
+
 pub fn sameList(a: []const Available, b: []const Available) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
-        if (!std.mem.eql(u8, x.name, y.name) or
-            !std.mem.eql(u8, x.label, y.label) or
-            !std.mem.eql(u8, x.description, y.description) or
-            x.source != y.source) return false;
+        if (!sameAvailable(x, y)) return false;
     }
     return true;
+}
+
+pub fn sameScopedList(a: []const Scoped, b: []const Scoped) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!sameAvailable(x.available, y.available)) return false;
+        if (x.ui.len != y.ui.len) return false;
+        for (x.ui, y.ui) |ux, uy| {
+            if (!std.mem.eql(u8, ux, uy)) return false;
+        }
+    }
+    return true;
+}
+
+pub fn copyScopedList(gpa: Allocator, list: []const Scoped) Allocator.Error![]const Scoped {
+    return owned.dupe(gpa, list);
+}
+
+pub fn freeScopedList(gpa: Allocator, list: []const Scoped) void {
+    owned.deinit(gpa, list);
+}
+
+pub fn allows(action: Available, ui_name: ?[]const u8, scoped: []const Scoped) bool {
+    if (action.source != .extension) return true;
+    for (scoped) |entry| {
+        if (std.mem.eql(u8, entry.available.name, action.name)) return entry.allows(ui_name);
+    }
+    return true;
+}
+
+pub fn filterForUi(
+    gpa: Allocator,
+    list: []const Available,
+    ui_name: ?[]const u8,
+    scoped: []const Scoped,
+) Allocator.Error![]Available {
+    var count: usize = 0;
+    for (list) |action| {
+        if (allows(action, ui_name, scoped)) count += 1;
+    }
+    const out = try gpa.alloc(Available, count);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |action| owned.deinit(gpa, action);
+        gpa.free(out);
+    }
+    for (list) |action| {
+        if (!allows(action, ui_name, scoped)) continue;
+        out[made] = try owned.dupe(gpa, action);
+        made += 1;
+    }
+    return out;
 }
 
 pub fn copyList(gpa: Allocator, list: []const Available) Allocator.Error![]Available {
@@ -111,7 +182,7 @@ pub const Caller = struct {
     /// Stops all running action functions.
     stop: *const fn (ctx: *anyopaque) void,
     /// Returns registered extension actions allocated in `arena`.
-    list: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Available = null,
+    list: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Scoped = null,
     /// Looks up a registered extension action's function ref by `name`.
     lookup: ?*const fn (ctx: *anyopaque, name: []const u8) ?i32 = null,
     /// Registers or clears the callback invoked when extension actions change.

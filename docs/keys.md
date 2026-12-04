@@ -141,6 +141,7 @@ end)
 
 - `name` must be non-empty, cannot contain `:`, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `send_now`, `compact`).
 - `label` is shown in the command palette. `description` is optional.
+- `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches see or can run the action. Omit `ui` to expose the action to every UI.
 - `execute(ctx, args)` runs asynchronously: the editor and other keys stay responsive while it runs. `interrupt` stops it.
 - Registering an existing name replaces its label, description, and function.
 

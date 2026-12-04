@@ -66,7 +66,7 @@ functions: u32 = 0,
 deliveries: u32 = 0,
 calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.actions_changed`.
-custom_actions: []actions.Available = &.{},
+custom_actions: []const actions.Scoped = &.{},
 open_dialogs: Dialogs = .{},
 catalog: Core.CatalogState = .idle,
 
@@ -98,17 +98,22 @@ const Clients = struct {
     unseen: std.ArrayList(Notice) = .empty,
     /// Prompts that an interrupt returned while no UI was attached, for the next one.
     returned: ?[]const u8 = null,
+    /// Borrowed from `Loop.custom_actions`, used to filter `.actions` per UI.
+    custom_actions: []const actions.Scoped = &.{},
 
     const max_unseen = 16;
 
     const Ui = struct {
         peer: Peer,
+        /// UI name from `attach` (such as `"tui"` or `"web"`). Owned.
+        name: []const u8 = "",
         /// Priority-ordered MIME types accepted by this UI in tool bodies (`text/plain` is the fallback). Owned.
         accept: []const []const u8 = &.{},
         /// Notices from its attach, for its first subscription. Owned.
         notes: []const Notice = &.{},
 
         fn deinit(self: Ui, gpa: Allocator) void {
+            gpa.free(self.name);
             freeAccept(gpa, self.accept);
             freeNotes(gpa, self.notes);
         }
@@ -153,10 +158,13 @@ const Clients = struct {
         id: protocol.RequestId,
         peer: Peer,
         seq: u32,
+        /// UI name from `attach`. Owned until moved into `Ui` or freed on cancel/drop.
+        name: []const u8 = "",
         /// Owned until moved into `Ui` or freed on cancel/drop.
         accept: []const []const u8 = &.{},
 
         fn deinit(self: PendingAttach, gpa: Allocator) void {
+            gpa.free(self.name);
             freeAccept(gpa, self.accept);
         }
     };
@@ -256,10 +264,13 @@ const Clients = struct {
         gpa: Allocator,
         id: protocol.RequestId,
         peer: Peer,
+        name: []const u8,
         accept: []const []const u8,
     ) Allocator.Error!u32 {
+        const owned_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(owned_name);
         const seq = self.attach_seq +% 1;
-        try self.pending.append(gpa, .{ .id = id, .peer = peer, .seq = seq, .accept = accept });
+        try self.pending.append(gpa, .{ .id = id, .peer = peer, .seq = seq, .name = owned_name, .accept = accept });
         self.attach_seq = seq;
         return seq;
     }
@@ -301,6 +312,12 @@ const Clients = struct {
         if (self.uiIndex(serial)) |index| return self.uis.items[index].accept;
         if (self.pendingIndex(serial)) |index| return self.pending.items[index].accept;
         return &.{};
+    }
+
+    fn uiName(self: *const Clients, serial: u32) ?[]const u8 {
+        if (self.uiIndex(serial)) |index| return self.uis.items[index].name;
+        if (self.pendingIndex(serial)) |index| return self.pending.items[index].name;
+        return null;
     }
 
     fn pendingIndex(self: *const Clients, serial: u32) ?usize {
@@ -468,18 +485,36 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, event.body);
                 event.body = filtered;
             },
+            .actions => |list| {
+                const filtered = actions.filterForUi(
+                    gpa,
+                    list,
+                    self.uiName(peer.serial),
+                    self.custom_actions,
+                ) catch return out;
+                actions.freeList(gpa, list);
+                out = .{ .actions = filtered };
+            },
             else => {},
         }
         return out;
     }
 
-    /// Clones `message` with its body filtered for `peer`'s accept list.
+    /// Clones `message` with its body and action list filtered for `peer`.
     fn cloneFiltered(
         self: *const Clients,
         gpa: Allocator,
         peer: Peer,
         message: protocol.Message,
     ) Allocator.Error!protocol.Message {
+        if (message == .actions) {
+            return .{ .actions = try actions.filterForUi(
+                gpa,
+                message.actions,
+                self.uiName(peer.serial),
+                self.custom_actions,
+            ) };
+        }
         const accept = self.acceptOf(peer.serial);
         var copy = try wire.own(protocol.Message, gpa, message);
         errdefer copy.deinit(gpa);
@@ -1031,9 +1066,12 @@ pub fn main(core: *Core, root: *Session) void {
     defer root_agent.streaming.deinit(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
     defer self.restarting_marks.deinit(core.gpa);
-    defer actions.freeList(core.gpa, self.custom_actions);
+    defer {
+        self.clients.custom_actions = &.{};
+        actions.freeScopedList(core.gpa, self.custom_actions);
+    }
     defer actions.freeList(core.gpa, root_agent.published);
-    self.refreshCustomActions();
+    _ = self.refreshCustomActions();
     self.publish();
     while (self.shouldContinue()) {
         const queues = .{ .requests = &core.inbox, .events = &core.events };
@@ -1163,8 +1201,7 @@ pub fn main(core: *Core, root: *Session) void {
                 if (self.agentWith(agent_id)) |agent| self.syncTitle(agent);
             },
             .actions_changed => {
-                self.refreshCustomActions();
-                self.publish();
+                if (self.refreshCustomActions()) self.publishForced();
             },
             .published => if (core.vars) |vars| {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
@@ -1214,7 +1251,7 @@ pub fn main(core: *Core, root: *Session) void {
             .inspect => |seen| self.inspect(seen),
             .trigger => |name| {
                 defer core.gpa.free(name);
-                _ = self.runNamedAction(self.rootAgent(), name, "");
+                _ = self.runNamedAction(self.rootAgent(), .core, name, "");
             },
             .compact => |instructions| {
                 defer core.gpa.free(instructions);
@@ -1637,17 +1674,19 @@ fn cancelDialogs(self: *Loop) void {
     if (before != null) self.sendStatuses();
 }
 
-fn refreshCustomActions(self: *Loop) void {
+fn refreshCustomActions(self: *Loop) bool {
     const core = self.core;
-    const caller = core.caller orelse return;
-    const list_fn = caller.list orelse return;
+    const caller = core.caller orelse return false;
+    const list_fn = caller.list orelse return false;
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
-    const listed = list_fn(caller.ctx, arena_state.allocator()) catch return;
-    if (actions.sameList(listed, self.custom_actions)) return;
-    const copy = actions.copyList(core.gpa, listed) catch return;
-    actions.freeList(core.gpa, self.custom_actions);
+    const listed = list_fn(caller.ctx, arena_state.allocator()) catch return false;
+    if (actions.sameScopedList(listed, self.custom_actions)) return false;
+    const copy = actions.copyScopedList(core.gpa, listed) catch return false;
+    self.clients.custom_actions = copy;
+    actions.freeScopedList(core.gpa, self.custom_actions);
     self.custom_actions = copy;
+    return true;
 }
 
 /// Contextual core and tool actions that `agent` can run now: those of its
@@ -1684,20 +1723,30 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
 fn publish(self: *Loop) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| self.publishFor(agent);
+    for (self.tree.all()) |agent| self.publishFor(agent, false);
 }
 
-fn publishFor(self: *Loop, agent: *Node) void {
+fn publishForced(self: *Loop) void {
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| self.publishFor(agent, true);
+}
+
+fn publishFor(self: *Loop, agent: *Node, force: bool) void {
     const core = self.core;
     var buffer: [16]actions.Available = undefined;
     const builtin = self.coreAvailable(agent, &buffer);
     const custom = self.custom_actions;
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const custom_avail = arena_state.allocator().alloc(actions.Available, custom.len) catch return;
+    for (custom, custom_avail) |entry, *dst| dst.* = entry.available;
     const published = agent.published;
-    if (published.len == builtin.len + custom.len and
+    if (!force and published.len == builtin.len + custom_avail.len and
         actions.sameList(builtin, published[0..builtin.len]) and
-        actions.sameList(custom, published[builtin.len..])) return;
+        actions.sameList(custom_avail, published[builtin.len..])) return;
 
-    const copy = actions.copyConcat(core.gpa, builtin, custom) catch return;
+    const copy = actions.copyConcat(core.gpa, builtin, custom_avail) catch return;
     if (agent.parent == null) {
         const shared = actions.copyList(core.gpa, copy) catch {
             actions.freeList(core.gpa, copy);
@@ -1839,8 +1888,19 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
 
 const ActionRun = enum { ran, unknown, busy };
 
-fn runNamedAction(self: *Loop, agent: *Node, name: []const u8, args_json: []const u8) ActionRun {
+const ActionCaller = union(enum) {
+    core,
+    client: ?[]const u8,
+};
+
+fn runNamedAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, args_json: []const u8) ActionRun {
     if (self.runAction(agent, name, args_json)) return .ran;
+    switch (from) {
+        .core => {},
+        .client => |ui_name| for (self.custom_actions) |entry| {
+            if (std.mem.eql(u8, entry.available.name, name) and !entry.allows(ui_name)) return .unknown;
+        },
+    }
     const core = self.core;
     const caller = core.caller orelse return .unknown;
     const lookup = caller.lookup orelse return .unknown;
@@ -1906,7 +1966,8 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             defer self.core.gpa.free(action.name);
             defer self.core.gpa.free(action.args.text);
             const agent = self.agentWith(action.agent) orelse return self.fail(reply, .unknown_agent);
-            switch (self.runNamedAction(agent, action.name, action.args.text)) {
+            const ui_name = self.clients.uiName(reply.to.serial);
+            switch (self.runNamedAction(agent, .{ .client = ui_name }, action.name, action.args.text)) {
                 .ran => self.answer(reply, .run_action),
                 .busy => self.fail(reply, .busy),
                 .unknown => self.fail(reply, .unknown_action),
@@ -2491,7 +2552,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
     }
     var req = request;
     const accept = req.accept;
-    const seq = self.clients.queueAttach(gpa, id, reply.to, accept) catch {
+    const seq = self.clients.queueAttach(gpa, id, reply.to, req.name, accept) catch {
         (Request{ .id = id, .method = .{ .attach = req } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
@@ -2572,13 +2633,33 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
     const notes = copyNotes(gpa, attached.notes) catch &.{};
-    self.clients.uis.appendAssumeCapacity(.{ .peer = pending.peer, .accept = pending.accept, .notes = notes });
+    self.clients.uis.appendAssumeCapacity(.{
+        .peer = pending.peer,
+        .name = pending.name,
+        .accept = pending.accept,
+        .notes = notes,
+    });
     if (self.restart_pending and self.restart_reason_len > 0) {
         if (gpa.dupe(u8, self.restart_reason_buf[0..self.restart_reason_len])) |copy| {
             pending.peer.send(.{ .restart_pending = copy }, .exempt);
         } else |_| {}
     }
-    if (self.clients.isSubscriber(pending.peer.serial)) self.sendUiNotes(pending.peer);
+    if (self.clients.isSubscriber(pending.peer.serial)) {
+        self.sendUiNotes(pending.peer);
+        self.resendActionsTo(pending.peer);
+    }
+}
+
+fn resendActionsTo(self: *Loop, peer: Peer) void {
+    self.clients.subscriptions.lockPointers();
+    defer self.clients.subscriptions.unlockPointers();
+    for (self.clients.subscriptions.items) |subscription| {
+        if (subscription.peer.serial != peer.serial) continue;
+        const agent = self.agentWith(subscription.agent) orelse continue;
+        const before = self.clients.focus(peer, agent.id);
+        defer self.clients.unfocus(before);
+        self.sendActions(agent);
+    }
 }
 
 fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes")) Allocator.Error![]const Notice {
