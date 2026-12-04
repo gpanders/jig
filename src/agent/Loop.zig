@@ -1115,6 +1115,14 @@ pub fn main(core: *Core, root: *Session) void {
                 self.send(message);
             },
             .agent_message => |tagged| self.received(tagged.agent, tagged.message),
+            .posted => |posted| {
+                defer core.gpa.free(posted.agent);
+                const target = self.agentWith(posted.agent) orelse {
+                    posted.message.deinit(core.gpa);
+                    continue;
+                };
+                self.received(target, posted.message);
+            },
             .job_output => |out| {
                 defer core.gpa.free(out.agent);
                 const target = if (out.agent.len > 0) self.agentWith(out.agent) else self.rootAgent();
@@ -3219,8 +3227,9 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         .run_hooks => |hooks| switch (hooks) {
             .start => {
                 if (!core.registry.hasRunStart()) return .{ .hooks_ran = .start };
-                const run = agent.session.?.metadata();
-                self.workers.start(core.io, workStart, .{ core, agent, run }) catch return .{ .hooks_ran = .start };
+                const session = agent.session.?;
+                const args = .{ core, agent, session.notifier(), session.metadata() };
+                self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
                 return null;
             },
             .before_end => {
@@ -3228,15 +3237,16 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 }
                 const run = agent.session.?.metadata();
-                self.workers.start(core.io, workBeforeEnd, .{ core, agent, run }) catch {
+                self.workers.start(core.io, workBeforeEnd, .{ core, agent, agent.session.?.notifier(), run }) catch {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 };
                 return null;
             },
             .end => {
                 if (!core.registry.hasRunEnd()) return .{ .hooks_ran = .end };
-                const run = agent.session.?.metadata();
-                self.workers.start(core.io, workEnd, .{ core, agent, run }) catch return .{ .hooks_ran = .end };
+                const session = agent.session.?;
+                const args = .{ core, agent, session.notifier(), session.metadata() };
+                self.workers.start(core.io, workEnd, args) catch return .{ .hooks_ran = .end };
                 return null;
             },
         },
@@ -3430,12 +3440,12 @@ fn workBatch(agent: *Node, session: *Session) void {
     core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
 
-fn workStart(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
-    core.registry.runStart(run, agent.abort, core.notifier());
+fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
+    core.registry.runStart(run, agent.abort, notify);
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
 
-fn workBeforeEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
+fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
     var returned: std.ArrayList([]const u8) = .empty;
@@ -3444,7 +3454,7 @@ fn workBeforeEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
         arena,
         run,
         agent.abort,
-        core.notifier(),
+        notify,
         &returned,
     ) catch returned.clearRetainingCapacity();
     var prompts: Core.Prompts = .{};
@@ -3456,8 +3466,8 @@ fn workBeforeEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
     core.events.putUncancelable(core.io, .{ .ending = .{ .agent = agent, .prompts = prompts } }) catch unreachable;
 }
 
-fn workEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
-    core.registry.runEnd(run, core.notifier());
+fn workEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
+    core.registry.runEnd(run, notify);
     core.events.putUncancelable(core.io, .{ .done = agent }) catch unreachable;
 }
 
@@ -3759,10 +3769,10 @@ fn returnQueued(self: *Loop, agent: *Node) void {
         kept += 1;
     }
     const text = std.mem.join(gpa, "\n\n", parts[0..kept]) catch text: {
-        self.sendNotice(.err, "out of memory; the queued prompts were lost");
+        self.sendNoticeTo(agent, .err, "out of memory; the queued prompts were lost");
         break :text "";
     };
-    self.send(.{ .prompts_returned = .{ .count = @intCast(taken.len), .text = text } });
+    self.sendTo(agent, .{ .prompts_returned = .{ .count = @intCast(taken.len), .text = text } });
 }
 
 /// Sends the method result for `reply`.

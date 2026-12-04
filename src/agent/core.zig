@@ -202,6 +202,8 @@ pub const Core = struct {
         message: protocol.Message,
         agent_message: Loop.AgentMessage,
         job_output: JobOutput,
+        /// A message for the subscribers of an agent, from any task.
+        posted: JobOutput,
         /// The `run_end` hooks of this agent's run ran.
         done: *Loop.Node,
         /// A worker's answer to a command.
@@ -1302,13 +1304,15 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .catalog = state }) catch unreachable;
     }
 
-    /// Raises an external event from any task. Delivers it immediately if idle,
+    /// Raises an external event for the agent `agent` from any task. An
+    /// empty id names the root. Delivers it immediately if idle,
     /// before the next request during a run, or with the next prompt after an
     /// interrupt or when no model is usable. Copies `source` and `text`,
     /// replacing invalid UTF-8 with U+FFFD.
-    pub fn raise(self: *Core, source: []const u8, text: []const u8) void {
-        const event = self.textEvent(source, text) catch return;
-        self.events.putUncancelable(self.io, .{ .wake = .{ .event = event } }) catch unreachable;
+    pub fn raise(self: *Core, agent: []const u8, source: []const u8, text: []const u8) void {
+        const owner = self.gpa.dupe(u8, agent) catch return;
+        const event = self.textEvent(source, text) catch return self.gpa.free(owner);
+        self.events.putUncancelable(self.io, .{ .wake = .{ .agent = owner, .event = event } }) catch unreachable;
     }
 
     fn textEvent(self: *Core, source: []const u8, text: []const u8) !provider.Event {
@@ -1526,7 +1530,7 @@ pub const Core = struct {
         while (self.events.take(self.io)) |unread| switch (unread) {
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
-            .job_output => |out| out.deinit(self.gpa),
+            .job_output, .posted => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
             .trigger => |asked| {
                 self.gpa.free(asked.agent);
@@ -1928,19 +1932,32 @@ pub const Core = struct {
 
     /// Shows the output of a running call, on any task. The tool never waits
     /// for the loop: output that finds the queue full is dropped.
-    pub fn outputSender(self: *Core) tools.Output {
-        return .{ .ctx = self, .send = sendOutput };
+    /// Shows the live output of the call `call_id` of the agent `agent`
+    /// from any task. Drops it when the loop is behind.
+    pub fn postOutput(self: *Core, agent: []const u8, call_id: []const u8, text: []const u8) void {
+        const owner = self.gpa.dupe(u8, agent) catch return;
+        const id = self.gpa.dupe(u8, call_id) catch return self.gpa.free(owner);
+        const copy = if (std.unicode.utf8ValidateSlice(text))
+            self.gpa.dupe(u8, text) catch {
+                self.gpa.free(id);
+                return self.gpa.free(owner);
+            }
+        else
+            self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch {
+                self.gpa.free(id);
+                return self.gpa.free(owner);
+            };
+        const posted: JobOutput = .{ .agent = owner, .message = .{ .tool_output = .{ .call_id = id, .text = copy } } };
+        self.events.tryPut(self.io, .{ .posted = posted }) catch posted.deinit(self.gpa);
     }
 
-    fn sendOutput(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        const id = self.gpa.dupe(u8, call_id) catch return;
-        const copy = if (std.unicode.utf8ValidateSlice(text))
-            self.gpa.dupe(u8, text) catch return self.gpa.free(id)
-        else
-            self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return self.gpa.free(id);
-        const event: Event = .{ .message = .{ .tool_output = .{ .call_id = id, .text = copy } } };
-        self.events.tryPut(self.io, event) catch event.message.deinit(self.gpa);
+    /// Tells the subscribers of the agent `agent`, from any task.
+    pub fn postNotice(self: *Core, agent: []const u8, kind: Notice.Kind, text: []const u8) void {
+        const owner = self.gpa.dupe(u8, agent) catch return;
+        // A provider detail can hold server text that is not UTF-8, or end inside a code point.
+        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return self.gpa.free(owner);
+        const posted: JobOutput = .{ .agent = owner, .message = .{ .notice = .{ .kind = kind, .text = copy } } };
+        self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
     }
 
     /// Sets the text of the activity of the run of the agent `agent`, on
@@ -1976,7 +1993,8 @@ pub const Core = struct {
         self.events.put(self.io, .{ .compacting = .{ .agent = id, .now = now } }) catch self.gpa.free(id);
     }
 
-    /// Takes a line for the user from a hook, a tool or an extension, on any task.
+    /// Takes a line for the user about the whole session, such as from
+    /// loading an extension, on any task. The root's subscribers see it.
     pub fn notifier(self: *Core) tools.Notify {
         return .{ .ctx = self, .send = noteError };
     }
@@ -4405,6 +4423,68 @@ test "a client that only subscribes gets dialogs but cannot answer them" {
     try testing.expectEqual(.ok, try harness.roundTrip(try replying(answer)));
 }
 
+fn noteTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    if (ctx.notify) |notify| notify.send(notify.ctx, .warning, "careful");
+    if (ctx.output) |output| output.send(output.ctx, ctx.call_id, "partial");
+    return tools.plainResult(arena, "noted", false);
+}
+
+test "a child agent's tool notices and output reach the child's subscribers" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "note",
+        .description = "Notes.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = noteTool,
+    });
+    try builder.register(kinds.tool());
+    kinds.definitions = try arena.dupe(agents.Definition, &.{agents.default});
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = session_id;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("n", "note", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "look" },
+        .{ .text = &.{"found"}, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    try harness.run("go");
+    try harness.log.waitFor(.agent_start, 1);
+    try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try harness.sendFrom(sub.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
+    });
+    try sub.waitFor(.replay_end, 1);
+    harness.script.release();
+    try sub.waitFor(.notice, 1);
+    try sub.waitFor(.tool_output, 1);
+    try harness.log.waitForRunEnds(2);
+    var seen = false;
+    for (sub.events.items) |event| {
+        if (event == .notice and std.mem.eql(u8, event.notice.text, "careful")) seen = true;
+    }
+    try testing.expect(seen);
+    for (harness.log.events.items) |event| {
+        if (event == .notice) try testing.expect(!std.mem.eql(u8, event.notice.text, "careful"));
+    }
+}
+
 test "clients that subscribe to different agents each get their own transcript" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4982,7 +5062,7 @@ test "an attach while a wake event waits in held replays the event" {
 
     try harness.submit("go");
     held.entered.waitUncancelable(testing.io);
-    harness.core.raise("bg", "job 1 ended");
+    harness.core.raise("", "bg", "job 1 ended");
     try harness.log.waitFor(.event, 1);
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
@@ -5864,7 +5944,7 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
     try valve.attach(&harness);
 
     try harness.sendFrom(valve.sink(), .{ .restart = .{} });
-    harness.core.raise("bash", "job 1 ended");
+    harness.core.raise("", "bash", "job 1 ended");
     // Gives the wake time to start a run while the answer waits.
     const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(200));
     while (harness.script.count() == 0 and std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) {
@@ -12007,7 +12087,7 @@ const Late = struct {
     }
 
     fn finish(self: *Late) void {
-        self.core.?.raise("test", "late");
+        self.core.?.raise("", "test", "late");
         self.holding.finish();
     }
 };
@@ -12894,7 +12974,7 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         try harness.log.waitFor(.notice, 1);
         if (case.agent == null) {
             try harness.log.waitForRunEnds(1);
-            harness.core.raise("bash", "job 1 ended");
+            harness.core.raise("", "bash", "job 1 ended");
         } else harness.script.release();
         try harness.log.waitFor(.notice, 2);
         try harness.log.waitForRunEnds(2);
@@ -13561,7 +13641,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     try harness.initOptions(&.{.{ .text = &.{"seen"} }}, options);
     defer harness.deinit();
 
-    harness.core.raise("ba\xffsh", "job \xff ended \xe2\x82");
+    harness.core.raise("", "ba\xffsh", "job \xff ended \xe2\x82");
     try harness.log.waitForRunEnds(1);
     harness.core.stop();
 
@@ -13599,7 +13679,7 @@ test "an event starts a run on an idle agent and goes into the history as an eve
     try harness.init(&.{.{ .text = &.{"seen"} }});
     defer harness.deinit();
 
-    harness.core.raise("bash", "job 1 ended");
+    harness.core.raise("", "bash", "job 1 ended");
     try harness.log.waitForRunEnds(1);
     try testing.expectEqualSlices(
         Tag,
@@ -13621,7 +13701,7 @@ const Raiser = struct {
 
     fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
         const self: *Raiser = @ptrCast(@alignCast(tool.ctx.?));
-        self.core.raise("test", "it happened");
+        self.core.raise("", "test", "it happened");
         return tools.plainResult(arena, "raised", false);
     }
 
@@ -13633,7 +13713,7 @@ const Raiser = struct {
         const self: *Raiser = @ptrCast(@alignCast(ctx.?));
         if (!self.at_end) return;
         self.at_end = false;
-        self.core.raise("test", "after the end");
+        self.core.raise("", "test", "after the end");
     }
 };
 
@@ -13992,7 +14072,7 @@ test "after an interrupt, an event waits for the next prompt and comes before it
     try harness.log.waitFor(.text_delta, 1);
     try harness.interrupt();
     try harness.log.waitForRunEnds(1);
-    harness.core.raise("bash", "job 1 ended");
+    harness.core.raise("", "bash", "job 1 ended");
     try harness.log.waitFor(.event, 1);
     // No run starts for it.
     // ziglint-ignore: Z026

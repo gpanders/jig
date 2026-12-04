@@ -432,6 +432,30 @@ pub fn send(self: *const Session, message: protocol.Message) void {
     if (!out.send(message)) message.deinit(self.core.gpa);
 }
 
+/// Takes lines for the user from the agent's hooks and tools, on any task.
+pub fn notifier(self: *const Session) tools.Notify {
+    return .{ .ctx = @constCast(self), .send = postNotice };
+}
+
+fn postNotice(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.core.postNotice(self.id, switch (level) {
+        .info => .info,
+        .warning => .warning,
+        .err => .err,
+    }, text);
+}
+
+/// Takes the live output of the agent's calls, on any task.
+pub fn outputSender(self: *const Session) tools.Output {
+    return .{ .ctx = @constCast(self), .send = postOutput };
+}
+
+fn postOutput(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.core.postOutput(self.id, call_id, text);
+}
+
 /// The current time in Unix milliseconds.
 fn clock(self: *const Session) i64 {
     return std.Io.Clock.real.now(self.core.io).toMilliseconds();
@@ -659,7 +683,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .abort = &self.abort,
     };
     const shown = if (run_hooks)
-        core.registry.turnStart(arena, initial, core.notifier())
+        core.registry.turnStart(arena, initial, self.notifier())
     else
         initial;
     var direct: tools.Set = .empty;
@@ -868,7 +892,7 @@ fn endTurn(self: *Session, ctx: *RunContext) void {
     defer hooks.end();
     const now = ctx.now;
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
-    core.registry.turnEnd(run, core.notifier());
+    core.registry.turnEnd(run, self.notifier());
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
@@ -1239,7 +1263,7 @@ fn callContext(
         .gpa = core.gpa,
         .environ = core.environ,
         .abort = &self.abort,
-        .notify = core.notifier(),
+        .notify = self.notifier(),
         .activity = .{ .ctx = self, .set = setActivity },
         .sandbox = self.place.sandbox,
         .actions = queue,
@@ -1252,7 +1276,7 @@ fn callContext(
         .tools = .{ .registry = core.registry, .ctx = batch, .allows = batchAllows },
         .seen = &self.seen,
         .agents = self.place.agents,
-        .output = if (hidden) null else core.outputSender(),
+        .output = if (hidden) null else self.outputSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),
         .lua = core.lua,
         .spill = self.core.spill,
@@ -1270,7 +1294,7 @@ fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
     if (self.isRoot()) self.core.events.putUncancelable(self.core.io, .root_moved) catch unreachable;
     const core = self.core;
     const change: DirectoryChange = .{ .old = old, .new = self.place.cwd };
-    core.registry.changeDirectory(self.metadata(), change, &self.abort, core.notifier());
+    core.registry.changeDirectory(self.metadata(), change, &self.abort, self.notifier());
 }
 
 fn realPathOf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
