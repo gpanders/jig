@@ -5,6 +5,7 @@ const std = @import("std");
 
 const protocol = @import("../protocol.zig");
 const content = @import("../ui/content.zig");
+const Cores = @import("Cores.zig");
 
 const Writer = std.Io.Writer;
 
@@ -29,10 +30,21 @@ const custom = .{
 const omit_defaults = .{ content.Style, content.Block.Run, content.Code.Line, content.Part };
 
 /// Every container type that the core sends to a UI.
-const incoming = reachable(.{ protocol.Message, protocol.Response.Result });
+const incoming = reachable(.{ protocol.Message, protocol.Response.Result }) ++ proxied;
 
 /// The types that get a TypeScript declaration.
-const declared = declarations(reachable(.{ protocol.Message, protocol.Request.Method, protocol.Response.Result }));
+const declared = declarations(
+    reachable(.{ protocol.Message, protocol.Request.Method, protocol.Response.Result }) ++ proxied,
+);
+
+/// What `jig web` itself serves, with the names the web UI uses for them.
+const renamed = .{
+    .{ Cores.SessionJson, "SessionEntry" },
+    .{ Cores.Live, "LiveStatus" },
+    .{ Cores.Live.State, "LiveState" },
+};
+
+const proxied = fields(&.{ Cores.SessionJson, Cores.Live }, &.{});
 
 pub fn write(w: *Writer) Writer.Error!void {
     try w.writeAll(header);
@@ -161,6 +173,9 @@ fn isNamed(comptime T: type) bool {
 /// `ui.content.Block.Run` becomes `BlockRun`: the namespaces of files drop,
 /// and the containers join.
 fn typeName(comptime T: type) []const u8 {
+    inline for (renamed) |entry| {
+        if (entry[0] == T) return entry[1];
+    }
     var name: []const u8 = "";
     var parts = std.mem.splitScalar(u8, @typeName(T), '.');
     while (parts.next()) |part| {

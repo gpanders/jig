@@ -465,7 +465,7 @@ pub const SessionJson = struct {
     preview: []const u8,
     title: []const u8,
     locked: bool,
-    live: ?[]const u8,
+    live: ?Live.State,
     activity: ?[]const u8,
     older_core: bool,
 };
@@ -489,7 +489,7 @@ pub fn liveStatusJson(self: *Cores, arena: Allocator) ![]const u8 {
         if (info.id.len == 0) continue;
         const st = liveStateAndActivity(info.status);
         try jw.objectField(info.id);
-        try jw.write(.{ .state = st.state, .activity = st.activity });
+        try jw.write(st);
     }
     try jw.endObject();
     return out.written();
@@ -564,12 +564,20 @@ fn sessionNewer(_: void, a: SessionJson, b: SessionJson) bool {
     return std.mem.order(u8, a.id, b.id) == .gt;
 }
 
-fn liveStateAndActivity(status: protocol.Status) struct { state: []const u8, activity: ?[]const u8 } {
+/// A live session's state and what it is doing, as `/status` reports it.
+pub const Live = struct {
+    state: State,
+    activity: ?[]const u8,
+
+    pub const State = enum { working, idle, blocked, @"error" };
+};
+
+fn liveStateAndActivity(status: protocol.Status) Live {
     const activity: ?[]const u8 = if (status.activity) |act| act.text else null;
-    if (status.blocked != null) return .{ .state = "blocked", .activity = activity };
-    if (status.run != null) return .{ .state = "working", .activity = activity };
-    if (status.failure) |failure| return .{ .state = "error", .activity = failure };
-    return .{ .state = "idle", .activity = null };
+    if (status.blocked != null) return .{ .state = .blocked, .activity = activity };
+    if (status.run != null) return .{ .state = .working, .activity = activity };
+    if (status.failure) |failure| return .{ .state = .@"error", .activity = failure };
+    return .{ .state = .idle, .activity = null };
 }
 
 pub fn socketAccepts(io: Io, path: []const u8) bool {

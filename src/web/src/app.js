@@ -1,4 +1,5 @@
 import { clearDialogs, closeDialog, onReply, openDialog } from "./dialog/store.svelte.ts";
+import { connectSidebar, listSessions, narrow as narrowQuery, rootId, sessionWhen, sidebar } from "./sidebar/store.svelte.ts";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
 const $ = (id) => document.getElementById(id);
@@ -16,8 +17,6 @@ let sessionTitle = "";
 let agents = new Map();
 let viewing = null;
 let viewingTitle = "";
-let agentsOpen = true;
-let sessionList = [];
 let models = [];
 let selection = { model: "", level: null };
 let usage = null;
@@ -59,8 +58,6 @@ let sink = null;
 let run = null;
 let replyTime = 0;
 let latest = 0;
-let sessionsAll = false;
-let sessionsTimer = null;
 let runSince = 0;
 let statusTimer = null;
 let running = false;
@@ -92,8 +89,7 @@ try {
   }
 } catch {}
 const darkQuery = matchMedia("(prefers-color-scheme: dark)");
-const narrowQuery = matchMedia("(max-width: 760px)");
-let sidebarOpen = look.sidebar && !narrowQuery.matches;
+sidebar.open = look.sidebar && !narrowQuery.matches;
 
 function readOptions(given) {
   const result = { ...defaults };
@@ -837,7 +833,7 @@ function applyLook() {
   root.dataset.font = look.font;
   const dark = look.scheme === "dark" || (look.scheme === "system" && darkQuery.matches);
   root.classList.toggle("dark", dark);
-  root.classList.toggle("no-sidebar", !sidebarOpen);
+  root.classList.toggle("no-sidebar", !sidebar.open);
   root.style.setProperty("--sidebar-width", `${look.sidebarWidth}px`);
   localStorage.setItem("jig.web.look", JSON.stringify(look));
   for (const name of Object.keys(lookChoices)) {
@@ -1316,7 +1312,7 @@ function renderHeader() {
   fitSelect(level);
   $("model-label").textContent = selection.model?.split("/").pop() ?? "";
   $("level-label").textContent = levels.length > 0 ? selection.level ?? "" : "";
-  $("cwd").textContent = session?.cwd ?? "";
+  sidebar.cwd = session?.cwd ?? "";
   $("title").title = session?.id ? `Rename session ${session.id}` : "Rename session";
   renderTitle();
   renderUsage();
@@ -1442,138 +1438,6 @@ function renderActions(list) {
   available = new Map(list.map((action) => [action.name, action]));
   $("compact").hidden = !available.has("compact");
   renderQueue();
-}
-
-function sessionWhen(ms) {
-  const date = new Date(ms);
-  const now = new Date();
-  const minutes = Math.floor((now - date) / 60000);
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  if (date.toDateString() === now.toDateString()) return `${Math.floor(minutes / 60)}h`;
-  const options = { month: "short", day: "numeric" };
-  if (date.getFullYear() !== now.getFullYear()) options.year = "numeric";
-  return date.toLocaleDateString(undefined, options);
-}
-
-function sessionGroup(ms) {
-  const day = new Date(ms).toDateString();
-  const today = new Date();
-  if (day === today.toDateString()) return "Today";
-  today.setDate(today.getDate() - 1);
-  if (day === today.toDateString()) return "Yesterday";
-  return "Earlier";
-}
-
-function agentRows(nodes) {
-  const children = new Map();
-  for (const agent of agents.values()) {
-    if (!agent.parent) continue;
-    const parent = rootId(agent.parent);
-    if (!children.has(parent)) children.set(parent, []);
-    children.get(parent).push(agent);
-  }
-  const add = (parent, depth) => {
-    for (const agent of children.get(parent) ?? []) {
-      const button = el("button", agent.id === viewing ? "session agent current" : "session agent");
-      button.type = "button";
-      button.style.paddingLeft = `${8 + 16 * depth}px`;
-      button.title = agent.id;
-      const dot = el("span", "live");
-      dot.title = "Running";
-      const text = el("span", "text");
-      text.append(el("span", "name", agent.title || agent.name));
-      button.append(dot, text);
-      button.onclick = () => {
-        view(agent.id);
-        if (narrowQuery.matches) showSidebar(false);
-      };
-      nodes.push(button);
-      add(rootId(agent.id), depth + 1);
-    }
-  };
-  add(session.id, 1);
-}
-
-function showSessions(list) {
-  sessionList = list;
-  const nodes = [];
-  let heading = null;
-  for (const entry of list) {
-    const group = sessionGroup(entry.mtime_ms);
-    if (group !== heading) {
-      heading = group;
-      nodes.push(el("div", "session-group", group));
-    }
-    const current = session?.id && entry.id === session.id;
-    const nested = current && [...agents.values()].some((agent) => agent.parent);
-    const button = el("button", current && !viewing ? "session current" : "session");
-    button.type = "button";
-    const live = liveStatus.get(entry.id) ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
-    const dot = el("span", live ? `live ${live.state}` : "live none");
-    if (live) dot.title = stateTitles[live.state] ?? live.state;
-    const text = el("span", "text");
-    text.append(el("span", entry.title || entry.preview ? "name" : "name untitled", entry.title || entry.preview || "Untitled"));
-    if (live?.activity) text.append(el("span", live.state === "error" ? "activity error" : "activity", live.activity));
-    if (sessionsAll && entry.cwd) text.append(el("span", "where", entry.cwd));
-    button.append(dot, text);
-    if (nested) {
-      const twisty = el("span", agentsOpen ? "twisty open" : "twisty", "›");
-      twisty.title = agentsOpen ? "Hide child agents" : "Show child agents";
-      twisty.onclick = (event) => {
-        event.stopPropagation();
-        agentsOpen = !agentsOpen;
-        showSessions(sessionList);
-      };
-      button.append(twisty);
-    }
-    button.append(el("span", "when", sessionWhen(entry.mtime_ms)));
-    button.title = entry.older_core ? `${entry.id} (held by an older jig)` : entry.id;
-    button.onclick = () => {
-      if (entry.older_core) {
-        note("err", "cannot open session: it is held by an older jig");
-        return;
-      }
-      if (current) view(null);
-      else openSession(entry.id);
-      if (narrowQuery.matches) showSidebar(false);
-    };
-    nodes.push(button);
-    if (nested && agentsOpen) agentRows(nodes);
-  }
-  $("session-list").replaceChildren(...nodes);
-}
-
-const stateTitles = { working: "Working", idle: "Idle", blocked: "Waiting for you", error: "The last run failed" };
-let liveStatus = new Map();
-let polling = false;
-
-async function pollStatus() {
-  if (!sidebarOpen || document.hidden || polling) return;
-  polling = true;
-  try {
-    const response = await fetch(`/status?token=${encodeURIComponent(token)}`).catch(() => null);
-    if (!response?.ok) return;
-    const next = new Map(Object.entries(await response.json()));
-    if (JSON.stringify([...next]) === JSON.stringify([...liveStatus])) return;
-    liveStatus = next;
-    if (sessionList.some((entry) => !entry.live !== !next.has(entry.id))) listSessions();
-    else showSessions(sessionList);
-  } finally {
-    polling = false;
-  }
-}
-
-async function listSessions() {
-  if (!sidebarOpen) return;
-  const params = new URLSearchParams({
-    token,
-    all: sessionsAll ? "1" : "0",
-    cwd: session?.cwd ?? "",
-  });
-  const response = await fetch(`/sessions?${params}`).catch(() => null);
-  if (!response?.ok) return;
-  showSessions(await response.json());
 }
 
 function handle(message) {
@@ -1750,10 +1614,6 @@ function subscribe() {
   request("replay", { agent: id, limit: REPLAY_PAGE });
 }
 
-function rootId(id) {
-  return id.endsWith("/0") ? id.slice(0, -2) : id;
-}
-
 function viewed() {
   return viewing ?? session?.id ?? connectingSession ?? "";
 }
@@ -1780,7 +1640,13 @@ function renderView() {
   $("prompt").placeholder = !viewing || agent ? "Message jig" : "This agent ended";
   renderTitle();
   renderSend();
-  showSessions(sessionList);
+  syncSidebar();
+}
+
+function syncSidebar() {
+  sidebar.current = session?.id ?? "";
+  sidebar.viewing = viewing;
+  sidebar.agents = [...agents.values()];
 }
 
 function applyAttach(result) {
@@ -1834,9 +1700,7 @@ async function openSession(id) {
   }
   const opened = (await response.json()).session;
   if (!opened) {
-    sessionsAll = true;
-    const toggle = $("sessions-all")?.querySelector("input");
-    if (toggle) toggle.checked = true;
+    sidebar.all = true;
     showSidebar(true);
     listSessions();
     statusLine("Select a session", "");
@@ -2232,38 +2096,23 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") $("settings").hidden = true;
 });
 function showSidebar(on) {
-  sidebarOpen = on;
+  sidebar.open = on;
   if (!narrowQuery.matches) look.sidebar = on;
   applyLook();
   if (on) listSessions();
 }
 
-$("hide-sidebar").onclick = () => showSidebar(false);
-$("sidebar-edge").onpointerdown = (event) => {
-  const edge = event.currentTarget;
-  edge.setPointerCapture(event.pointerId);
-  edge.classList.add("dragging");
-  document.body.classList.add("resizing");
-  const left = $("sidebar").getBoundingClientRect().left;
-  edge.onpointermove = (move) => {
-    look.sidebarWidth = Math.round(Math.min(Math.max(move.clientX - left, 180), innerWidth * 0.6));
-    document.body.style.setProperty("--sidebar-width", `${look.sidebarWidth}px`);
-  };
-  edge.onpointerup = edge.onpointercancel = () => {
-    edge.onpointermove = edge.onpointerup = edge.onpointercancel = null;
-    edge.classList.remove("dragging");
-    document.body.classList.remove("resizing");
-    applyLook();
-  };
-};
-$("sidebar-edge").ondblclick = () => {
-  look.sidebarWidth = 250;
-  applyLook();
-};
-$("new-session").onclick = () => {
-  openSession("new");
-  if (narrowQuery.matches) showSidebar(false);
-};
+connectSidebar({
+  open: openSession,
+  view,
+  show: showSidebar,
+  resize(width, done) {
+    look.sidebarWidth = width;
+    if (done) applyLook();
+    else document.body.style.setProperty("--sidebar-width", `${width}px`);
+  },
+  fail: (text) => note("err", text),
+});
 addEventListener("hashchange", () => {
   const id = sessionInHash();
   if (id && id !== session?.id) openSession(id);
@@ -2273,16 +2122,10 @@ $("show-sidebar").onclick = (event) => {
   showSidebar(true);
 };
 document.addEventListener("click", (event) => {
-  if (sidebarOpen && narrowQuery.matches && !$("sidebar").contains(event.target)) showSidebar(false);
+  if (sidebar.open && narrowQuery.matches && !$("sidebar").contains(event.target)) showSidebar(false);
 });
 narrowQuery.addEventListener("change", () => showSidebar(look.sidebar && !narrowQuery.matches));
-$("sessions-all").querySelector("input").onchange = (event) => {
-  sessionsAll = event.target.checked;
-  listSessions();
-};
 darkQuery.addEventListener("change", applyLook);
-sessionsTimer = setInterval(listSessions, 30000);
-setInterval(pollStatus, 2000);
 $("transcript").addEventListener("scroll", () => {
   if (scrollRaf) return;
   scrollRaf = requestAnimationFrame(() => {
@@ -2312,8 +2155,8 @@ function paletteCommands() {
   add("New session", () => openSession("new"));
   if (session) add("Rename session", () => $("title").onclick());
   if (viewing) add("Show the main agent", () => view(null));
-  if (sessionList.some((entry) => entry.id !== session?.id)) {
-    pick("Open session", "Open a session", () => sessionList.filter((entry) => entry.id !== session?.id).map((entry) => ({
+  if (sidebar.list.some((entry) => entry.id !== session?.id)) {
+    pick("Open session", "Open a session", () => sidebar.list.filter((entry) => entry.id !== session?.id).map((entry) => ({
       label: entry.title || entry.preview || "Untitled",
       hint: sessionWhen(entry.mtime_ms),
       run: () => openSession(entry.id),
@@ -2334,7 +2177,7 @@ function paletteCommands() {
       run: () => request("set_thinking", { agent: viewed(), level }),
     })));
   }
-  add(sidebarOpen ? "Hide sessions" : "Show sessions", () => showSidebar(!sidebarOpen));
+  add(sidebar.open ? "Hide sessions" : "Show sessions", () => showSidebar(!sidebar.open));
   add(options.timestamps ? "Hide timestamps" : "Show timestamps", () => setTimestamps(!options.timestamps));
   add("Jump to bottom", () => $("jump-bottom").onclick());
   add("Settings", () => { $("settings").hidden = false; });
