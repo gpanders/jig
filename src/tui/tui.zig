@@ -1974,6 +1974,7 @@ pub const Tui = struct {
         self.transcript.items = .empty;
         self.transcript.held = .empty;
         self.transcript.running = false;
+        self.transcript.open_kind = null;
         self.prepending = true;
     }
 

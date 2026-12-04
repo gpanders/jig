@@ -145,7 +145,12 @@ class Builder {
 
   handle(message: Built) {
     switch (message.method) {
-      case "reply_start": this.replyTime = message.params.time; this.seen(this.replyTime); break;
+      case "reply_start":
+        this.open = null;
+        this.release();
+        this.replyTime = message.params.time;
+        this.seen(this.replyTime);
+        break;
       case "user_message": this.user(message.params.text, message.params.time); break;
       case "text_delta": this.delta("assistant", message.params); break;
       case "thinking_delta": this.delta("thinking", message.params); break;

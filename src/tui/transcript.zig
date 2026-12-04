@@ -116,6 +116,8 @@ pub const Transcript = struct {
     /// The time of the latest `reply_start`, in Unix milliseconds. The
     /// reply's text and thinking items get it.
     reply_time: i64 = 0,
+    /// Kind of the currently open streaming block, cleared at reply boundaries.
+    open_kind: ?enum { assistant, thinking } = null,
     /// The data of the images in the items.
     images: images.Images = .{},
     /// Monotonic counter incremented on every transcript mutation so views can
@@ -165,6 +167,7 @@ pub const Transcript = struct {
         self.held.clearRetainingCapacity();
         self.images.clear(self.gpa);
         self.running = false;
+        self.open_kind = null;
         self.generation +%= 1;
     }
 
@@ -172,6 +175,7 @@ pub const Transcript = struct {
     pub fn release(self: *Transcript) void {
         if (self.held.items.len == 0) return;
         defer self.held.clearRetainingCapacity();
+        self.open_kind = null;
         self.items.appendSlice(self.gpa, self.held.items) catch {
             for (self.held.items) |item| item.deinit(self.gpa);
             return;
@@ -182,7 +186,7 @@ pub const Transcript = struct {
     /// Adds an event or a notice, after the text at the end when it grows.
     fn addAside(self: *Transcript, item: Item) void {
         const items = self.items.items;
-        const growing = self.running and items.len > 0 and switch (items[items.len - 1]) {
+        const growing = self.running and self.open_kind != null and items.len > 0 and switch (items[items.len - 1]) {
             .assistant, .thinking => true,
             else => false,
         };
@@ -190,23 +194,34 @@ pub const Transcript = struct {
             item.deinit(self.gpa);
             return;
         };
-        if (!growing) self.generation +%= 1;
+        if (!growing) {
+            self.open_kind = null;
+            self.generation +%= 1;
+        }
     }
 
     /// Holds asides while a run is active, and shows them when it ends.
     pub fn setRunning(self: *Transcript, running: bool) void {
         self.running = running;
-        if (!running) self.release();
+        if (!running) {
+            self.open_kind = null;
+            self.release();
+        }
     }
 
     pub fn apply(self: *Transcript, event: protocol.Message) void {
         self.generation +%= 1;
         switch (event) {
-            .reply_start => |reply| self.reply_time = reply.time,
+            .reply_start => |reply| {
+                self.reply_time = reply.time;
+                self.open_kind = null;
+                self.release();
+            },
             .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
             .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
             .tool_call => |call| {
+                self.open_kind = null;
                 self.release();
                 const rendered = body_view.render(self.gpa, null, call.body) catch body_view.Rendered{};
                 self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
@@ -441,9 +456,10 @@ pub const Transcript = struct {
     fn appendText(self: *Transcript, text: []const u8) void {
         defer self.gpa.free(text);
         const items = self.items.items;
-        if (items.len == 0 or items[items.len - 1] != .assistant) {
+        if (self.open_kind != .assistant or items.len == 0 or items[items.len - 1] != .assistant) {
             self.release();
             self.items.append(self.gpa, .{ .assistant = .{ .time = self.reply_time } }) catch return;
+            self.open_kind = .assistant;
         }
         const last = &self.items.items[self.items.items.len - 1];
         // ziglint-ignore: Z026
@@ -453,10 +469,11 @@ pub const Transcript = struct {
     fn appendThinking(self: *Transcript, text: []const u8) void {
         defer self.gpa.free(text);
         const items = self.items.items;
-        if (items.len == 0 or items[items.len - 1] != .thinking) {
+        if (self.open_kind != .thinking or items.len == 0 or items[items.len - 1] != .thinking) {
             self.release();
             const thinking: Thinking = .{ .open = self.thinking == .expanded, .time = self.reply_time };
             self.items.append(self.gpa, .{ .thinking = thinking }) catch return;
+            self.open_kind = .thinking;
         }
         const last = &self.items.items[self.items.items.len - 1];
         // ziglint-ignore: Z026
@@ -495,6 +512,7 @@ pub const Transcript = struct {
                 else => break,
             }
         }
+        self.open_kind = null;
         self.release();
     }
 
@@ -997,6 +1015,36 @@ test "a reply's items and a call's result keep the times that the core sent" {
     try testing.expectEqual(20, items[1].assistant.time);
     try testing.expectEqual(30, items[2].tool.ended_ms.?);
     try testing.expectEqual(40, items[3].assistant.time);
+}
+
+test "consecutive replies separated only by reply_start stay distinct and flush held asides" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+    transcript.setRunning(true);
+
+    transcript.apply(.{ .reply_start = .{ .time = 10 } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "first reply.") });
+    transcript.apply(.{ .event = .{
+        .source = try gpa.dupe(u8, "agent"),
+        .text = try gpa.dupe(u8, "agent 4 ended"),
+        .body = &.{},
+    } });
+    transcript.apply(.{ .reply_start = .{ .time = 20 } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "second reply.") });
+    transcript.apply(.{ .reply_start = .{ .time = 30 } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "third reply.") });
+    transcript.setRunning(false);
+
+    const items = transcript.items.items;
+    try testing.expectEqual(@as(usize, 4), items.len);
+    try testing.expectEqualStrings("first reply.", items[0].assistant.text.items);
+    try testing.expectEqual(10, items[0].assistant.time);
+    try testing.expectEqualStrings("agent 4 ended", items[1].event.text);
+    try testing.expectEqualStrings("second reply.", items[2].assistant.text.items);
+    try testing.expectEqual(20, items[2].assistant.time);
+    try testing.expectEqualStrings("third reply.", items[3].assistant.text.items);
+    try testing.expectEqual(30, items[3].assistant.time);
 }
 
 test "a call's result keeps its PNG images, and clearing the transcript drops them" {
