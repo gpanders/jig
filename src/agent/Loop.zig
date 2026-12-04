@@ -827,6 +827,8 @@ pub const Node = struct {
     activity_text: ?[]const u8 = null,
     /// Its retry state. Null when not retrying.
     retry: ?protocol.Status.Retry = null,
+    /// Why its open dialogs block it, as its last status reported.
+    blocked: ?protocol.Status.Reason = null,
     /// The activity that its last status reported.
     reported: ?Reported = null,
     /// The first error of its current or last run.
@@ -876,7 +878,7 @@ pub const Node = struct {
 
     /// Its status without the retry. Borrows from it.
     fn statusView(self: *const Node) protocol.Status {
-        var now: protocol.Status = .{ .blocked = self.loop.open_dialogs.blocked() };
+        var now: protocol.Status = .{ .blocked = self.loop.open_dialogs.blockedFor(self.id) };
         if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
         if (self.reported) |*shown| now.activity = .{ .text = shown.text(), .progress = shown.progress };
         now.failure = self.failure;
@@ -1078,11 +1080,27 @@ const Dialogs = struct {
         return open.handler;
     }
 
-    /// Why the newest dialog blocks the run. Null when none is open.
+    /// Why the newest dialog blocks a run. Null when none is open.
     fn blocked(self: *const Dialogs) ?protocol.Status.Reason {
         if (self.open.items.len == 0) return null;
-        const top = self.open.items[self.open.items.len - 1];
-        return if (top.handler.deliver == Core.confirmReply) .permission else .question;
+        return reason(self.open.items[self.open.items.len - 1]);
+    }
+
+    /// Why the newest dialog that holds up the agent `id` blocks its run.
+    /// Null when none does.
+    fn blockedFor(self: *const Dialogs, id: []const u8) ?protocol.Status.Reason {
+        var left = self.open.items.len;
+        while (left > 0) {
+            left -= 1;
+            const open = self.open.items[left];
+            const asker = open.dialog.agent;
+            if (asker.len == 0 or std.mem.eql(u8, Session.bareId(asker), id)) return reason(open);
+        }
+        return null;
+    }
+
+    fn reason(open: Open) protocol.Status.Reason {
+        return if (open.handler.deliver == Core.confirmReply) .permission else .question;
     }
 
     /// Copies of the open dialogs. Leaves out those that memory does not hold.
@@ -1330,10 +1348,9 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
             .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {
-                const before = self.open_dialogs.blocked();
                 _ = self.open_dialogs.remove(self.core.gpa, index);
                 self.send(.{ .dialog_close = id });
-                if (self.open_dialogs.blocked() != before) self.sendStatuses();
+                self.showBlocked();
             },
         }
         if (self.restart_pending) self.tryPendingRestart();
@@ -1496,11 +1513,16 @@ fn sendStatus(self: *Loop, agent: *Node) void {
     self.send(.{ .agent_update = wire.own(protocol.Agent, self.core.gpa, agent.describe()) catch return });
 }
 
-/// Tells the subscribers of each agent its status.
-fn sendStatuses(self: *Loop) void {
+/// Sends the status of each agent whose open dialogs changed why it is blocked.
+fn showBlocked(self: *Loop) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| self.sendStatus(agent);
+    for (self.tree.all()) |agent| {
+        const now = self.open_dialogs.blockedFor(agent.id);
+        if (now == agent.blocked) continue;
+        agent.blocked = now;
+        self.sendStatus(agent);
+    }
 }
 
 /// The first agent of the tree that runs, or the root when none runs.
@@ -1530,12 +1552,14 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
         }
     }
     const title = self.core.titleOf("", gpa) catch &.{};
+    var now = self.status(self.runningAgent()) catch protocol.Status{};
+    now.blocked = self.open_dialogs.blocked();
     return .{
         .id = id,
         .cwd = cwd,
         .title = title orelse &.{},
         .preview = preview,
-        .status = self.status(self.runningAgent()) catch .{},
+        .status = now,
     };
 }
 
@@ -1700,10 +1724,9 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
     const gpa = self.core.gpa;
     show: {
         if (self.stopping) break :show;
-        const before = self.open_dialogs.blocked();
         self.open_dialogs.add(gpa, dialog, handler) catch break :show;
         self.send(.{ .dialog_open = dialog });
-        if (self.open_dialogs.blocked() != before) self.sendStatuses();
+        self.showBlocked();
         return;
     }
     const id = dialog.id;
@@ -1727,7 +1750,6 @@ fn deliver(self: *Loop, handler: Core.DialogHandler, dialog_reply: dialogs.Reply
 
 /// Cancels and closes every open dialog.
 fn cancelDialogs(self: *Loop) void {
-    const before = self.open_dialogs.blocked();
     {
         self.open_dialogs.open.lockPointers();
         defer self.open_dialogs.open.unlockPointers();
@@ -1739,7 +1761,7 @@ fn cancelDialogs(self: *Loop) void {
         }
     }
     self.open_dialogs.open.clearRetainingCapacity();
-    if (before != null) self.sendStatuses();
+    self.showBlocked();
 }
 
 fn refreshCustomActions(self: *Loop) bool {
@@ -2126,11 +2148,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 dialog_reply.deinit(self.core.gpa);
                 return self.fail(reply, .unknown_action);
             };
-            const before = self.open_dialogs.blocked();
             const handler = self.open_dialogs.remove(self.core.gpa, index);
             self.answer(reply, .dialog_reply);
             self.send(.{ .dialog_close = dialog_reply.id });
-            if (self.open_dialogs.blocked() != before) self.sendStatuses();
+            self.showBlocked();
             self.deliver(handler, dialog_reply);
         },
         .stop_job => |req| {

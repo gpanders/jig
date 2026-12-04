@@ -604,9 +604,9 @@ const SessionEnv = struct {
     }
 };
 
-fn confirmFor(ctx: *anyopaque, question: []const u8, ends: []const *const Latch) bool {
+fn confirmFor(ctx: *anyopaque, agent: []const u8, question: []const u8, ends: []const *const Latch) bool {
     const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.confirm(question, ends);
+    return core.confirm(agent, question, ends);
 }
 
 fn isFake(name: []const u8) bool {

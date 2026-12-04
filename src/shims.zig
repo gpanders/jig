@@ -66,9 +66,10 @@ pub const Judge = struct {
 /// Prompts the user to approve or deny a command run.
 pub const Asker = struct {
     ctx: *anyopaque,
-    /// Returns true if allowed. Returns false if unanswered or if a latch in
-    /// `ends` is set before a response arrives.
-    ask: *const fn (ctx: *anyopaque, question: []const u8, ends: []const *const Latch) bool,
+    /// Asks for the agent `agent`, or for none when it is empty. Returns
+    /// true if allowed. Returns false if unanswered or if a latch in `ends`
+    /// is set before a response arrives.
+    ask: *const fn (ctx: *anyopaque, agent: []const u8, question: []const u8, ends: []const *const Latch) bool,
 };
 
 /// Private runtime directory, with a pinned copy of the launcher binary
@@ -458,8 +459,9 @@ pub const Policies = struct {
                 var wait: sandbox.Calls.Wait = .{ .call = request.call, .ended = &call_ended };
                 if (self.calls) |calls| if (request.call != 0) calls.follow(self.io, &wait);
                 defer if (self.calls) |calls| calls.unfollow(self.io, &wait);
+                const agent = if (self.calls) |calls| calls.agentOf(self.io, request.call) else "";
                 const yes = !abandoned.isSet() and !call_ended.isSet() and
-                    asker.ask(asker.ctx, question, &.{ abandoned, &call_ended });
+                    asker.ask(asker.ctx, agent, question, &.{ abandoned, &call_ended });
                 // A yes after the command or its call ended allows nothing.
                 if (abandoned.isSet()) return denied(arena, "{s} ended before the user allowed it", .{command.name});
                 if (call_ended.isSet()) {
@@ -930,7 +932,7 @@ test "shim ask entries run only on approval and respect abandonment" {
 
         const Self = @This();
 
-        fn ask(ctx: *anyopaque, question: []const u8, _: []const *const Latch) bool {
+        fn ask(ctx: *anyopaque, _: []const u8, question: []const u8, _: []const *const Latch) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (self.abandon) |flag| flag.set(testing.io);
             self.questions.append(
@@ -1018,14 +1020,17 @@ test "an ask prompt ends with its bash call while other entries outlive the call
     const Fakes = struct {
         calls: *sandbox.Calls,
         asked: usize = 0,
+        /// The agent of the last question.
+        agent: []const u8 = "",
         /// The call that ends while the user decides.
         ends: ?u64 = null,
 
         const Self = @This();
 
-        fn ask(ctx: *anyopaque, _: []const u8, ends: []const *const Latch) bool {
+        fn ask(ctx: *anyopaque, agent: []const u8, _: []const u8, ends: []const *const Latch) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.asked += 1;
+            self.agent = agent;
             if (self.ends) |call| self.calls.end(testing.io, call);
             for (ends) |latch| if (latch.isSet()) return false;
             return true;
@@ -1053,8 +1058,9 @@ test "an ask prompt ends with its bash call while other entries outlive the call
     };
     var live: Abandoned = .{};
 
-    const call = try calls.start(testing.io, null);
+    const call = try calls.start(testing.io, null, "s/2");
     try testing.expectEqual(.allow, (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).verdict);
+    try testing.expectEqualStrings("s/2", fakes.agent);
     fakes.ends = call;
     try testing.expectEqualStrings(
         "the bash call ended before the user allowed tool",
@@ -1112,7 +1118,7 @@ test "a check takes the rules of its call's place, or of the directory it runs i
     };
     var live: Abandoned = .{};
 
-    const call = try calls.start(testing.io, &other_limits);
+    const call = try calls.start(testing.io, &other_limits, "s");
     const in_other = try policies.answer(arena, .{ .command = "tool", .call = call, .cwd = elsewhere }, &live);
     try testing.expect(std.mem.find(u8, in_other.profile, other) != null);
     try testing.expect(std.mem.find(u8, in_other.profile, elsewhere) == null);
@@ -1139,7 +1145,7 @@ test "shim function entries decide each run dynamically" {
     try env.put("PATH", dir);
 
     const Fakes = struct {
-        fn ask(_: *anyopaque, _: []const u8, _: []const *const Latch) bool {
+        fn ask(_: *anyopaque, _: []const u8, _: []const u8, _: []const *const Latch) bool {
             return false;
         }
 

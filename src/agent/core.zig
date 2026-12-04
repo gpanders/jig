@@ -1808,12 +1808,13 @@ pub const Core = struct {
         return handler.deliver == confirmReply;
     }
 
-    /// Shows a confirmation dialog for `question` and waits for the answer.
-    /// Callable from any task outside the core's own tasks. Returns false on
-    /// rejection, on cancel or if a latch in `ends` is set first.
-    pub fn confirm(self: *Core, question: []const u8, ends: []const *const Latch) bool {
+    /// Shows a confirmation dialog for `question` from the agent `agent`
+    /// and waits for the answer. Callable from any task outside the core's
+    /// own tasks. Returns false on rejection, on cancel or if a latch in
+    /// `ends` is set first.
+    pub fn confirm(self: *Core, agent: []const u8, question: []const u8, ends: []const *const Latch) bool {
         const options: []const dialogs.Option = &.{ .{ .label = "Yes" }, .{ .label = "No" } };
-        return self.ask(question, options, 1, ends) == 0;
+        return self.ask(agent, question, options, 1, ends) == 0;
     }
 
     /// Shows `question` with `options`, `selected` chosen at first, and
@@ -1821,6 +1822,7 @@ pub const Core = struct {
     /// chosen option, or null when none is.
     pub fn ask(
         self: *Core,
+        agent: []const u8,
         question: []const u8,
         options: []const dialogs.Option,
         selected: u32,
@@ -1832,7 +1834,7 @@ pub const Core = struct {
         var waiter: Pending(u32, ?u32).Waiter = .{};
         self.confirms.put(self.gpa, self.io, id, &waiter) catch return null;
         defer _ = self.confirms.remove(self.io, id, &waiter);
-        const dialog: dialogs.Dialog = .{ .id = id, .questions = &.{.{
+        const dialog: dialogs.Dialog = .{ .id = id, .agent = agent, .questions = &.{.{
             .text = block,
             .options = options,
             .selected = &.{selected},
@@ -6944,6 +6946,38 @@ test "core reports blocked status for open dialogs and restores status on close"
     try expectStatus(&harness.log, .{});
 }
 
+test "a dialog blocks the agent that it names, and the session while it is open" {
+    var received: DialogReplies = .{};
+    defer received.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    harness.log.skip = null;
+
+    var other = picked_dialog;
+    other.agent = "s/7";
+    const first = try harness.core.openDialog(other, received.handler());
+    try harness.log.waitFor(.dialog_open, 1);
+    _ = try harness.roundTrip(try runAction("none", ""));
+    const shown = for (harness.log.events.items) |event| switch (event) {
+        .dialog_open => |dialog| break dialog,
+        else => {},
+    } else unreachable;
+    try testing.expectEqualStrings("s/7", shown.agent);
+    if (lastStatus(&harness.log)) |status| try testing.expectEqual(null, status.blocked);
+    var probe: EventLog = .{};
+    defer probe.deinit();
+    try harness.sendFrom(probe.deliveries(), .status);
+    try probe.waitFor(.response, 1);
+    try testing.expectEqual(.question, probe.events.items[0].response.outcome.result.status.status.blocked);
+
+    var own = picked_dialog;
+    own.agent = "s";
+    _ = try harness.core.openDialog(own, received.handler());
+    try expectStatus(&harness.log, .{ .blocked = .question });
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = first, .answer = pick(0) })));
+}
+
 test "a root and its child agent read the place of the root's directory" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -8052,7 +8086,7 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
 
 const ConfirmAsk = struct {
     fn run(core: *Core, answer: *?bool, abandoned: ?*const Latch) void {
-        answer.* = core.confirm("Run jj?", if (abandoned) |latch| &.{latch} else &.{});
+        answer.* = core.confirm("s", "Run jj?", if (abandoned) |latch| &.{latch} else &.{});
     }
 };
 
@@ -8168,7 +8202,7 @@ test "confirm answers while the function of an action runs" {
         const Self = @This();
 
         fn run(self: *Self, core: *Core) void {
-            self.answer = core.confirm("Run jj?", &.{});
+            self.answer = core.confirm("s", "Run jj?", &.{});
             self.done.set(testing.io);
         }
     };

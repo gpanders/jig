@@ -634,7 +634,7 @@ fn spawn(
 ) !Spawned {
     const calls = if (ctx.sandbox) |limits| limits.calls else null;
     const call: sandbox.Call = if (calls) |found|
-        .{ .calls = found, .id = try found.start(ctx.io, ctx.sandbox) }
+        .{ .calls = found, .id = try found.start(ctx.io, ctx.sandbox, ctx.metadata.agent_id orelse "") }
     else
         .{};
     errdefer call.end(ctx.io);

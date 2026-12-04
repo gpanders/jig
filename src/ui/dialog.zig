@@ -38,6 +38,9 @@ pub const Question = struct {
 pub const Dialog = struct {
     /// Monotonic dialog ID, never reused.
     id: u32,
+    /// The id of the agent that asks. Empty when no agent asks, and then
+    /// the dialog holds up every agent.
+    agent: []const u8 = "",
     questions: []const Question,
 
     pub fn dupe(self: Dialog, gpa: Allocator) Allocator.Error!Dialog {

@@ -263,6 +263,8 @@ pub const Calls = struct {
     started: [max_running]u64 = undefined,
     /// The limits of each started call's place, by index in `started`.
     limits: [max_running]?*const Sandbox = undefined,
+    /// The id of the agent that made each started call, by index in `started`.
+    agents: [max_running][]const u8 = undefined,
     count: usize = 0,
     waiting: std.DoublyLinkedList = .{},
 
@@ -277,9 +279,9 @@ pub const Calls = struct {
         followed: bool = false,
     };
 
-    /// Starts a call under `limits` and returns its number, which is never
-    /// zero. `limits` must outlive the call.
-    pub fn start(self: *Calls, io: Io, limits: ?*const Sandbox) error{TooManyCalls}!u64 {
+    /// Starts a call of the agent `agent` under `limits` and returns its
+    /// number, which is never zero. `limits` and `agent` must outlive the call.
+    pub fn start(self: *Calls, io: Io, limits: ?*const Sandbox, agent: []const u8) error{TooManyCalls}!u64 {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         if (self.count == max_running) return error.TooManyCalls;
@@ -287,6 +289,7 @@ pub const Calls = struct {
         self.next += 1;
         self.started[self.count] = call;
         self.limits[self.count] = limits;
+        self.agents[self.count] = agent;
         self.count += 1;
         return call;
     }
@@ -300,6 +303,15 @@ pub const Calls = struct {
         return self.limits[index];
     }
 
+    /// The id of the agent that made `call`. Empty when it does not run or
+    /// no agent made it.
+    pub fn agentOf(self: *Calls, io: Io, call: u64) []const u8 {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const index = std.mem.findScalar(u64, self.started[0..self.count], call) orelse return "";
+        return self.agents[index];
+    }
+
     /// Ends `call` and the checks that wait for it.
     pub fn end(self: *Calls, io: Io, call: u64) void {
         self.lock.lockUncancelable(io);
@@ -310,6 +322,7 @@ pub const Calls = struct {
         self.count -= 1;
         self.started[index] = self.started[self.count];
         self.limits[index] = self.limits[self.count];
+        self.agents[index] = self.agents[self.count];
         var node = self.waiting.first;
         while (node) |found| : (node = found.next) {
             const wait: *Wait = @fieldParentPtr("node", found);

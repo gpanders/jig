@@ -4709,8 +4709,11 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         c.lua_settop(state, list);
     }
 
+    const running = if (host.job()) |work| work.running else null;
+    const asker = if (running) |call| call.ctx.metadata.agent_id orelse "" else "";
+    const dialog: dialogs.Dialog = .{ .id = 0, .agent = asker, .questions = questions };
     const id: u32 = if (host.core.open_dialog) |open|
-        open(host.core.ctx, .{ .id = 0, .questions = questions }, host.dialogHandler()) catch outOfMemory(state)
+        open(host.core.ctx, dialog, host.dialogHandler()) catch outOfMemory(state)
     else
         0;
 
@@ -11244,6 +11247,7 @@ test "examples/tools/question.lua asks the user and returns the answers" {
     var fake: FakeDialoger = .{};
     defer fake.deinit();
     t.host.core = fake.coreHooks();
+    t.dir.metadata.agent_id = "s/3";
     try t.host.setModuleDirs(&.{"examples"});
     try t.loadClean("require('tools.question')");
 
@@ -11266,6 +11270,7 @@ test "examples/tools/question.lua asks the user and returns the answers" {
         try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     }
     const asked = fake.last();
+    const asker = asked.agent;
     try testing.expectEqual(2, asked.questions.len);
     try testing.expectEqualStrings("Size", asked.questions[1].header);
     try testing.expect(asked.questions[1].multiple);
@@ -11278,6 +11283,7 @@ test "examples/tools/question.lua asks the user and returns the answers" {
         &.{ .{ .index = 0 }, .{ .index = 1 } },
     } } });
     waiting.await(testing.io);
+    try testing.expectEqualStrings("s/3", asker);
     try testing.expect(!answer.is_error);
     try testing.expectEqualStrings("Which color?: green\nWhich sizes?: S, M", answer.text);
 
