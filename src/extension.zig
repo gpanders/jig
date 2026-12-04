@@ -8450,16 +8450,14 @@ test "jig.lua reads lua tool limit defaults and overrides" {
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.lua.timeout == 120)
+        \\assert(jig.lua.timeout == nil)
         \\assert(jig.lua.memory == 64 * 1024 * 1024)
         \\assert(jig.lua.output_bytes == 50 * 1024)
         \\assert(jig.lua.output_lines == 2000)
         \\assert(jig.lua.calls == 200)
-        \\jig.lua.timeout = 30
         \\jig.lua.calls = 50
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(@as(f64, 30), read.lua.timeout);
     try testing.expectEqual(@as(u32, 50), read.lua.calls);
     try testing.expectEqual(tools.lua.default_memory_limit, read.lua.memory);
 }

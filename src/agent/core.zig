@@ -4319,7 +4319,7 @@ test "lua tool description in provider request includes LuaLS types for offered 
     var options = testOptions(&.{});
     options.registry = &dir.registry;
     options.cwd = dir.root;
-    options.lua = .{ .timeout = 45, .calls = 80 };
+    options.lua = .{ .calls = 80 };
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"ok"} }}, options);
@@ -4333,7 +4333,6 @@ test "lua tool description in provider request includes LuaLS types for offered 
     }
     try testing.expect(cm_desc != null);
     const desc = cm_desc.?;
-    try testing.expect(std.mem.find(u8, desc, "45s wall time") != null);
     try testing.expect(std.mem.find(u8, desc, "80 tool calls") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.read(args) end") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.bash(args) end") != null);

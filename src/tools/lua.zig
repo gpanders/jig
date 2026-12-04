@@ -12,14 +12,13 @@ const Allocator = std.mem.Allocator;
 
 pub const default_memory_limit: usize = 64 * 1024 * 1024;
 pub const default_hook_instructions: c_int = 1_000;
+pub const default_timeout: f64 = 300;
 pub const default_max_calls: u32 = 200;
 const max_nesting: u8 = 4;
 const max_concurrent_calls: usize = 16;
 
 /// Resource limits for one `lua` script execution.
 pub const Limits = struct {
-    /// Wall-clock limit per script, in seconds.
-    timeout: f64 = 120,
     /// Memory cap for the throwaway Lua VM, in bytes.
     memory: usize = default_memory_limit,
     /// Maximum output bytes captured from `print`, `io.write`, and return values.
@@ -28,15 +27,15 @@ pub const Limits = struct {
     output_lines: usize = tools.max_output_lines,
     /// Maximum nested tool calls allowed per script.
     calls: u32 = default_max_calls,
-
-    pub fn timeoutMs(self: Limits) i64 {
-        if (!std.math.isFinite(self.timeout) or self.timeout <= 0) return 0;
-        const ms = self.timeout * @as(f64, @floatFromInt(std.time.ms_per_s));
-        const cap: f64 = @floatFromInt(std.math.maxInt(i64) / 2);
-        if (ms >= cap) return std.math.maxInt(i64) / 2;
-        return @intFromFloat(ms);
-    }
 };
+
+fn timeoutMs(seconds: f64) ?i64 {
+    if (!std.math.isFinite(seconds) or seconds <= 0) return null;
+    const ms = seconds * @as(f64, @floatFromInt(std.time.ms_per_s));
+    const cap: f64 = @floatFromInt(std.math.maxInt(i64) / 2);
+    if (ms >= cap) return std.math.maxInt(i64) / 2;
+    return @max(@as(i64, 1), @as(i64, @intFromFloat(ms)));
+}
 
 pub const definition = .{
     .name = "lua",
@@ -52,6 +51,10 @@ pub const definition = .{
 
 pub const Args = struct {
     script: schema.String(.{ .description = "Lua script to run.", .min_length = 1 }),
+    timeout: ?schema.Number(.{
+        .description = "Seconds before the script is stopped. Default: 300. Pass 0 for no limit.",
+        .min = 0,
+    }) = null,
 };
 
 pub const Output = struct {
@@ -87,16 +90,6 @@ pub fn renderResult(arena: Allocator, text: []const u8, _: Data) Allocator.Error
 /// tools and a namespace summary for `.lua`-only tools.
 pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    const timeout_s = limits.timeout;
-    const max_u64: f64 = @floatFromInt(std.math.maxInt(u64));
-    const whole_secs = std.math.isFinite(timeout_s) and
-        timeout_s >= 0 and
-        timeout_s < max_u64 and
-        @floor(timeout_s) == timeout_s;
-    const timeout_text = if (whole_secs)
-        try arena.print("{d}s", .{@as(u64, @intFromFloat(timeout_s))})
-    else
-        try arena.print("{d:.1}s", .{timeout_s});
     const mem_text = try tools.sizeText(arena, limits.memory);
     const out_text = try tools.sizeText(arena, limits.output_bytes);
 
@@ -109,7 +102,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Call tools with `local text, err, details = jig.tools.<name>(args)`. Run calls concurrently with " ++
             "`local results, errors = jig.parallel(f1, f2, ...)` (up to 16 at once).\n" ++
             "Discover unlisted tools with `jig.catalog.search`, `jig.catalog.describe`, and `jig.catalog.list`.\n" ++
-            "Limits: {s} wall time, {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
+            "Limits: {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "---@param ... fun(): any\n" ++
             "---@return table results, table errors\n" ++
@@ -125,7 +118,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@param prefix? string\n" ++
             "---@return {{ name: string, description: string }}[]\n" ++
             "function jig.catalog.list(prefix) end\n",
-        .{ timeout_text, mem_text, limits.calls, out_text, limits.output_lines },
+        .{ mem_text, limits.calls, out_text, limits.output_lines },
     );
 
     const UnlistedEntry = struct {
@@ -1188,25 +1181,31 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     };
     defer vm.destroy();
 
-    const deadline = std.Io.Timestamp.now(ctx.io, .awake).addDuration(.fromMilliseconds(limits.timeoutMs()));
+    const timeout_seconds = if (args.timeout) |given| given.value else default_timeout;
+    const deadline: ?std.Io.Timestamp = if (timeoutMs(timeout_seconds)) |ms|
+        std.Io.Timestamp.now(ctx.io, .awake).addDuration(.fromMilliseconds(ms))
+    else
+        null;
     var child_abort: Latch = .{};
     var done_event: std.Io.Event = .unset;
     var timed_out: std.atomic.Value(bool) = .init(false);
 
     var wake_watchdog: Latch.Listener = .{ .event = &done_event };
-    ctx.abort.listen(ctx.io, &wake_watchdog);
-    defer ctx.abort.unlisten(ctx.io, &wake_watchdog);
-    if (ctx.abort.isSet()) child_abort.set(ctx.io);
+    if (deadline != null) ctx.abort.listen(ctx.io, &wake_watchdog);
+    defer if (deadline != null) ctx.abort.unlisten(ctx.io, &wake_watchdog);
+    if (deadline != null and ctx.abort.isSet()) child_abort.set(ctx.io);
 
-    const watchdog: Watchdog = .{
-        .io = ctx.io,
-        .parent_abort = ctx.abort,
-        .child_abort = &child_abort,
-        .done = &done_event,
-        .timed_out = &timed_out,
-        .deadline = deadline,
-    };
-    var watch: ?std.Io.Future(void) = ctx.io.concurrent(Watchdog.run, .{watchdog}) catch null;
+    var watch: ?std.Io.Future(void) = if (deadline) |limit|
+        ctx.io.concurrent(Watchdog.run, .{Watchdog{
+            .io = ctx.io,
+            .parent_abort = ctx.abort,
+            .child_abort = &child_abort,
+            .done = &done_event,
+            .timed_out = &timed_out,
+            .deadline = limit,
+        }}) catch null
+    else
+        null;
     defer {
         done_event.set(ctx.io);
         if (watch) |*future| future.await(ctx.io);
@@ -1334,7 +1333,7 @@ fn stopMessage(
     parent_abort: *const Latch,
     stopped: ?lua.Vm.Stop,
     timed_out: *const std.atomic.Value(bool),
-    deadline: std.Io.Timestamp,
+    deadline: ?std.Io.Timestamp,
     io: std.Io,
 ) ?[]const u8 {
     if (parent_abort.isSet()) return "interrupted";
@@ -1343,7 +1342,9 @@ fn stopMessage(
         .interrupted => "interrupted",
         .timed_out => "stopped: time limit",
     };
-    if (std.Io.Timestamp.now(io, .awake).durationTo(deadline).nanoseconds <= 0) return "stopped: time limit";
+    if (deadline) |limit| {
+        if (std.Io.Timestamp.now(io, .awake).durationTo(limit).nanoseconds <= 0) return "stopped: time limit";
+    }
     return null;
 }
 
@@ -2007,8 +2008,7 @@ test "lua tool stops an endless loop at the time limit and keeps prior output" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    var ctx = dir.context();
-    ctx.lua.timeout = 0.03;
+    const ctx = dir.context();
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\print("before loop")
@@ -2017,6 +2017,7 @@ test "lua tool stops an endless loop at the time limit and keeps prior output" {
         \\end)
         \\print("after pcall", ok)
         ,
+        .timeout = 0.03,
     }, .{});
     const failed = dir.registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(failed.is_error);
@@ -2215,9 +2216,12 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     const timed_registry = timed_builder.registry();
     var timed_ctx = dir.context();
     timed_ctx.tools = .{ .registry = &timed_registry };
-    timed_ctx.lua.timeout = 0.25;
+    const timed_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script = "jig.tools.hang{}",
+        .timeout = 0.25,
+    }, .{});
 
-    const timed = timed_registry.call(timed_ctx, dir.arena(), "lua", args);
+    const timed = timed_registry.call(timed_ctx, dir.arena(), "lua", timed_args);
     try testing.expect(timed.is_error);
     try testing.expect(timed_waiter.aborted.load(.acquire));
     try testing.expect(std.mem.find(u8, timed.text, "stopped: time limit") != null);
@@ -2326,7 +2330,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.search") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.describe") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.list") != null);
-    try testing.expect(std.mem.find(u8, desc, "120s") != null);
+    try testing.expect(std.mem.find(u8, desc, "200 tool calls") != null);
     try testing.expect(
         std.mem.find(
             u8,
@@ -2376,10 +2380,6 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(std.mem.find(u8, many_desc, "- portal (60 tools)") != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal__tool_0") == null);
     try testing.expect(many_desc.len < 1600);
-
-    // Huge finite timeout values do not overflow integer formatting.
-    const huge = try describe(arena, offered, .{ .timeout = 1e20 });
-    try testing.expect(huge.len > 0);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -2554,4 +2554,46 @@ test "lua renderCall emits a lua code part with the script lines" {
     try testing.expectEqual(null, code.lines[0].number);
     try testing.expectEqualStrings("local x = \"hi\"", code.lines[0].text);
     try testing.expectEqualStrings("return x", code.lines[1].text);
+}
+
+test "lua tool timeout argument overrides default, allows large or zero values, and rejects negative" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    // Short explicit timeout stops an endless loop.
+    const short_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = "while true do end",
+        .timeout = 0.03,
+    }, .{});
+    const short_res = dir.registry.call(dir.context(), arena, "lua", short_args);
+    try testing.expect(short_res.is_error);
+    try testing.expect(std.mem.find(u8, short_res.text, "stopped: time limit") != null);
+
+    // Large uncapped timeout (> 1800s) is accepted, and huge finite values do not overflow.
+    const large_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = "return 7",
+        .timeout = 86400,
+    }, .{});
+    const large_res = dir.registry.call(dir.context(), arena, "lua", large_args);
+    try testing.expect(!large_res.is_error);
+    try testing.expectEqualStrings("7", large_res.text);
+    try testing.expectEqual(@as(?i64, std.math.maxInt(i64) / 2), timeoutMs(1e20));
+
+    // Zero disables the wall-clock timeout instead of expiring immediately.
+    const zero_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = "local n = 0; for i = 1, 5000 do n = n + i end; return n",
+        .timeout = 0,
+    }, .{});
+    const zero_res = dir.registry.call(dir.context(), arena, "lua", zero_args);
+    try testing.expect(!zero_res.is_error);
+    try testing.expectEqualStrings("12502500", zero_res.text);
+
+    // Negative timeout is rejected by schema validation.
+    const neg_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = "return 1",
+        .timeout = -5,
+    }, .{});
+    const neg_res = dir.registry.call(dir.context(), arena, "lua", neg_args);
+    try testing.expect(neg_res.is_error);
 }

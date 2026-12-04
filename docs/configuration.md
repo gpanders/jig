@@ -379,7 +379,6 @@ When session saving is active, Jig writes each child agent's conversation to `<s
 
 | Field in `jig.lua` | Default | Description |
 | --- | --- | --- |
-| `timeout` | `120` | Wall-clock limit in seconds for one `lua` script, including nested tool calls. |
 | `memory` | `67108864` | Memory cap in bytes for one throwaway `lua` VM (64 MiB). |
 | `output_bytes` | `51200` | Maximum bytes captured from `print`, `io.write`, and return values (50 KiB). |
 | `output_lines` | `2000` | Maximum lines captured from `print`, `io.write`, and return values. |

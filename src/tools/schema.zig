@@ -16,6 +16,12 @@ pub const IntegerOptions = struct {
     max: ?i64 = null,
 };
 
+pub const NumberOptions = struct {
+    description: []const u8,
+    min: ?f64 = null,
+    max: ?f64 = null,
+};
+
 pub const ArrayOptions = struct {
     description: []const u8,
     min_items: ?i64 = null,
@@ -89,6 +95,43 @@ pub fn Integer(comptime options: IntegerOptions) type {
 
         pub fn writeSchema(jw: *Stringify) WriterError!void {
             try writeScalar(jw, "integer", options);
+        }
+    };
+}
+
+pub fn Number(comptime options: NumberOptions) type {
+    return struct {
+        value: f64 = 0,
+
+        const Self = @This();
+
+        pub const expected = "a number" ++ if (options.min != null and options.max != null)
+            std.fmt.comptimePrint(" from {d} to {d}", .{ options.min.?, options.max.? })
+        else if (options.min) |min|
+            std.fmt.comptimePrint(" of at least {d}", .{min})
+        else if (options.max) |max|
+            std.fmt.comptimePrint(" of at most {d}", .{max})
+        else
+            "";
+
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
+            const value = try std.json.innerParse(f64, allocator, source, parse_options);
+            if (!std.math.isFinite(value)) return error.Overflow;
+            if (options.min) |min| {
+                if (value < min) return error.Overflow;
+            }
+            if (options.max) |max| {
+                if (value > max) return error.Overflow;
+            }
+            return .{ .value = value };
+        }
+
+        pub fn writeSchema(jw: *Stringify) WriterError!void {
+            try writeScalar(jw, "number", options);
         }
     };
 }

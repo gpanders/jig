@@ -403,7 +403,6 @@ jig.agents = { default = {} }
 jig.limits = { agents = 8, depth = 2, jobs = 16 }
 
 ---@class jig.LuaLimits
----@field timeout number Wall-clock limit in seconds for one `lua` tool call. Defaults to `120`.
 ---@field memory integer Memory cap in bytes for one `lua` VM. Defaults to `67108864` (64 MiB).
 ---@field output_bytes integer Maximum output bytes captured from `print`, `io.write`, and return values. Defaults to `51200`.
 ---@field output_lines integer Maximum output lines captured from `print`, `io.write`, and return values. Defaults to `2000`.
@@ -411,7 +410,7 @@ jig.limits = { agents = 8, depth = 2, jobs = 16 }
 
 ---Resource limits for the built-in `lua` tool.
 ---@type jig.LuaLimits
-jig.lua = { timeout = 120, memory = 67108864, output_bytes = 51200, output_lines = 2000, calls = 200 }
+jig.lua = { memory = 67108864, output_bytes = 51200, output_lines = 2000, calls = 200 }
 
 ---@class jig.Compaction
 ---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.
