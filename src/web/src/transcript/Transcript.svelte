@@ -34,13 +34,20 @@
   // The list grows as output streams, and the view shrinks as the footer
   // grows. Either way a pinned view keeps the end in sight.
   function resized() {
-    if (transcript.pinned) view.scrollTop = view.scrollHeight;
-    else if (below() > lastBelow) transcript.unseen = true;
+    if (transcript.pinned) {
+      view.scrollTop = view.scrollHeight;
+      lastTop = view.scrollTop;
+    } else if (below() > lastBelow) {
+      transcript.unseen = true;
+    }
     measure();
   }
 
   $effect(() => {
-    if (transcript.pinned) view.scrollTop = view.scrollHeight;
+    if (transcript.pinned) {
+      view.scrollTop = view.scrollHeight;
+      lastTop = view.scrollTop;
+    }
   });
 
   async function older() {
@@ -50,6 +57,7 @@
     if (buildOlder()) {
       await tick();
       view.scrollTop += view.scrollHeight - height;
+      lastTop = view.scrollTop;
       measure();
     }
     building = false;
@@ -75,6 +83,7 @@
   // while the edge stays near.
   $effect(() => {
     void transcript.older;
+    void transcript.olderTick;
     if (!edge || !observer) return;
     const target = edge;
     observer.observe(target);

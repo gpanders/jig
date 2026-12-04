@@ -105,6 +105,8 @@ export const transcript = $state({
   replaying: false,
   /** Older chunks that wait to be built, or -1 when there are none and none to fetch. */
   older: -1,
+  /** Increments on each older-history state change so the edge observer re-checks. */
+  olderTick: 0,
 });
 
 const encoder = new TextEncoder();
@@ -417,6 +419,7 @@ export function buildOlder(): boolean {
 
 function countOlder() {
   transcript.older = older.length > 0 || cursor !== null ? older.length : -1;
+  transcript.olderTick += 1;
 }
 
 function replayStart(prepend: boolean) {

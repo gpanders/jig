@@ -255,7 +255,19 @@ export function connect(id: string, fallbackToOpen = false) {
   events?.close();
   clearPending();
   app.restartPending = "";
-  if (id !== app.session?.id) app.viewing = null;
+  if (id !== app.session?.id) {
+    app.session = null;
+    app.sessionTitle = "";
+    app.viewing = null;
+    app.viewingTitle = "";
+    app.agents = new SvelteMap();
+    app.jobs = new SvelteMap();
+    app.status = null;
+    app.running = false;
+    app.usage = null;
+    clearDialogs();
+    refreshView();
+  }
   app.connecting = id;
   let opened = false;
   const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
@@ -305,7 +317,7 @@ export function connect(id: string, fallbackToOpen = false) {
 export function start() {
   addEventListener("hashchange", () => {
     const id = sessionInHash();
-    if (id && id !== app.session?.id) openSession(id);
+    if (id && id !== app.session?.id && id !== app.connecting) openSession(id);
   });
   const initial = sessionInHash();
   if (initial && initial !== "new") connect(initial, true);
