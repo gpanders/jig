@@ -23,7 +23,7 @@ jig web --attach unix:///path/to/sock --port 0
 - `--attach TARGET` attaches to a session ID (connecting to a live core or resuming it from disk) or a core socket (`unix://PATH`), and exits once that core stops.
 - `--jig PATH` sets the jig binary used when spawning cores. Defaults to the running `jig` executable.
 - `--token-file PATH` reads or generates the auth token in a private (`0600`) file so the URL stays stable across restarts. `JIG_WEB_TOKEN` also supplies a token.
-- `--assets-dir DIR` serves `index.html`, `app.js`, and `vendor/` from `DIR` instead of the embedded files.
+- `--assets-dir DIR` serves the files in `DIR` instead of the bundled UI. `/` serves `DIR/index.html`.
 
 To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
 

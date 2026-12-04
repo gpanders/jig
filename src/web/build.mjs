@@ -1,9 +1,10 @@
-// Builds the web UI into the directory named by the first argument and writes
-// a gzipped copy of each file next to it. Installs the packages first when
-// pnpm-lock.yaml is newer than the installed ones.
+// Builds the web UI into the directory named by the first argument. Writes a
+// gzipped copy of each file next to it and files.zig, which embeds them all.
+// Installs the packages first when pnpm-lock.yaml is newer than the installed
+// ones.
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
@@ -35,11 +36,15 @@ await build({
   build: { outDir: out, emptyOutDir: true },
 });
 
-for (const name of readdirSync(out, { recursive: true })) {
+const files = [];
+for (const name of readdirSync(out, { recursive: true }).sort()) {
   const path = join(out, name);
   if (!statSync(path).isFile()) continue;
   const gzip = gzipSync(readFileSync(path), { level: 9 });
   // An unknown OS in the header keeps the output the same on every platform.
   gzip[9] = 255;
   writeFileSync(`${path}.gz`, gzip);
+  files.push(name.split(sep).join("/"));
 }
+const entries = files.map((name) => `    .{ "${name}", @embedFile("${name}.gz") },\n`).join("");
+writeFileSync(join(out, "files.zig"), `pub const files = .{\n${entries}};\n`);

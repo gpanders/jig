@@ -6,6 +6,7 @@ const std = @import("std");
 const Bridge = @import("web/Bridge.zig");
 const Cores = @import("web/Cores.zig");
 const upload = @import("web/upload.zig");
+const web_ui = @import("web_ui");
 const session_dirs = @import("session_dirs.zig");
 const shims = @import("shims.zig");
 
@@ -23,13 +24,20 @@ const EmbeddedAsset = struct {
     content_type: []const u8,
     etag: []const u8,
     gzip_etag: []const u8,
-    cache_control: []const u8,
 };
 
 const DiskAsset = struct {
     content: []const u8,
     content_type: []const u8,
 };
+
+const asset_cache_control = "private, no-cache";
+
+const api_get_paths: std.StaticStringMap(void) = .initComptime(.{
+    .{ "/events", {} },
+    .{ "/sessions", {} },
+    .{ "/status", {} },
+});
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
     comptime {
@@ -39,45 +47,47 @@ fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const 
     }
 }
 
-fn embeddedAsset(
-    comptime gzip: []const u8,
-    comptime content_type: []const u8,
-    comptime cache_control: []const u8,
-) EmbeddedAsset {
-    return .{
-        .gzip = gzip,
-        .content_type = content_type,
-        .etag = comptimeEtag(gzip, ""),
-        .gzip_etag = comptimeEtag(gzip, "-gz"),
-        .cache_control = cache_control,
-    };
+const embedded_assets: std.StaticStringMap(EmbeddedAsset) = .initComptime(embeddedAssets());
+
+fn embeddedAssets() [web_ui.files.len]struct { []const u8, EmbeddedAsset } {
+    var assets: [web_ui.files.len]struct { []const u8, EmbeddedAsset } = undefined;
+    inline for (web_ui.files, &assets) |file, *asset| {
+        const name, const gzip = file;
+        asset.* = .{ "/" ++ name, .{
+            .gzip = gzip,
+            .content_type = comptime contentType(name),
+            .etag = comptimeEtag(gzip, ""),
+            .gzip_etag = comptimeEtag(gzip, "-gz"),
+        } };
+    }
+    return assets;
 }
 
-const vendor_cache = "public, max-age=86400";
-
-const embedded_assets = std.StaticStringMap(EmbeddedAsset).initComptime(.{
-    .{ "/", embeddedAsset(@embedFile("web-ui/index.html.gz"), "text/html; charset=utf-8", "private, no-cache") },
-    .{
-        "/app.js",
-        embeddedAsset(@embedFile("web-ui/app.js.gz"), "text/javascript; charset=utf-8", "private, no-cache"),
-    },
-    .{
-        "/vendor/highlight.min.js",
-        embeddedAsset(@embedFile("web-ui/vendor/highlight.min.js.gz"), "text/javascript; charset=utf-8", vendor_cache),
-    },
-    .{
-        "/vendor/zig.min.js",
-        embeddedAsset(@embedFile("web-ui/vendor/zig.min.js.gz"), "text/javascript; charset=utf-8", vendor_cache),
-    },
-    .{
-        "/vendor/markdown-it.min.js",
-        embeddedAsset(
-            @embedFile("web-ui/vendor/markdown-it.min.js.gz"),
-            "text/javascript; charset=utf-8",
-            vendor_cache,
-        ),
-    },
+const content_types: std.StaticStringMapWithEql([]const u8, std.static_string_map.eqlAsciiIgnoreCase) = .initComptime(.{
+    .{ "html", "text/html; charset=utf-8" },
+    .{ "js", "text/javascript; charset=utf-8" },
+    .{ "mjs", "text/javascript; charset=utf-8" },
+    .{ "css", "text/css; charset=utf-8" },
+    .{ "json", "application/json" },
+    .{ "map", "application/json" },
+    .{ "txt", "text/plain; charset=utf-8" },
+    .{ "svg", "image/svg+xml" },
+    .{ "png", "image/png" },
+    .{ "jpg", "image/jpeg" },
+    .{ "jpeg", "image/jpeg" },
+    .{ "gif", "image/gif" },
+    .{ "webp", "image/webp" },
+    .{ "ico", "image/x-icon" },
+    .{ "woff", "font/woff" },
+    .{ "woff2", "font/woff2" },
+    .{ "wasm", "application/wasm" },
 });
+
+fn contentType(path: []const u8) []const u8 {
+    const base = Io.Dir.path.basename(path);
+    const dot = std.mem.findScalarLast(u8, base, '.') orelse return "application/octet-stream";
+    return content_types.get(base[dot + 1 ..]) orelse "application/octet-stream";
+}
 
 pub const usage =
     \\Usage:
@@ -585,9 +595,7 @@ pub const App = struct {
         const query_raw = if (qmark) |idx| target[idx + 1 ..] else "";
         const method = req.head.method;
 
-        const is_static = method == .GET and (std.mem.eql(u8, path, "/") or
-            std.mem.eql(u8, path, "/app.js") or
-            std.mem.startsWith(u8, path, "/vendor/"));
+        const is_static = method == .GET and !api_get_paths.has(path);
 
         if (!self.hostAllowed(req) or (!is_static and !self.tokenAllowed(arena, query_raw))) {
             respondText(req, .forbidden, "forbidden\n");
@@ -655,7 +663,11 @@ pub const App = struct {
             }
             return respondText(req, .not_found, "not found\n");
         }
-        if (embedded_assets.getIndex(path)) |idx| {
+        const asset_path = if (std.mem.endsWith(u8, path, "/"))
+            arena.print("{s}index.html", .{path}) catch return respondText(req, .internal_server_error, "oom\n")
+        else
+            path;
+        if (embedded_assets.getIndex(asset_path)) |idx| {
             return respondAsset(arena, req, &embedded_assets.values()[idx]);
         }
         respondText(req, .not_found, "not found\n");
@@ -1011,7 +1023,7 @@ fn respondAsset(arena: Allocator, req: *http.Server.Request, asset: *const Embed
     if (etagMatches(req, active_etag)) {
         const headers = [_]http.Header{
             .{ .name = "etag", .value = active_etag },
-            .{ .name = "cache-control", .value = asset.cache_control },
+            .{ .name = "cache-control", .value = asset_cache_control },
             .{ .name = "vary", .value = "Accept-Encoding" },
         };
         req.respond("", .{ .status = .not_modified, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
@@ -1022,7 +1034,7 @@ fn respondAsset(arena: Allocator, req: *http.Server.Request, asset: *const Embed
     };
     const headers = [_]http.Header{
         .{ .name = "content-type", .value = asset.content_type },
-        .{ .name = "cache-control", .value = asset.cache_control },
+        .{ .name = "cache-control", .value = asset_cache_control },
         .{ .name = "etag", .value = active_etag },
         .{ .name = "vary", .value = "Accept-Encoding" },
         .{ .name = "content-encoding", .value = "gzip" },
@@ -1078,35 +1090,20 @@ fn compactJson(arena: Allocator, raw: []const u8) ![]const u8 {
 }
 
 fn serveDiskAsset(arena: Allocator, io: Io, assets_dir: []const u8, path: []const u8) ?DiskAsset {
-    if (std.mem.eql(u8, path, "/")) {
-        const full = Io.Dir.path.join(arena, &.{ assets_dir, "index.html" }) catch return null;
-        const data = Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(4 * 1024 * 1024)) catch return null;
-        return .{ .content = data, .content_type = "text/html; charset=utf-8" };
-    }
-    if (std.mem.eql(u8, path, "/app.js")) {
-        const full = Io.Dir.path.join(arena, &.{ assets_dir, "app.js" }) catch return null;
-        const data = Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(4 * 1024 * 1024)) catch return null;
-        return .{ .content = data, .content_type = "text/javascript; charset=utf-8" };
-    }
-    if (!std.mem.startsWith(u8, path, "/vendor/")) return null;
-    const rel = percentDecode(arena, path["/vendor/".len..]) catch return null;
-    if (rel.len == 0 or rel[0] == '/') return null;
-
-    const vendor_dir = Io.Dir.path.join(arena, &.{ assets_dir, "vendor" }) catch return null;
-    const real_vendor = Io.Dir.cwd().realPathFileAlloc(io, vendor_dir, arena) catch return null;
-    const candidate = Io.Dir.path.join(arena, &.{ real_vendor, rel }) catch return null;
-    const real_file = Io.Dir.cwd().realPathFileAlloc(io, candidate, arena) catch return null;
-    if (!isInsideDir(real_vendor, real_file)) return null;
-
-    const content_type: []const u8 = if (std.mem.endsWith(u8, real_file, ".js"))
-        "text/javascript; charset=utf-8"
-    else if (std.mem.endsWith(u8, real_file, ".css"))
-        "text/css; charset=utf-8"
+    const decoded = percentDecode(arena, path) catch return null;
+    const rel = std.mem.trimStart(u8, decoded, "/");
+    const name = if (rel.len == 0 or std.mem.endsWith(u8, rel, "/"))
+        arena.print("{s}index.html", .{rel}) catch return null
     else
-        return null;
+        rel;
 
-    const data = Io.Dir.cwd().readFileAlloc(io, real_file, arena, .limited(8 * 1024 * 1024)) catch return null;
-    return .{ .content = data, .content_type = content_type };
+    const real_root = Io.Dir.cwd().realPathFileAlloc(io, assets_dir, arena) catch return null;
+    const candidate = Io.Dir.path.join(arena, &.{ real_root, name }) catch return null;
+    const real_file = Io.Dir.cwd().realPathFileAlloc(io, candidate, arena) catch return null;
+    if (!isInsideDir(real_root, real_file)) return null;
+
+    const data = Io.Dir.cwd().readFileAlloc(io, real_file, arena, .limited(16 * 1024 * 1024)) catch return null;
+    return .{ .content = data, .content_type = contentType(real_file) };
 }
 
 fn isInsideDir(dir: []const u8, file: []const u8) bool {
@@ -1289,12 +1286,12 @@ test "web: loadToken creates private file and reuses existing value" {
     try testing.expectEqualStrings("from-env", try loadToken(arena, io, &env, null));
 }
 
-test "web: embedded assets include index, app.js, and vendored libraries" {
+test "web: embedded assets include every file of the UI build" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const index = try gunzip(arena, embedded_assets.get("/").?.gzip);
+    const index = try gunzip(arena, embedded_assets.get("/index.html").?.gzip);
     try testing.expect(std.mem.find(u8, index, "<script") != null);
     const app_js = try gunzip(arena, embedded_assets.get("/app.js").?.gzip);
     try testing.expect(std.mem.find(u8, app_js, "EventSource") != null);
@@ -1302,7 +1299,6 @@ test "web: embedded assets include index, app.js, and vendored libraries" {
     try testing.expect(embedded_assets.get("/vendor/zig.min.js") != null);
     try testing.expect(embedded_assets.get("/vendor/markdown-it.min.js") != null);
     try testing.expect(embedded_assets.get("/vendor/../web.zig") == null);
-    try testing.expect(embedded_assets.get("/vendor/highlight.js.LICENSE") == null);
 }
 
 test "web: built jig web serves default mode, auth checks, uploads, SSE, and in-place reload" {
@@ -1513,7 +1509,7 @@ test "web: --attach connects by session ID and exits when core stops" {
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
-test "web: serveDiskAsset serves valid assets and rejects path traversal" {
+test "web: serveDiskAsset serves any file in the directory and rejects path traversal" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1521,26 +1517,37 @@ test "web: serveDiskAsset serves valid assets and rejects path traversal" {
 
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const root = tmp.path();
-    const vendor = try Io.Dir.path.join(arena, &.{ root, "vendor" });
-    try Io.Dir.cwd().createDirPath(io, vendor);
+    const ui = try Io.Dir.path.join(arena, &.{ tmp.path(), "ui" });
+    try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ ui, "assets" }));
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(arena, &.{ root, "index.html" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ ui, "index.html" }),
         .data = "<html>ok</html>",
     });
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(arena, &.{ vendor, "lib.js" }),
-        .data = "console.log(1);",
+        .sub_path = try Io.Dir.path.join(arena, &.{ ui, "assets", "app.css" }),
+        .data = "body {}",
     });
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(arena, &.{ root, "secret.js" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "secret.js" }),
         .data = "secret",
     });
 
-    try testing.expectEqualStrings("<html>ok</html>", serveDiskAsset(arena, io, root, "/").?.content);
-    try testing.expectEqualStrings("console.log(1);", serveDiskAsset(arena, io, root, "/vendor/lib.js").?.content);
-    try testing.expect(serveDiskAsset(arena, io, root, "/vendor/../secret.js") == null);
-    try testing.expect(serveDiskAsset(arena, io, root, "/vendor/%2e%2e/secret.js") == null);
+    const index = serveDiskAsset(arena, io, ui, "/").?;
+    try testing.expectEqualStrings("<html>ok</html>", index.content);
+    try testing.expectEqualStrings("text/html; charset=utf-8", index.content_type);
+    const css = serveDiskAsset(arena, io, ui, "/assets/app.css").?;
+    try testing.expectEqualStrings("body {}", css.content);
+    try testing.expectEqualStrings("text/css; charset=utf-8", css.content_type);
+    try testing.expect(serveDiskAsset(arena, io, ui, "/missing.js") == null);
+    try testing.expect(serveDiskAsset(arena, io, ui, "/../secret.js") == null);
+    try testing.expect(serveDiskAsset(arena, io, ui, "/%2e%2e/secret.js") == null);
+}
+
+test "web: contentType maps file extensions to media types" {
+    try testing.expectEqualStrings("text/html; charset=utf-8", contentType("index.html"));
+    try testing.expectEqualStrings("text/javascript; charset=utf-8", contentType("assets/app.mjs"));
+    try testing.expectEqualStrings("image/svg+xml", contentType("icon.SVG"));
+    try testing.expectEqualStrings("application/octet-stream", contentType("LICENSE"));
 }
 
 test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" {
@@ -1693,7 +1700,14 @@ test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-M
     const vendor = try rawHttpWithHeaders(arena, io, port, "GET", "/vendor/zig.min.js", host, "", "");
     try testing.expectEqual(@as(u16, 200), vendor.status);
     try testing.expect(findHeader(vendor.headers, "etag") != null);
-    try testing.expectEqualStrings("public, max-age=86400", findHeader(vendor.headers, "cache-control") orelse "");
+    try testing.expectEqualStrings("private, no-cache", findHeader(vendor.headers, "cache-control") orelse "");
+    const vendor_type = findHeader(vendor.headers, "content-type") orelse "";
+    try testing.expectEqualStrings("text/javascript; charset=utf-8", vendor_type);
+
+    const index = try rawHttpWithHeaders(arena, io, port, "GET", "/", host, "", "");
+    try testing.expectEqual(@as(u16, 200), index.status);
+    try testing.expectEqualStrings("text/html; charset=utf-8", findHeader(index.headers, "content-type") orelse "");
+    try testing.expect(std.mem.find(u8, index.body, "<script") != null);
 
     const gz = try rawHttpWithHeaders(
         arena,
