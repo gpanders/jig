@@ -1,4 +1,4 @@
--- Compact the root session after it stays idle with a large context.
+-- Compact an agent after it stays idle with a large context.
 
 local M = {
   enabled = true,
@@ -33,12 +33,12 @@ local function over_threshold(ctx)
 end
 
 jig.on("run_start", function(ctx)
-  if not ctx.agent or ctx.agent.parent then return end
+  if not ctx.agent then return end
   cancel(ctx.agent.id)
 end)
 
 jig.on("run_end", function(ctx)
-  if not ctx.agent or ctx.agent.parent then return end
+  if not ctx.agent then return end
   local id = ctx.agent.id
   cancel(id)
   if not M.enabled or M.delay < 0 then return end

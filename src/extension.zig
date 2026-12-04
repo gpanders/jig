@@ -116,7 +116,6 @@ pub const Host = struct {
     cwd: []const u8 = "",
     environ: ?*const std.process.Environ.Map = null,
     read_limit: usize = library.max_read,
-    abort: ?*const Latch = null,
     tool_registry: ?*const registry.Registry = null,
     /// Optional clock override in Unix milliseconds (used by tests).
     now_ms: ?*const std.atomic.Value(i64) = null,
@@ -307,7 +306,6 @@ pub const Host = struct {
     /// a live `Core`; tests fill only the callbacks they exercise.
     pub const CoreHooks = struct {
         ctx: *anyopaque = undefined,
-        get_selection: ?*const fn (ctx: *anyopaque, arena: Allocator) Current = null,
         set_selection: ?*const fn (
             ctx: *anyopaque,
             agent: []const u8,
@@ -363,17 +361,6 @@ pub const Host = struct {
             agent: []const u8,
         ) Allocator.Error!?tools.Context.Metadata = null,
 
-        pub const Current = struct {
-            /// `provider/name`, empty when no model is usable. Lives as long as the core.
-            model: []const u8,
-            level: models.Level,
-            reasons: bool = true,
-            /// The root agent's working directory, in the arena. Empty when unknown.
-            cwd: []const u8 = "",
-            /// The core's session ID. Empty when unknown.
-            session: []const u8 = "",
-        };
-
         pub const SelectionError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
         pub const TitleError = error{ UnknownAgent, OutOfMemory };
         pub const HistoryError = error{ OutOfMemory, ReadFailed };
@@ -381,7 +368,6 @@ pub const Host = struct {
         pub fn from(core: *Core) CoreHooks {
             return .{
                 .ctx = core,
-                .get_selection = getSelection,
                 .set_selection = setSelection,
                 .title = getTitle,
                 .set_title = setTitle,
@@ -403,18 +389,6 @@ pub const Host = struct {
 
         fn coreOf(ctx: *anyopaque) *Core {
             return @ptrCast(@alignCast(ctx));
-        }
-
-        fn getSelection(ctx: *anyopaque, arena: Allocator) Current {
-            const c_ptr = coreOf(ctx);
-            const selected = c_ptr.current("");
-            return .{
-                .model = selected.model,
-                .level = selected.level,
-                .reasons = selected.reasons,
-                .cwd = c_ptr.rootCwd(arena) catch "",
-                .session = c_ptr.id,
-            };
         }
 
         fn setSelection(
@@ -556,11 +530,6 @@ pub const Host = struct {
     fn metadataOf(self: *const Host, arena: Allocator, agent: []const u8) Allocator.Error!tools.Context.Metadata {
         const get = self.core.agent_metadata orelse return .{};
         return try get(self.core.ctx, arena, agent) orelse .{};
-    }
-
-    fn current(self: *const Host) CoreHooks.Current {
-        if (self.core.get_selection) |get| return get(self.core.ctx, @constCast(self).jobArena());
-        return .{ .model = "", .level = models.default_level, .reasons = false };
     }
 
     /// Ends Lua tool and hook registration. Call before the core uses the registry.
@@ -1750,7 +1719,7 @@ pub const Host = struct {
     fn deliverReply(ctx: *anyopaque, reply: dialogs.Reply, ended: Ended) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
         errdefer self.refuseWait(reply.id, "out of memory");
-        const posted = try Posted.create(self, .task, self.abort, ended);
+        const posted = try Posted.create(self, .task, null, ended);
         errdefer posted.destroy();
         const copy = try reply.dupe(posted.work.scratch.allocator());
         posted.run = .{ .delivery = .{ .host = self, .reply = copy } };
@@ -2842,26 +2811,17 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     else
         @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms));
     pushNow(state, now_ms);
-    var current: ?Host.CoreHooks.Current = null;
-    const cwd = run.cwd orelse cwd: {
-        current = host.current();
-        break :cwd if (current.?.cwd.len > 0) current.?.cwd else host.cwd;
-    };
-    setString(state, "cwd", cwd);
-    const session = run.session orelse blk: {
-        if (current == null) current = host.current();
-        break :blk current.?.session;
-    };
-    if (session.len > 0) setString(state, "session", session);
-    const agent_id = run.agent_id orelse session;
+    setString(state, "cwd", run.cwd orelse host.cwd);
+    if (run.session) |session| if (session.len > 0) setString(state, "session", session);
+    pushJobs(state, host, run);
+    c.lua_setfield(state, -2, "jobs");
+    bindContextMethods(state, host, run);
+    const agent_id = run.agent_id orelse return;
     const title = if (host.core.title) |get_title|
         get_title(host.core.ctx, @constCast(host).jobArena(), agent_id)
     else
         "";
     setString(state, "title", title);
-    bindContextMethods(state, host, run, agent_id);
-    pushJobs(state, host, run);
-    c.lua_setfield(state, -2, "jobs");
     if (run.agent) |agent| {
         pushAgent(state, agent, run);
         c.lua_setfield(state, -2, "agent");
@@ -2870,16 +2830,13 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (run.model) |model| {
         setString(state, "model", model);
         if (run.thinking) |level| setString(state, "thinking", level);
-        return;
     }
-    const now = current orelse host.current();
-    if (now.model.len > 0) setString(state, "model", now.model);
-    if (now.reasons) setString(state, "thinking", @tagName(now.level));
 }
 
-fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metadata, agent_id: []const u8) void {
+fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metadata) void {
+    const agent_id = run.agent_id;
     setAgentClosure(state, host, agent_id, ctxSet, "set");
-    setAgentClosure(state, host, if (run.agent != null) (run.agent_id orelse "") else null, ctxHistory, "history");
+    setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxHistory, "history");
     setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxUsage, "usage");
     setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxCompact, "compact");
     setAgentClosure(state, host, agent_id, ctxInterrupt, "interrupt");
@@ -2944,7 +2901,10 @@ fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
 fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    const agent = lua.string(state, c.lua_upvalueindex(2)).?;
+    const agent = lua.string(state, c.lua_upvalueindex(2)) orelse {
+        c.lua_pushboolean(state, 0);
+        return 1;
+    };
     const cause: Core.InterruptCause = switch (c.lua_type(state, 1)) {
         c.LUA_TNIL, c.LUA_TNONE => .{ .stop = null },
         c.LUA_TTABLE => parseInterruptCause(state, host.jobArena()),
@@ -3014,7 +2974,8 @@ fn parseInterruptCause(state: State, arena: Allocator) Core.InterruptCause {
 fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    const agent = lua.string(state, c.lua_upvalueindex(2)).?;
+    const agent = lua.string(state, c.lua_upvalueindex(2));
+    const no_agent = "ctx.set: the context has no agent";
     if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "ctx.set: key must be a string", .{});
     const key = lua.string(state, 1).?;
     if (std.mem.eql(u8, key, "title")) {
@@ -3024,7 +2985,7 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
             else => lua.raise(state, "ctx.set: title must be a string or nil", .{}),
         };
         const set_title = host.core.set_title orelse return 0;
-        set_title(host.core.ctx, agent, text) catch |err| switch (err) {
+        set_title(host.core.ctx, agent orelse lua.raise(state, no_agent, .{}), text) catch |err| switch (err) {
             error.UnknownAgent => return 0,
             error.OutOfMemory => outOfMemory(state),
         };
@@ -3037,7 +2998,7 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
             else => lua.raise(state, "ctx.set: activity must be a string or nil", .{}),
         };
         if (host.core.set_activity) |set_activity| {
-            set_activity(host.core.ctx, agent, text);
+            set_activity(host.core.ctx, agent orelse lua.raise(state, no_agent, .{}), text);
         } else if (host.job()) |work| {
             if (work.running) |running| {
                 if (running.ctx.activity) |activity| activity.set(activity.ctx, text);
@@ -3057,7 +3018,7 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
         lua.raise(state, "ctx.set: unknown key {s}; expected title, activity, model, or thinking", .{key});
     }
     const set_selection = host.core.set_selection orelse lua.raise(state, "ctx.set: no session runs", .{});
-    set_selection(host.core.ctx, agent, model, level) catch |err| {
+    set_selection(host.core.ctx, agent orelse lua.raise(state, no_agent, .{}), model, level) catch |err| {
         const name = model orelse "";
         switch (err) {
             error.UnknownAgent => lua.raise(state, "ctx.set: the agent does not run any more", .{}),
@@ -5813,7 +5774,7 @@ const HookRun = struct {
     call: ?registry.Call = null,
     /// Stops a run hook when the agent of the run stops.
     run_abort: ?*const Latch = null,
-    /// Teardown hooks bypass agent and host abort latches so cleanup finishes
+    /// Teardown hooks bypass abort latches so cleanup finishes
     /// within the hook time budget after an interrupt.
     interruptible: bool = true,
     result: ?*tools.Result = null,
@@ -6103,11 +6064,11 @@ const HookRun = struct {
         if (c.lua_type(state, -1) == c.LUA_TSTRING) self.reason = self.dupe(state, lua.string(state, -1).?);
     }
 
-    /// The latch that stops the hook: the agent's, or else the host's.
+    /// The latch that stops the hook: the call's, or else the run's.
     fn abort(self: *const HookRun) ?*const Latch {
         if (!self.interruptible) return null;
         if (self.call) |call| if (call.abort) |latch| return latch;
-        return self.run_abort orelse self.hook.host.abort;
+        return self.run_abort;
     }
 
     fn run(
@@ -6158,7 +6119,7 @@ fn addPrompt(
 ) anyerror!void {
     const host: *Host = @ptrCast(@alignCast(ctx.?));
     var work: Host.Job = undefined;
-    work.init(host, .hook, host.abort);
+    work.init(host, .hook, null);
     defer work.deinit();
     var read: PromptRead = .{ .arena = arena, .prompt = prompt };
     host.runBody(&work, PromptRead, PromptRead.body, &read) catch |err| {
@@ -7452,7 +7413,6 @@ test "a render function that fails shows as a tool without one, with a notice" {
         \\  renderresult = function() while true do end end,
         \\}
     );
-    t.host.abort = &t.dir.abort;
     const Late = struct {
         fn abort(target: *Latch) void {
             testing.io.sleep(.fromSeconds(5), .awake) catch return;
@@ -8125,7 +8085,6 @@ test "short tool_result hook runs after interrupt while slow hook withholds resu
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    t.host.abort = &t.dir.abort;
     try t.loadClean(
         \\jig.on("tool_result", function(_, event)
         \\  for _ = 1, 9000 do end
@@ -8167,7 +8126,6 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    t.host.abort = &t.dir.abort;
     try t.loadClean(
         \\jig.on("tool_result", function(_, event)
         \\  pcall(function() while true do end end)
@@ -8466,10 +8424,6 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
 
         const Self = @This();
 
-        fn get(_: *anyopaque, _: Allocator) Host.CoreHooks.Current {
-            return .{ .model = "cloud/big", .level = .medium };
-        }
-
         fn set(
             ctx: *anyopaque,
             agent: []const u8,
@@ -8508,7 +8462,6 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
     defer chooser.title_agent.deinit(testing.allocator);
     t.host.core = .{
         .ctx = &chooser,
-        .get_selection = Chooser.get,
         .set_selection = Chooser.set,
         .title = Chooser.getTitle,
         .set_title = Chooser.setTitle,
@@ -8550,7 +8503,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.find(u8, failed.text, "ctx.set: unknown model nope") != null);
 
-    t.made.runEnd(.{ .session = "s1" }, null);
+    t.made.runEnd(.{ .session = "s1", .agent_id = "s1" }, null);
     try testing.expectEqualStrings("s1", chooser.agent.items);
     try testing.expectEqual(.max, chooser.level);
 }
@@ -9844,14 +9797,6 @@ test "callbacks receive context with time, cwd, session and model" {
     try t.init(.{});
     defer t.deinit();
     t.host.cwd = "/start";
-    const Chooser = struct {
-        fn get(_: *anyopaque, _: Allocator) Host.CoreHooks.Current {
-            return .{ .model = "cloud/big", .level = .high, .reasons = true };
-        }
-        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.CoreHooks.SelectionError!void {}
-    };
-    var chooser: u8 = 0;
-    t.host.core = .{ .ctx = &chooser, .get_selection = Chooser.get, .set_selection = Chooser.set };
     try t.loadClean(
         \\seen = {}
         \\local function see(name, ctx)
@@ -9871,7 +9816,7 @@ test "callbacks receive context with time, cwd, session and model" {
         \\}
     );
     // A run has its own model, such as the model of a child agent.
-    const run: tools.Context.Metadata = .{ .session = "s1", .cwd = "/work", .model = "local/small" };
+    const run: tools.Context.Metadata = .{ .session = "s1", .agent_id = "s1", .cwd = "/work", .model = "local/small" };
     t.dir.metadata = run;
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
     _ = t.made.turnStart(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
@@ -9887,7 +9832,7 @@ test "callbacks receive context with time, cwd, session and model" {
         \\for _, name in ipairs({ "run_start", "before_run_end", "run_end" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
         \\end
-        \\assert(seen.renderresult == "/work s1 true cloud/big high", tostring(seen.renderresult))
+        \\assert(seen.renderresult == "/work s1 true nil nil", tostring(seen.renderresult))
     , "=test");
 }
 
@@ -9897,36 +9842,23 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
     defer t.deinit();
     t.host.cwd = t.dir.root;
     const arena = t.dir.arena();
-    const Root = struct {
-        const Self = @This();
-        cwd: []const u8,
-        fn get(ctx: *anyopaque, _: Allocator) Host.CoreHooks.Current {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            return .{ .model = "", .level = .high, .reasons = false, .cwd = self.cwd };
-        }
-        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.CoreHooks.SelectionError!void {}
-    };
-    var root: Root = .{ .cwd = try Io.Dir.path.join(arena, &.{ t.dir.root, "root" }) };
-    t.host.core = .{ .ctx = &root, .get_selection = Root.get, .set_selection = Root.set };
     try t.loadClean(
-        \\for _, name in ipairs({ "agent", "root" }) do
-        \\  assert(jig.fs.mkdir(name))
-        \\  assert(jig.fs.write(name .. "/x", name))
-        \\end
+        \\assert(jig.fs.mkdir("agent"))
+        \\assert(jig.fs.write("agent/x", "agent"))
         \\assert(jig.fs.write("x", "core"))
         \\jig.tool { name = "look", execute = function(ctx)
         \\  local dir = ctx.exec({ "pwd" }).stdout:match("([^/]*)\n$")
         \\  return table.concat({ ctx.fs.read("x"), jig.fs.read("x"), dir }, " ")
         \\end }
         \\jig.action { name = "look", label = "Look", execute = function(ctx)
-        \\  seen = ctx.fs.read("x") .. " " .. ctx.cwd:match("[^/]*$")
+        \\  seen = ctx.fs.read("x")
         \\end }
     );
     t.dir.metadata = .{ .cwd = try Io.Dir.path.join(arena, &.{ t.dir.root, "agent" }) };
     try testing.expectEqualStrings("agent core agent", t.call("look", "{}").text);
     const caller = t.host.caller();
     try callAction(&t, caller.lookup.?(caller.ctx, "look").?, "");
-    try t.loadClean("assert(seen == 'root root', seen)");
+    try t.loadClean("assert(seen == 'core', seen)");
 }
 
 test "ctx.agent is a copy of the agent of the call" {
@@ -9961,7 +9893,7 @@ test "ctx.agent is a copy of the agent of the call" {
         .model = "a/b",
         .thinking = .high,
     };
-    t.dir.metadata = .{ .agent = &agent };
+    t.dir.metadata = .{ .agent = &agent, .agent_id = "s1" };
     try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
     try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
 
@@ -9971,7 +9903,7 @@ test "ctx.agent is a copy of the agent of the call" {
     try testing.expectEqualStrings("s1 nil", t.call("ids", "{}").text);
 
     const scout: agents.Definition = .{ .name = "scout", .description = "Looks.", .without = &.{ "bash", "agent" } };
-    t.dir.metadata = .{ .agent = &scout };
+    t.dir.metadata = .{ .agent = &scout, .agent_id = "s1" };
     try testing.expectEqualStrings("nil bash,agent", t.call("removed", "{}").text);
 }
 
@@ -10075,7 +10007,7 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
     try testing.expect(std.mem.find(u8, notices.lines.items[0].text, "failed in demo.pipe: boom") != null);
 
     // ctx.emit inside a tool forwards the tool's ctx.
-    t.dir.metadata = .{ .session = "s9", .cwd = "/work/sub", .model = "local/fast" };
+    t.dir.metadata = .{ .session = "s9", .agent_id = "s9", .cwd = "/work/sub", .model = "local/fast" };
     try testing.expectEqualStrings("s9:local/fast", t.call("fire", "{}").text);
     try t.host.vm.run(
         \\assert(saw_ctx.cwd == "/work/sub" and saw_ctx.session == "s9" and saw_ctx.model == "local/fast")
@@ -10092,7 +10024,6 @@ test "custom event emit propagates hook timeouts instead of swallowing them" {
     defer t.host.sink = null;
 
     var abort: Latch = .{};
-    t.host.abort = &abort;
 
     try t.loadClean(
         \\ran_after = false
@@ -10999,8 +10930,6 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
     var fake: FakeDialoger = .{};
     defer fake.deinit();
     t.host.core = fake.coreHooks();
-    var root: Latch = .{};
-    t.host.abort = &root;
     try t.loadClean(
         \\jig.tool { name = "act", execute = function() return "acted" end }
         \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
@@ -11018,14 +10947,12 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
             try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
         }
         try testing.expectEqual(opened, fake.openedCount());
-        root.set(testing.io);
         if (stops) t.dir.abort.set(testing.io) else deliver(&t, .{
             .id = @intCast(opened),
             .answer = pickOption(0),
         });
         waiting.await(testing.io);
         try testing.expectEqualStrings(if (stops) "interrupted by the user" else "acted", answer.text);
-        root.reset();
     }
     try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
     t.dir.abort.reset();
@@ -11084,8 +11011,6 @@ test "a run hook stops when the agent of its run stops" {
     try t.init(.{});
     defer t.deinit();
     t.host.cwd = t.dir.root;
-    var root: Latch = .{};
-    t.host.abort = &root;
     try t.loadClean(
         \\jig.on("run_start", function()
         \\  assert(jig.fs.write('started', '')); while true do end
@@ -11128,7 +11053,6 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
     var fake: FakeDialoger = .{};
     defer fake.deinit();
     t.host.core = fake.coreHooks();
-    t.host.abort = &t.dir.abort;
     try t.loadClean(
         \\ran = false
         \\jig.tool { name = "act", execute = function() ran = true end }
@@ -11177,16 +11101,15 @@ test "a canceled wait for a dialog's answer stays canceled" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    t.host.abort = &t.dir.abort;
     var answered: Io.Event = .unset;
     try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
     const Waiter = struct {
-        fn run(host: *Host, answer: *Io.Event) error{Canceled}!void {
-            _ = host.awaitDialog(testing.allocator, 7, answer, host.abort);
+        fn run(host: *Host, answer: *Io.Event, abort: *const Latch) error{Canceled}!void {
+            _ = host.awaitDialog(testing.allocator, 7, answer, abort);
             try testing.io.sleep(.fromSeconds(10), .awake);
         }
     };
-    var waiting = try testing.io.concurrent(Waiter.run, .{ t.host, &answered });
+    var waiting = try testing.io.concurrent(Waiter.run, .{ t.host, &answered, &t.dir.abort });
     try testing.expectError(error.Canceled, waiting.cancel(testing.io));
     try testing.expectEqual(0, t.host.waits.count());
 }
@@ -11434,7 +11357,6 @@ test "Lua tool and hook participate in an agent run" {
     });
     defer core.deinit();
     t.host.sink = core.notifier();
-    t.host.abort = &core.root.abort;
     try core.start();
     const link = try core.connect(log.deliveries(), null);
     defer link.close();
@@ -11932,7 +11854,6 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
     kinds.spawner = core.spawner();
 
     t.host.sink = core.notifier();
-    t.host.abort = &core.root.abort;
     t.host.core = .from(core);
     try core.start();
     const link = try core.connect(log.deliveries(), null);
@@ -12045,7 +11966,6 @@ test "turn_start event.events appends ephemeral events to one request without en
     });
     defer core.deinit();
     t.host.sink = core.notifier();
-    t.host.abort = &core.root.abort;
     t.host.core = .from(core);
     try core.start();
     const link = try core.connect(log.deliveries(), null);
@@ -12202,7 +12122,6 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         });
         defer core.deinit();
         t.host.sink = core.notifier();
-        t.host.abort = &core.root.abort;
         t.host.core = .from(core);
         try core.start();
         const link = try core.connect(log.deliveries(), null);
@@ -12286,7 +12205,6 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         });
         defer core.deinit();
         t.host.sink = core.notifier();
-        t.host.abort = &core.root.abort;
         t.host.core = .from(core);
         try core.start();
         const link = try core.connect(log.deliveries(), null);
@@ -12372,7 +12290,6 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         defer core.deinit();
         kinds.spawner = core.spawner();
         t.host.sink = core.notifier();
-        t.host.abort = &core.root.abort;
         t.host.core = .from(core);
         try core.start();
         const link = try core.connect(log.deliveries(), null);
@@ -12448,7 +12365,6 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             });
             defer core.deinit();
             t.host.sink = core.notifier();
-            t.host.abort = &core.root.abort;
             t.host.core = .from(core);
             try core.start();
             const link = try core.connect(log.deliveries(), null);
@@ -12647,7 +12563,6 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
     });
     defer core.deinit();
     t.host.sink = core.notifier();
-    t.host.abort = &core.root.abort;
     t.host.core = .from(core);
     try core.start();
     const link = try core.connect(log.deliveries(), null);
@@ -13175,11 +13090,9 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
     defer {
         core.on_agent_end = null;
         t.host.sink = null;
-        t.host.abort = null;
         t.host.core = .{};
     }
     t.host.sink = core.notifier();
-    t.host.abort = &core.root.abort;
     t.host.core = .from(core);
     core.on_agent_end = t.host.agentEndCallback();
     try core.start();
@@ -13211,7 +13124,7 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
     try testing.expect(std.mem.find(u8, last_msg, "keep widget names") != null);
 }
 
-test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prompt, and skips small or child runs" {
+test "examples/hooks/idle-compact.lua compacts each agent after idle delay, cancels on prompt, skips small runs" {
     // 1) Large idle context compacts after default delay (1800s); a prompt before delay cancels it.
     {
         var t: TestHost = undefined;
@@ -13260,11 +13173,9 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
         defer {
             core.on_agent_end = null;
             t.host.sink = null;
-            t.host.abort = null;
             t.host.core = .{};
         }
         t.host.sink = core.notifier();
-        t.host.abort = &core.root.abort;
         t.host.core = .from(core);
         core.on_agent_end = t.host.agentEndCallback();
         try core.start();
@@ -13325,6 +13236,9 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
 
         const FakeCore = struct {
             compacts: usize = 0,
+            compacted: [16]u8 = undefined,
+            compacted_len: usize = 0,
+            done: Io.Event = .unset,
             tokens: u64 = 200,
             def: agents.Definition = .{ .name = "default", .description = "root" },
 
@@ -13351,9 +13265,12 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
                 };
             }
 
-            fn compact(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+            fn compact(ctx: *anyopaque, agent: []const u8, _: []const u8) bool {
                 const self: *Self = @ptrCast(@alignCast(ctx));
                 self.compacts += 1;
+                self.compacted_len = @min(agent.len, self.compacted.len);
+                @memcpy(self.compacted[0..self.compacted_len], agent[0..self.compacted_len]);
+                self.done.set(testing.io);
                 return true;
             }
         };
@@ -13370,7 +13287,7 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
 
         // Small root context (200 / 1000 < 0.5): no compaction.
         made.runEnd(.{ .session = "root", .cwd = "/work", .agent = &fake.def, .agent_id = "root" }, t.host.sink);
-        // Large context on a child agent (parent != nil): ignored.
+        // A large context on a child agent compacts that agent.
         fake.tokens = 900;
         made.runEnd(.{
             .session = "root",
@@ -13383,7 +13300,18 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
         timer_clock.store(1_000_000_000 + 3600 * std.time.ns_per_s, .release);
         t.host.lua_actor.wake();
         try t.loadClean("return true");
-        try testing.expectEqual(@as(usize, 0), fake.compacts);
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+        const deadline = timeout.toDeadline(testing.io);
+        while (!fake.done.isSet()) {
+            fake.done.waitTimeout(testing.io, deadline) catch |err| switch (err) {
+                error.Timeout => if (deadline.toDurationFromNow(testing.io)) |left| {
+                    if (left.raw.nanoseconds <= 0) return error.Timeout;
+                },
+                error.Canceled => unreachable,
+            };
+        }
+        try testing.expectEqual(@as(usize, 1), fake.compacts);
+        try testing.expectEqualStrings("root/1", fake.compacted[0..fake.compacted_len]);
     }
 }
 

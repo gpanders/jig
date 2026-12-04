@@ -2162,7 +2162,6 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         core.on_agent_end = null;
         host.stopTimers();
         host.sink = null;
-        host.abort = null;
         host.core = .{};
         host.jobs = null;
     };
@@ -2172,7 +2171,6 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     };
     if (options.host) |host| {
         host.sink = core.notifier();
-        host.abort = &core.root.abort;
         host.core = .from(core);
         host.jobs = &jobs;
         core.on_agent_end = host.agentEndCallback();
