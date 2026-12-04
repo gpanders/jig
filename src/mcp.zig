@@ -703,6 +703,8 @@ const Connection = struct {
     /// Guarded by `session_lock`; allocated on `owner.gpa`.
     session_lock: Io.Mutex = .init,
     session: ?[]const u8 = null,
+    /// Held while a new session starts after the server lost the old one.
+    renew_lock: Io.Mutex = .init,
     /// Guarded by `token_lock`; backed by its own arena.
     token_lock: Io.Mutex = .init,
     token: ?StoredToken = null,
@@ -1235,7 +1237,7 @@ const Connection = struct {
         const message: ?std.json.Value = if (self.stdio) |*st|
             try st.request(arena, id, body, abort, diagnostics)
         else
-            self.sendWithAuthRetry(
+            self.sendHttp(
                 arena,
                 body,
                 id,
@@ -1267,6 +1269,67 @@ const Connection = struct {
             return failHttp(diagnostics, "{s}: the response has no result", .{method});
         if (result != .object) return failHttp(diagnostics, "{s}: the result is not an object", .{method});
         return result;
+    }
+
+    /// Sends `body`. When the server has lost the session, starts a new one
+    /// and sends `body` once more.
+    fn sendHttp(
+        self: *Connection,
+        arena: Allocator,
+        body: []const u8,
+        id: u64,
+        abort: ?*Latch,
+        diagnostics: *Diagnostics,
+        mid_session: bool,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !?std.json.Value {
+        return self.sendWithAuthRetry(
+            arena,
+            body,
+            id,
+            abort,
+            diagnostics,
+            mid_session,
+            challenge_arena,
+            challenge_out,
+        ) catch |err| switch (err) {
+            error.SessionExpired => {
+                if (!mid_session) return error.Http;
+                try self.renewSession(arena, abort, diagnostics);
+                return self.sendWithAuthRetry(
+                    arena,
+                    body,
+                    id,
+                    abort,
+                    diagnostics,
+                    mid_session,
+                    challenge_arena,
+                    challenge_out,
+                ) catch |retry_err| switch (retry_err) {
+                    error.SessionExpired => error.Http,
+                    else => retry_err,
+                };
+            },
+            else => err,
+        };
+    }
+
+    /// Starts a new session unless a concurrent request already did.
+    fn renewSession(
+        self: *Connection,
+        arena: Allocator,
+        abort: ?*Latch,
+        diagnostics: *Diagnostics,
+    ) error{ OutOfMemory, Http, Canceled, Aborted }!void {
+        self.renew_lock.lockUncancelable(self.owner.io);
+        defer self.renew_lock.unlock(self.owner.io);
+        if (try self.currentSession(arena) != null) return;
+        var ignored: ?oauth.Challenge = null;
+        _ = self.initializeSession(arena, abort, diagnostics, arena, &ignored) catch |err| return switch (err) {
+            error.OutOfMemory, error.Canceled, error.Aborted => |e| e,
+            else => error.Http,
+        };
     }
 
     fn sendWithAuthRetry(
@@ -1403,7 +1466,7 @@ const Connection = struct {
         };
     }
 
-    const PostError = error{ OutOfMemory, Http, Unauthorized, Canceled };
+    const PostError = error{ OutOfMemory, Http, Unauthorized, SessionExpired, Canceled };
 
     const RefreshOutcome = enum { refreshed, reauth, transient, canceled };
 
@@ -1623,6 +1686,16 @@ const Connection = struct {
         return try arena.dupe(u8, session);
     }
 
+    /// Forgets the session if it is still `sent`.
+    fn dropSession(self: *Connection, sent: []const u8) void {
+        self.session_lock.lockUncancelable(self.owner.io);
+        defer self.session_lock.unlock(self.owner.io);
+        const existing = self.session orelse return;
+        if (!std.mem.eql(u8, existing, sent)) return;
+        self.owner.gpa.free(existing);
+        self.session = null;
+    }
+
     fn updateSession(self: *Connection, value: []const u8) Allocator.Error!void {
         self.session_lock.lockUncancelable(self.owner.io);
         defer self.session_lock.unlock(self.owner.io);
@@ -1645,7 +1718,8 @@ const Connection = struct {
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(arena, .{ .name = "accept", .value = "application/json, text/event-stream" });
         try headers.append(arena, .{ .name = "mcp-protocol-version", .value = self.version });
-        if (try self.currentSession(arena)) |session| {
+        const sent_session = try self.currentSession(arena);
+        if (sent_session) |session| {
             try headers.append(arena, .{ .name = "mcp-session-id", .value = session });
         }
         if (bearer) |auth_val| {
@@ -1710,6 +1784,10 @@ const Connection = struct {
                 @backingInt(status),
                 std.mem.trim(u8, text, &std.ascii.whitespace),
             });
+            if (status == .not_found) if (sent_session) |sent| {
+                self.dropSession(sent);
+                return error.SessionExpired;
+            };
             return error.Http;
         }
         const wanted = id orelse {
@@ -1864,6 +1942,12 @@ const FakeServer = struct {
     url_len: usize = 0,
     repeat_cursor: bool = false,
     rotate_session: bool = false,
+    /// Guarded by `lock`. The session `initialize` gives out.
+    live_session: u32 = 1,
+    /// Guarded by `lock`. Answer 404 to a request with any other session.
+    check_session: bool = false,
+    /// Guarded by `lock`. Answer 404 to every `tools/call`.
+    lose_calls: bool = false,
     session_seq: std.atomic.Value(u32) = .init(1),
     required_token: ?[]const u8 = null,
     reject_refresh: bool = false,
@@ -1988,6 +2072,19 @@ const FakeServer = struct {
                 defer self.lock.unlock(testing.io);
                 try self.seen.print(testing.allocator, "{s} {s} {s}\n", .{ method, session, team });
             }
+            const live = blk: {
+                self.lock.lockUncancelable(testing.io);
+                defer self.lock.unlock(testing.io);
+                const live = try arena.print("s-{d}", .{self.live_session});
+                const stale = self.check_session and !std.mem.eql(u8, session, "-") and
+                    !std.mem.eql(u8, session, live);
+                const lost = self.lose_calls and std.mem.eql(u8, method, "tools/call");
+                break :blk if (stale or lost) null else live;
+            };
+            if (live == null) {
+                try request.respond("Session not found", .{ .status = .not_found });
+                continue;
+            }
             const id = if (message.object.get("id")) |found| found.integer else {
                 try request.respond("", .{ .status = .accepted });
                 continue;
@@ -2005,7 +2102,7 @@ const FakeServer = struct {
                 );
                 try request.respond(init_body, .{ .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
-                    .{ .name = "mcp-session-id", .value = "s-1" },
+                    .{ .name = "mcp-session-id", .value = live.? },
                 } });
             } else if (std.mem.eql(u8, method, "tools/list")) {
                 const page = if (self.repeat_cursor)
@@ -2141,6 +2238,14 @@ const FakeServer = struct {
         if (text.len > buffer.len) return error.NoSpaceLeft;
         @memcpy(buffer[0..text.len], text);
         return buffer[0..text.len];
+    }
+
+    /// Forget the live session so requests that carry it get 404.
+    fn expireSession(self: *FakeServer) void {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        self.live_session += 1;
+        self.check_session = true;
     }
 
     fn requests(self: *FakeServer) []const u8 {
@@ -2535,6 +2640,60 @@ test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
     defer group.cancel(testing.io);
     for (0..6) |_| group.concurrent(testing.io, Runner.run, .{tool}) catch Runner.run(tool);
     try group.await(testing.io);
+}
+
+test "MCP starts a new session and retries once when the server answers 404 for the session" {
+    var fake: FakeServer = undefined;
+    try fake.start();
+    defer fake.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
+        &env,
+        .{},
+    );
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool = (try servers.dynamic().list(servers, arena))[0];
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const listed_len = fake.requests().len;
+
+    fake.expireSession();
+    const renewed = tool.execute(tool, ctx, arena, "{\"q\":\"cats\"}");
+    try testing.expect(!renewed.is_error);
+    try testing.expectEqualStrings("found cats\n[image left out]", renewed.text);
+    try testing.expectEqualStrings(
+        \\tools/call s-1 -
+        \\initialize - -
+        \\notifications/initialized s-2 -
+        \\tools/call s-2 -
+        \\
+    , fake.requests()[listed_len..]);
+
+    const renewed_len = fake.requests().len;
+    {
+        fake.lock.lockUncancelable(testing.io);
+        defer fake.lock.unlock(testing.io);
+        fake.lose_calls = true;
+    }
+    const lost = tool.execute(tool, ctx, arena, "{\"q\":\"dogs\"}");
+    try testing.expect(lost.is_error);
+    try testing.expect(std.mem.find(u8, lost.text, "HTTP 404") != null);
+    try testing.expectEqualStrings(
+        \\tools/call s-2 -
+        \\initialize - -
+        \\notifications/initialized s-2 -
+        \\tools/call s-2 -
+        \\
+    , fake.requests()[renewed_len..]);
 }
 
 fn extractQueryParam(arena: Allocator, url: []const u8, key: []const u8) ![]const u8 {

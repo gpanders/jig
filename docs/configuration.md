@@ -253,7 +253,7 @@ If a stdio server exits during a session, Jig shows any buffered standard error 
 
 ### Startup and hooks
 
-Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
+Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
 
 ## Compaction
 
