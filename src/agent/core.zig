@@ -3665,11 +3665,11 @@ test "a live UI receives a resync when a single oversized message overflows its 
     options.journal = journal;
     options.outbox_bytes = 256;
     var gate: std.Io.Event = .unset;
-    defer gate.set(testing.io);
     const huge: [512]u8 = @splat('z');
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .gate = &gate, .text = &.{&huge} }}, options);
     defer harness.deinit();
+    defer gate.set(testing.io);
 
     // Pause the scripted reply until the live UI's outbox has drained prompt_start and parked.
     try harness.send(try harness.rootPrompt("go"));
