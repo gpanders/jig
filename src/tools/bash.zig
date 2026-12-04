@@ -675,11 +675,11 @@ const DetachedProcess = struct {
             .lines = std.mem.countScalar(u8, seen, '\n'),
             .total = @max(total, seen.len),
         };
-        if (file) |given| {
-            state.file = given;
-            state.file.?.name = try gpa.dupe(u8, given.name);
-        }
-        errdefer if (state.file) |given| gpa.free(given.name);
+        if (file) |given| state.file = try given.dupe(gpa);
+        errdefer if (state.file) |owned| {
+            owned.spill.deinit(gpa);
+            gpa.free(owned.name);
+        };
         if (state.file != null and state.file.?.file == null) {
             try state.prefix.appendSlice(gpa, seen);
         }
@@ -823,10 +823,7 @@ const DetachedProcess = struct {
 
     fn deinit(gpa: std.mem.Allocator, io: std.Io, raw: *anyopaque) void {
         const self: *DetachedProcess = @ptrCast(@alignCast(raw));
-        if (self.file) |*file| {
-            file.close(io);
-            gpa.free(file.name);
-        }
+        if (self.file) |*file| file.deinit(gpa, io);
         self.prefix.deinit(gpa);
         gpa.destroy(self);
     }
@@ -2263,6 +2260,51 @@ test "a command in the background keeps all of its long output in a file" {
     const tail_read = dir.call("job", .{ .action = "output", .id = 2 });
     const tail_shown = tail_read.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, tail_shown, "first 1000 bytes: ") != null);
+}
+
+test "background bash handoff spills output after CallState.arena is freed" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+
+    var spill_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    const spill_dir = spill_arena.allocator();
+    const spill_path = try dir.path("session/output");
+    var abort: Latch = .{};
+    const args_json = try std.json.Stringify.valueAlloc(
+        spill_dir,
+        .{ .command = "seq 1 15000", .background = true, .cwd = dir.root },
+        .{},
+    );
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .environ = .empty,
+        .abort = &abort,
+        .jobs = &jobs,
+        .call_id = try spill_dir.dupe(u8, "call/handoff"),
+        .call_summary = try spill_dir.dupe(u8, "seq 1 15000"),
+        .spill = .{
+            .dir = dir.tmp.dir,
+            .sub_path = try spill_dir.dupe(u8, "session/output"),
+            .path = try spill_dir.dupe(u8, spill_path),
+            .max_bytes = 1000,
+        },
+    };
+    const bash_tool = dir.registry.find("bash").?;
+    const job_id = try jobs.startCall(ctx, bash_tool, args_json);
+    // Free all caller-owned buffers immediately; CallState.arena also frees on handoff.
+    spill_arena.deinit();
+
+    for (0..500) |_| {
+        if (jobs.running() == 0) break;
+        sleepMs(10);
+    }
+    const out = dir.call("job", .{ .action = "output", .id = job_id });
+    const shown = out.body[0].bundle.segments().?.text;
+    try testing.expect(std.mem.find(u8, shown, "first 1000 bytes: ") != null);
 }
 
 test "a job reads again the start of a character that the output before it ends with" {

@@ -59,6 +59,33 @@ pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, tot
     self.bytes += kept.len;
 }
 
+/// Deep-copies owned slices into `allocator` so the file outlives the arena
+/// that created it.
+pub fn dupe(self: OutputFile, allocator: std.mem.Allocator) std.mem.Allocator.Error!OutputFile {
+    const spill = try self.spill.dupe(allocator);
+    errdefer spill.deinit(allocator);
+    const name = try allocator.dupe(u8, self.name);
+    errdefer allocator.free(name);
+    var out: OutputFile = undefined;
+    inline for (comptime std.meta.tags(std.meta.FieldEnum(OutputFile))) |tag| {
+        const field_name = @tagName(tag);
+        @field(out, field_name) = switch (tag) {
+            .spill => spill,
+            .name => name,
+            .suffix, .file, .bytes, .failure => @field(self, field_name),
+        };
+    }
+    return out;
+}
+
+/// Closes any open file handle and frees slices cloned by `dupe`.
+pub fn deinit(self: *OutputFile, allocator: std.mem.Allocator, io: std.Io) void {
+    self.close(io);
+    self.spill.deinit(allocator);
+    allocator.free(self.name);
+    self.* = undefined;
+}
+
 pub fn close(self: *OutputFile, io: std.Io) void {
     if (self.file) |file| file.close(io);
     self.file = null;

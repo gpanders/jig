@@ -152,17 +152,28 @@ pub const Context = struct {
         /// The most bytes that a file keeps.
         max_bytes: u64 = max_spill_bytes,
 
-        /// Deep-copies path slices into `arena`.
-        pub fn dupe(self: Spill, arena: Allocator) Allocator.Error!Spill {
+        /// Deep-copies path slices into `allocator`.
+        pub fn dupe(self: Spill, allocator: Allocator) Allocator.Error!Spill {
+            const sub_path = try allocator.dupe(u8, self.sub_path);
+            errdefer allocator.free(sub_path);
+            const path = try allocator.dupe(u8, self.path);
+            errdefer allocator.free(path);
             var out: Spill = undefined;
             inline for (comptime std.meta.tags(std.meta.FieldEnum(Spill))) |tag| {
                 const name = @tagName(tag);
                 @field(out, name) = switch (tag) {
                     .dir, .max_bytes => @field(self, name),
-                    .sub_path, .path => try arena.dupe(u8, @field(self, name)),
+                    .sub_path => sub_path,
+                    .path => path,
                 };
             }
             return out;
+        }
+
+        /// Frees path slices previously cloned by `dupe` with `allocator`.
+        pub fn deinit(self: Spill, allocator: Allocator) void {
+            allocator.free(self.sub_path);
+            allocator.free(self.path);
         }
     };
 

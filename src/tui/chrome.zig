@@ -40,7 +40,11 @@ pub fn expandSegment(arena: Allocator, segment: tui_options.Segment, status: Sta
             style.role = content.Role.parse(resolved) orelse .normal;
         }
         if (item.spinner_ms != null) {
-            try spans.append(arena, .{ .text = item.span.text, .style = style, .spinner_ms = item.spinner_ms });
+            try spans.append(arena, .{
+                .text = try arena.dupe(u8, item.span.text),
+                .style = style,
+                .spinner_ms = item.spinner_ms,
+            });
         } else {
             try expandText(arena, item.span.text, style, status, &spans);
         }
@@ -262,7 +266,12 @@ fn appendSpans(
             try literal.appendSlice(arena, span.text);
         } else {
             try flushLiteral(arena, literal, base_style, spans);
-            try spans.append(arena, span);
+            try spans.append(arena, .{
+                .text = try arena.dupe(u8, span.text),
+                .style = span.style,
+                .resolved = span.resolved,
+                .spinner_ms = span.spinner_ms,
+            });
         }
     }
 }

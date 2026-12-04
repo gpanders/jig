@@ -2211,10 +2211,20 @@ pub const Tui = struct {
         }
     }
 
+    fn resetChrome(self: *Tui) void {
+        self.view.footer_rows = &.{};
+        self.view.borders = .{ &.{}, &.{} };
+        self.view.job_rows = &.{};
+        self.view.retry_text = null;
+        self.view.key_hints = &.{};
+        self.view.key_hints_prefix = "";
+        _ = self.chrome_arena.reset(.retain_capacity);
+    }
+
     /// Expands the configured or default footer and editor border templates
     /// against the current session status.
     fn showChrome(self: *Tui) !void {
-        _ = self.chrome_arena.reset(.retain_capacity);
+        self.resetChrome();
         const arena = self.chrome_arena.allocator();
         var changes_at: ?i64 = null;
         var status = try self.sessionStatus(arena);
@@ -2391,12 +2401,12 @@ pub const Tui = struct {
                     return spec.name();
                 }
             }
-            return name;
+            return try arena.dupe(u8, name);
         }
         const message = self.available orelse return null;
         for (message.actions) |action| {
             if (std.mem.eql(u8, action.name, action_name)) {
-                return if (action.label.len > 0) action.label else action.name;
+                return try arena.dupe(u8, if (action.label.len > 0) action.label else action.name);
             }
         }
         return null;
@@ -2828,6 +2838,7 @@ pub const Tui = struct {
         for (self.jobs.items) |job| job.deinit(self.gpa);
         self.jobs.clearRetainingCapacity();
         self.jobs_selected = 0;
+        self.view.job_rows = &.{};
     }
 
     fn runningJobsCount(self: *const Tui) usize {
@@ -3011,7 +3022,7 @@ pub const Tui = struct {
         else
             .{ theme.tool_done, theme.tool_done_name };
         try left.append(arena, .{
-            .text = job.tool,
+            .text = try arena.dupe(u8, job.tool),
             .resolved = name_style,
         });
         const first_line = std.mem.sliceTo(job.summary, '\n');
@@ -8404,6 +8415,25 @@ test "background jobs strip debounces reveal, caps rows, hides ended jobs, and h
 
     // Setting jobs.max_rows = 0 disables the automatic strip.
     try harness.setOptions("{\"jobs\": {\"max_rows\": 0}}");
+    try testing.expectEqual(@as(usize, 0), tui.view.job_rows.len);
+}
+
+test "core_ended clears job_rows so redrawing before reattach does not read freed job memory" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(80, 24);
+    defer screen.deinit();
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms - 500) });
+    try testing.expectEqual(@as(usize, 1), tui.view.job_rows.len);
+
+    const alive = try tui.handle(.{ .core_ended = try testing.allocator.dupe(u8, "boom") });
+    try testing.expect(!alive);
+    try tui.draw(screen.win);
     try testing.expectEqual(@as(usize, 0), tui.view.job_rows.len);
 }
 
