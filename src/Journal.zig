@@ -1625,7 +1625,13 @@ pub fn createAgent(
     const file = try dir.createFile(
         io,
         path.items,
-        .{ .exclusive = true, .read = true, .permissions = private_file },
+        .{
+            .exclusive = true,
+            .read = true,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = private_file,
+        },
     );
     errdefer {
         file.close(io);
@@ -2463,7 +2469,17 @@ test "the file of a child agent goes below its session, named after its id" {
         .{ .parent = test_id, .agent = "researcher", .title = "find x", .depth = 1 },
     );
     _ = try journal.user("find x", 0);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(
+        error.WouldBlock,
+        Journal.readAgentParent(arena_state.allocator(), io, tmp.dir, test_id, 12),
+    );
     journal.close();
+    try testing.expectEqualStrings(
+        test_id,
+        (try Journal.readAgentParent(arena_state.allocator(), io, tmp.dir, test_id, 12)).?,
+    );
 
     const text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/12.jsonl", testing.allocator, .limited(4096));
     defer testing.allocator.free(text);
