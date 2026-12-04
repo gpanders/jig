@@ -27,4 +27,4 @@ steps:
 runs_on: standard-3
 treadle:
   cloudflare:
-    timeout: 20m
+    timeout: 15m
