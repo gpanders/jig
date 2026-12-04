@@ -48,6 +48,10 @@ pub const ToolResult = struct {
     full: bool = false,
     /// The end of the output of the running call, from the start of a line.
     output: std.ArrayList(u8) = .empty,
+    /// Live one-line progress text reported while running (foreground or background).
+    progress: []const u8 = "",
+    /// Styled spans from `render_progress`, or empty for default rendering.
+    progress_display: ui_content.Block = .{},
     /// True while a background job started by this call is still running.
     job_running: bool = false,
     /// Terminal status of the background job started by this call, once ended.
@@ -282,6 +286,14 @@ pub const Transcript = struct {
                 if (tool.state != .running) return;
                 self.appendToolOutput(tool, output.text);
             },
+            .tool_progress => |prog| {
+                defer event.deinit(self.gpa);
+                self.items.lockPointers();
+                defer self.items.unlockPointers();
+                const tool = self.findToolResult(prog.call_id) orelse return;
+                if (tool.state != .running and !tool.job_running) return;
+                self.setToolProgress(tool, prog.text, prog.display);
+            },
             .tool_result => |result| {
                 {
                     self.items.lockPointers();
@@ -289,7 +301,10 @@ pub const Transcript = struct {
                     const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
                     freeActions(self.gpa, tool.actions);
                     tool.actions = &.{};
-                    if (!tool.job_running) tool.output.clearAndFree(self.gpa);
+                    if (!tool.job_running) {
+                        tool.output.clearAndFree(self.gpa);
+                        self.clearToolProgress(tool);
+                    }
                     tool.revision +%= 1;
                     tool.scroll = 0;
                     self.gpa.free(result.call_id);
@@ -788,6 +803,39 @@ pub const Transcript = struct {
         if (rendered) self.drainSyntaxNotice();
     }
 
+    fn setToolProgress(self: *Transcript, tool: *ToolResult, text: []const u8, display: ui_content.Block) void {
+        const next_text = if (text.len > 0) self.gpa.dupe(u8, text) catch return else "";
+        const next_display = if (display.text.len > 0) display.dupe(self.gpa) catch {
+            if (next_text.len > 0) self.gpa.free(next_text);
+            return;
+        } else ui_content.Block{};
+        if (tool.progress.len > 0) self.gpa.free(tool.progress);
+        tool.progress_display.deinit(self.gpa);
+        tool.progress = next_text;
+        tool.progress_display = next_display;
+        tool.revision +%= 1;
+    }
+
+    fn clearToolProgress(self: *Transcript, tool: *ToolResult) void {
+        if (tool.progress.len > 0) {
+            self.gpa.free(tool.progress);
+            tool.progress = "";
+        }
+        tool.progress_display.deinit(self.gpa);
+        tool.progress_display = .{};
+    }
+
+    /// Updates live progress on a running background job's call row.
+    pub fn setJobProgress(self: *Transcript, call_id: []const u8, text: []const u8, display: ui_content.Block) void {
+        if (call_id.len == 0) return;
+        self.items.lockPointers();
+        defer self.items.unlockPointers();
+        const tool = self.findToolResult(call_id) orelse return;
+        if (!tool.job_running) return;
+        self.setToolProgress(tool, text, display);
+        self.generation +%= 1;
+    }
+
     /// Appends live output from a running background job to its call row.
     pub fn appendJobOutput(self: *Transcript, call_id: []const u8, text: []const u8) void {
         if (call_id.len == 0 or text.len == 0) return;
@@ -821,6 +869,7 @@ pub const Transcript = struct {
                 self.setJobPlain(tool, tool.output.items);
             }
             tool.output.clearAndFree(self.gpa);
+            self.clearToolProgress(tool);
             tool.revision +%= 1;
             self.generation +%= 1;
             break :blk result.len > 0;
@@ -963,6 +1012,8 @@ pub const Transcript = struct {
                     ui_content.deinitBody(gpa, tool.source);
                     tool.summary.deinit(gpa);
                     tool.expanded.deinit(gpa);
+                    if (tool.progress.len > 0) gpa.free(tool.progress);
+                    tool.progress_display.deinit(gpa);
                     if (tool.tokens.len > 0) gpa.free(tool.tokens);
                     gpa.free(tool.pictures);
                     gpa.free(tool.output.allocatedSlice());

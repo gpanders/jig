@@ -479,7 +479,14 @@ test "every message is one line and reads back as the same message" {
             .call = "c1",
             .tool = "bash",
             .summary = "zig build test",
+            .progress = "compiling 3/10",
+            .display = .{ .text = "zig build test · compiling 3/10" },
             .started_ms = 1_700_000_000_000,
+        } },
+        .{ .tool_progress = .{
+            .call_id = "c1",
+            .text = "compiling 4/10",
+            .display = .{ .text = "compiling 4/10" },
         } },
         .{ .job_output = .{ .id = "s/1", .call = "c1", .text = "building...\n" } },
         .{ .job_end = .{

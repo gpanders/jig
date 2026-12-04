@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Block from "../Block.svelte";
   import type { Job } from "../protocol.ts";
   import { request } from "../rpc.ts";
   import { app } from "../state.svelte.ts";
@@ -31,7 +32,13 @@
       <span class="muted">agent {short(job.agent)} ·</span>
     {/if}
     <span class="bold">{job.tool}</span>
-    <span class="summary">{line !== job.tool ? line : ""}</span>
+    <span class="summary">
+      {#if job.display.text}
+        <Block block={job.display} />
+      {:else}
+        {line !== job.tool ? line : ""}{#if job.progress}{line !== job.tool && line ? " · " : ""}{job.progress}{/if}
+      {/if}
+    </span>
     <span class="elapsed">{formatElapsed(clock.now - job.started_ms)}</span>
     {#if openable(job.call, clock.now)}
       <button onclick={() => transcript.showTool(job.call)}>Open</button>

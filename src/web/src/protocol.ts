@@ -63,7 +63,7 @@ export type StatusReason = "permission" | "question" | "auth";
 
 export interface StatusRetry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
 
-export interface Job { id: string; agent: string; call: string; tool: string; summary: string; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
+export interface Job { id: string; agent: string; call: string; tool: string; summary: string; progress: string; display: Block; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
 
 export type JobStatus = "completed" | "failed" | "stopped" | "exited" | "signal";
 
@@ -119,6 +119,7 @@ export interface Notifications {
   tool_call: { id: string; parent: string | null; name: string; summary: Block; body: Array<Part> };
   tool_start: { call_id: string; started_ms: number; actions: Array<Available> };
   tool_output: { call_id: string; text: string };
+  tool_progress: { call_id: string; text: string; display: Block };
   tool_result: { call_id: string; is_error: boolean; summary: Block; body: Array<Part>; time: number; elapsed_ms: number | null };
   notice: Notice;
   compaction: Compaction;

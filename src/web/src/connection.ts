@@ -43,6 +43,13 @@ function clearJobs() {
 }
 
 function handle(message: Notification) {
+  if (message.method === "tool_progress") {
+    for (const job of app.jobs.values()) {
+      if (!job.status && job.call === message.params.call_id) {
+        app.jobs.set(job.id, { ...job, progress: message.params.text, display: message.params.display });
+      }
+    }
+  }
   if (transcript.accepts(message)) {
     if (message.method === "replay_start" && !message.params.prepend) app.queued = [];
     transcript.handle(message);
@@ -108,7 +115,7 @@ function handle(message: Notification) {
     case "job_end": {
       const job = app.jobs.get(message.params.id);
       if (!job) break;
-      app.jobs.set(job.id, { ...job, ...message.params });
+      app.jobs.set(job.id, { ...job, ...message.params, progress: "", display: { text: "", runs: [] } });
       break;
     }
     case "job_remove": app.jobs.delete(message.params); break;

@@ -108,9 +108,12 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Concurrent branches: `local results, errors = jig.parallel(f1, f2, ...)` (non-lockstep, " ++
             "nestable, max 16).\n" ++
             "Catalog: `jig.catalog.search`, `describe`, `list`. " ++
-            "JSON: `jig.json.encode`, `decode`, `array`, `null`.\n" ++
+            "JSON: `jig.json.encode`, `decode`, `array`, `null`. " ++
+            "Progress: `jig.progress(text?)`.\n" ++
             "Limits: {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
+            "---@param text string?\n" ++
+            "function jig.progress(text) end\n" ++
             "---@param ... fun(): any\n" ++
             "---@return table results, table errors\n" ++
             "function jig.parallel(...) end\n" ++
@@ -607,10 +610,14 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "write");
         lua.c.lua_setglobal(state, "io");
 
-        lua.c.lua_createtable(state, 0, 4);
+        lua.c.lua_createtable(state, 0, 5);
 
         lua.pushJsonTable(state);
         lua.c.lua_setfield(state, -2, "json");
+
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaProgress, 1);
+        lua.c.lua_setfield(state, -2, "progress");
 
         lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
         for (self.offered_tools) |tool| {
@@ -747,6 +754,18 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "parallel");
 
         lua.c.lua_setglobal(state, "jig");
+    }
+
+    fn luaProgress(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self: *Runner = @ptrCast(@alignCast(lua.c.lua_touserdata(state, lua.c.lua_upvalueindex(1))));
+        const text: []const u8 = switch (lua.c.lua_type(state, 1)) {
+            lua.c.LUA_TNIL, lua.c.LUA_TNONE => "",
+            lua.c.LUA_TSTRING => lua.string(state, 1).?,
+            else => return lua.raise(state, "jig.progress: text must be a string or nil", .{}),
+        };
+        self.ctx.setProgress(definition.name, text);
+        return 0;
     }
 
     fn luaBatchCall(raw: ?lua.State) callconv(.c) c_int {
@@ -1170,6 +1189,7 @@ fn executeNestedCall(
     child_ctx.hidden = hidden;
     child_ctx.actions = null;
     child_ctx.output = null;
+    child_ctx.progress = null;
     child_ctx.background = false;
     child_ctx.background_mode = .explicit;
     child_ctx.job = null;
@@ -3441,4 +3461,78 @@ test "lua tool timeout argument overrides default, allows large or zero values, 
     }, .{});
     const neg_res = dir.registry.call(dir.context(), arena, "lua", neg_args);
     try testing.expect(neg_res.is_error);
+}
+
+test "lua tool jig.progress reports live progress, clears on nil, and ignores nested tool progress" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const NestedTool = struct {
+        fn exec(_: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            ctx.setProgress("nested", "should-not-overwrite");
+            return tools.plainResult(a, "ok", false);
+        }
+        const tool: tools.Tool = .{
+            .name = "nested_prog",
+            .description = "calls setProgress",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = exec,
+        };
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    for (tools.builtin) |builtin_tool| try builder.register(builtin_tool.*);
+    try builder.register(NestedTool.tool);
+    const reg = builder.registry();
+
+    const Recorder = struct {
+        events: std.ArrayList([]u8) = .empty,
+        gpa: Allocator,
+
+        const Self = @This();
+
+        fn deinit(self: *Self) void {
+            for (self.events.items) |item| self.gpa.free(item);
+            self.events.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn set(raw: *anyopaque, call_id: []const u8, tool_name: []const u8, _: []const u8, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const line = self.gpa.print("{s}:{s}:{s}", .{ call_id, tool_name, text }) catch return;
+            self.events.append(self.gpa, line) catch self.gpa.free(line);
+        }
+    };
+
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &reg };
+    ctx.call_id = "call-lua-1";
+    ctx.progress = .{ .ctx = &recorder, .set = Recorder.set };
+
+    const args = try std.json.Stringify.valueAlloc(arena, .{
+        .script =
+        \\jig.progress("phase 1")
+        \\local text, err = jig.tools.nested_prog({})
+        \\assert(err == nil and text == "ok")
+        \\jig.progress(nil)
+        \\return "done"
+        ,
+    }, .{});
+    const res = reg.call(ctx, arena, "lua", args);
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("done", res.text);
+    try testing.expectEqual(@as(usize, 2), recorder.events.items.len);
+    try testing.expectEqualStrings("call-lua-1:lua:phase 1", recorder.events.items[0]);
+    try testing.expectEqualStrings("call-lua-1:lua:", recorder.events.items[1]);
+
+    // Non-string argument to jig.progress raises an error.
+    const bad_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = "jig.progress(123)",
+    }, .{});
+    const bad_res = reg.call(ctx, arena, "lua", bad_args);
+    try testing.expect(bad_res.is_error);
 }

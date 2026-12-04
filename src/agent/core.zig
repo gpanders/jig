@@ -198,12 +198,34 @@ pub const Core = struct {
         }
     };
 
+    pub const RenderProgress = struct {
+        agent: []const u8,
+        job_id: ?u32 = null,
+        seq: u64 = 0,
+        call_id: []const u8,
+        tool: []const u8,
+        summary: []const u8,
+        text: []const u8,
+
+        pub fn deinit(self: RenderProgress, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            gpa.free(self.call_id);
+            gpa.free(self.tool);
+            gpa.free(self.summary);
+            gpa.free(self.text);
+        }
+    };
+
     const Event = union(enum) {
         message: protocol.Message,
         agent_message: Loop.AgentMessage,
         job_output: JobOutput,
         /// A message for the subscribers of an agent, from any task.
         posted: JobOutput,
+        /// Renders custom `render_progress` on a worker task without blocking the loop or LuaActor.
+        render_progress: RenderProgress,
+        /// Completion of a `renderProgressWorker` task (null on OOM; still decrements workers).
+        progress_rendered: ?JobOutput,
         /// The `run_end` hooks of this agent's run ran.
         done: *Loop.Node,
         /// A worker's answer to a command.
@@ -670,6 +692,7 @@ pub const Core = struct {
             .ack_on_deliver = true,
             .on_start = jobStarted,
             .on_output = jobOutput,
+            .on_progress = jobProgress,
             .on_end = jobFinished,
             .on_remove = jobRemoved,
             .nested = .{
@@ -1348,6 +1371,10 @@ pub const Core = struct {
         errdefer gpa.free(tool);
         const summary = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.label)});
         errdefer gpa.free(summary);
+        const progress = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.progress)});
+        errdefer gpa.free(progress);
+        const display = try entry.display.dupe(gpa);
+        errdefer display.deinit(gpa);
         const result = try tools.content.dupeBody(gpa, entry.result);
         errdefer tools.content.deinitBody(gpa, result);
         const mapped: MappedJobStatus = if (entry.status) |st| mapJobStatus(st) else .{};
@@ -1357,6 +1384,8 @@ pub const Core = struct {
             .call = call,
             .tool = tool,
             .summary = summary,
+            .progress = progress,
+            .display = display,
             .started_ms = entry.started_ms,
             .status = mapped.status,
             .code = mapped.code,
@@ -1400,6 +1429,20 @@ pub const Core = struct {
         const self: *Core = @ptrCast(@alignCast(ctx));
         // ziglint-ignore: Z026
         self.postJobOutput(agent_id, id, call_id, text) catch {};
+    }
+
+    fn jobProgress(
+        ctx: *anyopaque,
+        agent_id: []const u8,
+        id: u32,
+        seq: u64,
+        call_id: []const u8,
+        tool: []const u8,
+        summary: []const u8,
+        progress: []const u8,
+    ) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        self.postProgress(agent_id, id, seq, call_id, tool, summary, progress);
     }
 
     fn postJobOutput(self: *Core, agent_id: []const u8, id: u32, call_id: []const u8, text: []const u8) !void {
@@ -1594,6 +1637,8 @@ pub const Core = struct {
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .job_output, .posted => |out| out.deinit(self.gpa),
+            .render_progress => |work| work.deinit(self.gpa),
+            .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
             .trigger => |asked| {
                 self.gpa.free(asked.agent);
@@ -1998,6 +2043,101 @@ pub const Core = struct {
 
     /// Shows the output of a running call, on any task. The tool never waits
     /// for the loop: output that finds the queue full is dropped.
+    pub fn postProgress(
+        self: *Core,
+        agent: []const u8,
+        job_id: ?u32,
+        seq: u64,
+        call_id: []const u8,
+        tool: []const u8,
+        summary: []const u8,
+        text: []const u8,
+    ) void {
+        if (call_id.len == 0) return;
+        const clean = std.mem.trim(u8, std.mem.sliceTo(text, '\n'), " \t\r");
+        if (self.registry.hasRenderProgress(tool)) {
+            const owner = self.gpa.dupe(u8, agent) catch return;
+            errdefer self.gpa.free(owner);
+            const cid = self.gpa.dupe(u8, call_id) catch return;
+            errdefer self.gpa.free(cid);
+            const tool_copy = self.gpa.dupe(u8, tool) catch return;
+            errdefer self.gpa.free(tool_copy);
+            const summary_copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(summary)}) catch return;
+            errdefer self.gpa.free(summary_copy);
+            const text_copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(clean)}) catch return;
+            const work: RenderProgress = .{
+                .agent = owner,
+                .job_id = job_id,
+                .seq = seq,
+                .call_id = cid,
+                .tool = tool_copy,
+                .summary = summary_copy,
+                .text = text_copy,
+            };
+            self.events.put(self.io, .{ .render_progress = work }) catch work.deinit(self.gpa);
+            return;
+        }
+        const owner = self.gpa.dupe(u8, agent) catch return;
+        const cid = self.gpa.dupe(u8, call_id) catch return self.gpa.free(owner);
+        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(clean)}) catch {
+            self.gpa.free(cid);
+            return self.gpa.free(owner);
+        };
+        const posted: JobOutput = .{
+            .agent = owner,
+            .message = .{ .tool_progress = .{ .call_id = cid, .text = copy } },
+        };
+        self.events.put(self.io, .{ .posted = posted }) catch posted.deinit(self.gpa);
+    }
+
+    pub fn renderProgressWorker(self: *Core, work: RenderProgress) void {
+        defer work.deinit(self.gpa);
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const cwd = self.rootCwd(arena) catch "";
+        const render_ctx: tools.RenderContext = .{
+            .cwd = cwd,
+            .session = if (self.recorded()) self.id else null,
+            .tools = .{ .registry = self.registry },
+        };
+        const block: protocol.Block = blk: {
+            const shown = self.registry.renderProgress(arena, render_ctx, work.tool, .{
+                .summary = work.summary,
+                .progress = work.text,
+            }) catch null;
+            if (shown) |spans| {
+                break :blk protocol.Block.init(self.gpa, spans) catch .{};
+            }
+            break :blk .{};
+        };
+        if (work.job_id) |jid| {
+            if (self.jobs) |jobs| jobs.setDisplay(jid, work.seq, block);
+        }
+        const owner = self.gpa.dupe(u8, work.agent) catch {
+            block.deinit(self.gpa);
+            self.events.putUncancelable(self.io, .{ .progress_rendered = null }) catch unreachable;
+            return;
+        };
+        const cid = self.gpa.dupe(u8, work.call_id) catch {
+            self.gpa.free(owner);
+            block.deinit(self.gpa);
+            self.events.putUncancelable(self.io, .{ .progress_rendered = null }) catch unreachable;
+            return;
+        };
+        const text_copy = self.gpa.dupe(u8, work.text) catch {
+            self.gpa.free(owner);
+            self.gpa.free(cid);
+            block.deinit(self.gpa);
+            self.events.putUncancelable(self.io, .{ .progress_rendered = null }) catch unreachable;
+            return;
+        };
+        self.events.putUncancelable(self.io, .{ .progress_rendered = .{
+            .agent = owner,
+            .message = .{ .tool_progress = .{ .call_id = cid, .text = text_copy, .display = block } },
+        } }) catch unreachable;
+    }
+
     /// Shows the live output of the call `call_id` of the agent `agent`
     /// from any task. Drops it when the loop is behind.
     pub fn postOutput(self: *Core, agent: []const u8, call_id: []const u8, text: []const u8) void {
@@ -2095,6 +2235,7 @@ pub const Core = struct {
     pub const AgentWaiter = struct {
         core: *Core,
         agent_id: []const u8,
+        job_id: std.atomic.Value(u32) = .init(0),
         lock: std.Io.Mutex = .init,
         refs: u8 = 2,
         done: Latch = .{},
@@ -2496,6 +2637,7 @@ pub const Core = struct {
                 else => tools.plainResult(arena, "cannot start background job for child agent", true),
             };
         };
+        waiter.job_id.store(job_id, .release);
         const msg = if (is_follow_up)
             arena.print(
                 "[sent follow-up to agent {d} in the background; its reply comes as an event when it ends]",
@@ -14981,4 +15123,94 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
         Core.jobFinished(harness.core, 1, .completed, &.{}, 0);
         try Core.job_finished_tw.end(.reset);
     }
+}
+
+test "core emits tool_progress for foreground, background, and custom render_progress" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const ProgTool = struct {
+        gate: std.Io.Event = .unset,
+
+        const Self = @This();
+
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            ctx.setProgress(tool.name, "building 1/2");
+            self.gate.waitUncancelable(ctx.io);
+            return tools.plainResult(a, "done", false);
+        }
+
+        fn renderProgress(
+            _: *const tools.Tool,
+            _: tools.RenderContext,
+            arena: std.mem.Allocator,
+            info: tools.ProgressInfo,
+        ) std.mem.Allocator.Error!?tools.content.Content {
+            const spans = try arena.alloc(tools.content.Span, 1);
+            spans[0] = .{
+                .text = try arena.print("[{s}]", .{info.progress}),
+                .style = .{ .role = .accent },
+            };
+            return spans;
+        }
+    };
+
+    var prog_tool: ProgTool = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{
+        .name = "prog",
+        .description = "reports progress with custom render_progress",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .background = .allowed,
+        .ctx = &prog_tool,
+        .execute = ProgTool.exec,
+        .render_progress = ProgTool.renderProgress,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{
+                toolCall("call-fg", "prog", "{}"),
+                toolCall("call-bg", "prog", "{\"background\":true}"),
+            },
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"all done"}, .finish = .stop },
+    }, options);
+    defer {
+        prog_tool.gate.set(testing.io);
+        harness.deinit();
+    }
+    harness.log.skip = null;
+
+    try harness.submit("go");
+
+    // Foreground call emits tool_progress with custom display while blocked on gate.
+    try harness.log.waitFor(.tool_progress, 1);
+    prog_tool.gate.set(testing.io);
+
+    // Background call emits the second tool_progress with custom display.
+    try harness.log.waitFor(.tool_progress, 2);
+    var saw_fg = false;
+    var saw_bg = false;
+    for (harness.log.events.items) |ev| {
+        if (ev != .tool_progress) continue;
+        if (std.mem.eql(u8, ev.tool_progress.call_id, "call-fg")) {
+            try testing.expectEqualStrings("building 1/2", ev.tool_progress.text);
+            try testing.expectEqualStrings("[building 1/2]", ev.tool_progress.display.text);
+            saw_fg = true;
+        } else if (std.mem.eql(u8, ev.tool_progress.call_id, "call-bg")) {
+            try testing.expectEqualStrings("building 1/2", ev.tool_progress.text);
+            try testing.expectEqualStrings("[building 1/2]", ev.tool_progress.display.text);
+            saw_bg = true;
+        }
+    }
+    try testing.expect(saw_fg);
+    try testing.expect(saw_bg);
+    try harness.log.waitForRunEnds(1);
 }

@@ -39,7 +39,11 @@
     <span class="mark {state}">{marks[state]}</span>
     <span class="name">{tool.call.name}</span>
     <span class="call"><Block block={tool.call.summary} /></span>
-    {#if label}
+    {#if state === "running" && (tool.progressDisplay || tool.progress)}
+      <span class="muted">{#if tool.progressDisplay}<Block block={tool.progressDisplay} />{:else}{tool.progress}{/if}</span>
+    {:else if job && !job.status && (job.display.text || job.progress)}
+      <span class="muted">{#if job.display.text}<Block block={job.display} />{:else}{job.progress}{/if} · {label}</span>
+    {:else if label}
       <span class="muted">{label}</span>
     {:else if tool.summary && !job}
       <span class="muted"><Block block={tool.summary} /></span>

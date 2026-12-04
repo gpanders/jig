@@ -47,6 +47,8 @@ export class Tool {
   startedMs = $state<number | null>(null);
   elapsedMs = $state<number | null>(null);
   summary = $state.raw<Block | null>(null);
+  progress = $state("");
+  progressDisplay = $state.raw<Block | null>(null);
   body = $state.raw<Part[]>([]);
   output = $state("");
   raw = "";
@@ -73,13 +75,13 @@ export type Item = User | Divider | Notice | Event | Text | Tool | Group;
 // newest first, so a long session shows without building all of it.
 const METHODS = new Set<string>([
   "user_message", "reply_start", "thinking_delta", "text_delta", "stream_discard",
-  "tool_call", "tool_start", "tool_output", "tool_result", "notice", "event", "compaction",
+  "tool_call", "tool_start", "tool_output", "tool_progress", "tool_result", "notice", "event", "compaction",
 ]);
 
 type Built = Extract<Notification, {
   method:
     | "user_message" | "reply_start" | "thinking_delta" | "text_delta" | "stream_discard"
-    | "tool_call" | "tool_start" | "tool_output" | "tool_result" | "notice" | "event" | "compaction";
+    | "tool_call" | "tool_start" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "event" | "compaction";
 }>;
 
 export type TranscriptMessage = Built | Extract<Notification, { method: "replay_start" | "replay_end" }>;
@@ -163,6 +165,7 @@ class Builder {
       case "tool_call": this.call(message.params); break;
       case "tool_start": this.start(message.params); break;
       case "tool_output": this.output(message.params.call_id, message.params.text); break;
+      case "tool_progress": this.progress(message.params); break;
       case "tool_result": this.result(message.params); break;
       case "notice": this.aside(new Notice(message.params.kind, message.params.text)); break;
       case "event": this.aside(new Event(message.params.source, message.params.text, message.params.body)); break;
@@ -273,12 +276,21 @@ class Builder {
     else tool.sync();
   }
 
+  progress(update: Notifications["tool_progress"]) {
+    const tool = tools.get(update.call_id);
+    if (!tool) return;
+    tool.progress = update.text;
+    tool.progressDisplay = update.display.text ? update.display : null;
+  }
+
   result(result: Notifications["tool_result"]) {
     const tool = tools.get(result.call_id);
     if (!tool) return;
     tool.time ||= result.time;
     tool.elapsedMs = result.elapsed_ms;
     tool.actions = [];
+    tool.progress = "";
+    tool.progressDisplay = null;
     tool.summary = result.summary;
     tool.body = result.body;
     tool.state = result.is_error ? "failed" : "done";

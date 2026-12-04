@@ -129,10 +129,12 @@ pub const Host = struct {
     running_timers: u32 = 0,
     timers_started: bool = false,
     timers_stopping: bool = false,
+    next_tool_run_id: u64 = 1,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
     const Running = struct {
         ctx: tools.Context,
         arena: Allocator,
+        run_id: u64 = 0,
         /// Result returned by the last `ctx.tools` call.
         last: ?tools.Result = null,
         /// Nested calls returned by replaced `ctx.tools` calls, forwarded for journal replay.
@@ -2305,6 +2307,7 @@ const LuaTool = struct {
     prompt: ?c_int,
     render_call: ?c_int,
     render_result: ?c_int,
+    render_progress: ?c_int,
 };
 
 fn tool(state_or_null: ?State) callconv(.c) c_int {
@@ -2396,6 +2399,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         );
     };
     const kept = arena.create(LuaTool) catch outOfMemory(state);
+    const render_progress = functionField(state, 1, who, "renderprogress", false);
     kept.* = .{
         .host = host,
         .base = base,
@@ -2403,6 +2407,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .prompt = prompt_ref,
         .render_call = functionField(state, 1, who, "rendercall", false),
         .render_result = functionField(state, 1, who, "renderresult", false),
+        .render_progress = render_progress,
     };
     builder.register(.{
         .name = name,
@@ -2422,6 +2427,10 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .ctx = kept,
         .execute = runTool,
         .render_call = showCall,
+        .render_progress = if (render_progress != null or (base != null and base.?.render_progress != null))
+            showProgress
+        else
+            null,
     }) catch outOfMemory(state);
     return 0;
 }
@@ -2444,10 +2453,17 @@ const ToolRun = struct {
             return null;
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute.?);
-        pushBase(state, self.host, self.running.ctx.metadata, 2);
+        pushBase(state, self.host, self.running.ctx.metadata, 3);
         setTools(state, self.host, self.exec_of, .execute);
         c.lua_pushboolean(state, @intFromBool(self.running.ctx.background));
         c.lua_setfield(state, -2, "background");
+        self.running.run_id = self.host.next_tool_run_id;
+        self.host.next_tool_run_id +%= 1;
+        c.lua_pushlightuserdata(state, self.host);
+        lua.pushString(state, self.tool.name);
+        c.lua_pushinteger(state, @bitCast(self.running.run_id));
+        c.lua_pushcclosure(state, setProgress, 3);
+        c.lua_setfield(state, -2, "progress");
         lua.pushJson(state, args);
         return 2;
     }
@@ -3308,6 +3324,50 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     return 2;
 }
 
+/// `ctx.tools.<name>.renderprogress(info)`: how the tool shows live progress `{ summary, progress }`.
+fn renderToolProgress(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const target, _ = methodOf(state);
+    const work = host.job() orelse lua.raise(state, "ctx.tools works only while the call runs or shows", .{});
+    if (work.running == null and work.rendering == null) {
+        lua.raise(state, "ctx.tools works only while the call runs or shows", .{});
+    }
+    const arena = work.scratch.allocator();
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    switch (Renderer.of("render_progress", target)) {
+        .lua => |renderer| {
+            _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
+            pushBase(state, host, renderBase(host.renderContext()), 1);
+            setTools(state, host, renderer.of, .render_progress);
+            c.lua_pushvalue(state, 1);
+            c.lua_callk(state, 2, 1, 0, null);
+            return 1;
+        },
+        .tool => |found| {
+            const info: tools.ProgressInfo = .{
+                .summary = stringField(state, arena, 1, "renderprogress", "summary", false) orelse "",
+                .progress = stringField(state, arena, 1, "renderprogress", "progress", false) orelse "",
+            };
+            const shown = (found.render_progress.?(
+                found,
+                host.renderContext(),
+                arena,
+                info,
+            ) catch outOfMemory(state)) orelse {
+                c.lua_pushnil(state);
+                return 1;
+            };
+            pushContent(state, shown);
+            return 1;
+        },
+        .none => {
+            c.lua_pushnil(state);
+            return 1;
+        },
+    }
+}
+
 fn pushJobs(state: State, host: *const Host, run: tools.Context.Metadata) void {
     const agent_id: ?[]const u8 = if (run.agent_id) |id| id else if (run.agent != null) "" else null;
     c.lua_createtable(state, 0, 2);
@@ -3384,6 +3444,7 @@ fn pushJobInfo(state: State, summary: tools.Jobs.Summary, output: ?[]const u8) v
         .id = summary.id,
         .tool = summary.tool,
         .label = summary.label,
+        .progress = summary.progress,
         .running = summary.status == null,
         .status = status_name,
         .code = code,
@@ -3627,6 +3688,26 @@ fn pushNow(state: State, ms: i64) void {
     c.lua_setfield(state, -2, "now");
 }
 
+/// `ctx.progress(text)`: reports live one-line progress for this running call.
+fn setProgress(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const tool_name = lua.string(state, c.lua_upvalueindex(2)).?;
+    const expected_id: u64 = @bitCast(c.lua_tointegerx(state, c.lua_upvalueindex(3), null));
+    const text: []const u8 = switch (c.lua_type(state, 1)) {
+        c.LUA_TNIL, c.LUA_TNONE => "",
+        c.LUA_TSTRING => lua.string(state, 1).?,
+        else => lua.raise(state, "ctx.progress: text must be a string or nil", .{}),
+    };
+    const work = host.job() orelse lua.raise(state, "ctx.progress: tool call is no longer running", .{});
+    const running = work.running orelse lua.raise(state, "ctx.progress: tool call is no longer running", .{});
+    if (running.run_id != expected_id) {
+        lua.raise(state, "ctx.progress: tool call is no longer running", .{});
+    }
+    running.ctx.setProgress(tool_name, text);
+    return 0;
+}
+
 /// The most calls of `ctx.tools` that run inside each other.
 const max_nesting = 16;
 
@@ -3635,12 +3716,14 @@ const Method = enum {
     execute,
     render_call,
     render_result,
+    render_progress,
 
     fn name(self: Method) []const u8 {
         return switch (self) {
             .execute => "execute",
             .render_call => "rendercall",
             .render_result => "renderresult",
+            .render_progress => "renderprogress",
         };
     }
 };
@@ -3686,11 +3769,12 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const is_base = target == own.previous or (own_base != null and target == own_base.?);
-    c.lua_createtable(state, 0, 3);
+    c.lua_createtable(state, 0, 4);
     inline for (.{
         .{ "execute", executeTool },
         .{ "rendercall", renderToolCall },
         .{ "renderresult", renderToolResult },
+        .{ "renderprogress", renderToolProgress },
     }) |entry| {
         c.lua_pushlightuserdata(state, host);
         c.lua_pushlightuserdata(state, @constCast(target));
@@ -4058,6 +4142,61 @@ fn showCall(
 
 fn rawCall(arena: Allocator, args_json: []const u8) Allocator.Error!tools.RenderedCall {
     return .{ .summary = try tools.content.text(arena, args_json) };
+}
+
+const ProgressShow = struct {
+    host: *const Host,
+    function: c_int,
+    of: *const tools.Tool,
+    ctx: tools.RenderContext,
+    arena: Allocator,
+    info: tools.ProgressInfo,
+    shown: ?tools.content.Content = null,
+
+    fn body(vm: *lua.Vm, self: *ProgressShow) void {
+        const state = vm.state;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        pushBase(state, self.host, renderBase(self.ctx), 1);
+        setTools(state, self.host, self.of, .render_progress);
+        c.lua_createtable(state, 0, 2);
+        setString(state, "summary", self.info.summary);
+        setString(state, "progress", self.info.progress);
+        c.lua_callk(state, 2, 1, 0, null);
+        self.shown = returnedContent(state, self.arena, -1, "renderprogress", .normal);
+    }
+};
+
+fn showProgress(
+    self: *const tools.Tool,
+    ctx: tools.RenderContext,
+    arena: Allocator,
+    info: tools.ProgressInfo,
+) Allocator.Error!?tools.content.Content {
+    const renderer = switch (Renderer.of("render_progress", self)) {
+        .lua => |renderer| renderer,
+        .tool => |found| return found.render_progress.?(found, ctx, arena, info),
+        .none => return null,
+    };
+    const host = luaTool(self).?.host;
+    var show: ProgressShow = .{
+        .host = host,
+        .function = renderer.function,
+        .of = renderer.of,
+        .ctx = ctx,
+        .arena = arena,
+        .info = info,
+    };
+    var work: Host.Job = undefined;
+    work.init(host, .render, null);
+    defer work.deinit();
+    work.rendering = .{ .ctx = ctx };
+    host.runBody(&work, ProgressShow, ProgressShow.body, &show) catch {
+        if (work.request.stopped != .interrupted) {
+            host.showLine(.err, renderFailure(arena, self.name, "renderprogress", work.message()));
+        }
+        return null;
+    };
+    return show.shown;
 }
 
 const PromptBuild = struct {
@@ -13110,4 +13249,102 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
         try t.loadClean("return true");
         try testing.expectEqual(@as(usize, 0), fake.compacts);
     }
+}
+
+test "tool ctx.progress reports live progress, rejects calls after return, and renderprogress inherits via extends" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\local leaked_progress
+        \\jig.tool({
+        \\  name = "stepper",
+        \\  description = "reports progress",
+        \\  parameters = { type = "object", properties = {} },
+        \\  execute = function(ctx)
+        \\    leaked_progress = ctx.progress
+        \\    ctx.progress("step 1")
+        \\    ctx.progress(nil)
+        \\    return "ok"
+        \\  end,
+        \\  renderprogress = function(_, info)
+        \\    return {
+        \\      { "[" .. info.progress .. "] ", { role = "accent" } },
+        \\      { info.summary, { role = "muted" } },
+        \\    }
+        \\  end,
+        \\})
+        \\jig.tool({
+        \\  name = "stepper_child",
+        \\  extends = "stepper",
+        \\})
+        \\jig.tool({
+        \\  name = "probe_leaked",
+        \\  description = "calls leaked progress and renderprogress helper",
+        \\  parameters = { type = "object", properties = {} },
+        \\  execute = function(ctx)
+        \\    local ok, err = pcall(leaked_progress, "late")
+        \\    assert(not ok and tostring(err):find("no longer running"), tostring(err))
+        \\    local spans = ctx.tools.stepper_child.renderprogress({ summary = "job", progress = "2/3" })
+        \\    assert(type(spans) == "table" and #spans == 2)
+        \\    return spans[1][1] .. spans[2][1]
+        \\  end,
+        \\})
+    );
+
+    const reg = t.builder.registry();
+    try testing.expect(reg.hasRenderProgress("stepper"));
+    try testing.expect(reg.hasRenderProgress("stepper_child"));
+    try testing.expect(!reg.hasRenderProgress("probe_leaked"));
+
+    const Recorder = struct {
+        events: std.ArrayList([]u8) = .empty,
+        gpa: Allocator,
+
+        const Self = @This();
+
+        fn deinit(self: *Self) void {
+            for (self.events.items) |item| self.gpa.free(item);
+            self.events.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn set(raw: *anyopaque, call_id: []const u8, tool_name: []const u8, _: []const u8, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const line = self.gpa.print("{s}:{s}:{s}", .{ call_id, tool_name, text }) catch return;
+            self.events.append(self.gpa, line) catch self.gpa.free(line);
+        }
+    };
+
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+
+    var ctx = t.dir.context();
+    ctx.tools = .{ .registry = &reg };
+    ctx.call_id = "call-1";
+    ctx.progress = .{ .ctx = &recorder, .set = Recorder.set };
+
+    const res = reg.call(ctx, t.dir.arena(), "stepper", "{}");
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("ok", res.text);
+    try testing.expectEqual(@as(usize, 2), recorder.events.items.len);
+    try testing.expectEqualStrings("call-1:stepper:step 1", recorder.events.items[0]);
+    try testing.expectEqualStrings("call-1:stepper:", recorder.events.items[1]);
+
+    // renderProgress works directly on both the base tool and its `extends` child.
+    const render_ctx: tools.RenderContext = .{ .cwd = ctx.metadata.cwd orelse "", .tools = .{ .registry = &reg } };
+    const shown = (try reg.renderProgress(t.dir.arena(), render_ctx, "stepper_child", .{
+        .summary = "work",
+        .progress = "halfway",
+    })).?;
+    try testing.expectEqual(@as(usize, 2), shown.len);
+    try testing.expectEqualStrings("[halfway] ", shown[0].text);
+    try testing.expectEqual(tools.content.Role.accent, shown[0].style.role);
+    try testing.expectEqualStrings("work", shown[1].text);
+
+    // Calling the leaked ctx.progress after execute returns fails, and ctx.tools.stepper_child.renderprogress works.
+    const probe = reg.call(ctx, t.dir.arena(), "probe_leaked", "{}");
+    try testing.expect(!probe.is_error);
+    try testing.expectEqualStrings("[2/3] job", probe.text);
 }

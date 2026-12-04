@@ -710,11 +710,27 @@ const Header = struct {
         for (segments.items) |segment| used += ctx.stringWidth(segment.text);
 
         var summary_segments: std.ArrayList(vaxis.Segment) = .empty;
-        if (tool.state == .running and tool.started_ms != null) {
-            try summary_segments.append(arena, .{
-                .text = try ui_status.formatElapsed(arena, self.now_ms - tool.started_ms.?),
-                .style = theme.role(.muted),
-            });
+        if (tool.state == .running) {
+            if (tool.progress_display.text.len > 0) {
+                try summary_segments.appendSlice(
+                    arena,
+                    try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
+                );
+            } else if (tool.progress.len > 0) {
+                try summary_segments.append(arena, .{
+                    .text = std.mem.sliceTo(tool.progress, '\n'),
+                    .style = theme.role(.muted),
+                });
+            }
+            if (tool.started_ms) |started_ms| {
+                if (summary_segments.items.len > 0) {
+                    try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                }
+                try summary_segments.append(arena, .{
+                    .text = try ui_status.formatElapsed(arena, self.now_ms - started_ms),
+                    .style = theme.role(.muted),
+                });
+            }
         } else {
             try summary_segments.appendSlice(
                 arena,
@@ -733,6 +749,23 @@ const Header = struct {
             }
         }
         if (tool.job_running) {
+            if (tool.progress_display.text.len > 0) {
+                if (summary_segments.items.len > 0) {
+                    try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                }
+                try summary_segments.appendSlice(
+                    arena,
+                    try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
+                );
+            } else if (tool.progress.len > 0) {
+                if (summary_segments.items.len > 0) {
+                    try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                }
+                try summary_segments.append(arena, .{
+                    .text = std.mem.sliceTo(tool.progress, '\n'),
+                    .style = theme.role(.muted),
+                });
+            }
             if (summary_segments.items.len > 0) {
                 try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
             }

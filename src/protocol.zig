@@ -247,6 +247,10 @@ pub const Job = struct {
     tool: []const u8,
     /// Short one-line description for display.
     summary: []const u8 = "",
+    /// Live one-line progress text reported while running, or empty when unset.
+    progress: []const u8 = "",
+    /// Styled spans from `render_progress`, or empty for default UI rendering.
+    display: Block = .{},
     /// Unix milliseconds when the job started.
     started_ms: i64,
     /// Terminal state, or null while running.
@@ -514,6 +518,11 @@ pub const Message = union(enum) {
     /// A client can drop it, since `tool_result` takes its place. A replay
     /// holds the end of the output of each running call in one message.
     tool_output: struct { call_id: []const u8, text: []const u8 },
+    /// Live one-line progress reported by a running tool call (foreground or
+    /// background). Cleared when `tool_result` (foreground) or `job_end`
+    /// (background) arrives. `display` holds styled spans from `render_progress`
+    /// when defined, or is empty for default UI rendering.
+    tool_progress: struct { call_id: []const u8, text: []const u8, display: Block = .{} },
     /// Completed tool call. `summary` is the collapsed one-line label;
     /// `body` holds the MIME-bundled parts shown when open. `time` is when the
     /// session recorded the result, in Unix milliseconds. `elapsed_ms` is the

@@ -576,6 +576,7 @@ const Clients = struct {
             .tool_call,
             .tool_start,
             .tool_output,
+            .tool_progress,
             .tool_result,
             .job_output,
             .event,
@@ -1165,6 +1166,17 @@ pub fn main(core: *Core, root: *Session) void {
                 };
                 self.received(target, posted.message);
             },
+            .render_progress => |task| self.dispatchRenderProgress(task),
+            .progress_rendered => |maybe_posted| {
+                self.workers.ended();
+                const posted = maybe_posted orelse continue;
+                defer core.gpa.free(posted.agent);
+                const target = self.agentWith(posted.agent) orelse {
+                    posted.message.deinit(core.gpa);
+                    continue;
+                };
+                self.received(target, posted.message);
+            },
             .job_output => |out| {
                 defer core.gpa.free(out.agent);
                 const target = if (out.agent.len > 0) self.agentWith(out.agent) else self.rootAgent();
@@ -1478,10 +1490,50 @@ fn anyRuns(self: *const Loop) bool {
 }
 
 /// Takes ownership of `text` and displays it instead of "Working".
+fn dispatchRenderProgress(self: *Loop, task: Core.RenderProgress) void {
+    const core = self.core;
+    self.workers.start(core.io, Core.renderProgressWorker, .{ core, task }) catch {
+        defer task.deinit(core.gpa);
+        const target = self.agentWith(task.agent) orelse return;
+        const cid = core.gpa.dupe(u8, task.call_id) catch return;
+        const txt = core.gpa.dupe(u8, task.text) catch {
+            core.gpa.free(cid);
+            return;
+        };
+        self.received(target, .{ .tool_progress = .{ .call_id = cid, .text = txt } });
+    };
+}
+
 fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
     self.showActivity(agent);
+    const waiter = agent.waiter orelse return;
+    const jid = waiter.job_id.load(.acquire);
+    if (jid == 0) return;
+    const jobs = self.core.jobs orelse return;
+    const updated = jobs.updateProgress(self.core.gpa, jid, text orelse "") orelse return;
+    if (updated.call_id.len == 0) return updated.deinit(self.core.gpa);
+    if (self.core.registry.hasRenderProgress(updated.tool)) {
+        self.dispatchRenderProgress(.{
+            .agent = updated.agent,
+            .job_id = updated.job_id,
+            .seq = updated.seq,
+            .call_id = updated.call_id,
+            .tool = updated.tool,
+            .summary = updated.summary,
+            .text = updated.text,
+        });
+        return;
+    }
+    defer updated.deinit(self.core.gpa);
+    const target = self.agentWith(updated.agent) orelse return;
+    const cid = self.core.gpa.dupe(u8, updated.call_id) catch return;
+    const txt = self.core.gpa.print("{f}", .{std.unicode.fmtUtf8(updated.text)}) catch {
+        self.core.gpa.free(cid);
+        return;
+    };
+    self.received(target, .{ .tool_progress = .{ .call_id = cid, .text = txt } });
 }
 
 fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Status.Retry) void {

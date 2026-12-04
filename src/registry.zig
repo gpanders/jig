@@ -363,6 +363,24 @@ pub const Registry = struct {
         return .{ .summary = try tools.content.text(arena, args_json) };
     }
 
+    pub fn hasRenderProgress(self: *const Registry, name: []const u8) bool {
+        const tool = self.find(name) orelse return false;
+        return tool.render_progress != null;
+    }
+
+    /// Formats live progress for `name`, or returns null when the tool uses default UI rendering.
+    pub fn renderProgress(
+        self: *const Registry,
+        arena: Allocator,
+        ctx: tools.RenderContext,
+        name: []const u8,
+        info: tools.ProgressInfo,
+    ) Allocator.Error!?tools.content.Content {
+        const tool = self.find(name) orelse return null;
+        const show = tool.render_progress orelse return null;
+        return show(tool, ctx, arena, info);
+    }
+
     fn has(self: *const Registry, comptime field: []const u8) bool {
         for (self.hooks) |hook| if (@field(hook, field) != null) return true;
         return false;

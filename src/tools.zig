@@ -89,6 +89,9 @@ pub const Context = struct {
     /// Shows the output of the call to the user while it runs. Null when
     /// nothing shows it.
     output: ?Output = null,
+    /// Reports live one-line progress for this running call. Null when
+    /// nothing tracks it.
+    progress: ?Progress = null,
     /// Where a call can keep all of a long output. Null when it cannot.
     spill: ?Spill = null,
     /// Reports nested tool calls made inside a tool. Null when nested calls
@@ -195,7 +198,7 @@ pub const Context = struct {
         inline for (comptime std.meta.tags(std.meta.FieldEnum(Context))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
-                .detail, .notify, .activity, .actions, .cd, .seen, .nested, .output, .job => null,
+                .detail, .notify, .activity, .actions, .cd, .seen, .nested, .output, .progress, .job => null,
                 .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .tools => @field(self, name),
                 .background => true,
                 .background_mode => .tool_default,
@@ -224,6 +227,12 @@ pub const Context = struct {
         const output = self.output orelse return;
         output.send(output.ctx, self.call_id, text);
     }
+
+    /// Reports live one-line progress for this running call.
+    pub fn setProgress(self: Context, tool: []const u8, text: []const u8) void {
+        const progress = self.progress orelse return;
+        progress.set(progress.ctx, self.call_id, tool, self.call_summary, text);
+    }
 };
 
 /// Streams running tool output to the user. Copies retained text and never
@@ -231,6 +240,19 @@ pub const Context = struct {
 pub const Output = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, call_id: []const u8, text: []const u8) void,
+};
+
+/// Reports live one-line progress for a running tool call. Copies retained
+/// text and never blocks.
+pub const Progress = struct {
+    ctx: *anyopaque,
+    set: *const fn (ctx: *anyopaque, call_id: []const u8, tool: []const u8, summary: []const u8, text: []const u8) void,
+};
+
+/// Inputs passed to a tool's `render_progress` callback.
+pub const ProgressInfo = struct {
+    summary: []const u8 = "",
+    progress: []const u8 = "",
 };
 
 /// The tools that a call may run itself, through the hooks of `registry`.
@@ -428,6 +450,13 @@ pub const Tool = struct {
         text: []const u8,
         details_json: []const u8,
     ) Allocator.Error!RenderedResult = null,
+    /// How a UI shows a running call's live progress, or null for default UI rendering.
+    render_progress: ?*const fn (
+        tool: *const Tool,
+        ctx: RenderContext,
+        arena: Allocator,
+        info: ProgressInfo,
+    ) Allocator.Error!?content.Content = null,
     /// Interactive actions offered while a call of this tool runs.
     actions: []const Action = &.{},
     /// Semantic hints about the tool's effects.
@@ -1143,6 +1172,7 @@ test "Context.snapshot clears turn-scoped callbacks and survives freeing caller-
     try testing.expectEqual(null, snap.seen);
     try testing.expectEqual(null, snap.nested);
     try testing.expectEqual(null, snap.output);
+    try testing.expectEqual(null, snap.progress);
     try testing.expectEqual(null, snap.job);
     try testing.expectEqualStrings("call-1", snap.call_id);
     try testing.expectEqualStrings("echo hi", snap.call_summary);

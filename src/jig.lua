@@ -39,6 +39,7 @@ jig = {}
 ---@field id integer Job number.
 ---@field tool string Tool name that started the job.
 ---@field label string Short label for the job (the command for `bash`, or the tool name).
+---@field progress string Live one-line progress text while running, or `""` when unset or ended.
 ---@field running boolean True while the job is still running.
 ---@field status jig.JobStatus Current or terminal state of the job.
 ---@field code? integer Process exit code when `status` is `"exited"`.
@@ -94,6 +95,7 @@ jig = {}
 
 ---@class jig.ToolContext: jig.RenderContext
 ---@field background boolean Whether this tool call is running as a background job.
+---@field progress fun(text: string?) Reports live one-line progress for this running tool call. Passing `nil` or `""` clears it. Raises an error if called after `execute` returns.
 
 ---@class jig.Part One part of a MIME-bundled tool body.
 ---@field title? string Optional heading shown above this part.
@@ -102,9 +104,10 @@ jig = {}
 ---@alias jig.Body jig.Segment|jig.Part[]
 
 ---@class jig.ToolMethods Tool helpers exposed via `ctx.tools`.
----@field execute fun(args: table?): string?, string?, any? Runs the tool and returns its text, failure message and JSON-encoded details. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall` and `renderresult`.
+---@field execute fun(args: table?): string?, string?, any? Runs the tool and returns its text, failure message and JSON-encoded details. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`.
 ---@field rendercall fun(args: table?): jig.Segment?, jig.Body? Returns the summary and body for `args` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
 ---@field renderresult fun(result: { text: string, details: any? }): jig.Segment?, jig.Body? Returns the summary and body for `result` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and a plain-text part list.
+---@field renderprogress fun(info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Returns a span list or `nil`.
 
 ---@alias jig.ToolVisibility "both"|"direct"|"lua"|"deferred"
 
@@ -119,7 +122,7 @@ jig = {}
 ---@field tools table<string, jig.PromptTool> Tools offered on this turn, keyed by name.
 
 ---@class jig.Tool
----@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, and `renderresult`).
+---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`).
 ---@field name? string Tool name. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
@@ -131,6 +134,7 @@ jig = {}
 ---@field execute? fun(ctx: jig.ToolContext, args: table): string?, string?, any? Required unless `extends` is set. Returns output text for the model, an optional failure message (sent instead of text), and optional UI-only details (any `jig.json.encode`-able value). Raising an error produces a failed result with a traceback.
 ---@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any child agent calls it starts. When `extends` is set and `rendercall` is omitted, inherits the extended tool's `rendercall`; otherwise shows raw arguments.
 ---@field renderresult? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. When `extends` is set and `renderresult` is omitted, inherits the extended tool's `renderresult`. Otherwise, the body is the result text.
+---@field renderprogress? fun(ctx: jig.RenderContext, info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Receives `{ summary, progress }` and returns a one-line segment or `nil` for default UI rendering. Inherited when `extends` is set and `renderprogress` is omitted.
 
 ---Registers a tool for the model. Only available during init.
 ---@param tool jig.Tool

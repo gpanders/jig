@@ -269,6 +269,16 @@ pub const Jobs = struct {
             call_id: []const u8,
             text: []const u8,
         ) void = null,
+        on_progress: ?*const fn (
+            ctx: *anyopaque,
+            agent_id: []const u8,
+            id: u32,
+            seq: u64,
+            call_id: []const u8,
+            tool: []const u8,
+            summary: []const u8,
+            progress: []const u8,
+        ) void = null,
         on_end: ?*const fn (
             ctx: *anyopaque,
             id: u32,
@@ -312,6 +322,8 @@ pub const Jobs = struct {
         call_id: []const u8,
         tool: []const u8,
         label: []const u8,
+        progress: []const u8 = "",
+        display: tools.content.Block = .{},
         started_ms: i64,
         status: ?Status = null,
         result: tools.content.Body = &.{},
@@ -368,6 +380,10 @@ pub const Jobs = struct {
 
         pub fn append(self: Handle, bytes: []const u8) void {
             self.job.append(bytes);
+        }
+
+        pub fn setProgress(self: Handle, text: []const u8) void {
+            self.job.setProgress(text);
         }
 
         /// Hands this background job over to `next`. Once the current task
@@ -437,6 +453,7 @@ pub const Jobs = struct {
         id: u32,
         tool: []const u8,
         label: []const u8,
+        progress: []const u8 = "",
         status: ?Status,
         elapsed_ms: u64,
     };
@@ -772,6 +789,75 @@ pub const Jobs = struct {
         if (self.entries.get(id)) |job| job.notifying = false;
     }
 
+    pub const UpdatedProgress = struct {
+        agent: []const u8,
+        job_id: u32,
+        seq: u64,
+        call_id: []const u8,
+        tool: []const u8,
+        summary: []const u8,
+        text: []const u8,
+
+        pub fn deinit(self: UpdatedProgress, gpa: Allocator) void {
+            gpa.free(self.agent);
+            gpa.free(self.call_id);
+            gpa.free(self.tool);
+            gpa.free(self.summary);
+            gpa.free(self.text);
+        }
+    };
+
+    /// Updates live progress text for running job `id` without invoking `ended.on_progress`.
+    /// Callers on the event-loop thread use this to avoid posting back to their own queue.
+    pub fn updateProgress(self: *Jobs, gpa: Allocator, id: u32, raw: []const u8) ?UpdatedProgress {
+        const clean = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const job = self.entries.get(id) orelse return null;
+        const seq = job.applyProgressLocked(clean) orelse return null;
+        const agent = gpa.dupe(u8, job.agent_id) catch return null;
+        errdefer gpa.free(agent);
+        const call_id = gpa.dupe(u8, job.call_id) catch return null;
+        errdefer gpa.free(call_id);
+        const tool = gpa.dupe(u8, job.tool) catch return null;
+        errdefer gpa.free(tool);
+        const summary = gpa.dupe(u8, job.label) catch return null;
+        errdefer gpa.free(summary);
+        const text = if (clean.len > 0) gpa.dupe(u8, clean) catch return null else "";
+        return .{
+            .agent = agent,
+            .job_id = job.id,
+            .seq = seq,
+            .call_id = call_id,
+            .tool = tool,
+            .summary = summary,
+            .text = text,
+        };
+    }
+
+    /// Updates live progress text for running job `id` and notifies the listener.
+    pub fn setProgress(self: *Jobs, id: u32, text: []const u8) void {
+        const job = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const found = self.entries.get(id) orelse return;
+            if (found.status != null) return;
+            break :blk found;
+        };
+        job.setProgress(text);
+    }
+
+    /// Stores a rendered display block for running job `id` when `seq` still matches.
+    pub fn setDisplay(self: *Jobs, id: u32, seq: u64, display: tools.content.Block) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const job = self.entries.get(id) orelse return;
+        if (job.status != null or job.progress_seq != seq) return;
+        const owned_block = if (display.text.len > 0) display.dupe(self.gpa) catch return else tools.content.Block{};
+        job.display.deinit(self.gpa);
+        job.display = owned_block;
+    }
+
     /// Snapshots every job currently in the table (running and ended), oldest first.
     pub fn snapshot(self: *Jobs, arena: Allocator) Allocator.Error![]Snapshot {
         self.mutex.lockUncancelable(self.io);
@@ -784,6 +870,8 @@ pub const Jobs = struct {
                 .call_id = try arena.dupe(u8, job.call_id),
                 .tool = try arena.dupe(u8, job.tool),
                 .label = try arena.dupe(u8, job.label),
+                .progress = try arena.dupe(u8, job.progress),
+                .display = try job.display.dupe(arena),
                 .started_ms = job.started_ms,
                 .status = job.status,
                 .result = try tools.content.dupeBody(arena, job.end_body),
@@ -933,6 +1021,7 @@ const CallState = struct {
         self.ctx.background = true;
         self.ctx.job = handle;
         self.ctx.output = .{ .ctx = handle.job, .send = Job.sendOutput };
+        self.ctx.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
         if (!self.ctx.hidden) {
             self.ctx.nested = .{
                 .ctx = handle.job,
@@ -969,6 +1058,9 @@ const Job = struct {
     call_id: []const u8,
     tool: []const u8,
     label: []const u8,
+    progress: []const u8 = "",
+    display: tools.content.Block = .{},
+    progress_seq: u64 = 0,
     started: Io.Timestamp,
     started_ms: i64,
     sandbox_call: u64 = 0,
@@ -1029,6 +1121,8 @@ const Job = struct {
         gpa.free(self.call_id);
         gpa.free(self.tool);
         gpa.free(self.label);
+        if (self.progress.len > 0) gpa.free(self.progress);
+        self.display.deinit(gpa);
         if (self.result_text.len > 0) gpa.free(self.result_text);
         tools.content.deinitBody(gpa, self.end_body);
         self.kept.deinit(gpa);
@@ -1045,6 +1139,7 @@ const Job = struct {
             .id = self.id,
             .tool = try arena.dupe(u8, self.tool),
             .label = try arena.dupe(u8, self.label),
+            .progress = try arena.dupe(u8, self.progress),
             .status = self.status,
             .elapsed_ms = self.elapsedMs(io),
         };
@@ -1138,6 +1233,69 @@ const Job = struct {
     fn sendOutput(ctx: *anyopaque, _: []const u8, text: []const u8) void {
         const self: *Job = @ptrCast(@alignCast(ctx));
         self.append(text);
+    }
+
+    fn sendProgress(
+        ctx: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        text: []const u8,
+    ) void {
+        const self: *Job = @ptrCast(@alignCast(ctx));
+        self.setProgress(text);
+    }
+
+    fn applyProgressLocked(self: *Job, clean: []const u8) ?u64 {
+        const jobs = self.jobs;
+        if (self.status != null) return null;
+        if (std.mem.eql(u8, self.progress, clean)) return null;
+        const next = if (clean.len > 0) jobs.gpa.dupe(u8, clean) catch return null else "";
+        if (self.progress.len > 0) jobs.gpa.free(self.progress);
+        self.progress = next;
+        self.display.deinit(jobs.gpa);
+        self.display = .{};
+        self.progress_seq +%= 1;
+        return self.progress_seq;
+    }
+
+    fn setProgress(self: *Job, raw: []const u8) void {
+        const clean = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
+        const jobs = self.jobs;
+        var listener: ?Jobs.Ended = null;
+        var seq: u64 = 0;
+        var label_copy: []const u8 = "";
+        var progress_copy: []const u8 = "";
+        {
+            jobs.mutex.lockUncancelable(jobs.io);
+            defer jobs.mutex.unlock(jobs.io);
+            seq = self.applyProgressLocked(clean) orelse return;
+            if (jobs.ended) |ended| {
+                if (ended.on_progress != null) {
+                    label_copy = jobs.gpa.dupe(u8, self.label) catch "";
+                    progress_copy = if (self.progress.len > 0) jobs.gpa.dupe(u8, self.progress) catch "" else "";
+                    jobs.sending += 1;
+                    listener = ended;
+                }
+            }
+        }
+        defer {
+            if (label_copy.len > 0) jobs.gpa.free(label_copy);
+            if (progress_copy.len > 0) jobs.gpa.free(progress_copy);
+        }
+        if (listener) |ended| {
+            ended.on_progress.?(
+                ended.ctx,
+                self.agent_id,
+                self.id,
+                seq,
+                self.call_id,
+                self.tool,
+                label_copy,
+                progress_copy,
+            );
+            jobs.finishSending();
+        }
     }
 
     const ActiveNested = struct { ctx: *anyopaque, cb: Jobs.NestedCallbacks };
@@ -1269,6 +1427,13 @@ const Job = struct {
             self.ended_ms = ended_ms;
             final_status = if (self.stopping) .stopped else outcome.status;
             self.status = final_status;
+            if (self.progress.len > 0) {
+                jobs.gpa.free(self.progress);
+                self.progress = "";
+            }
+            self.display.deinit(jobs.gpa);
+            self.display = .{};
+            self.progress_seq +%= 1;
             self.incomplete = outcome.incomplete;
             self.result_text = owned_text;
             self.done.set(io);
@@ -1996,4 +2161,130 @@ test "job output and wait forward the underlying tool's rich MIME body" {
     try testing.expect(!waited.is_error);
     try testing.expectEqual(@as(usize, 1), waited.body.len);
     try testing.expectEqualStrings("-old\n+new\n", waited.body[0].bundle.diff().?);
+}
+
+test "job progress updates Snapshot, Summary, and display with monotonic seq guard, and clears on finish" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Watcher = struct {
+        last_seq: u64 = 0,
+        last_text: std.ArrayList(u8) = .empty,
+        calls: usize = 0,
+        gpa: Allocator,
+
+        const Self = @This();
+
+        fn deinit(self: *Self) void {
+            self.last_text.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn noop(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: u32,
+            _: []const u8,
+            _: []const tools.content.Part,
+        ) void {}
+
+        fn onProgress(
+            raw: *anyopaque,
+            _: []const u8,
+            _: u32,
+            seq: u64,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            progress: []const u8,
+        ) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.last_seq = seq;
+            self.calls += 1;
+            self.last_text.clearRetainingCapacity();
+            self.last_text.appendSlice(self.gpa, progress) catch return;
+        }
+    };
+
+    var watcher: Watcher = .{ .gpa = testing.allocator };
+    defer watcher.deinit();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    jobs.ended = .{ .ctx = &watcher, .send = Watcher.noop, .on_progress = Watcher.onProgress };
+
+    var ready: Io.Event = .unset;
+    var done: Io.Event = .unset;
+    defer done.set(testing.io);
+    const Runner = struct {
+        ready: *Io.Event,
+        done: *Io.Event,
+
+        const Self = @This();
+
+        fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            handle.setProgress("step 1\nignored line 2");
+            self.ready.set(testing.io);
+            self.done.waitUncancelable(testing.io);
+            return .{ .status = .completed };
+        }
+
+        fn noopDeinit(_: Allocator, _: Io, _: *anyopaque) void {}
+    };
+    var runner: Runner = .{ .ready = &ready, .done = &done };
+    const id = try jobs.startTask("a1", .{
+        .call_id = "c1",
+        .tool = "worker",
+        .label = "run task",
+        .started = Io.Clock.awake.now(testing.io),
+        .state = &runner,
+        .run = Runner.run,
+        .deinit = Runner.noopDeinit,
+    });
+    ready.waitUncancelable(testing.io);
+
+    try testing.expectEqual(@as(usize, 1), watcher.calls);
+    try testing.expectEqualStrings("step 1", watcher.last_text.items);
+    const seq1 = watcher.last_seq;
+
+    // Matching sequence installs custom display; stale sequence is ignored.
+    const block1 = try tools.content.Block.init(testing.allocator, try tools.content.text(arena, "styled-1"));
+    defer block1.deinit(testing.allocator);
+    jobs.setDisplay(id, seq1, block1);
+
+    const snaps1 = try jobs.snapshot(arena);
+    try testing.expectEqual(@as(usize, 1), snaps1.len);
+    try testing.expectEqualStrings("step 1", snaps1[0].progress);
+    try testing.expectEqualStrings("styled-1", snaps1[0].display.text);
+
+    // Next progress update bumps seq; stale seq1 display must not overwrite.
+    jobs.setProgress(id, "step 2");
+    try testing.expect(watcher.last_seq > seq1);
+    try testing.expectEqualStrings("step 2", watcher.last_text.items);
+
+    const stale = try tools.content.Block.init(testing.allocator, try tools.content.text(arena, "stale"));
+    defer stale.deinit(testing.allocator);
+    jobs.setDisplay(id, seq1, stale);
+
+    const summaries = try jobs.list(arena, "a1");
+    try testing.expectEqual(@as(usize, 1), summaries.len);
+    try testing.expectEqualStrings("step 2", summaries[0].progress);
+
+    const snaps2 = try jobs.snapshot(arena);
+    try testing.expectEqualStrings("", snaps2[0].display.text);
+
+    // Finishing clears progress + display and rejects any late setDisplay.
+    const seq2 = watcher.last_seq;
+    done.set(testing.io);
+    var abort: Latch = .{};
+    try testing.expect((try jobs.wait(arena, "a1", id, 5000, &abort)) != null);
+
+    jobs.setDisplay(id, seq2, stale);
+    const snaps3 = try jobs.snapshot(arena);
+    try testing.expectEqualStrings("", snaps3[0].progress);
+    try testing.expectEqualStrings("", snaps3[0].display.text);
 }

@@ -451,6 +451,21 @@ fn postOutput(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
     self.core.postOutput(self.id, call_id, text);
 }
 
+pub fn progressSender(self: *const Session) tools.Progress {
+    return .{ .ctx = @constCast(self), .set = postProgress };
+}
+
+fn postProgress(
+    ctx: *anyopaque,
+    call_id: []const u8,
+    tool: []const u8,
+    summary: []const u8,
+    text: []const u8,
+) void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.core.postProgress(self.id, null, 0, call_id, tool, summary, text);
+}
+
 /// The current time in Unix milliseconds.
 fn clock(self: *const Session) i64 {
     return std.Io.Clock.real.now(self.core.io).toMilliseconds();
@@ -1280,6 +1295,7 @@ fn callContext(
         .seen = &self.seen,
         .agents = self.place.agents,
         .output = if (hidden) null else self.outputSender(),
+        .progress = if (hidden) null else self.progressSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),
         .lua = core.lua,
         .spill = self.core.spill,

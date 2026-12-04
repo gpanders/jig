@@ -1687,6 +1687,12 @@ pub const Tui = struct {
                         }
                         if (!self.replaying) self.view.noteOutput();
                     },
+                    .tool_progress => |prog| {
+                        self.view.last = null;
+                        const updated_job = self.onToolProgress(prog);
+                        self.transcript.apply(update);
+                        if (updated_job and !self.replaying) try self.showChrome();
+                    },
                     .reply_start => self.transcript.apply(update),
                     .text_delta,
                     .thinking_delta,
@@ -2869,6 +2875,9 @@ pub const Tui = struct {
 
     fn onJobStart(self: *Tui, job: protocol.Job) !void {
         self.transcript.startJob(job.call, job.status, job.code, job.result);
+        if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
+            self.transcript.setJobProgress(job.call, job.progress, job.display);
+        }
         for (self.jobs.items) |*existing| {
             if (std.mem.eql(u8, existing.id, job.id)) {
                 existing.deinit(self.gpa);
@@ -2891,12 +2900,39 @@ pub const Tui = struct {
             content.deinitBody(self.gpa, job.result);
             job.status = ended.status;
             job.code = ended.code;
+            if (job.progress.len > 0) {
+                self.gpa.free(job.progress);
+                job.progress = "";
+            }
+            job.display.deinit(self.gpa);
+            job.display = .{};
             job.result = ended.result;
             job.ended_ms = ended.ended_ms;
             self.transcript.endJob(job.call, ended.status, ended.code, job.result);
             return;
         }
         content.deinitBody(self.gpa, ended.result);
+    }
+
+    fn onToolProgress(self: *Tui, prog: @FieldType(protocol.Message, "tool_progress")) bool {
+        if (prog.call_id.len == 0) return false;
+        self.jobs.lockPointers();
+        defer self.jobs.unlockPointers();
+        var updated = false;
+        for (self.jobs.items) |*job| {
+            if (job.status != null or !std.mem.eql(u8, job.call, prog.call_id)) continue;
+            const next_progress = if (prog.text.len > 0) self.gpa.dupe(u8, prog.text) catch continue else "";
+            const next_display = if (prog.display.text.len > 0) prog.display.dupe(self.gpa) catch {
+                if (next_progress.len > 0) self.gpa.free(next_progress);
+                continue;
+            } else content.Block{};
+            if (job.progress.len > 0) self.gpa.free(job.progress);
+            job.display.deinit(self.gpa);
+            job.progress = next_progress;
+            job.display = next_display;
+            updated = true;
+        }
+        return updated;
     }
 
     fn onJobRemove(self: *Tui, id: []const u8) void {
@@ -2930,6 +2966,9 @@ pub const Tui = struct {
         defer self.jobs.unlockPointers();
         for (self.jobs.items) |job| {
             self.transcript.startJob(job.call, job.status, job.code, job.result);
+            if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
+                self.transcript.setJobProgress(job.call, job.progress, job.display);
+            }
         }
     }
 
@@ -3116,13 +3155,32 @@ pub const Tui = struct {
             .text = try arena.dupe(u8, job.tool),
             .resolved = name_style,
         });
-        const first_line = std.mem.sliceTo(job.summary, '\n');
-        if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool)) {
-            const shown = first_line[0..content.cut(first_line, 80)];
-            try left.append(arena, .{
-                .text = try arena.print("  {s}", .{shown}),
-                .resolved = row_style,
-            });
+        if (job.status == null and job.display.text.len > 0) {
+            try appendBlockSpans(arena, &left, job.display, selected, row_style, 80);
+        } else {
+            const first_line = std.mem.sliceTo(job.summary, '\n');
+            if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool)) {
+                const shown = first_line[0..content.cut(first_line, 80)];
+                try left.append(arena, .{
+                    .text = try arena.print("  {s}", .{shown}),
+                    .resolved = row_style,
+                });
+            }
+            if (job.status == null and job.progress.len > 0) {
+                const prog_line = std.mem.sliceTo(job.progress, '\n');
+                if (prog_line.len > 0) {
+                    const shown = prog_line[0..content.cut(prog_line, 80)];
+                    const sep = if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool))
+                        " \u{b7} "
+                    else
+                        "  ";
+                    try left.append(arena, .{
+                        .text = try arena.print("{s}{s}", .{ sep, shown }),
+                        .style = .{ .role = .muted },
+                        .resolved = if (selected) theme.selected else null,
+                    });
+                }
+            }
         }
 
         const end_ms = job.ended_ms orelse now_ms;
@@ -3151,6 +3209,35 @@ pub const Tui = struct {
 
     fn jobStatusIsError(status: protocol.Job.Status, code: ?u32) bool {
         return status == .failed or status == .signal or (status == .exited and (code orelse 0) != 0);
+    }
+
+    fn appendBlockSpans(
+        arena: std.mem.Allocator,
+        out: *std.ArrayList(row_view.Span),
+        block: content.Block,
+        selected: bool,
+        row_style: vaxis.Style,
+        limit: usize,
+    ) std.mem.Allocator.Error!void {
+        const line = std.mem.sliceTo(block.text, '\n');
+        if (line.len == 0) return;
+        const max_end = content.cut(line, limit);
+        try out.append(arena, .{ .text = "  ", .resolved = row_style });
+        if (block.runs.len == 0) {
+            try out.append(arena, .{ .text = try arena.dupe(u8, line[0..max_end]), .resolved = row_style });
+            return;
+        }
+        for (block.runs) |span| {
+            const start = @min(@as(usize, span.start), max_end);
+            const end = @min(@as(usize, span.start) + span.len, max_end);
+            if (start >= end) continue;
+            const plain_style = span.style.role == .normal and !span.style.bold and !span.style.italic;
+            try out.append(arena, .{
+                .text = try arena.dupe(u8, line[start..end]),
+                .style = span.style,
+                .resolved = if (selected or plain_style) row_style else null,
+            });
+        }
     }
 
     fn jobStatusGlyph(
@@ -8595,6 +8682,75 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     // Setting jobs.max_rows = 0 disables the automatic strip.
     try harness.setOptions("{\"jobs\": {\"max_rows\": 0}}");
     try testing.expectEqual(@as(usize, 0), tui.view.job_rows.len);
+}
+
+test "tool_progress updates foreground tool row and background job strip and clears on finish" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+
+    // Foreground call: tool_progress updates transcript row, tool_result clears it.
+    try harness.apply(.{ .tool_call = .{
+        .id = try testing.allocator.dupe(u8, "c-fg"),
+        .name = try testing.allocator.dupe(u8, "lua"),
+        .summary = .{ .text = try testing.allocator.dupe(u8, "poll") },
+    } });
+    try harness.apply(.{ .tool_start = .{
+        .call_id = try testing.allocator.dupe(u8, "c-fg"),
+        .started_ms = now_ms - 1000,
+        .actions = &.{},
+    } });
+    try harness.apply(.{ .tool_progress = .{
+        .call_id = try testing.allocator.dupe(u8, "c-fg"),
+        .text = try testing.allocator.dupe(u8, "step 2/5"),
+    } });
+    try testing.expectEqualStrings("step 2/5", tui.transcript.items.items[0].tool.progress);
+
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try testing.allocator.dupe(u8, "c-fg"),
+        .summary = .{ .text = try testing.allocator.dupe(u8, "ok") },
+        .is_error = false,
+        .time = now_ms,
+    } });
+    try testing.expectEqualStrings("", tui.transcript.items.items[0].tool.progress);
+    try testing.expectEqualStrings("", tui.transcript.items.items[0].tool.progress_display.text);
+
+    // Background job: tool_progress updates both default strip rendering and custom display, then clears on job_end.
+    const bg_job = try makeJob(testing.allocator, "s1/1", "c-bg", "lua", "poll CI", now_ms - 5000);
+    try harness.apply(.{ .job_start = bg_job });
+    try harness.apply(.{ .tool_progress = .{
+        .call_id = try testing.allocator.dupe(u8, "c-bg"),
+        .text = try testing.allocator.dupe(u8, "waiting on build"),
+    } });
+    try testing.expectEqual(@as(usize, 1), tui.view.job_rows.len);
+    const default_row = try row_view.plain(arena, tui.view.job_rows[0][0]);
+    try testing.expect(std.mem.find(u8, default_row, "poll CI \u{b7} waiting on build") != null);
+
+    // Custom display from renderprogress replaces the summary + progress text while running.
+    try harness.apply(.{ .tool_progress = .{
+        .call_id = try testing.allocator.dupe(u8, "c-bg"),
+        .text = try testing.allocator.dupe(u8, "2/5"),
+        .display = .{ .text = try testing.allocator.dupe(u8, "[##---] 2/5") },
+    } });
+    const custom_row = try row_view.plain(arena, tui.view.job_rows[0][0]);
+    try testing.expect(std.mem.find(u8, custom_row, "[##---] 2/5") != null);
+    try testing.expect(std.mem.find(u8, custom_row, "poll CI") == null);
+
+    // Ending the job clears live progress and display.
+    try harness.apply(.{ .job_end = .{
+        .id = try testing.allocator.dupe(u8, "s1/1"),
+        .status = .completed,
+        .ended_ms = now_ms,
+    } });
+    try testing.expectEqualStrings("", tui.jobs.items[0].progress);
+    try testing.expectEqualStrings("", tui.jobs.items[0].display.text);
 }
 
 test "core_ended clears job_rows so redrawing before reattach does not read freed job memory" {
