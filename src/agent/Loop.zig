@@ -615,8 +615,35 @@ const Calls = struct {
     running: std.ArrayList(Running) = .empty,
     /// The calls that have not started, and their agents.
     pending: std.ArrayList(Pending) = .empty,
+    /// Completed nested calls whose detached background job is still running,
+    /// keyed by wire `job_id`, so late UI replays still see the parent call.
+    detached: std.ArrayList(Detached) = .empty,
 
-    const Pending = struct { id: []const u8, agent: *const Node };
+    const Detached = struct {
+        job_id: []const u8,
+        agent: *const Node,
+        nested_call: protocol.Message,
+
+        fn deinit(self: *Detached, gpa: Allocator) void {
+            gpa.free(self.job_id);
+            self.nested_call.deinit(gpa);
+            self.* = undefined;
+        }
+    };
+
+    const Pending = struct {
+        id: []const u8,
+        agent: *const Node,
+        nested_call: ?protocol.Message = null,
+        job_id: ?[]const u8 = null,
+
+        fn deinit(self: *Pending, gpa: Allocator) void {
+            gpa.free(self.id);
+            if (self.nested_call) |msg| msg.deinit(gpa);
+            if (self.job_id) |jid| gpa.free(jid);
+            self.* = undefined;
+        }
+    };
 
     const Running = struct {
         id: []const u8,
@@ -625,12 +652,18 @@ const Calls = struct {
         actions: []const actions.Available,
         /// The agent that makes the call.
         agent: *const Node,
+        /// Owned `.tool_call` copy for nested calls (`parent != null`), for replay while in flight.
+        nested_call: ?protocol.Message = null,
+        /// Wire job id attached if this nested call detached a background job.
+        job_id: ?[]const u8 = null,
         /// The end of the call's output, for a replay.
         output: std.ArrayList(u8) = .empty,
 
         fn deinit(self: *Running, gpa: Allocator) void {
             gpa.free(self.id);
             actions.freeList(gpa, self.actions);
+            if (self.nested_call) |msg| msg.deinit(gpa);
+            if (self.job_id) |jid| gpa.free(jid);
             self.output.deinit(gpa);
             self.* = undefined;
         }
@@ -654,21 +687,36 @@ const Calls = struct {
         self.clear(gpa);
         self.running.deinit(gpa);
         self.pending.deinit(gpa);
+        self.detached.deinit(gpa);
         self.* = undefined;
     }
 
     fn clear(self: *Calls, gpa: Allocator) void {
         for (self.running.items) |*call| call.deinit(gpa);
         self.running.clearRetainingCapacity();
-        for (self.pending.items) |pending| gpa.free(pending.id);
+        for (self.pending.items) |*pending| pending.deinit(gpa);
         self.pending.clearRetainingCapacity();
+        for (self.detached.items) |*entry| entry.deinit(gpa);
+        self.detached.clearRetainingCapacity();
     }
 
-    /// Drops the calls of `agent`, once its run ended.
+    /// Drops the foreground calls of `agent`, once its run ended.
+    /// Nested calls (`nested_call != null`) may belong to a still-running
+    /// background job and stay tracked until their own `tool_result` arrives.
     fn endRun(self: *Calls, gpa: Allocator, agent: *const Node) void {
+        self.dropFor(gpa, agent, false);
+    }
+
+    /// Drops all calls of `agent`, including nested calls, when `agent` ends.
+    fn dropAll(self: *Calls, gpa: Allocator, agent: *const Node) void {
+        self.dropFor(gpa, agent, true);
+    }
+
+    fn dropFor(self: *Calls, gpa: Allocator, agent: *const Node, include_nested: bool) void {
         var at: usize = 0;
         while (at < self.running.items.len) {
-            if (self.running.items[at].agent != agent) {
+            const entry = self.running.items[at];
+            if (entry.agent != agent or (!include_nested and entry.nested_call != null)) {
                 at += 1;
                 continue;
             }
@@ -677,11 +725,24 @@ const Calls = struct {
         }
         at = 0;
         while (at < self.pending.items.len) {
-            if (self.pending.items[at].agent != agent) {
+            const entry = self.pending.items[at];
+            if (entry.agent != agent or (!include_nested and entry.nested_call != null)) {
                 at += 1;
                 continue;
             }
-            gpa.free(self.pending.swapRemove(at).id);
+            var pending = self.pending.swapRemove(at);
+            pending.deinit(gpa);
+        }
+        if (include_nested) {
+            at = 0;
+            while (at < self.detached.items.len) {
+                if (self.detached.items[at].agent != agent) {
+                    at += 1;
+                    continue;
+                }
+                var entry = self.detached.orderedRemove(at);
+                entry.deinit(gpa);
+            }
         }
     }
 
@@ -695,10 +756,22 @@ const Calls = struct {
         return null;
     }
 
-    /// Adds the call `id` of `agent` to the calls that have not started.
-    fn addPending(self: *Calls, gpa: Allocator, id: []const u8, agent: *const Node) void {
-        const copy = gpa.dupe(u8, id) catch return;
-        self.pending.append(gpa, .{ .id = copy, .agent = agent }) catch gpa.free(copy);
+    /// Adds `call` of `agent` to the calls that have not started.
+    fn addPending(
+        self: *Calls,
+        gpa: Allocator,
+        call: @FieldType(protocol.Message, "tool_call"),
+        agent: *const Node,
+    ) void {
+        const copy = gpa.dupe(u8, call.id) catch return;
+        const nested: ?protocol.Message = if (call.parent != null)
+            if (wire.own(@TypeOf(call), gpa, call)) |owned| .{ .tool_call = owned } else |_| null
+        else
+            null;
+        self.pending.append(gpa, .{ .id = copy, .agent = agent, .nested_call = nested }) catch {
+            gpa.free(copy);
+            if (nested) |msg| msg.deinit(gpa);
+        };
     }
 
     /// Records the start of a call. A call that is not pending is the call of `fallback`.
@@ -712,16 +785,67 @@ const Calls = struct {
         errdefer gpa.free(id);
         const list = try actions.copyList(gpa, started.actions);
         errdefer actions.freeList(gpa, list);
-        const agent = for (self.pending.items, 0..) |pending, at| {
+        var agent: *const Node = fallback;
+        var nested_call: ?protocol.Message = null;
+        var job_id: ?[]const u8 = null;
+        errdefer if (nested_call) |msg| msg.deinit(gpa);
+        errdefer if (job_id) |jid| gpa.free(jid);
+        for (self.pending.items, 0..) |pending, at| {
             if (!std.mem.eql(u8, pending.id, id)) continue;
             const found = self.pending.swapRemove(at);
             gpa.free(found.id);
-            break found.agent;
-        } else fallback;
-        try self.running.append(
-            gpa,
-            .{ .id = id, .started_ms = started.started_ms, .actions = list, .agent = agent },
-        );
+            agent = found.agent;
+            nested_call = found.nested_call;
+            job_id = found.job_id;
+            break;
+        }
+        try self.running.append(gpa, .{
+            .id = id,
+            .started_ms = started.started_ms,
+            .actions = list,
+            .agent = agent,
+            .nested_call = nested_call,
+            .job_id = job_id,
+        });
+    }
+
+    fn attachJob(self: *Calls, gpa: Allocator, call_id: []const u8, job_id: []const u8) void {
+        if (call_id.len == 0 or job_id.len == 0) return;
+        if (self.index(call_id)) |at| {
+            const call = &self.running.items[at];
+            if (call.nested_call == null or call.job_id != null) return;
+            call.job_id = gpa.dupe(u8, job_id) catch return;
+            return;
+        }
+        for (self.pending.items) |*pending| {
+            if (!std.mem.eql(u8, pending.id, call_id)) continue;
+            if (pending.nested_call == null or pending.job_id != null) return;
+            pending.job_id = gpa.dupe(u8, job_id) catch return;
+            return;
+        }
+    }
+
+    fn endJob(self: *Calls, gpa: Allocator, job_id: []const u8) void {
+        for (self.detached.items, 0..) |entry, at| {
+            if (!std.mem.eql(u8, entry.job_id, job_id)) continue;
+            var removed = self.detached.orderedRemove(at);
+            removed.deinit(gpa);
+            return;
+        }
+        for (self.running.items) |*call| {
+            const jid = call.job_id orelse continue;
+            if (!std.mem.eql(u8, jid, job_id)) continue;
+            gpa.free(jid);
+            call.job_id = null;
+            return;
+        }
+        for (self.pending.items) |*pending| {
+            const jid = pending.job_id orelse continue;
+            if (!std.mem.eql(u8, jid, job_id)) continue;
+            gpa.free(jid);
+            pending.job_id = null;
+            return;
+        }
     }
 
     fn show(self: *Calls, gpa: Allocator, id: []const u8, text: []const u8) void {
@@ -731,12 +855,46 @@ const Calls = struct {
         call.show(gpa, text) catch {};
     }
 
-    /// Drops the call `id`. False when it does not run.
+    /// Drops the call `id`. False when it does not run. If the call is a
+    /// nested call that detached a still-running background job, preserves its
+    /// `.tool_call` in `detached` until `endJob` is called.
     fn end(self: *Calls, gpa: Allocator, id: []const u8) bool {
-        const at = self.index(id) orelse return false;
-        var call = self.running.orderedRemove(at);
-        call.deinit(gpa);
-        return true;
+        if (self.index(id)) |at| {
+            var call = self.running.orderedRemove(at);
+            if (call.job_id) |jid| {
+                if (call.nested_call) |msg| {
+                    if (self.detached.append(gpa, .{
+                        .job_id = jid,
+                        .agent = call.agent,
+                        .nested_call = msg,
+                    })) {
+                        call.job_id = null;
+                        call.nested_call = null;
+                    } else |_| {}
+                }
+            }
+            call.deinit(gpa);
+            return true;
+        }
+        for (self.pending.items, 0..) |pending, at| {
+            if (!std.mem.eql(u8, pending.id, id)) continue;
+            var found = self.pending.swapRemove(at);
+            if (found.job_id) |jid| {
+                if (found.nested_call) |msg| {
+                    if (self.detached.append(gpa, .{
+                        .job_id = jid,
+                        .agent = found.agent,
+                        .nested_call = msg,
+                    })) {
+                        found.job_id = null;
+                        found.nested_call = null;
+                    } else |_| {}
+                }
+            }
+            found.deinit(gpa);
+            break;
+        }
+        return false;
     }
 
     fn index(self: *const Calls, id: []const u8) ?usize {
@@ -1700,6 +1858,8 @@ fn observe(self: *Loop, message: protocol.Message) void {
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
         .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
+        .job_start => |job| self.calls.attachJob(self.core.gpa, job.call, job.id),
+        .job_end => |ended| self.calls.endJob(self.core.gpa, ended.id),
         else => {},
     }
 }
@@ -1714,7 +1874,7 @@ fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
 /// Handles `message` from the session of `agent`, which a worker holds.
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.keep(agent, message);
-    if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call.id, agent);
+    if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call, agent);
     const shown = reachesUis(agent, message);
     if (shown) self.observe(message);
     if (message == .notice) {
@@ -2663,10 +2823,33 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
         }
     }
     {
+        self.calls.detached.lockPointers();
+        defer self.calls.detached.unlockPointers();
+        for (self.calls.detached.items) |entry| {
+            if (entry.agent != agent) continue;
+            const shown = entry.nested_call.tool_call;
+            self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+        }
+    }
+    {
+        self.calls.pending.lockPointers();
+        defer self.calls.pending.unlockPointers();
+        for (self.calls.pending.items) |pending| {
+            if (pending.agent != agent) continue;
+            const nested = pending.nested_call orelse continue;
+            const shown = nested.tool_call;
+            self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+        }
+    }
+    {
         self.calls.running.lockPointers();
         defer self.calls.running.unlockPointers();
         for (self.calls.running.items) |call| {
             if (call.agent != agent) continue;
+            if (call.nested_call) |nested| {
+                const shown = nested.tool_call;
+                self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+            }
             const start: @FieldType(protocol.Message, "tool_start") = .{
                 .call_id = call.id,
                 .started_ms = call.started_ms,
@@ -3187,6 +3370,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     if (agent.stop_reason) |reason| gpa.free(reason);
     for (agent.hook_prompts.items()) |prompt| gpa.free(prompt);
     self.send(agent.end.?);
+    self.calls.dropAll(gpa, agent);
     self.clients.endSubscriptions(agent.id);
     if (self.core.on_agent_end) |cb| cb.call(cb.ctx, agent.id);
     self.tree.remove(agent);

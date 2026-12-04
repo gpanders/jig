@@ -10042,6 +10042,204 @@ test "background lua nests its tool calls and child agent tool calls under the l
     try testing.expect(saw_child_read);
 }
 
+test "replaying root while background lua runs a child agent replays the nested agent call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const file_path = try dir.write("note.txt", "hello\n");
+    const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, dir.tmp.dir, session_id, dir.root);
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.session_id = session_id;
+    options.journal = journal;
+    options.session_dir = dir.tmp.dir;
+
+    const lua_script =
+        \\local reply, err = jig.tools.agent({ description = "worker", prompt = "read note" })
+        \\assert(err == nil, tostring(err))
+        \\return reply
+    ;
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = lua_script,
+        .background = true,
+    }, .{});
+
+    var late: EventLog = .{};
+    defer late.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("l1", "lua", lua_args)},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"launched"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("r0", "read", read_args)},
+            .finish = .tool_calls,
+            .hold = true,
+            .prompt = "read note",
+        },
+        .{
+            .calls = &.{toolCall("r1", "read", read_args)},
+            .finish = .tool_calls,
+            .prompt = "read note",
+        },
+        .{ .text = &.{"read ok"}, .prompt = "read note" },
+        .{ .text = &.{"all done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    // Wait until the root turn finishes (endRun ran!) AND the child agent has started (held before emitting r1).
+    try harness.log.waitForRunEnds(1);
+    try harness.log.waitFor(.agent_start, 1);
+
+    // A fresh UI attaches and replays root while background lua + child agent are in flight.
+    try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id) });
+    try harness.sendFrom(late.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id) },
+    });
+    try late.waitFor(.replay_end, 1);
+
+    // Release the held child agent so it emits `read` (parent = "l1/1") and finishes.
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+    try late.waitForRunEnds(1);
+
+    var saw_lua = false;
+    var saw_nested_agent = false;
+    var saw_nested_before_child = false;
+    var saw_child_read = false;
+    for (late.events.items) |ev| {
+        switch (ev) {
+            .tool_call => |call| {
+                if (std.mem.eql(u8, call.id, "l1")) {
+                    saw_lua = true;
+                } else if (std.mem.eql(u8, call.id, "l1/1")) {
+                    try testing.expectEqualStrings("l1", call.parent.?);
+                    try testing.expectEqualStrings("agent", call.name);
+                    saw_nested_agent = true;
+                } else if (std.mem.endsWith(u8, call.id, "/r1")) {
+                    try testing.expectEqualStrings("l1/1", call.parent.?);
+                    saw_nested_before_child = saw_nested_agent;
+                    saw_child_read = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_lua);
+    try testing.expect(saw_nested_agent);
+    try testing.expect(saw_child_read);
+    try testing.expect(saw_nested_before_child);
+}
+
+test "replaying root while a detached agent spawned from lua still runs replays its nested call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const file_path = try dir.write("note.txt", "hello\n");
+    const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, dir.tmp.dir, session_id, dir.root);
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.session_id = session_id;
+    options.journal = journal;
+    options.session_dir = dir.tmp.dir;
+
+    const lua_script =
+        \\local text, err = jig.tools.agent({ description = "worker", prompt = "read note", background = true })
+        \\assert(err == nil, tostring(err))
+        \\return text
+    ;
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script = lua_script,
+        .background = true,
+    }, .{});
+
+    var late: EventLog = .{};
+    defer late.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("l1", "lua", lua_args)},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"launched"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("r0", "read", read_args)},
+            .finish = .tool_calls,
+            .hold = true,
+            .prompt = "read note",
+        },
+        .{
+            .calls = &.{toolCall("r1", "read", read_args)},
+            .finish = .tool_calls,
+            .prompt = "read note",
+        },
+        .{ .text = &.{"read ok"}, .prompt = "read note" },
+        .{ .text = &.{"lua ended"}, .prompt = "go" },
+        .{ .text = &.{"agent ended"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.agent_start, 1);
+    // Wait until background lua (and its detached nested agent call l1/1) has finished while child agent 1 is held.
+    try harness.log.waitForRunEnds(2);
+
+    try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id) });
+    try harness.sendFrom(late.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id) },
+    });
+    try late.waitFor(.replay_end, 1);
+
+    harness.script.release();
+    try harness.log.waitForRunEnds(3);
+    try late.waitForRunEnds(1);
+
+    var saw_nested_agent = false;
+    var saw_nested_before_child = false;
+    var saw_child_read = false;
+    for (late.events.items) |ev| {
+        switch (ev) {
+            .tool_call => |call| {
+                if (std.mem.eql(u8, call.id, "l1/1")) {
+                    try testing.expectEqualStrings("l1", call.parent.?);
+                    saw_nested_agent = true;
+                } else if (std.mem.endsWith(u8, call.id, "/r1")) {
+                    try testing.expectEqualStrings("l1/1", call.parent.?);
+                    saw_nested_before_child = saw_nested_agent;
+                    saw_child_read = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_nested_agent);
+    try testing.expect(saw_child_read);
+    try testing.expect(saw_nested_before_child);
+}
+
 test "agent prompt includes lua guidance only when lua is enabled" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
