@@ -31,6 +31,7 @@ jig = {}
 ---@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects this context's agent. Returns false when the context has no agent, if the core loop is not running, or on allocation failure.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set. Canceled automatically when the agent ends.
+---@field actions? table<string, jig.Action|table<string, jig.Action>> The core, tool, and extension actions that the agent can run now, read-only: `interrupt` while a run is active, `recall` while prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
 ---@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
@@ -570,27 +571,19 @@ function jig.ui.action(name, args) end
 ---@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.
 ---@field label string Human-readable label.
 ---@field description? string Optional longer description shown in UI action pickers.
----@field trigger? fun(): boolean Runs the action. Returns false if it can no longer run. Only present in `jig.actions`.
+---@field trigger? fun(): boolean Runs the action for the agent of the context. Returns false if it can no longer run. Only present in `ctx.actions`.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
 ---@field label string Short human-readable label.
 ---@field description? string Optional longer description.
 ---@field ui? string|string[] Restricts this action to UIs whose attach name matches (omitted means every UI).
----@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from a UI or `jig.actions`.
+---@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from a UI or `ctx.actions`.
 
----Registers a named action exposed to UIs and `jig.actions`.
+---Registers a named action exposed to UIs and `ctx.actions`.
 ---Registering an existing name replaces it.
 ---@param action jig.ActionSpec
 function jig.action(action) end
-
----Currently available core, tool, and extension actions, read-only: `interrupt`
----while a run is active, `recall` while prompts are queued, `send_now` while
----prompts are queued during an active run, `compact` while idle with a usable
----model, running tool actions under the tool's name (such as
----`jig.actions.bash.background`), and actions registered with `jig.action`.
----@type table<string, jig.Action|table<string, jig.Action>>
-jig.actions = {}
 
 ---@class jig.Paths Paths used by Jig. Any path Jig cannot determine is nil.
 ---@field config? string Configuration directory containing init.lua.

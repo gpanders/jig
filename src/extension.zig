@@ -707,14 +707,6 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "__index");
         _ = c.lua_setmetatable(state, -2);
         c.lua_setfield(state, -2, "tools");
-        c.lua_createtable(state, 0, 2);
-        c.lua_pushlightuserdata(state, self);
-        c.lua_pushcclosure(state, jigIndex, 1);
-        c.lua_setfield(state, -2, "__index");
-        c.lua_pushlightuserdata(state, self);
-        c.lua_pushcclosure(state, jigNewIndex, 1);
-        c.lua_setfield(state, -2, "__newindex");
-        _ = c.lua_setmetatable(state, -2);
         c.lua_setglobal(state, "jig");
         c.lua_createtable(state, 0, 1);
         c.lua_pushlightuserdata(state, self);
@@ -2760,12 +2752,22 @@ fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
 }
 
 const ctx_meta = "jig.ctx";
+/// The key of the agent id in a ctx table.
+var ctx_agent_key: u8 = 0;
 
-/// `ctx.fs`, `ctx.exec`, and `ctx.emit`, made on first use.
+/// `ctx.fs`, `ctx.exec`, `ctx.emit` and `ctx.actions`, made on first use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
     const key = lua.string(state, 2).?;
+    if (std.mem.eql(u8, key, "actions")) {
+        if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
+        pushActions(state, Host.of(state), lua.string(state, -1).?);
+        c.lua_pushvalue(state, 2);
+        c.lua_pushvalue(state, -2);
+        c.lua_rawset(state, 1);
+        return 1;
+    }
     if (std.mem.eql(u8, key, "emit")) {
         const host = Host.of(state);
         c.lua_pushlightuserdata(state, host);
@@ -2817,6 +2819,8 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_setfield(state, -2, "jobs");
     bindContextMethods(state, host, run);
     const agent_id = run.agent_id orelse return;
+    lua.pushString(state, agent_id);
+    c.lua_rawsetp(state, -2, &ctx_agent_key);
     const title = if (host.core.title) |get_title|
         get_title(host.core.ctx, @constCast(host).jobArena(), agent_id)
     else
@@ -4666,11 +4670,14 @@ fn pushHint(state: State, hint: ui_status.Hint) void {
     });
 }
 
-/// Pushes `jig.actions`: each action that can run now, at its name, with
-/// `trigger`.
-fn pushActions(state: State, host: *Host) void {
+/// Pushes `ctx.actions`: each action that `agent` can run now, at its
+/// name, with `trigger`.
+fn pushActions(state: State, host: *Host, agent: []const u8) void {
     const arena = host.jobArena();
-    const hints = if (host.core.list_actions) |list| list(host.core.ctx, arena, "") catch outOfMemory(state) else &.{};
+    const hints = if (host.core.list_actions) |list|
+        list(host.core.ctx, arena, agent) catch outOfMemory(state)
+    else
+        &.{};
     c.lua_createtable(state, 0, @intCast(hints.len));
     for (hints) |hint| {
         const top = c.lua_gettop(state);
@@ -4690,7 +4697,8 @@ fn pushActions(state: State, host: *Host) void {
         pushHint(state, hint);
         c.lua_pushlightuserdata(state, host);
         lua.pushString(state, hint.name);
-        c.lua_pushcclosure(state, triggerAction, 2);
+        lua.pushString(state, agent);
+        c.lua_pushcclosure(state, triggerAction, 3);
         c.lua_setfield(state, -2, "trigger");
         c.lua_rawset(state, -3);
         c.lua_settop(state, top);
@@ -4701,7 +4709,8 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const name = lua.string(state, c.lua_upvalueindex(2)).?;
-    const ran = if (host.core.trigger_action) |trigger| trigger(host.core.ctx, "", name) else false;
+    const agent = lua.string(state, c.lua_upvalueindex(3)).?;
+    const ran = if (host.core.trigger_action) |trigger| trigger(host.core.ctx, agent, name) else false;
     c.lua_pushboolean(state, @intFromBool(ran));
     return 1;
 }
@@ -6458,18 +6467,6 @@ fn readAt(state: State, comptime T: type, arena: Allocator, index: c_int, who: [
     };
 }
 
-/// `jig.actions`, which the metatable of `jig` serves.
-fn jigIndex(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const key = lua.string(state, 2) orelse "";
-    if (std.mem.eql(u8, key, "actions")) {
-        pushActions(state, Host.of(state));
-        return 1;
-    }
-    c.lua_pushnil(state);
-    return 1;
-}
-
 /// Publishes the value of a name of `jig.var` and keeps it in the table
 /// that the second upvalue holds.
 fn varNewIndex(state_or_null: ?State) callconv(.c) c_int {
@@ -6481,14 +6478,6 @@ fn varNewIndex(state_or_null: ?State) callconv(.c) c_int {
     host.vars.set(name, json) catch outOfMemory(state);
     c.lua_settop(state, 3);
     c.lua_rawset(state, c.lua_upvalueindex(2));
-    return 0;
-}
-
-fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const key = lua.string(state, 2) orelse "";
-    if (std.mem.eql(u8, key, "actions")) lua.raise(state, "jig.actions cannot be set", .{});
-    c.lua_rawset(state, 1);
     return 0;
 }
 
@@ -10116,24 +10105,24 @@ test "a change_directory hook gets the old and new directory and the ctx of the 
 const FakeActor = struct {
     hints: []const ui_status.Hint = &.{},
     triggered: std.ArrayList(u8) = .empty,
+    listed: std.ArrayList(u8) = .empty,
 
     fn coreHooks(self: *FakeActor) Host.CoreHooks {
         return .{ .ctx = self, .list_actions = list, .trigger_action = trigger };
     }
 
     fn list(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const ui_status.Hint {
-        _ = agent;
         const self: *FakeActor = @ptrCast(@alignCast(ctx));
+        try self.listed.print(testing.allocator, "{s};", .{agent});
         return arena.dupe(ui_status.Hint, self.hints);
     }
 
     fn trigger(ctx: *anyopaque, agent: []const u8, name: []const u8) bool {
-        _ = agent;
         const self: *FakeActor = @ptrCast(@alignCast(ctx));
         for (self.hints) |hint| {
             if (!std.mem.eql(u8, hint.name, name)) continue;
             // ziglint-ignore: Z026
-            self.triggered.print(testing.allocator, "{s};", .{name}) catch {};
+            self.triggered.print(testing.allocator, "{s} {s};", .{ agent, name }) catch {};
             return true;
         }
         return false;
@@ -10165,14 +10154,6 @@ test "assigning a key of jig.var publishes its value" {
         try t.load(case[0]);
         try testing.expectStringEndsWith(t.lastNotice(), case[1]);
     }
-}
-
-test "jig.actions cannot be assigned" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    try t.load("jig.actions = {}");
-    try testing.expectStringEndsWith(t.lastNotice(), "jig.actions cannot be set");
 }
 
 test "an action that fails gives a notice" {
@@ -10294,34 +10275,45 @@ test "an action waits for a command while other Lua code runs" {
     try t.loadClean("assert(code == 0)");
 }
 
-test "jig.actions lists active actions and runs them via trigger" {
+test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    try t.loadClean("assert(next(jig.actions) == nil)");
-
     var fake: FakeActor = .{ .hints = &.{
         .{ .name = "bash.background", .label = "run in background" },
         .{ .name = "interrupt", .label = "interrupt" },
         .{ .name = "mine.go", .label = "go" },
     } };
     defer fake.triggered.deinit(testing.allocator);
+    defer fake.listed.deinit(testing.allocator);
     t.host.core = fake.coreHooks();
     try t.loadClean(
-        \\local a = jig.actions
-        \\assert(a.bash.background.label == "run in background")
-        \\assert(a.bash.background.name == "bash.background")
-        \\assert(a.bash.background.key == nil and a.interrupt.key == nil)
-        \\assert(a.bash.stop == nil)
-        \\assert(a.bash.background.trigger() == true)
-        \\assert(a.interrupt.trigger() == true)
+        \\jig.tool { name = "act", execute = function(ctx)
+        \\  local a = ctx.actions
+        \\  assert(a == ctx.actions)
+        \\  assert(a.bash.background.label == "run in background")
+        \\  assert(a.bash.background.name == "bash.background")
+        \\  assert(a.bash.background.key == nil and a.interrupt.key == nil)
+        \\  assert(a.bash.stop == nil)
+        \\  assert(a.bash.background.trigger() == true)
+        \\  assert(a.interrupt.trigger() == true)
+        \\  stale = a.mine.go
+        \\  return "ok"
+        \\end }
+        \\jig.on("ui_attach", function(ctx) outside = ctx.actions end)
     );
-    try testing.expectEqualStrings("bash.background;interrupt;", fake.triggered.items);
+    t.dir.metadata.agent_id = "s/2";
+    try testing.expectEqualStrings("ok", t.call("act", "{}").text);
+    try testing.expectEqualStrings("s/2;", fake.listed.items);
+    try testing.expectEqualStrings("s/2 bash.background;s/2 interrupt;", fake.triggered.items);
 
     // An action that ended by the time it is triggered does not run.
-    try t.loadClean("local stale = jig.actions.mine.go; jig.ended = stale");
     fake.hints = fake.hints[0..2];
-    try t.loadClean("assert(jig.ended.trigger() == false)");
+    try t.loadClean("assert(stale.trigger() == false)");
+
+    _ = try t.uiOptions();
+    try t.loadClean("assert(outside == nil)");
+    try t.loadClean("assert(jig.actions == nil)");
 }
 
 test "jig.action registers, replaces, validates and exposes custom actions" {
@@ -11189,7 +11181,7 @@ test "the type definitions have an entry for every function of jig" {
     try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.platform = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.actions = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\n---@field actions? ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
     inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
         try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);

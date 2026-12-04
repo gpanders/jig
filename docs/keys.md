@@ -127,7 +127,7 @@ A running tool can expose actions named `<tool>.<action>`, such as `bash.stop` (
 
 ### Extension actions
 
-Use `jig.action` to register named actions from Lua. Registered actions appear in the command palette and `jig.actions`, and can be bound in `event.options.keys`:
+Use `jig.action` to register named actions from Lua. Registered actions appear in the command palette and `ctx.actions`, and can be bound in `event.options.keys`:
 
 ```lua
 jig.action {
@@ -154,17 +154,19 @@ end)
 
 ## Trigger actions from Lua
 
-`jig.actions` is a read-only nested table of currently available core, tool, and extension actions. Each leaf entry contains `name`, `label`, `description` (when set), and `trigger()`.
+`ctx.actions` is a read-only nested table of the core, tool, and extension actions that the agent of `ctx` can run now. Each leaf entry contains `name`, `label`, `description` (when set), and `trigger()`. A context without an agent has no `ctx.actions`.
 
 ```lua
-local background = jig.actions.bash and jig.actions.bash.background
-if background then
-  print(background.label)
-  background.trigger()
-end
+jig.on("turn_end", function(ctx)
+  local background = ctx.actions.bash and ctx.actions.bash.background
+  if background then
+    print(background.label)
+    background.trigger()
+  end
+end)
 ```
 
-`trigger()` takes no arguments and returns `false` if the action is no longer available when invoked.
+`trigger()` takes no arguments, runs the action for the agent of `ctx`, and returns `false` if the action is no longer available when invoked.
 
 To invoke a UI's own action from Lua, call `jig.ui.action(name, args?)` with `"<ui>.<action>"` and an optional JSON-encodable table of arguments:
 

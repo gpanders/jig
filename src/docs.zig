@@ -253,7 +253,6 @@ test "every name of the Lua API in the docs is in its types" {
     try testing.expect(names.items.len > 20);
     // Dynamic or user-defined namespaces whose keys cannot be listed statically.
     const open = [_][]const u8{
-        "jig.actions.",
         "jig.agents.",
         "jig.paths.",
         "jig.prompt.",
