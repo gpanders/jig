@@ -38,6 +38,7 @@ const api_get_paths: std.StaticStringMap(void) = .initComptime(.{
     .{ "/sessions", {} },
     .{ "/status", {} },
     .{ "/dirs", {} },
+    .{ "/search", {} },
 });
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
@@ -669,6 +670,13 @@ pub const App = struct {
             };
             return respondJson(req, .ok, body);
         }
+        if (std.mem.eql(u8, path, "/search")) {
+            const raw = (queryParam(arena, query_raw, "q") catch null) orelse "";
+            const body = self.searchSessionsJson(arena, raw) catch {
+                return respondText(req, .internal_server_error, "failed to search sessions\n");
+            };
+            return respondJson(req, .ok, body);
+        }
         if (self.assets_dir) |dir| {
             if (serveDiskAsset(arena, self.io, dir, path)) |asset| {
                 return respondBytes(req, .ok, asset.content, asset.content_type);
@@ -782,6 +790,18 @@ pub const App = struct {
             },
         };
         respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
+    }
+
+    fn searchSessionsJson(self: *App, arena: Allocator, query: []const u8) ![]const u8 {
+        const max_search_results = 50;
+        const matches: []const session_dirs.SearchMatch = if (self.cores.sessions_root) |root|
+            try session_dirs.search(arena, self.io, root, query, max_search_results)
+        else
+            &.{};
+        var out: Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.write(matches);
+        return out.written();
     }
 
     fn handleUpload(self: *App, arena: Allocator, req: *http.Server.Request) void {
@@ -1348,6 +1368,7 @@ comptime {
 
 const testing = std.testing;
 const helpers = @import("testing.zig");
+const TestJournal = @import("Journal.zig");
 
 test "web: parseArgs handles attach targets, token-file, core args, and errors" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2365,8 +2386,7 @@ test "web: DELETE /sessions removes unlocked sessions and rejects locked, missin
     const sdir = try session_dirs.openDir(io, sessions_root, proj);
     defer sdir.close(io);
 
-    const Journal = @import("Journal.zig");
-    var j: Journal = undefined;
+    var j: TestJournal = undefined;
     const sid = "20260102T060000-abcdef03";
     try j.create(io, sdir, sid, proj);
     _ = try j.user("hello", 0);
@@ -2416,6 +2436,65 @@ test "web: DELETE /sessions removes unlocked sessions and rejects locked, missin
 
     const gone = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
     try testing.expectEqual(@as(u16, 404), gone.status);
+}
+
+test "web: GET /search requires token and returns matching session snippets" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sessions_root = try Io.Dir.path.join(arena, &.{ tmp.path(), "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ tmp.path(), "proj" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const sdir = try session_dirs.openDir(io, sessions_root, proj);
+    defer sdir.close(io);
+
+    var j: TestJournal = undefined;
+    const sid = "20260102T090000-abcdef44";
+    try j.create(io, sdir, sid, proj);
+    _ = try j.user("debug zebra socket timeout", 0);
+    j.close();
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env = try tmp.env(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = sessions_root,
+        .assets_dir = null,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+    defer {
+        app.requestReload();
+        _ = run_task.await(io);
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+
+    const no_tok = try rawHttp(arena, io, port, "GET", "/search?q=zebra", host, "");
+    try testing.expectEqual(@as(u16, 403), no_tok.status);
+
+    const hit = try rawHttp(arena, io, port, "GET", "/search?token=tok123&q=zebra+timeout", host, "");
+    try testing.expectEqual(@as(u16, 200), hit.status);
+    const matches = try std.json.parseFromSlice([]session_dirs.SearchMatch, arena, hit.body, .{});
+    try testing.expectEqual(@as(usize, 1), matches.value.len);
+    try testing.expectEqualStrings(sid, matches.value[0].id);
+    try testing.expect(session_dirs.findIgnoreCase(matches.value[0].snippet, "zebra") != null);
 }
 
 test "web: connectEventsClient returns Unavailable while stopping without opening a session" {

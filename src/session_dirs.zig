@@ -173,6 +173,233 @@ pub fn deleteSession(io: Io, root_path: []const u8, sid: []const u8) DeleteError
     return error.NotFound;
 }
 
+pub const SearchMatch = struct {
+    id: []const u8,
+    snippet: []const u8,
+};
+
+const max_search_terms = 16;
+const max_search_line = 256 * 1024;
+const max_snippet_bytes = 120;
+
+/// Searches saved session journals under `root_path` for whitespace-separated
+/// case-insensitive terms in `query`, returning up to `max_results` matches
+/// sorted newest first by session ID.
+pub fn search(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    query: []const u8,
+    max_results: usize,
+) ![]SearchMatch {
+    if (max_results == 0) return &.{};
+
+    var terms_buf: [max_search_terms][]const u8 = undefined;
+    var term_count: usize = 0;
+    var tok = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (tok.next()) |word| {
+        if (term_count >= max_search_terms) break;
+        terms_buf[term_count] = word;
+        term_count += 1;
+    }
+    if (term_count == 0) return &.{};
+    const terms = terms_buf[0..term_count];
+
+    const root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return &.{},
+        else => return err,
+    };
+    defer root_dir.close(io);
+
+    var results: std.ArrayList(SearchMatch) = .empty;
+    var proj_entries = root_dir.iterate();
+    while (try proj_entries.next(io)) |proj_entry| {
+        if (proj_entry.kind != .directory) continue;
+        const sub = root_dir.openDir(io, proj_entry.name, .{ .iterate = true }) catch continue;
+        defer sub.close(io);
+        var entries = sub.iterate();
+        while (try entries.next(io)) |entry| {
+            if (!isJournalName(entry.name)) continue;
+            if (try searchFile(arena, io, sub, entry.name, terms)) |snippet| {
+                const id = try arena.dupe(u8, entry.name[0..Journal.id_len]);
+                try results.append(arena, .{ .id = id, .snippet = snippet });
+            }
+        }
+    }
+
+    std.mem.sort(SearchMatch, results.items, {}, searchMatchNewer);
+    return results.items[0..@min(results.items.len, max_results)];
+}
+
+fn searchMatchNewer(_: void, a: SearchMatch, b: SearchMatch) bool {
+    return std.mem.order(u8, a.id, b.id) == .gt;
+}
+
+fn searchFile(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    terms: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    const file = dir.openFile(io, name, .{ .mode = .read_only }) catch return null;
+    defer file.close(io);
+
+    var read_buf: [8192]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    var scratch_state: std.heap.ArenaAllocator = .init(arena);
+    defer scratch_state.deinit();
+    var line: Io.Writer.Allocating = .init(arena);
+    defer line.deinit();
+
+    const all_mask: u16 = @intCast((@as(u32, 1) << @intCast(terms.len)) - 1);
+    var matched_mask: u16 = 0;
+    var best_snippet: ?[]const u8 = null;
+    var best_priority: u8 = 0;
+
+    const max_scan_lines = 100_000;
+    for (0..max_scan_lines) |_| {
+        line.clearRetainingCapacity();
+        var complete = true;
+        const limit: Io.Limit = .limited(max_search_line);
+        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', limit) catch |err| switch (err) {
+            error.StreamTooLong => {
+                complete = false;
+                _ = reader.interface.discardDelimiterInclusive('\n') catch break;
+            },
+            error.WriteFailed => return error.OutOfMemory,
+            else => break,
+        };
+        var eof = false;
+        if (complete) _ = reader.interface.takeByte() catch {
+            eof = true;
+        };
+        const raw = line.written();
+        if (raw.len == 0) {
+            if (eof) break;
+            continue;
+        }
+
+        const kind = kindPrefix(raw) orelse continue;
+        const is_title = std.mem.eql(u8, kind, "title");
+        const is_primary = is_title or
+            std.mem.eql(u8, kind, "user") or
+            std.mem.eql(u8, kind, "assistant") or
+            std.mem.eql(u8, kind, "event");
+        const is_tool = !is_primary and std.mem.eql(u8, kind, "tool_result");
+        if (!is_primary and !is_tool) continue;
+
+        // Skip JSON parsing on lines that cannot match any query term.
+        if (!hasAnyTerm(raw, terms)) continue;
+
+        _ = scratch_state.reset(.retain_capacity);
+        const scratch = scratch_state.allocator();
+        const text: []const u8 = if (complete) blk: {
+            if (is_title) {
+                const parsed = Journal.parseLine(struct { title: []const u8 }, scratch, raw) catch break :blk "";
+                break :blk parsed.title;
+            } else {
+                const parsed = Journal.parseLine(struct { text: []const u8 }, scratch, raw) catch break :blk "";
+                break :blk parsed.text;
+            }
+        } else "";
+        if (text.len == 0) continue;
+
+        var first_hit: ?usize = null;
+        var line_mask: u16 = 0;
+        for (terms, 0..) |term, i| {
+            if (findIgnoreCase(text, term)) |pos| {
+                line_mask |= @as(u16, 1) << @intCast(i);
+                if (first_hit == null) first_hit = pos;
+            }
+        }
+        if (line_mask == 0) continue;
+        matched_mask |= line_mask;
+
+        const priority: u8 = (if (is_primary) @as(u8, 2) else 1) + (if (line_mask == all_mask) @as(u8, 2) else 0);
+        if (priority > best_priority) {
+            best_priority = priority;
+            best_snippet = try formatSnippet(arena, text, first_hit.?);
+        }
+        if (matched_mask == all_mask and best_priority >= 4) break;
+        if (eof) break;
+    }
+
+    if (matched_mask != all_mask) return null;
+    return best_snippet orelse "";
+}
+
+fn hasAnyTerm(haystack: []const u8, terms: []const []const u8) bool {
+    for (terms) |term| {
+        if (findIgnoreCase(haystack, term) != null) return true;
+    }
+    return false;
+}
+
+pub fn findIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    const first_lo = std.ascii.toLower(needle[0]);
+    const first_hi = std.ascii.toUpper(needle[0]);
+    const end = haystack.len - needle.len + 1;
+    var pos: usize = 0;
+    while (pos < end) {
+        const hit = if (first_lo == first_hi)
+            std.mem.findScalarPos(u8, haystack[0..end], pos, first_lo)
+        else
+            std.mem.findAnyPos(u8, haystack[0..end], pos, &.{ first_lo, first_hi });
+        const i = hit orelse return null;
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+        pos = i + 1;
+    }
+    return null;
+}
+
+fn formatSnippet(arena: Allocator, text: []const u8, match_pos: usize) Allocator.Error![]const u8 {
+    var start = match_pos -| 36;
+    while (start > 0 and start < text.len and (text[start] & 0xC0) == 0x80) start -= 1;
+    if (start > 0) {
+        // Snap forward to a whitespace boundary when nearby so we don't cut a word in half.
+        var scan = start;
+        const limit = @min(match_pos, start + 16);
+        while (scan < limit) : (scan += 1) {
+            if (std.ascii.isWhitespace(text[scan])) {
+                start = scan + 1;
+                break;
+            }
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    if (start > 0) try out.appendSlice(arena, "…");
+    var in_space = false;
+    var index = start;
+    var clipped_end = false;
+    while (index < text.len) {
+        const byte = text[index];
+        if (std.ascii.isWhitespace(byte)) {
+            if (out.items.len > (if (start > 0) @as(usize, 3) else 0)) in_space = true;
+            index += 1;
+            continue;
+        }
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(byte) catch 1;
+        const end = @min(index + seq_len, text.len);
+        const need = (if (in_space) @as(usize, 1) else 0) + (end - index);
+        if (out.items.len + need > max_snippet_bytes) {
+            clipped_end = true;
+            break;
+        }
+        if (in_space) {
+            try out.append(arena, ' ');
+            in_space = false;
+        }
+        try out.appendSlice(arena, text[index..end]);
+        index = end;
+    }
+    if (clipped_end) try out.appendSlice(arena, "…");
+    return out.items;
+}
+
 /// Lists non-empty saved sessions under `root_path`, newest first.
 /// When `cwd` is non-null, lists only that project's directory.
 /// Returns an empty slice when the target directory does not exist.
@@ -744,4 +971,51 @@ test "deleteSession removes journal and companion directory, and refuses locked 
     try testing.expectError(error.FileNotFound, dir.statFile(io, sid ++ Journal.extension, .{}));
     try testing.expectError(error.FileNotFound, dir.statFile(io, sid, .{}));
     try testing.expectError(error.NotFound, deleteSession(io, state, sid));
+}
+
+test "search matches multi-word queries across user, assistant, title, and tool_result records" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    var j: Journal = undefined;
+    const s1 = "20260102T070000-abcdef11";
+    try j.create(io, dir, s1, proj);
+    _ = try j.user("Investigate flaky quartz timer in scheduler", 0);
+    _ = try j.assistant("fake", .{
+        .text = "Found the root cause in backoff retry loop.",
+        .tool_calls = &.{},
+    }, &.{}, 0);
+    j.close();
+
+    const s2 = "20260102T080000-abcdef22";
+    try j.create(io, dir, s2, proj);
+    _ = try j.user("Unrelated billing cleanup", 0);
+    try j.setTitle("Quarterly Quartz Audit");
+    j.close();
+
+    const both = try search(arena, io, state, "quartz", 10);
+    try testing.expectEqual(@as(usize, 2), both.len);
+    try testing.expectEqualStrings(s2, both[0].id);
+    try testing.expectEqualStrings(s1, both[1].id);
+    try testing.expect(findIgnoreCase(both[0].snippet, "quartz") != null);
+
+    // Multi-word AND query matches across user and assistant records of s1 only.
+    const narrow = try search(arena, io, state, "QUARTZ backoff", 10);
+    try testing.expectEqual(@as(usize, 1), narrow.len);
+    try testing.expectEqualStrings(s1, narrow[0].id);
+
+    const none = try search(arena, io, state, "nonexistent-needle", 10);
+    try testing.expectEqual(@as(usize, 0), none.len);
 }

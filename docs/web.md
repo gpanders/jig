@@ -44,6 +44,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `POST /open` | Makes sure that a core runs a session. |
 | `GET /sessions` | Lists saved and live sessions. |
 | `DELETE /sessions` | Permanently removes a saved, inactive session. |
+| `GET /search` | Searches saved session transcripts by text. |
 | `GET /status` | Gets the state of each live core. |
 | `GET /dirs` | Lists local subdirectories matching a path prefix. |
 | `POST /upload` | Saves an image for a prompt. |
@@ -82,6 +83,8 @@ The client must attach before the core sends it messages. To skip a round trip, 
 `GET /status?token=TOKEN` returns an object that maps the session ID of each live core to its `live` state and `activity`.
 
 `DELETE /sessions?token=TOKEN&session=ID` removes the saved journal and companion directory for session `ID` and returns `204 No Content`. It returns `409 Conflict` if a live core holds the session, or `404 Not Found` if no saved session matches `ID`.
+
+`GET /search?token=TOKEN&q=QUERY` searches saved session transcripts for all whitespace-separated case-insensitive terms in `QUERY` (across user prompts, assistant replies, titles, events, and tool results). It returns up to 50 matches sorted newest first as `[{"id":"ID","snippet":"..."}]`.
 
 ### Uploads
 

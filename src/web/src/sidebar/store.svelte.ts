@@ -168,6 +168,21 @@ export async function listDirs(path: string): Promise<string[]> {
   return Array.isArray(data) ? data.filter((item): item is string => typeof item === "string") : [];
 }
 
+export async function searchSessions(query: string): Promise<Record<string, string>> {
+  const params = new URLSearchParams({ token, q: query });
+  const response = await fetch(`/search?${params}`).catch(() => null);
+  if (!response?.ok) return {};
+  const data = await response.json().catch(() => null);
+  if (!Array.isArray(data)) return {};
+  const hits: Record<string, string> = {};
+  for (const item of data) {
+    if (item && typeof item.id === "string" && typeof item.snippet === "string") {
+      hits[item.id] = item.snippet;
+    }
+  }
+  return hits;
+}
+
 let polling = false;
 
 async function pollStatus() {

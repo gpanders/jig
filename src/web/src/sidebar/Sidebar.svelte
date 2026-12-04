@@ -9,6 +9,7 @@
     narrow,
     projectLabels,
     rootId,
+    searchSessions,
     sessionCreatedMs,
     sessionProject,
     sessionWhen,
@@ -112,6 +113,29 @@
   const archivedCount = $derived(sidebar.list.filter((entry) => sidebar.archived.has(entry.id)).length);
   let confirmingDelete = $state<string | null>(null);
   let deleting = $state<string | null>(null);
+  let transcriptHits = $state<Record<string, string>>({});
+  let searching = $state(false);
+  let searchSeq = 0;
+
+  $effect(() => {
+    const query = sidebar.filter.trim();
+    if (query.length < 2) {
+      searchSeq++;
+      transcriptHits = {};
+      searching = false;
+      return;
+    }
+    const mySeq = ++searchSeq;
+    searching = true;
+    const timer = setTimeout(() => {
+      searchSessions(query).then((hits) => {
+        if (mySeq !== searchSeq) return;
+        transcriptHits = hits;
+        searching = false;
+      });
+    }, 180);
+    return () => clearTimeout(timer);
+  });
 
   const groups = $derived.by((): ProjectGroup[] => {
     const byProject = new Map<string, SessionEntry[]>();
@@ -127,6 +151,7 @@
       const matched = filterWords.length === 0
         ? entries
         : entries.filter((entry) => {
+            if (entry.id in transcriptHits) return true;
             const haystack = `${label} ${project} ${entry.cwd} ${entry.title} ${entry.preview}`.toLowerCase();
             return filterWords.every((word) => haystack.includes(word));
           });
@@ -261,8 +286,8 @@
     <input
       type="search"
       bind:value={sidebar.filter}
-      placeholder="Filter projects or sessions"
-      aria-label="Filter projects or sessions"
+      placeholder="Search projects or transcripts"
+      aria-label="Search projects or transcripts"
       autocomplete="off"
       spellcheck="false"
     />
@@ -347,6 +372,7 @@
             {@const current = entry.id === sidebar.current}
             {@const status = entryLive(entry, sidebar.live)}
             {@const ws = workspaceLabel(entry.cwd, group.project)}
+            {@const snippet = filterWords.length > 0 ? transcriptHits[entry.id] ?? "" : ""}
             {@const pinnedSession = sidebar.pinnedSessions.has(entry.id)}
             {@const archived = sidebar.archived.has(entry.id)}
             {@const canDelete = !status && !entry.locked && !current}
@@ -378,6 +404,9 @@
                     >
                     {#if status?.activity}
                       <span class="activity" class:error={status.state === "error"}>{status.activity}</span>
+                    {/if}
+                    {#if snippet}
+                      <span class="snippet" title={snippet}>{snippet}</span>
                     {/if}
                     {#if ws}
                       <span class="where" title={entry.cwd}>{ws}</span>
@@ -497,7 +526,9 @@
         {/if}
       </div>
     {:else}
-      <div class="empty">{filterWords.length > 0 ? "No matching sessions" : "No sessions yet"}</div>
+      <div class="empty">
+        {searching ? "Searching transcripts…" : filterWords.length > 0 ? "No matching sessions" : "No sessions yet"}
+      </div>
     {/each}
     {#if archivedCount > 0}
       <button
@@ -611,10 +642,11 @@
   .live.blocked { background: var(--warning); }
   .live.error { background: var(--error); }
   .text { flex: 1; min-width: 0; }
-  .name, .activity, .where { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .name, .activity, .snippet, .where { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .name.untitled { color: var(--muted); }
   .activity { color: var(--muted); font-size: var(--tiny); }
   .activity.error { color: var(--error); }
+  .snippet { color: var(--muted); font-size: var(--tiny); }
   .where { color: var(--faint); font: var(--tiny)/1.3 var(--mono); }
   .when { color: var(--muted); font-size: var(--tiny); flex-shrink: 0; }
   .twisty { width: 14px; flex-shrink: 0; color: var(--muted); text-align: center; transition: transform .1s; }
