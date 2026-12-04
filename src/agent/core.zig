@@ -93,10 +93,7 @@ pub const Core = struct {
     spill: ?tools.Context.Spill,
     /// The id that the next child agent gets, unless a file holds it.
     next_agent: std.atomic.Value(u32) = .init(1),
-    /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
-    used: models.Used = .{},
-    /// The last request that reported usage. Null until one did.
-    last: ?Last = null,
+    /// Guards the `used` and `last` of each session.
     usage_lock: std.Io.Mutex = .init,
     /// The directories, with those below them, that the user let agents cd to
     /// for this session. Guarded by `status_lock`.
@@ -626,7 +623,6 @@ pub const Core = struct {
             .id = sid,
             .session_dir = options.session_dir,
             .spill = options.spill,
-            .used = used,
             .ends_alone = options.ends_alone,
             .on_ending = options.on_ending,
             .restart = options.restart,
@@ -661,6 +657,7 @@ pub const Core = struct {
             } else .{ .model = Selection.none, .level = options.level, .wanted = options.level },
         };
         self.root.call_actions = .init(&self.root.call_actions_buffer);
+        self.root.used = used;
         self.sessions.appendAssumeCapacity(&self.root);
         if (self.caller) |caller| if (caller.set_changed) |set| {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
@@ -670,7 +667,7 @@ pub const Core = struct {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
             self.root.context_tokens = total;
-            self.keepLast(last.model, last.usage, .{
+            self.root.keepLast(last.model, last.usage, .{
                 .tokens = total,
                 .window = if (index) |at| options.models[at].context_window else 0,
             });
@@ -731,36 +728,31 @@ pub const Core = struct {
         return path.len == trimmed.len or path[trimmed.len] == '/';
     }
 
-    /// Keeps the last request. The caller holds `usage_lock`.
-    pub fn keepLast(self: *Core, model: []const u8, request: provider.Usage, context: ?ContextSize) void {
-        const name = self.gpa.dupe(u8, model) catch return;
-        const kept: ContextSize = context orelse if (self.last) |old|
-            .{ .tokens = old.context_tokens, .window = old.context_window }
-        else
-            .{ .tokens = 0, .window = 0 };
-        if (self.last) |old| self.gpa.free(old.model);
-        self.last = .{
-            .model = name,
-            .request = request,
-            .context_tokens = kept.tokens,
-            .context_window = kept.window,
-        };
+    /// Populates `status` with the root agent's usage priced at current
+    /// model rates. Callable from any task.
+    pub fn fillUsage(self: *Core, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
+        _ = try self.fillAgentUsage(arena, "", status);
     }
 
-    /// Populates `status` with session usage priced at current model rates.
-    /// Callable from any task.
-    pub fn fillUsage(self: *Core, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
-        const entries = entries: {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            break :entries self.models;
-        };
+    /// Populates `status` with the usage of `agent` and the agents below
+    /// it, priced at current model rates, and with `agent`'s context size.
+    /// Returns false when `agent` does not run. Callable from any task.
+    pub fn fillAgentUsage(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        status: *ui_status.Status,
+    ) std.mem.Allocator.Error!bool {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return false;
+        const entries = self.models;
         self.usage_lock.lockUncancelable(self.io);
         defer self.usage_lock.unlock(self.io);
-        status.usage = models.totalOf(self.used);
-        status.cost = .of(entries, self.used);
-        const list = try arena.alloc(ui_status.ModelUse, self.used.map.count());
-        for (list, self.used.map.keys(), self.used.map.values()) |*item, name, usage| {
+        status.usage = models.totalOf(session.used);
+        status.cost = .of(entries, session.used);
+        const list = try arena.alloc(ui_status.ModelUse, session.used.map.count());
+        for (list, session.used.map.keys(), session.used.map.values()) |*item, name, usage| {
             const prices = if (models.indexOf(entries, name)) |index| entries[index].cost else null;
             item.* = .{
                 .name = try arena.dupe(u8, name),
@@ -769,52 +761,37 @@ pub const Core = struct {
             };
         }
         status.models = list;
-        const last = self.last orelse return;
+        const last = session.last orelse return true;
         if (last.context_window > 0) status.context = .{ .tokens = last.context_tokens, .window = last.context_window };
-    }
-
-    /// Populates `status` with the usage of `agent`'s tree when `agent` is
-    /// active in this core. Returns false when `agent` is unknown.
-    pub fn fillAgentUsage(
-        self: *Core,
-        arena: std.mem.Allocator,
-        agent: []const u8,
-        status: *ui_status.Status,
-    ) std.mem.Allocator.Error!bool {
-        const exists = blk: {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            break :blk self.sessionWith(agent) != null;
-        };
-        if (!exists) return false;
-        try self.fillUsage(arena, status);
         return true;
     }
 
-    /// A report of the last request and of the session so far, from any
-    /// task. Null before the first request, or when memory runs out.
-    pub fn usageReport(self: *Core) ?protocol.UsageReport {
-        const entries = entries: {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            break :entries self.models;
-        };
+    /// A report of `agent`'s last request and context size, and of the
+    /// usage of `agent` and the agents below it, from any task. Null when
+    /// `agent` does not run or made no request yet, or when memory runs
+    /// out.
+    pub fn usageReport(self: *Core, agent: []const u8) ?protocol.UsageReport {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        const entries = self.models;
         self.usage_lock.lockUncancelable(self.io);
         defer self.usage_lock.unlock(self.io);
-        const last = self.last orelse return null;
+        const last = session.last orelse return null;
+        const used = session.used;
         var report: protocol.UsageReport = .{
             .model = self.gpa.dupe(u8, last.model) catch return null,
             .request = last.request,
-            .session = models.cloneUsed(self.gpa, self.used) catch .{},
-            .cost = .of(entries, self.used),
+            .session = models.cloneUsed(self.gpa, used) catch .{},
+            .cost = .of(entries, used),
             .context_tokens = last.context_tokens,
             .context_window = last.context_window,
         };
-        if (report.session.map.count() != self.used.map.count()) {
+        if (report.session.map.count() != used.map.count()) {
             (protocol.Message{ .usage = report }).deinit(self.gpa);
             return null;
         }
-        for (self.used.map.keys(), self.used.map.values()) |name, usage| {
+        for (used.map.keys(), used.map.values()) |name, usage| {
             const index = models.indexOf(entries, name) orelse continue;
             const prices = entries[index].cost orelse continue;
             const key = self.gpa.dupe(u8, name) catch break;
@@ -827,23 +804,31 @@ pub const Core = struct {
         return null;
     }
 
-    /// Adds request usage to the session's totals. Returns the report for
-    /// the UI. A null `context` keeps the last request's context size.
-    /// Callable from any task.
+    /// Adds the usage of a request of `agent` to its totals and to those
+    /// of each agent above it. Returns `agent`'s report. A null `context`
+    /// keeps the context size of `agent`'s last request. Callable from any
+    /// task.
     pub fn addUsage(
         self: *Core,
+        agent: []const u8,
         name: []const u8,
         usage: provider.Usage,
         context: ?ContextSize,
     ) ?protocol.UsageReport {
         {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const session = self.sessionWith(agent) orelse return null;
             self.usage_lock.lockUncancelable(self.io);
             defer self.usage_lock.unlock(self.io);
-            // ziglint-ignore: Z026
-            models.addUsed(self.gpa, &self.used, name, usage) catch {};
-            self.keepLast(name, usage, context);
+            var each: ?*Session = session;
+            while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
+                // ziglint-ignore: Z026
+                models.addUsed(self.gpa, &above.used, name, usage) catch {};
+            }
+            session.keepLast(name, usage, context);
         }
-        return self.usageReport();
+        return self.usageReport(agent);
     }
 
     pub const Current = struct {
@@ -1148,12 +1133,7 @@ pub const Core = struct {
             &call_abort,
             &diag,
         ) catch |err| {
-            if (collector.usage.total() > 0) {
-                if (self.addUsage(resolved.full_name, collector.usage, null)) |report| {
-                    const msg: protocol.Message = .{ .usage = report };
-                    if (!self.out.send(msg)) msg.deinit(self.gpa);
-                }
-            }
+            if (collector.usage.total() > 0) self.chatUsage(req.agent, resolved.full_name, collector.usage);
             return switch (err) {
                 error.OutOfMemory => .oom,
                 error.Aborted => .{ .err = if (timed_out.load(.acquire)) "request timed out" else "request aborted" },
@@ -1165,12 +1145,7 @@ pub const Core = struct {
             };
         };
 
-        if (collector.usage.total() > 0) {
-            if (self.addUsage(resolved.full_name, collector.usage, null)) |report| {
-                const msg: protocol.Message = .{ .usage = report };
-                if (!self.out.send(msg)) msg.deinit(self.gpa);
-            }
-        }
+        if (collector.usage.total() > 0) self.chatUsage(req.agent, resolved.full_name, collector.usage);
         if (collector.oom) return .oom;
         const text = arena.dupe(u8, collector.text.items) catch return .oom;
         const thinking = arena.dupe(u8, collector.thinking.items) catch return .oom;
@@ -1181,6 +1156,11 @@ pub const Core = struct {
             .model = resolved.full_name,
             .usage = collector.usage,
         } };
+    }
+
+    fn chatUsage(self: *Core, agent: []const u8, name: []const u8, usage: provider.Usage) void {
+        const report = self.addUsage(agent, name, usage, null) orelse return;
+        self.postTo(agent, .{ .usage = report });
     }
 
     fn watchChatStop(
@@ -1683,8 +1663,6 @@ pub const Core = struct {
         owned_mem.deinit(self.gpa, self.attached_uis);
         self.root.deinit();
         self.gpa.free(self.id);
-        models.freeUsed(self.gpa, &self.used);
-        if (self.last) |last| self.gpa.free(last.model);
         for (self.enterable.items) |dir| self.gpa.free(dir);
         self.enterable.deinit(self.gpa);
         std.debug.assert(self.places.items.len == 0);
@@ -2153,6 +2131,14 @@ pub const Core = struct {
         self.events.tryPut(self.io, .{ .posted = posted }) catch posted.deinit(self.gpa);
     }
 
+    /// Sends `message` to the subscribers of the agent `agent`, from any
+    /// task. Takes ownership of `message`.
+    fn postTo(self: *Core, agent: []const u8, message: protocol.Message) void {
+        const owner = self.gpa.dupe(u8, agent) catch return message.deinit(self.gpa);
+        const posted: JobOutput = .{ .agent = owner, .message = message };
+        self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
+    }
+
     /// Tells the subscribers of the agent `agent`, from any task.
     pub fn postNotice(self: *Core, agent: []const u8, kind: Notice.Kind, text: []const u8) void {
         const owner = self.gpa.dupe(u8, agent) catch return;
@@ -2216,7 +2202,7 @@ pub const Core = struct {
         /// `provider/name`, which the core owns.
         model: []const u8,
         request: provider.Usage,
-        /// Context size of the root session and its model window.
+        /// The context size of the agent and its model's window.
         context_tokens: u64,
         context_window: u32,
     };
@@ -4330,17 +4316,18 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,    .response,       .response,  .replay_start, .user_message,
-        .reply_start, .thinking_delta, .tool_call, .tool_result,  .reply_start,
-        .text_delta,  .replay_end,
+        .response,     .response,    .usage,          .response,  .replay_start,
+        .user_message, .reply_start, .thinking_delta, .tool_call, .tool_result,
+        .reply_start,  .text_delta,  .replay_end,
     }, try second.tags(arena));
     const again = second.events.items;
-    try testing.expectEqualStrings("go", again[4].user_message.text);
-    try testing.expectEqualStrings("hm", again[6].thinking_delta);
+    try testing.expectEqualStrings("go", again[5].user_message.text);
+    try testing.expectEqualStrings("hm", again[7].thinking_delta);
     try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-    try testing.expectEqualDeep(live[called.?].tool_call, again[7].tool_call);
-    try testing.expectEqualDeep(live[shown.?].tool_result, again[8].tool_result);
-    try testing.expectEqualStrings("done", again[10].text_delta);
+    try testing.expectEqualDeep(live[called.?].tool_call, again[8].tool_call);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[9].tool_result);
+    try testing.expectEqualStrings("done", again[11].text_delta);
+    try testing.expectEqual(30, again[2].usage.context_tokens);
     const usage = again[0].response.outcome.result.attach.usage.?;
     const session_usage = usage.session.map.get("fake/model").?;
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
@@ -6970,7 +6957,7 @@ test "an interrupted compact action keeps the history" {
     try harness.log.waitForRunEnds(2);
     try testing.expect(hasNotice(&harness, "interrupted"));
     try testing.expect(!hasNotice(&harness, "compact"));
-    const used = harness.core.usageReport().?;
+    const used = harness.core.usageReport(harness.core.id).?;
     defer (protocol.Message{ .usage = used }).deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 10), used.request.input);
     try testing.expectEqual(@as(u64, 4), used.request.output);
@@ -13212,7 +13199,7 @@ test "each request reports its usage, what each model used in the session and it
     try testing.expectEqual(ui_status.Status.Context{ .tokens = 1265, .window = 2000 }, status.context.?);
 }
 
-test "a child agent's usage keeps the root session's context size" {
+test "an agent's usage counts its child agents' and keeps its own context size" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -13235,19 +13222,36 @@ test "a child agent's usage keeps the root session's context size" {
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    // The child agent's reply comes after the root's second request started, so
-    // it starts a third.
     try harness.submit("go");
     try harness.script.waitForCount(3);
+    const root = harness.core.id;
+    const child = try arena.print("{s}/1", .{root});
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .subscribe = try testing.allocator.dupe(u8, child) }));
     harness.script.release();
-    try harness.log.waitFor(.usage, 3);
+    try harness.log.waitFor(.usage, 4);
 
-    const reports = try harness.usage(arena);
-    try testing.expectEqual(@as(usize, 3), reports.len);
-    try testing.expectEqual(provider.Usage{ .input = 7 }, reports[1].request);
-    try testing.expectEqual(@as(u64, 300), reports[1].context_tokens);
-    try testing.expectEqual(reports[0].context_window, reports[1].context_window);
-    try testing.expectEqual(@as(u64, 320), reports[2].context_tokens);
+    var mine: std.ArrayList(protocol.UsageReport) = .empty;
+    var theirs: std.ArrayList(protocol.UsageReport) = .empty;
+    for (harness.log.events.items, harness.log.agents.items) |event, agent| switch (event) {
+        .usage => |report| try (if (std.mem.eql(u8, agent.?, child)) &theirs else &mine).append(arena, report),
+        else => {},
+    };
+    try testing.expectEqual(1, theirs.items.len);
+    try testing.expectEqual(provider.Usage{ .input = 7 }, theirs.items[0].request);
+    try testing.expectEqual(7, models.totalOf(theirs.items[0].session).input);
+    try testing.expectEqual(@as(u64, 7), theirs.items[0].context_tokens);
+
+    try testing.expectEqual(3, mine.items.len);
+    try testing.expectEqual(provider.Usage{ .input = 300 }, mine.items[1].request);
+    try testing.expectEqual(307, models.totalOf(mine.items[1].session).input);
+    try testing.expectEqual(@as(u64, 300), mine.items[1].context_tokens);
+    try testing.expectEqual(627, models.totalOf(mine.items[2].session).input);
+    try testing.expectEqual(@as(u64, 320), mine.items[2].context_tokens);
+
+    var status: ui_status.Status = .{ .model = "", .cwd = "" };
+    try testing.expect(!try harness.core.fillAgentUsage(arena, child, &status));
+    try testing.expect(try harness.core.fillAgentUsage(arena, root, &status));
+    try testing.expectEqual(627, status.usage.input);
 }
 
 test "usage arrives after the reply it belongs to and before the tool results" {

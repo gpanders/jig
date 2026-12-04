@@ -73,19 +73,19 @@ pub const Bundle = ui_content.Bundle;
 pub const Usage = models.Usage;
 pub const Used = models.Used;
 
-/// Usage for one provider request, cumulative session totals and what they
-/// cost. Sent after each request and when a price changes.
+/// An agent's last provider request and context size, and the totals of
+/// the agent and the agents below it, with what they cost.
 pub const UsageReport = struct {
     /// The model of the request, as `provider/name`.
     model: []const u8,
     request: Usage,
-    /// By model, also those of child agents.
+    /// By model, also those of the agents below it.
     session: Used,
     /// The cost of `session` at the current prices.
     cost: models.Spent = .{},
     /// In USD, by model. A model without a price is not in it.
     costs: std.json.ArrayHashMap(f64) = .{},
-    /// How many tokens the conversation holds after this request.
+    /// How many tokens the agent's conversation holds after this request.
     context_tokens: u64,
     /// How many tokens the model can hold. Zero when unknown.
     context_window: u32,
@@ -559,8 +559,9 @@ pub const Message = union(enum) {
     /// The models that can be selected changed. They take the place of
     /// the `models` of the session.
     models: []const Session.Choice,
-    /// Token usage from a completed provider request (including failed or
-    /// interrupted requests).
+    /// The subscribed agent's usage. Sent after each request of the agent
+    /// or an agent below it (including failed or interrupted requests),
+    /// when a price changes, and on `subscribe` and `resync`.
     usage: UsageReport,
     /// Actions the subscribed agent can run now, replacing earlier ones.
     /// Sent on `subscribe`, on `resync`, and when they change.

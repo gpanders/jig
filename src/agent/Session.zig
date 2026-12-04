@@ -60,6 +60,12 @@ journaled: ?struct { model: []const u8, wanted: models.Level } = null,
 journaled_cwd: ?[]const u8 = null,
 /// The context of the last request, or a guess after a compaction.
 context_tokens: u64 = 0,
+/// The use of each model by the agent and the agents below it. Guarded by
+/// the core's `usage_lock`.
+used: models.Used = .{},
+/// The agent's last request that reported usage. Null until one did.
+/// Guarded by the core's `usage_lock`.
+last: ?Core.Last = null,
 /// The agent the session runs. Null for the core's root agent.
 agent: ?*const agents.Definition = null,
 /// The model and level of the next request. Guarded by the core's
@@ -216,6 +222,16 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     }
     self.number = options.number;
     self.next_id = nextId(options.loaded.history, options.file);
+    self.used = try models.cloneUsed(gpa, options.loaded.used);
+    if (options.loaded.last_request) |last| {
+        const window = window: {
+            core.status_lock.lockUncancelable(core.io);
+            defer core.status_lock.unlock(core.io);
+            const index = models.indexOf(core.models, last.model) orelse break :window 0;
+            break :window core.models[index].context_window;
+        };
+        self.keepLast(last.model, last.usage, .{ .tokens = last.usage.total(), .window = window });
+    }
     self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
     const prompt_copy = try gpa.dupe(u8, options.prompt);
     errdefer gpa.free(prompt_copy);
@@ -269,6 +285,8 @@ pub fn deinit(self: *Session) void {
     Journal.deinitHistory(gpa, &self.history);
     actions.freeList(gpa, self.available);
     self.problem.deinit(gpa);
+    models.freeUsed(gpa, &self.used);
+    if (self.last) |last| gpa.free(last.model);
     self.seen.deinit();
     gpa.free(self.title);
     self.useFile(null);
@@ -1767,8 +1785,24 @@ fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usa
     self.reportUsage(model, name, usage, self.context_tokens);
 }
 
-/// Adds the usage of one request to the session. A UI shows the root
-/// session's context size, so a child agent leaves it as it is.
+/// Keeps the last request. The caller holds the core's `usage_lock`.
+pub fn keepLast(self: *Session, model: []const u8, request: provider.Usage, context: ?Core.ContextSize) void {
+    const gpa = self.core.gpa;
+    const name = gpa.dupe(u8, model) catch return;
+    const kept: Core.ContextSize = context orelse if (self.last) |old|
+        .{ .tokens = old.context_tokens, .window = old.context_window }
+    else
+        .{ .tokens = 0, .window = 0 };
+    if (self.last) |old| gpa.free(old.model);
+    self.last = .{
+        .model = name,
+        .request = request,
+        .context_tokens = kept.tokens,
+        .context_window = kept.window,
+    };
+}
+
+/// Adds the usage of one request to the session and to the sessions above it.
 fn reportUsage(
     self: *Session,
     model: *const models.Entry,
@@ -1777,11 +1811,8 @@ fn reportUsage(
     context_tokens: u64,
 ) void {
     if (self.recorder()) |journal| self.keep(journal.usage(name, usage));
-    const context: ?Core.ContextSize = if (self.isRoot())
-        .{ .tokens = context_tokens, .window = model.context_window }
-    else
-        null;
-    if (self.core.addUsage(name, usage, context)) |found| self.send(.{ .usage = found });
+    const context: Core.ContextSize = .{ .tokens = context_tokens, .window = model.context_window };
+    if (self.core.addUsage(self.id, name, usage, context)) |found| self.send(.{ .usage = found });
 }
 
 /// Summarizes the older history and keeps the summary in `context` for

@@ -585,6 +585,7 @@ const Clients = struct {
             .prompts_returned,
             .status,
             .actions,
+            .usage,
             => true,
             else => false,
         };
@@ -1784,7 +1785,7 @@ fn status(self: *Loop, agent: *const Node) error{OutOfMemory}!protocol.Status {
 fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
     const gpa = self.core.gpa;
     var attached: protocol.Attached = .{ .session = self.describeSession() };
-    attached.usage = self.core.usageReport();
+    attached.usage = self.core.usageReport(self.core.id);
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
     attached.jobs = self.describeJobs(accept) catch &.{};
@@ -1881,8 +1882,21 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
         self.noteFailure(agent, message.notice);
         return self.clients.sendToAgent(self.core.gpa, agent.id, message);
     }
+    if (message == .usage) {
+        self.clients.sendToAgent(self.core.gpa, agent.id, message);
+        return self.sendUsageAbove(agent);
+    }
     const root = self.rootAgent();
     self.clients.send(self.core.gpa, agent.id, if (shown and agent != root) root.id else null, message);
+}
+
+/// Sends the usage of each agent above `agent`, which counts `agent`'s.
+fn sendUsageAbove(self: *Loop, agent: *const Node) void {
+    var each = agent.parent;
+    while (each) |above| : (each = above.parent) {
+        const report = self.core.usageReport(above.id) orelse continue;
+        self.clients.sendToAgent(self.core.gpa, above.id, .{ .usage = report });
+    }
 }
 
 /// Keeps a copy of `message` when it is part of the reply of `agent`.
@@ -2684,7 +2698,14 @@ fn replaceModels(
         );
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+    {
+        self.tree.list.lockPointers();
+        defer self.tree.list.unlockPointers();
+        for (self.tree.all()) |each| {
+            const report = self.core.usageReport(each.id) orelse continue;
+            self.clients.sendToAgent(self.core.gpa, each.id, .{ .usage = report });
+        }
+    }
     self.announce(core.id, now);
     self.publish();
 }
@@ -2995,7 +3016,6 @@ fn greet(self: *Loop, ui: Peer) void {
             self.replayTo(ui, agent, null, null);
         }
     }
-    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (self.describeJobs(self.clients.acceptOf(ui.serial))) |list| {
         defer gpa.free(list);
         for (list) |job| self.send(.{ .job_start = job });
@@ -4151,7 +4171,6 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
     const before = self.clients.focus(peer, agent.id);
     defer self.clients.unfocus(before);
     if (!self.clients.isAttached(peer)) {
-        if (fresh) if (self.core.usageReport()) |report| self.send(.{ .usage = report });
         if (self.core.selectionWith(agent.id)) |selected| self.announce(agent.id, selected);
         if (fresh) {
             self.tree.list.lockPointers();
@@ -4162,6 +4181,7 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
         }
     }
     if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| {}
+    if (self.core.usageReport(agent.id)) |report| self.send(.{ .usage = report });
     self.sendActions(agent);
 }
 
