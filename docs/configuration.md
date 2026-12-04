@@ -116,7 +116,7 @@ All model fields are optional.
 | `url` | Absolute URL or path relative to the provider `url`. Default: the provider `url`. |
 | `shape` | Overrides the provider `shape` for this model. |
 | `chat_completions`, `responses`, `anthropic` | Override the matching provider options field by field. |
-| `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, non-`off` values set adaptive thinking effort. `off` is not sent. For `gemini`, values set `thinkingLevel`. |
+| `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, `off` sets `thinking.type` (such as `"disabled"` or `"between_tools"`). Other levels set adaptive thinking effort. For `gemini`, values set `thinkingLevel`. |
 | `context_window` | Context window in tokens. Default: `0` (unknown). |
 | `max_output` | Output limit in tokens. Default: `16384`. |
 | `compaction` | Overrides `reserve`, `keep_recent`, or both for this model. |

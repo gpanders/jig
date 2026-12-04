@@ -883,10 +883,13 @@ test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI mo
     try testing.expectEqual(models.Cost{ .input = 4, .output = 20, .cache_read = 0.2, .cache_write = 5 }, opus.cost.?);
     try testing.expectEqual(models.Shape.anthropic_messages, opus.shape);
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/messages", opus.url);
+    try testing.expectEqual(@as(?[]const u8, null), opus.levels.get(.off));
     try testing.expectEqualStrings("high", opus.levels.get(.high).?);
     try testing.expectEqualStrings("max", opus.levels.get(.max).?);
     // Adaptive thinking at high effort needs room.
     try testing.expectEqual(64_000, opus.max_output);
+    const sonnet = built.models[models.indexOf(built.models, "claude-sonnet-5.5").?];
+    try testing.expectEqualStrings("between_tools", sonnet.levels.get(.off).?);
     try testing.expectEqual(models.Shape.chat_completions, qwen.shape);
     const sol = built.models[models.indexOf(built.models, "gpt-6.1-sol").?];
     try testing.expectEqualStrings("openai/gpt-6.1-sol", sol.id);

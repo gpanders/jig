@@ -251,7 +251,7 @@ function jig.after(seconds, fn) end
 ---@return jig.Timer
 function jig.every(seconds, fn) end
 
----@class jig.Levels Provider values for each thinking level. Omit unsupported levels. For "anthropic_messages", non-`off` values set adaptive thinking effort; `off` is not sent.
+---@class jig.Levels Provider values for each thinking level. Omit unsupported levels. For "anthropic_messages", `off` sets `thinking.type` (such as "disabled" or "between_tools"). Other levels set adaptive thinking effort.
 ---@field off? string
 ---@field low? string
 ---@field medium? string

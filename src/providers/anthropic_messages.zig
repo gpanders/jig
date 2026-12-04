@@ -77,11 +77,18 @@ fn writeRequest(writer: *std.Io.Writer, request: provider.Request, thread: Threa
     try json.objectField("max_tokens");
     const max_output = request.maxOutput();
     try json.write(if (max_output > 0) max_output else default_max_tokens);
-    if (effortOf(request)) |effort| {
-        try json.objectField("thinking");
-        try json.write(.{ .type = "adaptive" });
-        try json.objectField("output_config");
-        try json.write(.{ .effort = effort });
+    switch (thinkingOf(request)) {
+        .none => {},
+        .off => |kind| {
+            try json.objectField("thinking");
+            try json.write(.{ .type = kind });
+        },
+        .adaptive => |effort| {
+            try json.objectField("thinking");
+            try json.write(.{ .type = "adaptive" });
+            try json.objectField("output_config");
+            try json.write(.{ .effort = effort });
+        },
     }
     if (thread.on) {
         try json.objectField("thread");
@@ -153,16 +160,36 @@ fn writeRequest(writer: *std.Io.Writer, request: provider.Request, thread: Threa
     try json.endObject();
 }
 
-fn effortOf(request: provider.Request) ?[]const u8 {
-    if (request.level == .off) return null;
-    return request.model.levels.get(request.level);
+const Thinking = union(enum) {
+    none,
+    off: []const u8,
+    adaptive: []const u8,
+};
+
+fn thinkingOf(request: provider.Request) Thinking {
+    const value = request.model.levels.get(request.level) orelse return .none;
+    if (request.level == .off) return .{ .off = value };
+    return .{ .adaptive = value };
 }
 
 /// A hash of the fields that a thread keeps from the request that created it.
 fn fixedDigest(request: provider.Request) [2 * Sha256.digest_length]u8 {
     var hash: Sha256 = .init(.{});
     chaining.hashPart(&hash, request.system);
-    chaining.hashPart(&hash, effortOf(request) orelse "");
+    switch (thinkingOf(request)) {
+        .none => {
+            chaining.hashPart(&hash, "");
+            chaining.hashPart(&hash, "");
+        },
+        .off => |kind| {
+            chaining.hashPart(&hash, kind);
+            chaining.hashPart(&hash, "");
+        },
+        .adaptive => |effort| {
+            chaining.hashPart(&hash, "adaptive");
+            chaining.hashPart(&hash, effort);
+        },
+    }
     for (request.tools.keys(), request.tools.values()) |name, tool| {
         chaining.hashPart(&hash, name);
         chaining.hashPart(&hash, tool.description);
@@ -587,7 +614,7 @@ const test_model: models.Entry = .{
     .id = "claude-test",
     .provider = "fake",
     .shape = .anthropic_messages,
-    .levels = .init(.{ .off = "off", .low = "low", .medium = "medium", .high = "high", .max = "max" }),
+    .levels = .init(.{ .off = "disabled", .low = "low", .medium = "medium", .high = "high", .max = "max" }),
     .max_output = 4096,
 };
 
@@ -667,7 +694,7 @@ test "request body includes model, cached system prompt, turns and tools" {
     try testing.expectEqualStrings("claude-test", body.get("model").?.string);
     try testing.expect(body.get("stream").?.bool);
     try testing.expectEqual(@as(i64, 4096), body.get("max_tokens").?.integer);
-    try testing.expect(body.get("thinking") == null);
+    try expectJson("{\"type\":\"disabled\"}", body.get("thinking").?);
     try testing.expect(body.get("output_config") == null);
     try expectJson(
         "[{\"type\":\"text\",\"text\":\"be brief\",\"cache_control\":{\"type\":\"ephemeral\"}}]",
@@ -784,6 +811,26 @@ test "a reasoning level asks for adaptive thinking with the effort that the mode
             body.get("output_config").?.object.get("effort").?.string,
         );
     }
+    var between_tools = test_model;
+    between_tools.levels.set(.off, "between_tools");
+    const off_body = try http.bodyOf(
+        @This(),
+        arena,
+        .{ .system = "", .messages = &.{}, .tools = .empty, .model = &between_tools, .level = .off },
+    );
+    try expectJson("{\"type\":\"between_tools\"}", off_body.get("thinking").?);
+    try testing.expect(off_body.get("output_config") == null);
+
+    var always_on = test_model;
+    always_on.levels.set(.off, null);
+    const omitted_off = try http.bodyOf(
+        @This(),
+        arena,
+        .{ .system = "", .messages = &.{}, .tools = .empty, .model = &always_on, .level = .off },
+    );
+    try testing.expect(omitted_off.get("thinking") == null);
+    try testing.expect(omitted_off.get("output_config") == null);
+
     const plain: models.Entry = .{
         .name = "p",
         .id = "p",
@@ -1190,6 +1237,7 @@ test "thread continuation sends only new messages while fixed fields and history
         .{ .system = "be briefer" },
         .{ .tools = try tools.definitionsOf(arena, tools.builtin[0..1]) },
         .{ .level = .low },
+        .{ .level = .off },
         .{ .token = "other" },
         .{ .allowed = false },
         .{ .messages = &.{ .{ .user = "read [redacted]" }, history[1], result } },
