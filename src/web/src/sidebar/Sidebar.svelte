@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { liveOf } from "../live.ts";
+  import { liveOf, liveTitles } from "../live.ts";
   import type { Agent, LiveState, SessionEntry } from "../protocol.ts";
   import {
     act,
@@ -29,12 +29,7 @@
 
   const MAX_PER_PROJECT = 5;
 
-  const titles: Record<LiveState, string> = {
-    working: "Working",
-    idle: "Idle",
-    blocked: "Waiting for you",
-    error: "The last run failed",
-  };
+  const titles = liveTitles;
 
   interface ProjectGroup {
     project: string;

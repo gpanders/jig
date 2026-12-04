@@ -14,6 +14,7 @@
     toggleSortReverse,
     unarchiveSession,
   } from "../sidebar/store.svelte.ts";
+  import { agentHint } from "../live.ts";
   import { app, levels, small } from "../state.svelte.ts";
   import { openSession, reloadAll, showSidebar, view, workspace } from "../stream.ts";
 
@@ -71,7 +72,7 @@
     add("New session in directory…", () => (app.dirPickerOpen = true));
     if (connection.session) {
       const sid = connection.session.id;
-      add("Rename session", () => (app.renaming = true));
+      add(agent === connection.root ? "Rename session" : "Rename agent", () => (app.renaming = true));
       if (sidebar.pinnedSessions.has(sid)) add("Unpin session", () => togglePinSession(sid));
       else add("Pin session", () => togglePinSession(sid));
       if (sidebar.archived.has(sid)) add("Unarchive session", () => unarchiveSession(sid));
@@ -149,7 +150,7 @@
     if (known.length === 0) return [{ label: "main", run: () => run(connection.root) }];
     return known.map((agent) => ({
       label: agent.title || agent.name,
-      hint: agent.parent ? agent.id : "main",
+      hint: agentHint(agent),
       run: () => run(rootId(agent.id)),
     }));
   }

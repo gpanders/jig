@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { sidebar } from "../sidebar/store.svelte.ts";
+  import { rootId, sidebar } from "../sidebar/store.svelte.ts";
   import { app } from "../state.svelte.ts";
   import { showSidebar, view, workspace } from "../stream.ts";
 
@@ -9,7 +9,7 @@
   let input = $state<HTMLInputElement>();
 
   $effect(() => {
-    const cwd = connection?.session?.cwd ?? "";
+    const cwd = connection?.agents.get(rootId(agent))?.cwd || connection?.session?.cwd || "";
     const label = title || cwd.replace(/\/+$/, "").split("/").pop() || cwd;
     document.title = label ? `${label} · jig` : "jig";
   });
@@ -56,12 +56,12 @@
     <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{connection.title(connection.root) || "Untitled"}</button>
   {/if}
   {#if app.renaming}
-    <input class="title-input" bind:this={input} placeholder="Session title (empty clears)" onkeydown={keydown} onblur={() => (app.renaming = false)} />
+    <input class="title-input" bind:this={input} placeholder={agent === connection?.root ? "Session title (empty clears)" : "Agent title (empty clears)"} onkeydown={keydown} onblur={() => (app.renaming = false)} />
   {:else}
     <button
       class="title"
       class:untitled={!title}
-      title={connection?.session ? `Rename session ${connection.session.id}` : "Rename session"}
+      title={agent === connection?.root ? `Rename session ${connection.session?.id ?? ""}` : `Rename agent ${agent}`}
       onclick={rename}>{title || "Untitled"}</button
     >
   {/if}
