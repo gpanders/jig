@@ -2537,6 +2537,15 @@ pub const Tui = struct {
                 fastest = @min(ms, fastest orelse ms);
             };
         }
+        if (self.view.look.background.interval_ms) |bg_ms| {
+            for (self.transcript.items.items) |item| switch (item) {
+                .tool => |tool| if (tool.visualState() == .background) {
+                    fastest = @min(bg_ms, fastest orelse bg_ms);
+                    break;
+                },
+                else => {},
+            };
+        }
         // Outside a run, a call that still shows as running is stale.
         if (!self.view.working) return fastest;
         for (self.transcript.items.items) |item| switch (item) {
@@ -5574,6 +5583,18 @@ test "spinners redraw at the fastest active interval and stop when none show" {
         },
     );
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+
+    // Default static background mark does not spin when idle; a spinning background mark does.
+    try harness.endRun();
+    try harness.apply(.{ .job_start = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
+    harness.tui.view.job_rows = &.{};
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try harness.setOptions("{\"marks\":{\"background\":[\"a\\nb\",{\"spinner\":0.25}]}}");
+    harness.tui.view.job_rows = &.{};
+    try testing.expectEqual(@as(?u16, 250), harness.tui.spinInterval());
+    try harness.apply(.{ .job_end = .{ .id = try dupe("s1/1"), .status = .completed, .ended_ms = 100 } });
+    harness.tui.view.job_rows = &.{};
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
 }
 
 test "a running call in a closed group schedules a redraw at the 200 ms reveal delay" {

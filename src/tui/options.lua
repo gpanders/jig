@@ -20,11 +20,12 @@
 ---@field jobs jig.ui.TuiJobs Background jobs strip options.
 ---@field key_hints integer Milliseconds before a pending key sequence shows a popup of next keys (`0` turns it off). Defaults to `500`.
 
----@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
+---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running` and `background` animate a spinner when `spinner` is set.
 ---@field user jig.Span User prompt.
 ---@field assistant jig.Span Assistant reply.
 ---@field event jig.Span Session event.
 ---@field running jig.ui.TuiSpan Running tool call.
+---@field background jig.ui.TuiSpan Tool call whose background job still runs.
 ---@field done jig.Span Completed tool call.
 ---@field failed jig.Span Failed tool call.
 ---@field focus jig.Span Focused transcript item indicator.

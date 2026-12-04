@@ -540,15 +540,18 @@ const Item = struct {
         var counts: std.ArrayList(Count) = .empty;
         var failed: u32 = 0;
         var running = false;
-        var active = false;
+        var background = false;
         for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
             const tool = switch (entry) {
                 .tool => |tool| if (tool.parent == null) tool else continue,
                 else => continue,
             };
-            failed += @intFromBool(tool.state == .failed);
-            running = running or tool.state == .running;
-            active = active or tool.state == .running or tool.job_running;
+            switch (tool.visualState()) {
+                .running => running = true,
+                .background => background = true,
+                .failed => failed += 1,
+                .ok => {},
+            }
             const count = for (counts.items) |*known| {
                 if (std.mem.eql(u8, known.name, tool.name)) break known;
             } else added: {
@@ -558,7 +561,7 @@ const Item = struct {
             };
             count.calls += 1;
         }
-        const row_style, const name_style = if (active)
+        const row_style, const name_style = if (running or background)
             .{ self.theme.tool_running, self.theme.tool_running_name }
         else if (failed > 0)
             .{ self.theme.tool_failed, self.theme.tool_failed_name }
@@ -588,6 +591,14 @@ const Item = struct {
             .{
                 .glyph = ui_spinner.frameAt(self.look.running.text, self.look.running.interval_ms, self.now_ms),
                 .style = self.look.running.style,
+            }
+        else if (background)
+            .{
+                .glyph = if (self.look.background.interval_ms) |ms|
+                    ui_spinner.frameAt(self.look.background.text, ms, self.now_ms)
+                else
+                    self.look.background.text,
+                .style = self.look.background.style,
             }
         else if (failed > 0) self.look.failed else self.look.done;
         return nest(
@@ -747,11 +758,19 @@ const Item = struct {
             .tool => |*tool| tool,
             else => return surface,
         };
-        if (tool.state != .running or surface.size.height == 0) return surface;
+        if (surface.size.height == 0) return surface;
+        const text, const interval_ms, const style = switch (tool.visualState()) {
+            .running => .{ self.look.running.text, self.look.running.interval_ms, self.look.running.style },
+            .background => .{
+                self.look.background.text,
+                self.look.background.interval_ms orelse return surface,
+                self.look.background.style,
+            },
+            .ok, .failed => return surface,
+        };
         const cell = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
-        const running = self.look.running;
-        const frame = ui_spinner.frameAt(running.text, running.interval_ms, self.now_ms);
-        cell.writeCell(0, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = running.style });
+        const frame = ui_spinner.frameAt(text, interval_ms, self.now_ms);
+        cell.writeCell(0, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = style });
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
@@ -1202,6 +1221,25 @@ test "a closed group is one row that counts each tool in call order and the fail
     try testing.expect(!cellAt(done_row, 4, 0).?.style.bold);
     try testing.expect(cellAt(done_row, 4, 0).?.style.dim);
     try testing.expect(cellAt(done_row, 9, 0).?.style.dim);
+
+    // Group with a running background job shows the background mark and running row styles.
+    done.items.items[1].tool.job_running = true;
+    const bg_row = try surfaceOf(arena, &done, 0);
+    try testing.expectEqualStrings("  \u{25cc} read \u{d7}2 \u{25b8}", try rowOf(arena, bg_row, 0));
+    try testing.expectEqual(default_theme.running, cellAt(bg_row, 2, 0).?.style);
+    try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_row, 4, 0).?.style);
+    try testing.expectEqual(default_theme.tool_running, cellAt(bg_row, 9, 0).?.style);
+
+    // Once that background job ends in failure, the group shows the failed mark and count.
+    done.items.items[1].tool.job_running = false;
+    done.items.items[1].tool.job_status = .failed;
+    const bg_fail_row = try surfaceOf(arena, &done, 0);
+    try testing.expectEqualStrings(
+        "  \u{2717} read \u{d7}2 \u{b7} 1 failed \u{25b8}",
+        try rowOf(arena, bg_fail_row, 0),
+    );
+    try testing.expectEqual(default_theme.failed, cellAt(bg_fail_row, 2, 0).?.style);
+    try testing.expectEqual(default_theme.tool_failed_name, cellAt(bg_fail_row, 4, 0).?.style);
 }
 
 test "a running call shows below a closed group only after 200 ms, while an open group shows it at once" {

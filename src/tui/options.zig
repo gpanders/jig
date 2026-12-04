@@ -460,6 +460,8 @@ pub const Marks = struct {
     event: Mark = .{ .span = .{ .text = "\u{25c6}" } },
     /// A tool call that runs. A spinner turns.
     running: Mark = .{ .span = .{ .text = "\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}" }, .spinner_ms = 100 },
+    /// A tool call whose background job still runs.
+    background: Mark = .{ .span = .{ .text = "\u{25cc}" } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
     /// Focus indicator shown next to the focused transcript row.
@@ -856,6 +858,8 @@ pub const Look = struct {
     /// Spinner frames (one per line) and redraw interval for a running call.
     /// Static marks still redraw every second to update elapsed time.
     running: struct { text: []const u8, interval_ms: u16, style: vaxis.Style },
+    /// Mark (or optional spinner frames) for a call whose background job still runs.
+    background: struct { text: []const u8, interval_ms: ?u16, style: vaxis.Style },
     cursor: vaxis.Cell.CursorShape,
     open_call_rows: u16,
     /// The pause before a prompt that shows a rule, in milliseconds. 0
@@ -871,6 +875,7 @@ pub const Look = struct {
         const resolved = options.theme.resolve();
         const marks = options.marks;
         const spin = marks.running.spinner_ms;
+        const bg_spin = marks.background.spinner_ms;
         return .{
             .user = mark(marks.user, resolved.user_mark, &resolved),
             .assistant = mark(marks.assistant, resolved.assistant_mark, &resolved),
@@ -882,6 +887,11 @@ pub const Look = struct {
                 .text = if (spin != null) marks.running.span.text else firstLine(marks.running.span.text),
                 .interval_ms = spin orelse std.time.ms_per_s,
                 .style = styleOf(marks.running.span.style, resolved.running, &resolved),
+            },
+            .background = .{
+                .text = if (bg_spin != null) marks.background.span.text else firstLine(marks.background.span.text),
+                .interval_ms = bg_spin,
+                .style = styleOf(marks.background.span.style, resolved.running, &resolved),
             },
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
@@ -900,6 +910,9 @@ pub const Look = struct {
             std.mem.eql(u8, a.running.text, b.running.text) and
             a.running.interval_ms == b.running.interval_ms and
             a.running.style.eql(b.running.style) and
+            std.mem.eql(u8, a.background.text, b.background.text) and
+            a.background.interval_ms == b.background.interval_ms and
+            a.background.style.eql(b.background.style) and
             a.cursor == b.cursor and
             a.open_call_rows == b.open_call_rows and
             a.divider_ms == b.divider_ms and
@@ -918,6 +931,11 @@ pub const Look = struct {
                 .text = try arena.dupe(u8, self.running.text),
                 .interval_ms = self.running.interval_ms,
                 .style = self.running.style,
+            },
+            .background = .{
+                .text = try arena.dupe(u8, self.background.text),
+                .interval_ms = self.background.interval_ms,
+                .style = self.background.style,
             },
             .cursor = self.cursor,
             .open_call_rows = self.open_call_rows,
@@ -1003,7 +1021,7 @@ test "mark parses string or span while omitted options keep defaults" {
     var problem: []const u8 = "";
     const options = try read(arena,
         \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"failed":["!",{"role":"error"}],
-        \\ "running":["a\nb",{"spinner":0.2}]},
+        \\ "running":["a\nb",{"spinner":0.2}],"background":["c\nd",{"spinner":0.25}]},
         \\ "cursor":{"style":"block","blink":false},"unknown":1,"open_call_rows":8}
     , &problem);
     try testing.expectEqual(@as(u16, 8), options.open_call_rows);
@@ -1013,9 +1031,14 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqual(content.Role.err, options.marks.failed.span.style.role);
     try testing.expectEqualStrings("\u{25c6}", options.marks.event.span.text);
     try testing.expectEqual(@as(u16, 200), options.marks.running.spinner_ms.?);
+    try testing.expectEqual(@as(u16, 250), options.marks.background.spinner_ms.?);
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     try testing.expect(std.mem.find(u8, written, "\"role\":\"error\"") != null);
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
+
+    try testing.expectEqualStrings("\u{25cc}", Look.default.background.text);
+    try testing.expectEqual(@as(?u16, null), Look.default.background.interval_ms);
+    try testing.expectEqual(themes.default.running, Look.default.background.style);
 
     const look: Look = .of(options);
     try testing.expectEqualStrings("+", look.done.glyph);
@@ -1025,6 +1048,8 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqual(themes.default.user_mark.fg, look.user.style.fg);
     try testing.expectEqualStrings("a\nb", look.running.text);
     try testing.expectEqual(@as(u16, 200), look.running.interval_ms);
+    try testing.expectEqualStrings("c\nd", look.background.text);
+    try testing.expectEqual(@as(?u16, 250), look.background.interval_ms);
     try testing.expectEqual(vaxis.Cell.CursorShape.block, look.cursor);
     try testing.expectEqual(@as(u16, 8), look.open_call_rows);
 }

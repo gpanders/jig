@@ -66,6 +66,27 @@ pub const ToolResult = struct {
     /// Bytes of streaming output kept after trimming; trims on a line boundary once `output` exceeds twice this.
     const max_kept = 50 * 1024;
 
+    /// Effective display state combining tool call state and background job lifecycle.
+    pub const VisualState = enum {
+        running,
+        background,
+        ok,
+        failed,
+    };
+
+    /// Returns the effective display state of this call.
+    pub fn visualState(self: *const ToolResult) VisualState {
+        if (self.state == .running) return .running;
+        if (self.job_running) return .background;
+        if (self.state == .failed) return .failed;
+        if (self.job_status) |status| {
+            if (status == .failed or status == .signal or
+                (status == .exited and (self.job_code orelse 0) != 0))
+                return .failed;
+        }
+        return .ok;
+    }
+
     /// Whether the open body shows `output` in place of `expanded`.
     pub fn streams(self: *const ToolResult) bool {
         return (self.state == .running or self.job_running) and self.output.items.len > 0;

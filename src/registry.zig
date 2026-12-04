@@ -316,7 +316,7 @@ pub const Registry = struct {
             .{ id, tool.name },
         ) catch return tools.fail(arena, "out of memory", .{});
         const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";
-        const summary = tools.content.text(arena, arena.print("job {d}", .{id}) catch "") catch &.{};
+        const summary = tools.content.role(arena, arena.print("job {d}", .{id}) catch "", .muted) catch &.{};
         return .{
             .text = text,
             .details_json = details_json,

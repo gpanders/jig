@@ -24,6 +24,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `marks.assistant` | `" "` | Gutter mark for assistant replies. |
 | `marks.event` | `◆` | Gutter mark for session events. |
 | `marks.running` | Spinner | Gutter mark for running tool calls. |
+| `marks.background` | `◌` | Gutter mark for tool calls whose background job still runs. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
 | `marks.focus` | `▎` | Indicator mark for the focused transcript item. |
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
@@ -43,7 +44,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `jobs.max_rows` | `3` | Maximum running background job rows shown above the editor. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
-Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
+Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. `marks.running` and `marks.background` animate a spinner when `spinner` is set.
 
 A span in the TUI options can also set `spinner`, a number of seconds from `0.05` to `60`. The TUI then shows each line of the span text as a frame, and a new frame every `spinner` seconds.
 

@@ -1665,7 +1665,7 @@ pub fn renderResult(
                 .summary = try tools.content.role(
                     arena,
                     try arena.print("job {d}", .{id}),
-                    .accent,
+                    .muted,
                 ),
                 .body = body,
             };
@@ -1942,6 +1942,7 @@ test "background bash returns job immediately and streams incremental output" {
         "job 1",
         try tools.content.plain(dir.arena(), started.summary),
     );
+    try testing.expectEqual(tools.content.Role.muted, started.summary[0].style.role);
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
 
     for (0..200) |_| {
