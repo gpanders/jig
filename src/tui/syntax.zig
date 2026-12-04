@@ -1720,7 +1720,7 @@ test "syntax: openGrammarDetached closes DynLib once when failedLoad fails" {
     try tmp.dir.createDirPath(io, "lua");
     const src_lib = try Io.Dir.path.join(arena, &.{ helpers.grammars_dir, "lua", lib_filename });
     const dst_lib = try Io.Dir.path.join(arena, &.{ tmp.path(), "lua", lib_filename });
-    try Io.Dir.cwd().symLink(io, src_lib, dst_lib, .{});
+    try Io.Dir.cwd().copyFile(src_lib, Io.Dir.cwd(), dst_lib, io, .{});
 
     var languages = try Languages.init(testing.allocator, io, &.{tmp.path()});
     defer languages.deinit();
