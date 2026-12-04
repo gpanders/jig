@@ -229,6 +229,10 @@ pub const Agent = struct {
     cwd: []const u8,
     /// Its status, with no retry.
     status: Status = .{},
+    /// Its model as `provider/name`. Empty when no model can be used.
+    model: []const u8 = "",
+    /// Its reasoning level. Null when its model does not reason.
+    level: ?Level = null,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);

@@ -9551,6 +9551,60 @@ test "a subscriber to a child agent gets the child agent's status and selection"
     try sub.waitForRunEnds(1);
 }
 
+test "every UI gets each agent's model and level in agent_start and agent_update" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.models = &choices;
+    options.level = .high;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+    harness.log.skip = null;
+
+    try harness.submit("go");
+    try harness.script.waitForCount(2);
+    try harness.log.waitFor(.agent_start, 1);
+    const child = try arena.print("{s}/1", .{harness.core.id});
+    const started = for (harness.log.events.items) |event| switch (event) {
+        .agent_start => |agent| if (std.mem.eql(u8, agent.id, child)) break agent,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("fake/wide", started.model);
+    try testing.expectEqual(.high, started.level);
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = .{
+        .agent = try testing.allocator.dupe(u8, child),
+        .model = try testing.allocator.dupe(u8, "narrow"),
+    } }));
+    harness.log.collect();
+    var updated: ?protocol.Agent = null;
+    for (harness.log.events.items) |event| switch (event) {
+        .agent_update => |agent| if (std.mem.eql(u8, agent.id, child)) {
+            updated = agent;
+        },
+        else => {},
+    };
+    try testing.expectEqualStrings("fake/narrow", updated.?.model);
+    try testing.expectEqual(.medium, updated.?.level);
+
+    harness.script.release();
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+}
+
 test "a UI that is not subscribed to a child agent gets its status in agent updates" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -11366,8 +11420,24 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
         else => {},
     };
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "outer", .cwd = "/work" },
-        .{ .id = "s/2", .parent = "s/1", .call = "s/1/p/q", .name = "default", .title = "inner", .cwd = "/work" },
+        .{
+            .id = "s/1",
+            .parent = "s",
+            .call = "a",
+            .name = "default",
+            .title = "outer",
+            .cwd = "/work",
+            .model = "fake/model",
+        },
+        .{
+            .id = "s/2",
+            .parent = "s/1",
+            .call = "s/1/p/q",
+            .name = "default",
+            .title = "inner",
+            .cwd = "/work",
+            .model = "fake/model",
+        },
     }, started.items);
     const middle = harness.script.answered(5).?.messages;
     try testing.expectEqualStrings("agent 2 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
@@ -11754,9 +11824,25 @@ test "UIs learn when an agent joins and leaves the tree" {
     try testing.expect(listed[2].status.run != null);
     for (listed) |*agent| agent.status = .{};
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work" },
-        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around", .cwd = "/work" },
-        .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "default", .title = "dig", .cwd = "/work" },
+        .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work", .model = "fake/model" },
+        .{
+            .id = "s/1",
+            .parent = "s",
+            .call = "a",
+            .name = "default",
+            .title = "look around",
+            .cwd = "/work",
+            .model = "fake/model",
+        },
+        .{
+            .id = "s/2",
+            .parent = "s/1",
+            .call = "s/1/b",
+            .name = "default",
+            .title = "dig",
+            .cwd = "/work",
+            .model = "fake/model",
+        },
     }, listed);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
@@ -11774,6 +11860,7 @@ test "UIs learn when an agent joins and leaves the tree" {
             .name = "default",
             .title = "look around",
             .cwd = "/work",
+            .model = "fake/model",
         } },
         .{ .agent_start = .{
             .id = "s/2",
@@ -11782,6 +11869,7 @@ test "UIs learn when an agent joins and leaves the tree" {
             .name = "default",
             .title = "dig",
             .cwd = "/work",
+            .model = "fake/model",
         } },
         .{ .agent_end = "s/2" },
         .{ .agent_end = "s/1" },

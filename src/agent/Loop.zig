@@ -1045,7 +1045,7 @@ pub const Node = struct {
     }
 
     fn describe(self: *const Node) protocol.Agent {
-        return .{
+        var agent: protocol.Agent = .{
             .id = self.id,
             .parent = if (self.parent) |parent| parent.id else "",
             .call = self.call,
@@ -1054,6 +1054,12 @@ pub const Node = struct {
             .cwd = self.cwd,
             .status = self.statusView(),
         };
+        const core = self.loop.core;
+        const selected = core.selectionWith(self.id) orelse return agent;
+        if (selected.isNone()) return agent;
+        agent.model = core.full_names[selected.model];
+        agent.level = if (models.reasons(&core.models[selected.model])) selected.level else null;
+        return agent;
     }
 
     /// Sink used while the loop task holds `self.session`.
@@ -2702,6 +2708,10 @@ fn replaceModels(
         self.tree.list.lockPointers();
         defer self.tree.list.unlockPointers();
         for (self.tree.all()) |each| {
+            if (each.parent != null) {
+                const update = wire.own(protocol.Agent, self.core.gpa, each.describe()) catch continue;
+                self.send(.{ .agent_update = update });
+            }
             const report = self.core.usageReport(each.id) orelse continue;
             self.clients.sendToAgent(self.core.gpa, each.id, .{ .usage = report });
         }
@@ -2790,6 +2800,8 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     const model = gpa.dupe(u8, self.core.full_names[selected.model]) catch return gpa.free(id);
     const level = if (models.reasons(entry)) selected.level else null;
     self.send(.{ .selection = .{ .agent = id, .model = model, .level = level } });
+    const node = self.agentWith(agent) orelse return;
+    self.send(.{ .agent_update = wire.own(protocol.Agent, gpa, node.describe()) catch return });
 }
 
 /// Replays `agent`'s history (bounded by `before` and `limit`) and, when
