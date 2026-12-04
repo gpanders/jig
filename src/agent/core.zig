@@ -9296,13 +9296,14 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "sessions");
-    try tmp.dir.createDirPath(testing.io, "work/sub");
-    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try dir.tmp.dir.createDirPath(testing.io, "sessions");
+    try dir.tmp.dir.createDirPath(testing.io, "work/sub");
+    const sessions_dir = try dir.tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
     defer sessions_dir.close(testing.io);
-    const work_dir = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "work" });
+    const work_dir = try std.Io.Dir.path.join(arena, &.{ dir.root, "work" });
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = work_dir }).is_error);
 
     const Places = struct {
         fn build(_: *anyopaque, cwd: []const u8) anyerror!*Place {
@@ -9334,10 +9335,12 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     const cd_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "sub" }, .{});
     const bg_bash = try std.json.Stringify.valueAlloc(
         arena,
-        .{ .command = "echo ok", .cwd = work_dir, .background = true },
+        .{ .command = "echo ok; read < gate", .cwd = work_dir, .background = true },
         .{},
     );
 
+    var allow_child1_end: std.Io.Event = .unset;
+    var allow_followup_end: std.Io.Event = .unset;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         // 0: root starts child agent 1
@@ -9355,7 +9358,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
             .prompt = "move to sub",
         },
         // 3: child agent 1 finishes first turn
-        .{ .text = &.{"in sub now"}, .prompt = "move to sub" },
+        .{ .text = &.{"in sub now"}, .gate = &allow_child1_end, .prompt = "move to sub" },
         // 4: root woken by child agent 1; starts bash job 2 (reaping ended job 1 because max_per_agent = 1)
         .{
             .calls = &.{toolCall("b1", "bash", bg_bash)},
@@ -9382,7 +9385,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
             .prompt = "move to sub",
         },
         // 9: child agent 1 finishes follow-up turn
-        .{ .text = &.{"still in sub"}, .prompt = "move to sub" },
+        .{ .text = &.{"still in sub"}, .gate = &allow_followup_end, .prompt = "move to sub" },
         // 10: root woken by follow-up reply, reads job 1 output
         .{
             .calls = &.{toolCall("j2", "job", "{\"action\":\"output\",\"id\":1}")},
@@ -9393,11 +9396,24 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
         .{ .text = &.{"all done"}, .prompt = "start" },
     }, options);
     defer harness.deinit();
+    defer allow_child1_end.set(testing.io);
+    defer allow_followup_end.set(testing.io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("start");
-    try harness.script.waitForCount(12);
     try harness.log.waitForRunEnds(1);
+    allow_child1_end.set(testing.io);
+
+    try harness.log.waitForRunEnds(2);
+    const gate = try dir.tmp.dir.openFile(testing.io, "work/gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(testing.io, "\n");
+    gate.close(testing.io);
+
+    try harness.log.waitForRunEnds(3);
+    allow_followup_end.set(testing.io);
+
+    try harness.script.waitForCount(12);
+    try harness.log.waitForRunEnds(4);
 
     // Job 1 was reaped when bash job 2 ran, so status for job 1 returned an error before follow-up.
     const step7_msgs = harness.script.answered(7).?.messages;
@@ -9561,7 +9577,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     const arena = arena_state.allocator();
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate gate2", .timeout = 10, .cwd = dir.root }).is_error);
 
     var jobs: Jobs = .init(testing.allocator, testing.io);
     jobs.max_per_agent = 1;
@@ -9582,7 +9598,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     );
     const second_bash = try std.json.Stringify.valueAlloc(
         arena,
-        .{ .command = "echo second-job", .cwd = dir.root, .background = true },
+        .{ .command = "echo second-job; read < gate2", .cwd = dir.root, .background = true },
         .{},
     );
 
@@ -9633,6 +9649,11 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
     try gate.writeStreamingAll(testing.io, "\n");
     gate.close(testing.io);
+
+    try harness.log.waitForRunEnds(2);
+    const gate2 = try dir.tmp.dir.openFile(testing.io, "gate2", .{ .mode = .write_only });
+    try gate2.writeStreamingAll(testing.io, "\n");
+    gate2.close(testing.io);
 
     try harness.log.waitFor(.job_end, 2);
     try harness.log.waitFor(.job_remove, 1);
