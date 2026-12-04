@@ -3461,6 +3461,7 @@ test {
     _ = @import("tui/spinner.zig");
     _ = @import("ui/status.zig");
     _ = @import("tui/keys.zig");
+    _ = @import("tui/layout.zig");
     _ = @import("ui/actions.zig");
     _ = @import("ui/Vars.zig");
     _ = @import("ui/dialog.zig");
