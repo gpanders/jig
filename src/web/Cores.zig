@@ -389,13 +389,13 @@ pub const OpenError = error{ NotFound, Unavailable, OutOfMemory };
 
 /// Ensures a core is running `sid` (or picks a default session when `sid` is empty).
 /// Returns null when no live session exists and no target core is attached.
-pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8) OpenError!?[]const u8 {
+pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]const u8) OpenError!?[]const u8 {
     self.open_lock.lockUncancelable(self.io);
     defer self.open_lock.unlock(self.io);
 
     if (sid.len == 0) return self.openDefault(arena);
     if (std.mem.eql(u8, sid, "new")) {
-        const core = self.startCore(self.base_args, null) catch |err| switch (err) {
+        const core = self.startCore(self.base_args, cwd) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Unavailable,
         };
@@ -406,14 +406,14 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8) OpenError!?[
     const sock = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
     if (socketAccepts(self.io, sock)) return sid;
 
-    const cwd: ?[]const u8 = if (self.sessions_root) |root|
+    const saved_cwd: ?[]const u8 = if (self.sessions_root) |root|
         (session_dirs.findSessionCwd(arena, self.io, root, sid) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Unavailable,
         })
     else
         null;
-    const found_cwd = cwd orelse return error.NotFound;
+    const found_cwd = saved_cwd orelse return error.NotFound;
 
     const entries = self.collectSessions(arena, true, "") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

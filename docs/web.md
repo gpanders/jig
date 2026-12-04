@@ -44,6 +44,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `POST /open` | Makes sure that a core runs a session. |
 | `GET /sessions` | Lists saved and live sessions. |
 | `GET /status` | Gets the state of each live core. |
+| `GET /dirs` | Lists local subdirectories matching a path prefix. |
 | `POST /upload` | Saves an image for a prompt. |
 | `POST /reload` | Restarts `jig web` in place with the same port and token. |
 
@@ -64,7 +65,9 @@ The client must attach before the core sends it messages. To skip a round trip, 
 
 ### Sessions
 
-`POST /open?token=TOKEN` with the body `{"session":"ID"}` starts a core for session `ID` if none runs. The body `{}` opens the session of the `--attach` core, or else the newest live session. The response is `{"session":"ID"}`, or `{"session":null}` when there is no session to open.
+`POST /open?token=TOKEN` with the body `{"session":"ID"}` starts a core for session `ID` if none runs. Use `{"session":"new","cwd":"DIR"}` to start a new session in directory `DIR` (leading `~` expands to `HOME`; omit `cwd` to inherit `jig web`'s working directory). The body `{}` opens the session of the `--attach` core, or else the newest live session. The response is `{"session":"ID"}`, or `{"session":null}` when there is no session to open.
+
+`GET /dirs?token=TOKEN&path=PREFIX` lists up to 64 subdirectories matching `PREFIX` as a JSON array of absolute paths. A trailing `/` (or `~` or empty `path`) lists the subdirectories inside that directory; otherwise the last component filters by case-insensitive prefix. Hidden directories appear only when the prefix starts with `.`.
 
 `GET /sessions?token=TOKEN&cwd=DIR` lists the saved sessions of directory `DIR`. Add `all=1` to list the sessions of all directories. Each entry has these fields:
 

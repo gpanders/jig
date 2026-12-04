@@ -657,6 +657,13 @@ pub const App = struct {
             };
             return respondJson(req, .ok, body);
         }
+        if (std.mem.eql(u8, path, "/dirs")) {
+            const raw = (queryParam(arena, query_raw, "path") catch null) orelse "";
+            const body = listDirsJson(arena, self.io, self.env, raw) catch {
+                return respondText(req, .internal_server_error, "failed to list directories\n");
+            };
+            return respondJson(req, .ok, body);
+        }
         if (self.assets_dir) |dir| {
             if (serveDiskAsset(arena, self.io, dir, path)) |asset| {
                 return respondBytes(req, .ok, asset.content, asset.content_type);
@@ -720,14 +727,27 @@ pub const App = struct {
 
     fn handleOpen(self: *App, arena: Allocator, req: *http.Server.Request, value: std.json.Value) void {
         var sid: []const u8 = "";
+        var raw_cwd: []const u8 = "";
         if (value == .object) {
             if (value.object.get("session")) |raw| switch (raw) {
                 .null => {},
                 .string => |s| sid = s,
                 else => return respondText(req, .bad_request, "invalid session\n"),
             };
+            if (value.object.get("cwd")) |raw| switch (raw) {
+                .null => {},
+                .string => |s| raw_cwd = s,
+                else => return respondText(req, .bad_request, "invalid cwd\n"),
+            };
         }
-        const opened = self.cores.openSession(arena, sid) catch |err| switch (err) {
+        const resolved_cwd: ?[]const u8 = if (raw_cwd.len > 0)
+            (resolveExistingDir(arena, self.io, self.env, raw_cwd) catch |err| switch (err) {
+                error.OutOfMemory => return respondText(req, .internal_server_error, "oom\n"),
+                error.InvalidDir => return respondText(req, .bad_request, "invalid directory\n"),
+            })
+        else
+            null;
+        const opened = self.cores.openSession(arena, sid, resolved_cwd) catch |err| switch (err) {
             error.NotFound => return respondText(req, .not_found, "unknown session\n"),
             error.Unavailable, error.OutOfMemory => return respondText(req, .service_unavailable, "core unavailable\n"),
         };
@@ -900,7 +920,7 @@ pub const App = struct {
         if (self.bridge.connect(arena, target)) |client| return client else |_| {}
         if (sid.len == 0) return error.Unavailable;
 
-        const opened = self.cores.openSession(arena, sid) catch |err| switch (err) {
+        const opened = self.cores.openSession(arena, sid, null) catch |err| switch (err) {
             error.NotFound => return error.NotFound,
             error.Unavailable, error.OutOfMemory => return error.Unavailable,
         } orelse return error.NoActiveSession;
@@ -909,6 +929,96 @@ pub const App = struct {
         return self.bridge.connect(arena, retry_target) catch return error.Unavailable;
     }
 };
+
+fn expandHome(arena: Allocator, env: *const std.process.Environ.Map, raw: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.eql(u8, raw, "~")) {
+        return env.get("HOME") orelse raw;
+    }
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        const home = env.get("HOME") orelse return raw;
+        return try Io.Dir.path.join(arena, &.{ home, raw[2..] });
+    }
+    return raw;
+}
+
+fn resolveExistingDir(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    raw: []const u8,
+) error{ OutOfMemory, InvalidDir }![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidDir;
+    const expanded = try expandHome(arena, env, trimmed);
+    var dir = Io.Dir.cwd().openDir(io, expanded, .{}) catch return error.InvalidDir;
+    defer dir.close(io);
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = dir.realPath(io, &real_buf) catch return error.InvalidDir;
+    return try arena.dupe(u8, real_buf[0..real_len]);
+}
+
+fn listDirsJson(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    raw: []const u8,
+) ![]const u8 {
+    const max_dir_entries = 64;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const home = env.get("HOME") orelse "/";
+
+    const parent_raw, const prefix = splitDirQuery: {
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "~")) {
+            break :splitDirQuery .{ home, "" };
+        }
+        const expanded = try expandHome(arena, env, trimmed);
+        if (!Io.Dir.path.isAbsolute(expanded)) break :splitDirQuery .{ "", "" };
+        if (expanded[expanded.len - 1] == '/') {
+            const p = std.mem.trimEnd(u8, expanded, "/");
+            break :splitDirQuery .{ if (p.len == 0) "/" else p, "" };
+        }
+        const p = Io.Dir.path.dirname(expanded) orelse "/";
+        const base = Io.Dir.path.basename(expanded);
+        break :splitDirQuery .{ p, base };
+    };
+
+    var matches: std.ArrayList([]const u8) = .empty;
+    if (parent_raw.len > 0) {
+        if (Io.Dir.cwd().openDir(io, parent_raw, .{ .iterate = true })) |dir_handle| {
+            var dir = dir_handle;
+            defer dir.close(io);
+            const show_hidden = prefix.len > 0 and prefix[0] == '.';
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (!show_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
+                if (!std.ascii.startsWithIgnoreCase(entry.name, prefix)) continue;
+                const is_dir = switch (entry.kind) {
+                    .directory => true,
+                    .sym_link => blk: {
+                        const st = dir.statFile(io, entry.name, .{}) catch break :blk false;
+                        break :blk st.kind == .directory;
+                    },
+                    else => false,
+                };
+                if (!is_dir) continue;
+                try matches.append(arena, try Io.Dir.path.join(arena, &.{ parent_raw, entry.name }));
+            }
+        } else |_| {}
+    }
+
+    std.mem.sort([]const u8, matches.items, {}, dirNameLess);
+    const limited = matches.items[0..@min(matches.items.len, max_dir_entries)];
+    var out: Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.write(limited);
+    return out.written();
+}
+
+fn dirNameLess(_: void, a: []const u8, b: []const u8) bool {
+    const order = std.ascii.orderIgnoreCase(a, b);
+    if (order != .eq) return order == .lt;
+    return std.mem.order(u8, a, b) == .lt;
+}
 
 const GzipStream = struct {
     comp: std.compress.flate.Compress,
@@ -1386,10 +1496,48 @@ test "web: built jig web serves default mode, auth checks, uploads, SSE, and in-
     try testing.expectEqual(@as(u16, 200), good_up.status);
     try testing.expect(std.mem.find(u8, good_up.body, ".png") != null);
 
-    const open_new = try rawHttp(arena, io, port, "POST", open_url, host, "{\"session\":\"new\"}");
+    try tmp.dir.createDirPath(io, "repo/.jj/repo");
+    try tmp.dir.createDirPath(io, "repo/.workspaces/w1/.jj");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.workspaces/w1/.jj/repo",
+        .data = "../../../.jj/repo\n",
+    });
+    const repo_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), "repo" });
+    const ws_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), "repo", ".workspaces", "w1" });
+
+    const open_new = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        open_url,
+        host,
+        try arena.print("{{\"session\":\"new\",\"cwd\":\"{s}\"}}", .{ws_dir}),
+    );
     try testing.expectEqual(@as(u16, 200), open_new.status);
     const parsed_open = try std.json.parseFromSlice(std.json.Value, arena, open_new.body, .{});
     const sid = parsed_open.value.object.get("session").?.string;
+
+    const sess_all = try rawHttp(
+        arena,
+        io,
+        port,
+        "GET",
+        try arena.print("/sessions?token={s}&all=1", .{token}),
+        host,
+        "",
+    );
+    try testing.expectEqual(@as(u16, 200), sess_all.status);
+    const parsed_sess = try std.json.parseFromSlice([]Cores.SessionJson, arena, sess_all.body, .{});
+    var found_ws = false;
+    for (parsed_sess.value) |entry| {
+        if (std.mem.eql(u8, entry.id, sid)) {
+            try testing.expectEqualStrings(ws_dir, entry.cwd);
+            try testing.expectEqualStrings(repo_dir, entry.project);
+            found_ws = true;
+        }
+    }
+    try testing.expect(found_ws);
 
     const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
     const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
@@ -2035,6 +2183,138 @@ test "web: acceptsGzipHeader and etagHeaderMatches handle edge cases" {
     try testing.expect(etagHeaderMatches("\"x\", \"abc\"", "\"abc\""));
     try testing.expect(etagHeaderMatches("*", "\"abc\""));
     try testing.expect(!etagHeaderMatches("\"def\"", "\"abc\""));
+}
+
+test "web: /dirs lists matching subdirectories and /open validates cwd" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "beta");
+    try tmp.dir.createDirPath(io, "Alpha");
+    try tmp.dir.createDirPath(io, "alpine");
+    try tmp.dir.createDirPath(io, ".hidden");
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "hi" });
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env = try tmp.env(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+    defer {
+        app.requestReload();
+        _ = run_task.await(io);
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+
+    // Listing tmp/ returns sorted visible subdirectories (excluding note.txt and .hidden).
+    const list_all = try rawHttp(
+        arena,
+        io,
+        port,
+        "GET",
+        try arena.print("/dirs?token=tok123&path={s}/", .{tmp.path()}),
+        host,
+        "",
+    );
+    try testing.expectEqual(@as(u16, 200), list_all.status);
+    const parsed_all = try std.json.parseFromSlice([][]const u8, arena, list_all.body, .{});
+    try testing.expectEqual(@as(usize, 4), parsed_all.value.len);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ tmp.path(), "Alpha" }), parsed_all.value[0]);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ tmp.path(), "alpine" }), parsed_all.value[1]);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ tmp.path(), "beta" }), parsed_all.value[2]);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ tmp.path(), "rt" }), parsed_all.value[3]);
+
+    // Case-insensitive prefix filter.
+    const list_al = try rawHttp(
+        arena,
+        io,
+        port,
+        "GET",
+        try arena.print("/dirs?token=tok123&path={s}/al", .{tmp.path()}),
+        host,
+        "",
+    );
+    try testing.expectEqual(@as(u16, 200), list_al.status);
+    const parsed_al = try std.json.parseFromSlice([][]const u8, arena, list_al.body, .{});
+    try testing.expectEqual(@as(usize, 2), parsed_al.value.len);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ tmp.path(), "Alpha" }), parsed_al.value[0]);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ tmp.path(), "alpine" }), parsed_al.value[1]);
+
+    // Explicit dot prefix includes hidden directories.
+    const list_dot = try rawHttp(
+        arena,
+        io,
+        port,
+        "GET",
+        try arena.print("/dirs?token=tok123&path={s}/.", .{tmp.path()}),
+        host,
+        "",
+    );
+    try testing.expectEqual(@as(u16, 200), list_dot.status);
+    const parsed_dot = try std.json.parseFromSlice([][]const u8, arena, list_dot.body, .{});
+    try testing.expectEqual(@as(usize, 1), parsed_dot.value.len);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ tmp.path(), ".hidden" }), parsed_dot.value[0]);
+
+    // Tilde expands to HOME.
+    const list_home = try rawHttp(arena, io, port, "GET", "/dirs?token=tok123&path=~", host, "");
+    try testing.expectEqual(@as(u16, 200), list_home.status);
+    try testing.expectEqualStrings(list_all.body, list_home.body);
+
+    // Missing directory returns empty array.
+    const list_missing = try rawHttp(
+        arena,
+        io,
+        port,
+        "GET",
+        try arena.print("/dirs?token=tok123&path={s}/missing/", .{tmp.path()}),
+        host,
+        "",
+    );
+    try testing.expectEqual(@as(u16, 200), list_missing.status);
+    try testing.expectEqualStrings("[]", list_missing.body);
+
+    // /open rejects missing cwd and non-directory cwd with 400.
+    const open_missing = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        "/open?token=tok123",
+        host,
+        try arena.print("{{\"session\":\"new\",\"cwd\":\"{s}/missing\"}}", .{tmp.path()}),
+    );
+    try testing.expectEqual(@as(u16, 400), open_missing.status);
+
+    const open_file = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        "/open?token=tok123",
+        host,
+        try arena.print("{{\"session\":\"new\",\"cwd\":\"{s}/note.txt\"}}", .{tmp.path()}),
+    );
+    try testing.expectEqual(@as(u16, 400), open_file.status);
 }
 
 fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {
