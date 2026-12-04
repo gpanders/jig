@@ -1575,7 +1575,7 @@ test "markdown source highlighting colors headings, inline code, links, and fenc
     try testing.expect(saw_lua_kw);
 }
 
-test "bundled rust, go, python, html, typescript, tsx, and c grammars highlight tokens" {
+test "bundled grammars highlight tokens" {
     var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
@@ -1607,6 +1607,14 @@ test "bundled rust, go, python, html, typescript, tsx, and c grammars highlight 
             .kind = .keyword,
         },
         .{ .lang = "c", .code = "int main(void) { return 0; }", .token = "return", .kind = .keyword },
+        .{ .lang = "cpp", .code = "class Box { public: int x; };", .token = "class", .kind = .keyword },
+        .{ .lang = "css", .code = "a::after { content: \"hi\"; }", .token = "\"hi\"", .kind = .string },
+        .{ .lang = "java", .code = "class A { void f() { return; } }", .token = "return", .kind = .keyword },
+        .{ .lang = "md", .code = "# Title\n\nText.\n", .token = "# Title", .kind = .keyword },
+        .{ .lang = "rb", .code = "def greet\n  \"hi\"\nend", .token = "def", .kind = .keyword },
+        .{ .lang = "sql", .code = "SELECT id FROM users;", .token = "SELECT", .kind = .keyword },
+        .{ .lang = "toml", .code = "name = \"jig\"", .token = "\"jig\"", .kind = .string },
+        .{ .lang = "yaml", .code = "name: \"jig\"", .token = "\"jig\"", .kind = .string },
     };
     for (cases) |case| {
         const ranges = try languages.highlight(arena, case.lang, case.code);

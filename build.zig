@@ -379,6 +379,7 @@ const GrammarSpec = struct {
     dep: []const u8,
     has_scanner: bool,
     src_dir: []const u8 = "src",
+    query: []const u8 = "queries/highlights.scm",
     extra_queries: []const QueryPart = &.{},
 };
 
@@ -412,6 +413,27 @@ const ts_grammars = [_]GrammarSpec{
         },
     },
     .{ .name = "c", .dep = "tree_sitter_c", .has_scanner = false },
+    .{
+        .name = "cpp",
+        .dep = "tree_sitter_cpp",
+        .has_scanner = true,
+        .extra_queries = &.{
+            .{ .dep = "tree_sitter_c", .path = "queries/highlights.scm" },
+        },
+    },
+    .{ .name = "css", .dep = "tree_sitter_css", .has_scanner = true },
+    .{ .name = "java", .dep = "tree_sitter_java", .has_scanner = false },
+    .{
+        .name = "markdown",
+        .dep = "tree_sitter_markdown",
+        .has_scanner = true,
+        .src_dir = "tree-sitter-markdown/src",
+        .query = "tree-sitter-markdown/queries/highlights.scm",
+    },
+    .{ .name = "ruby", .dep = "tree_sitter_ruby", .has_scanner = true },
+    .{ .name = "sql", .dep = "tree_sitter_sql", .has_scanner = true },
+    .{ .name = "toml", .dep = "tree_sitter_toml", .has_scanner = true },
+    .{ .name = "yaml", .dep = "tree_sitter_yaml", .has_scanner = true },
 };
 
 fn addTreeSitter(
@@ -493,7 +515,7 @@ fn installTreeSitterGrammars(
 }
 
 fn mergedQuery(b: *std.Build, dep: *std.Build.Dependency, spec: GrammarSpec) ?std.Build.LazyPath {
-    const own = dep.path("queries/highlights.scm");
+    const own = dep.path(spec.query);
     if (spec.extra_queries.len == 0) return own;
     const cat = b.addSystemCommand(&.{"cat"});
     for (spec.extra_queries) |part| {

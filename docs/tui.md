@@ -169,7 +169,7 @@ In a terminal that supports the kitty graphics protocol, such as kitty or Ghostt
 
 The TUI highlights `read`, `write`, `edit`, `bash`, and `lua` tool bodies (plus code parts from Lua tools) using tree-sitter grammars loaded dynamically at run time.
 
-Installed builds ship default grammars for `bash`, `c`, `go`, `html`, `javascript`, `json`, `lua`, `python`, `rust`, `tsx`, `typescript`, and `zig` under `share/jig/grammars/` next to the `jig` binary. Each language lives in `<dir>/<language>/` with two files:
+Installed builds ship default grammars for `bash`, `c`, `cpp`, `css`, `go`, `html`, `java`, `javascript`, `json`, `lua`, `markdown`, `python`, `ruby`, `rust`, `sql`, `toml`, `tsx`, `typescript`, `yaml`, and `zig` under `share/jig/grammars/` next to the `jig` binary. Each language lives in `<dir>/<language>/` with two files:
 
 - `parser.dylib` on macOS or `parser.so` on Linux (exporting `tree_sitter_<language>`)
 - `highlights.scm` (tree-sitter highlight queries)
