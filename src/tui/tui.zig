@@ -3093,7 +3093,7 @@ pub const Tui = struct {
         }
         status.actions = hints.items;
         status.activity = feed.activity.current();
-        status.jobs = self.runningJobsCount();
+        status.jobs = self.runningJobsCount(self.agentOf(feed));
         return status;
     }
 
@@ -3497,16 +3497,20 @@ pub const Tui = struct {
         }
     }
 
-    fn runningJobsCount(self: *const Tui) usize {
+    fn runningJobsCount(self: *const Tui, agent: []const u8) usize {
         var count: usize = 0;
-        for (self.jobs.items) |job| count += @intFromBool(job.status == null);
+        for (self.jobs.items) |job| {
+            count += @intFromBool(job.status == null and std.mem.eql(u8, job.agent, agent));
+        }
         return count;
     }
 
     fn onJobStart(self: *Tui, job: protocol.Job) !void {
-        self.pane.feed.transcript.startJob(job.call, job.status, job.code, job.result);
-        if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
-            self.pane.feed.transcript.setJobProgress(job.call, job.progress, job.display);
+        if (self.feedOf(job.agent)) |feed| {
+            feed.transcript.startJob(job.call, job.status, job.code, job.result);
+            if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
+                feed.transcript.setJobProgress(job.call, job.progress, job.display);
+            }
         }
         for (self.jobs.items) |*existing| {
             if (std.mem.eql(u8, existing.id, job.id)) {
@@ -3538,7 +3542,8 @@ pub const Tui = struct {
             job.display = .{};
             job.result = ended.result;
             job.ended_ms = ended.ended_ms;
-            self.pane.feed.transcript.endJob(job.call, ended.status, ended.code, job.result);
+            const feed = self.feedOf(job.agent) orelse return;
+            feed.transcript.endJob(job.call, ended.status, ended.code, job.result);
             return;
         }
         content.deinitBody(self.gpa, ended.result);
@@ -3595,6 +3600,7 @@ pub const Tui = struct {
         self.jobs.lockPointers();
         defer self.jobs.unlockPointers();
         for (self.jobs.items) |job| {
+            if (!std.mem.eql(u8, job.agent, self.agentOf(feed))) continue;
             feed.transcript.startJob(job.call, job.status, job.code, job.result);
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
                 feed.transcript.setJobProgress(job.call, job.progress, job.display);
@@ -7141,6 +7147,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
     const animation = &harness.tui.screen.animation;
@@ -10275,6 +10282,43 @@ test "each pane's jobs strip lists the jobs that its agent started" {
     try testing.expect(std.mem.find(u8, try row_view.plain(arena, root.view.job_rows[0][0]), "root work") != null);
     try testing.expectEqual(1, child.view.job_rows.len);
     try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.job_rows[0][0]), "child work") != null);
+    try testing.expectEqual(1, (try tui.feedStatus(arena, root.feed)).jobs);
+    try testing.expectEqual(1, (try tui.feedStatus(arena, child.feed)).jobs);
+}
+
+test "a job marks its call row in the transcript of its agent, whichever pane has focus" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try content.Block.init(testing.allocator, &.{.{ .text = "run server" }}),
+    } });
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("c1"),
+        .is_error = false,
+        .summary = try content.Block.init(testing.allocator, &.{.{ .text = "started job 1" }}),
+        .time = now_ms,
+    } });
+    try tui.openPane("s/1", .vertical);
+    try testing.expect(tui.pane != root);
+
+    const gpa = testing.allocator;
+    try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s", "s/7", "c1", "bash", "run server", now_ms) });
+    try testing.expect(root.feed.transcript.items.items[0].tool.job_running);
+    try harness.apply(.{ .job_end = .{
+        .id = try dupe("s/7"),
+        .status = .exited,
+        .code = 0,
+        .ended_ms = now_ms,
+    } });
+    try testing.expect(!root.feed.transcript.items.items[0].tool.job_running);
+    try testing.expectEqual(protocol.Job.Status.exited, root.feed.transcript.items.items[0].tool.job_status.?);
 }
 
 test "background jobs strip debounces reveal, collapses with click-to-expand, and honors max_rows" {

@@ -67,7 +67,7 @@ The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills ea
 - `\` escapes `$`, `(`, `)`, and `\`.
 - A span's `role` attribute can also be a `$name` variable, such as `{ "($usage.context.percent%/$usage.context.window)", { role = "$usage.context.role" } }`.
 
-The table lists the template variables. In an editor border, the variables of an agent come from the pane's agent. In the footer, they come from the agent of the pane with the focus. `$keys`, `$mode`, `$jobs` and `$var.name` are the same in all panes.
+The table lists the template variables. In an editor border, the variables of an agent come from the pane's agent. In the footer, they come from the agent of the pane with the focus. `$keys`, `$mode` and `$var.name` are the same in all panes.
 
 | Variable | Value |
 | --- | --- |
@@ -86,7 +86,7 @@ The table lists the template variables. In an editor border, the variables of an
 | `$hints` | Keyed action hints joined by ` · `. |
 | `$keys` | Pending key prefix typed so far (such as `ctrl+s`), or empty when none. |
 | `$mode` | Active mode stack separated by spaces with the top mode last (such as `transcript`), or empty when none. |
-| `$jobs` | Number of running background jobs, or empty when zero. |
+| `$jobs` | Number of running background jobs that the agent started, or empty when zero. |
 | `$var.name` | The value of `name` in `jig.var`. |
 
 `$var.name` inserts the text of a string, number or boolean. A segment inserts its styled spans. A value that is missing, nil or an empty string inserts nothing. The TUI does not expand templates in the value.
