@@ -23,7 +23,7 @@ const assert = std.debug.assert;
 
 const Outbox = @This();
 
-const hard_factor = 256;
+const hard_factor = 32;
 
 gpa: Allocator,
 io: Io,
@@ -280,7 +280,10 @@ fn dropAll(self: *Outbox) u32 {
 /// Notes that the client misses messages. Once the writer reported `stale`,
 /// the state that the loop sends covers them.
 fn markMissed(self: *Outbox) void {
-    if (self.sync == .current) self.sync = .lost;
+    if (self.sync == .current) {
+        self.sync = .lost;
+        self.changed.signal(self.io);
+    }
 }
 
 fn join(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, size: u32, full: u32) bool {
@@ -592,4 +595,36 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
     outbox.close();
     writer.await(testing.io);
     try testing.expectEqualSlices(News, &.{.gave_up}, reports.news.items);
+}
+
+test "an oversized droppable message wakes a waiting writer and reports stale" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var reports: Reports = .{};
+    defer reports.deinit();
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
+    defer outbox.destroy();
+    var writer = try testing.io.concurrent(write, .{outbox});
+    var joined = false;
+    defer if (!joined) {
+        outbox.close();
+        writer.await(testing.io);
+    };
+
+    // Wait for the writer to run and park on `changed`.
+    outbox.mark();
+    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    reports.lock.lockUncancelable(testing.io);
+    reports.arrived.reset();
+    reports.news.clearRetainingCapacity();
+    reports.lock.unlock(testing.io);
+    try testing.io.sleep(.fromMilliseconds(10), .awake);
+
+    outbox.put(null, .{ .text_delta = dupe(&@as([128]u8, @splat('x'))) }, .limited);
+    outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
+    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    outbox.close();
+    writer.await(testing.io);
+    joined = true;
+    try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
 }

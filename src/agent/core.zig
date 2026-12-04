@@ -406,7 +406,7 @@ pub const Core = struct {
         retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
-        outbox_bytes: u32 = 1 << 20,
+        outbox_bytes: u32 = 8 << 20,
     };
 
     /// Automatic retry policy for transient provider and transport failures.
@@ -3541,6 +3541,55 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     const expected: [many_deltas.len]u8 = @splat('a');
     try testing.expectEqualStrings(&expected, events[at + 5].text_delta);
     try testing.expect(events[at + 6] == .replay_end);
+}
+
+test "a live UI receives a resync when a single oversized message overflows its empty outbox" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+    options.outbox_bytes = 256;
+    var gate: std.Io.Event = .unset;
+    defer gate.set(testing.io);
+    const huge: [512]u8 = @splat('z');
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .gate = &gate, .text = &.{&huge} }}, options);
+    defer harness.deinit();
+
+    // Pause the scripted reply until the live UI's outbox has drained prompt_start and parked.
+    try harness.send(try harness.rootPrompt("go"));
+    try harness.log.waitFor(.prompt_start, 1);
+    try testing.io.sleep(.fromMilliseconds(10), .awake);
+    gate.set(testing.io);
+    try harness.log.waitFor(.replay_end, 1);
+
+    try testing.expectEqual(1, harness.log.count(.resync));
+    const events = harness.log.events.items;
+    const at = for (events, 0..) |event, index| {
+        if (event == .resync) break index;
+    } else return error.TestUnexpectedResult;
+    var found = false;
+    for (events[at + 1 ..]) |event| {
+        if (event == .text_delta and std.mem.eql(u8, event.text_delta, &huge)) found = true;
+    }
+    try testing.expect(found);
+}
+
+test "default outbox_bytes fits a base64-encoded max-size read image" {
+    const read_tool = @import("../tools/read.zig");
+    const encoded = std.base64.standard.Encoder.calcSize(read_tool.max_image_bytes);
+    const defaults: Core.Options = .{
+        .environ = .empty,
+        .providers = &.{},
+        .registry = &.empty,
+        .base_prompt = "",
+        .models = &.{},
+        .model = 0,
+        .cwd = "/",
+    };
+    try testing.expect(defaults.outbox_bytes > encoded);
 }
 
 /// Tells when the core hung up a connection.
