@@ -4,6 +4,7 @@ import type { Agent, LiveState, LiveStatus, SessionEntry } from "../protocol.ts"
 const token = new URLSearchParams(location.search).get("token") ?? "";
 const COLLAPSED_KEY = "jig.web.collapsedProjects";
 const PINNED_KEY = "jig.web.pinnedProjects";
+const PINNED_SESSIONS_KEY = "jig.web.pinnedSessions";
 const ARCHIVED_KEY = "jig.web.archivedSessions";
 const SORT_KEY = "jig.web.sidebarSort";
 
@@ -65,6 +66,7 @@ export const sidebar = $state({
   sortReverse: initialSort.reverse,
   collapsed: loadSet(COLLAPSED_KEY),
   pinned: loadSet(PINNED_KEY),
+  pinnedSessions: loadSet(PINNED_SESSIONS_KEY),
   archived: loadSet(ARCHIVED_KEY),
   showArchived: false,
   expanded: new SvelteSet<string>(),
@@ -92,6 +94,13 @@ export function unarchiveSession(id: string) {
   saveSet(ARCHIVED_KEY, sidebar.archived);
 }
 
+export function togglePinSession(id: string) {
+  if (!id) return;
+  if (sidebar.pinnedSessions.has(id)) sidebar.pinnedSessions.delete(id);
+  else sidebar.pinnedSessions.add(id);
+  saveSet(PINNED_SESSIONS_KEY, sidebar.pinnedSessions);
+}
+
 export async function deleteSession(id: string): Promise<string | null> {
   const params = new URLSearchParams({ token, session: id });
   const response = await fetch(`/sessions?${params}`, { method: "DELETE" }).catch(() => null);
@@ -99,6 +108,7 @@ export async function deleteSession(id: string): Promise<string | null> {
   if (!response.ok) return (await response.text()).trim() || "failed to delete session";
   sidebar.list = sidebar.list.filter((entry) => entry.id !== id);
   unarchiveSession(id);
+  if (sidebar.pinnedSessions.delete(id)) saveSet(PINNED_SESSIONS_KEY, sidebar.pinnedSessions);
   listSessions();
   return null;
 }

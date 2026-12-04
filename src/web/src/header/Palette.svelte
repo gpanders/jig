@@ -11,6 +11,7 @@
     sidebar,
     sortChoices,
     sortLabels,
+    togglePinSession,
     toggleSortReverse,
     unarchiveSession,
   } from "../sidebar/store.svelte.ts";
@@ -69,6 +70,8 @@
     if (app.session) {
       const sid = app.session.id;
       add("Rename session", () => (app.renaming = true));
+      if (sidebar.pinnedSessions.has(sid)) add("Unpin session", () => togglePinSession(sid));
+      else add("Pin session", () => togglePinSession(sid));
       if (sidebar.archived.has(sid)) add("Unarchive session", () => unarchiveSession(sid));
       else add("Archive session", () => archiveSession(sid));
     }

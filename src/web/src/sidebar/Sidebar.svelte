@@ -17,6 +17,7 @@
     sortChoices,
     sortLabels,
     togglePinProject,
+    togglePinSession,
     toggleProject,
     toggleSortReverse,
     unarchiveSession,
@@ -47,6 +48,9 @@
   }
 
   function compareSessions(a: SessionEntry, b: SessionEntry): number {
+    const aPinned = sidebar.pinnedSessions.has(a.id);
+    const bPinned = sidebar.pinnedSessions.has(b.id);
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
     const dir = sidebar.sortReverse ? -1 : 1;
     if (sidebar.sortBy === "updated" && a.mtime_ms !== b.mtime_ms) {
       return (b.mtime_ms - a.mtime_ms) * dir;
@@ -151,7 +155,9 @@
     if (filterWords.length > 0 || sidebar.expanded.has(group.project) || group.entries.length <= MAX_PER_PROJECT) {
       return { shown: group.entries, hidden: 0 };
     }
-    const shown = group.entries.slice(0, MAX_PER_PROJECT);
+    const pinnedCount = group.entries.filter((entry) => sidebar.pinnedSessions.has(entry.id)).length;
+    const limit = Math.max(MAX_PER_PROJECT, pinnedCount);
+    const shown = group.entries.slice(0, limit);
     if (!shown.some((entry) => entry.id === sidebar.current)) {
       const active = group.entries.find((entry) => entry.id === sidebar.current);
       if (active) shown.push(active);
@@ -341,6 +347,7 @@
             {@const current = entry.id === sidebar.current}
             {@const status = entryLive(entry, sidebar.live)}
             {@const ws = workspaceLabel(entry.cwd, group.project)}
+            {@const pinnedSession = sidebar.pinnedSessions.has(entry.id)}
             {@const archived = sidebar.archived.has(entry.id)}
             {@const canDelete = !status && !entry.locked && !current}
             {#if confirmingDelete === entry.id}
@@ -387,9 +394,27 @@
                       onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event)}>›</span
                     >
                   {/if}
+                  {#if pinnedSession}
+                    <svg class="pin-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  {/if}
                   <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
                 </button>
                 <div class="session-actions">
+                  <button
+                    type="button"
+                    class="icon-button row-action"
+                    class:pinned={pinnedSession}
+                    title={pinnedSession ? "Unpin session" : "Pin session"}
+                    aria-label={pinnedSession ? "Unpin session" : "Pin session"}
+                    aria-pressed={pinnedSession}
+                    onclick={() => togglePinSession(entry.id)}
+                  >
+                    <svg viewBox="0 0 24 24" fill={pinnedSession ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" />
+                    </svg>
+                  </button>
                   {#if archived}
                     <button
                       type="button"
@@ -559,7 +584,9 @@
     display: none; align-items: center; gap: 1px; padding-right: 4px; flex-shrink: 0;
   }
   .session-row:hover .session-actions, .session-row:focus-within .session-actions { display: flex; }
-  .session-row:hover .when, .session-row:focus-within .when { display: none; }
+  .session-row:hover .when, .session-row:focus-within .when,
+  .session-row:hover .pin-mark, .session-row:focus-within .pin-mark { display: none; }
+  .pin-mark { width: 11px; height: 11px; color: var(--muted); opacity: .65; flex-shrink: 0; }
   .row-action { padding: 3px; }
   .row-action svg { width: 14px; height: 14px; }
   .row-action.danger:hover { color: var(--error); }
