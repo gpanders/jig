@@ -382,21 +382,192 @@ fn firstLine(script: []const u8) []const u8 {
 
 var tool_call_tag: u8 = 0;
 var batch_call_tag: u8 = 0;
+var parallel_spawn_tag: u8 = 0;
 
-const PendingCall = struct {
+const PoolSubmit = struct {
+    token: u32,
     name: []const u8,
     args_json: []const u8,
 };
 
-const ConcurrentSlot = struct {
-    call_id: []const u8,
-    name: []const u8,
-    args_json: []const u8,
-    arena: std.heap.ArenaAllocator,
+const PoolReply = struct {
+    token: u32,
+    result: tools.Result,
+};
+
+const PoolSlot = struct {
+    token: u32 = 0,
+    call_id: []const u8 = "",
+    name: []const u8 = "",
+    args_json: []const u8 = "",
+    arena: std.heap.ArenaAllocator = undefined,
     result: tools.Result = .{ .text = "" },
     nested: ?tools.NestedCall = null,
     oom: bool = false,
 };
+
+const ToolPool = struct {
+    runner: *Runner,
+    cancel_abort: ?*Latch,
+    gpa: ?Allocator,
+    slots: [max_concurrent_calls]PoolSlot = undefined,
+    slot_used: [max_concurrent_calls]bool = @splat(false),
+    active: usize = 0,
+    queued: std.ArrayList(PoolSubmit) = .empty,
+    queued_head: usize = 0,
+    done_buf: [max_concurrent_calls]u8 = undefined,
+    done_queue: std.Io.Queue(u8) = undefined,
+    group: std.Io.Group = .init,
+
+    fn init(self: *ToolPool, runner: *Runner, cancel_abort: ?*Latch) void {
+        self.* = .{
+            .runner = runner,
+            .cancel_abort = cancel_abort,
+            .gpa = runner.ctx.gpa,
+        };
+        self.done_queue = .init(&self.done_buf);
+    }
+
+    fn deinit(self: *ToolPool) void {
+        const io = self.runner.ctx.io;
+        if (self.active > 0) {
+            if (self.cancel_abort) |abort| abort.set(io);
+            self.group.cancel(io);
+        } else {
+            self.group.await(io) catch |err| switch (err) {
+                error.Canceled => io.recancel(),
+            };
+        }
+        for (&self.slots, self.slot_used) |*slot, used| {
+            if (used) slot.arena.deinit();
+        }
+        self.slot_used = @splat(false);
+        self.active = 0;
+        self.queued.deinit(self.runner.arena);
+        self.* = undefined;
+    }
+
+    fn step(self: *ToolPool, submitted: []const PoolSubmit) Allocator.Error![]const PoolReply {
+        const arena = self.runner.arena;
+        if (self.queued_head == self.queued.items.len) {
+            self.queued.clearRetainingCapacity();
+            self.queued_head = 0;
+        }
+        try self.queued.appendSlice(arena, submitted);
+
+        var replies: std.ArrayList(PoolReply) = .empty;
+        try self.dispatchQueued(&replies);
+        if (replies.items.len > 0 or self.active == 0) {
+            if (self.active > 0) try self.drainDone(&replies, 0);
+            try self.dispatchQueued(&replies);
+            return replies.items;
+        }
+        try self.drainDone(&replies, 1);
+        try self.dispatchQueued(&replies);
+        return replies.items;
+    }
+
+    fn dispatchQueued(self: *ToolPool, replies: *std.ArrayList(PoolReply)) Allocator.Error!void {
+        const arena = self.runner.arena;
+        while (self.queued_head < self.queued.items.len) {
+            const item = self.queued.items[self.queued_head];
+            if (self.runner.ctx.abort.isSet()) {
+                self.queued_head += 1;
+                try replies.append(arena, .{
+                    .token = item.token,
+                    .result = tools.plainResult(arena, "interrupted", true),
+                });
+                continue;
+            }
+            if (self.runner.calls_made >= self.runner.limits.calls) {
+                self.queued_head += 1;
+                const msg = try arena.print(
+                    "tool call limit reached ({d} calls per script)",
+                    .{self.runner.limits.calls},
+                );
+                try replies.append(arena, .{
+                    .token = item.token,
+                    .result = tools.plainResult(arena, msg, true),
+                });
+                continue;
+            }
+            const gpa = self.gpa orelse {
+                self.queued_head += 1;
+                const result = try self.runner.runToolCall(item.name, item.args_json);
+                try replies.append(arena, .{ .token = item.token, .result = result });
+                break;
+            };
+            if (self.active >= max_concurrent_calls) break;
+
+            const idx = self.findFreeSlot();
+            self.queued_head += 1;
+            self.runner.calls_made += 1;
+            const call_id = try self.runner.nextChildId();
+            var slot_arena: std.heap.ArenaAllocator = .init(gpa);
+            errdefer slot_arena.deinit();
+            const slot_alloc = slot_arena.allocator();
+            self.slots[idx] = .{
+                .token = item.token,
+                .call_id = try slot_alloc.dupe(u8, call_id),
+                .name = try slot_alloc.dupe(u8, item.name),
+                .args_json = try slot_alloc.dupe(u8, item.args_json),
+                .arena = slot_arena,
+            };
+            self.slot_used[idx] = true;
+            self.active += 1;
+            const task_args = .{ self, idx };
+            self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
+                @call(.auto, runPoolSlot, task_args);
+        }
+    }
+
+    fn drainDone(self: *ToolPool, replies: *std.ArrayList(PoolReply), min: usize) Allocator.Error!void {
+        var indices: [max_concurrent_calls]u8 = undefined;
+        const count = self.done_queue.getUncancelable(self.runner.ctx.io, &indices, min) catch unreachable;
+        const arena = self.runner.arena;
+        for (indices[0..count]) |idx| {
+            std.debug.assert(self.slot_used[idx]);
+            const slot = &self.slots[idx];
+            defer {
+                slot.arena.deinit();
+                self.slot_used[idx] = false;
+                self.active -= 1;
+            }
+            if (slot.oom) return error.OutOfMemory;
+            const duped = try owned.dupe(arena, slot.result);
+            if (slot.nested) |nested| {
+                try self.runner.nested.append(arena, try owned.dupe(arena, nested));
+            }
+            try replies.append(arena, .{ .token = slot.token, .result = duped });
+        }
+    }
+
+    fn findFreeSlot(self: *const ToolPool) u8 {
+        for (self.slot_used, 0..) |used, idx| {
+            if (!used) return @intCast(idx);
+        }
+        unreachable;
+    }
+};
+
+fn runPoolSlot(pool: *ToolPool, idx: u8) void {
+    const slot = &pool.slots[idx];
+    const io = pool.runner.ctx.io;
+    const outcome = executeNestedCall(
+        pool.runner.ctx,
+        slot.arena.allocator(),
+        slot.call_id,
+        slot.name,
+        slot.args_json,
+    ) catch {
+        slot.oom = true;
+        pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
+        return;
+    };
+    slot.result = outcome.result;
+    slot.nested = outcome.nested;
+    pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
+}
 
 const Runner = struct {
     ctx: tools.Context,
@@ -459,62 +630,113 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "catalog");
 
         const parallel_src =
-            \\local tool_tag, batch_tag, run_batch = ...
-            \\local select, type, error, tostring = select, type, error, tostring
+            \\local tool_tag, spawn_tag, step_pool = ...
+            \\local select, type, error, tostring, pcall, setmetatable =
+            \\  select, type, error, tostring, pcall, setmetatable
             \\local unpack = table.unpack
-            \\local create, resume, status = coroutine.create, coroutine.resume, coroutine.status
+            \\local create, resume, status, running, yield =
+            \\  coroutine.create, coroutine.resume, coroutine.status, coroutine.running, coroutine.yield
+            \\local managed = setmetatable({}, { __mode = "k" })
+            \\local next_token = 0
+            \\local function error_text(val)
+            \\  local ok, text = pcall(tostring, val)
+            \\  if ok then return text end
+            \\  return "<" .. type(val) .. ">"
+            \\end
             \\return function(...)
             \\  local n = select("#", ...)
-            \\  local results, errors = {}, {}
-            \\  if n == 0 then return results, errors end
-            \\  local coros = {}
-            \\  local pending = {}
+            \\  local fns = {}
             \\  for i = 1, n do
             \\    local fn = select(i, ...)
             \\    if type(fn) ~= "function" then
             \\      error("jig.parallel expects function arguments", 2)
             \\    end
-            \\    coros[i] = create(fn)
-            \\    pending[i] = { args = {}, n = 0 }
+            \\    fns[i] = fn
             \\  end
+            \\  if n == 0 then return {}, {} end
+            \\  if managed[running()] then
+            \\    return yield(spawn_tag, fns)
+            \\  end
+            \\  local root = { results = {}, errors = {}, remaining = n }
+            \\  local ready = {}
+            \\  local ready_head, ready_tail = 1, 0
+            \\  local waiting = {}
+            \\  local inflight = 0
+            \\  local function enqueue(task)
+            \\    ready_tail = ready_tail + 1
+            \\    ready[ready_tail] = task
+            \\  end
+            \\  local function finish_task(task)
+            \\    managed[task.co] = nil
+            \\    local group = task.group
+            \\    group.remaining = group.remaining - 1
+            \\    if group.remaining == 0 and group.parent then
+            \\      local parent = group.parent
+            \\      parent.args = { group.results, group.errors }
+            \\      parent.n = 2
+            \\      enqueue(parent)
+            \\    end
+            \\  end
+            \\  local function add_group(group, group_fns)
+            \\    for i = 1, #group_fns do
+            \\      local co = create(group_fns[i])
+            \\      managed[co] = true
+            \\      enqueue({ co = co, group = group, index = i, args = {}, n = 0 })
+            \\    end
+            \\  end
+            \\  add_group(root, fns)
             \\  while true do
-            \\    local batch = {}
-            \\    local batch_idx = {}
-            \\    for i = 1, n do
-            \\      local item = pending[i]
-            \\      if item then
-            \\        pending[i] = nil
-            \\        local ok, a, b, c = resume(coros[i], unpack(item.args, 1, item.n))
-            \\        if not ok then
-            \\          errors[i] = tostring(a)
-            \\        elseif status(coros[i]) == "dead" then
-            \\          results[i] = a
-            \\        elseif a == tool_tag then
-            \\          local k = #batch + 1
-            \\          batch[k] = { b, c }
-            \\          batch_idx[k] = i
-            \\        elseif a == batch_tag then
-            \\          errors[i] = "jig.parallel() cannot be nested"
-            \\        else
-            \\          errors[i] = "cannot yield inside jig.parallel"
-            \\        end
+            \\    local submit = {}
+            \\    while ready_head <= ready_tail do
+            \\      local task = ready[ready_head]
+            \\      ready[ready_head] = nil
+            \\      ready_head = ready_head + 1
+            \\      local ok, a, b, c = resume(task.co, unpack(task.args, 1, task.n))
+            \\      task.args = nil
+            \\      task.n = 0
+            \\      if not ok then
+            \\        task.group.errors[task.index] = error_text(a)
+            \\        finish_task(task)
+            \\      elseif status(task.co) == "dead" then
+            \\        task.group.results[task.index] = a
+            \\        finish_task(task)
+            \\      elseif a == tool_tag then
+            \\        next_token = next_token + 1
+            \\        waiting[next_token] = task
+            \\        inflight = inflight + 1
+            \\        submit[#submit + 1] = { next_token, b, c }
+            \\      elseif a == spawn_tag then
+            \\        local child_group = { parent = task, results = {}, errors = {}, remaining = #b }
+            \\        add_group(child_group, b)
+            \\      else
+            \\        task.group.errors[task.index] = "cannot yield inside jig.parallel"
+            \\        finish_task(task)
             \\      end
             \\    end
-            \\    if #batch == 0 then break end
-            \\    local replies = run_batch(batch)
-            \\    for k = 1, #batch do
+            \\    ready_head, ready_tail = 1, 0
+            \\    if inflight == 0 then break end
+            \\    local replies = step_pool(submit)
+            \\    for k = 1, #replies do
             \\      local reply = replies[k]
-            \\      pending[batch_idx[k]] = { args = { reply[1], reply[2], reply[3] }, n = 3 }
+            \\      local token = reply[1]
+            \\      local task = waiting[token]
+            \\      if task then
+            \\        waiting[token] = nil
+            \\        inflight = inflight - 1
+            \\        task.args = { reply[2], reply[3], reply[4] }
+            \\        task.n = 3
+            \\        enqueue(task)
+            \\      end
             \\    end
             \\  end
-            \\  return results, errors
+            \\  return root.results, root.errors
             \\end
         ;
         if (lua.c.luaL_loadbufferx(state, parallel_src, parallel_src.len, "=jig", "t") != lua.c.LUA_OK) {
             _ = lua.c.lua_error(state);
         }
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
-        lua.c.lua_pushlightuserdata(state, &batch_call_tag);
+        lua.c.lua_pushlightuserdata(state, &parallel_spawn_tag);
         lua.c.lua_pushcclosure(state, luaBatchCall, 0);
         lua.c.lua_callk(state, 3, 1, 0, null);
         lua.c.lua_setfield(state, -2, "parallel");
@@ -593,64 +815,6 @@ const Runner = struct {
         const outcome = try executeNestedCall(self.ctx, self.arena, child_id, name, args_json);
         if (outcome.nested) |nested| try self.nested.append(self.arena, nested);
         return outcome.result;
-    }
-
-    fn runBatch(self: *Runner, pending: []const PendingCall) Allocator.Error![]const tools.Result {
-        const out = try self.arena.alloc(tools.Result, pending.len);
-        var offset: usize = 0;
-        while (offset < pending.len) {
-            if (self.ctx.abort.isSet()) {
-                for (out[offset..]) |*slot| slot.* = tools.plainResult(self.arena, "interrupted", true);
-                break;
-            }
-            if (self.calls_made >= self.limits.calls) {
-                const msg = try self.arena.print(
-                    "tool call limit reached ({d} calls per script)",
-                    .{self.limits.calls},
-                );
-                for (out[offset..]) |*slot| slot.* = tools.plainResult(self.arena, msg, true);
-                break;
-            }
-            const remaining: usize = @intCast(self.limits.calls - self.calls_made);
-            const count = @min(pending.len - offset, @min(max_concurrent_calls, remaining));
-            if (count == 1 or self.ctx.gpa == null) {
-                out[offset] = try self.runToolCall(pending[offset].name, pending[offset].args_json);
-                offset += 1;
-                continue;
-            }
-            self.calls_made += @intCast(count);
-            const gpa = self.ctx.gpa.?;
-            const slots = try self.arena.alloc(ConcurrentSlot, count);
-            for (slots, pending[offset .. offset + count]) |*slot, call| {
-                slot.* = .{
-                    .call_id = try self.nextChildId(),
-                    .name = call.name,
-                    .args_json = call.args_json,
-                    .arena = .init(gpa),
-                };
-            }
-            defer for (slots) |*slot| slot.arena.deinit();
-
-            var group: std.Io.Group = .init;
-            defer group.cancel(self.ctx.io);
-            for (slots) |*slot| {
-                const task_args = .{ self.ctx, slot };
-                group.concurrent(self.ctx.io, executeSlot, task_args) catch @call(.auto, executeSlot, task_args);
-            }
-            group.await(self.ctx.io) catch |err| switch (err) {
-                error.Canceled => self.ctx.io.recancel(),
-            };
-
-            for (slots, 0..) |*slot, index| {
-                if (slot.oom) return error.OutOfMemory;
-                out[offset + index] = try owned.dupe(self.arena, slot.result);
-                if (slot.nested) |nested| {
-                    try self.nested.append(self.arena, try owned.dupe(self.arena, nested));
-                }
-            }
-            offset += count;
-        }
-        return out;
     }
 
     fn luaPrint(raw: ?lua.State) callconv(.c) c_int {
@@ -1048,15 +1212,6 @@ fn executeNestedCall(
     };
 }
 
-fn executeSlot(ctx: tools.Context, slot: *ConcurrentSlot) void {
-    const outcome = executeNestedCall(ctx, slot.arena.allocator(), slot.call_id, slot.name, slot.args_json) catch {
-        slot.oom = true;
-        return;
-    };
-    slot.result = outcome.result;
-    slot.nested = outcome.nested;
-}
-
 fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
     const details: std.json.Value = if (result.details_json.len == 0)
         .null
@@ -1068,56 +1223,65 @@ fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) vo
     lua.pushJson(state, details);
 }
 
-const PushBatch = struct {
+const PushPoolReplies = struct {
     thread: lua.State,
     arena: Allocator,
-    results: []const tools.Result,
+    replies: []const PoolReply,
 };
 
-fn pushBatchResults(vm: *lua.Vm, payload: *PushBatch) void {
+fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
     const state = vm.state;
     if (lua.c.lua_checkstack(state, 6) == 0) lua.raise(state, "not enough stack space", .{});
     if (lua.c.lua_checkstack(payload.thread, 1) == 0) lua.raise(state, "not enough stack space", .{});
-    lua.c.lua_createtable(state, @intCast(payload.results.len), 0);
-    for (payload.results, 0..) |result, index| {
-        lua.c.lua_createtable(state, 3, 0);
-        pushResultTriple(state, payload.arena, result);
-        lua.c.lua_rawseti(state, -4, 3);
-        lua.c.lua_rawseti(state, -3, 2);
+    lua.c.lua_createtable(state, @intCast(payload.replies.len), 0);
+    for (payload.replies, 0..) |reply, index| {
+        lua.c.lua_createtable(state, 4, 0);
+        lua.c.lua_pushinteger(state, @intCast(reply.token));
         lua.c.lua_rawseti(state, -2, 1);
+        pushResultTriple(state, payload.arena, reply.result);
+        lua.c.lua_rawseti(state, -4, 4);
+        lua.c.lua_rawseti(state, -3, 3);
+        lua.c.lua_rawseti(state, -2, 2);
         lua.c.lua_rawseti(state, -2, @intCast(index + 1));
     }
     lua.c.lua_xmove(state, payload.thread, 1);
 }
 
-const ReadBatch = struct {
+const ReadPoolSubmit = struct {
     thread: lua.State,
     arena: Allocator,
-    calls: []const PendingCall = &.{},
+    calls: []const PoolSubmit = &.{},
 };
 
-fn readBatchProtected(vm: *lua.Vm, payload: *ReadBatch) void {
+fn readPoolSubmitProtected(vm: *lua.Vm, payload: *ReadPoolSubmit) void {
     const state = vm.state;
     if (lua.c.lua_checkstack(state, 5) == 0) lua.raise(state, "not enough stack space", .{});
     lua.c.lua_xmove(payload.thread, state, 1);
     const table_index = lua.c.lua_gettop(state);
     const len: usize = @intCast(lua.c.lua_rawlen(state, table_index));
-    const list = payload.arena.alloc(PendingCall, len) catch lua.raise(state, "out of memory", .{});
+    const list = payload.arena.alloc(PoolSubmit, len) catch lua.raise(state, "out of memory", .{});
     for (list, 0..) |*slot, index| {
         if (lua.c.lua_rawgeti(state, table_index, @intCast(index + 1)) != lua.c.LUA_TTABLE) {
             lua.raise(state, "invalid batch entry", .{});
         }
-        if (lua.c.lua_rawgeti(state, -1, 1) != lua.c.LUA_TSTRING) {
+        _ = lua.c.lua_rawgeti(state, -1, 1);
+        var is_int: c_int = 0;
+        const token_val = lua.c.lua_tointegerx(state, -1, &is_int);
+        if (is_int == 0 or token_val < 1 or token_val > std.math.maxInt(u32)) {
+            lua.raise(state, "invalid batch entry", .{});
+        }
+        lua.c.lua_settop(state, -2);
+        if (lua.c.lua_rawgeti(state, -1, 2) != lua.c.LUA_TSTRING) {
             lua.raise(state, "invalid batch tool name", .{});
         }
         const name = payload.arena.dupe(u8, lua.string(state, -1).?) catch lua.raise(state, "out of memory", .{});
         lua.c.lua_settop(state, -2);
-        if (lua.c.lua_rawgeti(state, -1, 2) != lua.c.LUA_TSTRING) {
+        if (lua.c.lua_rawgeti(state, -1, 3) != lua.c.LUA_TSTRING) {
             lua.raise(state, "invalid batch tool arguments", .{});
         }
         const args_json = payload.arena.dupe(u8, lua.string(state, -1).?) catch lua.raise(state, "out of memory", .{});
         lua.c.lua_settop(state, -3);
-        slot.* = .{ .name = name, .args_json = args_json };
+        slot.* = .{ .token = @intCast(token_val), .name = name, .args_json = args_json };
     }
     lua.c.lua_settop(state, table_index - 1);
     payload.calls = list;
@@ -1214,21 +1378,27 @@ const Watchdog = struct {
     child_abort: *Latch,
     done: *std.Io.Event,
     timed_out: *std.atomic.Value(bool),
-    deadline: std.Io.Timestamp,
+    deadline: ?std.Io.Timestamp,
 
     fn run(self: Watchdog) void {
-        while (true) {
-            const limit: std.Io.Timeout = .{ .deadline = .{ .raw = self.deadline, .clock = .awake } };
-            self.done.waitTimeout(self.io, limit) catch |err| switch (err) {
-                error.Canceled => break,
-                error.Timeout => {
-                    if (std.Io.Timestamp.now(self.io, .awake).durationTo(self.deadline).nanoseconds > 0) continue;
-                    self.timed_out.store(true, .release);
-                    self.child_abort.set(self.io);
-                    return;
-                },
+        if (self.deadline) |deadline| {
+            while (true) {
+                const limit: std.Io.Timeout = .{ .deadline = .{ .raw = deadline, .clock = .awake } };
+                self.done.waitTimeout(self.io, limit) catch |err| switch (err) {
+                    error.Canceled => break,
+                    error.Timeout => {
+                        if (std.Io.Timestamp.now(self.io, .awake).durationTo(deadline).nanoseconds > 0) continue;
+                        self.timed_out.store(true, .release);
+                        self.child_abort.set(self.io);
+                        return;
+                    },
+                };
+                break;
+            }
+        } else {
+            self.done.wait(self.io) catch |err| switch (err) {
+                error.Canceled => return,
             };
-            break;
         }
         if (self.parent_abort.isSet()) {
             self.child_abort.set(self.io);
@@ -1259,21 +1429,18 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     var timed_out: std.atomic.Value(bool) = .init(false);
 
     var wake_watchdog: Latch.Listener = .{ .event = &done_event };
-    if (deadline != null) ctx.abort.listen(ctx.io, &wake_watchdog);
-    defer if (deadline != null) ctx.abort.unlisten(ctx.io, &wake_watchdog);
-    if (deadline != null and ctx.abort.isSet()) child_abort.set(ctx.io);
+    ctx.abort.listen(ctx.io, &wake_watchdog);
+    defer ctx.abort.unlisten(ctx.io, &wake_watchdog);
+    if (ctx.abort.isSet()) child_abort.set(ctx.io);
 
-    var watch: ?std.Io.Future(void) = if (deadline) |limit|
-        ctx.io.concurrent(Watchdog.run, .{Watchdog{
-            .io = ctx.io,
-            .parent_abort = ctx.abort,
-            .child_abort = &child_abort,
-            .done = &done_event,
-            .timed_out = &timed_out,
-            .deadline = limit,
-        }}) catch null
-    else
-        null;
+    var watch: ?std.Io.Future(void) = ctx.io.concurrent(Watchdog.run, .{Watchdog{
+        .io = ctx.io,
+        .parent_abort = ctx.abort,
+        .child_abort = &child_abort,
+        .done = &done_event,
+        .timed_out = &timed_out,
+        .deadline = deadline,
+    }}) catch null;
     defer {
         done_event.set(ctx.io);
         if (watch) |*future| future.await(ctx.io);
@@ -1291,6 +1458,9 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         .limits = limits,
         .offered_tools = try collectOfferedTools(arena, run_ctx),
     };
+    var pool: ToolPool = undefined;
+    pool.init(&runner, if (watch != null) &child_abort else null);
+    defer pool.deinit();
     runner.install(vm) catch {
         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "failed to initialize lua VM");
         lua.c.lua_settop(vm.main, 0);
@@ -1369,18 +1539,18 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     };
                     resume_args = 3;
                 } else if (is_batch_call) {
-                    var read_batch: ReadBatch = .{ .thread = thread.state, .arena = arena };
-                    vm.protect(ReadBatch, readBatchProtected, &read_batch) catch {
+                    var read_submit: ReadPoolSubmit = .{ .thread = thread.state, .arena = arena };
+                    vm.protect(ReadPoolSubmit, readPoolSubmitProtected, &read_submit) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
                     lua.c.lua_settop(thread.state, -2);
 
-                    const results = try runner.runBatch(read_batch.calls);
+                    const replies = try pool.step(read_submit.calls);
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
-                    var payload: PushBatch = .{ .thread = thread.state, .arena = arena, .results = results };
-                    vm.protect(PushBatch, pushBatchResults, &payload) catch {
+                    var payload: PushPoolReplies = .{ .thread = thread.state, .arena = arena, .replies = replies };
+                    vm.protect(PushPoolReplies, pushPoolReplies, &payload) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
                     resume_args = 1;
@@ -1921,11 +2091,18 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
         \\    return t
         \\  end,
         \\  function()
-        \\    return jig.parallel(function() return jig.tools.read{{ path = "{s}" }} end)
+        \\    local inner_r, inner_e = jig.parallel(
+        \\      function() return jig.tools.read{{ path = "{s}" }} end,
+        \\      function() error("inner boom") end
+        \\    )
+        \\    assert(inner_e[1] == nil)
+        \\    assert(inner_e[2]:find("inner boom", 1, true))
+        \\    return inner_r[1]
         \\  end
         \\)
+        \\assert(errors[1] == nil and errors[2] == nil)
         \\assert(results[1]:find("hello", 1, true))
-        \\assert(errors[2] == "jig.parallel() cannot be nested")
+        \\assert(results[2]:find("hello", 1, true))
         \\return "ok"
     , .{ path, path });
     const res = dir.call("lua", .{ .script = nested_and_shadow });
@@ -2901,6 +3078,285 @@ test "lua tool streams print and io.write live and avoids duplicating output in 
     _ = registry.call(small_ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":4,\"timeout\":5}");
     const ret_inspected = (try jobs.inspect(dir.arena(), "", 4)).?;
     try testing.expect(std.mem.find(u8, ret_inspected.output, "[output truncated: output limit reached]") != null);
+}
+
+test "lua tool parallel resumes fast coroutines without waiting for slower siblings" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Coord = struct {
+        const Self = @This();
+        fast_step2_done: std.Io.Event = .unset,
+
+        fn slowExec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+            self.fast_step2_done.waitTimeout(ctx.io, timeout) catch {
+                return tools.plainResult(arena, "blocked on lockstep wave", true);
+            };
+            return tools.plainResult(arena, "slow-ok", false);
+        }
+
+        fn fastExec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (std.mem.find(u8, args_json, "\"step\":2") != null) {
+                self.fast_step2_done.set(ctx.io);
+                return tools.plainResult(arena, "fast-2", false);
+            }
+            return tools.plainResult(arena, "fast-1", false);
+        }
+    };
+
+    var coord: Coord = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "slow_step",
+        .description = "Waits until fast coroutine completes step 2.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &coord,
+        .execute = Coord.slowExec,
+    });
+    try builder.register(.{
+        .name = "fast_step",
+        .description = "Runs a fast step.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"step\":{\"type\":\"integer\"}}}",
+        .ctx = &coord,
+        .execute = Coord.fastExec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\local results, errors = jig.parallel(
+        \\  function()
+        \\    local t, err = jig.tools.slow_step{}
+        \\    assert(err == nil, tostring(err))
+        \\    return t
+        \\  end,
+        \\  function()
+        \\    local a = assert(jig.tools.fast_step{ step = 1 })
+        \\    local b = assert(jig.tools.fast_step{ step = 2 })
+        \\    return a .. "+" .. b
+        \\  end
+        \\)
+        \\assert(errors[1] == nil and errors[2] == nil)
+        \\return results[1] .. "|" .. results[2]
+        ,
+    }, .{});
+    const result = registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("slow-ok|fast-1+fast-2", result.text);
+}
+
+test "lua tool parallel shares concurrency pool across nested parallel and queues beyond 16 calls" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Tracker = struct {
+        const Self = @This();
+        in_flight: std.atomic.Value(u32) = .init(0),
+        peak: std.atomic.Value(u32) = .init(0),
+        barrier_count: std.atomic.Value(u32) = .init(0),
+        barrier_ready: std.Io.Event = .unset,
+
+        fn peerExec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (self.barrier_count.fetchAdd(1, .acq_rel) + 1 >= 3) self.barrier_ready.set(ctx.io);
+            const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+            self.barrier_ready.waitTimeout(ctx.io, timeout) catch {
+                return tools.plainResult(arena, "nested parallel did not run concurrently with outer sibling", true);
+            };
+            return tools.plainResult(arena, args_json, false);
+        }
+
+        fn workExec(tool: *const tools.Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            const cur = self.in_flight.fetchAdd(1, .acq_rel) + 1;
+            var prev = self.peak.load(.acquire);
+            while (cur > prev) {
+                if (self.peak.cmpxchgWeak(prev, cur, .acq_rel, .acquire)) |actual| {
+                    prev = actual;
+                } else break;
+            }
+            defer _ = self.in_flight.fetchSub(1, .acq_rel);
+            return tools.plainResult(arena, args_json, false);
+        }
+    };
+
+    var tracker: Tracker = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "peer",
+        .description = "Barrier across 3 concurrent calls.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &tracker,
+        .execute = Tracker.peerExec,
+    });
+    try builder.register(.{
+        .name = "work",
+        .description = "Tracks peak concurrency.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &tracker,
+        .execute = Tracker.workExec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    // Nested jig.parallel shares the pool with outer siblings (outer + 2 inner hit the 3-way barrier together).
+    const nested_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\local r, e = jig.parallel(
+        \\  function() return assert(jig.tools.peer{ who = "outer" }) end,
+        \\  function()
+        \\    local ir, ie = jig.parallel(
+        \\      function() return assert(jig.tools.peer{ who = "inner1" }) end,
+        \\      function() return assert(jig.tools.peer{ who = "inner2" }) end
+        \\    )
+        \\    assert(ie[1] == nil and ie[2] == nil)
+        \\    return ir[1] .. "+" .. ir[2]
+        \\  end
+        \\)
+        \\assert(e[1] == nil and e[2] == nil)
+        \\return r[1] .. "|" .. r[2]
+        ,
+    }, .{});
+    const nested = registry.call(ctx, dir.arena(), "lua", nested_args);
+    try testing.expect(!nested.is_error);
+    try testing.expectEqualStrings(
+        "{\"who\":\"outer\"}|{\"who\":\"inner1\"}+{\"who\":\"inner2\"}",
+        nested.text,
+    );
+
+    // 24 concurrent coroutines stay within max_concurrent_calls (16) and preserve order.
+    const many_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\local fns = {}
+        \\for i = 1, 24 do
+        \\  fns[i] = function()
+        \\    local t = assert(jig.tools.work{ i = i })
+        \\    return jig.json.decode(t).i
+        \\  end
+        \\end
+        \\local r, e = jig.parallel(table.unpack(fns))
+        \\for i = 1, 24 do
+        \\  assert(e[i] == nil, tostring(e[i]))
+        \\  assert(r[i] == i, "order mismatch at " .. i)
+        \\end
+        \\return #r
+        ,
+    }, .{});
+    const many = registry.call(ctx, dir.arena(), "lua", many_args);
+    try testing.expect(!many.is_error);
+    try testing.expectEqualStrings("24", many.text);
+    try testing.expect(tracker.peak.load(.acquire) <= max_concurrent_calls);
+}
+
+test "lua tool parallel aborts and joins in-flight workers on timeout and parent abort" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Blocker = struct {
+        const Self = @This();
+        started: std.Io.Event = .unset,
+        aborted: std.atomic.Value(bool) = .init(false),
+
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.started.set(ctx.io);
+            const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+            if (ctx.abort.wait(ctx.io, timeout)) {
+                self.aborted.store(true, .release);
+                return tools.plainResult(arena, "aborted", true);
+            }
+            return tools.plainResult(arena, "timed out", false);
+        }
+    };
+
+    var blocker: Blocker = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "block",
+        .description = "Blocks until aborted.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &blocker,
+        .execute = Blocker.exec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    // Parent abort stops in-flight parallel workers even with timeout = 0.
+    const Aborter = struct {
+        fn run(io: std.Io, started: *std.Io.Event, abort: *Latch) void {
+            started.wait(io) catch return;
+            abort.set(io);
+        }
+    };
+    var aborter = try testing.io.concurrent(Aborter.run, .{ testing.io, &blocker.started, &dir.abort });
+    defer aborter.cancel(testing.io);
+
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\jig.parallel(
+        \\  function() return jig.tools.block{} end,
+        \\  function() return jig.tools.block{} end
+        \\)
+        ,
+        .timeout = 0,
+    }, .{});
+    const res = registry.call(ctx, dir.arena(), "lua", args);
+    aborter.await(testing.io);
+    try testing.expect(res.is_error);
+    try testing.expect(blocker.aborted.load(.acquire));
+    try testing.expect(std.mem.find(u8, res.text, "interrupted") != null);
+
+    // Wall-clock timeout aborts and joins in-flight parallel workers.
+    dir.abort = .{};
+    var timed_blocker: Blocker = .{};
+    var timed_builder: Registry.Builder = try .init(dir.arena());
+    try timed_builder.register(.{
+        .name = "block",
+        .description = "Blocks until aborted.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &timed_blocker,
+        .execute = Blocker.exec,
+    });
+    const timed_registry = timed_builder.registry();
+    var timed_ctx = dir.context();
+    timed_ctx.tools = .{ .registry = &timed_registry };
+    const timed_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\jig.parallel(
+        \\  function() return jig.tools.block{} end,
+        \\  function() return jig.tools.block{} end
+        \\)
+        ,
+        .timeout = 0.25,
+    }, .{});
+    const timed = timed_registry.call(timed_ctx, dir.arena(), "lua", timed_args);
+    try testing.expect(timed.is_error);
+    try testing.expect(timed_blocker.aborted.load(.acquire));
+    try testing.expect(std.mem.find(u8, timed.text, "stopped: time limit") != null);
+
+    // A coroutine throwing an error whose __tostring raises is isolated cleanly without corrupting later calls.
+    const bad_tostring = dir.call("lua", .{
+        .script =
+        \\local hostile = setmetatable({}, { __tostring = function() error("bad tostring") end })
+        \\local r1, e1 = jig.parallel(
+        \\  function() error(hostile) end,
+        \\  function() return "ok1" end
+        \\)
+        \\assert(e1[1] == "<table>" and r1[2] == "ok1")
+        \\local r2, e2 = jig.parallel(function() return "ok2" end)
+        \\assert(e2[1] == nil and r2[1] == "ok2")
+        \\return "clean"
+        ,
+    });
+    try testing.expect(!bad_tostring.is_error);
+    try testing.expectEqualStrings("clean", bad_tostring.text);
 }
 
 test "lua tool timeout argument overrides default, allows large or zero values, and rejects negative" {
