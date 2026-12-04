@@ -177,14 +177,18 @@
   </button>
   <textarea rows="1" {placeholder} bind:this={prompt} bind:value={app.prompt} onkeydown={keydown} onpaste={paste}></textarea>
   <button
-    class="send"
+    class="icon-button send"
+    type="button"
     title={stop ? "Stop the current turn" : app.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
+    aria-label={stop ? "Stop" : "Send"}
     onclick={sendOrStop}
   >
     {#if stop}
-      <svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" /></svg>
+      <svg viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5" fill="currentColor" /></svg>
     {:else}
-      <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5" /></svg>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+        ><path d="M12 19V5M6 11l6-6 6 6" /></svg
+      >
     {/if}
   </button>
 </div>
@@ -251,9 +255,7 @@
     flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
     min-height: 1.6em; max-height: 40vh; line-height: 1.5;
   }
-  .send { background: var(--send); color: var(--on-send); border: 0; border-radius: 8px; padding: 0; }
-  .send:hover { filter: brightness(1.1); }
-  .send svg { width: 13px; height: 13px; }
+  .send { color: var(--fg); padding: 0; }
   @media (pointer: coarse) {
     .attach, .send { width: 36px; height: 36px; }
   }
