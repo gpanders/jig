@@ -32,7 +32,7 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 
 ## Changing the web UI
 
-The web UI is a Svelte and TypeScript app in `src/web`. The build installs the packages with pnpm and runs Vite with Node.js. The `jig` binary embeds the result and does not need Node.js to run. mise installs Node.js. Node.js's corepack installs the pnpm version named in `src/web/package.json`.
+The web UI is a Svelte and TypeScript app in `src/web`. The build installs the packages with pnpm and runs Vite with Node.js. The `jig` binary embeds the result and does not need Node.js to run. mise installs Node.js and pnpm.
 
 - `mise run web-dev` serves the UI at `http://localhost:5173` and reloads it on every change. It sends the other requests to `jig web` on port `7419`. Set `JIG_WEB` to use another address. Open the page with the token of `jig web`: `http://localhost:5173/?token=TOKEN`.
 - `mise run lint` type-checks the UI.

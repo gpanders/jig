@@ -3,10 +3,8 @@ zig = "0.17"
 "github:baskingspot/bs" = "latest"
 "github:rockorager/ziglint" = "latest"
 zls = "0.17"
-node = "24"
-
-[env]
-COREPACK_ENABLE_DOWNLOAD_PROMPT = "0"
+node = "26"
+pnpm = "12"
 
 [tasks]
 build = "bs build"
@@ -20,11 +18,11 @@ web-types = { run = "bs build test-unit -Dtest-filter='protocol types match'", e
 
 [tasks.lint]
 depends = ["web-deps"]
-run = ["ziglint", "corepack pnpm --dir src/web run check"]
+run = ["ziglint", "pnpm --dir src/web run check"]
 
 [tasks.web-deps]
 dir = "src/web"
-run = "corepack pnpm install --frozen-lockfile"
+run = "pnpm install --frozen-lockfile"
 sources = ["pnpm-lock.yaml"]
 outputs = ["node_modules/.pnpm/lock.yaml"]
 
@@ -32,7 +30,7 @@ outputs = ["node_modules/.pnpm/lock.yaml"]
 [tasks.web-dev]
 depends = ["web-deps"]
 dir = "src/web"
-run = "corepack pnpm exec vite"
+run = "pnpm exec vite"
 
 [tasks.check]
 depends = ["test", "lint"]
