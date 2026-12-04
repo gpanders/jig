@@ -578,7 +578,6 @@ const Clients = struct {
             .tool_output,
             .tool_progress,
             .tool_result,
-            .job_output,
             .event,
             .compaction,
             .queued_prompt,
@@ -1176,15 +1175,6 @@ pub fn main(core: *Core, root: *Session) void {
                     continue;
                 };
                 self.received(target, posted.message);
-            },
-            .job_output => |out| {
-                defer core.gpa.free(out.agent);
-                const target = if (out.agent.len > 0) self.agentWith(out.agent) else self.rootAgent();
-                if (target) |agent| {
-                    self.clients.send(core.gpa, agent.id, null, out.message);
-                } else {
-                    out.message.deinit(core.gpa);
-                }
             },
             .attached => |attached| {
                 defer attached.deinit(core.gpa);
@@ -2698,17 +2688,13 @@ fn replayJobOutputs(self: *Loop, agent: *const Node) void {
     defer tail_arena.deinit();
     const tails = jobs.runningOutputs(tail_arena.allocator(), agent.id, tools.max_output_bytes) catch &.{};
     for (tails) |entry| {
-        const id = gpa.print("{s}/{d}", .{ self.core.id, entry.id }) catch continue;
-        const call = gpa.dupe(u8, entry.call_id) catch {
-            gpa.free(id);
-            continue;
-        };
+        if (entry.call_id.len == 0) continue;
+        const call_id = gpa.dupe(u8, entry.call_id) catch continue;
         const text = gpa.print("{f}", .{std.unicode.fmtUtf8(entry.text)}) catch {
-            gpa.free(id);
-            gpa.free(call);
+            gpa.free(call_id);
             continue;
         };
-        self.send(.{ .job_output = .{ .id = id, .call = call, .text = text } });
+        self.send(.{ .tool_output = .{ .call_id = call_id, .text = text } });
     }
 }
 

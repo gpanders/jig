@@ -371,11 +371,6 @@ export function prompt(text: string, time: number) {
   main.user(text, time);
 }
 
-/** Appends the output of a call's background job. */
-export function appendOutput(call: string, text: string) {
-  main.output(call, text);
-}
-
 export function hasTool(id: string) {
   return tools.has(id);
 }

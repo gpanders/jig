@@ -586,13 +586,6 @@ pub const Message = union(enum) {
     },
     /// A background job was removed from the job table (closed or reaped).
     job_remove: []const u8,
-    /// Streamed output chunk from a running background job. Sent to subscribers
-    /// of the agent that started the job.
-    job_output: struct {
-        id: []const u8,
-        call: []const u8 = "",
-        text: []const u8,
-    },
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,

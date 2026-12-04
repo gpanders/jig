@@ -488,7 +488,6 @@ test "every message is one line and reads back as the same message" {
             .text = "compiling 4/10",
             .display = .{ .text = "compiling 4/10" },
         } },
-        .{ .job_output = .{ .id = "s/1", .call = "c1", .text = "building...\n" } },
         .{ .job_end = .{
             .id = "s/1",
             .status = .exited,

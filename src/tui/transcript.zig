@@ -283,7 +283,7 @@ pub const Transcript = struct {
                 self.items.lockPointers();
                 defer self.items.unlockPointers();
                 const tool = self.findToolResult(output.call_id) orelse return;
-                if (tool.state != .running) return;
+                if (tool.state != .running and !tool.job_running) return;
                 self.appendToolOutput(tool, output.text);
             },
             .tool_progress => |prog| {
@@ -355,7 +355,6 @@ pub const Transcript = struct {
             .job_start,
             .job_end,
             .job_remove,
-            .job_output,
             .replay_start,
             .replay_end,
             .resync,
@@ -833,17 +832,6 @@ pub const Transcript = struct {
         const tool = self.findToolResult(call_id) orelse return;
         if (!tool.job_running) return;
         self.setToolProgress(tool, text, display);
-        self.generation +%= 1;
-    }
-
-    /// Appends live output from a running background job to its call row.
-    pub fn appendJobOutput(self: *Transcript, call_id: []const u8, text: []const u8) void {
-        if (call_id.len == 0 or text.len == 0) return;
-        self.items.lockPointers();
-        defer self.items.unlockPointers();
-        const tool = self.findToolResult(call_id) orelse return;
-        tool.job_running = true;
-        self.appendToolOutput(tool, text);
         self.generation +%= 1;
     }
 

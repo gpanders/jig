@@ -119,7 +119,6 @@ function handle(message: Notification) {
       break;
     }
     case "job_remove": app.jobs.delete(message.params); break;
-    case "job_output": transcript.appendOutput(message.params.call, message.params.text); break;
     case "vars": break;
     default: console.warn("unknown message", message);
   }

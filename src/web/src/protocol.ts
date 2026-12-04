@@ -137,7 +137,6 @@ export interface Notifications {
   job_start: Job;
   job_end: { id: string; status: JobStatus; code: number | null; result: Array<Part>; ended_ms: number };
   job_remove: string;
-  job_output: { id: string; call: string; text: string };
   vars: unknown;
   status: Status;
   prompt_start: Prompt;

@@ -319,8 +319,6 @@ fn joins(before: Message, after: Message) bool {
         .thinking_delta => before == .thinking_delta,
         .tool_output => |output| before == .tool_output and
             std.mem.eql(u8, before.tool_output.call_id, output.call_id),
-        .job_output => |output| before == .job_output and
-            std.mem.eql(u8, before.job_output.id, output.id),
         else => false,
     };
 }
@@ -330,7 +328,6 @@ fn textOf(message: *Message) ?*[]const u8 {
         .text_delta => |*text| text,
         .thinking_delta => |*text| text,
         .tool_output => |*output| &output.text,
-        .job_output => |*output| &output.text,
         else => null,
     };
 }

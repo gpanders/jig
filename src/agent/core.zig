@@ -219,7 +219,6 @@ pub const Core = struct {
     const Event = union(enum) {
         message: protocol.Message,
         agent_message: Loop.AgentMessage,
-        job_output: JobOutput,
         /// A message for the subscribers of an agent, from any task.
         posted: JobOutput,
         /// Renders custom `render_progress` on a worker task without blocking the loop or LuaActor.
@@ -1416,7 +1415,6 @@ pub const Core = struct {
     }
 
     const job_output_tw = tripwire.Module(enum {
-        wire_id,
         call,
         clean,
     }, std.mem.Allocator.Error);
@@ -1445,20 +1443,18 @@ pub const Core = struct {
         self.postProgress(agent_id, id, seq, call_id, tool, summary, progress);
     }
 
-    fn postJobOutput(self: *Core, agent_id: []const u8, id: u32, call_id: []const u8, text: []const u8) !void {
+    fn postJobOutput(self: *Core, agent_id: []const u8, _: u32, call_id: []const u8, text: []const u8) !void {
+        if (call_id.len == 0) return;
         const owner = try self.gpa.dupe(u8, agent_id);
         errdefer self.gpa.free(owner);
-        try job_output_tw.check(.wire_id);
-        const wire_id = try self.gpa.print("{s}/{d}", .{ self.id, id });
-        errdefer self.gpa.free(wire_id);
         try job_output_tw.check(.call);
         const call = try self.gpa.dupe(u8, call_id);
         errdefer self.gpa.free(call);
         try job_output_tw.check(.clean);
         const clean = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)});
-        self.events.putUncancelable(self.io, .{ .job_output = .{
+        self.events.putUncancelable(self.io, .{ .posted = .{
             .agent = owner,
-            .message = .{ .job_output = .{ .id = wire_id, .call = call, .text = clean } },
+            .message = .{ .tool_output = .{ .call_id = call, .text = clean } },
         } }) catch unreachable;
     }
 
@@ -1636,7 +1632,7 @@ pub const Core = struct {
         while (self.events.take(self.io)) |unread| switch (unread) {
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
-            .job_output, .posted => |out| out.deinit(self.gpa),
+            .posted => |out| out.deinit(self.gpa),
             .render_progress => |work| work.deinit(self.gpa),
             .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
@@ -10880,7 +10876,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
 
     try harness.submit("go");
     try harness.log.waitFor(.job_start, 1);
-    try harness.log.waitFor(.job_output, 1);
+    try harness.log.waitFor(.tool_output, 1);
     try harness.log.waitForRunEnds(1);
 
     // A UI attaching mid-job sees the running job in Attached.jobs and its output tail on replay.
@@ -10900,8 +10896,8 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     try second.waitFor(.replay_end, 1);
     var saw_replay_output = false;
     for (second.events.items) |ev| {
-        if (ev == .job_output and std.mem.eql(u8, ev.job_output.id, "s/1") and
-            std.mem.find(u8, ev.job_output.text, "hello-stream") != null)
+        if (ev == .tool_output and std.mem.eql(u8, ev.tool_output.call_id, "b1") and
+            std.mem.find(u8, ev.tool_output.text, "hello-stream") != null)
         {
             saw_replay_output = true;
         }

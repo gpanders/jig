@@ -1369,7 +1369,7 @@ pub const Tui = struct {
     fn isPacedEvent(self: *const Tui, event: Event) bool {
         return switch (event) {
             .core => |msg| switch (msg) {
-                .text_delta, .thinking_delta, .tool_output, .job_output => true,
+                .text_delta, .thinking_delta, .tool_output => true,
                 else => false,
             },
             .tick => |widget| self.view.isAnimation(widget),
@@ -1627,11 +1627,6 @@ pub const Tui = struct {
                     .job_start => |job| try self.onJobStart(job),
                     .job_end => |ended| self.onJobEnd(ended),
                     .job_remove => |id| self.onJobRemove(id),
-                    .job_output => |out| {
-                        defer update.deinit(self.gpa);
-                        self.view.last = null;
-                        self.transcript.appendJobOutput(out.call, out.text);
-                    },
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);
                         self.available = update;
@@ -8832,7 +8827,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     try tui.draw(screen.win);
 }
 
-test "jobs mode lists running and ended jobs, stops a job, opens its call row, and streams job_output" {
+test "jobs mode lists running and ended jobs, stops a job, opens its call row, and streams tool_output" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8847,7 +8842,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
     try testing.expectEqual(@as(u8, 0), tui.mode_depth);
 
-    // Start a tool call that returns a background handle, then receives live job_output.
+    // Start a tool call that returns a background handle, then receives live tool_output.
     try harness.apply(.{ .tool_call = .{
         .id = try testing.allocator.dupe(u8, "c1"),
         .name = try testing.allocator.dupe(u8, "bash"),
@@ -8866,9 +8861,8 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
         .summary = try content.Block.init(testing.allocator, &.{.{ .text = "started job 1" }}),
         .time = now_ms,
     } });
-    try harness.apply(.{ .job_output = .{
-        .id = try testing.allocator.dupe(u8, "s1/1"),
-        .call = try testing.allocator.dupe(u8, "c1"),
+    try harness.apply(.{ .tool_output = .{
+        .call_id = try testing.allocator.dupe(u8, "c1"),
         .text = try testing.allocator.dupe(u8, "listening on :8080\n"),
     } });
     try testing.expectEqualStrings("No background jobs", tui.transcript.items.items[0].notice.text);
