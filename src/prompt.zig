@@ -477,8 +477,13 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\
         \\## lua
         \\
-        \\- Use lua to run a short Lua script when combining or filtering several steps in one turn.
-        \\- Print the output you want returned.
+    ++
+        "\n- Use lua to combine or filter tool calls, run fan-out/fan-in batches with `jig.parallel`, or run " ++
+        "multi-step workflows in one call.\n" ++
+        "- Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
+        "extra turns or context bloat.\n" ++
+        "- Keep intermediate tool output in Lua variables, stay within the 200-call budget, and print concise " ++
+        "progress or a final summary (`print` and `io.write` stream live while running).\n" ++
         \\
         \\## read
         \\

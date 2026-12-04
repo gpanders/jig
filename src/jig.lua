@@ -111,10 +111,18 @@ jig = {}
 
 ---@alias jig.ToolBackground "always"|"allowed"|"never"
 
+---@class jig.PromptTool Summary of one tool offered on a turn, passed to `prompt(ctx)`.
+---@field description string Tool description.
+---@field visibility jig.ToolVisibility Where the tool is offered.
+---@field background jig.ToolBackground Background policy of the tool.
+
+---@class jig.PromptContext Context passed to a dynamic `prompt(ctx)` function on `jig.tool`.
+---@field tools table<string, jig.PromptTool> Tools offered on this turn, keyed by name.
+
 ---@class jig.Tool
 ---@field name string Tool name. Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
----@field prompt? string[] Markdown guideline lines added as bullets to the system prompt while registered.
+---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
 ---@field parameters? table JSON Schema object for tool arguments.
 ---@field actions? jig.ToolAction[] Interactive actions available while the call runs (keys and hints). Using the replaced tool's name forwards its actions in the same order when invoked via `ctx.tools`.
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
@@ -613,7 +621,7 @@ jig.platform.arch = ""
 ---@class jig.ToolInfo
 ---@field name string
 ---@field description string
----@field prompt string[]
+---@field prompt string[]|fun(ctx: jig.PromptContext): string[]?
 ---@field parameters table The JSON schema of the arguments.
 ---@field actions jig.ToolAction[]
 ---@field read_only boolean Whether the tool is marked read-only.

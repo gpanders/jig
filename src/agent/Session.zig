@@ -698,7 +698,13 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
     try prompted.ensureTotalCapacity(arena, shown.tools.count());
     for (shown.tools.keys(), shown.tools.values()) |name, definition| {
         if (definition.visibility.inDirect() or (has_lua and definition.visibility.inLua())) {
-            prompted.putAssumeCapacity(name, definition);
+            var entry = definition;
+            if (core.registry.find(name)) |tool| {
+                if (tool.prompt_for) |build| {
+                    entry.prompt = try build(tool, arena, entry.prompt, shown.tools);
+                }
+            }
+            prompted.putAssumeCapacity(name, entry);
         }
     }
     const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, prompted));

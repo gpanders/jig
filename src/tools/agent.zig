@@ -89,6 +89,7 @@ pub const Agents = struct {
             .description = description,
             .parameters_json = schema.schemaJson(Args),
             .prompt = guidelines,
+            .prompt_for = promptFor,
             .concurrent = true,
             .background = .always,
             .ctx = self,
@@ -117,6 +118,27 @@ const guidelines: []const []const u8 = &.{
         "agent that still runs.",
     "The section Agents lists the agents you can start.",
 };
+
+pub const lua_guideline =
+    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent` from a `lua` script " ++
+    "(use `background = true` and `timeout = 0` for long runs). Inside `lua`, `agent` blocks by default " ++
+    "and returns `details.number` for `to = details.number` follow-ups without waking the parent conversation.";
+
+fn promptFor(
+    _: *const tools.Tool,
+    arena: Allocator,
+    base: []const []const u8,
+    offered: tools.Set,
+) Allocator.Error![]const []const u8 {
+    const lua_def = offered.get("lua") orelse return base;
+    if (!lua_def.visibility.inDirect()) return base;
+    const self_def = offered.get(tool_name) orelse return base;
+    if (!self_def.visibility.inLua()) return base;
+    const joined = try arena.alloc([]const u8, base.len + 1);
+    @memcpy(joined[0..base.len], base);
+    joined[base.len] = lua_guideline;
+    return joined;
+}
 
 pub const Args = struct {
     description: ?schema.String(.{

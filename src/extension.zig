@@ -2295,6 +2295,7 @@ fn encode(state: State, arena: Allocator, index: c_int, who: []const u8) []const
 const LuaTool = struct {
     host: *Host,
     execute: c_int,
+    prompt: ?c_int,
     render_call: ?c_int,
     render_result: ?c_int,
 };
@@ -2309,11 +2310,16 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
 
     const name = stringField(state, arena, 1, who, "name", true).?;
     const description = stringField(state, arena, 1, who, "description", false) orelse "";
+    var prompt_ref: ?c_int = null;
     const guidelines = guidelines: {
         const kind = c.lua_getfield(state, 1, "prompt");
+        if (kind == c.LUA_TFUNCTION) {
+            prompt_ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+            break :guidelines &.{};
+        }
         defer c.lua_settop(state, -2);
         break :guidelines Host.readList(state, arena, c.lua_gettop(state), kind) orelse
-            lua.raise(state, who ++ ": prompt must be a list of strings", .{});
+            lua.raise(state, who ++ ": prompt must be a list of strings or a function", .{});
     };
     const parameters = parameters: {
         const kind = c.lua_getfield(state, 1, "parameters");
@@ -2364,6 +2370,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     kept.* = .{
         .host = host,
         .execute = functionField(state, 1, who, "execute", true).?,
+        .prompt = prompt_ref,
         .render_call = functionField(state, 1, who, "rendercall", false),
         .render_result = functionField(state, 1, who, "renderresult", false),
     };
@@ -2372,6 +2379,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .description = description,
         .parameters_json = parameters,
         .prompt = guidelines,
+        .prompt_for = if (prompt_ref != null) buildPrompt else null,
         .actions = offered,
         .annotations = .{ .read_only = read_only },
         .visibility = visibility,
@@ -3804,6 +3812,12 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     });
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
+    if (luaTool(described)) |lt| {
+        if (lt.prompt) |ref| {
+            _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
+            c.lua_setfield(state, -2, "prompt");
+        }
+    }
     return 1;
 }
 
@@ -3964,6 +3978,61 @@ fn showCall(
 
 fn rawCall(arena: Allocator, args_json: []const u8) Allocator.Error!tools.RenderedCall {
     return .{ .summary = try tools.content.text(arena, args_json) };
+}
+
+const PromptBuild = struct {
+    function: c_int,
+    arena: Allocator,
+    offered: tools.Set,
+    lines: []const []const u8 = &.{},
+
+    fn body(vm: *lua.Vm, self: *PromptBuild) void {
+        const state = vm.state;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        c.lua_createtable(state, 0, 1);
+        c.lua_createtable(state, 0, @intCast(@min(self.offered.count(), std.math.maxInt(c_int))));
+        for (self.offered.keys(), self.offered.values()) |name, def| {
+            c.luaL_checkstack(state, 4, "too many tools");
+            lua.push(state, .{
+                .description = def.description,
+                .visibility = def.visibility,
+                .background = def.background,
+            });
+            lua.pushString(state, name);
+            c.lua_insert(state, -2);
+            c.lua_settable(state, -3);
+        }
+        c.lua_setfield(state, -2, "tools");
+        c.lua_callk(state, 1, 1, 0, null);
+        const top = c.lua_gettop(state);
+        self.lines = Host.readList(state, self.arena, top, c.lua_type(state, top)) orelse
+            lua.raise(state, "prompt must return a list of strings or nil", .{});
+    }
+};
+
+fn buildPrompt(
+    self: *const tools.Tool,
+    arena: Allocator,
+    base: []const []const u8,
+    offered: tools.Set,
+) Allocator.Error![]const []const u8 {
+    const lt = luaTool(self) orelse return base;
+    const prompt_fn = lt.prompt orelse return base;
+    var build: PromptBuild = .{
+        .function = prompt_fn,
+        .arena = arena,
+        .offered = offered,
+    };
+    var work: Host.Job = undefined;
+    work.init(lt.host, .render, null);
+    defer work.deinit();
+    lt.host.runBody(&work, PromptBuild, PromptBuild.body, &build) catch {
+        if (work.request.stopped != .interrupted) {
+            lt.host.showLine(.err, renderFailure(arena, self.name, "prompt", work.message()));
+        }
+        return base;
+    };
+    return build.lines;
 }
 
 /// Pushes the `jig.usage` table onto the Lua stack.
@@ -8767,9 +8836,15 @@ test "a Lua tool can have guidelines for the system prompt" {
         t.builder.registry().find("lookup").?.prompt,
     );
     try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", execute = function() return \"\" end }");
-    try testing.expectEqualStrings("init.lua:1: jig.tool: prompt must be a list of strings", t.lastNotice());
+    try testing.expectEqualStrings(
+        "init.lua:1: jig.tool: prompt must be a list of strings or a function",
+        t.lastNotice(),
+    );
     try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, execute = function() return \"\" end }");
-    try testing.expectEqualStrings("init.lua:1: jig.tool: prompt must be a list of strings", t.lastNotice());
+    try testing.expectEqualStrings(
+        "init.lua:1: jig.tool: prompt must be a list of strings or a function",
+        t.lastNotice(),
+    );
     try testing.expectEqual(null, t.builder.registry().find("bad"));
 }
 
@@ -9185,6 +9260,70 @@ test "Lua wrapper replacing agent runs transparently through job handoff" {
     try testing.expectStringStartsWith(waited.text, "agent reply\n");
     const list = try jobs.list(t.dir.arena(), "agent-a");
     try testing.expectEqual(@as(usize, 1), list.len);
+}
+
+test "Lua tool prompt function builds guidelines from ctx.tools and falls back on error" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool {
+        \\  name = "dyn_prompt",
+        \\  description = "Dynamic prompt tool.",
+        \\  prompt = function(ctx)
+        \\    local lines = { "Base line." }
+        \\    if ctx.tools.lua and ctx.tools.lua.visibility == "direct" then
+        \\      table.insert(lines, "Lua is enabled (" .. ctx.tools.lua.background .. ").")
+        \\    end
+        \\    return lines
+        \\  end,
+        \\  execute = function() return "ok" end,
+        \\}
+        \\jig.tool {
+        \\  name = "nil_prompt",
+        \\  prompt = function() return nil end,
+        \\  execute = function() return "ok" end,
+        \\}
+        \\jig.tool {
+        \\  name = "bad_prompt",
+        \\  prompt = function() error("boom") end,
+        \\  execute = function() return "ok" end,
+        \\}
+        \\assert(type(jig.tools.dyn_prompt.prompt) == "function")
+    );
+    const arena = t.dir.arena();
+    const made = t.builder.registry();
+    const dyn = made.find("dyn_prompt").?;
+    try testing.expect(dyn.prompt_for != null);
+
+    var with_lua: tools.Set = .empty;
+    try with_lua.put(arena, "dyn_prompt", try dyn.definition(arena));
+    try with_lua.put(arena, "lua", .{
+        .description = "Run lua.",
+        .parameters_json = "{}",
+        .visibility = .direct,
+        .background = .allowed,
+    });
+    const lines_with = try dyn.prompt_for.?(dyn, arena, dyn.prompt, with_lua);
+    try testing.expectEqual(@as(usize, 2), lines_with.len);
+    try testing.expectEqualStrings("Base line.", lines_with[0]);
+    try testing.expectEqualStrings("Lua is enabled (allowed).", lines_with[1]);
+
+    var without_lua: tools.Set = .empty;
+    try without_lua.put(arena, "dyn_prompt", try dyn.definition(arena));
+    const lines_without = try dyn.prompt_for.?(dyn, arena, dyn.prompt, without_lua);
+    try testing.expectEqual(@as(usize, 1), lines_without.len);
+    try testing.expectEqualStrings("Base line.", lines_without[0]);
+
+    const nil_tool = made.find("nil_prompt").?;
+    const nil_lines = try nil_tool.prompt_for.?(nil_tool, arena, &.{"kept"}, without_lua);
+    try testing.expectEqual(@as(usize, 0), nil_lines.len);
+
+    const bad_tool = made.find("bad_prompt").?;
+    const fallback = try bad_tool.prompt_for.?(bad_tool, arena, &.{"fallback"}, without_lua);
+    try testing.expectEqual(@as(usize, 1), fallback.len);
+    try testing.expectEqualStrings("fallback", fallback[0]);
+    try testing.expect(t.host.notices.items.len > 0);
 }
 
 const FixedUsage = struct {

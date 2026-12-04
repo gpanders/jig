@@ -395,6 +395,14 @@ pub const Tool = struct {
     parameters_json: []const u8,
     /// Markdown guideline lines added to the system prompt while registered.
     prompt: []const []const u8 = &.{},
+    /// Optional callback to adjust prompt guidelines from the full set of
+    /// tools offered on a turn.
+    prompt_for: ?*const fn (
+        tool: *const Tool,
+        arena: Allocator,
+        base: []const []const u8,
+        offered: Set,
+    ) Allocator.Error![]const []const u8 = null,
     ctx: ?*anyopaque = null,
     /// Executes the tool call. Allocates into `arena` and returns slices backed
     /// by it.
@@ -502,6 +510,7 @@ fn Builtin(comptime module: type) type {
             .description = module.definition.description,
             .parameters_json = schema.schemaJson(module.definition.Args),
             .prompt = module.definition.prompt,
+            .prompt_for = if (@hasDecl(module, "promptFor")) module.promptFor else null,
             .actions = if (@hasField(@TypeOf(module.definition), "actions")) module.definition.actions else &.{},
             .annotations = if (@hasField(@TypeOf(module.definition), "annotations"))
                 module.definition.annotations

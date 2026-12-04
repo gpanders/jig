@@ -41,8 +41,12 @@ pub const definition = .{
     .name = "lua",
     .description = "Run a Lua script in a fresh sandboxed VM. Print what you want returned.",
     .prompt = &.{
-        "Use lua to run a short Lua script when combining or filtering several steps in one turn.",
-        "Print the output you want returned.",
+        "Use lua to combine or filter tool calls, run fan-out/fan-in batches with `jig.parallel`, or run " ++
+            "multi-step workflows in one call.",
+        "Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
+            "extra turns or context bloat.",
+        "Keep intermediate tool output in Lua variables, stay within the 200-call budget, and print concise " ++
+            "progress or a final summary (`print` and `io.write` stream live while running).",
     },
     .visibility = .direct,
     .Args = Args,
@@ -95,14 +99,15 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
 
     try out.print(
         arena,
-        "Run a Lua 5.5 script in a fresh sandboxed VM. Only `print` and `io.write` output plus non-nil return " ++
-            "values are returned.\n" ++
+        "Run a Lua 5.5 script in a fresh sandboxed VM. `print` and `io.write` stream live. Only printed output " ++
+            "and non-nil return values are returned.\n" ++
             "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, `io.write`, text-only `load`, " ++
             "`jig`. No `os`, file `io`, `require`, or `debug`.\n" ++
-            "Call tools with `local text, err, details = jig.tools.<name>(args)` (synchronous by default; " ++
-            "pass `background = true` to detach). Run calls concurrently with " ++
-            "`local results, errors = jig.parallel(f1, f2, ...)` (up to 16 at once).\n" ++
-            "Discover unlisted tools with `jig.catalog.search`, `jig.catalog.describe`, and `jig.catalog.list`. " ++
+            "Call tools with `local text, err, details = jig.tools.<name>(args)` (blocks by default, " ++
+            "`background = true` detaches).\n" ++
+            "Concurrent branches: `local results, errors = jig.parallel(f1, f2, ...)` (non-lockstep, " ++
+            "nestable, max 16).\n" ++
+            "Catalog: `jig.catalog.search`, `describe`, `list`. " ++
             "JSON: `jig.json.encode`, `decode`, `array`, `null`.\n" ++
             "Limits: {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++

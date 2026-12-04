@@ -20,7 +20,7 @@ jig.tool {
 | --- | --- | --- |
 | `name` | Yes | Tool name. Reusing an existing name replaces that tool. |
 | `description` | No | Description shown to the model. Default: `""`. |
-| `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool. |
+| `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that turn to `{ description, visibility, background }`. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: `false`. |

@@ -9897,6 +9897,48 @@ test "background lua nests its tool calls and child agent tool calls under the l
     try testing.expect(saw_child_read);
 }
 
+test "agent prompt includes lua guidance only when lua is enabled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+
+    // With lua enabled: agent prompt mentions lua, lua's own prompt does not mention agent.
+    {
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+        try harness.run("go");
+        const sent = harness.script.answered(0).?;
+        try testing.expect(std.mem.find(u8, sent.system, tools.agent.lua_guideline) != null);
+        inline for (tools.lua.definition.prompt) |line| {
+            try testing.expect(std.mem.find(u8, line, "agent") == null);
+        }
+    }
+
+    // Without lua enabled: agent prompt omits the lua guideline.
+    {
+        var no_lua_kinds: tools.agent.Agents = .{
+            .root_agent = .{ .name = "default", .description = "Default.", .without = &.{"lua"} },
+        };
+        const no_lua_registry = try agentRegistry(arena, &no_lua_kinds);
+        var options = testOptions(&.{});
+        options.registry = &no_lua_registry;
+        options.agents = &no_lua_kinds;
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
+        defer harness.deinit();
+        no_lua_kinds.spawner = harness.core.spawner();
+        try harness.run("go");
+        const sent = harness.script.answered(0).?;
+        try testing.expect(std.mem.find(u8, sent.system, tools.agent.lua_guideline) == null);
+    }
+}
+
 test "a new child agent skips ids whose files exist" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
