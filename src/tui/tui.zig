@@ -1667,7 +1667,10 @@ pub const Tui = struct {
                     .dialog_open => |dialog| {
                         const had_pending = self.pending_keys_len > 0;
                         self.cancelPendingKeys();
+                        const id = dialog.id;
+                        const label = self.askerLabel(dialog.agent);
                         try self.dialogs.show(dialog, .core);
+                        try self.dialogs.setLabel(.core, id, label);
                         if (had_pending) try self.showChrome();
                     },
                     .dialog_close => |id| self.dialogs.close(.core, id),
@@ -2037,10 +2040,14 @@ pub const Tui = struct {
         const shown = rest.dialogs;
         rest.dialogs = &.{};
         defer gpa.free(shown);
-        for (shown, 0..) |dialog, index| self.dialogs.show(dialog, .core) catch |err| {
-            for (shown[index + 1 ..]) |left| left.deinit(gpa);
-            return err;
-        };
+        for (shown, 0..) |dialog, index| {
+            const label = self.askerLabel(dialog.agent);
+            self.dialogs.show(dialog, .core) catch |err| {
+                for (shown[index + 1 ..]) |left| left.deinit(gpa);
+                return err;
+            };
+            try self.dialogs.setLabel(.core, dialog.id, label);
+        }
         for (self.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
         try self.showChrome();
     }
@@ -2773,6 +2780,16 @@ pub const Tui = struct {
             if (std.mem.eql(u8, agent.id, id)) return agent;
         }
         return null;
+    }
+
+    /// The title or name of the agent `id` when the session has more than
+    /// one agent, or else nothing.
+    fn askerLabel(self: *const Tui, id: []const u8) []const u8 {
+        if (self.agents.items.len < 2) return "";
+        for (self.agents.items) |agent| {
+            if (std.mem.eql(u8, agent.id, id)) return if (agent.title.len > 0) agent.title else agent.name;
+        }
+        return "";
     }
 
     /// The agent's title, or its name or id when it has none.
@@ -7333,6 +7350,43 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
     const sent = lastMethod(&harness).set_thinking;
     try testing.expectEqualStrings("s/1", sent.agent);
     try testing.expectEqual(protocol.Level.low, sent.level);
+}
+
+test "a dialog names the agent that asks once the session has child agents" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s"),
+        .call = try dupe(""),
+        .parent = try dupe(""),
+        .name = try dupe("default"),
+        .title = try dupe("main"),
+        .cwd = try dupe(""),
+    } });
+    try harness.apply(.{ .dialog_open = try (protocol.Dialog{
+        .id = 1,
+        .agent = "s",
+        .questions = &.{.{ .header = "Allow?" }},
+    }).dupe(testing.allocator) });
+    try testing.expectEqualStrings("", tui.dialogs.top().?.label);
+
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s/1"),
+        .call = try dupe("c"),
+        .parent = try dupe("s"),
+        .name = try dupe("reviewer"),
+        .title = try dupe(""),
+        .cwd = try dupe(""),
+    } });
+    try harness.apply(.{ .dialog_open = try (protocol.Dialog{
+        .id = 2,
+        .agent = "s/1",
+        .questions = &.{.{ .header = "Allow?" }},
+    }).dupe(testing.allocator) });
+    try testing.expectEqualStrings("reviewer", tui.dialogs.top().?.label);
 }
 
 test "a new selection shows as a notice" {

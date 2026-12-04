@@ -112,6 +112,8 @@ pub const Open = struct {
     asked: []Asked,
     /// The question that shows.
     current: u32 = 0,
+    /// Shows before the header in the title. Owned.
+    label: []const u8 = "",
 
     fn question(self: *const Open) *const Question {
         return &self.dialog.questions[self.current];
@@ -128,6 +130,7 @@ pub const Open = struct {
     fn deinit(self: *Open, gpa: Allocator) void {
         for (self.asked) |*asked| asked.deinit(gpa);
         gpa.free(self.asked);
+        gpa.free(self.label);
         self.dialog.deinit(gpa);
         self.* = undefined;
     }
@@ -191,6 +194,17 @@ pub const Dialogs = struct {
             made += 1;
         }
         try self.open.append(self.gpa, .{ .dialog = dialog, .source = source, .asked = asked });
+    }
+
+    /// Sets the label of the dialog `id` from `source`, when it is open.
+    pub fn setLabel(self: *Dialogs, source: Source, id: u32, text: []const u8) Allocator.Error!void {
+        for (self.open.items) |*open| {
+            if (open.source != source or open.dialog.id != id) continue;
+            const copy = try self.gpa.dupe(u8, text);
+            self.gpa.free(open.label);
+            open.label = copy;
+            return;
+        }
     }
 
     /// Closes the dialog `id` from `source`, when it is open.
@@ -466,7 +480,13 @@ const Drawer = struct {
         const room = height -| 2;
         const open = self.open;
         const question = open.question();
-        const title = if (open.asked.len == 1) question.header else "";
+        const header = if (open.asked.len == 1) question.header else "";
+        const title = if (open.label.len == 0)
+            header
+        else if (header.len == 0)
+            open.label
+        else
+            try self.ctx.arena.print("{s} · {s}", .{ open.label, header });
         if (inner == 0) return self.box(title, vxfw.Surface.empty(self.owner), width);
         var parts: std.ArrayList(vxfw.Surface) = .empty;
         var used: u16 = 0;
@@ -818,6 +838,31 @@ fn enteredText(outcome: Outcome) []const u8 {
 }
 
 const enter: vaxis.Key = .{ .codepoint = vaxis.Key.enter };
+
+test "a dialog's label shows before its header in the title" {
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(fruit), .core);
+    try set.setLabel(.core, fruit.id, "look");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    vxfw.DrawContext.init(.wcwidth);
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 12 },
+        .cell_size = .{},
+    };
+    const drawn = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
+    const title = drawn[0].surface.children[1].surface.children[0].surface;
+    var text: std.ArrayList(u8) = .empty;
+    for (0..title.size.width) |col| {
+        try text.appendSlice(ctx.arena, title.readCell(@intCast(col), 0).char.grapheme);
+    }
+    try testing.expectEqualStrings(" look · Fruit ", text.items);
+}
 
 test "a pasted line wider than the screen draws clipped and keeps its whole text" {
     const wide = try testing.allocator.alloc(u8, 70_000);
