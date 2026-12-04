@@ -4,7 +4,7 @@
   import { request } from "../rpc.ts";
   import { sessionWhen, sidebar } from "../sidebar/store.svelte.ts";
   import { app, levels, viewed } from "../state.svelte.ts";
-  import * as transcript from "../transcript/transcript.ts";
+  import { transcript } from "../transcript/model.svelte.ts";
 
   interface Command {
     label: string;
@@ -19,6 +19,7 @@
   let placeholder = $state("Type a command");
   let query = $state("");
   let index = $state(0);
+  let dialog: HTMLDialogElement;
   let input = $state<HTMLInputElement>();
   let list = $state<HTMLElement>();
 
@@ -28,8 +29,9 @@
   });
 
   $effect(() => {
-    if (!app.paletteOpen) return;
+    if (!app.paletteOpen) return dialog.close();
     app.settingsOpen = false;
+    dialog.showModal();
     showList(commands, "Type a command");
   });
 
@@ -74,7 +76,7 @@
     }
     add(sidebar.open ? "Hide sessions" : "Show sessions", () => showSidebar(!sidebar.open));
     add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => (app.options.timestamps = !app.options.timestamps));
-    add("Jump to bottom", () => transcript.jumpToBottom());
+    add("Jump to bottom", () => (transcript.pinned = true));
     add("Settings", () => (app.settingsOpen = true));
     add("Reload", () => reloadAll());
     return result;
@@ -89,18 +91,13 @@
     input?.focus();
   }
 
-  function close() {
-    app.paletteOpen = false;
-    document.getElementById("prompt")?.focus();
-  }
-
   function run(at: number) {
     const command = shown[at];
     if (command?.list) {
       showList(command.list, command.placeholder ?? "");
       return;
     }
-    close();
+    app.paletteOpen = false;
     command?.run?.();
   }
 
@@ -114,9 +111,6 @@
     } else if (event.key === "Enter") {
       event.preventDefault();
       run(current);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      close();
     }
   }
 
@@ -132,40 +126,57 @@
 
 <svelte:document onkeydown={toggle} />
 
-{#if app.paletteOpen}
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div id="palette" onclick={(event) => event.target === event.currentTarget && (app.paletteOpen = false)}>
-    <div class="panel">
-      <input
-        id="palette-input"
-        bind:this={input}
-        bind:value={query}
-        {placeholder}
-        autocomplete="off"
-        spellcheck="false"
-        oninput={() => (index = 0)}
-        onkeydown={keydown}
-      />
-      <div id="palette-list" role="listbox" bind:this={list}>
-        {#each shown as command, at (at)}
-          <button
-            type="button"
-            role="option"
-            aria-selected={at === current}
-            class:on={at === current}
-            onmousemove={() => (index = at)}
-            onclick={(event) => {
-              event.stopPropagation();
-              run(at);
-            }}
-          >
-            <span>{command.label}</span>
-            {#if command.hint}<span class="hint">{command.hint}</span>{/if}
-          </button>
-        {:else}
-          <div class="empty">No matching commands</div>
-        {/each}
-      </div>
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+<dialog
+  bind:this={dialog}
+  onclose={() => (app.paletteOpen = false)}
+  onclick={(event) => event.target === dialog && (app.paletteOpen = false)}
+>
+  {#if app.paletteOpen}
+    <input
+      bind:this={input}
+      bind:value={query}
+      {placeholder}
+      autocomplete="off"
+      spellcheck="false"
+      oninput={() => (index = 0)}
+      onkeydown={keydown}
+    />
+    <div class="list" role="listbox" bind:this={list}>
+      {#each shown as command, at (at)}
+        <button
+          type="button"
+          role="option"
+          aria-selected={at === current}
+          class:on={at === current}
+          onmousemove={() => (index = at)}
+          onclick={() => run(at)}
+        >
+          <span>{command.label}</span>
+          {#if command.hint}<span class="hint">{command.hint}</span>{/if}
+        </button>
+      {:else}
+        <div class="empty">No matching commands</div>
+      {/each}
     </div>
-  </div>
-{/if}
+  {/if}
+</dialog>
+
+<style>
+  dialog {
+    margin: 12vh auto auto; padding: 0; width: min(560px, calc(100vw - 24px));
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 12px 32px rgb(0 0 0 / 20%); overflow: hidden;
+  }
+  dialog[open] { display: flex; flex-direction: column; }
+  dialog::backdrop { background: rgb(0 0 0 / 15%); }
+  input {
+    border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 12px 14px;
+    font-size: 1.0625rem; outline: none;
+  }
+  .list { max-height: 50vh; overflow-y: auto; padding: 4px; }
+  button { display: flex; gap: 10px; width: 100%; text-align: left; border: 0; border-radius: 6px; padding: 7px 10px; }
+  button.on { background: var(--soft); }
+  .hint { margin-left: auto; color: var(--muted); font-size: var(--smaller); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .empty { padding: 7px 10px; color: var(--muted); }
+</style>

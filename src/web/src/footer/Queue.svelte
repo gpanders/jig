@@ -6,28 +6,45 @@
   const sendNow = $derived(app.queued.length > 0 && app.available.has("send_now"));
 </script>
 
-<div id="queue">
-  {#each app.queued as text, index (index)}
-    <div class="item user queued">{text}</div>
-  {/each}
-  {#if recall || sendNow}
-    <div class="queue-actions">
-      {#if recall}
-        <button
-          class="icon-button"
-          title="Move the queued prompts back to the message box"
-          onclick={() => request("run_action", { agent: viewed(), name: "recall" })}
-        >
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 16l1-4 8.5-8.5 3 3L8 15z" /></svg>
-        </button>
-      {/if}
-      {#if sendNow}
-        <button
-          class="link"
-          title="Interrupt the current turn and send the queued prompts (Alt+Enter)"
-          onclick={() => request("run_action", { agent: viewed(), name: "send_now" })}>Send now</button
-        >
-      {/if}
-    </div>
-  {/if}
-</div>
+{#if app.queued.length > 0}
+  <div class="queue">
+    {#each app.queued as text, index (index)}
+      <div class="queued">{text}</div>
+    {/each}
+    {#if recall || sendNow}
+      <div class="actions">
+        {#if recall}
+          <button
+            class="icon-button"
+            title="Move the queued prompts back to the message box"
+            onclick={() => request("run_action", { agent: viewed(), name: "recall" })}
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 16l1-4 8.5-8.5 3 3L8 15z" /></svg>
+          </button>
+        {/if}
+        {#if sendNow}
+          <button
+            class="link"
+            title="Interrupt the current turn and send the queued prompts (Alt+Enter)"
+            onclick={() => request("run_action", { agent: viewed(), name: "send_now" })}>Send now</button
+          >
+        {/if}
+      </div>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .queue { display: flex; flex-direction: column; gap: 6px; }
+  .queued {
+    align-self: flex-end; max-width: 80%; background: var(--soft); padding: 8px 13px; border-radius: 14px;
+    white-space: pre-wrap; overflow-wrap: anywhere; opacity: .55;
+  }
+  .actions { align-self: flex-end; display: flex; gap: 4px; align-items: center; }
+  .icon-button :global(svg) { width: 15px; height: 15px; }
+  .link { border: 0; padding: 2px 4px; font-size: var(--smaller); color: var(--muted); }
+  .link:hover { background: transparent; color: var(--fg); text-decoration: underline; }
+  @media (pointer: coarse) {
+    .link { padding: 6px 8px; font-size: var(--small); }
+  }
+</style>

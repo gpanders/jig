@@ -3,33 +3,39 @@
   import { app, choices, lookChoices } from "../state.svelte.ts";
   import Segmented from "./Segmented.svelte";
 
-  let panel = $state<HTMLElement>();
+  let panel: HTMLElement;
 
-  function outside(event: MouseEvent) {
-    if (app.settingsOpen && !panel?.contains(event.target as Node)) app.settingsOpen = false;
-  }
+  $effect(() => {
+    if (app.settingsOpen) panel.showPopover();
+    else panel.hidePopover();
+  });
 </script>
 
-<svelte:document onclick={outside} onkeydown={(event) => event.key === "Escape" && (app.settingsOpen = false)} />
-
-{#if app.settingsOpen}
-  <div id="settings" bind:this={panel}>
-    <div class="setting"><span>Theme</span><Segmented values={lookChoices.theme} value={app.look.theme} choose={(value) => (app.look.theme = value)} /></div>
-    <div class="setting"><span>Reply font</span><Segmented values={lookChoices.font} value={app.look.font} choose={(value) => (app.look.font = value)} /></div>
-    <div class="setting"><span>Appearance</span><Segmented values={lookChoices.scheme} value={app.look.scheme} choose={(value) => (app.look.scheme = value)} /></div>
-    <hr />
-    <div class="setting"><span>Tool calls</span><Segmented values={choices.tools} value={app.options.tools} choose={(value) => (app.options.tools = value)} /></div>
-    <div class="setting"><span>Thinking</span><Segmented values={choices.thinking} value={app.options.thinking} choose={(value) => (app.options.thinking = value)} /></div>
-    <div class="setting"><span>Timestamps</span><Segmented values={[false, true]} value={app.options.timestamps} choose={(value) => (app.options.timestamps = value)} /></div>
-    <hr />
-    <div class="row">
-      <button
-        id="restart"
-        onclick={() => {
-          app.settingsOpen = false;
-          reloadAll();
-        }}>Reload</button
-      >
-    </div>
+<div id="settings" popover bind:this={panel} ontoggle={(event) => (app.settingsOpen = event.newState === "open")}>
+  <Segmented label="Theme" values={lookChoices.theme} bind:value={app.look.theme} />
+  <Segmented label="Reply font" values={lookChoices.font} bind:value={app.look.font} />
+  <Segmented label="Appearance" values={lookChoices.scheme} bind:value={app.look.scheme} />
+  <hr />
+  <Segmented label="Tool calls" values={choices.tools} bind:value={app.options.tools} />
+  <Segmented label="Thinking" values={choices.thinking} bind:value={app.options.thinking} />
+  <Segmented label="Timestamps" values={[false, true]} bind:value={app.options.timestamps} />
+  <hr />
+  <div>
+    <button
+      onclick={() => {
+        app.settingsOpen = false;
+        reloadAll();
+      }}>Reload</button
+    >
   </div>
-{/if}
+</div>
+
+<style>
+  [popover] {
+    position: fixed; inset: 46px 12px auto auto; margin: 0; width: 290px;
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 12%); flex-direction: column; gap: 10px; font-size: var(--small);
+  }
+  [popover]:popover-open { display: flex; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 2px 0; width: 100%; }
+</style>

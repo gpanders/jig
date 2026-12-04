@@ -9,7 +9,7 @@
   import Settings from "./header/Settings.svelte";
   import { app, startsOpen } from "./state.svelte.ts";
   import Transcript from "./transcript/Transcript.svelte";
-  import * as transcript from "./transcript/transcript.ts";
+  import * as transcript from "./transcript/model.svelte.ts";
 
   const dark = matchMedia("(prefers-color-scheme: dark)");
   let systemDark = $state(dark.matches);
@@ -32,7 +32,6 @@
     body.dataset.theme = app.look.theme;
     body.dataset.font = app.look.font;
     body.classList.toggle("dark", app.look.scheme === "dark" || (app.look.scheme === "system" && systemDark));
-    body.classList.toggle("no-sidebar", !sidebar.open);
     body.style.setProperty("--sidebar-width", `${app.look.sidebarWidth}px`);
     localStorage.setItem("jig.web.look", JSON.stringify(app.look));
   });
@@ -53,21 +52,17 @@
     };
   });
 
-  let aside = $state<HTMLElement>();
-
-  function outside(event: MouseEvent) {
-    if (sidebar.open && narrow.matches && !aside?.contains(event.target as Node)) showSidebar(false);
-  }
-
 </script>
 
-<svelte:document onclick={outside} />
-
-<aside id="sidebar" bind:this={aside}><Sidebar /></aside>
-<div id="main">
+{#if sidebar.open}<Sidebar />{/if}
+<div class="main">
   <Header />
   <Settings />
   <Palette />
   <Transcript />
   <Footer />
 </div>
+
+<style>
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+</style>

@@ -5,7 +5,7 @@ import { ATTACH_ID, clearPending, expectAttach, failPending, onRequestError, req
 import type { Notification, Response } from "./rpc.ts";
 import { listSessions, narrow, rootId, sidebar } from "./sidebar/store.svelte.ts";
 import { app, isViewed, readOptions, token, viewed, viewedAgent } from "./state.svelte.ts";
-import * as transcript from "./transcript/transcript.ts";
+import * as transcript from "./transcript/model.svelte.ts";
 
 // Display records requested per replay page.
 const REPLAY_PAGE = 120;
@@ -90,14 +90,11 @@ function handle(message: Notification) {
     }
     case "job_start":
       app.jobs.set(message.params.id, { ...message.params });
-      transcript.applyJob(message.params);
       break;
     case "job_end": {
       const job = app.jobs.get(message.params.id);
       if (!job) break;
-      const ended = { ...job, ...message.params, code: message.params.code ?? null };
-      app.jobs.set(job.id, ended);
-      transcript.applyJob(ended);
+      app.jobs.set(job.id, { ...job, ...message.params });
       break;
     }
     case "job_remove": app.jobs.delete(message.params); break;

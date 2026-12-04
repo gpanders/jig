@@ -1,0 +1,502 @@
+import { tick, untrack } from "svelte";
+import type { Available, Block, Compaction, Job, Notifications, Part } from "../protocol.ts";
+import { request } from "../rpc.ts";
+import type { Notification } from "../rpc.ts";
+import { app, viewed } from "../state.svelte.ts";
+import { formatElapsed } from "../time.svelte.ts";
+
+type Call = Notifications["tool_call"];
+
+export class User {
+  readonly kind = "user";
+  constructor(readonly text: string, readonly time: number) {}
+}
+
+export class Divider {
+  readonly kind = "divider";
+  constructor(readonly text: string) {}
+}
+
+export class Notice {
+  readonly kind = "notice";
+  constructor(readonly level: string, readonly text: string) {}
+}
+
+export class Event {
+  readonly kind = "event";
+  constructor(readonly source: string, readonly text: string, readonly body: Part[]) {}
+}
+
+export class Text {
+  text = $state("");
+  open = $state(app.options.thinking === "expanded");
+  /** The whole text, ahead of `text` while a frame is pending. */
+  raw = "";
+  constructor(readonly kind: "assistant" | "thinking", readonly time: number) {}
+
+  sync() {
+    this.text = this.raw;
+  }
+}
+
+export class Tool {
+  readonly kind = "tool";
+  state = $state<"pending" | "running" | "done" | "failed">("pending");
+  open = $state(app.options.tools === "expanded");
+  time = $state(0);
+  startedMs = $state<number | null>(null);
+  elapsedMs = $state<number | null>(null);
+  summary = $state.raw<Block | null>(null);
+  body = $state.raw<Part[]>([]);
+  output = $state("");
+  raw = "";
+  actions = $state.raw<Available[]>([]);
+  children = $state<Tool[]>([]);
+  group: Group | null = null;
+  constructor(readonly call: Call) {}
+
+  sync() {
+    this.output = this.raw;
+  }
+}
+
+/** The root's calls between two replies, which show as one row. */
+export class Group {
+  readonly kind = "group";
+  calls = $state<Tool[]>([]);
+  open = $state(app.options.tools !== "coalesced");
+}
+
+export type Item = User | Divider | Notice | Event | Text | Tool | Group;
+
+// The messages that build the transcript. A replay keeps them and builds the
+// newest first, so a long session shows without building all of it.
+const METHODS = new Set<string>([
+  "user_message", "reply_start", "thinking_delta", "text_delta", "stream_discard",
+  "tool_call", "tool_start", "tool_output", "tool_result", "notice", "event", "compaction",
+]);
+
+type Built = Extract<Notification, {
+  method:
+    | "user_message" | "reply_start" | "thinking_delta" | "text_delta" | "stream_discard"
+    | "tool_call" | "tool_start" | "tool_output" | "tool_result" | "notice" | "event" | "compaction";
+}>;
+
+export type TranscriptMessage = Built | Extract<Notification, { method: "replay_start" | "replay_end" }>;
+
+// Display records requested per replay page.
+export const REPLAY_PAGE = 120;
+// How many messages the end of a replay builds at once.
+const REPLAY_TAIL = 200;
+
+interface Chunk {
+  messages: Built[];
+  /** The latest time before the chunk, for the dividers between prompts. */
+  latest: number;
+}
+
+export const transcript = $state({
+  items: [] as Item[],
+  /** Whether the view follows the end of the transcript. */
+  pinned: true,
+  /** Whether output arrived below the view since the user scrolled up. */
+  unseen: false,
+  /** Whether a replay is in progress. Its messages build when it ends. */
+  replaying: false,
+  /** Older chunks that wait to be built, or -1 when there are none and none to fetch. */
+  older: -1,
+});
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const tools = new Map<string, Tool>();
+
+let prepending = false;
+let buffer: Built[] | null = null;
+let older: Chunk[] = [];
+let cursor: number | null = null;
+let fetching = false;
+
+// Text and output update once a frame, however many deltas arrive.
+const dirty = new Set<Text | Tool>();
+let frame = 0;
+
+function schedule(item: Text | Tool) {
+  dirty.add(item);
+  frame ||= requestAnimationFrame(flush);
+}
+
+function flush() {
+  cancelAnimationFrame(frame);
+  frame = 0;
+  for (const item of dirty) item.sync();
+  dirty.clear();
+}
+
+class Builder {
+  open: Text | null = null;
+  held: Item[] = [];
+  run: { calls: Tool[]; group: Group | null } | null = null;
+  replyTime = 0;
+
+  constructor(readonly items: Item[], public latest: number, public streaming: boolean) {}
+
+  handle(message: Built) {
+    switch (message.method) {
+      case "reply_start": this.replyTime = message.params.time; this.seen(this.replyTime); break;
+      case "user_message": this.user(message.params.text, message.params.time); break;
+      case "text_delta": this.delta("assistant", message.params); break;
+      case "thinking_delta": this.delta("thinking", message.params); break;
+      case "stream_discard":
+        this.discard("assistant", message.params.text);
+        this.discard("thinking", message.params.thinking);
+        this.open = null;
+        this.release();
+        break;
+      case "tool_call": this.call(message.params); break;
+      case "tool_start": this.start(message.params); break;
+      case "tool_output": this.output(message.params.call_id, message.params.text); break;
+      case "tool_result": this.result(message.params); break;
+      case "notice": this.aside(new Notice(message.params.kind, message.params.text)); break;
+      case "event": this.aside(new Event(message.params.source, message.params.text, message.params.body)); break;
+      case "compaction":
+        this.run = null;
+        this.aside(new Divider(formatCompaction(message.params)));
+        break;
+    }
+  }
+
+  seen(time: number) {
+    if (time > 0) this.latest = Math.max(this.latest, time);
+  }
+
+  release() {
+    for (const item of this.held.splice(0)) this.items.push(item);
+  }
+
+  // A notice that arrives while a reply streams waits below it.
+  aside(item: Item) {
+    if (this.streaming && app.running && this.open) {
+      this.held.push(item);
+      return;
+    }
+    this.open = null;
+    this.items.push(item);
+  }
+
+  user(text: string, time: number) {
+    this.open = null;
+    this.release();
+    this.run = null;
+    const divider = app.options.divider;
+    if (divider > 0 && this.latest > 0 && time - this.latest > divider * 1000) {
+      const newDay = new Date(this.latest).toDateString() !== new Date(time).toDateString();
+      this.items.push(new Divider(clock(time, newDay)));
+    }
+    this.seen(time);
+    this.items.push(new User(text, time));
+  }
+
+  delta(kind: Text["kind"], text: string) {
+    if (kind === "assistant" || app.options.thinking !== "hidden") this.run = null;
+    if (this.open?.kind !== kind) {
+      this.release();
+      this.open = new Text(kind, kind === "assistant" ? this.replyTime : 0);
+      this.items.push(this.open);
+    }
+    this.open.raw += text;
+    if (this.streaming) schedule(this.open);
+    else this.open.sync();
+  }
+
+  // The count is UTF-8 bytes from the end of the newest text of the kind.
+  discard(kind: Text["kind"], count: number) {
+    if (count <= 0) return;
+    const item = this.items.findLast((item): item is Text => item.kind === kind);
+    if (!item) return;
+    const bytes = encoder.encode(item.raw);
+    item.raw = decoder.decode(bytes.subarray(0, Math.max(0, bytes.length - count)));
+    item.sync();
+  }
+
+  call(call: Call) {
+    this.open = null;
+    this.release();
+    const tool = new Tool(call);
+    tools.set(call.id, tool);
+    const parent = call.parent ? tools.get(call.parent) : undefined;
+    if (parent) {
+      parent.children.push(tool);
+      return;
+    }
+    this.run ??= { calls: [], group: null };
+    this.run.calls.push(tool);
+    if (this.run.calls.length === 2) this.run.group = this.group(this.run.calls[0]);
+    if (!this.run.group) {
+      this.items.push(tool);
+      return;
+    }
+    tool.group = this.run.group;
+    this.run.group.calls.push(tool);
+  }
+
+  group(first: Tool) {
+    const group = new Group();
+    group.calls.push(first);
+    first.group = group;
+    this.items[this.items.lastIndexOf(first)] = group;
+    return group;
+  }
+
+  start(start: Notifications["tool_start"]) {
+    const tool = tools.get(start.call_id);
+    if (!tool) return;
+    tool.state = "running";
+    tool.time = start.started_ms;
+    tool.startedMs = start.started_ms;
+    tool.actions = start.actions;
+    this.seen(tool.time);
+  }
+
+  output(call: string, text: string) {
+    const tool = tools.get(call);
+    if (!tool) return;
+    tool.raw += text;
+    if (this.streaming) schedule(tool);
+    else tool.sync();
+  }
+
+  result(result: Notifications["tool_result"]) {
+    const tool = tools.get(result.call_id);
+    if (!tool) return;
+    tool.time ||= result.time;
+    tool.elapsedMs = result.elapsed_ms;
+    tool.actions = [];
+    tool.summary = result.summary;
+    tool.body = result.body;
+    tool.state = result.is_error ? "failed" : "done";
+    this.seen(result.time);
+  }
+}
+
+let main = new Builder(transcript.items, 0, true);
+
+// A change of the options opens or closes every call and thought.
+$effect.root(() => {
+  $effect(() => {
+    const expanded = app.options.tools === "expanded";
+    const grouped = app.options.tools === "coalesced";
+    const open = (calls: Tool[]) => {
+      for (const tool of calls) {
+        tool.open = expanded;
+        open(tool.children);
+      }
+    };
+    untrack(() => {
+      for (const item of transcript.items) {
+        if (item.kind === "tool") open([item]);
+        else if (item.kind === "group") {
+          item.open = !grouped;
+          open(item.calls);
+        }
+      }
+    });
+  });
+  $effect(() => {
+    const expanded = app.options.thinking === "expanded";
+    untrack(() => {
+      for (const item of transcript.items) if (item.kind === "thinking") item.open = expanded;
+    });
+  });
+});
+
+export function accepts(message: Notification): message is TranscriptMessage {
+  return METHODS.has(message.method) || message.method === "replay_start" || message.method === "replay_end";
+}
+
+export function handle(message: TranscriptMessage) {
+  if (message.method === "replay_start") return replayStart(message.params.prepend);
+  if (message.method === "replay_end") return replayEnd(message.params.cursor);
+  if (buffer) buffer.push(message);
+  else main.handle(message);
+}
+
+export function clear() {
+  flush();
+  tools.clear();
+  transcript.items = [];
+  transcript.pinned = true;
+  transcript.unseen = false;
+  transcript.replaying = false;
+  main = new Builder(transcript.items, 0, true);
+  prepending = false;
+  buffer = null;
+  older = [];
+  cursor = null;
+  fetching = false;
+  countOlder();
+}
+
+export function note(level: string, text: string) {
+  main.aside(new Notice(level, text));
+}
+
+/** Ends the text in progress, since the run that streamed it ended. */
+export function endRun() {
+  flush();
+  main.open = null;
+  main.release();
+}
+
+export function prompt(text: string, time: number) {
+  main.user(text, time);
+}
+
+/** Appends the output of a call's background job. */
+export function appendOutput(call: string, text: string) {
+  main.output(call, text);
+}
+
+export function hasTool(id: string) {
+  return tools.has(id);
+}
+
+export async function showTool(id: string) {
+  const tool = tools.get(id);
+  if (!tool) return;
+  if (tool.group) tool.group.open = true;
+  tool.open = true;
+  await tick();
+  document.querySelector(`[data-call="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
+}
+
+/** The job that runs the call `id` in the background, if any. */
+export function jobOf(id: string): Job | undefined {
+  for (const job of app.jobs.values()) if (job.call === id) return job;
+}
+
+/** A call's state, counting the job that it moved to the background. */
+export function stateOf(tool: Tool): Tool["state"] {
+  const job = jobOf(tool.call.id);
+  if (!job) return tool.state;
+  if (!job.status) return "running";
+  return jobFailed(job) ? "failed" : "done";
+}
+
+export function jobFailed(job: Job) {
+  return job.status === "failed" || job.status === "signal" || (job.status === "exited" && (job.code ?? 0) !== 0);
+}
+
+/**
+ * Builds the next batch of older chunks above the transcript, or fetches
+ * the next page. Returns whether the transcript grew.
+ */
+export function buildOlder(): boolean {
+  if (older.length === 0) {
+    if (cursor !== null && !fetching) {
+      fetching = true;
+      request("replay", { agent: viewed(), before: cursor, limit: REPLAY_PAGE }, (_, error) => {
+        if (error) fetching = false;
+      });
+    }
+    return false;
+  }
+  const built: Item[] = [];
+  for (let count = 0; older.length > 0 && (built.length === 0 || count < REPLAY_PAGE);) {
+    const chunk = older.pop()!;
+    const items: Item[] = [];
+    const builder = new Builder(items, chunk.latest, false);
+    for (const message of chunk.messages) builder.handle(message);
+    built.unshift(...items);
+    count += chunk.messages.length;
+  }
+  transcript.items.unshift(...built);
+  countOlder();
+  return true;
+}
+
+function countOlder() {
+  transcript.older = older.length > 0 || cursor !== null ? older.length : -1;
+}
+
+function replayStart(prepend: boolean) {
+  if (!prepend) {
+    const notices = transcript.items.concat(main.held).filter((item) => item.kind === "notice");
+    clear();
+    main.held = notices;
+    transcript.replaying = true;
+  }
+  prepending = prepend;
+  buffer = [];
+}
+
+function replayEnd(next: number | null) {
+  const chunks = chunkReplay(buffer ?? []);
+  buffer = null;
+  cursor = next;
+  if (prepending) {
+    prepending = false;
+    fetching = false;
+    older = chunks.concat(older);
+    countOlder();
+    return;
+  }
+  let first = chunks.length;
+  for (let count = 0; first > 0 && count < REPLAY_TAIL;) count += chunks[--first].messages.length;
+  older = chunks.slice(0, first);
+  if (first < chunks.length) main.latest = chunks[first].latest;
+  main.streaming = false;
+  for (const chunk of chunks.slice(first)) for (const message of chunk.messages) main.handle(message);
+  main.streaming = true;
+  transcript.replaying = false;
+  main.release();
+  transcript.pinned = true;
+  countOlder();
+}
+
+// Splits the messages where the builder's state starts again: at a prompt,
+// or at a reply after assistant text and before any call, so that no text
+// item or group of calls spans two chunks.
+function chunkReplay(messages: Built[]): Chunk[] {
+  const chunks: Chunk[] = [];
+  let start = 0;
+  let latestBefore = 0;
+  let latestSeen = 0;
+  let afterText = false;
+  messages.forEach((message, index) => {
+    const prompt = message.method === "user_message";
+    if (index > start && (prompt || (message.method === "reply_start" && afterText))) {
+      chunks.push({ messages: messages.slice(start, index), latest: latestBefore });
+      start = index;
+      latestBefore = latestSeen;
+    }
+    if (message.method === "text_delta" || message.method === "compaction") afterText = true;
+    else if (message.method === "tool_call" || prompt) afterText = false;
+    const time = messageTime(message);
+    if (time > 0) latestSeen = Math.max(latestSeen, time);
+  });
+  if (start < messages.length) chunks.push({ messages: messages.slice(start), latest: latestBefore });
+  return chunks;
+}
+
+function messageTime(message: Built) {
+  switch (message.method) {
+    case "tool_start": return message.params.started_ms;
+    case "user_message": case "reply_start": case "tool_result": return message.params.time;
+    default: return 0;
+  }
+}
+
+function formatCompaction(done: Compaction) {
+  const k = (n: number) => Math.floor((n + 500) / 1000);
+  const base = `Compacted from ${k(done.tokens_before)}k to ${k(done.tokens_after)}k tokens`;
+  return done.elapsed_ms == null ? base : `${base} in ${formatElapsed(done.elapsed_ms)}`;
+}
+
+export function clock(time: number, withDate: boolean) {
+  const date = new Date(time);
+  const pad = (number: number) => String(number).padStart(2, "0");
+  const hours = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  if (!withDate) return hours;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hours}`;
+}

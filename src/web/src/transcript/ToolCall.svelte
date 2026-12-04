@@ -1,0 +1,117 @@
+<script lang="ts">
+  import Block from "../Block.svelte";
+  import { request } from "../rpc.ts";
+  import { viewed } from "../state.svelte.ts";
+  import { formatElapsed, formatElapsedTenths, ticker } from "../time.svelte.ts";
+  import Body from "./Body.svelte";
+  import { jobOf, stateOf } from "./model.svelte.ts";
+  import type { Tool } from "./model.svelte.ts";
+  import Self from "./ToolCall.svelte";
+  import Stamp from "./Stamp.svelte";
+
+  let { tool }: { tool: Tool } = $props();
+
+  const job = $derived(jobOf(tool.call.id));
+  const state = $derived(stateOf(tool));
+  const clock = ticker(() => state === "running" && tool.startedMs != null);
+  const marks = { pending: "○", running: "●", done: "✓", failed: "✗" };
+
+  const label = $derived.by(() => {
+    if (!job) return "";
+    if (!job.status) return "background";
+    if (job.status === "exited") return job.code === 0 ? "completed" : job.code != null ? `exit ${job.code}` : "exited";
+    if (job.status === "signal") return job.code != null ? `signal ${job.code}` : "killed";
+    return job.status;
+  });
+
+  const elapsed = $derived.by(() => {
+    if (state === "running" && tool.startedMs != null) return formatElapsed(clock.now - tool.startedMs);
+    if (tool.call.parent && tool.elapsedMs != null) return formatElapsedTenths(tool.elapsedMs);
+    return "";
+  });
+
+  const output = $derived(job?.status && job.result.length > 0 ? job.result : tool.body);
+  const calls = $derived(tool.children.length);
+</script>
+
+<details class="tool" bind:open={tool.open} data-call={tool.call.id}>
+  <summary>
+    <span class="mark {state}">{marks[state]}</span>
+    <span class="name">{tool.call.name}</span>
+    <span class="call"><Block block={tool.call.summary} /></span>
+    {#if label}
+      <span class="muted">{label}</span>
+    {:else if tool.summary && !job}
+      <span class="muted"><Block block={tool.summary} /></span>
+    {/if}
+    {#if elapsed}<span class="muted elapsed">{label || tool.summary ? `· ${elapsed}` : elapsed}</span>{/if}
+    {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
+    {#each tool.actions as action (action.name)}
+      <button
+        title={action.description || action.name}
+        onclick={(event) => {
+          event.preventDefault();
+          request("run_action", { agent: viewed(), name: action.name });
+        }}>{action.label}</button
+      >
+    {/each}
+    <Stamp time={tool.time} />
+  </summary>
+  {#if tool.open}
+    <div class="body">
+      <pre>{#if tool.call.body.length > 0}<Body parts={tool.call.body} />{:else}<Block block={tool.call.summary} />{/if}</pre>
+      {#if tool.output}
+        <pre class="output">{tool.output}</pre>
+      {:else if output.length > 0}
+        <pre class="output"><Body parts={output} /></pre>
+      {/if}
+      {#if calls > 0}
+        <div class="children">
+          {#each tool.children as child (child)}<Self tool={child} />{/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+</details>
+
+<style>
+  .tool {
+    border: 1px solid var(--tool-border);
+    background: var(--tool-bg);
+    border-radius: 8px;
+    font-size: var(--small);
+  }
+  .tool :global(.tool) { background: transparent; }
+  :global([data-theme="warm"]) .tool :global(.tool) { border-color: var(--line); }
+  summary {
+    padding: 6px 11px;
+    cursor: pointer;
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    list-style: none;
+  }
+  summary::-webkit-details-marker { display: none; }
+  .name { font-weight: 600; }
+  .call {
+    font: var(--smaller) var(--mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .muted { font-size: var(--smaller); white-space: nowrap; }
+  .elapsed { font-variant-numeric: tabular-nums; }
+  summary button { font-size: var(--smaller); padding: 0 7px; }
+  .body {
+    padding: 0 0 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border-top: 1px solid var(--line);
+  }
+  .body > pre { padding: 6px 11px 0; }
+  .output { border-top: 1px solid var(--line); }
+  .body :global(.line) { margin: 0 -11px; padding: 0 11px; }
+  .children { margin: 0 11px; display: flex; flex-direction: column; gap: 4px; }
+</style>

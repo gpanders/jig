@@ -3,7 +3,7 @@
   import { app, levels, viewed, viewedAgent } from "../state.svelte.ts";
   import type { Level } from "../protocol.ts";
   import type { Attachment } from "../state.svelte.ts";
-  import * as transcript from "../transcript/transcript.ts";
+  import * as transcript from "../transcript/model.svelte.ts";
   import Picker from "./Picker.svelte";
   import { imageFiles, upload } from "./upload.ts";
 
@@ -136,15 +136,17 @@
   ondrop={(event) => !composer?.contains(event.target as Node) && drop(event)}
 />
 
-<div id="attachments">
-  {#each app.attachments as item (item.id)}
-    <div class="attachment" class:uploading={item.uploading} class:failed={item.error}>
-      {#if item.previewUrl}<img src={item.previewUrl} alt={item.name} />{/if}
-      <span class="label">{item.error || (item.uploading ? `Uploading ${item.name}…` : item.name)}</span>
-      <button class="remove" type="button" title="Remove image" aria-label={`Remove ${item.name}`} onclick={() => remove(item.id)}>×</button>
-    </div>
-  {/each}
-</div>
+{#if app.attachments.length > 0}
+  <div class="attachments">
+    {#each app.attachments as item (item.id)}
+      <div class="attachment" class:uploading={item.uploading} class:failed={item.error}>
+        {#if item.previewUrl}<img src={item.previewUrl} alt={item.name} />{/if}
+        <span class="label">{item.error || (item.uploading ? `Uploading ${item.name}…` : item.name)}</span>
+        <button class="remove" type="button" title="Remove image" aria-label={`Remove ${item.name}`} onclick={() => remove(item.id)}>×</button>
+      </div>
+    {/each}
+  </div>
+{/if}
 <div
   class="composer"
   class:drop={dropping}
@@ -159,7 +161,6 @@
   ondrop={drop}
 >
   <input
-    id="image-input"
     type="file"
     accept="image/*"
     multiple
@@ -171,12 +172,12 @@
       files!.value = "";
     }}
   />
-  <button id="attach" class="icon-button" type="button" title="Attach image" aria-label="Attach image" onclick={() => files?.click()}>
+  <button class="icon-button attach" type="button" title="Attach image" aria-label="Attach image" onclick={() => files?.click()}>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2" /><circle cx="8.5" cy="10" r="1.5" /><path d="m21 15-5-5L5 19" /></svg>
   </button>
-  <textarea id="prompt" rows="1" {placeholder} bind:this={prompt} bind:value={app.prompt} onkeydown={keydown} onpaste={paste}></textarea>
+  <textarea rows="1" {placeholder} bind:this={prompt} bind:value={app.prompt} onkeydown={keydown} onpaste={paste}></textarea>
   <button
-    id="send"
+    class="send"
     title={stop ? "Stop the current turn" : app.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
     onclick={sendOrStop}
   >
@@ -187,9 +188,8 @@
     {/if}
   </button>
 </div>
-<div class="composer-meta">
+<div class="meta">
   <Picker
-    id="model"
     title="Model"
     label={app.selection.model.split("/").pop() ?? ""}
     values={app.models.map((choice) => choice.name)}
@@ -198,7 +198,7 @@
   />
   {#if levels().length > 0}
     <Picker
-      id="level"
+      secondary
       title="Thinking level"
       label={app.selection.level ?? ""}
       values={levels()}
@@ -206,17 +206,65 @@
       choose={(level) => request("set_thinking", { agent: viewed(), level: level as Level })}
     />
   {/if}
-  <span id="cost">{cost}</span>
+  <span class="cost">{cost}</span>
   {#if context}
-    <svg id="context" class:full={context.percent >= 80} viewBox="0 0 20 20">
+    <svg class="context" class:full={context.percent >= 80} viewBox="0 0 20 20">
       <title>{context.title}</title>
       <circle cx="10" cy="10" r="7" />
-      <circle id="context-used" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray={`${context.percent} 100`} />
+      <circle class="used" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray={`${context.percent} 100`} />
     </svg>
   {/if}
   {#if app.available.has("compact")}
-    <button id="compact" class="icon-button" title="Compact the conversation" onclick={() => request("run_action", { agent: viewed(), name: "compact" })}>
+    <button class="icon-button" title="Compact the conversation" onclick={() => request("run_action", { agent: viewed(), name: "compact" })}>
       <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v5M7 4.5l3 3 3-3M10 18v-5M7 15.5l3-3 3 3M4 10h12" /></svg>
     </button>
   {/if}
 </div>
+
+<style>
+  .attachments { display: flex; flex-wrap: wrap; gap: 8px; }
+  .attachment {
+    position: relative; display: flex; align-items: center; gap: 8px;
+    border: 1px solid var(--line); background: var(--soft); border-radius: 8px;
+    padding: 4px 26px 4px 4px; max-width: 220px; font-size: var(--smaller);
+  }
+  .attachment.uploading { opacity: .65; }
+  .attachment.failed { border-color: var(--error); color: var(--error); }
+  .attachment img { width: 40px; height: 40px; object-fit: cover; border-radius: 5px; display: block; flex-shrink: 0; }
+  .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .failed .label { color: var(--error); }
+  .remove {
+    position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; padding: 0; border: 0;
+    border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: var(--font); line-height: 1;
+  }
+  .remove:hover { background: var(--hover); color: var(--fg); }
+  .composer {
+    display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--line); border-radius: 14px;
+    padding: 8px 8px 8px 10px; background: var(--bg);
+  }
+  .composer:focus-within { border-color: var(--faint); }
+  .composer.drop { border-color: var(--accent); background: var(--soft); }
+  :global([data-theme="warm"]) .composer { border-radius: 10px; box-shadow: 0 2px 10px rgb(0 0 0 / 5%); }
+  .attach, .send { width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  textarea {
+    flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
+    min-height: 1.6em; max-height: 40vh; line-height: 1.5;
+  }
+  .send { background: var(--send); color: var(--on-send); border: 0; border-radius: 8px; padding: 0; }
+  .send:hover { filter: brightness(1.1); }
+  .send svg { width: 13px; height: 13px; }
+  @media (pointer: coarse) {
+    .attach, .send { width: 36px; height: 36px; }
+  }
+  .meta {
+    display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+    padding: 6px 4px 0; font-size: var(--smaller); color: var(--muted);
+  }
+  .cost { font-variant-numeric: tabular-nums; }
+  .context { width: 16px; height: 16px; transform: rotate(-90deg); fill: none; stroke-width: 2.6; }
+  .context circle { stroke: var(--line); }
+  .context .used { stroke: var(--accent); stroke-linecap: round; }
+  .context.full .used { stroke: var(--warning); }
+  .meta :global(svg) { width: 15px; height: 15px; }
+</style>

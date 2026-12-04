@@ -1,31 +1,122 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { app } from "../state.svelte.ts";
-  import * as transcript from "./transcript.ts";
+  import { onMount, tick } from "svelte";
+  import Item from "./Item.svelte";
+  import { buildOlder, transcript } from "./model.svelte.ts";
+
+  // How far above the view older history builds, in pixels.
+  const OLDER_MARGIN_PX = 1500;
 
   let view: HTMLElement;
-  let jump: HTMLButtonElement;
-  let attached = $state(false);
+  let list: HTMLElement;
+  let edge = $state<HTMLElement>();
+  let atEnd = $state(true);
+  let lastTop = 0;
+  let lastBelow = 0;
+  let building = false;
+
+  const below = () => view.scrollHeight - view.scrollTop - view.clientHeight;
+
+  function measure() {
+    lastBelow = below();
+    atEnd = lastBelow < 40;
+    if (atEnd) transcript.unseen = false;
+  }
+
+  // Scrolling up unpins the view, and reaching the end pins it again.
+  function scrolled() {
+    const top = view.scrollTop;
+    measure();
+    if (atEnd) transcript.pinned = true;
+    else if (top < lastTop) transcript.pinned = false;
+    lastTop = top;
+  }
+
+  // The list grows as output streams, and the view shrinks as the footer
+  // grows. Either way a pinned view keeps the end in sight.
+  function resized() {
+    if (transcript.pinned) view.scrollTop = view.scrollHeight;
+    else if (below() > lastBelow) transcript.unseen = true;
+    measure();
+  }
+
+  $effect(() => {
+    if (transcript.pinned) view.scrollTop = view.scrollHeight;
+  });
+
+  async function older() {
+    if (building) return;
+    building = true;
+    const height = view.scrollHeight;
+    if (buildOlder()) {
+      await tick();
+      view.scrollTop += view.scrollHeight - height;
+      measure();
+    }
+    building = false;
+  }
+
+  let observer: IntersectionObserver;
 
   onMount(() => {
-    transcript.attach(view, jump);
-    attached = true;
+    const resize = new ResizeObserver(resized);
+    resize.observe(view);
+    resize.observe(list);
+    observer = new IntersectionObserver((entries) => entries.some((entry) => entry.isIntersecting) && older(), {
+      root: view,
+      rootMargin: `${OLDER_MARGIN_PX}px 0px 0px 0px`,
+    });
+    return () => {
+      resize.disconnect();
+      observer.disconnect();
+    };
   });
 
+  // Observing again reports the edge's place at once, so building goes on
+  // while the edge stays near.
   $effect(() => {
-    if (attached) transcript.setThinking(app.options.thinking);
-  });
-
-  $effect(() => {
-    if (attached) transcript.setTools(app.options.tools);
-  });
-
-  $effect(() => {
-    if (attached) transcript.setTimestamps(app.options.timestamps);
+    void transcript.older;
+    if (!edge || !observer) return;
+    const target = edge;
+    observer.observe(target);
+    return () => observer.unobserve(target);
   });
 </script>
 
-<div id="transcript-wrap">
-  <main id="transcript" bind:this={view}></main>
-  <button id="jump-bottom" hidden bind:this={jump} onclick={() => transcript.jumpToBottom()}>↓ Jump to bottom</button>
+<div class="wrap">
+  <main id="transcript" class:replaying={transcript.replaying} bind:this={view} onscroll={scrolled}>
+    {#if transcript.older >= 0}<div class="edge" bind:this={edge}></div>{/if}
+    <div class="list" bind:this={list}>
+      {#each transcript.items as item (item)}<Item {item} />{/each}
+    </div>
+  </main>
+  {#if !atEnd}
+    <button class="jump" class:unseen={transcript.unseen} onclick={() => (transcript.pinned = true)}>
+      {transcript.unseen ? "↓ New output" : "↓ Jump to bottom"}
+    </button>
+  {/if}
 </div>
+
+<style>
+  .wrap { position: relative; flex: 1; display: flex; min-height: 0; }
+  main {
+    flex: 1;
+    overflow-y: auto;
+    overflow-anchor: none;
+    padding: 20px max(20px, calc((100% - var(--column)) / 2)) 28px;
+  }
+  .list { display: flex; flex-direction: column; gap: 16px; }
+  .jump {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 12px;
+    z-index: 2;
+    border-radius: 999px;
+    background: var(--bg);
+    color: var(--muted);
+    font-size: var(--smaller);
+    padding: 3px 12px;
+    box-shadow: 0 2px 8px rgb(0 0 0 / 10%);
+  }
+  .jump.unseen { border-color: var(--fg); background: var(--fg); color: var(--bg); font-weight: 600; }
+</style>

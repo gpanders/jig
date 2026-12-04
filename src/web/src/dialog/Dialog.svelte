@@ -129,3 +129,15 @@
     <button onclick={() => reply(dialog.id, { cancel: {} })}>Cancel</button>
   </div>
 </div>
+
+<style>
+  .dialog {
+    border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .question { display: flex; flex-direction: column; gap: 6px; }
+  .items { display: flex; flex-direction: column; max-height: 40vh; overflow-y: auto; gap: 2px; }
+  .items button { text-align: left; border: 0; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  label.row input:not([type]) { flex: 1; }
+</style>

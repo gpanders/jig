@@ -42,26 +42,47 @@
 </script>
 
 <footer>
-  <div id="dialogs"><Dialogs /></div>
+  <div class="dialogs"><Dialogs /></div>
   <Jobs />
   {#if app.restartPending}
-    <div id="restart-pending">
+    <div class="restart">
       {#if app.restartPending === "forcing restart"}
-        <span id="restart-pending-text">Restarting now…</span>
+        <span>Restarting now…</span>
       {:else}
-        <span id="restart-pending-text">Pending restart ({app.restartPending})</span>
-        <button id="restart-now" type="button" onclick={() => reloadAll(true)}>Restart now</button>
+        <span>Pending restart ({app.restartPending})</span>
+        <button type="button" onclick={() => reloadAll(true)}>Restart now</button>
       {/if}
     </div>
   {/if}
   {#if retry}
-    <div id="retry" class="notice warning">{retryText}</div>
+    <div class="retry">{retryText}</div>
   {/if}
   <Queue />
-  <div class="status-row">
-    <span id="status" class={line.kind}>
-      {#if line.kind === "working"}<span class="spinner"></span>{/if}{line.text}
-    </span>
+  <div class="status {line.kind}">
+    <span>{#if line.kind === "working"}<span class="spinner"></span>{/if}{line.text}</span>
   </div>
   <Composer />
 </footer>
+
+<style>
+  footer {
+    padding: 0 max(20px, calc((100% - var(--column)) / 2)) 16px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .dialogs { display: contents; }
+  .retry { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--warning); font-size: var(--small); }
+  .restart {
+    display: flex; align-items: center; gap: 10px; padding: 6px 10px;
+    border: 1px solid var(--warning); border-radius: 8px; font-size: var(--small);
+  }
+  .restart span { flex: 1; min-width: 0; color: var(--warning); }
+  .restart button { font-size: var(--smaller); padding: 2px 8px; flex-shrink: 0; }
+  .status { display: flex; gap: 8px; align-items: center; min-height: 22px; font-size: var(--smaller); color: var(--muted); }
+  .status.working { color: var(--accent); }
+  .status.blocked { color: var(--warning); }
+  .spinner {
+    display: inline-block; width: 10px; height: 10px; margin-right: 6px; vertical-align: -1px;
+    border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>

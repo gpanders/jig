@@ -1,33 +1,4 @@
-import type { Block, Code, Part } from "./protocol.ts";
-
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
-
-export function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className = "",
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-export function renderBody(parts: Part[] | null | undefined): DocumentFragment {
-  const frag = document.createDocumentFragment();
-  if (!parts || parts.length === 0) return frag;
-  let wrote = false;
-  for (const part of parts) {
-    const node = renderBundle(part.bundle ?? {});
-    if (!node && !part.title) continue;
-    if (wrote) frag.append("\n");
-    if (part.title) frag.append(el("span", "muted", part.title), "\n");
-    if (node) frag.append(node);
-    wrote = true;
-  }
-  return frag;
-}
+import type { Block, Code } from "./protocol.ts";
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
@@ -115,16 +86,9 @@ function escapeHtml(text: string) {
   return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
 }
 
-function codeLine(node: HTMLElement, change: string | null) {
-  const line = el("span", change ? `line ${change}` : "line");
-  node.append(line);
-  return line;
-}
-
-function renderCode(code: Code): HTMLElement | null {
+function codeHtml(code: Code): string | null {
   const lines = code.lines ?? [];
   if (lines.length === 0) return null;
-  const node = el("span", "block");
   let maxNum = 0;
   let hasNumbers = false;
   let hasChanges = false;
@@ -169,8 +133,7 @@ function renderCode(code: Code): HTMLElement | null {
       else parts.push(escapeHtml(line.text ?? ""));
       parts.push("</span>");
     }
-    node.innerHTML = parts.join("");
-    return node;
+    return parts.join("");
   }
 
   const bashPrompt = !hasNumbers && code.language === "bash";
@@ -182,73 +145,50 @@ function renderCode(code: Code): HTMLElement | null {
     const html = allHtml?.[index];
     parts.push(html != null ? `<span>${html}</span>` : escapeHtml(line.text ?? ""));
   });
-  node.innerHTML = parts.join("");
-  return node;
+  return parts.join("");
 }
 
-function renderBundle(bundle: Record<string, unknown>): HTMLElement | null {
+function diffHtml(diff: string) {
+  return diff.split("\n").map((line) => {
+    const text = escapeHtml(line);
+    if (line.startsWith("@@")) return `<span class="line"><span class="muted">${text}</span></span>`;
+    if (line.startsWith("-")) return `<span class="line removed"><span class="removed">${text}</span></span>`;
+    if (line.startsWith("+")) return `<span class="line added"><span class="added">${text}</span></span>`;
+    return `<span class="line">${text}</span>`;
+  }).join("");
+}
+
+export type BundleView =
+  | { html: string }
+  | { block: Block }
+  | { image: string; alt: string }
+  | { text: string };
+
+/** The representation of a bundle that the UI shows, or null for none. */
+export function bundleView(bundle: Record<string, unknown>): BundleView | null {
   const code = bundle["application/vnd.jig.code+json"] as Code | undefined;
-  if (code) return renderCode(code);
-  const diff = bundle["text/x-diff"];
-  if (diff != null) {
-    const node = el("span", "block");
-    for (const line of String(diff).split("\n")) {
-      if (line.startsWith("@@")) codeLine(node, null).append(el("span", "muted", line));
-      else if (line.startsWith("-")) codeLine(node, "removed").append(el("span", "removed", line));
-      else if (line.startsWith("+")) codeLine(node, "added").append(el("span", "added", line));
-      else codeLine(node, null).append(line);
-    }
-    return node;
+  if (code) {
+    const html = codeHtml(code);
+    return html == null ? null : { html };
   }
+  const diff = bundle["text/x-diff"];
+  if (diff != null) return { html: diffHtml(String(diff)) };
   const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
-  if (segments) return renderBlock(segments);
+  if (segments) return { block: segments };
+  const plain = typeof bundle["text/plain"] === "string" ? bundle["text/plain"] : "";
   for (const [mime, value] of Object.entries(bundle)) {
-    if (mime.startsWith("image/") && typeof value === "string") {
-      const img = el("img", "tool-image");
-      img.src = `data:${mime};base64,${value}`;
-      if (typeof bundle["text/plain"] === "string") img.alt = bundle["text/plain"];
-      return img;
-    }
+    if (mime.startsWith("image/") && typeof value === "string") return { image: `data:${mime};base64,${value}`, alt: plain };
   }
   for (const [mime, value] of Object.entries(bundle)) {
     if (mime === "text/plain" || typeof value !== "string") continue;
     const html = highlightLines(value, mime);
-    if (html) {
-      const node = el("span", "block");
-      node.innerHTML = html.map((line) => `<span>${line}</span>`).join("\n");
-      return node;
-    }
+    if (html) return { html: html.map((line) => `<span>${line}</span>`).join("\n") };
   }
-  const plain = bundle["text/plain"];
-  if (typeof plain === "string" && plain) return el("span", "block", plain);
+  if (plain) return { text: plain };
   for (const [mime, value] of Object.entries(bundle)) {
-    if (mime.startsWith("image/") || typeof value !== "string" || !value) continue;
-    return el("span", "block", value);
+    if (!mime.startsWith("image/") && typeof value === "string" && value) return { text: value };
   }
   return null;
-}
-
-/** A block's runs index UTF-8 bytes of its text. */
-export function renderBlock(block: Block | null | undefined, className = "block"): HTMLElement {
-  const node = el("span", className);
-  if (!block || !block.text) return node;
-  const ascii = !/[^\x00-\x7f]/.test(block.text);
-  const bytes = ascii ? null : encoder.encode(block.text);
-  for (const run of block.runs) {
-    const text = bytes
-      ? decoder.decode(bytes.subarray(run.start, run.start + run.len))
-      : block.text.slice(run.start, run.start + run.len);
-    const style = run.style;
-    const names: string[] = [];
-    if (style) {
-      if (style.role && style.role !== "normal") names.push(style.role);
-      if (style.bold) names.push("bold");
-      if (style.italic) names.push("italic");
-      if (style.prefix) names.push("prefix");
-    }
-    node.append(el("span", names.join(" "), text));
-  }
-  return node;
 }
 
 // Raw HTML in replies shows as text, and images stay off so a reply cannot

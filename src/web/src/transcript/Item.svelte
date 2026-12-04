@@ -1,0 +1,70 @@
+<script lang="ts">
+  import { app } from "../state.svelte.ts";
+  import Body from "./Body.svelte";
+  import type { Item } from "./model.svelte.ts";
+  import Reply from "./Reply.svelte";
+  import Stamp from "./Stamp.svelte";
+  import ToolCall from "./ToolCall.svelte";
+  import ToolGroup from "./ToolGroup.svelte";
+
+  let { item }: { item: Item } = $props();
+</script>
+
+{#if item.kind === "user"}
+  <div class="user"><Stamp time={item.time} />{item.text}</div>
+{:else if item.kind === "assistant"}
+  <Reply {item} />
+{:else if item.kind === "thinking"}
+  {#if app.options.thinking !== "hidden"}
+    <details class="thinking" bind:open={item.open}>
+      <summary>Thinking...</summary>
+      {item.text}
+    </details>
+  {/if}
+{:else if item.kind === "tool"}
+  <ToolCall tool={item} />
+{:else if item.kind === "group"}
+  <ToolGroup group={item} />
+{:else if item.kind === "notice"}
+  <div class="notice {item.level}">{item.text}</div>
+{:else if item.kind === "divider"}
+  <div class="divider">{item.text}</div>
+{:else if item.kind === "event"}
+  {@const newline = item.text.indexOf("\n")}
+  {@const rest = newline >= 0 ? item.text.slice(newline + 1).replace(/^[\r\n]+/, "") : ""}
+  {#if item.body.length > 0 || rest}
+    <details class="event">
+      <summary>{item.source}: {(newline >= 0 ? item.text.slice(0, newline) : item.text).replace(/\r$/, "")}</summary>
+      {#if item.body.length > 0}
+        <pre class="rich"><Body parts={item.body} /></pre>
+      {:else}
+        <div class="rest">{rest}</div>
+      {/if}
+    </details>
+  {:else}
+    <div class="event">{item.source}: {item.text}</div>
+  {/if}
+{/if}
+
+<style>
+  .user {
+    align-self: flex-end;
+    max-width: 80%;
+    background: var(--soft);
+    padding: 8px 13px;
+    border-radius: 14px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .thinking { color: var(--muted); font-style: italic; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .thinking > summary { cursor: pointer; font-style: normal; font-size: var(--small); }
+  .notice { color: var(--muted); font-size: var(--small); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .notice.err { color: var(--error); }
+  .notice.warning { color: var(--warning); }
+  .event { color: var(--hint); font-size: var(--small); overflow-wrap: anywhere; }
+  .event > summary { cursor: pointer; }
+  .rest { margin-top: 4px; color: var(--muted); white-space: pre-wrap; }
+  .rich { margin-top: 4px; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+  .divider { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: var(--smaller); }
+  .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+</style>
