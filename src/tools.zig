@@ -59,6 +59,9 @@ pub const Context = struct {
     /// Set when this call runs in the background (`background = true` or a
     /// `.always` tool).
     background: bool = false,
+    /// Controls whether `.always` background tools detach by default or only
+    /// when `background = true` is passed explicitly.
+    background_mode: BackgroundMode = .tool_default,
     /// Active background job handle for this call, allowing a tool to hand off
     /// the job to a specialized task via `handoff`. Null in the foreground or
     /// in sub-tool calls.
@@ -94,6 +97,13 @@ pub const Context = struct {
     lua: lua.Limits = .{},
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
+
+    pub const BackgroundMode = enum {
+        /// Honor each tool's `.background` policy (`.always` detaches by default).
+        tool_default,
+        /// Treat `.always` tools as `.allowed`: synchronous by default, detaching only on `background = true`.
+        explicit,
+    };
 
     /// `path` from the agent's working directory when it is relative.
     pub fn resolve(self: Context, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
@@ -187,6 +197,7 @@ pub const Context = struct {
                 .detail, .notify, .activity, .actions, .cd, .seen, .nested, .output, .job => null,
                 .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .tools => @field(self, name),
                 .background => true,
+                .background_mode => .tool_default,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
                 .sandbox => if (self.sandbox) |sb| blk: {
@@ -481,6 +492,18 @@ pub const Tool = struct {
         if (self.isReadOnly()) return .read_only;
         if (self.concurrent) return .same_tool;
         return .serial;
+    }
+
+    /// Effective background policy for this tool under `mode`.
+    pub fn effectiveBackground(self: *const Tool, mode: Context.BackgroundMode) Background {
+        return switch (self.background) {
+            .always => switch (mode) {
+                .tool_default => .always,
+                .explicit => .allowed,
+            },
+            .allowed => .allowed,
+            .never => .never,
+        };
     }
 
     /// Reports whether jig adds a `background` boolean flag to this tool's schema

@@ -269,9 +269,11 @@ pub const Registry = struct {
     ) tools.Result {
         const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
         var run_args = args_json;
-        var run_bg = tool.background == .always;
-        if (tool.background == .allowed and std.mem.find(u8, args_json, "\"background\"") != null) {
-            const strip = tool.hasBackgroundFlag(arena) catch return tools.fail(arena, "out of memory", .{});
+        const effective_bg = tool.effectiveBackground(ctx.background_mode);
+        var run_bg = effective_bg == .always;
+        if (effective_bg == .allowed and std.mem.find(u8, args_json, "\"background\"") != null) {
+            const strip = tools.schema.canAddBackground(arena, tool.parameters_json) catch
+                return tools.fail(arena, "out of memory", .{});
             if (strip) {
                 const stripped = tools.schema.stripBackground(arena, args_json) catch |err| switch (err) {
                     error.InvalidBackground => return tools.fail(

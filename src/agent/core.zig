@@ -2374,13 +2374,21 @@ pub const Core = struct {
             const is_err = waiter.status != .completed;
             const has_reply = !is_err and waiter.reply.len > 0;
             waiter.release();
+            const details_json = std.json.Stringify.valueAlloc(
+                arena,
+                .{ .agent = agent_id, .number = number },
+                .{},
+            ) catch "";
             if (has_reply) {
                 return .{
                     .text = text,
+                    .details_json = details_json,
                     .body = tools.content.markdownBody(arena, text) catch &.{},
                 };
             }
-            return tools.plainResult(arena, text, is_err);
+            var result = tools.plainResult(arena, text, is_err);
+            result.details_json = details_json;
+            return result;
         }
 
         if (tool_ctx.job) |job_handle| {
@@ -9633,6 +9641,115 @@ test "an agent call returns at once and the child agent's reply wakes its parent
         "[started job 1 (agent) in the background; check or stop it with the job tool]",
         started[started.len - 1].tool_result.text,
     );
+    const woken = harness.script.answered(3).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
+        woken[woken.len - 1],
+    );
+}
+
+test "lua calling agent runs synchronously with agent number for follow-ups and no root wake event" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(testing.io);
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = "20260102T030405-0123abcd";
+    options.session_dir = sessions_dir;
+
+    const lua_script =
+        \\local reply1, err1, info1 = jig.tools.agent({ description = "step one", prompt = "first" })
+        \\assert(err1 == nil, tostring(err1))
+        \\assert(info1 and info1.number == 1 and type(info1.agent) == "string")
+        \\local reply2, err2, info2 = jig.tools.agent({ to = info1.number, prompt = "second" })
+        \\assert(err2 == nil, tostring(err2))
+        \\assert(info2 and info2.number == 1 and info2.agent == info1.agent)
+        \\return reply1 .. "|" .. reply2
+    ;
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = lua_script }, .{});
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("l1", "lua", lua_args)},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"one"}, .prompt = "first" },
+        .{ .text = &.{"two"}, .prompt = "first" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+
+    const after_lua = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings("one|two", after_lua[after_lua.len - 1].tool_result.text);
+
+    // Child agent appeared in the UI agent tree (2 runs of agent 1) without starting any job.
+    var agent_starts: usize = 0;
+    var agent_ends: usize = 0;
+    var job_starts: usize = 0;
+    for (harness.log.events.items) |ev| {
+        switch (ev) {
+            .agent_start => agent_starts += 1,
+            .agent_end => agent_ends += 1,
+            .job_start => job_starts += 1,
+            else => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), agent_starts);
+    try testing.expectEqual(@as(usize, 2), agent_ends);
+    try testing.expectEqual(@as(usize, 0), job_starts);
+    try testing.expect(harness.script.answered(4) == null);
+}
+
+test "lua calling agent with background=true detaches a parent-owned job that wakes the parent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+
+    const lua_script =
+        \\local text, err, info = jig.tools.agent({ description = "bg task", prompt = "look", background = true })
+        \\assert(err == nil, tostring(err))
+        \\assert(info and info.job == 1)
+        \\return text
+    ;
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = lua_script }, .{});
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("l1", "lua", lua_args)},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+
     const woken = harness.script.answered(3).?.messages;
     try testing.expectEqualDeep(
         Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
