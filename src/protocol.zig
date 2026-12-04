@@ -480,7 +480,7 @@ pub const Message = union(enum) {
     replay_start: ReplayStart,
     replay_end: ReplayEnd,
     /// The core stopped sending the transcript of the agent with this id,
-    /// because the agent ended or the session changed.
+    /// because the agent ended.
     subscription_end: []const u8,
     /// Sent when the client fell behind and messages were dropped. Followed by
     /// full core state and a replay of the subscribed transcript. A client clears

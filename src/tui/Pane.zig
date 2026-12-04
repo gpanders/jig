@@ -71,6 +71,23 @@ pub fn destroy(self: *Pane, gpa: std.mem.Allocator) void {
     gpa.destroy(self);
 }
 
+/// Prepends returned prompt text to the editor separated by blank lines,
+/// skipping whitespace-only entries.
+pub fn restore(self: *Pane, text: []const u8) !void {
+    if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) {
+        return;
+    }
+    if (std.mem.trim(u8, self.editor.slice(), &std.ascii.whitespace).len == 0) {
+        self.editor.clear();
+    } else {
+        self.editor.cursor = 0;
+        try self.editor.insert("\n\n");
+        self.editor.cursor = 0;
+    }
+    try self.editor.insert(text);
+    self.editor.cursor = self.editor.text.items.len;
+}
+
 /// Drops the items saved for a prepended replay page.
 pub fn discardPrepend(self: *Pane, gpa: std.mem.Allocator) void {
     for (self.prepend_tail.items) |*item| item.deinit(gpa);

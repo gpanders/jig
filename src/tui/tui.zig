@@ -1160,33 +1160,33 @@ pub const Tui = struct {
 
     /// Takes ownership of `status`. The spinner follows the run, not the
     /// submit.
-    fn setStatus(self: *Tui, status: protocol.Status) !void {
-        const was_running = self.pane.status.run != null;
-        self.pane.status.deinit(self.gpa);
-        self.pane.status = status;
-        _ = try self.showActivity();
+    fn setStatus(self: *Tui, pane: *Pane, status: protocol.Status) !void {
+        const was_running = pane.status.run != null;
+        pane.status.deinit(self.gpa);
+        pane.status = status;
+        _ = try self.showActivity(pane);
         const running = status.run != null;
         if (running == was_running) return;
-        self.pane.transcript.setRunning(running);
-        self.pane.view.working = running;
+        pane.transcript.setRunning(running);
+        pane.view.working = running;
         if (running) {
             self.unseen = false;
-            if (self.pane.failure) |text| self.gpa.free(text);
-            self.pane.failure = null;
+            if (pane.failure) |text| self.gpa.free(text);
+            pane.failure = null;
         } else {
-            self.unseen = !self.focused and self.pane.failure == null;
+            self.unseen = !self.focused and pane.failure == null;
         }
     }
 
     /// Shows the core's activity when its timing allows. Returns whether the
     /// activity that shows changed.
-    fn showActivity(self: *Tui) !bool {
+    fn showActivity(self: *Tui, pane: *Pane) !bool {
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        const wanted: ?ui_status.Activity = if (self.pane.status.activity) |activity|
+        const wanted: ?ui_status.Activity = if (pane.status.activity) |activity|
             .{ .text = activity.text, .progress = activity.progress }
         else
             null;
-        const outcome = self.pane.activity.update(now, wanted);
+        const outcome = pane.activity.update(now, wanted);
         if (outcome.next_ms) |at| {
             try self.armTimer(at - now, onActivityTick);
         }
@@ -1195,15 +1195,15 @@ pub const Tui = struct {
 
     /// Shows the actions of the core as hints when their timing allows.
     /// Returns whether the hints changed.
-    fn showHints(self: *Tui, arrival: enum { fresh, waited }) !bool {
-        const latest: []const protocol.Available = if (self.pane.available) |message| message.actions else &.{};
+    fn showHints(self: *Tui, pane: *Pane, arrival: enum { fresh, waited }) !bool {
+        const latest: []const protocol.Available = if (pane.available) |message| message.actions else &.{};
         const wanted: ui_status.Debounce.Wanted = if (!hasHints(latest))
             .none
-        else if (sameHints(latest, self.pane.hints))
+        else if (sameHints(latest, pane.hints))
             .shown
         else if (arrival == .fresh) .new else .pending;
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        const shown: []const protocol.Available = switch (self.pane.hints_timing.step(now, wanted)) {
+        const shown: []const protocol.Available = switch (pane.hints_timing.step(now, wanted)) {
             .keep => return false,
             .wait => |at| {
                 const wait: u32 = @intCast(@max(at - now, 0));
@@ -1213,8 +1213,8 @@ pub const Tui = struct {
             .show => try actions.copyList(self.gpa, latest),
             .hide => &.{},
         };
-        actions.freeList(self.gpa, self.pane.hints);
-        self.pane.hints = shown;
+        actions.freeList(self.gpa, pane.hints);
+        pane.hints = shown;
         return true;
     }
 
@@ -1256,11 +1256,15 @@ pub const Tui = struct {
     }
 
     fn onHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
-        if (try self.showHints(.waited)) try self.showChrome();
+        var changed = false;
+        for (self.panes.items) |pane| changed = try self.showHints(pane, .waited) or changed;
+        if (changed) try self.showChrome();
     }
 
     fn onActivityTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
-        if (try self.showActivity()) try self.showChrome();
+        var changed = false;
+        for (self.panes.items) |pane| changed = try self.showActivity(pane) or changed;
+        if (changed) try self.showChrome();
     }
 
     fn onClockTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
@@ -1451,6 +1455,10 @@ pub const Tui = struct {
                 defer if (delivery.agent) |agent| self.gpa.free(agent);
                 const update = delivery.message;
                 const tag = std.meta.activeTag(update);
+                const pane = if (delivery.agent) |agent| self.paneOf(agent) orelse {
+                    update.deinit(self.gpa);
+                    return true;
+                } else self.pane;
                 switch (update) {
                     .response => |response| if (try self.receive(response)) {
                         self.attached = false;
@@ -1458,21 +1466,21 @@ pub const Tui = struct {
                         return false;
                     },
                     .prompt_start => |prompt| {
-                        if (self.pane.queued.items.len > 0) self.gpa.free(self.pane.queued.orderedRemove(0));
-                        self.pane.transcript.release();
-                        self.pane.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                        if (pane.queued.items.len > 0) self.gpa.free(pane.queued.orderedRemove(0));
+                        pane.transcript.release();
+                        pane.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt.text);
                             return err;
                         };
-                        self.pane.view.toBottom();
+                        pane.view.toBottom();
                     },
                     .prompts_returned => |returned| {
                         defer self.gpa.free(returned.text);
                         // The prompts can outnumber the queue after a resync.
-                        const count = @min(returned.count, self.pane.queued.items.len);
-                        for (self.pane.queued.items[0..count]) |prompt| self.gpa.free(prompt);
-                        self.pane.queued.replaceRangeAssumeCapacity(0, count, &.{});
-                        try self.restore(returned.text);
+                        const count = @min(returned.count, pane.queued.items.len);
+                        for (pane.queued.items[0..count]) |prompt| self.gpa.free(prompt);
+                        pane.queued.replaceRangeAssumeCapacity(0, count, &.{});
+                        try pane.restore(returned.text);
                     },
                     .restart_pending => |reason| {
                         defer self.gpa.free(reason);
@@ -1506,49 +1514,49 @@ pub const Tui = struct {
                     },
                     .replay_start => |rs| {
                         if (rs.prepend) {
-                            self.beginPrepend();
+                            self.beginPrepend(pane);
                         } else {
-                            self.resetTranscript(.keep_notices);
-                            self.pane.replay_cursor = null;
-                            self.pane.loading_replay_id = null;
-                            self.pane.transcript.running = self.pane.status.run != null;
+                            self.resetTranscript(pane, .keep_notices);
+                            pane.replay_cursor = null;
+                            pane.loading_replay_id = null;
+                            pane.transcript.running = pane.status.run != null;
                         }
                         self.cancelPendingKeys();
-                        self.pane.replaying = true;
+                        pane.replaying = true;
                     },
                     .replay_end => |re| {
-                        self.pane.replaying = false;
-                        self.pane.replay_cursor = re.cursor;
-                        self.pane.loading_replay_id = null;
-                        if (self.pane.prepending) {
-                            try self.finishPrepend();
+                        pane.replaying = false;
+                        pane.replay_cursor = re.cursor;
+                        pane.loading_replay_id = null;
+                        if (pane.prepending) {
+                            try self.finishPrepend(pane);
                         } else {
-                            self.syncTranscriptJobs();
+                            self.syncTranscriptJobs(pane);
                             if (self.ended_notice) |text| {
                                 self.ended_notice = null;
-                                self.pane.transcript.items.append(
+                                pane.transcript.items.append(
                                     self.gpa,
                                     .{ .notice = .{ .kind = .err, .text = text } },
                                 ) catch |err| {
                                     self.gpa.free(text);
                                     return err;
                                 };
-                                try self.note(.info, "the conversation above is what the session file recorded");
+                                try self.note(pane, .info, "the conversation above is what the session file recorded");
                             }
-                            self.pane.view.toBottom();
+                            pane.view.toBottom();
                         }
-                        const few = self.pane.transcript.items.items.len < replay_min_items;
-                        if (self.pane.replay_cursor != null and few) {
-                            try self.loadEarlier();
+                        const few = pane.transcript.items.items.len < replay_min_items;
+                        if (pane.replay_cursor != null and few) {
+                            try self.loadEarlier(pane);
                         }
                     },
-                    .queued_prompt => |prompt| self.pane.queued.append(self.gpa, prompt) catch |err| {
+                    .queued_prompt => |prompt| pane.queued.append(self.gpa, prompt) catch |err| {
                         self.gpa.free(prompt);
                         return err;
                     },
                     .user_message => |prompt| {
-                        self.pane.transcript.release();
-                        self.pane.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                        pane.transcript.release();
+                        pane.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt.text);
                             return err;
                         };
@@ -1561,7 +1569,7 @@ pub const Tui = struct {
                         defer self.gpa.free(json.text);
                         try self.useVars(json.text);
                     },
-                    .status => |status| try self.setStatus(status),
+                    .status => |status| try self.setStatus(pane, status),
                     .dialog_open => |dialog| {
                         const had_pending = self.pending_keys_len > 0;
                         self.cancelPendingKeys();
@@ -1599,9 +1607,9 @@ pub const Tui = struct {
                     .job_end => |ended| self.onJobEnd(ended),
                     .job_remove => |id| self.onJobRemove(id),
                     .actions => {
-                        if (self.pane.available) |old| old.deinit(self.gpa);
-                        self.pane.available = update;
-                        _ = try self.showHints(.fresh);
+                        if (pane.available) |old| old.deinit(self.gpa);
+                        pane.available = update;
+                        _ = try self.showHints(pane, .fresh);
                     },
                     .session => |info| {
                         self.cancelPendingKeys();
@@ -1620,50 +1628,47 @@ pub const Tui = struct {
                         self.dialogs.close(.thinking_picker, 0);
                     } else update.deinit(self.gpa),
                     .notice => |notice| {
-                        if (notice.kind == .err and self.pane.view.working and self.pane.failure == null) {
-                            self.pane.failure = try self.gpa.dupe(
+                        if (notice.kind == .err and pane.view.working and pane.failure == null) {
+                            pane.failure = try self.gpa.dupe(
                                 u8,
                                 notice.text[0 .. std.mem.findScalar(u8, notice.text, '\n') orelse notice.text.len],
                             );
                         }
-                        self.pane.transcript.apply(update);
-                        if (!self.pane.replaying) self.pane.view.noteOutput();
+                        pane.transcript.apply(update);
+                        if (!pane.replaying) pane.view.noteOutput();
                     },
                     // The replay that follows fills the transcript again.
                     .resync => {
                         self.clearTranscript();
                         self.clearJobs();
                     },
-                    .subscription_end => {
-                        self.gpa.free(update.subscription_end);
-                        self.clearTranscript();
-                        try self.subscribe();
-                    },
+                    // A pane on an agent that ended keeps what it shows.
+                    .subscription_end => |id| self.gpa.free(id),
                     .tool_call => |call| {
                         self.screen.last = null;
-                        self.pane.view.last = null;
+                        pane.view.last = null;
                         const id = call.id.ptr;
-                        self.pane.transcript.apply(update);
-                        if (!self.pane.prepending) {
-                            const items = self.pane.transcript.items.items;
+                        pane.transcript.apply(update);
+                        if (!pane.prepending) {
+                            const items = pane.transcript.items.items;
                             var at = items.len;
                             while (at > 0) {
                                 at -= 1;
                                 if (items[at] == .tool and items[at].tool.id.ptr == id) {
-                                    break self.pane.view.inserted(at);
+                                    break pane.view.inserted(at);
                                 }
                             }
                         }
-                        if (!self.pane.replaying) self.pane.view.noteOutput();
+                        if (!pane.replaying) pane.view.noteOutput();
                     },
                     .tool_progress => |prog| {
                         self.screen.last = null;
-                        self.pane.view.last = null;
+                        pane.view.last = null;
                         const updated_job = self.onToolProgress(prog);
-                        self.pane.transcript.apply(update);
-                        if (updated_job and !self.pane.replaying) try self.showChrome();
+                        pane.transcript.apply(update);
+                        if (updated_job and !pane.replaying) try self.showChrome();
                     },
-                    .reply_start => self.pane.transcript.apply(update),
+                    .reply_start => pane.transcript.apply(update),
                     .text_delta,
                     .thinking_delta,
                     .stream_discard,
@@ -1674,10 +1679,10 @@ pub const Tui = struct {
                     .compaction,
                     => {
                         self.screen.last = null;
-                        self.pane.view.last = null;
-                        self.pane.transcript.apply(update);
-                        if (!self.pane.replaying and tag != .stream_discard and tag != .tool_start) {
-                            self.pane.view.noteOutput();
+                        pane.view.last = null;
+                        pane.transcript.apply(update);
+                        if (!pane.replaying and tag != .stream_discard and tag != .tool_start) {
+                            pane.view.noteOutput();
                         }
                     },
                 }
@@ -1690,7 +1695,7 @@ pub const Tui = struct {
                     .job_remove,
                     .status,
                     .replay_end,
-                    => if (!self.pane.replaying) try self.animate(),
+                    => if (!pane.replaying) try self.animate(),
                     else => {},
                 }
                 switch (tag) {
@@ -1714,10 +1719,12 @@ pub const Tui = struct {
             },
             .core_ended => |output| {
                 self.cancelPendingKeys();
-                self.discardPrepend();
-                self.pane.replaying = false;
-                self.pane.replay_cursor = null;
-                self.pane.loading_replay_id = null;
+                for (self.panes.items) |pane| {
+                    pane.discardPrepend(self.gpa);
+                    pane.replaying = false;
+                    pane.replay_cursor = null;
+                    pane.loading_replay_id = null;
+                }
                 if (self.end_reason) |old| self.gpa.free(old);
                 self.end_reason = output;
                 self.outcome = if (self.core_answered) .core_ended else .core_failed;
@@ -1752,14 +1759,16 @@ pub const Tui = struct {
         };
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
-        if (self.pane.loading_replay_id == sent.id) self.pane.loading_replay_id = null;
+        for (self.panes.items) |pane| {
+            if (pane.loading_replay_id == sent.id) pane.loading_replay_id = null;
+        }
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
                 // A prompt that the core did not take goes back to the editor.
                 if (sent.prompt) |prompt| {
                     defer self.gpa.free(prompt);
-                    try self.restore(prompt);
+                    try self.pane.restore(prompt);
                 }
                 switch (err.code) {
                     .already_attached => return error.AlreadyAttached,
@@ -1794,7 +1803,7 @@ pub const Tui = struct {
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
                     try self.useSnapshot(attached);
-                    try self.subscribe();
+                    for (self.panes.items) |pane| try self.subscribe(pane);
                 },
                 .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
@@ -1874,29 +1883,29 @@ pub const Tui = struct {
 
     /// Clears transcript, usage, and queue state before a fresh attach or resync.
     fn clearTranscript(self: *Tui) void {
-        self.resetTranscript(.all);
+        for (self.panes.items) |pane| self.resetTranscript(pane, .all);
         if (self.usage) |old| {
             old.deinit(self.gpa);
             self.usage = null;
         }
     }
 
-    fn resetTranscript(self: *Tui, mode: enum { all, keep_notices }) void {
-        self.discardPrepend();
-        self.pane.replay_cursor = null;
-        self.pane.loading_replay_id = null;
+    fn resetTranscript(self: *Tui, pane: *Pane, mode: enum { all, keep_notices }) void {
+        pane.discardPrepend(self.gpa);
+        pane.replay_cursor = null;
+        pane.loading_replay_id = null;
         // The memo and the last frame point into the items.
         self.screen.last = null;
-        self.pane.view.last = null;
-        self.pane.view.memo.reset();
-        self.pane.view.unselect();
-        self.pane.view.unseen_below = false;
+        pane.view.last = null;
+        pane.view.memo.reset();
+        pane.view.unselect();
+        pane.view.unseen_below = false;
         switch (mode) {
-            .all => self.pane.transcript.clear(),
-            .keep_notices => self.pane.transcript.clearKeepNotices(),
+            .all => pane.transcript.clear(),
+            .keep_notices => pane.transcript.clearKeepNotices(),
         }
-        for (self.pane.queued.items) |prompt| self.gpa.free(prompt);
-        self.pane.queued.clearRetainingCapacity();
+        for (pane.queued.items) |prompt| self.gpa.free(prompt);
+        pane.queued.clearRetainingCapacity();
     }
 
     /// Shows the state of the session in an attach response, which it
@@ -1929,22 +1938,22 @@ pub const Tui = struct {
             for (shown[index + 1 ..]) |left| left.deinit(gpa);
             return err;
         };
-        _ = try self.showHints(.fresh);
+        for (self.panes.items) |pane| _ = try self.showHints(pane, .fresh);
         try self.showChrome();
     }
 
     /// Subscribes to live events and replays the latest page of the root agent's transcript.
-    fn subscribe(self: *Tui) !void {
-        const session = self.session orelse return;
-        self.pane.replay_cursor = null;
-        self.pane.loading_replay_id = null;
-        const sub: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, session.id) };
+    fn subscribe(self: *Tui, pane: *Pane) !void {
+        if (self.session == null) return;
+        pane.replay_cursor = null;
+        pane.loading_replay_id = null;
+        const sub: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, self.agentOf(pane)) };
         if (!self.request(sub, null)) {
             (protocol.Request{ .id = 0, .method = sub }).deinit(self.gpa);
             return;
         }
         const rep: protocol.Request.Method = .{ .replay = .{
-            .agent = try self.gpa.dupe(u8, session.id),
+            .agent = try self.gpa.dupe(u8, self.agentOf(pane)),
             .limit = replay_page_limit,
         } };
         if (!self.request(rep, null)) {
@@ -1952,37 +1961,34 @@ pub const Tui = struct {
         }
     }
 
-    fn discardPrepend(self: *Tui) void {
-        self.pane.discardPrepend(self.gpa);
+    fn beginPrepend(self: *Tui, pane: *Pane) void {
+        pane.discardPrepend(self.gpa);
+        pane.prepend_tail = pane.transcript.items;
+        pane.prepend_held = pane.transcript.held;
+        pane.transcript.items = .empty;
+        pane.transcript.held = .empty;
+        pane.transcript.running = false;
+        pane.transcript.open_kind = null;
+        pane.prepending = true;
     }
 
-    fn beginPrepend(self: *Tui) void {
-        self.discardPrepend();
-        self.pane.prepend_tail = self.pane.transcript.items;
-        self.pane.prepend_held = self.pane.transcript.held;
-        self.pane.transcript.items = .empty;
-        self.pane.transcript.held = .empty;
-        self.pane.transcript.running = false;
-        self.pane.transcript.open_kind = null;
-        self.pane.prepending = true;
-    }
-
-    fn finishPrepend(self: *Tui) !void {
-        self.pane.prepending = false;
-        self.pane.transcript.release();
-        const added = self.pane.transcript.items.items.len;
-        self.pane.transcript.items.ensureUnusedCapacity(self.gpa, self.pane.prepend_tail.items.len) catch |err| {
-            self.discardPrepend();
+    fn finishPrepend(self: *Tui, pane: *Pane) !void {
+        pane.prepending = false;
+        pane.transcript.release();
+        const added = pane.transcript.items.items.len;
+        pane.transcript.items.ensureUnusedCapacity(self.gpa, pane.prepend_tail.items.len) catch |err| {
+            pane.discardPrepend(self.gpa);
             return err;
         };
-        self.pane.transcript.items.appendSliceAssumeCapacity(self.pane.prepend_tail.items);
-        self.pane.prepend_tail.deinit(self.gpa);
-        self.pane.prepend_tail = .empty;
-        self.pane.transcript.held = self.pane.prepend_held;
-        self.pane.prepend_held = .empty;
-        self.pane.transcript.running = self.pane.status.run != null;
-        self.pane.transcript.generation +%= 1;
-        self.pane.view.prepended(added);
+        pane.transcript.items.appendSliceAssumeCapacity(pane.prepend_tail.items);
+        pane.prepend_tail.deinit(self.gpa);
+        pane.prepend_tail = .empty;
+        pane.transcript.held = pane.prepend_held;
+        pane.prepend_held = .empty;
+        pane.transcript.running = pane.status.run != null;
+        pane.transcript.generation +%= 1;
+        pane.view.prepended(added);
+        if (pane != self.pane) return;
         if (self.wheel) |*wheel| if (wheel.call) |*call| {
             call.* += added;
         };
@@ -1992,17 +1998,17 @@ pub const Tui = struct {
         const pane = self.pane;
         if (pane.replay_cursor == null or pane.loading_replay_id != null or pane.replaying or !self.attached) return;
         if (!pane.view.follow and pane.view.bars.scroll_view.scroll.top <= replay_preload_items) {
-            try self.loadEarlier();
+            try self.loadEarlier(pane);
         }
     }
 
-    fn loadEarlier(self: *Tui) !void {
-        const cursor = self.pane.replay_cursor orelse return;
-        if (self.pane.loading_replay_id != null or self.pane.replaying or !self.attached) return;
-        const session = self.session orelse return;
+    fn loadEarlier(self: *Tui, pane: *Pane) !void {
+        const cursor = pane.replay_cursor orelse return;
+        if (pane.loading_replay_id != null or pane.replaying or !self.attached) return;
+        if (self.session == null) return;
         const id = self.next_id;
         const rep: protocol.Request.Method = .{ .replay = .{
-            .agent = try self.gpa.dupe(u8, session.id),
+            .agent = try self.gpa.dupe(u8, self.agentOf(pane)),
             .limit = replay_page_limit,
             .before = cursor,
         } };
@@ -2010,7 +2016,7 @@ pub const Tui = struct {
             (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
             return;
         }
-        self.pane.loading_replay_id = id;
+        pane.loading_replay_id = id;
     }
 
     fn resetConnection(self: *Tui) void {
@@ -2038,7 +2044,7 @@ pub const Tui = struct {
         for (self.pane.queued.items) |prompt| self.gpa.free(prompt);
         self.pane.queued.clearRetainingCapacity();
         try self.takePending(&waiting);
-        try self.restore(waiting.items);
+        try self.pane.restore(waiting.items);
 
         const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
         const text = if (shown.len == 0)
@@ -2085,7 +2091,7 @@ pub const Tui = struct {
                     .response => |response| if (response.id == id) return,
                     // An interrupt just before the detach returned these, and the core forgot them.
                     // ziglint-ignore: Z026
-                    .prompts_returned => |returned| self.restore(returned.text) catch {},
+                    .prompts_returned => |returned| self.pane.restore(returned.text) catch {},
                     else => {},
                 }
             },
@@ -2114,6 +2120,37 @@ pub const Tui = struct {
     /// later request could reach the next core.
     fn canRequest(self: *const Tui) bool {
         return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
+    }
+
+    /// Opens a pane on the agent with id `agent` and gives it the focus.
+    pub fn openPane(self: *Tui, agent: []const u8) !void {
+        const pane = try Pane.create(self.gpa, self.io, &self.languages);
+        errdefer pane.destroy(self.gpa);
+        pane.agent = try self.gpa.dupe(u8, agent);
+        pane.view.setLook(self.pane.view.look);
+        pane.activity.timing = .{ .delay_ms = self.pane.activity.timing.delay_ms };
+        pane.hints_timing = .{ .delay_ms = self.pane.hints_timing.delay_ms };
+        try self.panes.append(self.gpa, pane);
+        self.focusPane(pane);
+        try self.subscribe(pane);
+    }
+
+    /// Gives the focus to `pane`.
+    pub fn focusPane(self: *Tui, pane: *Pane) void {
+        self.pane = pane;
+    }
+
+    /// The pane on the agent with id `agent`, if one is open.
+    fn paneOf(self: *const Tui, agent: []const u8) ?*Pane {
+        for (self.panes.items) |pane| {
+            if (std.mem.eql(u8, self.agentOf(pane), agent)) return pane;
+        }
+        return null;
+    }
+
+    /// The id of the agent that `pane` shows. The first pane shows the root.
+    fn agentOf(self: *const Tui, pane: *const Pane) []const u8 {
+        return if (pane.agent.len > 0) pane.agent else self.rootId();
     }
 
     /// The id of the session's root agent, or an empty id before the core
@@ -2165,7 +2202,7 @@ pub const Tui = struct {
         const sent = send: {
             const prompt = try self.pane.editor.expand();
             errdefer self.gpa.free(prompt);
-            const agent = try self.gpa.dupe(u8, self.rootId());
+            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
             errdefer self.gpa.free(agent);
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
@@ -2595,12 +2632,12 @@ pub const Tui = struct {
         self.options_arena = next_arena;
         arena_committed = true;
         try self.applyBindings(self.options.keys, true);
-        _ = try self.showHints(.fresh);
+        for (self.panes.items) |pane| _ = try self.showHints(pane, .fresh);
         try self.showChrome();
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
-        return self.note(.err, text);
+        return self.note(self.pane, .err, text);
     }
 
     fn notifyFmt(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
@@ -2609,27 +2646,10 @@ pub const Tui = struct {
         try self.notify(msg);
     }
 
-    fn note(self: *Tui, kind: protocol.Notice.Kind, text: []const u8) !void {
+    fn note(self: *Tui, pane: *Pane, kind: protocol.Notice.Kind, text: []const u8) !void {
         const notice = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(notice);
-        try self.pane.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
-    }
-
-    /// Prepends returned prompt text to the editor separated by blank lines,
-    /// skipping whitespace-only entries.
-    fn restore(self: *Tui, text: []const u8) !void {
-        if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) {
-            return;
-        }
-        if (std.mem.trim(u8, self.pane.editor.slice(), &std.ascii.whitespace).len == 0) {
-            self.pane.editor.clear();
-        } else {
-            self.pane.editor.cursor = 0;
-            try self.pane.editor.insert("\n\n");
-            self.pane.editor.cursor = 0;
-        }
-        try self.pane.editor.insert(text);
-        self.pane.editor.cursor = self.pane.editor.text.items.len;
+        try pane.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
     }
 
     /// Hands a mouse event to the widgets under the pointer as vxfw does:
@@ -2800,13 +2820,13 @@ pub const Tui = struct {
         const arena = arena_state.allocator();
         const parsed = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
             .ignore_unknown_fields = true,
-        }) catch return self.note(.err, "enter_mode takes { name, once? }");
-        const mode_name = parsed.name orelse return self.note(.err, "enter_mode takes { name, once? }");
+        }) catch return self.note(self.pane, .err, "enter_mode takes { name, once? }");
+        const mode_name = parsed.name orelse return self.note(self.pane, .err, "enter_mode takes { name, once? }");
         const found = findModeIn(self.options.modes, mode_name) orelse {
-            return self.note(.err, try arena.print("the TUI has no mode {s}", .{mode_name}));
+            return self.note(self.pane, .err, try arena.print("the TUI has no mode {s}", .{mode_name}));
         };
         if (self.mode_depth >= max_mode_depth) {
-            return self.note(.err, "too many active modes");
+            return self.note(self.pane, .err, "too many active modes");
         }
         if (std.mem.eql(u8, found.name, "jobs")) {
             if (self.jobs.items.len == 0) {
@@ -2930,13 +2950,13 @@ pub const Tui = struct {
         }
     }
 
-    fn syncTranscriptJobs(self: *Tui) void {
+    fn syncTranscriptJobs(self: *Tui, pane: *Pane) void {
         self.jobs.lockPointers();
         defer self.jobs.unlockPointers();
         for (self.jobs.items) |job| {
-            self.pane.transcript.startJob(job.call, job.status, job.code, job.result);
+            pane.transcript.startJob(job.call, job.status, job.code, job.result);
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
-                self.pane.transcript.setJobProgress(job.call, job.progress, job.display);
+                pane.transcript.setJobProgress(job.call, job.progress, job.display);
             }
         }
     }
@@ -3728,7 +3748,7 @@ pub const Tui = struct {
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
         const sent = send: {
             if (!self.canRequest()) break :send false;
-            const agent = try self.gpa.dupe(u8, self.rootId());
+            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
             errdefer self.gpa.free(agent);
             const owned_name = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned_name);
@@ -3967,10 +3987,10 @@ pub const Tui = struct {
         try self.setModel(choices[(at + 1) % choices.len].name);
     }
 
-    /// Selects the model named `name` for the session's agent.
+    /// Selects the model named `name` for the focused pane's agent.
     fn setModel(self: *Tui, name: []const u8) !void {
-        const session = self.session orelse return;
-        const agent = try self.gpa.dupe(u8, session.id);
+        if (self.session == null) return;
+        const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
         const model = self.gpa.dupe(u8, name) catch |err| {
             self.gpa.free(agent);
             return err;
@@ -3981,10 +4001,10 @@ pub const Tui = struct {
         try self.notify(busy);
     }
 
-    /// Selects `level` for the session's agent.
+    /// Selects `level` for the focused pane's agent.
     fn setThinking(self: *Tui, level: protocol.Level) !void {
-        const session = self.session orelse return;
-        const agent = try self.gpa.dupe(u8, session.id);
+        if (self.session == null) return;
+        const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
         if (self.canRequest() and self.request(.{ .set_thinking = .{ .agent = agent, .level = level } }, null)) return;
         self.gpa.free(agent);
         try self.notify(busy);
@@ -4010,16 +4030,16 @@ pub const Tui = struct {
         const arena = arena_state.allocator();
         const view = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
             .ignore_unknown_fields = true,
-        }) catch return self.note(.err, "set_view takes { thinking?, tools? }");
+        }) catch return self.note(self.pane, .err, "set_view takes { thinking?, tools? }");
         if (view.thinking) |name| {
             if (std.meta.stringToEnum(transcripts.ThinkingDisplay, name)) |thinking| {
                 self.pane.transcript.setThinking(thinking);
-            } else try self.note(.err, try arena.print("unknown thinking display \"{s}\"", .{name}));
+            } else try self.note(self.pane, .err, try arena.print("unknown thinking display \"{s}\"", .{name}));
         }
         if (view.tools) |name| {
             if (std.meta.stringToEnum(transcripts.ToolsDisplay, name)) |tools| {
                 self.pane.transcript.setTools(tools);
-            } else try self.note(.err, try arena.print("unknown tools display \"{s}\"", .{name}));
+            } else try self.note(self.pane, .err, try arena.print("unknown tools display \"{s}\"", .{name}));
         }
     }
 
@@ -4030,20 +4050,20 @@ pub const Tui = struct {
         const arena = arena_state.allocator();
         const parsed = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
             .ignore_unknown_fields = true,
-        }) catch return self.note(.err, "open_editor takes { path? }");
+        }) catch return self.note(self.pane, .err, "open_editor takes { path? }");
 
         const editor_cmd = self.editorCommand() orelse
-            return self.note(.err, "Set VISUAL or EDITOR to open an external editor");
+            return self.note(self.pane, .err, "Set VISUAL or EDITOR to open an external editor");
 
         if (parsed.path) |raw| {
-            if (raw.len == 0) return self.note(.err, "open_editor: path must not be empty");
+            if (raw.len == 0) return self.note(self.pane, .err, "open_editor: path must not be empty");
             const target = try self.resolveEditorPath(arena, raw);
             _ = try self.runExternalEditor(arena, editor_cmd, target);
             return;
         }
 
         const temp_path = self.writePromptTempFile(arena) catch |err| {
-            return self.note(.err, try arena.print("Could not create temporary file: {t}", .{err}));
+            return self.note(self.pane, .err, try arena.print("Could not create temporary file: {t}", .{err}));
         };
         // ziglint-ignore: Z026
         defer std.Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
@@ -4057,7 +4077,7 @@ pub const Tui = struct {
             arena,
             .limited(max_editor_bytes),
         ) catch |err| {
-            return self.note(.err, try arena.print("Could not read edited prompt: {t}", .{err}));
+            return self.note(self.pane, .err, try arena.print("Could not read edited prompt: {t}", .{err}));
         };
         try self.replacePrompt(arena, edited);
     }
@@ -4158,21 +4178,21 @@ pub const Tui = struct {
         if (use_tty) try self.resumeTerminal();
 
         const term = outcome catch |err| {
-            try self.note(.err, try arena.print("Could not run editor: {t}", .{err}));
+            try self.note(self.pane, .err, try arena.print("Could not run editor: {t}", .{err}));
             return false;
         };
         switch (term) {
             .exited => |code| {
                 if (code == 0) return true;
-                try self.note(.warning, try arena.print("Editor exited with status {d}", .{code}));
+                try self.note(self.pane, .warning, try arena.print("Editor exited with status {d}", .{code}));
                 return false;
             },
             .signal => |sig| {
-                try self.note(.warning, try arena.print("Editor ended by signal {t}", .{sig}));
+                try self.note(self.pane, .warning, try arena.print("Editor ended by signal {t}", .{sig}));
                 return false;
             },
             else => {
-                try self.note(.warning, "Editor did not exit cleanly");
+                try self.note(self.pane, .warning, "Editor did not exit cleanly");
                 return false;
             },
         }
@@ -4291,7 +4311,8 @@ pub const Tui = struct {
                 if (self.pane.view.selection == null) return .passed;
                 const how = copyOf(self.gpa, args) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try self.note(.err, "tui.copy_to_prompt takes { as = \"source\" } or { as = \"rendered\" }");
+                    const usage = "tui.copy_to_prompt takes { as = \"source\" } or { as = \"rendered\" }";
+                    try self.note(self.pane, .err, usage);
                     return .handled;
                 };
                 const text = try self.pane.view.selectedText(how) orelse return .passed;
@@ -4902,6 +4923,15 @@ const Harness = struct {
         try testing.expect(try self.tui.handle(.{ .core = .{ .message = message } }));
     }
 
+    /// Applies `message` as part of the subscription to `agent`.
+    fn applyFor(self: *Harness, agent: []const u8, message: protocol.Message) !void {
+        const owned_agent = dupe(agent) catch |err| {
+            message.deinit(testing.allocator);
+            return err;
+        };
+        try testing.expect(try self.tui.handle(.{ .core = .{ .agent = owned_agent, .message = message } }));
+    }
+
     fn setKeys(self: *Harness, list: []const tui_options.KeyBinding) !void {
         const json = try std.json.Stringify.valueAlloc(testing.allocator, .{ .keys = list }, .{});
         defer testing.allocator.free(json);
@@ -5056,6 +5086,81 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"a\n\nb"});
     try testing.expect(!lastMethod(&harness).submit.interrupt);
+}
+
+test "the end of a child's subscription keeps every pane's transcript" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+
+    try tui.openPane("s/1");
+    const child = tui.pane;
+    try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
+    try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("to the child"), .time = 0 } });
+    tui.focusPane(root);
+    const sent = harness.sent.requests.items.len;
+
+    try harness.apply(.{ .subscription_end = try dupe("s/1") });
+    try testing.expectEqual(1, root.transcript.items.items.len);
+    try testing.expectEqual(1, child.transcript.items.items.len);
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+}
+
+test "messages for two agents go to their own panes" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+
+    try tui.openPane("s/1");
+    const child = tui.pane;
+    try testing.expect(child != root);
+    const requests = harness.sent.requests.items;
+    try testing.expectEqualStrings("s/1", requests[requests.len - 2].method.subscribe);
+    try testing.expectEqualStrings("s/1", requests[requests.len - 1].method.replay.agent);
+
+    try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
+    try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("to the child"), .time = 0 } });
+    try testing.expectEqualStrings("to the root", root.transcript.items.items[0].user.text);
+    try testing.expectEqual(@as(usize, 1), root.transcript.items.items.len);
+    try testing.expectEqualStrings("to the child", child.transcript.items.items[0].user.text);
+    try testing.expectEqual(@as(usize, 1), child.transcript.items.items.len);
+}
+
+test "a prompt from a child agent's pane is submitted to that agent" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+
+    try tui.openPane("s/1");
+    try tui.pane.editor.insert("hi");
+    try harness.key(vaxis.Key.enter);
+    try harness.expectSubmitted(&.{"hi"});
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).submit.agent);
+}
+
+test "a draft stays in its pane when the focus moves" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+
+    try tui.openPane("s/1");
+    const child = tui.pane;
+    try child.editor.insert("draft");
+    tui.focusPane(root);
+    try testing.expectEqualStrings("", tui.pane.editor.slice());
+    tui.focusPane(child);
+    try testing.expectEqualStrings("draft", tui.pane.editor.slice());
 }
 
 test "alt+enter submits with interrupt when editor has text, and triggers send_now when empty" {
@@ -6885,9 +6990,9 @@ test "returned prompts replace a draft that is only whitespace" {
     const tui = harness.tui;
 
     try tui.pane.editor.insert(" \n");
-    try tui.restore("a");
+    try tui.pane.restore("a");
     try testing.expectEqualStrings("a", tui.pane.editor.slice());
-    try tui.restore("");
+    try tui.pane.restore("");
     try testing.expectEqualStrings("a", tui.pane.editor.slice());
 }
 
