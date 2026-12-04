@@ -65,6 +65,13 @@ agent: ?*const agents.Definition = null,
 /// The model and level of the next request. Guarded by the core's
 /// `status_lock`.
 selection: Core.Selection,
+/// The actions that the agent can run now: core and tool actions first,
+/// then extension actions. Guarded by the core's `status_lock`, owned by
+/// `core.gpa`.
+available: []actions.Available = &.{},
+/// How many of `available` are core and tool actions. Guarded by the
+/// core's `status_lock`.
+core_actions: usize = 0,
 /// Ends the session's run.
 abort: Latch = .{},
 /// The actions that the loop passes to the running call.
@@ -264,6 +271,7 @@ pub fn destroy(self: *Session) void {
 pub fn deinit(self: *Session) void {
     const gpa = self.core.gpa;
     Journal.deinitHistory(gpa, &self.history);
+    actions.freeList(gpa, self.available);
     self.problem.deinit(gpa);
     self.seen.deinit();
     gpa.free(self.title);
@@ -1686,7 +1694,7 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     if (self.hides(stream, call.id)) return;
     const core = self.core;
     const gpa = core.gpa;
-    const tool = if (self.isRoot()) core.registry.find(call.name) else null;
+    const tool = core.registry.find(call.name);
     const declared: []const tools.Action = if (tool) |found| found.actions else &.{};
     const offered = try gpa.alloc(tools.Action, declared.len);
     var done: usize = 0;
@@ -1863,13 +1871,11 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
             unreachable;
     }
     self.context_tokens = after;
-    if (self.isRoot()) {
-        self.send(.{ .compaction = .{
-            .tokens_before = before,
-            .tokens_after = after,
-            .elapsed_ms = summarized.elapsed_ms,
-        } });
-    }
+    self.send(.{ .compaction = .{
+        .tokens_before = before,
+        .tokens_after = after,
+        .elapsed_ms = summarized.elapsed_ms,
+    } });
 }
 
 fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {

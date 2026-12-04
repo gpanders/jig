@@ -1272,9 +1272,11 @@ pub fn main(core: *Core, root: *Session) void {
                 for (self.tree.all()) |agent| self.showActivity(agent);
             },
             .inspect => |seen| self.inspect(seen),
-            .trigger => |name| {
-                defer core.gpa.free(name);
-                _ = self.runNamedAction(self.rootAgent(), .core, name, "");
+            .trigger => |asked| {
+                defer core.gpa.free(asked.agent);
+                defer core.gpa.free(asked.name);
+                const target = self.agentWith(asked.agent) orelse continue;
+                _ = self.runNamedAction(target, .core, asked.name, "");
             },
             .ui_action => |req| {
                 defer core.gpa.free(req.ui);
@@ -1282,11 +1284,12 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(req.args);
                 self.dispatchUiAction(req.target_serial, req.ui, req.name, req.args);
             },
-            .compact => |instructions| {
-                defer core.gpa.free(instructions);
-                const target = self.rootAgent();
+            .compact => |asked| {
+                defer core.gpa.free(asked.agent);
+                defer core.gpa.free(asked.instructions);
+                const target = self.agentWith(asked.agent) orelse continue;
                 if (target.isActive() or target.session == null or self.stopping or self.selection().isNone()) continue;
-                _ = self.startCompactWith(target, instructions);
+                _ = self.startCompactWith(target, asked.instructions);
             },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
             .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {
@@ -1778,16 +1781,18 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
         actions.sameList(custom_avail, published[builtin.len..])) return;
 
     const copy = actions.copyConcat(core.gpa, builtin, custom_avail) catch return;
-    if (agent.parent == null) {
+    {
         const shared = actions.copyList(core.gpa, copy) catch {
             actions.freeList(core.gpa, copy);
             return;
         };
         core.status_lock.lockUncancelable(core.io);
         defer core.status_lock.unlock(core.io);
-        actions.freeList(core.gpa, core.available);
-        core.available = shared;
-        core.core_actions = builtin.len;
+        if (core.sessionWith(agent.id)) |session| {
+            actions.freeList(core.gpa, session.available);
+            session.available = shared;
+            session.core_actions = builtin.len;
+        } else actions.freeList(core.gpa, shared);
     }
     actions.freeList(core.gpa, agent.published);
     agent.published = copy;
@@ -3045,6 +3050,7 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
 
 /// The agent with the id `id`.
 fn agentWith(self: *Loop, id: []const u8) ?*Node {
+    if (id.len == 0) return self.rootAgent();
     const bare = Session.bareId(id);
     for (self.tree.all()) |agent| {
         if (std.mem.eql(u8, agent.id, bare)) return agent;
@@ -3564,9 +3570,9 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     agent.stop_reason = null;
     defer if (reason) |text| self.core.gpa.free(text);
     if (oom) {
-        self.sendNotice(.err, "out of memory");
+        self.sendNoticeTo(agent, .err, "out of memory");
     } else if (aborted and !steered) {
-        self.sendNotice(.warning, reason orelse "interrupted");
+        self.sendNoticeTo(agent, .warning, reason orelse "interrupted");
     }
     agent.session.?.release();
     agent.streaming.clear(self.core.gpa);
@@ -3971,8 +3977,13 @@ fn workPromptEnded(core: *Core, reply: Reply, parent: *Node, number: u32, prompt
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
+    self.sendNoticeTo(self.rootAgent(), kind, text);
+}
+
+/// Tells the subscribers of `agent`.
+fn sendNoticeTo(self: *Loop, agent: *const Node, kind: Notice.Kind, text: []const u8) void {
     const copy = self.core.gpa.dupe(u8, text) catch return;
-    self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    self.sendTo(agent, .{ .notice = .{ .kind = kind, .text = copy } });
 }
 
 const testing = std.testing;

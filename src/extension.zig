@@ -326,8 +326,12 @@ pub const Host = struct {
             at: ?u32,
             context: bool,
         ) HistoryError!?[]const Journal.Snapshot = null,
-        list_actions: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint = null,
-        trigger_action: ?*const fn (ctx: *anyopaque, name: []const u8) bool = null,
+        list_actions: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+        ) Allocator.Error![]const ui_status.Hint = null,
+        trigger_action: ?*const fn (ctx: *anyopaque, agent: []const u8, name: []const u8) bool = null,
         run_ui_action: ?*const fn (
             ctx: *anyopaque,
             peer: ?u32,
@@ -444,12 +448,12 @@ pub const Host = struct {
             return coreOf(ctx).readHistory(arena, agent, at, context);
         }
 
-        fn listActions(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint {
-            return coreOf(ctx).actionList(arena);
+        fn listActions(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const ui_status.Hint {
+            return coreOf(ctx).actionList(arena, agent);
         }
 
-        fn runTriggerAction(ctx: *anyopaque, name: []const u8) bool {
-            return coreOf(ctx).trigger(name);
+        fn runTriggerAction(ctx: *anyopaque, agent: []const u8, name: []const u8) bool {
+            return coreOf(ctx).trigger(agent, name);
         }
 
         fn runUiAction(
@@ -4378,7 +4382,7 @@ fn pushHint(state: State, hint: ui_status.Hint) void {
 /// `trigger`.
 fn pushActions(state: State, host: *Host) void {
     const arena = host.jobArena();
-    const hints = if (host.core.list_actions) |list| list(host.core.ctx, arena) catch outOfMemory(state) else &.{};
+    const hints = if (host.core.list_actions) |list| list(host.core.ctx, arena, "") catch outOfMemory(state) else &.{};
     c.lua_createtable(state, 0, @intCast(hints.len));
     for (hints) |hint| {
         const top = c.lua_gettop(state);
@@ -4409,7 +4413,7 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const name = lua.string(state, c.lua_upvalueindex(2)).?;
-    const ran = if (host.core.trigger_action) |trigger| trigger(host.core.ctx, name) else false;
+    const ran = if (host.core.trigger_action) |trigger| trigger(host.core.ctx, "", name) else false;
     c.lua_pushboolean(state, @intFromBool(ran));
     return 1;
 }
@@ -9407,12 +9411,14 @@ const FakeActor = struct {
         return .{ .ctx = self, .list_actions = list, .trigger_action = trigger };
     }
 
-    fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint {
+    fn list(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const ui_status.Hint {
+        _ = agent;
         const self: *FakeActor = @ptrCast(@alignCast(ctx));
         return arena.dupe(ui_status.Hint, self.hints);
     }
 
-    fn trigger(ctx: *anyopaque, name: []const u8) bool {
+    fn trigger(ctx: *anyopaque, agent: []const u8, name: []const u8) bool {
+        _ = agent;
         const self: *FakeActor = @ptrCast(@alignCast(ctx));
         for (self.hints) |hint| {
             if (!std.mem.eql(u8, hint.name, name)) continue;

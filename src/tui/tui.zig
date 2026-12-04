@@ -5227,7 +5227,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     var saw_compact = false;
     var saw_bg = false;
     for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
-        if (std.mem.eql(u8, item.label, "Compact session")) saw_compact = true;
+        if (std.mem.eql(u8, item.label, "Compact")) saw_compact = true;
         if (std.mem.eql(u8, item.label, "Run in background")) saw_bg = true;
     }
     try testing.expect(saw_compact);
@@ -5239,7 +5239,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqualStrings("", custom_req.args.text);
     try harness.respond(.ok);
 
-    // Compact session with empty instructions sends compact with empty args.
+    // Compact with empty instructions sends compact with empty args.
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "compact");
     try harness.key(vaxis.Key.enter);
@@ -5250,7 +5250,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqualStrings("", compact_empty.args.text);
     try harness.respond(.ok);
 
-    // Compact session with custom instructions JSON-encodes them.
+    // Compact with custom instructions JSON-encodes them.
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "compact");
     try harness.key(vaxis.Key.enter);

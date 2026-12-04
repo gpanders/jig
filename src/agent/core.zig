@@ -125,12 +125,6 @@ pub const Core = struct {
     serials: std.atomic.Value(u32) = .init(0),
     /// Guards the models and the fields that name it.
     status_lock: std.Io.Mutex = .init,
-    /// The actions that can run now (contextual core/tool actions first, then extension actions).
-    /// Guarded by `status_lock`.
-    available: []actions.Available = &.{},
-    /// Number of contextual core/tool actions at the front of `available`.
-    /// Guarded by `status_lock`.
-    core_actions: usize = 0,
     /// Snapshot of currently attached UIs and their declared actions.
     /// Guarded by `status_lock`.
     attached_uis: []const AttachedUi = &.{},
@@ -254,8 +248,9 @@ pub const Core = struct {
         /// A new list of models.
         models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
         catalog: CatalogState,
-        /// `trigger` asks for an action by name. The loop owns the name.
-        trigger: []const u8,
+        /// `trigger` asks for an action of an agent by name. The loop owns
+        /// both strings.
+        trigger: struct { agent: []const u8, name: []const u8 },
         /// `runUiAction` asks matching attached UI(s) to run a UI action.
         /// The loop owns the strings.
         ui_action: struct {
@@ -264,9 +259,9 @@ pub const Core = struct {
             name: []const u8,
             args: []const u8,
         },
-        /// `compactAgent` asks to compact the root with optional `instructions`.
-        /// The loop owns the string.
-        compact: []const u8,
+        /// `compactAgent` asks to compact an agent with optional
+        /// `instructions`. The loop owns both strings.
+        compact: struct { agent: []const u8, instructions: []const u8 },
         /// The loop owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
@@ -1268,7 +1263,10 @@ pub const Core = struct {
         return .{ .session = session, .place = place };
     }
 
+    /// The session of the agent `agent`. An empty id and `<session id>/0`
+    /// name the root.
     pub fn sessionWith(self: *Core, agent: []const u8) ?*Session {
+        if (agent.len == 0) return &self.root;
         const id = Session.bareId(agent);
         for (self.sessions.items) |session| {
             if (std.mem.eql(u8, session.agentId(), id)) return session;
@@ -1526,13 +1524,19 @@ pub const Core = struct {
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .job_output => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
-            .trigger => |text| self.gpa.free(text),
+            .trigger => |asked| {
+                self.gpa.free(asked.agent);
+                self.gpa.free(asked.name);
+            },
             .ui_action => |req| {
                 self.gpa.free(req.ui);
                 self.gpa.free(req.name);
                 self.gpa.free(req.args);
             },
-            .compact => |instructions| self.gpa.free(instructions),
+            .compact => |asked| {
+                self.gpa.free(asked.agent);
+                self.gpa.free(asked.instructions);
+            },
             .activity => |set| {
                 self.gpa.free(set.agent);
                 self.gpa.free(set.text);
@@ -1563,7 +1567,6 @@ pub const Core = struct {
         };
         if (self.caller) |caller| if (caller.set_changed) |set| set(caller.ctx, null);
         if (self.vars) |vars| vars.changed = null;
-        actions.freeList(self.gpa, self.available);
         owned_mem.deinit(self.gpa, self.attached_uis);
         self.root.deinit();
         self.gpa.free(self.id);
@@ -1595,52 +1598,72 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .published) catch unreachable;
     }
 
-    /// Returns all available actions (including extension actions) with bound
-    /// keys, allocated in `arena`. Thread-safe.
-    pub fn actionList(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
-        return self.actionHints(arena, true);
+    /// Returns the actions that `agent` can run now, including extension
+    /// actions, allocated in `arena`. Empty for an agent that does not run.
+    /// Thread-safe.
+    pub fn actionList(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+    ) std.mem.Allocator.Error![]const ui_status.Hint {
+        return self.actionHints(arena, agent, true);
     }
 
-    /// Returns available core and tool actions with bound keys, excluding
+    /// Returns the core and tool actions that `agent` can run now, excluding
     /// extension actions. Allocated in `arena`. Thread-safe.
-    pub fn statusActions(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
-        return self.actionHints(arena, false);
+    pub fn statusActions(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+    ) std.mem.Allocator.Error![]const ui_status.Hint {
+        return self.actionHints(arena, agent, false);
     }
 
     fn actionHints(
         self: *Core,
         arena: std.mem.Allocator,
+        agent: []const u8,
         include_custom: bool,
     ) std.mem.Allocator.Error![]const ui_status.Hint {
-        const hints = hints: {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            const slice = if (include_custom) self.available else self.available[0..self.core_actions];
-            const hints = try arena.alloc(ui_status.Hint, slice.len);
-            for (slice, hints) |action, *hint| {
-                hint.* = .{
-                    .name = try arena.dupe(u8, action.name),
-                    .label = try arena.dupe(u8, action.label),
-                    .description = try arena.dupe(u8, action.description),
-                };
-            }
-            break :hints hints;
-        };
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return &.{};
+        const slice = if (include_custom) session.available else session.available[0..session.core_actions];
+        const hints = try arena.alloc(ui_status.Hint, slice.len);
+        for (slice, hints) |action, *hint| {
+            hint.* = .{
+                .name = try arena.dupe(u8, action.name),
+                .label = try arena.dupe(u8, action.label),
+                .description = try arena.dupe(u8, action.description),
+            };
+        }
         return hints;
     }
 
-    /// Runs the action `name` of the core soon, from any task. Returns false
-    /// when it cannot run now.
-    pub fn trigger(self: *Core, name: []const u8) bool {
-        {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            for (self.available) |action| {
-                if (std.mem.eql(u8, action.name, name)) break;
-            } else return false;
+    /// Whether `agent` can run the action `name` now. Takes `status_lock`.
+    fn canRun(self: *Core, agent: []const u8, name: []const u8) bool {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return false;
+        for (session.available) |action| {
+            if (std.mem.eql(u8, action.name, name)) return true;
         }
-        const copy = self.gpa.dupe(u8, name) catch return false;
-        self.events.putUncancelable(self.io, .{ .trigger = copy }) catch unreachable;
+        return false;
+    }
+
+    /// Runs the action `name` of `agent` soon, from any task. Returns false
+    /// when it cannot run now.
+    pub fn trigger(self: *Core, agent: []const u8, name: []const u8) bool {
+        if (!self.canRun(agent, name)) return false;
+        const owned_agent = self.gpa.dupe(u8, agent) catch return false;
+        const owned_name = self.gpa.dupe(u8, name) catch {
+            self.gpa.free(owned_agent);
+            return false;
+        };
+        self.events.putUncancelable(self.io, .{ .trigger = .{
+            .agent = owned_agent,
+            .name = owned_name,
+        } }) catch unreachable;
         return true;
     }
 
@@ -1696,21 +1719,21 @@ pub const Core = struct {
         return true;
     }
 
-    /// Schedules a compaction of the root of `agent`'s tree with optional
-    /// `instructions`. Returns false when the core is not running, `agent` is
-    /// unknown, or compaction cannot run right now (busy or no usable model).
+    /// Schedules a compaction of `agent` with optional `instructions`.
+    /// Returns false when the core is not running, `agent` is unknown, or
+    /// compaction cannot run right now (busy or no usable model).
     pub fn compactAgent(self: *Core, agent: []const u8, instructions: []const u8) bool {
         if (!self.loop_running.load(.acquire)) return false;
-        {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            if (self.sessionWith(agent) == null) return false;
-            for (self.available) |action| {
-                if (std.mem.eql(u8, action.name, actions.compact.name)) break;
-            } else return false;
-        }
-        const owned_instructions = self.gpa.dupe(u8, instructions) catch return false;
-        self.events.putUncancelable(self.io, .{ .compact = owned_instructions }) catch unreachable;
+        if (!self.canRun(agent, actions.compact.name)) return false;
+        const owned_agent = self.gpa.dupe(u8, agent) catch return false;
+        const owned_instructions = self.gpa.dupe(u8, instructions) catch {
+            self.gpa.free(owned_agent);
+            return false;
+        };
+        self.events.putUncancelable(self.io, .{ .compact = .{
+            .agent = owned_agent,
+            .instructions = owned_instructions,
+        } }) catch unreachable;
         return true;
     }
 
@@ -2727,7 +2750,7 @@ test "a UI receives a run's activity, and a UI that subscribes later receives it
 
     try harness.submit("go");
     try expectActivity(&harness.log, "Working");
-    try testing.expect(harness.core.trigger("interrupt"));
+    try testing.expect(harness.core.trigger("", "interrupt"));
     try expectActivity(&harness.log, null);
 
     try harness.send(.detach);
@@ -6305,7 +6328,7 @@ fn expectActions(harness: *Harness, names: []const []const u8) !void {
     defer arena_state.deinit();
     for (0..2000) |_| {
         _ = arena_state.reset(.retain_capacity);
-        const list = try harness.core.actionList(arena_state.allocator());
+        const list = try harness.core.actionList(arena_state.allocator(), "");
         if (list.len == names.len) {
             for (list, names) |hint, name| {
                 if (!std.mem.eql(u8, hint.name, name)) break;
@@ -6351,27 +6374,76 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
 
     try expectActions(&harness, &.{"compact"});
     try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("waiter.stop", "")));
-    try testing.expect(!harness.core.trigger("waiter.stop"));
+    try testing.expect(!harness.core.trigger("", "waiter.stop"));
 
     try harness.submit("go");
     try harness.log.waitFor(.tool_start, 1);
     try expectActions(&harness, &.{ "waiter.stop", "waiter.background", "interrupt" });
-    const list = try harness.core.actionList(arena);
+    const list = try harness.core.actionList(arena, "");
     try testing.expectEqualStrings("waiter.stop", list[0].name);
     try testing.expectEqualStrings("run in background", list[1].label);
     try testing.expectEqualStrings("interrupt", list[2].name);
 
     // An action of a UI and a name the call lacks are no actions of the core.
     try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui.quit", "")));
-    try testing.expect(!harness.core.trigger("waiter.fly"));
+    try testing.expect(!harness.core.trigger("", "waiter.fly"));
 
-    try testing.expect(harness.core.trigger("waiter.background"));
+    try testing.expect(harness.core.trigger("", "waiter.background"));
     try harness.log.waitFor(.tool_start, 2);
     try testing.expectEqual(.ok, try harness.roundTrip(try runAction("waiter.stop", "")));
     try harness.log.waitForRunEnds(1);
     try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
     try testing.expectEqualStrings("got stop", harness.request(2).messages[4].tool_result.text);
     try expectActions(&harness, &.{"compact"});
+}
+
+test "a child agent lists and triggers the actions of its running call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "waiter",
+        .description = "Waits.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = waitForAction,
+        .actions = &.{.{ .name = "stop", .label = "stop" }},
+    });
+    try builder.register(kinds.tool());
+    var default = agents.default;
+    default.prompt = "sub system";
+    kinds.definitions = try arena.dupe(agents.Definition, &.{default});
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"worker\",\"prompt\":\"wait\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("w", "waiter", "{}")}, .finish = .tool_calls, .prompt = "wait" },
+        .{ .text = &.{"stopped"}, .prompt = "wait" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    for (0..5_000) |_| {
+        const list = try harness.core.actionList(arena, "s/1");
+        if (list.len > 0 and std.mem.eql(u8, list[0].name, "waiter.stop")) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    for (try harness.core.actionList(arena, "")) |hint| {
+        try testing.expect(!std.mem.eql(u8, hint.name, "waiter.stop"));
+    }
+    try testing.expect(harness.core.trigger("s/1", "waiter.stop"));
+    try harness.script.waitForCount(5);
+    try testing.expectEqualStrings("got stop", harness.script.answered(4).?.messages[2].tool_result.text);
 }
 
 const small_window: models.Entry = .{
@@ -6569,7 +6641,7 @@ test "an interrupted compact action keeps the history" {
 
     try harness.run("first");
     try expectActions(&harness, &.{"compact"});
-    try testing.expect(harness.core.trigger("compact"));
+    try testing.expect(harness.core.trigger("", "compact"));
     try harness.script.waitForCount(2);
     try harness.interrupt();
     try harness.log.waitForRunEnds(2);
@@ -6630,11 +6702,11 @@ test "interrupt runs only during a run while compact runs only while idle" {
     try expectActions(&harness, &.{"compact"});
     try harness.submit("go");
     try expectActions(&harness, &.{"interrupt"});
-    try testing.expect(!harness.core.trigger("compact"));
-    try testing.expect(harness.core.trigger("interrupt"));
+    try testing.expect(!harness.core.trigger("", "compact"));
+    try testing.expect(harness.core.trigger("", "interrupt"));
     try harness.log.waitForRunEnds(1);
     try expectActions(&harness, &.{"compact"});
-    try testing.expect(!harness.core.trigger("interrupt"));
+    try testing.expect(!harness.core.trigger("", "interrupt"));
 }
 
 const DialogReplies = struct {
@@ -7527,8 +7599,10 @@ test "run_action invokes core and custom extension actions by name" {
     defer harness.deinit();
 
     // Custom action appears in available actions.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
     var saw_custom = false;
-    for (harness.core.available) |act| {
+    for (try harness.core.actionList(arena_state.allocator(), "")) |act| {
         if (std.mem.eql(u8, act.name, "custom.greet")) {
             saw_custom = true;
             try testing.expectEqualStrings("Greet", act.label);
@@ -7552,11 +7626,8 @@ test "run_action invokes core and custom extension actions by name" {
     } }));
 
     // A custom action appears in actionList (jig.actions) and not in statusActions (editor hints).
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const all_hints = try harness.core.actionList(arena_state.allocator());
-    const status_hints = try harness.core.statusActions(arena_state.allocator());
+    const all_hints = try harness.core.actionList(arena_state.allocator(), "");
+    const status_hints = try harness.core.statusActions(arena_state.allocator(), "");
     try testing.expect(hasAction(all_hints, "custom.greet"));
     try testing.expect(!hasAction(status_hints, "custom.greet"));
 }
@@ -9582,7 +9653,7 @@ test "an event for a child agent waits while it compacts and starts a run after"
             .prompt = "run job",
         },
         .{ .text = &.{"job started"}, .prompt = "run job" },
-        .{ .text = &.{"summary"}, .gate = &compacting },
+        .{ .text = &.{"summary"}, .gate = &compacting, .prompt = "run job" },
         .{ .text = &.{"seen"} },
         .{ .text = &.{"job finished"} },
     }, options);
@@ -9593,13 +9664,9 @@ test "an event for a child agent waits while it compacts and starts a run after"
     try harness.submit("go");
     try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(1);
-    // The child takes the action once its run ends.
+    // The child can compact once its run ends.
     for (0..5_000) |_| {
-        const compact: Request.Method = .{ .run_action = .{
-            .agent = try testing.allocator.dupe(u8, "s/1"),
-            .name = try testing.allocator.dupe(u8, "compact"),
-        } };
-        if (try harness.roundTrip(compact) == .ok) break;
+        if (harness.core.compactAgent("s/1", "")) break;
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
     try harness.script.waitForCount(5);
@@ -11624,14 +11691,14 @@ test "core without a model refuses work until models arrive" {
     try testing.expectEqual(.no_model, try harness.roundTrip(try harness.rootPrompt("go")));
     try testing.expectEqual(.no_model, try harness.setThinking(.high));
     try testing.expectError(error.NoModel, harness.core.choose(harness.core.id, null, .high));
-    try testing.expect(!harness.core.trigger(actions.compact.name));
+    try testing.expect(!harness.core.trigger("", actions.compact.name));
 
     try replaceWith(arena, harness.core, &catalog_models, "fake/b");
     _ = try lastModels(&harness, arena);
     try testing.expectEqualStrings("fake/b", harness.core.current().model);
     try testing.expectEqual(0, (try noticeTexts(&harness, arena)).len);
     var tries: usize = 0;
-    while (!hasAction(try harness.core.actionList(arena), actions.compact.name)) : (tries += 1) {
+    while (!hasAction(try harness.core.actionList(arena, ""), actions.compact.name)) : (tries += 1) {
         if (tries == 500) return error.Timeout;
         try testing.io.sleep(.fromMilliseconds(10), .awake);
     }
@@ -12994,7 +13061,7 @@ test "tool activity text reaches current and subscribing UIs without persisting 
     try next.waitFor(.response, 1);
     try harness.subscribeFrom(next.deliveries());
     try expectActivity(&next, "Working");
-    try testing.expect(harness.core.trigger("interrupt"));
+    try testing.expect(harness.core.trigger("", "interrupt"));
     try harness.sendFrom(next.deliveries(), .detach);
     try next.waitFor(.response, 3);
 }
@@ -13174,10 +13241,10 @@ test "recall returns queued prompts to editor while run continues" {
 
     try harness.submit("go");
     try blocker.entered.waitTimeout(testing.io, within);
-    try testing.expect(!harness.core.trigger("recall"));
+    try testing.expect(!harness.core.trigger("", "recall"));
     try harness.submit("left");
     try harness.submit("right");
-    try testing.expect(harness.core.trigger("recall"));
+    try testing.expect(harness.core.trigger("", "recall"));
     try harness.log.waitFor(.prompts_returned, 1);
     blocker.go.set(testing.io);
     try harness.log.waitForRunEnds(1);
@@ -13191,7 +13258,7 @@ test "recall returns queued prompts to editor while run continues" {
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(2, returned.count);
     try testing.expectEqualStrings("left\n\nright", returned.text);
-    try testing.expect(!harness.core.trigger("recall"));
+    try testing.expect(!harness.core.trigger("", "recall"));
 }
 
 test "submit with interrupt redirects a stream mid-turn without an interrupted notice" {
@@ -13275,10 +13342,10 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
 
     try harness.submit("go");
     try tool_state.entered.waitTimeout(testing.io, within);
-    try testing.expect(!harness.core.trigger("send_now"));
+    try testing.expect(!harness.core.trigger("", "send_now"));
 
     try harness.submit("switch course");
-    try testing.expect(harness.core.trigger("send_now"));
+    try testing.expect(harness.core.trigger("", "send_now"));
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(0, harness.log.count(.notice));
@@ -13288,7 +13355,7 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
     try testing.expectEqualStrings("aborted by user", msgs[2].tool_result.text);
     try testing.expectEqualStrings("not run: aborted by user", msgs[3].tool_result.text);
     try testing.expectEqualStrings("switch course", msgs[4].user);
-    try testing.expect(!harness.core.trigger("send_now"));
+    try testing.expect(!harness.core.trigger("", "send_now"));
 }
 
 test "submit with interrupt starts a normal run when idle" {

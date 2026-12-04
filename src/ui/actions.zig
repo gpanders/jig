@@ -164,7 +164,7 @@ pub const send_now: Available = .{
 /// Accepts `{ instructions = "..." }` as JSON arguments.
 pub const compact: Available = .{
     .name = "compact",
-    .label = "Compact session",
+    .label = "Compact",
     .description = "Summarize earlier conversation",
 };
 
