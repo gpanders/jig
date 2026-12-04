@@ -74,6 +74,7 @@ table.insert(event.options.keys, {
 - `tui:stop_agent` (unbound, also in the command palette): available while a child agent runs. Opens a list of the running child agents. Interrupts the chosen child agent's run; child agents that it started keep running until they end. See [Child agents](configuration.md#child-agents).
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
+- `tui:open_editor` (`ctrl+s>e`, also in the command palette): suspends the TUI, opens `$VISUAL` (falling back to `$EDITOR`), and restores the TUI on exit. With no arguments, edits the current prompt in a temporary Markdown file and replaces the prompt when the editor exits with status 0. With `{ path = "..." }`, opens that file directly (relative paths resolve from the session working directory).
 - `tui:enter_mode` (`ctrl+s>t` for `transcript`, `ctrl+s>b` for `jobs`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
 - `tui:exit_mode` (`transcript/esc`, `jobs/esc`): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
 - `tui:exit_all_modes` (unbound): clears the mode stack.

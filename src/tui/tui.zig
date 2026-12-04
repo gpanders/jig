@@ -167,6 +167,7 @@ const UiAction = enum {
     command_palette,
     restart,
     @"suspend",
+    open_editor,
     copy_to_prompt,
     enter_mode,
     exit_mode,
@@ -279,6 +280,12 @@ const tui_actions = [_]TuiActionSpec{
     .{ .action = .command_palette, .hint = "Command palette" },
     .{ .action = .restart, .label = "Restart", .description = "Restart the core process" },
     .{ .action = .@"suspend", .label = "Suspend", .description = "Background jig" },
+    .{
+        .action = .open_editor,
+        .label = "Edit prompt in editor",
+        .hint = "Open in editor",
+        .description = "Open the current prompt or a file in $VISUAL / $EDITOR",
+    },
     .{ .action = .copy_to_prompt, .hint = "Copy selection" },
     .{ .action = .enter_mode, .hint = "Enter mode" },
     .{ .action = .exit_mode, .hint = "Exit mode" },
@@ -606,12 +613,26 @@ pub const Tui = struct {
     uploads: images.Uploads = .{},
     /// Its queue is the one queue the TUI reads, also before `open`.
     loop: vaxis.Loop(Event),
+    /// Dedicated tty input loop so pausing terminal input for an external editor
+    /// does not close `loop.queue` while core messages keep arriving.
+    tty_loop: vaxis.Loop(TtyEvent),
+    tty_forwarder: ?std.Io.Future(void) = null,
+    env_map: ?*const std.process.Environ.Map = null,
     signal_resize: bool = false,
     /// Whether the terminal's prior window title was pushed with XTWINOPS 22.
     title_pushed: bool = false,
     /// Last OSC 2 title written to the terminal. Owned.
     window_title: ?[]u8 = null,
 
+    const TtyEvent = union(enum) {
+        key_press: vaxis.Key,
+        mouse: vaxis.Mouse,
+        winsize: vaxis.Winsize,
+        paste_start,
+        paste_end,
+    };
+
+    const max_editor_bytes: usize = 16 * 1024 * 1024;
     const push_title = "\x1b[22;2t";
     const pop_title = "\x1b[23;2t";
 
@@ -644,6 +665,7 @@ pub const Tui = struct {
                 .quit = false,
             },
             .loop = .init(io, undefined, undefined),
+            .tty_loop = .init(io, undefined, undefined),
             .pending = .initBuffer(&self.pending_buffer),
         };
         self.transcript.languages = &self.languages;
@@ -829,14 +851,13 @@ pub const Tui = struct {
         errdefer self.tty.deinit();
         self.vx = try vaxis.init(self.io, self.gpa, env_map, .{});
         errdefer self.vx.deinit(self.gpa, self.tty.writer());
+        self.env_map = env_map;
         self.home = env_map.get("HOME");
         self.data_home = env_map.get("XDG_DATA_HOME");
         try self.reloadLanguages(self.options.syntax.grammars);
 
-        self.loop.tty = &self.tty;
-        self.loop.vaxis = &self.vx;
-        try self.loop.start();
-        errdefer self.loop.stop();
+        try self.startTtyInput();
+        errdefer self.stopTtyInput();
 
         const writer = self.tty.writer();
         self.opened = true;
@@ -849,14 +870,77 @@ pub const Tui = struct {
         // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
         self.signal_resize = !self.vx.state.in_band_resize;
         if (self.signal_resize) {
-            try self.loop.installResizeHandler();
+            try self.tty_loop.installResizeHandler();
         }
         errdefer if (self.signal_resize) {
-            self.loop.uninstallResizeHandler();
+            self.tty_loop.uninstallResizeHandler();
         };
 
         try self.timers.start(&self.loop.queue);
         self.languages.enableAsync(.{ .ctx = &self.loop.queue, .call = postSyntaxReady });
+    }
+
+    fn startTtyInput(self: *Tui) !void {
+        self.tty_loop.tty = &self.tty;
+        self.tty_loop.vaxis = &self.vx;
+        try self.tty_loop.start();
+        errdefer self.tty_loop.stop();
+        self.tty_forwarder = try self.io.concurrent(forwardTty, .{self});
+    }
+
+    fn stopTtyInput(self: *Tui) void {
+        self.tty_loop.stop();
+        if (self.tty_forwarder) |*task| {
+            task.cancel(self.io);
+            self.tty_forwarder = null;
+        }
+    }
+
+    fn forwardTty(self: *Tui) void {
+        while (self.tty_loop.nextEvent()) |event| {
+            const mapped: Event = switch (event) {
+                .key_press => |k| .{ .key_press = k },
+                .mouse => |m| .{ .mouse = m },
+                .winsize => |w| .{ .winsize = w },
+                .paste_start => .paste_start,
+                .paste_end => .paste_end,
+            };
+            self.loop.queue.push(mapped) catch return;
+        } else |_| {}
+    }
+
+    fn pauseTerminal(self: *Tui) !void {
+        const writer = self.tty.writer();
+        // ziglint-ignore: Z026
+        self.vx.clearProgramStatus(writer, null) catch {};
+        self.reported = null;
+        self.writePopTitle(writer);
+        try self.vx.resetState(writer);
+        if (self.signal_resize) {
+            self.tty_loop.uninstallResizeHandler();
+        }
+        self.stopTtyInput();
+        try std.posix.tcsetattr(self.tty.fd.handle, .FLUSH, self.tty.termios);
+    }
+
+    fn resumeTerminal(self: *Tui) !void {
+        const writer = self.tty.writer();
+        self.tty.termios = try vaxis.Tty.makeRaw(self.tty.fd.handle);
+        try self.startTtyInput();
+        try self.vx.enterAltScreen(writer);
+        try self.writePushTitle(writer);
+        try self.vx.setMouseMode(writer, true);
+        try self.vx.setBracketedPaste(writer, true);
+        try self.vx.queryTerminal(writer, .fromSeconds(1));
+        if (self.signal_resize) {
+            try self.tty_loop.installResizeHandler();
+        }
+        self.uploads.forget();
+        try self.resize(try self.tty.getWinsize());
+        try self.showChrome();
+        self.vx.queueRefresh();
+        self.dirty = true;
+        self.urgent_frame = true;
     }
 
     /// Gives the terminal back and stops jig until the shell continues it,
@@ -911,9 +995,10 @@ pub const Tui = struct {
         self.languages.stopAsync();
         self.timers.stop();
         if (self.signal_resize) {
-            self.loop.uninstallResizeHandler();
+            self.tty_loop.uninstallResizeHandler();
         }
-        self.loop.stop();
+        self.stopTtyInput();
+        self.loop.queue.close(error.Closed);
         self.vx.deinit(self.gpa, writer);
         self.tty.deinit();
     }
@@ -3746,6 +3831,189 @@ pub const Tui = struct {
         }
     }
 
+    fn openEditor(self: *Tui, args: []const u8) !void {
+        const Args = struct { path: ?[]const u8 = null };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
+            .ignore_unknown_fields = true,
+        }) catch return self.note(.err, "open_editor takes { path? }");
+
+        const editor_cmd = self.editorCommand() orelse
+            return self.note(.err, "Set VISUAL or EDITOR to open an external editor");
+
+        if (parsed.path) |raw| {
+            if (raw.len == 0) return self.note(.err, "open_editor: path must not be empty");
+            const target = try self.resolveEditorPath(arena, raw);
+            _ = try self.runExternalEditor(arena, editor_cmd, target);
+            return;
+        }
+
+        const temp_path = self.writePromptTempFile(arena) catch |err| {
+            return self.note(.err, try arena.print("Could not create temporary file: {t}", .{err}));
+        };
+        // ziglint-ignore: Z026
+        defer std.Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
+
+        const ok = try self.runExternalEditor(arena, editor_cmd, temp_path);
+        if (!ok) return;
+
+        const edited = std.Io.Dir.cwd().readFileAlloc(
+            self.io,
+            temp_path,
+            arena,
+            .limited(max_editor_bytes),
+        ) catch |err| {
+            return self.note(.err, try arena.print("Could not read edited prompt: {t}", .{err}));
+        };
+        try self.replacePrompt(arena, edited);
+    }
+
+    fn editorCommand(self: *const Tui) ?[]const u8 {
+        const env_map = self.env_map orelse return null;
+        if (env_map.get("VISUAL")) |value| {
+            const trimmed = std.mem.trim(u8, value, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        }
+        if (env_map.get("EDITOR")) |value| {
+            const trimmed = std.mem.trim(u8, value, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        }
+        return null;
+    }
+
+    fn resolveEditorPath(self: *const Tui, arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+        var expanded = raw;
+        if (self.home) |home| {
+            if (std.mem.eql(u8, raw, "~")) {
+                expanded = home;
+            } else if (std.mem.startsWith(u8, raw, "~/")) {
+                expanded = try std.Io.Dir.path.join(arena, &.{ home, raw[2..] });
+            }
+        }
+        if (std.Io.Dir.path.isAbsolute(expanded)) return expanded;
+        if (self.session) |session| {
+            if (session.cwd.len > 0) {
+                return std.Io.Dir.path.resolveAlloc(arena, &.{ session.cwd, expanded });
+            }
+        }
+        return expanded;
+    }
+
+    fn writePromptTempFile(self: *const Tui, arena: std.mem.Allocator) ![]const u8 {
+        const tmp_base = blk: {
+            if (self.env_map) |env_map| {
+                if (env_map.get("TMPDIR")) |dir| {
+                    if (dir.len > 0) break :blk dir;
+                }
+            }
+            break :blk "/tmp";
+        };
+        const text = try self.editor.expand();
+        defer self.gpa.free(text);
+        for (0..16) |_| {
+            var bytes: [8]u8 = undefined;
+            self.io.random(&bytes);
+            const leaf = try arena.print("jig-prompt-{x}.md", .{bytes});
+            const temp_path = try std.Io.Dir.path.join(arena, &.{ tmp_base, leaf });
+            const file = std.Io.Dir.cwd().createFile(self.io, temp_path, .{
+                .truncate = true,
+                .exclusive = true,
+                .permissions = .fromMode(0o600),
+            }) catch |err| switch (err) {
+                error.PathAlreadyExists => continue,
+                else => return err,
+            };
+            defer file.close(self.io);
+            if (text.len > 0) try file.writePositionalAll(self.io, text, 0);
+            return temp_path;
+        }
+        return error.PathAlreadyExists;
+    }
+
+    fn replacePrompt(self: *Tui, arena: std.mem.Allocator, raw: []const u8) !void {
+        var normalized: std.ArrayList(u8) = .empty;
+        var index: usize = 0;
+        while (index < raw.len) : (index += 1) {
+            if (raw[index] == '\r') {
+                try normalized.append(arena, '\n');
+                if (index + 1 < raw.len and raw[index + 1] == '\n') index += 1;
+            } else {
+                try normalized.append(arena, raw[index]);
+            }
+        }
+        var text = normalized.items;
+        if (std.mem.endsWith(u8, text, "\n")) {
+            text = text[0 .. text.len - 1];
+        }
+        self.editor.clear();
+        if (text.len > 0) try self.editor.insert(text);
+        self.dirty = true;
+    }
+
+    fn runExternalEditor(
+        self: *Tui,
+        arena: std.mem.Allocator,
+        editor_cmd: []const u8,
+        file_path: []const u8,
+    ) !bool {
+        const use_tty = vaxis.Tty == vaxis.tty.PosixTty and self.opened;
+        if (use_tty) try self.pauseTerminal();
+
+        const outcome = self.spawnEditor(arena, editor_cmd, file_path);
+
+        if (use_tty) try self.resumeTerminal();
+
+        const term = outcome catch |err| {
+            try self.note(.err, try arena.print("Could not run editor: {t}", .{err}));
+            return false;
+        };
+        switch (term) {
+            .exited => |code| {
+                if (code == 0) return true;
+                try self.note(.warning, try arena.print("Editor exited with status {d}", .{code}));
+                return false;
+            },
+            .signal => |sig| {
+                try self.note(.warning, try arena.print("Editor ended by signal {t}", .{sig}));
+                return false;
+            },
+            else => {
+                try self.note(.warning, "Editor did not exit cleanly");
+                return false;
+            },
+        }
+    }
+
+    fn spawnEditor(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        editor_cmd: []const u8,
+        file_path: []const u8,
+    ) !std.process.Child.Term {
+        const needs_shell = std.mem.findAny(u8, editor_cmd, " \t'\"\\$;|&<>()*?[]~`") != null;
+        const argv: []const []const u8 = if (needs_shell) blk: {
+            const script = try arena.print("exec {s} \"$1\"", .{editor_cmd});
+            break :blk &.{ "/bin/sh", "-c", script, "sh", file_path };
+        } else &.{ editor_cmd, file_path };
+
+        const cwd: std.process.Child.Cwd = if (self.session) |session|
+            if (session.cwd.len > 0) .{ .path = session.cwd } else .inherit
+        else
+            .inherit;
+
+        var child = try std.process.spawn(self.io, .{
+            .argv = argv,
+            .cwd = cwd,
+            .environ_map = self.env_map,
+            .stdin = .inherit,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
+        return try child.wait(self.io);
+    }
+
     fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {
         const action = std.meta.stringToEnum(UiAction, name) orelse return .passed;
         // Modal dialogs block global bindings except terminal job control and
@@ -3817,6 +4085,7 @@ pub const Tui = struct {
                 if (self.next_id != id) self.restart_id = id;
             },
             .@"suspend" => return .@"suspend",
+            .open_editor => try self.openEditor(args),
             .page_up => {
                 self.view.pageUp();
                 try self.maybeLoadEarlier();
@@ -7179,6 +7448,83 @@ test "core run_action message executes a TUI action with args" {
     try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.transcript.thinking);
 }
 
+test "tui:open_editor edits the prompt buffer and opens explicit file paths" {
+    var temp = try helpers.TempDir.init();
+    defer temp.cleanup();
+    const root = temp.path();
+
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("TMPDIR", root);
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.env_map = &env_map;
+    tui.home = root;
+
+    // Missing VISUAL and EDITOR emits an error notice.
+    try testing.expectEqual(.handled, try tui.runUiAction("open_editor", ""));
+    try testing.expect(tui.transcript.items.items.len > 0);
+
+    // Edit prompt text via VISUAL script; trailing newline is stripped and CRLF normalized.
+    try temp.dir.writeFile(testing.io, .{
+        .sub_path = "edit.sh",
+        .data = "#!/bin/sh\nprintf 'hello\\r\\nworld\\n' > \"$1\"\n",
+    });
+    const edit_script = try std.Io.Dir.path.join(testing.allocator, &.{ root, "edit.sh" });
+    defer testing.allocator.free(edit_script);
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, edit_script, .fromMode(0o755), .{});
+    try env_map.put("VISUAL", edit_script);
+
+    try tui.editor.insert("before");
+    try testing.expectEqual(.handled, try tui.runUiAction("open_editor", ""));
+    try testing.expectEqualStrings("hello\nworld", tui.editor.slice());
+
+    // Non-zero exit code preserves the prompt buffer.
+    try temp.dir.writeFile(testing.io, .{
+        .sub_path = "fail.sh",
+        .data = "#!/bin/sh\nprintf 'discarded\\n' > \"$1\"\nexit 1\n",
+    });
+    const fail_script = try std.Io.Dir.path.join(testing.allocator, &.{ root, "fail.sh" });
+    defer testing.allocator.free(fail_script);
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, fail_script, .fromMode(0o755), .{});
+    try env_map.put("VISUAL", fail_script);
+
+    try testing.expectEqual(.handled, try tui.runUiAction("open_editor", ""));
+    try testing.expectEqualStrings("hello\nworld", tui.editor.slice());
+
+    // Opening an explicit file path (including multi-word VISUAL and ~ expansion) leaves prompt intact.
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "config.lua", .data = "old" });
+    const target_path = try std.Io.Dir.path.join(testing.allocator, &.{ root, "config.lua" });
+    defer testing.allocator.free(target_path);
+    try env_map.put("VISUAL", "/bin/sh -c 'printf updated > \"$2\"' _ _");
+    const args_json = try std.json.Stringify.valueAlloc(testing.allocator, .{ .path = "~/config.lua" }, .{});
+    defer testing.allocator.free(args_json);
+
+    try testing.expect(try tui.handle(.{ .core = .{ .run_action = .{
+        .name = try testing.allocator.dupe(u8, "open_editor"),
+        .args = .{ .text = try testing.allocator.dupe(u8, args_json) },
+    } } }));
+    try testing.expectEqualStrings("hello\nworld", tui.editor.slice());
+    const file_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, target_path, testing.allocator, .limited(64));
+    defer testing.allocator.free(file_text);
+    try testing.expectEqualStrings("updated", file_text);
+
+    // Temporary prompt files were cleaned up.
+    var it = temp.dir.iterate();
+    while (try it.next(testing.io)) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry.name, "jig-prompt-"));
+    }
+
+    // open_editor is advertised in attach.actions and bound to ctrl+s>e.
+    const has_open_editor = for (own_actions) |action| {
+        if (std.mem.eql(u8, action.name, "open_editor")) break true;
+    } else false;
+    try testing.expect(has_open_editor);
+}
+
 test "clicking open call icon toggles between full output and row limit" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -7905,9 +8251,10 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try testing.expect(tui.key_hints_visible);
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
     try testing.expectEqualStrings("ctrl+s", tui.view.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 2), tui.view.key_hints.len);
+    try testing.expectEqual(@as(usize, 3), tui.view.key_hints.len);
     try testing.expectEqualStrings("b", tui.view.key_hints[0].key);
     try testing.expectEqualStrings("t", tui.view.key_hints[1].key);
+    try testing.expectEqualStrings("e", tui.view.key_hints[2].key);
 
     // Completing the sequence enters transcript mode and closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
