@@ -129,7 +129,6 @@ pub fn build(b: *std.Build) void {
         .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .server },
     });
     const test_step = b.step("test", "Run tests");
-    const unit_step = b.step("test-unit", "Run unit tests without building jig");
     if (single_cpu) {
         // One CPU makes thread scheduling deterministic enough to expose races.
         const taskset = b.addSystemCommand(&.{ "taskset", "-c", "0" });
@@ -148,16 +147,6 @@ pub fn build(b: *std.Build) void {
             configureTestRun(b, run_tests, test_grammars);
             test_step.dependOn(&run_tests.step);
         }
-    }
-    for (0..test_shards) |shard| {
-        const run_unit = b.addRunArtifact(tests);
-        run_unit.setEnvironmentVariable("JIG_SKIP_EXE_TESTS", "1");
-        if (test_shards > 1) {
-            run_unit.setEnvironmentVariable("JIG_TEST_SHARD", b.fmt("{d}/{d}", .{ shard, test_shards }));
-            run_unit.setName(b.fmt("run test {d}/{d}", .{ shard + 1, test_shards }));
-        }
-        configureTestRun(b, run_unit, test_grammars);
-        unit_step.dependOn(&run_unit.step);
     }
 
     // A benchmark build is a release build unless the caller chose an

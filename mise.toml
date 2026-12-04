@@ -9,12 +9,11 @@ pnpm = "12"
 [tasks]
 build = "bs build"
 test = "bs build test"
-test-unit = "bs build test-unit"
 # bs has no ThreadSanitizer.
 test-tsan = { run = "zig build test -Dtsan", env = { TSAN_OPTIONS = "suppressions={{config_root}}/.tsan-suppressions" } }
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
-web-types = { run = "bs build test-unit -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
+web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
 
 [tasks.lint]
 depends = ["web-deps"]

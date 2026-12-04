@@ -453,11 +453,7 @@ pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) provide
 }
 
 /// Path to the installed `jig` binary for tests that spawn it.
-/// Skips the test when `JIG_SKIP_EXE_TESTS` is set (for `zig build test-unit`).
 pub fn builtJig(gpa: std.mem.Allocator) ![:0]u8 {
-    if (std.testing.environ.containsUnemptyConstant("JIG_SKIP_EXE_TESTS")) {
-        return error.SkipZigTest;
-    }
     return std.Io.Dir.cwd().realPathFileAlloc(
         io,
         test_options.jig_exe,
