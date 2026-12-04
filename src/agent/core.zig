@@ -6331,7 +6331,7 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
     try testing.expectEqualStrings("interrupt", list[2].name);
 
     // An action of a UI and a name the call lacks are no actions of the core.
-    try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui:quit", "")));
+    try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui.quit", "")));
     try testing.expect(!harness.core.trigger("waiter.fly"));
 
     try testing.expect(harness.core.trigger("waiter.background"));

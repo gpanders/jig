@@ -9,7 +9,7 @@ jig.on("ui_attach", function(_, event)
   if event.name ~= "tui" then return end
   local keys = event.options.keys
   table.insert(keys, { key = "ctrl+g", action = "interrupt" })
-  table.insert(keys, { key = "ctrl+s", action = "tui:submit" })
+  table.insert(keys, { key = "ctrl+s", action = "tui.submit" })
   table.insert(keys, { key = "ctrl+k", action = "compact", args = { instructions = "Keep the test names." } })
 end)
 ```
@@ -44,54 +44,54 @@ The optional `args` table must be JSON-encodable. The action receives it each ti
 
 ### UI actions
 
-Each UI defines and executes its own actions. Bind them as `<ui>:<action>` (for example, `tui:submit`). Binding an unknown TUI action emits a notice on attach.
+Each UI defines and executes its own actions. Bind them as `<ui>.<action>` (for example, `tui.submit`). Binding an unknown TUI action emits a notice on attach.
 
 The TUI has these actions, with their default keys:
 
-- `tui:submit` (`enter`)
-- `tui:submit_now` (`alt+enter`): sends the editor's prompt and interrupts an active turn without an interrupted notice. When the editor is empty, passes through to `send_now`.
-- `tui:newline` (`shift+enter`, `ctrl+j`)
-- `tui:cursor_home` (`ctrl+a`), `tui:cursor_end` (`ctrl+e`), `tui:cursor_left` (`ctrl+b`), `tui:cursor_right` (`ctrl+f`), `tui:word_left` (`alt+b`), `tui:word_right` (`alt+f`)
-- `tui:delete_word_back` (`ctrl+w`), `tui:delete_word_forward` (`alt+d`), `tui:delete_to_start` (`ctrl+u`), `tui:delete_to_end` (`ctrl+k`), `tui:delete_forward` (`ctrl+d`)
-- `tui:clear_prompt`, `tui:quit` (`ctrl+c`)
-- `tui:page_up`, `tui:page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
-- `tui:scroll_bottom` (unbound, also in the command palette): jumps to the bottom of the transcript and resumes following new output.
-- `tui:cycle_tools` (`ctrl+o`), `tui:cycle_thinking` (`shift+tab`): step through the values of the `tools` and `thinking` [TUI options](tui.md#options).
-- `tui:toggle_timestamps` (unbound, also in the command palette): shows or hides the time of each prompt, reply and tool call.
-- `tui:set_view` (unbound): sets the thinking display, the tools display or both. Values that the TUI does not know show a notice:
+- `tui.submit` (`enter`)
+- `tui.submit_now` (`alt+enter`): sends the editor's prompt and interrupts an active turn without an interrupted notice. When the editor is empty, passes through to `send_now`.
+- `tui.newline` (`shift+enter`, `ctrl+j`)
+- `tui.cursor_home` (`ctrl+a`), `tui.cursor_end` (`ctrl+e`), `tui.cursor_left` (`ctrl+b`), `tui.cursor_right` (`ctrl+f`), `tui.word_left` (`alt+b`), `tui.word_right` (`alt+f`)
+- `tui.delete_word_back` (`ctrl+w`), `tui.delete_word_forward` (`alt+d`), `tui.delete_to_start` (`ctrl+u`), `tui.delete_to_end` (`ctrl+k`), `tui.delete_forward` (`ctrl+d`)
+- `tui.clear_prompt`, `tui.quit` (`ctrl+c`)
+- `tui.page_up`, `tui.page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
+- `tui.scroll_bottom` (unbound, also in the command palette): jumps to the bottom of the transcript and resumes following new output.
+- `tui.cycle_tools` (`ctrl+o`), `tui.cycle_thinking` (`shift+tab`): step through the values of the `tools` and `thinking` [TUI options](tui.md#options).
+- `tui.toggle_timestamps` (unbound, also in the command palette): shows or hides the time of each prompt, reply and tool call.
+- `tui.set_view` (unbound): sets the thinking display, the tools display or both. Values that the TUI does not know show a notice:
 
 ```lua
 table.insert(event.options.keys, {
   key = "f2",
-  action = "tui:set_view",
+  action = "tui.set_view",
   args = { thinking = "expanded", tools = "expanded" },
 })
 ```
 
-- `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`), `tui:pick_thinking` (unbound)
-- `tui:command_palette` (`ctrl+shift+p`)
-- `tui:new_session`, `tui:resume_session`, `tui:rename_session` (unbound, also in the command palette): start a new session in a fresh core, open the session picker to switch to another saved or live session without stopping the current run, or set and clear the current session title.
-- `tui:stop_agent` (unbound, also in the command palette): available while a child agent runs. Opens a list of the running child agents. Interrupts the chosen child agent's run; child agents that it started keep running until they end. See [Child agents](configuration.md#child-agents).
-- `tui:restart` (`ctrl+shift+r`)
-- `tui:suspend` (`ctrl+z`)
-- `tui:open_editor` (`ctrl+s>e`, also in the command palette): suspends the TUI, opens `$VISUAL` (falling back to `$EDITOR`), and restores the TUI on exit. With no arguments, edits the current prompt in a temporary Markdown file and replaces the prompt when the editor exits with status 0. With `{ path = "..." }`, opens that file directly (relative paths resolve from the session working directory).
-- `tui:enter_mode` (`ctrl+s>t` for `transcript`, `ctrl+s>b` for `jobs`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
-- `tui:exit_mode` (`transcript/esc`, `jobs/esc`): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
-- `tui:exit_all_modes` (unbound): clears the mode stack.
-- `tui:show_keys` (unbound globally; `?` in any exclusive mode or pending key prefix, also in the command palette): toggles the non-modal key-bindings popup for the current prefix, active mode, or global bindings.
-- `tui:focus_next` (`transcript/j`, `transcript/down`), `tui:focus_prev` (`transcript/k`, `transcript/up`), `tui:focus_first` (`transcript/g`), `tui:focus_last` (`transcript/G`): move the transcript focus cursor across messages, thinking blocks, coalesced groups, and tool calls.
-- `tui:toggle_focused` (`transcript/enter`, `transcript/space`): expand or collapse the focused tool call, thinking block, or coalesced group.
-- `tui:copy_focused` (`transcript/y`): quote the focused item into the prompt. Accepts `{ as = "source" | "rendered" }` like `tui:copy_to_prompt`.
-- `tui:scroll_focused_down` (`transcript/ctrl+d`), `tui:scroll_focused_up` (`transcript/ctrl+u`): scroll the body of a focused open tool call. Accepts `{ lines = N }` (default `1`; default bindings use `5`).
-- `tui:job_next` (`jobs/j`, `jobs/down`), `tui:job_prev` (`jobs/k`, `jobs/up`): move selection across running and ended background jobs in `jobs` mode.
-- `tui:job_open` (`jobs/enter`): open the selected job's tool call row in `transcript` mode.
-- `tui:job_stop` (`jobs/x`): stop the selected running background job.
-- `tui:copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
+- `tui.cycle_model` (`ctrl+p`), `tui.cycle_level` (`ctrl+t`), `tui.pick_model` (`ctrl+l`), `tui.pick_thinking` (unbound)
+- `tui.command_palette` (`ctrl+shift+p`)
+- `tui.new_session`, `tui.resume_session`, `tui.rename_session` (unbound, also in the command palette): start a new session in a fresh core, open the session picker to switch to another saved or live session without stopping the current run, or set and clear the current session title.
+- `tui.stop_agent` (unbound, also in the command palette): available while a child agent runs. Opens a list of the running child agents. Interrupts the chosen child agent's run; child agents that it started keep running until they end. See [Child agents](configuration.md#child-agents).
+- `tui.restart` (`ctrl+shift+r`)
+- `tui.suspend` (`ctrl+z`)
+- `tui.open_editor` (`ctrl+s>e`, also in the command palette): suspends the TUI, opens `$VISUAL` (falling back to `$EDITOR`), and restores the TUI on exit. With no arguments, edits the current prompt in a temporary Markdown file and replaces the prompt when the editor exits with status 0. With `{ path = "..." }`, opens that file directly (relative paths resolve from the session working directory).
+- `tui.enter_mode` (`ctrl+s>t` for `transcript`, `ctrl+s>b` for `jobs`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
+- `tui.exit_mode` (`transcript/esc`, `jobs/esc`): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
+- `tui.exit_all_modes` (unbound): clears the mode stack.
+- `tui.show_keys` (unbound globally; `?` in any exclusive mode or pending key prefix, also in the command palette): toggles the non-modal key-bindings popup for the current prefix, active mode, or global bindings.
+- `tui.focus_next` (`transcript/j`, `transcript/down`), `tui.focus_prev` (`transcript/k`, `transcript/up`), `tui.focus_first` (`transcript/g`), `tui.focus_last` (`transcript/G`): move the transcript focus cursor across messages, thinking blocks, coalesced groups, and tool calls.
+- `tui.toggle_focused` (`transcript/enter`, `transcript/space`): expand or collapse the focused tool call, thinking block, or coalesced group.
+- `tui.copy_focused` (`transcript/y`): quote the focused item into the prompt. Accepts `{ as = "source" | "rendered" }` like `tui.copy_to_prompt`.
+- `tui.scroll_focused_down` (`transcript/ctrl+d`), `tui.scroll_focused_up` (`transcript/ctrl+u`): scroll the body of a focused open tool call. Accepts `{ lines = N }` (default `1`; default bindings use `5`).
+- `tui.job_next` (`jobs/j`, `jobs/down`), `tui.job_prev` (`jobs/k`, `jobs/up`): move selection across running and ended background jobs in `jobs` mode.
+- `tui.job_open` (`jobs/enter`): open the selected job's tool call row in `transcript` mode.
+- `tui.job_stop` (`jobs/x`): stop the selected running background job.
+- `tui.copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
 
 ```lua
 table.insert(event.options.keys, {
   key = "ctrl+y",
-  action = "tui:copy_to_prompt",
+  action = "tui.copy_to_prompt",
   args = { as = "rendered" },
 })
 ```
@@ -140,7 +140,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-- `name` must be non-empty, cannot contain `:`, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `send_now`, `compact`).
+- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `send_now`, `compact`).
 - `label` is shown in the command palette. `description` is optional.
 - `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches see or can run the action. Omit `ui` to expose the action to every UI.
 - `execute(ctx, args)` runs asynchronously: the editor and other keys stay responsive while it runs. `interrupt` stops it.
@@ -160,10 +160,10 @@ end
 
 `trigger()` takes no arguments and returns `false` if the action is no longer available when invoked.
 
-To invoke a UI's own action from Lua, call `jig.ui.action(name, args?)` with `"<ui>:<action>"` and an optional JSON-encodable table of arguments:
+To invoke a UI's own action from Lua, call `jig.ui.action(name, args?)` with `"<ui>.<action>"` and an optional JSON-encodable table of arguments:
 
 ```lua
-jig.ui.action("tui:set_view", { thinking = "expanded" })
+jig.ui.action("tui.set_view", { thinking = "expanded" })
 ```
 
 Inside a `jig.action` callback triggered by a UI, `jig.ui.action` targets that UI. Outside one, it targets every matching attached UI that declared the action. It returns `false` when no matching attached UI declares the action.

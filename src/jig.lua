@@ -545,7 +545,7 @@ jig.ui = {}
 ---@return jig.Dialog
 function jig.ui.dialog(questions, fn) end
 
----Invokes a UI action named `"<ui>:<action>"` (such as `"tui:open_editor"`)
+---Invokes a UI action named `"<ui>.<action>"` (such as `"tui.open_editor"`)
 ---with optional JSON-encodable `args`. Inside a `jig.action` callback invoked
 ---by a UI, targets that UI; otherwise targets every matching attached UI that
 ---declared the action. Returns false when no matching attached UI declares it.
@@ -561,7 +561,7 @@ function jig.ui.action(name, args) end
 ---@field trigger? fun(): boolean Runs the action. Returns false if it can no longer run. Only present in `jig.actions`.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
----@field name string Unique action name (must not contain `:` or reuse built-in core names).
+---@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
 ---@field label string Short human-readable label.
 ---@field description? string Optional longer description.
 ---@field ui? string|string[] Restricts this action to UIs whose attach name matches (omitted means every UI).

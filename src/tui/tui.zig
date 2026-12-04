@@ -334,9 +334,9 @@ const PaletteEntry = union(enum) {
     }
 };
 
-/// Strips the `"tui:"` prefix from `action`, or returns null.
+/// Strips the `"tui."` prefix from `action`, or returns null.
 fn ownAction(action: []const u8) ?[]const u8 {
-    const prefix = tui_options.name ++ ":";
+    const prefix = tui_options.name ++ ".";
     return if (std.mem.startsWith(u8, action, prefix)) action[prefix.len..] else null;
 }
 
@@ -3592,7 +3592,7 @@ pub const Tui = struct {
             var name_buf: [64]u8 = undefined;
             const full_name = std.mem.print(
                 &name_buf,
-                "{s}:{s}",
+                "{s}.{s}",
                 .{ tui_options.name, spec.name() },
             ) catch spec.name();
             try items.append(arena, .{
@@ -4099,7 +4099,7 @@ pub const Tui = struct {
                 if (self.view.selection == null) return .passed;
                 const how = copyOf(self.gpa, args) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    try self.note(.err, "tui:copy_to_prompt takes { as = \"source\" } or { as = \"rendered\" }");
+                    try self.note(.err, "tui.copy_to_prompt takes { as = \"source\" } or { as = \"rendered\" }");
                     return .handled;
                 };
                 const text = try self.view.selectedText(how) orelse return .passed;
@@ -4894,7 +4894,7 @@ test "core bindings replace prior ones and the newest that can run sends its act
     const tui = harness.tui;
 
     try harness.setKeys(&.{
-        .{ .key = "ctrl+g", .action = "tui:pick_model" },
+        .{ .key = "ctrl+g", .action = "tui.pick_model" },
         .{ .key = "ctrl+g", .action = "mine.go" },
         .{ .key = "f5", .action = "mine.go", .args = "{\"n\":1}" },
         .{ .key = "ctrl+k", .action = "mine.go" },
@@ -5025,7 +5025,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
     try testing.expectEqual(0, harness.sent.count(.restart));
 
     // Quit on an unbound-by-dialog key is also blocked while a dialog is open.
-    try harness.withKey(false, "ctrl+q", "tui:quit", "");
+    try harness.withKey(false, "ctrl+q", "tui.quit", "");
     try testing.expect(try tui.handle(ctrl('q')));
 
     // Allowlisted view inspection and suspend actions still work.
@@ -5785,7 +5785,7 @@ test "toggle_timestamps flips the timestamps, which start at the timestamps opti
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setKeys(&.{
-        .{ .key = "f1", .action = "tui:toggle_timestamps" },
+        .{ .key = "f1", .action = "tui.toggle_timestamps" },
     });
 
     try testing.expect(!tui.view.timestamps);
@@ -5817,9 +5817,9 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setKeys(&.{
-        .{ .key = "f1", .action = "tui:set_view", .args = "{\"tools\":\"expanded\"}" },
-        .{ .key = "f2", .action = "tui:set_view", .args = "{\"thinking\":\"collapsed\",\"tools\":\"collapsed\"}" },
-        .{ .key = "f3", .action = "tui:set_view", .args = "{\"tools\":\"open\"}" },
+        .{ .key = "f1", .action = "tui.set_view", .args = "{\"tools\":\"expanded\"}" },
+        .{ .key = "f2", .action = "tui.set_view", .args = "{\"thinking\":\"collapsed\",\"tools\":\"collapsed\"}" },
+        .{ .key = "f3", .action = "tui.set_view", .args = "{\"tools\":\"open\"}" },
     });
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
@@ -6822,7 +6822,7 @@ test "status.retry shows live countdown in view and clears when retry becomes nu
     try testing.expectEqual(@as(?[]const u8, null), tui.view.retry_text);
 }
 
-test "tui:rename_session pre-fills current title and sends set_title" {
+test "tui.rename_session pre-fills current title and sends set_title" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -7346,7 +7346,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     }
 }
 
-test "clicking not-tailing pill and tui:scroll_bottom jump back to live tailing" {
+test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7419,7 +7419,7 @@ test "clicking not-tailing pill and tui:scroll_bottom jump back to live tailing"
     try testing.expect(!tui.view.unseen_below);
     try testing.expectEqual(@as(?View.PillRect, null), tui.view.pill);
 
-    // Entering transcript mode pauses tailing; tui:scroll_bottom exits transcript mode and resumes tailing.
+    // Entering transcript mode pauses tailing; tui.scroll_bottom exits transcript mode and resumes tailing.
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
     try testing.expect(tui.hasActiveMode("transcript"));
@@ -7448,7 +7448,7 @@ test "core run_action message executes a TUI action with args" {
     try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.transcript.thinking);
 }
 
-test "tui:open_editor edits the prompt buffer and opens explicit file paths" {
+test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
     var temp = try helpers.TempDir.init();
     defer temp.cleanup();
     const root = temp.path();
@@ -7684,7 +7684,7 @@ test "copy_to_prompt with as rendered quotes the text as displayed" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.withKey(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"rendered\"}");
+    try harness.withKey(false, "ctrl+y", "tui.copy_to_prompt", "{\"as\":\"rendered\"}");
     var screen: Fixture = undefined;
     try screen.init(14, 50);
     defer screen.deinit();
@@ -7698,7 +7698,7 @@ test "copy_to_prompt with unknown arguments says so" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.withKey(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"renderd\"}");
+    try harness.withKey(false, "ctrl+y", "tui.copy_to_prompt", "{\"as\":\"renderd\"}");
     var screen: Fixture = undefined;
     try screen.init(14, 50);
     defer screen.deinit();
@@ -7712,7 +7712,7 @@ test "copy_to_prompt with unknown arguments says so" {
     _ = try harness.tui.handle(ctrl('y'));
     try testing.expect(harness.tui.editor.isEmpty());
     const items = harness.tui.transcript.items.items;
-    try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text, "tui:copy_to_prompt takes"));
+    try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text, "tui.copy_to_prompt takes"));
 }
 
 test "mouse click after stream_discard before redraw skips stale frame surface" {
@@ -7770,9 +7770,9 @@ test "useOptions reports invalid keys and unknown TUI actions as notices" {
     const tui = harness.tui;
 
     try harness.setKeys(&.{
-        .{ .key = "not-a-key", .action = "tui:quit" },
-        .{ .key = "f1", .action = "tui:fly" },
-        .{ .key = "f2", .action = "tui:toggle_timestamps" },
+        .{ .key = "not-a-key", .action = "tui.quit" },
+        .{ .key = "f1", .action = "tui.fly" },
+        .{ .key = "f2", .action = "tui.toggle_timestamps" },
     });
     try testing.expectEqual(@as(usize, 2), tui.transcript.items.items.len);
     try testing.expectEqualStrings("the TUI cannot read the key not-a-key", tui.transcript.items.items[0].notice.text);
@@ -7789,8 +7789,8 @@ test "useOptions reports unknown modes and supports blocking entries" {
     const tui = harness.tui;
 
     try harness.setKeys(&.{
-        .{ .key = "missing/j", .action = "tui:toggle_timestamps" },
-        .{ .key = "f1", .action = "tui:toggle_timestamps" },
+        .{ .key = "missing/j", .action = "tui.toggle_timestamps" },
+        .{ .key = "f1", .action = "tui.toggle_timestamps" },
         .{ .key = "f1", .action = null },
     });
     try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
@@ -7810,7 +7810,7 @@ test "key sequences match, drop unmatched keys, cancel on esc and obey newest-av
     const tui = harness.tui;
 
     try harness.setKeys(&.{
-        .{ .key = "ctrl+s>t", .action = "tui:toggle_timestamps" },
+        .{ .key = "ctrl+s>t", .action = "tui.toggle_timestamps" },
         .{ .key = "ctrl+s>a>b", .action = "mine.deep" },
         .{ .key = "ctrl+s", .action = "mine.plain" },
     });
@@ -7853,7 +7853,7 @@ test "key sequences match, drop unmatched keys, cancel on esc and obey newest-av
     // A newer prefix always counts as available and wins over an older plain binding.
     try harness.setKeys(&.{
         .{ .key = "ctrl+s", .action = "mine.plain" },
-        .{ .key = "ctrl+s>t", .action = "tui:toggle_timestamps" },
+        .{ .key = "ctrl+s>t", .action = "tui.toggle_timestamps" },
     });
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
@@ -7869,7 +7869,7 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
     const tui = harness.tui;
 
     try harness.setKeys(&.{
-        .{ .key = "ctrl+s>t", .action = "tui:toggle_timestamps" },
+        .{ .key = "ctrl+s>t", .action = "tui.toggle_timestamps" },
     });
 
     try testing.expect(try tui.handle(ctrl('s')));
@@ -7907,17 +7907,17 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
         \\    "sub": { "exclusive": false }
         \\  },
         \\  "keys": [
-        \\    { "key": "f1", "action": "tui:toggle_timestamps" },
-        \\    { "key": "f2", "action": "tui:enter_mode", "args": { "name": "nav" } },
-        \\    { "key": "f3", "action": "tui:enter_mode", "args": { "name": "soft" } },
-        \\    { "key": "f4", "action": "tui:enter_mode", "args": { "name": "nav", "once": true } },
-        \\    { "key": "f5", "action": "tui:enter_mode", "args": { "name": "ghost" } },
+        \\    { "key": "f1", "action": "tui.toggle_timestamps" },
+        \\    { "key": "f2", "action": "tui.enter_mode", "args": { "name": "nav" } },
+        \\    { "key": "f3", "action": "tui.enter_mode", "args": { "name": "soft" } },
+        \\    { "key": "f4", "action": "tui.enter_mode", "args": { "name": "nav", "once": true } },
+        \\    { "key": "f5", "action": "tui.enter_mode", "args": { "name": "ghost" } },
         \\    { "key": "nav/f1", "action": "mine.nav" },
         \\    { "key": "nav/x", "action": null },
-        \\    { "key": "nav/s", "action": "tui:enter_mode", "args": { "name": "sub" } },
-        \\    { "key": "nav/q", "action": "tui:exit_all_modes" },
+        \\    { "key": "nav/s", "action": "tui.enter_mode", "args": { "name": "sub" } },
+        \\    { "key": "nav/q", "action": "tui.exit_all_modes" },
         \\    { "key": "sub/f1", "action": "mine.sub" },
-        \\    { "key": "soft/j", "action": "tui:toggle_timestamps" }
+        \\    { "key": "soft/j", "action": "tui.toggle_timestamps" }
         \\  ]
         \\}
     );
@@ -7988,8 +7988,8 @@ test "editor bottom border displays pending $keys and active $mode" {
         \\  },
         \\  "modes": { "transcript": { "exclusive": true } },
         \\  "keys": [
-        \\    { "key": "ctrl+s>t", "action": "tui:enter_mode", "args": { "name": "transcript" } },
-        \\    { "key": "transcript/g>g", "action": "tui:toggle_timestamps" }
+        \\    { "key": "ctrl+s>t", "action": "tui.enter_mode", "args": { "name": "transcript" } },
+        \\    { "key": "transcript/g>g", "action": "tui.toggle_timestamps" }
         \\  ]
         \\}
     );
@@ -8157,7 +8157,7 @@ test "editor keys work via default TUI actions and can be rebound or unbound" {
 
     // Rebinding ctrl+a moves cursor_home to f1; blocking ctrl+k makes ctrl+k do nothing.
     try harness.setKeys(&.{
-        .{ .key = "f1", .action = "tui:cursor_home" },
+        .{ .key = "f1", .action = "tui.cursor_home" },
         .{ .key = "ctrl+k", .action = null },
     });
     try tui.editor.insert("hello");
@@ -8182,9 +8182,9 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
         \\{
         \\  "modes": { "transcript": { "exclusive": true } },
         \\  "keys": [
-        \\    { "key": "ctrl+s>t", "action": "tui:enter_mode", "args": { "name": "transcript" } },
-        \\    { "key": "ctrl+s>a>b", "action": "tui:toggle_timestamps" },
-        \\    { "key": "ctrl+s>q", "action": "tui:quit" }
+        \\    { "key": "ctrl+s>t", "action": "tui.enter_mode", "args": { "name": "transcript" } },
+        \\    { "key": "ctrl+s>a>b", "action": "tui.toggle_timestamps" },
+        \\    { "key": "ctrl+s>q", "action": "tui.quit" }
         \\  ]
         \\}
     );
@@ -8226,7 +8226,7 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
         \\{
         \\  "key_hints": 0,
         \\  "keys": [
-        \\    { "key": "ctrl+s>t", "action": "tui:toggle_timestamps" }
+        \\    { "key": "ctrl+s>t", "action": "tui.toggle_timestamps" }
         \\  ]
         \\}
     );
@@ -8235,7 +8235,7 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
     try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
 }
 
-test "pressing ? shows active bindings in exclusive modes and pending prefixes, and tui:show_keys toggles globally" {
+test "pressing ? shows active bindings in exclusive modes and pending prefixes, and tui.show_keys toggles globally" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -8284,13 +8284,13 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(@as(u8, 0), tui.mode_depth);
 
-    // 3. Non-exclusive mode still types ? into the editor, while global tui:show_keys shows "keys".
+    // 3. Non-exclusive mode still types ? into the editor, while global tui.show_keys shows "keys".
     try harness.setOptions(
         \\{
         \\  "modes": { "soft": { "exclusive": false } },
         \\  "keys": [
-        \\    { "key": "f1", "action": "tui:show_keys" },
-        \\    { "key": "f2", "action": "tui:enter_mode", "args": { "name": "soft" } }
+        \\    { "key": "f1", "action": "tui.show_keys" },
+        \\    { "key": "f2", "action": "tui.enter_mode", "args": { "name": "soft" } }
         \\  ]
         \\}
     );

@@ -4249,9 +4249,6 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
     const name = textField(state, arena, 1, "jig.action", "name", true).?;
     if (name.len == 0) lua.raise(state, "jig.action: name must not be empty", .{});
-    if (std.mem.findScalar(u8, name, ':') != null) {
-        lua.raise(state, "jig.action: name must not contain ':'", .{});
-    }
     var parts = std.mem.splitScalar(u8, name, '.');
     while (parts.next()) |part| {
         if (part.len == 0) lua.raise(state, "jig.action: invalid action name {s}", .{name});
@@ -4425,12 +4422,16 @@ fn uiAction(state_or_null: ?State) callconv(.c) c_int {
         lua.raise(state, "jig.ui.action: name must be a string", .{});
     }
     const full = lua.string(state, 1).?;
-    const colon = std.mem.findScalar(u8, full, ':') orelse
-        lua.raise(state, "jig.ui.action: name must be '<ui>:<action>'", .{});
-    const ui_name = full[0..colon];
-    const action_name = full[colon + 1 ..];
-    if (ui_name.len == 0 or action_name.len == 0 or std.mem.findScalar(u8, action_name, ':') != null) {
-        lua.raise(state, "jig.ui.action: name must be '<ui>:<action>'", .{});
+    const dot = std.mem.findScalar(u8, full, '.') orelse
+        lua.raise(state, "jig.ui.action: name must be '<ui>.<action>'", .{});
+    const ui_name = full[0..dot];
+    const action_name = full[dot + 1 ..];
+    if (ui_name.len == 0 or action_name.len == 0) {
+        lua.raise(state, "jig.ui.action: name must be '<ui>.<action>'", .{});
+    }
+    var parts = std.mem.splitScalar(u8, action_name, '.');
+    while (parts.next()) |part| {
+        if (part.len == 0) lua.raise(state, "jig.ui.action: name must be '<ui>.<action>'", .{});
     }
     const args_json: []const u8 = switch (c.lua_type(state, 2)) {
         c.LUA_TNONE, c.LUA_TNIL => "",
@@ -9627,8 +9628,8 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
     // Validation errors.
     const invalid = [_][]const u8{
         "jig.action { name = '', label = 'x', execute = function() end }",
-        "jig.action { name = 'tui:foo', label = 'x', execute = function() end }",
         "jig.action { name = 'a..b', label = 'x', execute = function() end }",
+        "jig.action { name = '.a', label = 'x', execute = function() end }",
         "jig.action { name = 'compact', label = 'x', execute = function() end }",
         "jig.action { name = 'ok', label = '', execute = function() end }",
         "jig.action { name = 'ok', label = 'Ok', execute = 1 }",
@@ -9666,14 +9667,14 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
     t.host.core = .{ .ctx = &rec, .run_ui_action = Recorder.run };
 
     try t.loadClean(
-        \\assert(jig.ui.action("tui:open_editor", { path = "init.lua" }) == true)
-        \\assert(jig.ui.action("tui:suspend") == true)
+        \\assert(jig.ui.action("tui.open_editor", { path = "init.lua" }) == true)
+        \\assert(jig.ui.action("tui.suspend") == true)
         \\jig.action {
         \\  name = "edit.cfg",
         \\  label = "Edit",
         \\  ui = "tui",
         \\  execute = function()
-        \\    assert(jig.ui.action("tui:open_editor", { path = "a.lua" }) == true)
+        \\    assert(jig.ui.action("tui.open_editor", { path = "a.lua" }) == true)
         \\  end,
         \\}
     );
@@ -9685,15 +9686,15 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
     );
 
     rec.allow = false;
-    try t.loadClean("assert(jig.ui.action('tui:nope') == false)");
+    try t.loadClean("assert(jig.ui.action('tui.nope') == false)");
 
     const invalid = [_][]const u8{
         "jig.ui.action(1)",
-        "jig.ui.action('no_colon')",
-        "jig.ui.action(':action')",
-        "jig.ui.action('tui:')",
-        "jig.ui.action('tui:a:b')",
-        "jig.ui.action('tui:ok', 'bad')",
+        "jig.ui.action('no_dot')",
+        "jig.ui.action('.action')",
+        "jig.ui.action('tui.')",
+        "jig.ui.action('tui..a')",
+        "jig.ui.action('tui.ok', 'bad')",
     };
     for (invalid) |code| {
         const before = t.host.notices.items.len;

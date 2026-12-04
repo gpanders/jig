@@ -29,10 +29,10 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
 | `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
-| `thinking` | `"hidden"` | How thinking blocks show: `"hidden"`, `"collapsed"` to one label each, or `"expanded"` in full. `tui:cycle_thinking` changes it until the option changes. |
-| `tools` | `"coalesced"` | How tool calls show: `"coalesced"` shows the calls between two replies as one row, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui:cycle_tools` changes it until the option changes. |
+| `thinking` | `"hidden"` | How thinking blocks show: `"hidden"`, `"collapsed"` to one label each, or `"expanded"` in full. `tui.cycle_thinking` changes it until the option changes. |
+| `tools` | `"coalesced"` | How tool calls show: `"coalesced"` shows the calls between two replies as one row, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui.cycle_tools` changes it until the option changes. |
 | `divider` | `900` | Seconds. A prompt that comes more than this long after the latest time above it has a dim rule with its local time, and the date when the day changed. `0` shows no rules. |
-| `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui:toggle_timestamps` changes it until the option changes. |
+| `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui.toggle_timestamps` changes it until the option changes. |
 | `footer` | `{}` | Rows below the editor. Empty by default. `nil` resets to the default. |
 | `editor` | Activity on top | Editor borders. Defaults to activity and spinner on top, empty bottom. `nil` resets to the default. |
 | `window_title` | `"$title"` | Terminal window title template (OSC 2). Falls back to the working directory basename when a non-empty template expands to empty. `""` disables title updates. |

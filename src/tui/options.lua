@@ -118,7 +118,7 @@
 
 ---@class jig.ui.TuiKeyBinding One key binding entry.
 ---@field key string Key or sequence spelling (such as `"ctrl+g"` or `"ctrl+s>t"`), optionally prefixed with `mode/`.
----@field action string? Action name (such as `"tui:quit"` or `"interrupt"`), or nil to block the key in its mode.
+---@field action string? Action name (such as `"tui.quit"` or `"interrupt"`), or nil to block the key in its mode.
 ---@field args table? Optional arguments passed to the action.
 
 ---@class jig.ui.TuiMode Named key mode settings.
