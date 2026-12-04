@@ -18,7 +18,8 @@ jig.tool {
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `name` | Yes | Tool name. Reusing an existing name replaces that tool. |
+| `extends` | No | Name of an existing registered tool to extend. Omitted fields inherit from that tool. |
+| `name` | Yes (unless `extends` is set) | Tool name. Defaults to `extends` when omitted. Reusing an existing name replaces that tool. |
 | `description` | No | Description shown to the model. Default: `""`. |
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that turn to `{ description, visibility, background }`. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
@@ -26,7 +27,7 @@ jig.tool {
 | `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: `false`. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
 | `background` | No | How the tool runs in the background: `"allowed"` (default, adds a `background` boolean parameter), `"always"` (every call runs as a job and returns its number at once), or `"never"` (always foreground, no `background` parameter). |
-| `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
+| `execute` | Yes (unless `extends` is set) | Function `execute(ctx, args)` that runs the tool. |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
 
@@ -152,13 +153,13 @@ Jig tracks text files read with `read` or modified with `write` or `edit` (inclu
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
 - `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ text = text, details = details })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
 
-## Replace a built-in tool
+## Extend or replace a built-in tool
 
-Registering a tool with an existing name replaces it. Inside the replacement, `ctx.tools[name]` refers to the previous implementation and runs as part of the same call without running hooks again.
+Set `extends = "<name>"` to extend an existing registered tool. Every omitted field inherits from that tool (`name`, `description`, `prompt`, `parameters`, `actions`, `read_only`, annotations, `visibility`, `background`, `execute`, `rendercall`, and `renderresult`). Leaving `name` out replaces the extended tool in place. Setting a different `name` registers a derived tool. Inside the extending tool, `ctx.tools[base_name]` calls the extended tool directly as part of the same call without running hooks again.
+
+Registering a tool with an existing `name` and no `extends` replaces that tool from scratch without inheriting fields or renderers.
 
 `jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, actions, read_only, visibility, background, annotations }` for any registered tool (including `agent` and connected MCP tools), or `nil` if unregistered. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
-
-Pass `actions` through so existing key bindings (such as `bash.stop` and `bash.background`) continue to work:
 
 ```lua
 local bash = jig.tools.bash
@@ -167,11 +168,9 @@ parameters.properties.reason = { type = "string", description = "Why the command
 table.insert(bash.prompt, "Give each bash command a short `reason`.")
 
 jig.tool {
-  name = "bash",
-  description = bash.description,
+  extends = "bash",
   prompt = bash.prompt,
   parameters = parameters,
-  actions = bash.actions,
   execute = function(ctx, args)
     args.reason = nil
     return ctx.tools.bash.execute(args)
@@ -189,18 +188,12 @@ jig.tool {
 
 See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for complete examples.
 
-You can also replace an MCP tool to highlight a code argument when its server does not set `contentMediaType` in its input schema:
+You can also extend an MCP tool to highlight a code argument when its server does not set `contentMediaType` in its input schema:
 
 ```lua
-local runner = jig.tools.sandbox__run
-if runner then
+if jig.tools.sandbox__run then
   jig.tool {
-    name = runner.name,
-    description = runner.description,
-    parameters = runner.parameters,
-    execute = function(ctx, args)
-      return ctx.tools[runner.name].execute(args)
-    end,
+    extends = "sandbox__run",
     rendercall = function(_, args)
       return args.description or "", { { bundle = { ["text/javascript"] = args.code or "" } } }
     end,

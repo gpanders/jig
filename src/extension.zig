@@ -2294,7 +2294,8 @@ fn encode(state: State, arena: Allocator, index: c_int, who: []const u8) []const
 
 const LuaTool = struct {
     host: *Host,
-    execute: c_int,
+    base: ?*const tools.Tool,
+    execute: ?c_int,
     prompt: ?c_int,
     render_call: ?c_int,
     render_result: ?c_int,
@@ -2308,11 +2309,25 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     const arena = host.kept.allocator();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
 
-    const name = stringField(state, arena, 1, who, "name", true).?;
-    const description = stringField(state, arena, 1, who, "description", false) orelse "";
+    const base: ?*const tools.Tool = if (stringField(state, arena, 1, who, "extends", false)) |extends_name|
+        host.registered(extends_name) orelse lua.raise(state, who ++ ": unknown tool '{s}'", .{extends_name})
+    else
+        null;
+    const name = stringField(state, arena, 1, who, "name", base == null) orelse base.?.name;
+    const description = stringField(state, arena, 1, who, "description", false) orelse
+        if (base) |b| b.description else "";
     var prompt_ref: ?c_int = null;
+    var prompt_inherited = false;
     const guidelines = guidelines: {
         const kind = c.lua_getfield(state, 1, "prompt");
+        if (kind == c.LUA_TNIL) {
+            c.lua_settop(state, -2);
+            if (base) |b| {
+                prompt_inherited = true;
+                break :guidelines b.prompt;
+            }
+            break :guidelines &.{};
+        }
         if (kind == c.LUA_TFUNCTION) {
             prompt_ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
             break :guidelines &.{};
@@ -2325,7 +2340,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         const kind = c.lua_getfield(state, 1, "parameters");
         defer c.lua_settop(state, -2);
         if (kind == c.LUA_TNIL) {
-            break :parameters "{\"type\":\"object\",\"properties\":{}}";
+            break :parameters if (base) |b| b.parameters_json else "{\"type\":\"object\",\"properties\":{}}";
         }
         if (kind != c.LUA_TTABLE) {
             lua.raise(state, who ++ ": parameters must be a table", .{});
@@ -2335,7 +2350,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     const offered = offered: {
         const kind = c.lua_getfield(state, 1, "actions");
         defer c.lua_settop(state, -2);
-        if (kind == c.LUA_TNIL) break :offered &.{};
+        if (kind == c.LUA_TNIL) break :offered if (base) |b| b.actions else &.{};
         const bad = who ++ ": actions must be a list of {{ name, label }}";
         if (kind != c.LUA_TTABLE) lua.raise(state, bad, .{});
         const list = arena.alloc(tools.Action, c.lua_rawlen(state, -1)) catch outOfMemory(state);
@@ -2349,9 +2364,16 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         }
         break :offered list;
     };
-    const read_only = boolField(state, 1, who, "read_only");
+    const annotations: tools.Annotations = annotations: {
+        const kind = c.lua_getfield(state, 1, "read_only");
+        c.lua_settop(state, -2);
+        var out = if (base) |b| b.annotations else tools.Annotations{};
+        if (kind != c.LUA_TNIL) out.read_only = boolField(state, 1, who, "read_only");
+        break :annotations out;
+    };
     const visibility: tools.Visibility = blk: {
-        const raw = stringField(state, arena, 1, who, "visibility", false) orelse break :blk .both;
+        const raw = stringField(state, arena, 1, who, "visibility", false) orelse
+            break :blk if (base) |b| b.visibility else .both;
         break :blk std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
             state,
             "{s}: visibility must be one of both, direct, lua, deferred",
@@ -2359,7 +2381,8 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         );
     };
     const background: tools.Tool.Background = blk: {
-        const raw = stringField(state, arena, 1, who, "background", false) orelse break :blk .allowed;
+        const raw = stringField(state, arena, 1, who, "background", false) orelse
+            break :blk if (base) |b| b.background else .allowed;
         break :blk std.meta.stringToEnum(tools.Tool.Background, raw) orelse lua.raise(
             state,
             "{s}: background must be one of always, allowed, never",
@@ -2369,7 +2392,8 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     const kept = arena.create(LuaTool) catch outOfMemory(state);
     kept.* = .{
         .host = host,
-        .execute = functionField(state, 1, who, "execute", true).?,
+        .base = base,
+        .execute = functionField(state, 1, who, "execute", base == null),
         .prompt = prompt_ref,
         .render_call = functionField(state, 1, who, "rendercall", false),
         .render_result = functionField(state, 1, who, "renderresult", false),
@@ -2379,11 +2403,16 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .description = description,
         .parameters_json = parameters,
         .prompt = guidelines,
-        .prompt_for = if (prompt_ref != null) buildPrompt else null,
+        .prompt_for = if (prompt_ref != null or (prompt_inherited and base != null and base.?.prompt_for != null))
+            buildPrompt
+        else
+            null,
         .actions = offered,
-        .annotations = .{ .read_only = read_only },
+        .annotations = annotations,
+        .concurrent = if (base) |b| b.concurrent else false,
         .visibility = visibility,
         .background = background,
+        .namespace_description = if (base) |b| b.namespace_description else null,
         .ctx = kept,
         .execute = runTool,
         .render_call = showCall,
@@ -2394,6 +2423,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
 const ToolRun = struct {
     host: *Host,
     tool: *const tools.Tool,
+    exec_of: *const tools.Tool,
     lua_tool: *const LuaTool,
     arena: Allocator,
     args_json: []const u8,
@@ -2407,9 +2437,9 @@ const ToolRun = struct {
             self.problem = "the arguments are not JSON";
             return null;
         };
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute);
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute.?);
         pushBase(state, self.host, self.running.ctx.metadata, 3);
-        setTools(state, self.host, self.tool, .execute);
+        setTools(state, self.host, self.exec_of, .execute);
         c.lua_pushboolean(state, @intFromBool(self.running.ctx.background));
         c.lua_setfield(state, -2, "background");
         c.lua_pushlightuserdata(state, self.host);
@@ -2629,8 +2659,8 @@ fn returnedContent(
     }
 }
 
-/// Renderers of a tool: its own, or for a Lua tool without them those of the
-/// tool it took the place of.
+/// Renderers of a tool: its own, or for an extending Lua tool without them
+/// those of its `extends` base chain.
 const Renderer = union(enum) {
     lua: struct { function: c_int, of: *const tools.Tool },
     tool: *const tools.Tool,
@@ -2638,9 +2668,10 @@ const Renderer = union(enum) {
 
     fn of(comptime field: []const u8, target: *const tools.Tool) Renderer {
         var at: ?*const tools.Tool = target;
-        while (at) |found| : (at = found.previous) {
+        while (at) |found| {
             if (luaTool(found)) |lua_tool| {
                 if (@field(lua_tool, field)) |function| return .{ .lua = .{ .function = function, .of = found } };
+                at = lua_tool.base;
             } else return if (@field(found, field) != null) .{ .tool = found } else .none;
         }
         return .none;
@@ -2664,32 +2695,66 @@ fn renderFailure(
 }
 
 fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
-    const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
-    const host = lua_tool.host;
-    var run: ToolRun = .{
-        .host = host,
-        .tool = self,
-        .lua_tool = lua_tool,
-        .arena = arena,
-        .args_json = args_json,
-        .running = .{ .ctx = ctx, .arena = arena },
-    };
-    var work: Host.Job = undefined;
-    work.init(host, .task, ctx.abort);
-    defer work.deinit();
-    work.running = &run.running;
-    work.request.ctx = &run;
-    work.request.start = ToolRun.start;
-    work.request.finish = ToolRun.finish;
-    host.lua_actor.call(&work.request);
-    // The model gets the traceback too: it may have written the tool.
-    var result = if (work.request.failure) |failure|
-        tools.fail(arena, "{s}", .{failure})
-    else if (run.problem) |problem|
-        tools.fail(arena, "{s}: {s}", .{ self.name, problem })
-    else
-        run.result;
-    result.nested = run.running.nested.items;
+    const host = luaTool(self).?.host;
+    var exec_at: *const tools.Tool = self;
+    while (luaTool(exec_at)) |lt| {
+        if (lt.execute != null) {
+            var run: ToolRun = .{
+                .host = host,
+                .tool = self,
+                .exec_of = exec_at,
+                .lua_tool = lt,
+                .arena = arena,
+                .args_json = args_json,
+                .running = .{ .ctx = ctx, .arena = arena },
+            };
+            var work: Host.Job = undefined;
+            work.init(host, .task, ctx.abort);
+            defer work.deinit();
+            work.running = &run.running;
+            work.request.ctx = &run;
+            work.request.start = ToolRun.start;
+            work.request.finish = ToolRun.finish;
+            host.lua_actor.call(&work.request);
+            // The model gets the traceback too: it may have written the tool.
+            var result = if (work.request.failure) |failure|
+                tools.fail(arena, "{s}", .{failure})
+            else if (run.problem) |problem|
+                tools.fail(arena, "{s}: {s}", .{ self.name, problem })
+            else
+                run.result;
+            result.nested = run.running.nested.items;
+            return result;
+        }
+        exec_at = lt.base.?;
+    }
+
+    var result = exec_at.execute(exec_at, ctx, arena, args_json);
+    switch (Renderer.of("render_result", self)) {
+        .lua => |renderer| {
+            var show: ResultShow = .{
+                .host = host,
+                .function = renderer.function,
+                .of = renderer.of,
+                .arena = arena,
+                .text = result.text,
+                .details_json = result.details_json,
+                .ctx = .{ .cwd = ctx.metadata.cwd orelse "", .session = ctx.metadata.session, .tools = ctx.tools },
+            };
+            var work: Host.Job = undefined;
+            work.init(host, .render, null);
+            defer work.deinit();
+            work.rendering = .{ .ctx = show.ctx };
+            if (host.runBody(&work, ResultShow, ResultShow.body, &show)) {
+                result.summary = show.shown.summary;
+                const body = show.shown.body;
+                result.body = tools.withImages(arena, body, result.images, result.text) catch body;
+            } else |_| if (work.request.stopped != .interrupted) {
+                host.showLine(.err, renderFailure(arena, self.name, "renderresult", work.message()));
+            }
+        },
+        else => {},
+    }
     return result;
 }
 
@@ -3603,15 +3668,19 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const own: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
+    const own_base = if (luaTool(own)) |lt| lt.base else null;
     const method = c.lua_tointegerx(state, c.lua_upvalueindex(3), null);
     const found = found: {
         const name = lua.string(state, 2) orelse break :found null;
-        break :found if (std.mem.eql(u8, name, own.name)) own.previous else host.usable(name);
+        if (std.mem.eql(u8, name, own.name)) break :found own.previous;
+        if (own_base) |base| if (std.mem.eql(u8, name, base.name)) break :found base;
+        break :found host.usable(name);
     };
     const target = found orelse {
         c.lua_pushnil(state);
         return 1;
     };
+    const is_base = target == own.previous or (own_base != null and target == own_base.?);
     c.lua_createtable(state, 0, 3);
     inline for (.{
         .{ "execute", executeTool },
@@ -3620,7 +3689,7 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
     }) |entry| {
         c.lua_pushlightuserdata(state, host);
         c.lua_pushlightuserdata(state, @constCast(target));
-        c.lua_pushboolean(state, @intFromBool(target == own.previous));
+        c.lua_pushboolean(state, @intFromBool(is_base));
         c.lua_pushinteger(state, method);
         c.lua_pushcclosure(state, entry[1], 4);
         c.lua_setfield(state, -2, entry[0]);
@@ -3812,10 +3881,16 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     });
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
-    if (luaTool(described)) |lt| {
-        if (lt.prompt) |ref| {
-            _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
-            c.lua_setfield(state, -2, "prompt");
+    if (described.prompt_for != null) {
+        var at: ?*const tools.Tool = described;
+        while (at) |cur| {
+            const lt = luaTool(cur) orelse break;
+            if (lt.prompt) |ref| {
+                _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, ref);
+                c.lua_setfield(state, -2, "prompt");
+                break;
+            }
+            at = lt.base;
         }
     }
     return 1;
@@ -4016,23 +4091,33 @@ fn buildPrompt(
     base: []const []const u8,
     offered: tools.Set,
 ) Allocator.Error![]const []const u8 {
-    const lt = luaTool(self) orelse return base;
-    const prompt_fn = lt.prompt orelse return base;
-    var build: PromptBuild = .{
-        .function = prompt_fn,
-        .arena = arena,
-        .offered = offered,
-    };
-    var work: Host.Job = undefined;
-    work.init(lt.host, .render, null);
-    defer work.deinit();
-    lt.host.runBody(&work, PromptBuild, PromptBuild.body, &build) catch {
-        if (work.request.stopped != .interrupted) {
-            lt.host.showLine(.err, renderFailure(arena, self.name, "prompt", work.message()));
+    var at: ?*const tools.Tool = self;
+    while (at) |found| {
+        if (luaTool(found)) |lt| {
+            if (lt.prompt) |prompt_fn| {
+                var build: PromptBuild = .{
+                    .function = prompt_fn,
+                    .arena = arena,
+                    .offered = offered,
+                };
+                var work: Host.Job = undefined;
+                work.init(lt.host, .render, null);
+                defer work.deinit();
+                lt.host.runBody(&work, PromptBuild, PromptBuild.body, &build) catch {
+                    if (work.request.stopped != .interrupted) {
+                        lt.host.showLine(.err, renderFailure(arena, self.name, "prompt", work.message()));
+                    }
+                    return base;
+                };
+                return build.lines;
+            }
+            at = lt.base;
+        } else {
+            const build = found.prompt_for orelse return base;
+            return build(found, arena, base, offered);
         }
-        return base;
-    };
-    return build.lines;
+    }
+    return base;
 }
 
 /// Pushes the `jig.usage` table onto the Lua stack.
@@ -6638,17 +6723,18 @@ test "the output of a tool that a Lua tool runs shows in the call of the Lua too
     try testing.expectEqualStrings("call-outer: part\n", shown.calls.items);
 }
 
-test "replacement Lua tool inherits renderers from replaced tool" {
+test "jig.tool extends inherits renderers and plain replacement does not" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
-        \\jig.tool { name = "read", execute = function(ctx, args)
+        \\jig.tool { extends = "read", execute = function(ctx, args)
         \\  local text, err, details = ctx.tools.read.execute(args)
         \\  return text and text:upper(), err, details
         \\end }
         \\jig.tool { name = "loud", execute = function(ctx, args) return ctx.tools.read.execute(args) end }
+        \\jig.tool { name = "write", execute = function(ctx, args) return ctx.tools.write.execute(args) end }
         \\assert(jig.tools.read.renderresult == nil and jig.tools.read.rendercall == nil)
     );
     const arena = t.dir.arena();
@@ -6663,6 +6749,13 @@ test "replacement Lua tool inherits renderers from replaced tool" {
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
     try testing.expectEqual(@as(usize, 0), t.call("loud", args).summary.len);
+
+    // Replacing a tool by name without `extends` does not implicitly inherit renderers.
+    const write_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"hi\\n\"}}", .{path});
+    const plain_call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "write", write_args)).?;
+    try testing.expectEqualStrings(write_args, try tools.content.plain(arena, plain_call.summary));
+    const plain_res = t.call("write", write_args);
+    try testing.expectEqual(@as(usize, 0), plain_res.summary.len);
 }
 
 test "a Lua tool that returns what ctx.tools gave passes on its images" {
@@ -6727,18 +6820,16 @@ test "ctx.tools own name renders as replaced tool and defaults to raw without re
         \\end
         \\jig.tool { name = "plain", execute = function() return "text" end }
         \\jig.tool {
-        \\  name = "read",
-        \\  execute = function(ctx, args) return ctx.tools.read.execute(args) end,
+        \\  extends = "read",
         \\  rendercall = function(ctx, args)
         \\    local summary, open = ctx.tools.read.rendercall(args)
         \\    assert(open == nil, "an open read shows nothing more")
         \\    return join(summary, " ", ctx.tools.plain.rendercall({ a = 1 }))
         \\  end,
         \\}
-        \\-- A second replacement renders through the first.
+        \\-- A second extension renders through the first.
         \\jig.tool {
-        \\  name = "read",
-        \\  execute = function(ctx, args) return ctx.tools.read.execute(args) end,
+        \\  extends = "read",
         \\  rendercall = function(ctx, args) return join("[", ctx.tools.read.rendercall(args), "]") end,
         \\  renderresult = function(ctx, result)
         \\    local _, body = ctx.tools.plain.renderresult({ text = "raw" })
@@ -9324,6 +9415,135 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
     try testing.expectEqual(@as(usize, 1), fallback.len);
     try testing.expectEqualStrings("fallback", fallback[0]);
     try testing.expect(t.host.notices.items.len > 0);
+}
+
+test "jig.tool extends inherits all omitted fields, supports derived names, and rejects unknown base" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    const path = try t.dir.write("note.txt", "hello\n");
+
+    var kinds: tools.agent.Agents = .{};
+    try t.builder.register(kinds.tool());
+    try t.builder.register(.{
+        .name = "svc__run",
+        .description = "Run in service.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}}}",
+        .prompt = &.{"Service rule."},
+        .annotations = .{ .read_only = true, .idempotent = true, .title = "Run" },
+        .visibility = .lua,
+        .background = .never,
+        .namespace_description = "Service summary.",
+        .execute = struct {
+            fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, args: []const u8) tools.Result {
+                return tools.plainResult(a, args, false);
+            }
+        }.run,
+    });
+
+    try t.loadClean(
+        \\-- Extend MCP-like tool in place, overriding only rendercall (no name/execute/description/parameters).
+        \\jig.tool {
+        \\  extends = "svc__run",
+        \\  rendercall = function(_, args) return "run:" .. (args.code or "") end,
+        \\}
+        \\-- Extend built-in read with a new name and omit execute, overriding renderresult.
+        \\jig.tool {
+        \\  name = "tagged_read",
+        \\  extends = "read",
+        \\  renderresult = function(_, res) return "tagged", res.text end,
+        \\}
+        \\-- Extend built-in agent in place without touching prompt: inherits prompt_for, concurrent, background.
+        \\jig.tool {
+        \\  extends = "agent",
+        \\  description = "Custom agent.",
+        \\}
+        \\-- Extend a Lua tool that has a dynamic prompt(ctx): omitting prompt inherits it; setting prompt overrides it.
+        \\jig.tool {
+        \\  name = "dyn_base",
+        \\  prompt = function(ctx) return { ctx.tools.lua and "has-lua" or "no-lua" } end,
+        \\  execute = function(_, args) return "base:" .. (args.x or "") end,
+        \\}
+        \\jig.tool {
+        \\  name = "dyn_inherit",
+        \\  extends = "dyn_base",
+        \\}
+        \\jig.tool {
+        \\  name = "dyn_override",
+        \\  extends = "dyn_base",
+        \\  prompt = { "Static override." },
+        \\}
+        \\assert(type(jig.tools.dyn_inherit.prompt) == "function")
+        \\assert(type(jig.tools.dyn_override.prompt) == "table")
+        \\-- Derived name calling ctx.tools.<base>.execute runs base directly.
+        \\jig.tool {
+        \\  name = "derived_read",
+        \\  extends = "read",
+        \\  execute = function(ctx, args)
+        \\    local text, err, details = ctx.tools.read.execute(args)
+        \\    return text and ("DERIVED:" .. text), err, details
+        \\  end,
+        \\}
+    );
+
+    const made = t.builder.registry();
+
+    // svc__run preserved all metadata, annotations, namespace_description, visibility, background, execute.
+    const svc = made.find("svc__run").?;
+    try testing.expectEqualStrings("Run in service.", svc.description);
+    try testing.expectEqual(tools.Visibility.lua, svc.visibility);
+    try testing.expectEqual(tools.Tool.Background.never, svc.background);
+    try testing.expectEqualStrings("Service summary.", svc.namespace_description.?);
+    try testing.expectEqual(@as(?bool, true), svc.annotations.read_only);
+    try testing.expectEqual(@as(?bool, true), svc.annotations.idempotent);
+    try testing.expectEqualStrings("Run", svc.annotations.title.?);
+    const svc_res = t.call("svc__run", "{\"code\":\"1+1\"}");
+    try testing.expect(!svc_res.is_error);
+    try testing.expectEqualStrings("{\"code\":\"1+1\"}", svc_res.text);
+    const svc_call = (try made.renderCall(arena, .{}, "svc__run", "{\"code\":\"1+1\"}")).?;
+    try testing.expectEqualStrings("run:1+1", try tools.content.plain(arena, svc_call.summary));
+
+    // tagged_read inherited execute + rendercall from read, overrode renderresult.
+    const read_args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
+    const tagged_res = t.call("tagged_read", read_args);
+    try testing.expect(!tagged_res.is_error);
+    try testing.expectEqualStrings("tagged", try tools.content.plain(arena, tagged_res.summary));
+    try testing.expectEqualStrings("1│ hello\n", tagged_res.text);
+    const tagged_call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "tagged_read", read_args)).?;
+    try testing.expectEqualStrings("note.txt", try tools.content.plain(arena, tagged_call.summary));
+
+    // derived_read called ctx.tools.read.execute directly and inherited read's render_call.
+    const derived_res = t.call("derived_read", read_args);
+    try testing.expect(!derived_res.is_error);
+    try testing.expectEqualStrings("DERIVED:1│ hello\n", derived_res.text);
+
+    // Extended agent inherited concurrent, background = .always, and prompt_for.
+    const ext_agent = made.find("agent").?;
+    try testing.expectEqualStrings("Custom agent.", ext_agent.description);
+    try testing.expect(ext_agent.concurrent);
+    try testing.expectEqual(tools.Tool.Background.always, ext_agent.background);
+    try testing.expect(ext_agent.prompt_for != null);
+    var offered: tools.Set = .empty;
+    try offered.put(arena, "agent", try ext_agent.definition(arena));
+    try offered.put(arena, "lua", .{ .description = "Lua", .parameters_json = "{}", .visibility = .direct });
+    const agent_lines = try ext_agent.prompt_for.?(ext_agent, arena, ext_agent.prompt, offered);
+    try testing.expectEqualStrings(tools.agent.lua_guideline, agent_lines[agent_lines.len - 1]);
+
+    // dyn_inherit inherited dynamic prompt(ctx) and execute; dyn_override replaced prompt with static list.
+    const dyn_inherit = made.find("dyn_inherit").?;
+    const dyn_lines = try dyn_inherit.prompt_for.?(dyn_inherit, arena, dyn_inherit.prompt, offered);
+    try testing.expectEqual(@as(usize, 1), dyn_lines.len);
+    try testing.expectEqualStrings("has-lua", dyn_lines[0]);
+    try testing.expectEqualStrings("base:ok", t.call("dyn_inherit", "{\"x\":\"ok\"}").text);
+    const dyn_override = made.find("dyn_override").?;
+    try testing.expectEqual(@as(?@TypeOf(dyn_override.prompt_for.?), null), dyn_override.prompt_for);
+    try testing.expectEqualStrings("Static override.", dyn_override.prompt[0]);
+
+    // Unknown extends target fails cleanly.
+    try t.load("jig.tool { extends = 'nope' }");
+    try testing.expectEqualStrings("init.lua:1: jig.tool: unknown tool 'nope'", t.lastNotice());
+    try testing.expectEqual(@as(?*const tools.Tool, null), t.builder.registry().find("nope"));
 }
 
 const FixedUsage = struct {

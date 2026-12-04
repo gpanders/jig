@@ -7,11 +7,9 @@ parameters.properties.description = { type = "string", description = "What the c
 table.insert(bash.prompt, "Give each bash command a short `description` for the user.")
 
 jig.tool {
-  name = "bash",
-  description = bash.description,
+  extends = "bash",
   prompt = bash.prompt,
   parameters = parameters,
-  actions = bash.actions,
 
   execute = function(ctx, args)
     args.description = nil
