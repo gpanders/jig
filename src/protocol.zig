@@ -229,6 +229,8 @@ pub const Agent = struct {
     title: []const u8,
     /// Its working directory.
     cwd: []const u8,
+    /// Its status, with no retry.
+    status: Status = .{},
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);

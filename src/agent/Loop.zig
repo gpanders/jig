@@ -874,6 +874,15 @@ pub const Node = struct {
         };
     }
 
+    /// Its status without the retry. Borrows from it.
+    fn statusView(self: *const Node) protocol.Status {
+        var now: protocol.Status = .{ .blocked = self.loop.open_dialogs.blocked() };
+        if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
+        if (self.reported) |*shown| now.activity = .{ .text = shown.text(), .progress = shown.progress };
+        now.failure = self.failure;
+        return now;
+    }
+
     fn describe(self: *const Node) protocol.Agent {
         return .{
             .id = self.id,
@@ -882,6 +891,7 @@ pub const Node = struct {
             .name = self.name,
             .title = self.title,
             .cwd = self.cwd,
+            .status = self.statusView(),
         };
     }
 
@@ -1460,7 +1470,7 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
 fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Status.Retry) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = retry;
-    self.sendStatus(agent);
+    self.sendTo(agent, .{ .status = self.status(agent) catch return });
 }
 
 /// Sends the status of `agent` when its activity changed.
@@ -1479,9 +1489,11 @@ fn showActivity(self: *Loop, agent: *Node) void {
     self.sendStatus(agent);
 }
 
-/// Tells the subscribers of `agent` its status.
+/// Tells the subscribers of `agent` its status, and every UI the
+/// rest of its status.
 fn sendStatus(self: *Loop, agent: *Node) void {
     self.sendTo(agent, .{ .status = self.status(agent) catch return });
+    self.send(.{ .agent_update = wire.own(protocol.Agent, self.core.gpa, agent.describe()) catch return });
 }
 
 /// Tells the subscribers of each agent its status.
@@ -1529,13 +1541,8 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
 
 fn status(self: *Loop, agent: *const Node) error{OutOfMemory}!protocol.Status {
     const gpa = self.core.gpa;
-    var now: protocol.Status = .{ .blocked = self.open_dialogs.blocked() };
+    var now = try wire.own(protocol.Status, gpa, agent.statusView());
     errdefer now.deinit(gpa);
-    if (agent.run_started_ms) |ms| now.run = .{ .started_ms = ms };
-    if (agent.reported) |*shown| {
-        now.activity = .{ .text = try gpa.dupe(u8, shown.text()), .progress = shown.progress };
-    }
-    if (agent.failure) |text| now.failure = try gpa.dupe(u8, text);
     if (agent.retry) |retry| {
         now.retry = .{
             .attempt = retry.attempt,

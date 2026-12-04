@@ -51,11 +51,7 @@ export interface Option { label: string; detail: string; input: Input | null }
 
 export interface Input { value: string; placeholder: string }
 
-export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string }
-
-export interface Job { id: string; agent: string; call: string; tool: string; summary: string; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
-
-export type JobStatus = "completed" | "failed" | "stopped" | "exited" | "signal";
+export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string; status: Status }
 
 export interface Status { run: StatusRun | null; activity: Activity | null; blocked: StatusReason | null; retry: StatusRetry | null; failure: string | null }
 
@@ -66,6 +62,10 @@ export interface Activity { text: string; progress: number | null }
 export type StatusReason = "permission" | "question" | "auth";
 
 export interface StatusRetry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
+
+export interface Job { id: string; agent: string; call: string; tool: string; summary: string; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
+
+export type JobStatus = "completed" | "failed" | "stopped" | "exited" | "signal";
 
 export interface UiAction { name: string }
 

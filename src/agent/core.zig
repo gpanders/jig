@@ -3265,7 +3265,7 @@ test "a submitted prompt queues, starts, and streams text while active" {
     };
     try testing.expectEqualSlices(Tag, &.{ .queued_prompt, .response, .prompt_start }, order.items);
     try testing.expect(active_started.? >= before);
-    try testing.expectEqual(null, harness.log.events.last().?.status.run);
+    try testing.expectEqual(null, lastStatus(&harness.log).?.run);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
@@ -7463,6 +7463,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
+    harness.log.skip = helpers.isActionState;
     try harness.runAndWake("go");
     try testing.expectEqual(.ok, try harness.roundTrip(try changeDir("s", work)));
     try moves.wait(3);
@@ -7475,21 +7476,29 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     try testing.expectEqual(expected.len, moves.count);
     for (expected, moves.seen[0..moves.count]) |want, got| try testing.expectEqualStrings(want, got);
 
-    try harness.log.waitFor(.agent_update, 3);
     const Update = struct { id: []const u8, cwd: []const u8 };
     const updates = [_]Update{
         .{ .id = "s/1", .cwd = other },
         .{ .id = "s", .cwd = other },
         .{ .id = "s", .cwd = work },
     };
-    var seen: usize = 0;
-    for (harness.log.events.items) |event| {
-        if (event != .agent_update) continue;
-        try testing.expectEqualStrings(updates[seen].id, event.agent_update.id);
-        try testing.expectEqualStrings(updates[seen].cwd, event.agent_update.cwd);
-        seen += 1;
+    var moved: std.ArrayList(Update) = .empty;
+    var count: usize = 1;
+    while (moved.items.len < updates.len) : (count += 1) {
+        try harness.log.waitFor(.agent_update, count);
+        moved.clearRetainingCapacity();
+        var root_cwd: []const u8 = work;
+        var child_cwd: []const u8 = work;
+        for (harness.log.events.items) |event| {
+            if (event != .agent_update) continue;
+            const agent = event.agent_update;
+            const last = if (std.mem.eql(u8, agent.id, "s")) &root_cwd else &child_cwd;
+            if (std.mem.eql(u8, last.*, agent.cwd)) continue;
+            last.* = agent.cwd;
+            try moved.append(arena, .{ .id = agent.id, .cwd = agent.cwd });
+        }
     }
-    try testing.expectEqual(updates.len, seen);
+    try testing.expectEqualDeep(@as([]const Update, &updates), moved.items);
 }
 
 test "a UI cd finishes its change_directory hooks before the next run starts" {
@@ -9304,6 +9313,53 @@ test "a subscriber to a child agent gets the child agent's status and selection"
     try sub.waitForRunEnds(1);
 }
 
+test "a UI that is not subscribed to a child agent gets its status in agent updates" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+    harness.log.skip = helpers.isActionState;
+
+    try harness.run("go");
+    const started = for (harness.log.events.items) |event| switch (event) {
+        .agent_start => |agent| break agent,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("s/1", started.id);
+    var updates: usize = 1;
+    const working = while (true) : (updates += 1) {
+        try harness.log.waitFor(.agent_update, updates);
+        const update = for (harness.log.events.items) |event| switch (event) {
+            .agent_update => |agent| {
+                if (std.mem.eql(u8, agent.id, "s/1") and agent.status.activity != null) break agent;
+            },
+            else => {},
+        } else continue;
+        break update;
+    };
+    try testing.expect(working.status.run != null);
+    try testing.expectEqualStrings("Working", working.status.activity.?.text);
+
+    harness.script.release();
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+}
+
 test "a subscriber to a child agent gets its actions, and its interrupt ends the child agent's run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -10987,7 +11043,9 @@ test "UIs learn when an agent joins and leaves the tree" {
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
     try harness.subscribeFrom(second.deliveries());
-    const listed = second.events.items[0].response.outcome.result.attach.agents;
+    const listed = try arena.dupe(protocol.Agent, second.events.items[0].response.outcome.result.attach.agents);
+    try testing.expect(listed[2].status.run != null);
+    for (listed) |*agent| agent.status = .{};
     try testing.expectEqualDeep(&[_]protocol.Agent{
         .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work" },
         .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around", .cwd = "/work" },
@@ -11042,6 +11100,7 @@ test "set_title updates an agent's title for every UI, updates status, persists 
         options.journal = journal;
         try harness.initOptions(&.{}, options);
         defer harness.deinit();
+        harness.log.skip = helpers.isActionState;
 
         // Attach a second UI and check that the root agent appears in Attached.agents.
         try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
