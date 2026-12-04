@@ -2236,8 +2236,6 @@ pub const Stream = struct {
         const gpa = self.session.core.gpa;
         const id = try self.session.wireId(call.id);
         errdefer gpa.free(id);
-        const parent: ?[]const u8 = if (self.session.isRoot()) null else try gpa.dupe(u8, self.session.call_id);
-        errdefer if (parent) |owned| gpa.free(owned);
         const name = try gpa.dupe(u8, shown.name orelse call.name);
         errdefer gpa.free(name);
         const summary = try shown.summary.dupe(gpa);
@@ -2245,7 +2243,6 @@ pub const Stream = struct {
         const body = try tools.content.dupeBody(gpa, shown.body);
         self.session.send(.{ .tool_call = .{
             .id = id,
-            .parent = parent,
             .name = name,
             .summary = summary,
             .body = body,

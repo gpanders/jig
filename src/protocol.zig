@@ -509,8 +509,8 @@ pub const Message = union(enum) {
     /// Tool call initiated by the model, with rendered display arguments.
     tool_call: struct {
         id: []const u8,
-        /// The call that started the child agent that made this call. Null
-        /// for a call of the root session.
+        /// The call that this call runs inside, such as a call that a Lua
+        /// script makes. Null for a call that the agent's model makes.
         parent: ?[]const u8 = null,
         name: []const u8,
         /// One short line after the name of the tool.

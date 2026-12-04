@@ -4694,6 +4694,69 @@ test "a child agent's tool notices and output reach the child's subscribers" {
     }
 }
 
+test "a child agent's calls reach only its subscribers and name no parent call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "note",
+        .description = "Notes.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = noteTool,
+    });
+    try builder.register(kinds.tool());
+    kinds.definitions = try arena.dupe(agents.Definition, &.{agents.default});
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = session_id;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("n", "note", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "look" },
+        .{ .text = &.{"found"}, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    try harness.run("go");
+    try harness.log.waitFor(.agent_start, 1);
+    try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try harness.sendFrom(sub.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
+    });
+    try sub.waitFor(.replay_end, 1);
+    harness.script.release();
+    try sub.waitFor(.tool_result, 1);
+    try harness.log.waitForRunEnds(2);
+
+    var calls: usize = 0;
+    for (sub.events.items) |event| if (event == .tool_call) {
+        try testing.expectEqualStrings("note", event.tool_call.name);
+        try testing.expectEqual(null, event.tool_call.parent);
+        calls += 1;
+    };
+    try testing.expectEqual(1, calls);
+    try testing.expectEqual(1, sub.count(.tool_start));
+    for (harness.log.events.items) |event| switch (event) {
+        .tool_call => |call| try testing.expectEqualStrings("agent", call.name),
+        .tool_output => return error.TestUnexpectedResult,
+        else => {},
+    };
+    try testing.expectEqual(1, harness.log.count(.tool_start));
+    try testing.expectEqual(1, harness.log.count(.tool_result));
+}
+
 test "clients that subscribe to different agents each get their own transcript" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -5194,7 +5257,6 @@ test "a replay leaves out the running calls of child agents" {
 
     try harness.submit("go");
     held.entered.waitUncancelable(testing.io);
-    try harness.log.waitFor(.tool_output, 1);
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.subscribeFrom(second.deliveries());
@@ -5837,7 +5899,7 @@ test "the calls of the session and of its child agents keep long output in the d
         for (harness.log.events.items) |event| if (event == .tool_output) {
             try output_ids.append(arena, event.tool_output.call_id);
         };
-        try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "s/1/sub-1" }), output_ids.items);
+        try testing.expectEqualDeep(@as([]const []const u8, &.{"call-1"}), output_ids.items);
     }
 }
 
@@ -9114,26 +9176,6 @@ test "a child agent at the depth limit runs in a fresh context without the agent
     }, harness.script.answered(3).?.messages);
     const back = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
-
-    // Only the root session's replies stream to clients. The child agent's calls show under its own call.
-    harness.log.collect();
-    var replies: std.ArrayList(u8) = .empty;
-    var shown: std.ArrayList([]const u8) = .empty;
-    for (harness.log.events.items) |event| switch (event) {
-        .text_delta => |delta| try replies.appendSlice(arena, delta),
-        .tool_call => |call| {
-            if (call.parent) |parent| try testing.expectEqualStrings("call-1", parent);
-            try shown.append(arena, call.id);
-        },
-        else => {},
-    };
-    try testing.expectEqualStrings("waitingdone", replies.items);
-    std.mem.sort([]const u8, shown.items, {}, lessThanText);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "s/1/sub-1", "s/1/sub-2" }), shown.items);
-}
-
-fn lessThanText(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
 }
 
 test "the root agent has the prompt and tools of the default agent" {
@@ -10007,7 +10049,7 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
     );
 }
 
-test "background lua nests its tool calls and child agent tool calls under the lua call" {
+test "background lua nests its tool calls under the lua call and not its child agent's calls" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10058,7 +10100,6 @@ test "background lua nests its tool calls and child agent tool calls under the l
     var saw_nested_agent = false;
     var saw_nested_agent_start = false;
     var saw_nested_agent_result = false;
-    var saw_child_read = false;
     for (harness.log.events.items) |ev| {
         switch (ev) {
             .tool_call => |call| {
@@ -10069,10 +10110,7 @@ test "background lua nests its tool calls and child agent tool calls under the l
                     try testing.expectEqualStrings("l1", call.parent.?);
                     try testing.expectEqualStrings("agent", call.name);
                     saw_nested_agent = true;
-                } else if (std.mem.endsWith(u8, call.id, "/r1")) {
-                    try testing.expectEqualStrings("l1/1", call.parent.?);
-                    saw_child_read = true;
-                }
+                } else if (std.mem.endsWith(u8, call.id, "/r1")) return error.TestUnexpectedResult;
             },
             .tool_start => |start| {
                 if (std.mem.eql(u8, start.call_id, "l1/1")) saw_nested_agent_start = true;
@@ -10087,10 +10125,9 @@ test "background lua nests its tool calls and child agent tool calls under the l
     try testing.expect(saw_nested_agent);
     try testing.expect(saw_nested_agent_start);
     try testing.expect(saw_nested_agent_result);
-    try testing.expect(saw_child_read);
 }
 
-test "replaying root while background lua runs a child agent replays the nested agent call" {
+test "a root replay during background lua shows the nested agent call and not the child's calls" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10159,15 +10196,13 @@ test "replaying root while background lua runs a child agent replays the nested 
     });
     try late.waitFor(.replay_end, 1);
 
-    // Release the held child agent so it emits `read` (parent = "l1/1") and finishes.
+    // Release the held child agent so it emits `read` and finishes.
     harness.script.release();
     try harness.log.waitForRunEnds(2);
     try late.waitForRunEnds(1);
 
     var saw_lua = false;
     var saw_nested_agent = false;
-    var saw_nested_before_child = false;
-    var saw_child_read = false;
     for (late.events.items) |ev| {
         switch (ev) {
             .tool_call => |call| {
@@ -10178,9 +10213,7 @@ test "replaying root while background lua runs a child agent replays the nested 
                     try testing.expectEqualStrings("agent", call.name);
                     saw_nested_agent = true;
                 } else if (std.mem.endsWith(u8, call.id, "/r1")) {
-                    try testing.expectEqualStrings("l1/1", call.parent.?);
-                    saw_nested_before_child = saw_nested_agent;
-                    saw_child_read = true;
+                    return error.TestUnexpectedResult;
                 }
             },
             else => {},
@@ -10188,11 +10221,9 @@ test "replaying root while background lua runs a child agent replays the nested 
     }
     try testing.expect(saw_lua);
     try testing.expect(saw_nested_agent);
-    try testing.expect(saw_child_read);
-    try testing.expect(saw_nested_before_child);
 }
 
-test "replaying root while a detached agent spawned from lua still runs replays its nested call" {
+test "a root replay while a detached agent from lua runs shows its nested call and not the child's calls" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10266,8 +10297,6 @@ test "replaying root while a detached agent spawned from lua still runs replays 
     try late.waitForRunEnds(1);
 
     var saw_nested_agent = false;
-    var saw_nested_before_child = false;
-    var saw_child_read = false;
     for (late.events.items) |ev| {
         switch (ev) {
             .tool_call => |call| {
@@ -10275,17 +10304,13 @@ test "replaying root while a detached agent spawned from lua still runs replays 
                     try testing.expectEqualStrings("l1", call.parent.?);
                     saw_nested_agent = true;
                 } else if (std.mem.endsWith(u8, call.id, "/r1")) {
-                    try testing.expectEqualStrings("l1/1", call.parent.?);
-                    saw_nested_before_child = saw_nested_agent;
-                    saw_child_read = true;
+                    return error.TestUnexpectedResult;
                 }
             },
             else => {},
         }
     }
     try testing.expect(saw_nested_agent);
-    try testing.expect(saw_child_read);
-    try testing.expect(saw_nested_before_child);
 }
 
 test "agent prompt includes lua guidance only when lua is enabled" {

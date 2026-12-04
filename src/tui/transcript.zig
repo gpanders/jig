@@ -11,8 +11,7 @@ pub const State = enum { running, ok, failed };
 
 pub const ToolResult = struct {
     id: []const u8,
-    /// The call of the child agent that made this call. Null for a call of
-    /// the root session.
+    /// The call that this call runs inside. Null for a call of the model.
     parent: ?[]const u8 = null,
     /// The name of the tool.
     name: []const u8,
@@ -607,10 +606,10 @@ pub const Transcript = struct {
         };
     }
 
-    /// Where each item shows, by index. A call of a child agent nests under
-    /// the call that started the child agent, and shows only while that call
-    /// shows and is open. The root's calls between two replies make one
-    /// group. Hidden thinking, notices and events do not end a group.
+    /// Where each item shows, by index. A nested call nests under the call
+    /// that it runs inside, and shows only while that call shows and is
+    /// open. The model's calls between two replies make one group. Hidden
+    /// thinking, notices and events do not end a group.
     pub fn places(self: *const Transcript, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Place {
         const items = self.items.items;
         const out = try arena.alloc(Place, items.len);
@@ -1148,7 +1147,7 @@ test "text deltas join one assistant item" {
     try testing.expectEqualStrings("pong", transcript.items.items[0].assistant.text.items);
 }
 
-test "child agent calls nest after their parent call while other items append at end" {
+test "nested calls go after their parent call while other items append at the end" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
@@ -1183,7 +1182,7 @@ fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !prot
     return call;
 }
 
-test "the calls of a child agent nest under the call that started it" {
+test "nested calls nest under the call that they run inside" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();

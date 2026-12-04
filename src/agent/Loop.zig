@@ -142,23 +142,10 @@ const Clients = struct {
         agent: []const u8,
     };
 
-    /// The subscriptions to an agent, and to its root when `root` is set.
-    const Route = struct {
-        agent: []const u8,
-        root: ?[]const u8 = null,
-
-        fn wants(self: Route, subscribed: []const u8) bool {
-            if (std.mem.eql(u8, subscribed, self.agent)) return true;
-            const root = self.root orelse return false;
-            return std.mem.eql(u8, subscribed, root);
-        }
-    };
-
     /// The clients that a message goes to.
     const Audience = union(enum) {
-        /// The subscriptions to an agent, and to its root too when `root`
-        /// is set.
-        transcript: Route,
+        /// The subscriptions to the agent with this id.
+        transcript: []const u8,
         /// Each connection with a subscription, once.
         session,
     };
@@ -387,12 +374,12 @@ const Clients = struct {
     /// subscriptions to it, and any other message once to each subscribed
     /// connection. Without a subscriber, keeps recent notices and returned
     /// prompts for the next one and drops other messages.
-    fn send(self: *Clients, gpa: Allocator, agent: []const u8, root: ?[]const u8, message: protocol.Message) void {
+    fn send(self: *Clients, gpa: Allocator, agent: []const u8, message: protocol.Message) void {
         if (self.only) |peer| {
             return self.sendOnly(gpa, peer, if (forAgent(message)) self.only_agent else null, message);
         }
         const audience: Audience = if (forAgent(message))
-            .{ .transcript = .{ .agent = agent, .root = root } }
+            .{ .transcript = agent }
         else
             .session;
         self.sendOrKeep(gpa, audience, message);
@@ -401,7 +388,7 @@ const Clients = struct {
     /// Sends `message` to the subscribers of `agent` only.
     fn sendToAgent(self: *Clients, gpa: Allocator, agent: []const u8, message: protocol.Message) void {
         if (self.only) |peer| return self.sendOnly(gpa, peer, self.only_agent, message);
-        self.sendOrKeep(gpa, .{ .transcript = .{ .agent = agent } }, message);
+        self.sendOrKeep(gpa, .{ .transcript = agent }, message);
     }
 
     fn sendOnly(self: *Clients, gpa: Allocator, peer: Peer, agent: ?[]const u8, message: protocol.Message) void {
@@ -430,7 +417,7 @@ const Clients = struct {
             defer self.subscriptions.unlockPointers();
             for (self.subscriptions.items, 0..) |subscription, index| {
                 const wanted = switch (audience) {
-                    .transcript => |route| route.wants(subscription.agent),
+                    .transcript => |agent| std.mem.eql(u8, subscription.agent, agent),
                     .session => !self.subscribedBefore(subscription.peer.serial, index),
                 };
                 const agent = if (audience == .transcript) subscription.agent else null;
@@ -469,7 +456,7 @@ const Clients = struct {
             self.subscriptions.lockPointers();
             defer self.subscriptions.unlockPointers();
             for (self.subscriptions.items) |subscription| {
-                if (!audience.transcript.wants(subscription.agent)) continue;
+                if (!std.mem.eql(u8, subscription.agent, audience.transcript)) continue;
                 sent = true;
                 const copy = self.cloneFiltered(gpa, subscription.peer, message) catch continue;
                 subscription.peer.sendFor(subscription.agent, copy, self.budget);
@@ -1882,8 +1869,7 @@ fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.keep(agent, message);
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call, agent);
-    const shown = reachesUis(agent, message);
-    if (shown) self.observe(message);
+    self.observe(message);
     if (message == .notice) {
         self.noteFailure(agent, message.notice);
         return self.clients.sendToAgent(self.core.gpa, agent.id, message);
@@ -1892,8 +1878,7 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
         self.clients.sendToAgent(self.core.gpa, agent.id, message);
         return self.sendUsageAbove(agent);
     }
-    const root = self.rootAgent();
-    self.clients.send(self.core.gpa, agent.id, if (shown and agent != root) root.id else null, message);
+    self.clients.send(self.core.gpa, agent.id, message);
 }
 
 /// Sends the usage of each agent above `agent`, which counts `agent`'s.
@@ -1924,19 +1909,6 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
         },
         else => {},
     }
-}
-
-/// Whether the root's subscribers and the UIs get messages of the kind
-/// `kind` from `agent`.
-// TODO(jig-ui T-34): not the final design. UIs show a child agent's calls in
-// the root's transcript, but not its text or prompts, until they
-// subscribe to child agents.
-fn reachesUis(agent: *const Node, kind: std.meta.Tag(protocol.Message)) bool {
-    if (agent.parent == null) return true;
-    return switch (kind) {
-        .reply_start, .text_delta, .thinking_delta, .stream_discard, .user_message => false,
-        else => true,
-    };
 }
 
 /// Shows the dialog, which the loop owns, and keeps it open until it
@@ -4149,7 +4121,7 @@ fn send(self: *Loop, message: protocol.Message) void {
 /// Sends `message` as for `agent`: a message of its transcript or its
 /// queue reaches its subscribers only.
 fn sendTo(self: *Loop, agent: *const Node, message: protocol.Message) void {
-    self.clients.send(self.core.gpa, agent.id, null, message);
+    self.clients.send(self.core.gpa, agent.id, message);
 }
 
 fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
