@@ -1,10 +1,13 @@
 <script lang="ts">
-  import { usePane } from "../context.ts";
+  import { workspace } from "../stream.ts";
   import Dialog from "./Dialog.svelte";
 
-  const pane = usePane();
+  const named = $derived(workspace.connections.size > 1);
 </script>
 
-{#each pane.connection.dialogs as dialog (dialog.id)}
-  <Dialog {dialog} />
+{#each workspace.connections.values() as connection (connection)}
+  {@const session = named ? connection.title(connection.root) || connection.root : ""}
+  {#each connection.dialogs as dialog (dialog.id)}
+    <Dialog {dialog} {connection} {session} />
+  {/each}
 {/each}

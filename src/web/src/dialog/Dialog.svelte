@@ -1,12 +1,11 @@
 <script lang="ts">
   import Block from "../Block.svelte";
-  import { usePane } from "../context.ts";
+  import type { Connection } from "../connection.svelte.ts";
   import type { Answer, Choice, Dialog, Option, Question } from "../protocol.ts";
 
-  let { dialog }: { dialog: Dialog } = $props();
+  let { dialog, connection, session = "" }: { dialog: Dialog; connection: Connection; session?: string } = $props();
 
-  const pane = usePane();
-  const reply = (id: number, answer: Answer) => pane.connection.request("dialog_reply", { id, answer });
+  const reply = (id: number, answer: Answer) => connection.request("dialog_reply", { id, answer });
 
   const isField = (question: Question) => question.options.length === 1 && question.options[0].input != null;
 
@@ -78,6 +77,7 @@
 </script>
 
 <div class="dialog">
+  {#if session}<div class="from">{session}</div>{/if}
   {#each dialog.questions as question, at (at)}
     {@const answer = answers[at]}
     <div class="question" bind:this={sections[at]}>
@@ -134,6 +134,7 @@
 </div>
 
 <style>
+  .from { color: var(--muted); font-size: var(--smaller); }
   .dialog {
     border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px;
     display: flex; flex-direction: column; gap: 8px;

@@ -2,14 +2,14 @@ import { SvelteMap } from "svelte/reactivity";
 import { Feed } from "./feed.svelte.ts";
 import type { Pane } from "./pane.svelte.ts";
 import type { Agent, Attached, Dialog, Job, Level, Session, SessionChoice, UsageReport } from "./protocol.ts";
-import type { Notification, request as send } from "./rpc.ts";
-import { expandProject, listSessions, rootId, sessionOf, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
+import type { Notification, Request } from "./rpc.ts";
+import { expandProject, listSessions, rootId, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
 import { accepts, REPLAY_PAGE } from "./transcript/model.svelte.ts";
 
-/** The panes that show a connection's agents. */
+/** The panes that show a connection's agents, and the focused one among them. */
 export interface PaneHost {
-  panes(): Iterable<Pane>;
+  panes(): Pane[];
   focused(): Pane | undefined;
 }
 
@@ -36,7 +36,7 @@ export class Connection {
   #counts = new Map<string, number>();
   #selection = { model: "", level: null as Level | null };
 
-  constructor(readonly request: typeof send, readonly host: PaneHost) {}
+  constructor(readonly request: Request, readonly host: PaneHost) {}
 
   /** The ID of the session's root agent. */
   get root() {
@@ -95,22 +95,11 @@ export class Connection {
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
   }
 
-  /**
-   * Starts again on the session `id` before its core attaches. Panes on
-   * other sessions show its root agent.
-   */
-  open(id: string) {
+  /** Starts again before the core attaches, as on a new event stream. */
+  reset() {
     this.#live = false;
-    if (id !== this.session?.id) {
-      this.session = null;
-      this.agents = new SvelteMap();
-      this.jobs = new SvelteMap();
-      this.usage = null;
-    }
-    this.connecting = id;
     this.restartPending = "";
     this.dialogs = [];
-    for (const pane of [...this.host.panes()]) if (sessionOf(pane.agent) !== id) pane.show(id);
     for (const feed of this.feeds.values()) feed.clear();
   }
 
@@ -138,7 +127,7 @@ export class Connection {
     if (!this.feeds.has(root)) this.request("unsubscribe", root);
   }
 
-  /** Shows a line in the focused pane. */
+  /** Shows a line in the focused pane on this session, or in another pane on it. */
   note(level: string, text: string) {
     const feed = this.#fallback();
     if (feed) feed.transcript.note(level, text);
@@ -146,8 +135,8 @@ export class Connection {
   }
 
   #fallback() {
-    const focused = this.host.focused();
-    return focused ? this.feed(focused.agent) : this.feeds.get(this.root);
+    const pane = this.host.focused() ?? this.host.panes()[0];
+    return pane ? this.feed(pane.agent) : this.feeds.get(this.root);
   }
 
   handle(message: Notification) {
@@ -244,7 +233,7 @@ export class Connection {
   // Returned prompts go back to the focused pane's prompt box when it shows the agent.
   #returnPrompts(agent: string, text: string) {
     const focused = this.host.focused();
-    const pane = focused?.agent === agent ? focused : [...this.host.panes()].find((pane) => pane.agent === agent);
+    const pane = focused?.agent === agent ? focused : this.host.panes().find((pane) => pane.agent === agent);
     if (pane) pane.prompt = text + (pane.prompt ? `\n\n${pane.prompt}` : "");
   }
 

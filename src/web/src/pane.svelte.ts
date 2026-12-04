@@ -18,6 +18,8 @@ let nextAttachment = 1;
 /** A view of one agent, with its own scroll, prompt box and attachments. */
 export class Pane {
   readonly id = nextPane++;
+  /** The connection to the session of the pane's agent. */
+  connection = $state.raw<Connection>(null!);
   agent = $state("");
   feed = $state.raw<Feed>(null!);
   prompt = $state("");
@@ -29,18 +31,20 @@ export class Pane {
   /** The pane's element, which holds its transcript. */
   element: HTMLElement | null = null;
 
-  constructor(readonly connection: Connection, agent: string) {
+  constructor(connection: Connection, agent: string) {
+    this.connection = connection;
     this.agent = rootId(agent);
     this.feed = connection.retain(this.agent);
   }
 
-  /** Shows the agent `agent` in place of the one shown. */
-  show(agent: string) {
+  /** Shows the agent `agent`, of the session that `connection` connects to, in place of the one shown. */
+  show(agent: string, connection = this.connection) {
     const key = rootId(agent);
-    if (key === this.agent) return;
+    if (key === this.agent && connection === this.connection) return;
     this.connection.release(this.agent);
+    this.connection = connection;
     this.agent = key;
-    this.feed = this.connection.retain(key);
+    this.feed = connection.retain(key);
     this.pinned = true;
     this.unseen = false;
   }

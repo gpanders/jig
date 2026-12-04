@@ -14,8 +14,8 @@
     toggleSortReverse,
     unarchiveSession,
   } from "../sidebar/store.svelte.ts";
-  import { app, levels } from "../state.svelte.ts";
-  import { connection, openSession, reloadAll, showSidebar, view, workspace } from "../stream.ts";
+  import { app, levels, small } from "../state.svelte.ts";
+  import { openSession, reloadAll, showSidebar, view, workspace } from "../stream.ts";
 
   interface Command {
     label: string;
@@ -63,7 +63,7 @@
       result.push({ label: `${label}…`, placeholder, list });
     const pane = workspace.focused;
     if (!pane) return result;
-    const { feed, agent } = pane;
+    const { feed, agent, connection } = pane;
     const request = connection.request;
     const choices = levels(connection.models, feed.selection.model);
     for (const action of feed.available.values()) add(action.label, () => pane.run(action.name), action.description);
@@ -79,12 +79,14 @@
     }
     if (agent !== connection.root) add("Show the main agent", () => view(null));
     const pickAgent = (label: string, run: (agent: string) => void) => pick(label, "Choose an agent", () => agents(run));
-    pickAgent("Split right", (agent) => workspace.split("row", agent));
-    pickAgent("Split down", (agent) => workspace.split("column", agent));
+    if (!small.current) {
+      pickAgent("Split right", (agent) => workspace.split("row", agent));
+      pickAgent("Split down", (agent) => workspace.split("column", agent));
+    }
     pickAgent("New tab", (agent) => workspace.newTab(agent));
     if (workspace.panesOf().length > 1) {
       add("Focus next pane", () => workspace.focusNext(1));
-      add(workspace.tab.zoomed ? "Unzoom pane" : "Zoom pane", () => workspace.zoom());
+      if (!small.current) add(workspace.tab.zoomed ? "Unzoom pane" : "Zoom pane", () => workspace.zoom());
     }
     if (workspace.panes.size > 1) add("Close pane", () => workspace.close());
     if (workspace.layout.tabs.length > 1) {
@@ -92,18 +94,19 @@
       add("Previous tab", () => workspace.nextTab(-1));
       add("Close tab", () => workspace.closeTab());
     }
-    const others = sidebar.list.filter((entry) => entry.id !== connection.session?.id);
-    if (others.length > 0) {
-      const labels = projectLabels(others.map(sessionProject));
-      pick("Open session", "Open a session", () => others.map((entry) => {
-        const project = labels.get(sessionProject(entry)) ?? "";
-        const when = sessionWhen(entry.mtime_ms);
-        return {
-          label: entry.title || entry.preview || "Untitled",
-          hint: project ? `${project} · ${when}` : when,
-          run: () => openSession(entry.id),
-        };
-      }));
+    const labels = projectLabels(sidebar.list.map(sessionProject));
+    const sessions = (inSplit: boolean) => () => sidebar.list.map((entry) => {
+      const project = labels.get(sessionProject(entry)) ?? "";
+      const when = sessionWhen(entry.mtime_ms);
+      return {
+        label: entry.title || entry.preview || "Untitled",
+        hint: project ? `${project} · ${when}` : when,
+        run: () => openSession(entry.id, { inSplit }),
+      };
+    });
+    if (sidebar.list.length > 0) {
+      pick("Open session", "Open a session", sessions(false));
+      if (!small.current) pick("Open session in a split", "Open a session beside this pane", sessions(true));
     }
     if (connection.models.length > 1) {
       pick("Switch model", "Choose a model", () => connection.models.map((choice) => ({
@@ -140,6 +143,8 @@
 
   // The agents of the session, the main agent first.
   function agents(run: (agent: string) => void): Command[] {
+    const connection = workspace.focused?.connection;
+    if (!connection) return [];
     const known = [...connection.agents.values()];
     if (known.length === 0) return [{ label: "main", run: () => run(connection.root) }];
     return known.map((agent) => ({

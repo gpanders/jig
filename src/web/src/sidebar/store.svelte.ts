@@ -114,7 +114,8 @@ export async function deleteSession(id: string): Promise<string | null> {
 }
 
 export interface SidebarActions {
-  open(id: string, cwd?: string): void;
+  /** Opens the session `id`, a new one in `cwd` for "new", in the focused pane or in a split beside it. */
+  open(id: string, options?: { cwd?: string; inSplit?: boolean }): void;
   openDirPicker(): void;
   view(id: string | null): void;
   split(id: string | null): void;

@@ -1,3 +1,4 @@
+import { MediaQuery } from "svelte/reactivity";
 import type { Level, SessionChoice } from "./protocol.ts";
 import { narrow } from "./sidebar/store.svelte.ts";
 
@@ -52,6 +53,9 @@ function loadLook(): Look {
   } catch {}
   return look;
 }
+
+/** Whether the screen is too small for splits. It shows only the focused pane of a tab. */
+export const small = new MediaQuery("(max-width: 760px)");
 
 /** The page's own state, the same for every pane. */
 export const app = $state({

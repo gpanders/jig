@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { beforeEach, test } from "node:test";
+import { Connection } from "../src/connection.svelte.ts";
+import type { PaneHost } from "../src/connection.svelte.ts";
+import { Workspace } from "../src/workspace.svelte.ts";
+
+function setup() {
+  const opened: string[] = [];
+  const closed: string[] = [];
+  const workspace = new Workspace({
+    open(id: string, host: PaneHost) {
+      opened.push(id);
+      const connection = new Connection(() => 0, host);
+      connection.connecting = id;
+      return connection;
+    },
+    close(connection: Connection) {
+      closed.push(connection.root);
+    },
+  });
+  return { workspace, opened, closed };
+}
+
+function texts(workspace: Workspace, index: number) {
+  return workspace.panesOf()[index].feed.transcript.items.map((item) => ("text" in item ? item.text : item.kind));
+}
+
+beforeEach(() => sessionStorage.removeItem("jig.web.layout"));
+
+test("panes on two sessions get their own connections and transcripts", () => {
+  const { workspace, opened } = setup();
+  workspace.start("a");
+  workspace.split("row", "b/1");
+  assert.deepEqual(opened, ["a", "b"]);
+  const [first, second] = workspace.panesOf();
+  first.connection.handle({ method: "user_message", params: { text: "in a", time: 1 }, agent: "a" });
+  second.connection.handle({ method: "user_message", params: { text: "in b", time: 1 }, agent: "b/1" });
+  assert.deepEqual(texts(workspace, 0), ["in a"]);
+  assert.deepEqual(texts(workspace, 1), ["in b"]);
+});
+
+test("panes on one session share its connection", () => {
+  const { workspace, opened } = setup();
+  workspace.start("a");
+  workspace.split("row", "a/2");
+  workspace.newTab("a");
+  assert.deepEqual(opened, ["a"]);
+});
+
+test("closing the last pane on a session closes its connection", () => {
+  const { workspace, closed } = setup();
+  workspace.start("a");
+  workspace.split("row", "b");
+  workspace.split("column", "b/1");
+  workspace.close();
+  assert.deepEqual(closed, []);
+  workspace.close();
+  assert.deepEqual(closed, ["b"]);
+  assert.deepEqual([...workspace.connections.keys()], ["a"]);
+});
+
+test("showing another session's agent moves the pane to that session's connection", () => {
+  const { workspace, opened, closed } = setup();
+  workspace.start("a");
+  const pane = workspace.focused!;
+  workspace.show(pane, "b/3");
+  assert.equal(pane.connection.root, "b");
+  assert.equal(pane.agent, "b/3");
+  assert.deepEqual(opened, ["a", "b"]);
+  assert.deepEqual(closed, ["a"]);
+});
+
+test("a restored layout reopens the sessions of its panes", () => {
+  const first = setup();
+  first.workspace.start("a");
+  first.workspace.split("row", "b/1");
+  first.workspace.save();
+  const second = setup();
+  second.workspace.start("");
+  assert.deepEqual(second.opened, ["a", "b"]);
+  assert.deepEqual(second.workspace.panesOf().map((pane) => pane.agent), ["a", "b/1"]);
+});

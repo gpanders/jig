@@ -116,7 +116,7 @@
     const target = choice?.path ?? query.trim();
     if (!target) return;
     app.dirPickerOpen = false;
-    openSession("new", target);
+    openSession("new", { cwd: target });
   }
 
   function complete() {

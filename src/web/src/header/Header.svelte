@@ -1,14 +1,15 @@
 <script lang="ts">
   import { sidebar } from "../sidebar/store.svelte.ts";
   import { app } from "../state.svelte.ts";
-  import { connection, showSidebar, view, workspace } from "../stream.ts";
+  import { showSidebar, view, workspace } from "../stream.ts";
 
-  const agent = $derived(workspace.focused?.agent ?? connection.root);
-  const title = $derived(connection.title(agent));
+  const connection = $derived(workspace.focused?.connection);
+  const agent = $derived(workspace.focused?.agent ?? "");
+  const title = $derived(connection?.title(agent) ?? "");
   let input = $state<HTMLInputElement>();
 
   $effect(() => {
-    const cwd = connection.session?.cwd ?? "";
+    const cwd = connection?.session?.cwd ?? "";
     const label = title || cwd.replace(/\/+$/, "").split("/").pop() || cwd;
     document.title = label ? `${label} · jig` : "jig";
   });
@@ -21,7 +22,7 @@
   });
 
   function rename() {
-    if (connection.session) app.renaming = true;
+    if (connection?.session) app.renaming = true;
   }
 
   function keydown(event: KeyboardEvent) {
@@ -32,7 +33,7 @@
       event.preventDefault();
       const next = input!.value.trim();
       app.renaming = false;
-      connection.request("set_title", { agent, title: next });
+      connection?.request("set_title", { agent, title: next });
     }
   }
 </script>
@@ -51,7 +52,7 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
     </button>
   {/if}
-  {#if agent !== connection.root}
+  {#if connection && agent !== connection.root}
     <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{connection.title(connection.root) || "Untitled"}</button>
   {/if}
   {#if app.renaming}
@@ -60,7 +61,7 @@
     <button
       class="title"
       class:untitled={!title}
-      title={connection.session?.id ? `Rename session ${connection.session.id}` : "Rename session"}
+      title={connection?.session ? `Rename session ${connection.session.id}` : "Rename session"}
       onclick={rename}>{title || "Untitled"}</button
     >
   {/if}

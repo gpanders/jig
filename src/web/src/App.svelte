@@ -7,8 +7,8 @@
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { connectSidebar, narrow, rootId, sidebar } from "./sidebar/store.svelte.ts";
   import Split from "./Split.svelte";
-  import { app, startsOpen } from "./state.svelte.ts";
-  import { connection, openSession, showInHash, showSidebar, split, start, view, workspace } from "./stream.ts";
+  import { app, small, startsOpen } from "./state.svelte.ts";
+  import { focusedConnection, openSession, showInHash, showSidebar, split, start, view, workspace } from "./stream.ts";
   import TabBar from "./TabBar.svelte";
 
   const dark = matchMedia("(prefers-color-scheme: dark)");
@@ -26,7 +26,7 @@
       if (done) app.look.sidebarWidth = width;
       else document.body.style.setProperty("--sidebar-width", `${width}px`);
     },
-    fail: (text) => connection.note("err", text),
+    fail: (text) => focusedConnection()?.note("err", text),
   });
 
   $effect(() => {
@@ -39,11 +39,12 @@
   });
 
   $effect(() => {
-    sidebar.cwd = connection.session?.cwd ?? "";
-    sidebar.current = connection.session?.id ?? "";
+    const connection = focusedConnection();
+    sidebar.cwd = connection?.session?.cwd ?? "";
+    sidebar.current = connection?.session?.id ?? "";
     const agent = workspace.focused?.agent ?? "";
-    sidebar.viewing = agent && rootId(agent) !== connection.root ? agent : null;
-    sidebar.agents = [...connection.agents.values()];
+    sidebar.viewing = connection && agent && rootId(agent) !== connection.root ? agent : null;
+    sidebar.agents = connection ? [...connection.agents.values()] : [];
   });
 
   $effect(() => {
@@ -51,7 +52,7 @@
   });
 
   $effect(() => {
-    if (connection.session) showInHash(workspace.focused?.agent ?? "");
+    if (focusedConnection()?.session) showInHash(workspace.focused?.agent ?? "");
   });
 
   onMount(() => {
@@ -77,7 +78,7 @@
   <TabBar />
   <div class="tabs">
     {#each workspace.layout.tabs as tab, index (tab)}
-      <div class="tab" class:zooming={tab.zoomed} inert={index !== workspace.layout.current}>
+      <div class="tab" class:zooming={tab.zoomed || small.current} inert={index !== workspace.layout.current}>
         <Split node={tab.root} {tab} />
       </div>
     {/each}

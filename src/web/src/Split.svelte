@@ -3,17 +3,19 @@
   import { panesOf } from "./layout.ts";
   import PaneView from "./PaneView.svelte";
   import Self from "./Split.svelte";
+  import { small } from "./state.svelte.ts";
   import { workspace } from "./stream.ts";
 
   let { node, tab }: { node: Node; tab: Tab } = $props();
 
-  const header = $derived(panesOf(tab.root).length > 1);
+  const header = $derived(panesOf(tab.root).length > 1 && !small.current);
+  const zoomed = $derived(tab.zoomed || small.current);
 </script>
 
 {#if "pane" in node}
   {@const pane = workspace.panes.get(node.pane)}
   {#if pane}
-    <div class="cell" class:zoomed={tab.zoomed && tab.focused === node.pane} class:focused={tab.focused === node.pane}>
+    <div class="cell" class:zoomed={zoomed && tab.focused === node.pane} class:focused={tab.focused === node.pane}>
       <PaneView {pane} {header} />
     </div>
   {/if}

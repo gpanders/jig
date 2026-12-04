@@ -15,6 +15,12 @@ export type Notification = {
 
 type Done<M extends keyof Requests> = (result: Results[M] | undefined, error?: RpcError) => void;
 
+/** Sends a request to a core and calls `done` with its response. Returns the request's ID. */
+export type Request = <M extends keyof Requests>(
+  method: M,
+  ...[params, done]: Requests[M] extends null ? [params?: undefined, done?: Done<M>] : [params: Requests[M], done?: Done<M>]
+) => number;
+
 interface Pending {
   method: string;
   done?: (result: unknown, error?: RpcError) => void;
@@ -23,58 +29,52 @@ interface Pending {
 /** The ID of the attach request that opening the event stream sends. */
 export const ATTACH_ID = 1;
 
-const pending = new Map<number, Pending>();
-let nextId = 10;
-let client = "";
-let report: (text: string) => void = () => {};
+/** The requests of one UI client of `jig web`, which its event stream answers. */
+export class Rpc {
+  #pending = new Map<number, Pending>();
+  #nextId = 10;
+  /** The client ID that the event stream's hello names. */
+  client = "";
 
-/** Sets where the errors of requests show. */
-export function onRequestError(handler: (text: string) => void) {
-  report = handler;
-}
+  /** `report` shows the error of a request. */
+  constructor(readonly report: (text: string) => void) {}
 
-export function setClient(id: string) {
-  client = id;
-}
+  readonly request: Request = (method, ...[params, done]) => {
+    const id = this.#nextId++;
+    const message = params === undefined ? { id, method } : { id, method, params };
+    this.#pending.set(id, { method, done: done as Pending["done"] });
+    fetch(`/rpc?token=${encodeURIComponent(token)}&client=${this.client}`, {
+      method: "POST",
+      body: JSON.stringify(message),
+    }).then((response) => {
+      if (!response.ok) this.settle({ id, error: { code: "unsent", message: `HTTP ${response.status}` } });
+    }, () => this.settle({ id, error: { code: "unsent", message: "the proxy is not reachable" } }));
+    return id;
+  };
 
-export function request<M extends keyof Requests>(
-  method: M,
-  ...[params, done]: Requests[M] extends null ? [params?: undefined, done?: Done<M>] : [params: Requests[M], done?: Done<M>]
-): number {
-  const id = nextId++;
-  const message = params === undefined ? { id, method } : { id, method, params };
-  pending.set(id, { method, done: done as Pending["done"] });
-  fetch(`/rpc?token=${encodeURIComponent(token)}&client=${client}`, {
-    method: "POST",
-    body: JSON.stringify(message),
-  }).then((response) => {
-    if (!response.ok) settle({ id, error: { code: "unsent", message: `HTTP ${response.status}` } });
-  }, () => settle({ id, error: { code: "unsent", message: "the proxy is not reachable" } }));
-  return id;
-}
-
-/** Waits for the response to the attach request that the event stream sends. */
-export function expectAttach(done: Done<"attach">) {
-  pending.set(ATTACH_ID, { method: "attach", done: done as Pending["done"] });
-}
-
-export function settle(response: Response) {
-  const entry = pending.get(response.id);
-  if (!entry) return;
-  pending.delete(response.id);
-  if (response.error) {
-    report(`${entry.method}: ${response.error.code} ${response.error.message ?? ""}`.trim());
+  /** Waits for the response to the attach request that the event stream sends. */
+  expectAttach(done: Done<"attach">) {
+    this.#pending.set(ATTACH_ID, { method: "attach", done: done as Pending["done"] });
   }
-  entry.done?.(response.result, response.error);
-}
 
-/** Fails every pending request except `keep`, since the core will not answer them. */
-export function failPending(keep: number | null) {
-  for (const id of [...pending.keys()]) {
-    if (id !== keep) settle({ id, error: { code: "detached", message: "reconnected" } });
+  settle(response: Response) {
+    const entry = this.#pending.get(response.id);
+    if (!entry) return;
+    this.#pending.delete(response.id);
+    if (response.error) {
+      this.report(`${entry.method}: ${response.error.code} ${response.error.message ?? ""}`.trim());
+    }
+    entry.done?.(response.result, response.error);
   }
-}
 
-export function clearPending() {
-  pending.clear();
+  /** Fails every pending request except `keep`, since the core will not answer them. */
+  failPending(keep: number | null) {
+    for (const id of [...this.#pending.keys()]) {
+      if (id !== keep) this.settle({ id, error: { code: "detached", message: "reconnected" } });
+    }
+  }
+
+  clear() {
+    this.#pending.clear();
+  }
 }

@@ -1,8 +1,9 @@
 import { Connection } from "./connection.svelte.ts";
+import type { PaneHost } from "./connection.svelte.ts";
 import type { Attached, Requests } from "./protocol.ts";
-import { ATTACH_ID, clearPending, expectAttach, failPending, onRequestError, request, setClient, settle } from "./rpc.ts";
+import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response } from "./rpc.ts";
-import { listSessions, narrow, sessionOf, sidebar } from "./sidebar/store.svelte.ts";
+import { listSessions, narrow, sidebar } from "./sidebar/store.svelte.ts";
 import { app, defaults, token } from "./state.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
 import { Workspace } from "./workspace.svelte.ts";
@@ -20,40 +21,42 @@ const ATTACH: Requests["attach"] = {
   ],
 };
 
-/** The page's tabs and panes. */
-export const workspace = new Workspace();
-
-/** The core of the session that the page shows. */
-export const connection = new Connection(request, {
-  panes: () => workspace.panes.values(),
-  focused: () => workspace.focused ?? undefined,
-});
-
-let events: EventSource | null = null;
+const streams = new Map<Connection, Stream>();
 let reloading = false;
 
-onRequestError((text) => connection.note("err", text));
+/** The page's tabs and panes, with one event stream for each session that a pane shows. */
+export const workspace = new Workspace({
+  open(id, host) {
+    const stream = new Stream(id, host);
+    streams.set(stream.connection, stream);
+    return stream.connection;
+  },
+  close(connection) {
+    streams.get(connection)?.close();
+    streams.delete(connection);
+  },
+});
 
-export function setLine(text: string, kind = "") {
-  connection.line = { text, kind };
+/** The connection of the focused pane. */
+export function focusedConnection(): Connection | undefined {
+  return workspace.focused?.connection;
 }
 
-/** Shows the agent `id` in the focused pane, or the root agent for null or an agent of another session. */
+/** Shows a state of the focused pane's connection in place of its status line. */
+export function setLine(text: string, kind = "") {
+  const connection = focusedConnection();
+  if (connection) connection.line = { text, kind };
+}
+
+/** Shows the agent `id` in the focused pane, or the focused session's root agent for null. */
 export function view(id: string | null) {
-  workspace.focused?.show(ownAgent(id));
+  const pane = workspace.focused;
+  if (pane) workspace.show(pane, id ?? pane.connection.root);
 }
 
 /** Opens the agent `id` in a split beside the focused pane, as `view` picks it. */
 export function split(id: string | null) {
-  workspace.split("row", ownAgent(id));
-}
-
-function ownAgent(id: string | null) {
-  return id && sessionOf(id) === connection.root ? id : connection.root;
-}
-
-function applyAttach(result: Attached | undefined) {
-  if (result) connection.attached(result);
+  workspace.split("row", id ?? focusedConnection()?.root);
 }
 
 /** The agent that the URL's fragment names, or "new". */
@@ -65,9 +68,12 @@ export function agentInHash() {
   }
 }
 
-/** Opens the session `id`, a new one for "new" (in `cwd` or the active session's directory), or the latest one for "". */
-export async function openSession(id: string, cwd?: string) {
-  const targetCwd = id === "new" ? (cwd ?? connection.session?.cwd ?? "") : "";
+/**
+ * Opens the session `id`, a new one for "new" (in `cwd` or the focused session's directory),
+ * or the latest one for "", in the focused pane or in a split beside it.
+ */
+export async function openSession(id: string, { cwd, inSplit = false }: { cwd?: string; inSplit?: boolean } = {}) {
+  const targetCwd = id === "new" ? (cwd ?? focusedConnection()?.session?.cwd ?? "") : "";
   const body: Record<string, string> = {};
   if (id) body.session = id;
   if (targetCwd) body.cwd = targetCwd;
@@ -77,9 +83,10 @@ export async function openSession(id: string, cwd?: string) {
   }).catch(() => null);
   if (!response?.ok) {
     const reason = response ? (await response.text()).trim() : "the proxy is not reachable";
-    connection.note("err", `cannot open session: ${reason}`);
-    if (!events && id) openSession("");
-    else if (!events) setLine("Cannot reach the core");
+    focusedConnection()?.note("err", `cannot open session: ${reason}`);
+    const shown = [...workspace.connections.values()].some((connection) => connection.session);
+    if (!shown && id) openSession("");
+    else if (!shown) setLine("Cannot reach the core");
     return;
   }
   const opened: string | null = (await response.json()).session;
@@ -88,8 +95,9 @@ export async function openSession(id: string, cwd?: string) {
     setLine("Select a session");
     return;
   }
-  history.replaceState(null, "", `${location.pathname}${location.search}#${encodeURIComponent(opened)}`);
-  connect(opened);
+  const pane = workspace.focused;
+  if (inSplit) workspace.split("row", opened);
+  else if (pane) workspace.show(pane, opened);
 }
 
 export function showSidebar(on: boolean) {
@@ -101,8 +109,7 @@ export function showSidebar(on: boolean) {
 async function waitForReload() {
   if (reloading) return;
   reloading = true;
-  events?.close();
-  events = null;
+  for (const stream of streams.values()) stream.close();
   setLine("Reloading…", "working");
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
@@ -122,13 +129,14 @@ function reloadProxy() {
   waitForReload();
 }
 
-/** Restarts the core and reloads the page, at the next safe point unless `force` holds. */
-export function reloadAll(force = Boolean(connection.restartPending)) {
-  if (!connection.session || !events) {
+/** Restarts the focused pane's core and reloads the page, at the next safe point unless `force` holds. */
+export function reloadAll(force = Boolean(focusedConnection()?.restartPending)) {
+  const connection = focusedConnection();
+  if (!connection?.session) {
     reloadProxy();
     return;
   }
-  request("restart", { force }, (result, error) => {
+  connection.request("restart", { force }, (result, error) => {
     if (error && error.code !== "detached") return;
     if (result?.pending) {
       connection.restartPending = result.reason || "safe point";
@@ -139,50 +147,93 @@ export function reloadAll(force = Boolean(connection.restartPending)) {
   });
 }
 
-export function connect(id: string, fallbackToOpen = false) {
-  events?.close();
-  clearPending();
-  connection.open(id);
-  let opened = false;
-  const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
-  expectAttach(applyAttach);
-  const source = new EventSource(`/events?${params}`);
-  events = source;
-  source.addEventListener("hello", (event) => {
-    const reconnected = opened;
-    opened = true;
-    setClient(JSON.parse(event.data).client);
-    failPending(reconnected ? null : ATTACH_ID);
-    connection.open(id);
-    if (reconnected) expectAttach(applyAttach);
-  });
-  source.addEventListener("reload", () => waitForReload());
-  source.addEventListener("end", () => {
-    source.close();
-    for (const feed of connection.feeds.values()) feed.setStatus({ run: null, activity: null, blocked: null, retry: null, failure: null });
-    setLine("The core ended");
-  });
-  source.onmessage = (event) => {
-    const message: Notification | Response = JSON.parse(event.data);
-    if ("method" in message) {
-      if (message.method === "restarting") {
+/** One UI client of `jig web`: the event stream and the requests of one session's core. */
+class Stream {
+  readonly rpc: Rpc;
+  readonly connection: Connection;
+  #source: EventSource | null = null;
+  #opening = false;
+  #closed = false;
+
+  constructor(readonly id: string, host: PaneHost) {
+    this.rpc = new Rpc((text) => this.connection.note("err", text));
+    this.connection = new Connection(this.rpc.request, host);
+    this.connection.connecting = id;
+    if (id) this.#connect();
+  }
+
+  close() {
+    this.#closed = true;
+    this.#source?.close();
+    this.#source = null;
+    this.rpc.clear();
+  }
+
+  #connect() {
+    const { connection, rpc, id } = this;
+    const applyAttach = (result: Attached | undefined) => result && connection.attached(result);
+    let opened = false;
+    const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
+    rpc.clear();
+    connection.reset();
+    rpc.expectAttach(applyAttach);
+    const source = new EventSource(`/events?${params}`);
+    this.#source = source;
+    source.addEventListener("hello", (event) => {
+      const reconnected = opened;
+      opened = true;
+      rpc.client = JSON.parse(event.data).client;
+      rpc.failPending(reconnected ? null : ATTACH_ID);
+      connection.reset();
+      if (reconnected) rpc.expectAttach(applyAttach);
+    });
+    source.addEventListener("reload", () => waitForReload());
+    source.addEventListener("end", () => {
+      source.close();
+      for (const feed of connection.feeds.values()) feed.setStatus({ run: null, activity: null, blocked: null, retry: null, failure: null });
+      connection.line = { text: "The core ended", kind: "" };
+    });
+    source.onmessage = (event) => {
+      const message: Notification | Response = JSON.parse(event.data);
+      if (!("method" in message)) rpc.settle(message);
+      else if (message.method !== "restarting") connection.handle(message);
+      else {
         connection.restartPending = "";
         reloadProxy();
-      } else connection.handle(message);
-    } else {
-      settle(message);
-    }
-  };
-  source.onerror = () => {
-    if (reloading) return;
-    if (!opened && fallbackToOpen && source.readyState === EventSource.CLOSED) {
-      source.close();
-      if (events === source) events = null;
-      openSession("");
+      }
+    };
+    source.onerror = () => {
+      if (reloading || this.#closed) return;
+      if (!opened && source.readyState === EventSource.CLOSED) {
+        source.close();
+        this.#open();
+        return;
+      }
+      connection.line = { text: source.readyState === EventSource.CLOSED ? "Cannot connect to the session" : "Reconnecting", kind: "" };
+    };
+  }
+
+  // The session has no live core, so `/open` starts one, once.
+  async #open() {
+    if (this.#opening) {
+      this.connection.line = { text: "Cannot connect to the session", kind: "" };
       return;
     }
-    setLine(source.readyState === EventSource.CLOSED ? "Cannot connect to the session" : "Reconnecting");
-  };
+    this.#opening = true;
+    const response = await fetch(`/open?token=${encodeURIComponent(token)}`, {
+      method: "POST",
+      body: JSON.stringify({ session: this.id }),
+    }).catch(() => null);
+    if (this.#closed) return;
+    if (response?.ok) {
+      this.#connect();
+      return;
+    }
+    const reason = response ? (await response.text()).trim() : "the proxy is not reachable";
+    this.connection.note("err", `cannot open session: ${reason}`);
+    this.connection.line = { text: "Cannot connect to the session", kind: "" };
+    if (workspace.connections.size === 1) openSession("");
+  }
 }
 
 /** Names the focused pane's agent in the URL's fragment. */
@@ -195,14 +246,10 @@ export function showInHash(agent: string) {
 export function start() {
   addEventListener("hashchange", () => {
     const id = agentInHash();
-    if (!id) return;
-    const session = sessionOf(id);
-    if (session !== connection.session?.id) {
-      if (session !== connection.connecting) openSession(session);
-    } else view(id);
+    if (id === "new") openSession("new");
+    else if (id) view(id);
   });
   const initial = agentInHash();
-  workspace.start(connection, initial === "new" ? "" : initial);
-  if (initial && initial !== "new") connect(sessionOf(initial), true);
-  else openSession(initial);
+  workspace.start(initial === "new" ? "" : initial);
+  if (!initial || initial === "new") openSession(initial);
 }

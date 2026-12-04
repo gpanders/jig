@@ -65,6 +65,17 @@ const helpers = `
     box.dispatchEvent(new Event("input", { bubbles: true }));
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   };
+  window.streams = new Set();
+  window.EventSource = class extends window.EventSource {
+    constructor(...args) {
+      super(...args);
+      streams.add(this);
+    }
+    close() {
+      streams.delete(this);
+      super.close();
+    }
+  };
   window.press = (index, label) => {
     const button = [...paneAt(index).querySelectorAll("button")].find((button) => button.title === label);
     button.click();
@@ -201,4 +212,39 @@ test("the layout survives a reload", { skip }, async () => {
   assert.equal(await evaluate(`location.hash`), hash);
   await evaluate(`press(1, "Close pane")`);
   await until(`document.querySelectorAll(".pane").length === 1`);
+});
+
+test("panes on two sessions show their own transcripts", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "ping")`);
+  await until(`paneText(0).includes("pong") && location.hash.length > 1`);
+  const id = await evaluate(`decodeURIComponent(location.hash.slice(1))`);
+  const first = `document.querySelector(${JSON.stringify(`.session[data-session="${id}"]`)})`;
+  await evaluate(`location.hash = "new"`);
+  await until(`!paneText(0).includes("pong") && ${first}`);
+  await evaluate(`altClick(${first})`);
+  await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("pong")`);
+  assert.equal(await evaluate(`streams.size`), 2);
+  await evaluate(`send(0, "first session")`);
+  await evaluate(`send(1, "second session")`);
+  await until(`paneAll(0).includes("first session") && paneAll(1).includes("second session")`);
+  assert.ok(!(await evaluate(`paneAll(0).includes("second session")`)));
+  assert.ok(!(await evaluate(`paneAll(1).includes("first session")`)));
+  await evaluate(`press(1, "Close pane")`);
+  await until(`document.querySelectorAll(".pane").length === 1 && streams.size === 1`);
+});
+
+test("a narrow screen shows only the focused pane", { skip }, async () => {
+  await load();
+  await until(`document.querySelector(".session-row.current .session")`);
+  await evaluate(`altClick(document.querySelector(".session-row.current .session"))`);
+  await until(`document.querySelectorAll(".pane").length === 2 && document.querySelector(".pane .header")`);
+  await devtools.send("Emulation.setDeviceMetricsOverride", { width: 500, height: 900, deviceScaleFactor: 1, mobile: false }, session);
+  try {
+    await until(`!document.querySelector(".pane .header")`);
+    const shown = `[...document.querySelectorAll(".pane")].filter((pane) => pane.checkVisibility({ visibilityProperty: true })).length`;
+    assert.equal(await evaluate(shown), 1);
+  } finally {
+    await devtools.send("Emulation.clearDeviceMetricsOverride", {}, session);
+  }
 });

@@ -1,17 +1,31 @@
-import type { Connection } from "./connection.svelte.ts";
+import { SvelteMap } from "svelte/reactivity";
+import type { Connection, PaneHost } from "./connection.svelte.ts";
 import * as model from "./layout.ts";
 import type { Direction, Layout } from "./layout.ts";
 import { Pane } from "./pane.svelte.ts";
-import { rootId } from "./sidebar/store.svelte.ts";
-import { SvelteMap } from "svelte/reactivity";
+import { rootId, sessionOf } from "./sidebar/store.svelte.ts";
 
 const STORAGE_KEY = "jig.web.layout";
 
-/** The page's tabs and panes. One pane of the current tab has focus. */
+/** Opens and closes the connections to sessions' cores. */
+export interface Link {
+  /** Opens a connection to the session `id`, whose panes `host` lists. */
+  open(id: string, host: PaneHost): Connection;
+  close(connection: Connection): void;
+}
+
+/**
+ * The page's tabs and panes. One pane of the current tab has focus. Each
+ * session that a pane shows has one connection, which closes with the
+ * last pane on it.
+ */
 export class Workspace {
   layout = $state<Layout>({ tabs: [], current: 0 });
   readonly panes = new SvelteMap<number, Pane>();
-  connection: Connection = null!;
+  /** The connections by session ID. */
+  readonly connections = new SvelteMap<string, Connection>();
+
+  constructor(readonly link: Link) {}
 
   get tab() {
     return this.layout.tabs[this.layout.current];
@@ -22,17 +36,35 @@ export class Workspace {
   }
 
   /** Shows the layout of the last visit to this browser tab, or one pane on `agent`. */
-  start(connection: Connection, agent: string) {
-    this.connection = connection;
+  start(agent: string) {
     if (this.#restore()) {
-      if (agent && this.focused) this.focused.show(agent);
+      if (agent && this.focused) this.show(this.focused, agent);
       return;
     }
     this.layout = model.single(this.#open(agent).id);
   }
 
+  /** The connection to the session `id`, which opens if no pane shows the session. */
+  connection(id: string): Connection {
+    const open = this.connections.get(id);
+    if (open) return open;
+    const host: PaneHost = {
+      panes: () => [...this.panes.values()].filter((pane) => pane.connection === connection),
+      focused: () => (this.focused?.connection === connection ? this.focused : undefined),
+    };
+    const connection = this.link.open(id, host);
+    this.connections.set(id, connection);
+    return connection;
+  }
+
+  /** Shows `agent`, of any session, in `pane`. */
+  show(pane: Pane, agent: string) {
+    pane.show(agent, this.connection(sessionOf(agent)));
+    this.#prune();
+  }
+
   #open(agent: string) {
-    const pane = new Pane(this.connection, agent);
+    const pane = new Pane(this.connection(sessionOf(agent)), agent);
     this.panes.set(pane.id, pane);
     return pane;
   }
@@ -42,16 +74,27 @@ export class Workspace {
       this.panes.get(id)?.close();
       this.panes.delete(id);
     }
+    this.#prune();
+  }
+
+  // Closes the connections that no pane shows.
+  #prune() {
+    const shown = new Set([...this.panes.values()].map((pane) => pane.connection));
+    for (const [id, connection] of this.connections) {
+      if (shown.has(connection)) continue;
+      this.connections.delete(id);
+      this.link.close(connection);
+    }
   }
 
   /** Opens `agent` in a new pane beside the focused one. */
-  split(direction: Direction, agent = this.focused?.agent ?? this.connection.root) {
+  split(direction: Direction, agent = this.focused?.agent ?? "") {
     const focused = this.focused;
     if (!focused) return;
     model.split(this.layout, focused.id, direction, this.#open(agent).id);
   }
 
-  newTab(agent = this.focused?.agent ?? this.connection.root) {
+  newTab(agent = this.focused?.agent ?? "") {
     model.newTab(this.layout, this.#open(agent).id);
   }
 

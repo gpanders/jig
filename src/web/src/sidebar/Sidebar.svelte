@@ -194,20 +194,22 @@
     if (narrow.matches) act().show(false);
   }
 
-  // Alt-click opens the pick in a split.
+  // Alt-click opens the pick in a split, where the screen has room for one.
+  const inSplit = (event: MouseEvent) => event.altKey && !narrow.matches;
+
   function choose(entry: SessionEntry, event: MouseEvent) {
     if (entry.older_core) {
       act().fail("cannot open session: it is held by an older jig");
       return;
     }
-    if (entry.id !== sidebar.current) act().open(entry.id);
-    else if (event.altKey) act().split(null);
-    else act().view(null);
+    if (inSplit(event)) act().open(entry.id, { inSplit: true });
+    else if (entry.id === sidebar.current) act().view(null);
+    else act().open(entry.id);
     picked();
   }
 
   function newIn(cwd?: string) {
-    act().open("new", cwd);
+    act().open("new", { cwd });
     picked();
   }
 
@@ -396,6 +398,7 @@
                 <button
                   type="button"
                   class="session"
+                  data-session={entry.id}
                   title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
                   onclick={(event) => choose(entry, event)}
                 >
@@ -498,7 +501,7 @@
                   style:padding-left="{8 + 16 * row.depth}px"
                   title={row.agent.id}
                   onclick={(event) => {
-                    if (event.altKey) act().split(row.agent.id);
+                    if (inSplit(event)) act().split(row.agent.id);
                     else act().view(row.agent.id);
                     picked();
                   }}

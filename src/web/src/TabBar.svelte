@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { connection, workspace } from "./stream.ts";
+  import { workspace } from "./stream.ts";
 
   const tabs = $derived(workspace.layout.tabs.map((tab, index) => {
     const panes = workspace.panesOf(index);
-    const agent = workspace.panes.get(tab.focused)?.agent ?? "";
+    const focused = workspace.panes.get(tab.focused);
+    const agent = focused?.agent ?? "";
     return {
-      label: connection.title(agent) || connection.agents.get(agent)?.name || "Untitled",
+      label: focused?.connection.title(agent) || focused?.connection.agents.get(agent)?.name || "Untitled",
       running: panes.some((pane) => pane.feed.running),
     };
   }));
