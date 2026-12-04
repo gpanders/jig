@@ -11,6 +11,14 @@ pub fn build(b: *std.Build) void {
     const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
     const single_cpu = b.option(bool, "single-cpu", "Run the tests on one CPU (Linux)") orelse false;
     const tsan = b.option(bool, "tsan", "Build tests with ThreadSanitizer") orelse false;
+    const default_shards: usize = if (single_cpu or test_filters.len > 0)
+        1
+    else
+        @min(@max(std.Thread.getCpuCount() catch 4, 1), 8);
+    const test_shards = @max(
+        b.option(usize, "test-shards", "Number of parallel test shard processes") orelse default_shards,
+        1,
+    );
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     const root_module = b.createModule(.{
@@ -115,25 +123,42 @@ pub fn build(b: *std.Build) void {
         test_options.addOption([]const u8, "grammars_dir", "");
     }
     test_module.addImport("test_options", test_options.createModule());
-    const tests = b.addTest(.{ .root_module = test_module, .filters = test_filters });
+    const tests = b.addTest(.{
+        .root_module = test_module,
+        .filters = test_filters,
+        .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .server },
+    });
     const test_step = b.step("test", "Run tests");
-    const run_tests = if (single_cpu) pinned: {
+    const unit_step = b.step("test-unit", "Run unit tests without building jig");
+    if (single_cpu) {
         // One CPU makes thread scheduling deterministic enough to expose races.
         const taskset = b.addSystemCommand(&.{ "taskset", "-c", "0" });
         taskset.addArtifactArg2(tests, .{});
-        break :pinned taskset;
-    } else b.addRunArtifact(tests);
-    run_tests.step.dependOn(b.getInstallStep());
-    const run_unit = b.addRunArtifact(tests);
-    run_unit.setEnvironmentVariable("JIG_SKIP_EXE_TESTS", "1");
-    for ([_]*std.Build.Step.Run{ run_tests, run_unit }) |step| {
-        if (test_grammars) |staged| step.step.dependOn(&staged.step);
-        step.setCwd(b.path("."));
-        // Tests read the docs and the examples, so a change to them runs the tests again.
-        for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, step, dir);
+        taskset.step.dependOn(b.getInstallStep());
+        configureTestRun(b, taskset, test_grammars);
+        test_step.dependOn(&taskset.step);
+    } else {
+        for (0..test_shards) |shard| {
+            const run_tests = b.addRunArtifact(tests);
+            if (test_shards > 1) {
+                run_tests.setEnvironmentVariable("JIG_TEST_SHARD", b.fmt("{d}/{d}", .{ shard, test_shards }));
+                run_tests.setName(b.fmt("run test {d}/{d}", .{ shard + 1, test_shards }));
+            }
+            run_tests.step.dependOn(b.getInstallStep());
+            configureTestRun(b, run_tests, test_grammars);
+            test_step.dependOn(&run_tests.step);
+        }
     }
-    test_step.dependOn(&run_tests.step);
-    b.step("test-unit", "Run unit tests without building jig").dependOn(&run_unit.step);
+    for (0..test_shards) |shard| {
+        const run_unit = b.addRunArtifact(tests);
+        run_unit.setEnvironmentVariable("JIG_SKIP_EXE_TESTS", "1");
+        if (test_shards > 1) {
+            run_unit.setEnvironmentVariable("JIG_TEST_SHARD", b.fmt("{d}/{d}", .{ shard, test_shards }));
+            run_unit.setName(b.fmt("run test {d}/{d}", .{ shard + 1, test_shards }));
+        }
+        configureTestRun(b, run_unit, test_grammars);
+        unit_step.dependOn(&run_unit.step);
+    }
 
     // A benchmark build is a release build unless the caller chose an
     // optimization mode: a debug build measures the wrong thing.
@@ -158,6 +183,17 @@ pub fn build(b: *std.Build) void {
     }
     run_bench.addPassthruArgs();
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
+}
+
+fn configureTestRun(
+    b: *std.Build,
+    step: *std.Build.Step.Run,
+    test_grammars: ?*std.Build.Step.WriteFile,
+) void {
+    if (test_grammars) |staged| step.step.dependOn(&staged.step);
+    step.setCwd(b.path("."));
+    // Tests read the docs and the examples, so a change to them runs the tests again.
+    for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, step, dir);
 }
 
 /// Builds the web UI with Vite and returns its manifest. Node.js must be on PATH.
