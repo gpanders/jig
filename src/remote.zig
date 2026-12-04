@@ -1095,12 +1095,12 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     try tui.pane.editor.insert("ping");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
-        var watchdog: helpers.Watchdog(tuis.Queue) = try .start(&tui.loop.queue);
+        var watchdog: helpers.Watchdog(tuis.Queue) = try .start(&tui.events);
         defer watchdog.stop();
         var running = false;
         var ended = false;
         while (!ended) {
-            const event = try tui.loop.queue.pop();
+            const event = try tui.events.getOne(io);
             if (event == .core and event.core.message == .status) {
                 ended = running and event.core.message.status.run == null;
                 running = event.core.message.status.run != null;

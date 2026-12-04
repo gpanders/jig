@@ -442,7 +442,7 @@ pub fn Watchdog(comptime Queue: type) type {
 
         fn closeLater(queue: *Queue) void {
             io.sleep(.fromSeconds(10), .awake) catch return;
-            queue.close(error.Timeout);
+            queue.close(io);
         }
     };
 }

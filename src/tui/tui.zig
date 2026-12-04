@@ -56,7 +56,8 @@ pub const Event = union(enum) {
 };
 
 /// The one queue the TUI reads: input, core messages and timers all arrive here.
-pub const Queue = vaxis.Queue(Event, 512);
+pub const Queue = std.Io.Queue(Event);
+const event_queue_capacity: usize = 512;
 
 /// One key step in a compiled binding sequence.
 const BoundStep = struct {
@@ -644,10 +645,12 @@ pub const Tui = struct {
     vx: vaxis.Vaxis = undefined,
     /// The image id base of the next feed.
     image_base: u32 = images.Images.span,
-    /// Its queue is the one queue the TUI reads, also before `open`.
-    loop: vaxis.Loop(Event),
+    /// Backing storage for `events`.
+    event_buf: [event_queue_capacity]Event = undefined,
+    /// The one queue the TUI reads, also before `open`.
+    events: Queue,
     /// Dedicated tty input loop so pausing terminal input for an external editor
-    /// does not close `loop.queue` while core messages keep arriving.
+    /// does not close `events` while core messages keep arriving.
     tty_loop: vaxis.Loop(TtyEvent),
     tty_forwarder: ?std.Io.Future(void) = null,
     env_map: ?*const std.process.Environ.Map = null,
@@ -715,7 +718,7 @@ pub const Tui = struct {
                     .redraw = false,
                     .quit = false,
                 },
-                .loop = .init(io, undefined, undefined),
+                .events = .init(&tui.event_buf),
                 .tty_loop = .init(io, undefined, undefined),
                 .pending = .initBuffer(&tui.pending_buffer),
             };
@@ -794,16 +797,16 @@ pub const Tui = struct {
         self.languages.deinit();
         self.languages = next;
         if (self.opened) {
-            self.languages.enableAsync(.{ .ctx = &self.loop.queue, .call = postSyntaxReady });
+            self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
         }
         self.pane.feed.transcript.languages = &self.languages;
     }
 
     fn postSyntaxReady(ctx: *anyopaque) void {
-        const queue: *Queue = @ptrCast(@alignCast(ctx));
+        const self: *Tui = @ptrCast(@alignCast(ctx));
         // A full queue already wakes the UI loop, which also drains ready grammars before draw.
         // ziglint-ignore: Z026
-        _ = queue.tryPush(.syntax_ready) catch {};
+        _ = self.events.put(self.io, &.{.syntax_ready}, 0) catch {};
     }
 
     pub const SessionProvider = struct {
@@ -873,11 +876,16 @@ pub const Tui = struct {
     pub fn deinit(self: *Tui) void {
         self.languages.stopAsync();
         self.timers.deinit();
-        while (self.loop.queue.tryPop() catch null) |event| switch (event) {
-            .core => |unread| unread.deinit(self.gpa),
-            .core_ended => |output| self.gpa.free(output),
-            else => {},
-        };
+        while (true) {
+            var out: [1]Event = undefined;
+            const n = self.events.getUncancelable(self.io, &out, 0) catch break;
+            if (n == 0) break;
+            switch (out[0]) {
+                .core => |unread| unread.deinit(self.gpa),
+                .core_ended => |output| self.gpa.free(output),
+                else => {},
+            }
+        }
         self.ctx.cmds.deinit(self.gpa);
         self.paste.deinit();
         self.preview.deinit();
@@ -950,8 +958,8 @@ pub const Tui = struct {
             self.tty_loop.uninstallResizeHandler();
         };
 
-        try self.timers.start(&self.loop.queue);
-        self.languages.enableAsync(.{ .ctx = &self.loop.queue, .call = postSyntaxReady });
+        try self.timers.start(&self.events);
+        self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
     }
 
     fn startTtyInput(self: *Tui) !void {
@@ -979,7 +987,7 @@ pub const Tui = struct {
                 .paste_start => .paste_start,
                 .paste_end => .paste_end,
             };
-            self.loop.queue.push(mapped) catch return;
+            self.events.putOne(self.io, mapped) catch return;
         } else |_| {}
     }
 
@@ -1073,7 +1081,7 @@ pub const Tui = struct {
             self.tty_loop.uninstallResizeHandler();
         }
         self.stopTtyInput();
-        self.loop.queue.close(error.Closed);
+        self.events.close(self.io);
         self.vx.deinit(self.gpa, writer);
         self.tty.deinit();
     }
@@ -1117,11 +1125,11 @@ pub const Tui = struct {
     fn sendCoreDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *Tui = @ptrCast(@alignCast(ctx));
         const agent = if (delivery.agent) |name| self.gpa.dupe(u8, name) catch return false else null;
-        self.loop.queue.push(.{ .core = .{ .agent = agent, .message = delivery.message } }) catch |err| {
+        self.events.putOne(self.io, .{ .core = .{ .agent = agent, .message = delivery.message } }) catch |err| {
             if (agent) |name| self.gpa.free(name);
             // A provider task that is canceled during the push must still stop.
             if (err == error.Canceled) {
-                self.loop.queue.io.recancel();
+                self.io.recancel();
             }
             return false;
         };
@@ -1132,18 +1140,24 @@ pub const Tui = struct {
     /// with the last text that the core wrote about its problems. It must be
     /// the last that arrives from that core.
     pub fn endSink(self: *Tui) protocol.Sink([]const u8, .blocking) {
-        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEnded };
+        return .{ .ctx = self, .sendFn = sendCoreEnded };
     }
 
     fn sendCoreEnded(ctx: *anyopaque, output: []const u8) bool {
-        const queue: *Queue = @ptrCast(@alignCast(ctx));
-        queue.push(.{ .core_ended = output }) catch |err| {
+        const self: *Tui = @ptrCast(@alignCast(ctx));
+        self.events.putOne(self.io, .{ .core_ended = output }) catch |err| {
             if (err == error.Canceled) {
-                queue.io.recancel();
+                self.io.recancel();
             }
             return false;
         };
         return true;
+    }
+
+    fn tryPopEvent(self: *Tui) !?Event {
+        var out: [1]Event = undefined;
+        const n = try self.events.get(self.io, &out, 0);
+        return if (n == 1) out[0] else null;
     }
 
     /// Attaches to `core`, then reads input and core messages and draws until
@@ -1155,18 +1169,18 @@ pub const Tui = struct {
     /// restarting core on the same connection.
     pub fn run(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !Outcome {
         // A core that waits for room in the queue could not stop otherwise.
-        errdefer self.loop.queue.close(error.Closed);
+        errdefer self.events.close(self.io);
         try self.attach(core);
         errdefer self.detach();
         while (true) {
             // Apply the queued events, then draw once. The limit keeps a flood of
             // events from delaying the frame forever.
-            var next: ?Event = try self.loop.nextEvent();
+            var next: ?Event = try self.events.getOne(self.io);
             {
                 const events = trace.begin("tui.events");
                 defer events.end();
                 var budget: usize = 512;
-                while (next) |event| : (next = if (budget == 0) null else try self.loop.tryEvent()) {
+                while (next) |event| : (next = if (budget == 0) null else try self.tryPopEvent()) {
                     budget -= 1;
                     const span = trace.begin("tui.event");
                     defer span.end();
@@ -1174,7 +1188,7 @@ pub const Tui = struct {
                         switch (self.outcome) {
                             .quit => {
                                 self.attached = false;
-                                self.loop.queue.close(error.Closed);
+                                self.events.close(self.io);
                             },
                             .new_session, .switch_session => self.leave(.detach),
                             else => {},
@@ -2226,7 +2240,7 @@ pub const Tui = struct {
         if (!self.request(method, null)) {
             return;
         }
-        while (self.loop.queue.pop()) |event| switch (event) {
+        while (self.events.getOne(self.io)) |event| switch (event) {
             .core => |delivery| {
                 defer delivery.deinit(self.gpa);
                 switch (delivery.message) {
@@ -3411,7 +3425,7 @@ pub const Tui = struct {
     /// Processes events until the core answers `attach`. Test helper.
     pub fn awaitAttach(self: *Tui) !void {
         while (!self.core_answered) {
-            if (!try self.handle(try self.loop.queue.pop())) return error.Ended;
+            if (!try self.handle(try self.events.getOne(self.io))) return error.Ended;
         }
     }
 
@@ -5329,8 +5343,9 @@ const Timers = struct {
             _ = self.armed.swapRemove(first);
             self.mutex.unlock(self.io);
             defer self.mutex.lockUncancelable(self.io);
-            self.queue.push(.{ .tick = due.widget }) catch |err| if (err == error.Canceled) {
-                return error.Canceled;
+            self.queue.putOne(self.io, .{ .tick = due.widget }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Closed => return,
             };
         }
     }
@@ -5544,12 +5559,13 @@ const Watchdog = helpers.Watchdog(Queue);
 
 /// Started timers that post into their own queue. Do not move it after `init`.
 const TimerTest = struct {
+    buf: [event_queue_capacity]Event = undefined,
     queue: Queue,
     timers: Timers,
     watchdog: Watchdog,
 
     fn init(self: *TimerTest) !void {
-        self.queue = .init(testing.io);
+        self.queue = .init(&self.buf);
         self.timers = .init(testing.allocator, testing.io);
         try self.timers.start(&self.queue);
         self.watchdog = try .start(&self.queue);
@@ -5557,13 +5573,13 @@ const TimerTest = struct {
 
     fn deinit(self: *TimerTest) void {
         self.watchdog.stop();
-        self.queue.close(error.Closed);
+        self.queue.close(testing.io);
         self.timers.deinit();
         self.* = undefined;
     }
 
     fn expectTick(self: *TimerTest, widget: vxfw.Widget) !void {
-        const event = try self.queue.pop();
+        const event = try self.queue.getOne(testing.io);
         try testing.expect(event == .tick and sameTimer(event.tick, widget));
     }
 };
@@ -5791,10 +5807,10 @@ const Harness = struct {
 
     /// Applies queued events up to and including a tick.
     fn applyUntilTick(self: *Harness) !void {
-        var watchdog: Watchdog = try .start(&self.tui.loop.queue);
+        var watchdog: Watchdog = try .start(&self.tui.events);
         defer watchdog.stop();
         while (true) {
-            const event = try self.tui.loop.queue.pop();
+            const event = try self.tui.events.getOne(testing.io);
             _ = try self.tui.handle(event);
             if (event == .tick) {
                 return;
@@ -7007,7 +7023,7 @@ test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.loop.queue);
+    try harness.tui.timers.start(&harness.tui.events);
 
     var widget: RearmingWidget = .{};
     try testing.expect(try harness.tui.handle(.{ .tick = widget.widget() }));
@@ -7020,25 +7036,88 @@ test "blocked core send fails on queue close and deinit frees events" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    const queue = &harness.tui.loop.queue;
-    var flood = try testing.io.concurrent(sendUntilRefused, .{harness.tui.deliveries()});
+    const queue = &harness.tui.events;
+    var blocking: std.Io.Event = .unset;
+    var flood = try testing.io.concurrent(sendUntilRefused, .{ harness.tui.deliveries(), queue.capacity(), &blocking });
     defer flood.await(testing.io);
     // What `run` does when it returns.
-    defer queue.close(error.Closed);
-    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(10));
-    while (!try queue.isFull()) {
-        try testing.expect(deadline.untilNow(testing.io, .awake).nanoseconds < 0);
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    defer queue.close(testing.io);
+    try blocking.wait(testing.io);
 }
 
-fn sendUntilRefused(sink: protocol.Sink(protocol.Delivery, .blocking)) void {
+fn sendUntilRefused(
+    sink: protocol.Sink(protocol.Delivery, .blocking),
+    capacity: usize,
+    blocking: *std.Io.Event,
+) void {
+    var sent: usize = 0;
     while (true) {
+        if (sent == capacity) blocking.set(testing.io);
         const text = dupe("x") catch return;
         if (!sink.send(.{ .message = .{ .text_delta = text } })) {
             return testing.allocator.free(text);
         }
+        sent += 1;
     }
+}
+
+test "draining a full event queue wakes all blocked producers" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const queue = &harness.tui.events;
+    const capacity = queue.capacity();
+
+    for (0..capacity) |_| {
+        try queue.putOne(testing.io, .syntax_ready);
+    }
+
+    const Producer = struct {
+        const Self = @This();
+        ready: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+        queue: *Queue,
+        event: Event,
+
+        fn run(self: *Self) void {
+            self.ready.set(testing.io);
+            self.queue.putOne(testing.io, self.event) catch return;
+            self.done.set(testing.io);
+        }
+    };
+
+    var first: Producer = .{
+        .queue = queue,
+        .event = .{ .key_press = .{ .codepoint = 'a' } },
+    };
+    var second: Producer = .{
+        .queue = queue,
+        .event = .{ .key_press = .{ .codepoint = 'b' } },
+    };
+
+    var t1 = try testing.io.concurrent(Producer.run, .{&first});
+    defer t1.cancel(testing.io);
+    var t2 = try testing.io.concurrent(Producer.run, .{&second});
+    defer t2.cancel(testing.io);
+
+    try first.ready.wait(testing.io);
+    try second.ready.wait(testing.io);
+    try testing.io.sleep(.fromMilliseconds(10), .awake);
+
+    var watchdog: Watchdog = try .start(queue);
+    defer watchdog.stop();
+
+    var drained_keys: usize = 0;
+    for (0..capacity + 2) |_| {
+        const event = try queue.getOne(testing.io);
+        if (event == .key_press) drained_keys += 1;
+    }
+
+    t1.await(testing.io);
+    t2.await(testing.io);
+    try testing.expect(first.done.isSet());
+    try testing.expect(second.done.isSet());
+    try testing.expectEqual(@as(usize, 2), drained_keys);
 }
 
 test "an activity shows and hides at once" {
@@ -7137,7 +7216,7 @@ test "action hints change once the new hints last their delay" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.loop.queue);
+    try harness.tui.timers.start(&harness.tui.events);
     harness.tui.pane.feed.hints_timing = .{ .delay_ms = 20 };
 
     try harness.allow(&.{"interrupt"});
@@ -7167,7 +7246,7 @@ test "a footer that shows the time since the run started counts up each second" 
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.loop.queue);
+    try harness.tui.timers.start(&harness.tui.events);
 
     try harness.setOptions("{\"footer\":[[\"${run.started|elapsed}\"]]}");
     const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
@@ -7188,7 +7267,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.init();
     defer harness.deinit();
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
-    try harness.tui.timers.start(&harness.tui.loop.queue);
+    try harness.tui.timers.start(&harness.tui.events);
     const gpa = testing.allocator;
     const animation = &harness.tui.screen.animation;
     const running_ms = harness.tui.pane.view.look.running.interval_ms;
@@ -7240,7 +7319,7 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.loop.queue);
+    try harness.tui.timers.start(&harness.tui.events);
     const gpa = testing.allocator;
 
     // Static running mark disables the spinner timer so only the group reveal timer can fire.
@@ -7886,7 +7965,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
     try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[1].notice.text);
 
-    try tui.loop.queue.push(.{ .core = .{ .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -8489,7 +8568,7 @@ test "a detach closes dialogs and the next attach clears the transcript" {
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} }));
     try harness.apply(.{ .text_delta = try dupe("old") });
 
-    try tui.loop.queue.push(.{ .core = .{ .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -8503,7 +8582,7 @@ test "a detach closes dialogs and the next attach clears the transcript" {
 /// Detaches `harness` and attaches it again to the session `id`.
 fn reattach(harness: *Harness, id: []const u8) !void {
     const tui = harness.tui;
-    try tui.loop.queue.push(.{ .core = .{ .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -8577,16 +8656,16 @@ test "detach frees the core messages that arrive before its response" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try tui.loop.queue.push(.{ .core = .{ .message = .{ .text_delta = try dupe("late") } } });
-    try tui.loop.queue.push(.{ .core = .{ .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{ .text_delta = try dupe("late") } } });
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
-    try tui.loop.queue.push(.{ .core = .{ .message = .{ .text_delta = try dupe("after") } } });
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{ .text_delta = try dupe("after") } } });
     tui.detach();
 
     try testing.expectEqual(1, harness.sent.count(.detach));
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.transcript.items.items.len);
-    const left = try tui.loop.queue.pop();
+    const left = try tui.events.getOne(testing.io);
     try testing.expectEqualStrings("after", left.core.message.text_delta);
     left.core.deinit(testing.allocator);
 }
@@ -8598,10 +8677,10 @@ test "prompts that come back while a detach waits go to the editor" {
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
 
-    try tui.loop.queue.push(.{ .core = .{ .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .prompts_returned = .{ .count = 1, .text = try dupe("two") },
     } } });
-    try tui.loop.queue.push(.{ .core = .{ .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -8620,10 +8699,10 @@ test "prompts that come back while a detach waits go to a pane on their agent" {
     while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
     try tui.focusPane(root);
 
-    try tui.loop.queue.push(.{ .core = .{ .agent = try dupe("s/1"), .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .agent = try dupe("s/1"), .message = .{
         .prompts_returned = .{ .count = 1, .text = try dupe("two") },
     } } });
-    try tui.loop.queue.push(.{ .core = .{ .message = .{
+    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
