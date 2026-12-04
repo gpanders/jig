@@ -48,6 +48,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - On Linux, `zig build test -Dsingle-cpu` runs the tests on one CPU. One CPU changes the order in which tasks run and exposes races that more CPUs hide.
 - Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
 - Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.
+- Use `src/tripwire.zig` (`tripwire.Module`) to inject errors into multi-resource `errdefer` setup paths (fds, processes, maps, `io.concurrent` tasks). Always pair `defer tw.reset();` with `try tw.end(.reset);` in tests so armed points never leak across tests.
 
 ## Benchmarks
 

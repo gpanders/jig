@@ -532,3 +532,7 @@ test "TempDir creates a short canonical directory with isolated runtime env and 
     tmp.cleanup();
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, root, .{}));
 }
+
+test {
+    _ = @import("tripwire.zig");
+}
