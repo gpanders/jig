@@ -5,6 +5,7 @@ const std = @import("std");
 
 const Cores = @import("Cores.zig");
 const shims = @import("../shims.zig");
+const tripwire = @import("../tripwire.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -240,6 +241,14 @@ pub fn deinit(self: *Bridge) void {
     self.* = undefined;
 }
 
+const connect_tw = tripwire.Module(enum {
+    live_copy,
+    alloc_client,
+    stopping,
+    clients_put,
+    spawn_reader,
+}, error{ OutOfMemory, Stopping, ConcurrencyUnavailable });
+
 pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
     if (self.stopping.load(.acquire)) return error.Stopping;
     const sock_path = try target.socketPath(arena, self.io, self.runtime_parent);
@@ -253,12 +262,14 @@ pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
             f.close(self.io);
         }
 
+        try connect_tw.check(.live_copy);
         const live_copy: ?[]u8 = switch (target) {
             .live => |p| try self.gpa.dupe(u8, p),
             .spawned => null,
         };
         errdefer if (live_copy) |p| self.gpa.free(p);
 
+        try connect_tw.check(.alloc_client);
         const c = try self.gpa.create(Client);
         var raw_token: [8]u8 = undefined;
         self.io.random(&raw_token);
@@ -281,17 +292,33 @@ pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
         self.lock.unlock(self.io);
         return error.Stopping;
     }
+    connect_tw.check(.stopping) catch |err| {
+        self.lock.unlock(self.io);
+        return err;
+    };
+    connect_tw.check(.clients_put) catch |err| {
+        self.lock.unlock(self.io);
+        return err;
+    };
     self.clients.put(self.gpa, client.tokenSlice(), client) catch |err| {
         self.lock.unlock(self.io);
         return err;
     };
     self.lock.unlock(self.io);
 
-    client.reader_task = self.io.concurrent(Client.readLoop, .{client}) catch |err| {
-        self.lock.lockUncancelable(self.io);
-        _ = self.clients.swapRemove(client.tokenSlice());
-        self.lock.unlock(self.io);
-        return err;
+    client.reader_task = blk: {
+        connect_tw.check(.spawn_reader) catch |err| {
+            self.lock.lockUncancelable(self.io);
+            _ = self.clients.swapRemove(client.tokenSlice());
+            self.lock.unlock(self.io);
+            return err;
+        };
+        break :blk self.io.concurrent(Client.readLoop, .{client}) catch |err| {
+            self.lock.lockUncancelable(self.io);
+            _ = self.clients.swapRemove(client.tokenSlice());
+            self.lock.unlock(self.io);
+            return err;
+        };
     };
     return client;
 }
@@ -453,7 +480,7 @@ test "connect fails cleanly when the bridge is stopping" {
     try testing.expectError(error.Stopping, bridge.connect(arena, .{ .live = sock_path }));
 }
 
-test "connect fails cleanly on allocation failure or unavailable concurrency" {
+test "connect cleans up across all tripwire failure points" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -466,20 +493,20 @@ test "connect fails cleanly on allocation failure or unavailable concurrency" {
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
 
-    for (0..3) |fail_index| {
-        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+    defer connect_tw.reset();
+    for (std.meta.tags(connect_tw.FailPoint)) |point| {
+        const expected: connect_tw.Error = switch (point) {
+            .live_copy, .alloc_client, .clients_put => error.OutOfMemory,
+            .stopping => error.Stopping,
+            .spawn_reader => error.ConcurrencyUnavailable,
+        };
         var bridge: Bridge = undefined;
-        bridge.init(failing.allocator(), io, tmp.path());
+        bridge.init(testing.allocator, io, tmp.path());
         defer bridge.deinit();
 
-        try testing.expectError(error.OutOfMemory, bridge.connect(arena, .{ .live = sock_path }));
+        connect_tw.errorAlways(point, expected);
+        try testing.expectError(expected, bridge.connect(arena, .{ .live = sock_path }));
+        try connect_tw.end(.reset);
+        try testing.expect(!bridge.hasClients());
     }
-
-    var no_threads: Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
-    defer no_threads.deinit();
-    var bridge: Bridge = undefined;
-    bridge.init(testing.allocator, no_threads.io(), tmp.path());
-    defer bridge.deinit();
-
-    try testing.expectError(error.ConcurrencyUnavailable, bridge.connect(arena, .{ .live = sock_path }));
 }

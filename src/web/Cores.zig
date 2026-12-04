@@ -7,6 +7,7 @@ const protocol = @import("../protocol.zig");
 const session_dirs = @import("../session_dirs.zig");
 const session_list = @import("../session_list.zig");
 const shims = @import("../shims.zig");
+const tripwire = @import("../tripwire.zig");
 const wire = @import("../wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -58,6 +59,15 @@ pub const SpawnedCore = struct {
     id: ?[]u8 = null,
     reader_task: ?Io.Future(void) = null,
 
+    const start_tw = tripwire.Module(enum {
+        spawn_child,
+        spawn_reader,
+    }, error{ OutOfMemory, ConcurrencyUnavailable });
+
+    const socket_path_tw = tripwire.Module(enum {
+        dupe_id,
+    }, error{OutOfMemory});
+
     pub fn start(
         gpa: Allocator,
         io: Io,
@@ -75,6 +85,7 @@ pub const SpawnedCore = struct {
         };
         defer if (cwd_dir) |d| d.close(io);
 
+        try start_tw.check(.spawn_child);
         var child = try std.process.spawn(io, .{
             .argv = argv,
             .cwd = if (cwd_dir) |d| .{ .dir = d } else .inherit,
@@ -101,6 +112,7 @@ pub const SpawnedCore = struct {
             .stdout = stdout,
             .changed = changed,
         };
+        try start_tw.check(.spawn_reader);
         self.reader_task = try io.concurrent(readLoop, .{self});
         return self;
     }
@@ -202,8 +214,10 @@ pub const SpawnedCore = struct {
                 if (socketAccepts(self.io, path)) {
                     self.state_lock.lockUncancelable(self.io);
                     defer self.state_lock.unlock(self.io);
+                    try socket_path_tw.check(.dupe_id);
+                    const copy = try self.gpa.dupe(u8, sid);
                     if (self.id) |old| self.gpa.free(old);
-                    self.id = try self.gpa.dupe(u8, sid);
+                    self.id = copy;
                     return path;
                 }
             }
@@ -321,6 +335,10 @@ pub fn close(self: *Cores) u8 {
     return first_code;
 }
 
+const start_core_tw = tripwire.Module(enum {
+    append_started,
+}, error{OutOfMemory});
+
 pub fn startCore(self: *Cores, extra_args: []const []const u8, cwd_path: ?[]const u8) !*SpawnedCore {
     var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena_state.deinit();
@@ -331,12 +349,11 @@ pub fn startCore(self: *Cores, extra_args: []const []const u8, cwd_path: ?[]cons
     try argv.appendSlice(arena, extra_args);
 
     const core = try SpawnedCore.start(self.gpa, self.io, argv.items, cwd_path, self.env, &self.changed);
-    _ = core.socketPath(arena, self.runtime_parent, 10_000) catch |err| {
-        _ = core.closeAndDestroy();
-        return err;
-    };
+    errdefer _ = core.closeAndDestroy();
+    _ = try core.socketPath(arena, self.runtime_parent, 10_000);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
+    try start_core_tw.check(.append_started);
     try self.started.append(self.gpa, core);
     return core;
 }
@@ -798,4 +815,103 @@ test "web: projectRoot resolves jj workspaces, git worktrees, subdirectories, an
     try testing.expectEqualStrings(git_main, try projectRoot(arena, io, git_main));
     try testing.expectEqualStrings(git_main, try projectRoot(arena, io, git_wt1));
     try testing.expectEqualStrings(bare_repo, try projectRoot(arena, io, bare_wt2));
+}
+
+test "SpawnedCore.start cleans up across tripwire failure points" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var env: std.process.Environ.Map = .init(arena_state.allocator());
+    var changed: Io.Event = .unset;
+
+    defer SpawnedCore.start_tw.reset();
+    for (std.meta.tags(SpawnedCore.start_tw.FailPoint)) |point| {
+        const expected: SpawnedCore.start_tw.Error = switch (point) {
+            .spawn_child => error.OutOfMemory,
+            .spawn_reader => error.ConcurrencyUnavailable,
+        };
+        SpawnedCore.start_tw.errorAlways(point, expected);
+        try testing.expectError(
+            expected,
+            SpawnedCore.start(testing.allocator, io, &.{"/bin/cat"}, null, &env, &changed),
+        );
+        try SpawnedCore.start_tw.end(.reset);
+    }
+}
+
+const fake_core_script =
+    \\#!/bin/sh
+    \\n=0
+    \\while IFS= read -r _line; do
+    \\  n=$((n+1))
+    \\  printf '{"id":%d,"result":{"id":"s1","cwd":"","preview":"","status":{}}}\n' "$n"
+    \\done
+    \\
+;
+
+test "SpawnedCore.socketPath preserves previous id on dupe failure" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "s1");
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
+    const addr = try shims.unixAddress(sock_path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const script_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "fake-core.sh" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake-core.sh",
+        .data = fake_core_script,
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+
+    var env: std.process.Environ.Map = .init(arena);
+    var changed: Io.Event = .unset;
+    const core = try SpawnedCore.start(testing.allocator, io, &.{script_path}, null, &env, &changed);
+    defer _ = core.closeAndDestroy();
+
+    _ = try core.socketPath(arena, tmp.path(), 5_000);
+    defer SpawnedCore.socket_path_tw.reset();
+    SpawnedCore.socket_path_tw.errorAlways(.dupe_id, error.OutOfMemory);
+    try testing.expectError(error.OutOfMemory, core.socketPath(arena, tmp.path(), 5_000));
+    try SpawnedCore.socket_path_tw.end(.reset);
+    try testing.expectEqualStrings("s1", core.currentId(arena).?);
+}
+
+test "Cores.startCore cleans up spawned core when started.append fails" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "s1");
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
+    const addr = try shims.unixAddress(sock_path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const script_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "fake-core.sh" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake-core.sh",
+        .data = fake_core_script,
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, script_path, &.{}, tmp.path(), null);
+    defer _ = cores.close();
+
+    defer start_core_tw.reset();
+    start_core_tw.errorAlways(.append_started, error.OutOfMemory);
+    try testing.expectError(error.OutOfMemory, cores.startCore(&.{}, null));
+    try start_core_tw.end(.reset);
+    try testing.expect(!cores.running());
 }
