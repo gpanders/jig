@@ -120,6 +120,26 @@ pub const Context = struct {
         /// The id of the agent that started the agent of the call. Null for
         /// the root and outside an agent's run.
         parent: ?[]const u8 = null,
+
+        /// Deep-copies all fields into `arena`.
+        pub fn dupe(self: Metadata, arena: Allocator) Allocator.Error!Metadata {
+            var out: Metadata = undefined;
+            inline for (comptime std.meta.tags(std.meta.FieldEnum(Metadata))) |tag| {
+                const name = @tagName(tag);
+                @field(out, name) = switch (tag) {
+                    .session, .model, .thinking, .agent_id, .cwd, .parent => if (@field(self, name)) |s|
+                        try arena.dupe(u8, s)
+                    else
+                        null,
+                    .agent => if (self.agent) |def| blk: {
+                        const cloned = try arena.create(agents.Definition);
+                        cloned.* = try def.dupe(arena);
+                        break :blk cloned;
+                    } else null,
+                };
+            }
+            return out;
+        }
     };
 
     pub const Spill = struct {
@@ -131,7 +151,49 @@ pub const Context = struct {
         path: []const u8,
         /// The most bytes that a file keeps.
         max_bytes: u64 = max_spill_bytes,
+
+        /// Deep-copies path slices into `arena`.
+        pub fn dupe(self: Spill, arena: Allocator) Allocator.Error!Spill {
+            var out: Spill = undefined;
+            inline for (comptime std.meta.tags(std.meta.FieldEnum(Spill))) |tag| {
+                const name = @tagName(tag);
+                @field(out, name) = switch (tag) {
+                    .dir, .max_bytes => @field(self, name),
+                    .sub_path, .path => try arena.dupe(u8, @field(self, name)),
+                };
+            }
+            return out;
+        }
     };
+
+    /// Copies `self` into `arena` for background execution, clearing
+    /// turn-/session-scoped callbacks and deep-copying borrowed data.
+    pub fn snapshot(self: Context, arena: Allocator) Allocator.Error!Context {
+        var out: Context = undefined;
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(Context))) |tag| {
+            const name = @tagName(tag);
+            @field(out, name) = switch (tag) {
+                .detail, .notify, .activity, .actions, .cd, .seen, .nested, .output, .job => null,
+                .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .tools => @field(self, name),
+                .background => true,
+                .call_id => try arena.dupe(u8, self.call_id),
+                .call_summary => try arena.dupe(u8, self.call_summary),
+                .sandbox => if (self.sandbox) |sb| blk: {
+                    const cloned = try arena.create(sandbox.Sandbox);
+                    cloned.* = try sb.dupe(arena);
+                    break :blk cloned;
+                } else null,
+                .agents => if (self.agents) |set| blk: {
+                    const cloned = try arena.create(agent.Agents);
+                    cloned.* = try set.dupe(arena);
+                    break :blk cloned;
+                } else null,
+                .spill => if (self.spill) |sp| try sp.dupe(arena) else null,
+                .metadata => try self.metadata.dupe(arena),
+            };
+        }
+        return out;
+    }
 
     /// Shows `text` after the output that the call showed before. It ends
     /// at the end of a line.
@@ -986,6 +1048,109 @@ test "the definitions name the tools in order" {
         try testing.expectEqualStrings(name, key);
         try testing.expect(definition.description.len > 0);
     }
+}
+
+test "Context.snapshot clears turn-scoped callbacks and survives freeing caller-owned buffers" {
+    var snap_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer snap_arena.deinit();
+
+    var abort: Latch = .{};
+    var detail_slot: ?[]const u8 = null;
+    const Stubs = struct {
+        fn notify(_: *anyopaque, _: Notify.Level, _: []const u8) void {}
+        fn activity(_: *anyopaque, _: []const u8) void {}
+        fn cd(_: *anyopaque, _: []const u8) anyerror!void {}
+        fn output(_: *anyopaque, _: []const u8, _: []const u8) void {}
+        fn onCall(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: RenderedCall) void {}
+        fn onStart(_: *anyopaque, _: []const u8, _: i64, _: []const Action) void {}
+        fn onResult(_: *anyopaque, _: []const u8, _: Result, _: i64, _: ?u64) void {}
+    };
+
+    var snap: Context = undefined;
+    {
+        var caller_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer caller_arena.deinit();
+        const caller = caller_arena.allocator();
+
+        const def = try caller.create(agents.Definition);
+        def.* = .{
+            .name = try caller.dupe(u8, "helper"),
+            .description = try caller.dupe(u8, "Helps"),
+            .prompt = try caller.dupe(u8, "Be brief"),
+            .path = try caller.dupe(u8, "/tmp/helper.md"),
+        };
+        const set = try caller.create(agent.Agents);
+        set.* = .{ .definitions = try caller.dupe(agents.Definition, &.{def.*}) };
+        const sb = try caller.create(sandbox.Sandbox);
+        sb.* = .{ .cwd = try caller.dupe(u8, "/work"), .policy = .{} };
+
+        var seen: Seen = .init(testing.allocator, "/work");
+        defer seen.deinit();
+        var action_buf: [1]u8 = undefined;
+        var actions: Actions = .init(&action_buf);
+        const ctx: Context = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .abort = &abort,
+            .detail = &detail_slot,
+            .notify = .{ .ctx = @ptrFromInt(8), .send = Stubs.notify },
+            .activity = .{ .ctx = @ptrFromInt(8), .set = Stubs.activity },
+            .sandbox = sb,
+            .actions = &actions,
+            .cd = .{ .ctx = @ptrFromInt(8), .change = Stubs.cd },
+            .call_id = try caller.dupe(u8, "call-1"),
+            .call_summary = try caller.dupe(u8, "echo hi"),
+            .seen = &seen,
+            .agents = set,
+            .output = .{ .ctx = @ptrFromInt(8), .send = Stubs.output },
+            .nested = .{
+                .ctx = @ptrFromInt(8),
+                .on_call = Stubs.onCall,
+                .on_start = Stubs.onStart,
+                .on_result = Stubs.onResult,
+            },
+            .spill = .{
+                .dir = std.Io.Dir.cwd(),
+                .sub_path = try caller.dupe(u8, "spills"),
+                .path = try caller.dupe(u8, "/tmp/spills"),
+            },
+            .metadata = .{
+                .session = try caller.dupe(u8, "s1"),
+                .model = try caller.dupe(u8, "p/m"),
+                .thinking = try caller.dupe(u8, "high"),
+                .agent = def,
+                .agent_id = try caller.dupe(u8, "s1/1"),
+                .cwd = try caller.dupe(u8, "/work"),
+                .parent = try caller.dupe(u8, "s1"),
+            },
+        };
+        snap = try ctx.snapshot(snap_arena.allocator());
+    }
+
+    try testing.expect(snap.background);
+    try testing.expectEqual(null, snap.detail);
+    try testing.expectEqual(null, snap.notify);
+    try testing.expectEqual(null, snap.activity);
+    try testing.expectEqual(null, snap.actions);
+    try testing.expectEqual(null, snap.cd);
+    try testing.expectEqual(null, snap.seen);
+    try testing.expectEqual(null, snap.nested);
+    try testing.expectEqual(null, snap.output);
+    try testing.expectEqual(null, snap.job);
+    try testing.expectEqualStrings("call-1", snap.call_id);
+    try testing.expectEqualStrings("echo hi", snap.call_summary);
+    try testing.expectEqualStrings("/work", snap.sandbox.?.cwd);
+    try testing.expectEqualStrings("helper", snap.agents.?.definitions[0].name);
+    try testing.expectEqualStrings("spills", snap.spill.?.sub_path);
+    try testing.expectEqualStrings("/tmp/spills", snap.spill.?.path);
+    try testing.expectEqualStrings("s1", snap.metadata.session.?);
+    try testing.expectEqualStrings("p/m", snap.metadata.model.?);
+    try testing.expectEqualStrings("high", snap.metadata.thinking.?);
+    try testing.expectEqualStrings("helper", snap.metadata.agent.?.name);
+    try testing.expectEqualStrings("s1/1", snap.metadata.agent_id.?);
+    try testing.expectEqualStrings("/work", snap.metadata.cwd.?);
+    try testing.expectEqualStrings("s1", snap.metadata.parent.?);
 }
 
 test "bad calls are error results" {

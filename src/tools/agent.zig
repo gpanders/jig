@@ -66,13 +66,20 @@ pub const Agents = struct {
 
     /// A copy of the agent definitions in `arena`.
     pub fn dupe(self: Agents, arena: Allocator) Allocator.Error!Agents {
-        const defs = try arena.alloc(Definition, self.definitions.len);
-        for (self.definitions, defs) |def, *dst| dst.* = try def.dupe(arena);
-        return .{
-            .definitions = defs,
-            .root_agent = if (self.root_agent) |root_def| try root_def.dupe(arena) else null,
-            .spawner = self.spawner,
-        };
+        var out: Agents = undefined;
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(Agents))) |tag| {
+            const name = @tagName(tag);
+            @field(out, name) = switch (tag) {
+                .definitions => blk: {
+                    const defs = try arena.alloc(Definition, self.definitions.len);
+                    for (self.definitions, defs) |def, *dst| dst.* = try def.dupe(arena);
+                    break :blk defs;
+                },
+                .root_agent => if (self.root_agent) |root_def| try root_def.dupe(arena) else null,
+                .spawner => self.spawner,
+            };
+        }
+        return out;
     }
 
     /// The `agent` tool, which starts the agents of `self`.

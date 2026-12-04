@@ -3,7 +3,6 @@
 //! agent with a per-agent cap.
 
 const std = @import("std");
-const agents = @import("../agents.zig");
 const bash = @import("bash.zig");
 const content = @import("../ui/content.zig");
 const protocol = @import("../protocol.zig");
@@ -1219,50 +1218,7 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
     _ = io;
     const arena = target.arena.allocator();
     target.args_json = try arena.dupe(u8, args_json);
-    var copy = ctx;
-    copy.detail = null;
-    copy.notify = null;
-    copy.activity = null;
-    copy.actions = null;
-    copy.cd = null;
-    copy.seen = null;
-    copy.nested = null;
-    copy.output = null;
-    copy.background = true;
-    copy.job = null;
-    copy.call_id = try arena.dupe(u8, ctx.call_id);
-    copy.call_summary = try arena.dupe(u8, ctx.call_summary);
-    if (ctx.agents) |given| {
-        const cloned = try arena.create(tools.agent.Agents);
-        cloned.* = try given.dupe(arena);
-        copy.agents = cloned;
-    }
-    if (ctx.sandbox) |sb| {
-        const cloned = try arena.create(sandbox.Sandbox);
-        cloned.* = try sb.dupe(arena);
-        copy.sandbox = cloned;
-    }
-    if (ctx.spill) |spill| {
-        copy.spill = .{
-            .dir = spill.dir,
-            .sub_path = try arena.dupe(u8, spill.sub_path),
-            .path = try arena.dupe(u8, spill.path),
-            .max_bytes = spill.max_bytes,
-        };
-    }
-    copy.metadata = .{
-        .session = if (ctx.metadata.session) |s| try arena.dupe(u8, s) else null,
-        .model = if (ctx.metadata.model) |s| try arena.dupe(u8, s) else null,
-        .thinking = if (ctx.metadata.thinking) |s| try arena.dupe(u8, s) else null,
-        .agent = if (ctx.metadata.agent) |def| blk: {
-            const cloned = try arena.create(agents.Definition);
-            cloned.* = try def.dupe(arena);
-            break :blk cloned;
-        } else null,
-        .agent_id = if (ctx.metadata.agent_id) |s| try arena.dupe(u8, s) else null,
-        .cwd = if (ctx.metadata.cwd) |s| try arena.dupe(u8, s) else null,
-        .parent = if (ctx.metadata.parent) |s| try arena.dupe(u8, s) else null,
-    };
+    var copy = try ctx.snapshot(arena);
     if (ctx.tools) |given| {
         if (given.allows) |allows_fn| {
             var kept: std.ArrayList([]const u8) = .empty;

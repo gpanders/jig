@@ -40,16 +40,18 @@ pub const Definition = struct {
 
     /// A copy whose memory is all in `arena`.
     pub fn dupe(self: Definition, arena: Allocator) Allocator.Error!Definition {
-        return .{
-            .name = try arena.dupe(u8, self.name),
-            .description = try arena.dupe(u8, self.description),
-            .tools = if (self.tools) |names| try dupeAll(arena, names) else null,
-            .without = try dupeAll(arena, self.without),
-            .model = if (self.model) |name| try arena.dupe(u8, name) else null,
-            .thinking = self.thinking,
-            .prompt = try arena.dupe(u8, self.prompt),
-            .path = try arena.dupe(u8, self.path),
-        };
+        var out: Definition = undefined;
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(Definition))) |tag| {
+            const name = @tagName(tag);
+            @field(out, name) = switch (tag) {
+                .name, .description, .prompt, .path => try arena.dupe(u8, @field(self, name)),
+                .tools => if (self.tools) |names| try dupeAll(arena, names) else null,
+                .without => try dupeAll(arena, self.without),
+                .model => if (self.model) |m| try arena.dupe(u8, m) else null,
+                .thinking => self.thinking,
+            };
+        }
+        return out;
     }
 
     fn dupeAll(arena: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {

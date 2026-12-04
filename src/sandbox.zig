@@ -241,17 +241,18 @@ pub const Sandbox = struct {
     /// Deep-copies policy and path slices into `arena` so background jobs stay
     /// valid if the calling agent changes directory.
     pub fn dupe(self: Sandbox, arena: Allocator) Allocator.Error!Sandbox {
-        return .{
-            .policy = try owned.dupe(arena, self.policy),
-            .cwd = try owned.dupe(arena, self.cwd),
-            .specs = try owned.dupe(arena, self.specs),
-            .places = try owned.dupe(arena, self.places),
-            .launcher = try owned.dupe(arena, self.launcher),
-            .profile = try owned.dupe(arena, self.profile),
-            .watch = self.watch,
-            .calls = self.calls,
-            .hints = self.hints,
-        };
+        var out: Sandbox = undefined;
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(Sandbox))) |tag| {
+            const name = @tagName(tag);
+            @field(out, name) = switch (tag) {
+                .policy, .cwd, .specs, .places, .launcher, .profile => try owned.dupe(
+                    arena,
+                    @field(self, name),
+                ),
+                .watch, .calls, .hints => @field(self, name),
+            };
+        }
+        return out;
     }
 };
 
