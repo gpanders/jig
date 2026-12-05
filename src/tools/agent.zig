@@ -152,8 +152,8 @@ const guidelines: []const []const u8 = &.{
 pub const lua_guideline =
     "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent` from a `lua` script " ++
     "(use `background = true` and `timeout = 0` for long runs). Inside `lua`, `agent` blocks by default " ++
-    "and returns `details.number`. `jig.tools.message{ to = details.number, text = ... }` then runs the ended " ++
-    "child agent again and returns its reply, without waking the parent conversation.";
+    "and returns `details.number`. `jig.tools.message{ to = details.number, text = ... }` then runs the " ++
+    "child agent again, without waking the parent conversation.";
 
 pub const message_tool_name = "message";
 
@@ -161,9 +161,9 @@ const message_description =
     \\Send a message to other agents of this tree: one agent by number, several
     \\numbers, your parent, your child agents, or all other agents. The root
     \\agent is 0. A message to an agent that runs waits for the end of its
-    \\current turn. A message to an idle agent starts a run. A message to an
-    \\ended child agent runs it again. The call returns at once. Omit `to` to
-    \\list the agents that run, with their numbers.
+    \\current turn. A message to an idle agent starts a run. A message to a
+    \\child agent that finished its work runs it again. The call returns at
+    \\once. Omit `to` to list the agents that run, with their numbers.
 ;
 
 const message_guidelines: []const []const u8 = &.{

@@ -499,10 +499,6 @@ pub const Message = union(enum) {
     /// earlier transcript items.
     replay_start: ReplayStart,
     replay_end: ReplayEnd,
-    /// The core stopped sending the transcript of the agent with this id,
-    /// because the agent ended. A UI subscribes again to follow the agent
-    /// when an `agent_start` names it.
-    subscription_end: []const u8,
     /// Sent when the client fell behind and messages were dropped. Followed by
     /// full core state and a replay of the subscribed transcript. A client clears
     /// what it shows on receipt.
@@ -598,13 +594,11 @@ pub const Message = union(enum) {
     /// A dialog ended: it was answered, cancelled or closed. Sent to each
     /// subscriber. A client ignores an id that is not open.
     dialog_close: u32,
-    /// An agent joined the tree. Sent to each subscriber.
+    /// An agent joined the tree. Agents stay in the tree for the life of
+    /// the core. Sent to each subscriber.
     agent_start: Agent,
     /// An agent's metadata (such as its title) changed. Sent to each subscriber.
     agent_update: Agent,
-    /// The agent with this id left the tree. Sent to each subscriber. A
-    /// client ignores an id that it does not know.
-    agent_end: []const u8,
     /// A background job started (or was re-activated). Sent to each subscriber.
     job_start: Job,
     /// A background job ended. Sent to each subscriber.
@@ -693,17 +687,16 @@ pub const Request = struct {
         /// The core stops sending the transcript of the agent with this id.
         /// The sender's other subscriptions stay.
         unsubscribe: []const u8,
-        /// Replays a live or ended agent's past transcript messages, framed by
+        /// Replays an agent's past transcript messages, framed by
         /// `replay_start` and `replay_end`. When `before` is null, replays the
         /// latest history (all of it if `limit` is null) and any active run. Send
         /// `subscribe` before `replay` so the client misses no live events
         /// between the snapshot and the subscription.
         replay: ReplayRequest,
-        /// The user submitted a prompt to the agent with this id. A
-        /// child agent that ended runs again with its history, and its reply
-        /// goes to the agent that started it. When `interrupt` is true and the agent is busy, interrupts the
-        /// current turn without a notice and sends the prompt immediately in
-        /// the same run.
+        /// The user submitted a prompt to the agent with this id. An agent
+        /// without a run starts one with its history. When `interrupt` is
+        /// true and the agent is busy, interrupts the current turn without a
+        /// notice and sends the prompt immediately in the same run.
         submit: struct { agent: []const u8, text: []const u8, interrupt: bool = false },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents and the jobs that it started keep

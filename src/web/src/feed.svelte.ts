@@ -11,9 +11,7 @@ export class Feed {
   available = $state(new SvelteMap<string, Available>());
   selection = $state({ model: "", level: null as Level | null });
   usage = $state<UsageReport | null>(null);
-  /** The agent's title when it left the agent index. */
-  endedTitle = $state("");
-  /** Whether the core ended the subscription when the agent ended. */
+  /** Whether the core did not list the agent when the feed subscribed. */
   ended = false;
 
   constructor(readonly agent: string, fetch: (cursor: number, failed: () => void) => void) {

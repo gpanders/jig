@@ -1352,13 +1352,6 @@ pub const Tui = struct {
                             };
                         }
                     },
-                    .agent_end => |id| {
-                        defer self.gpa.free(id);
-                        for (self.agents.items, 0..) |agent, index| if (std.mem.eql(u8, agent.id, id)) {
-                            self.agents.orderedRemove(index).deinit(self.gpa);
-                            break;
-                        };
-                    },
                     .job_start => |job| try self.onJobStart(job),
                     .job_end => |ended| self.onJobEnd(ended),
                     .job_remove => |id| self.onJobRemove(id),
@@ -1388,11 +1381,6 @@ pub const Tui = struct {
                     .resync => {
                         self.clearTranscript();
                         self.clearJobs();
-                    },
-                    .subscription_end => |id| {
-                        defer self.gpa.free(id);
-                        // A pane on an agent that ended keeps what it shows until the agent runs again.
-                        if (self.feedOf(id)) |ended| ended.ended = true;
                     },
                     .tool_call => |call| {
                         self.screen.last = null;
@@ -1461,7 +1449,6 @@ pub const Tui = struct {
                     .status,
                     .vars,
                     .agent_update,
-                    .agent_end,
                     .job_start,
                     .job_end,
                     .job_remove,
@@ -5281,27 +5268,6 @@ test "subscriptions beyond the core's inbox wait for a free slot" {
     try testing.expectEqual(0, tui.pending.items.len);
 }
 
-test "the end of a child's subscription keeps every pane's transcript" {
-    var harness: Harness = undefined;
-    try harness.init();
-    defer harness.deinit();
-    const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    const root = tui.pane;
-
-    try tui.openPane("s/1", .vertical);
-    const child = tui.pane;
-    try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
-    try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("to the child"), .time = 0 } });
-    try tui.focusPane(root);
-    const sent = harness.sent.requests.items.len;
-
-    try harness.apply(.{ .subscription_end = try dupe("s/1") });
-    try testing.expectEqual(1, root.feed.transcript.items.items.len);
-    try testing.expectEqual(1, child.feed.transcript.items.items.len);
-    try testing.expectEqual(sent, harness.sent.requests.items.len);
-}
-
 test "a pane on the root's /0 id shows the root's feed" {
     var harness: Harness = undefined;
     try harness.init();
@@ -5680,15 +5646,6 @@ test "Switch agent lists agents and switches the focused pane's feed" {
             .activity = .{ .text = try dupe("Reading src") },
         },
     } });
-    try harness.apply(.{ .agent_start = .{
-        .id = try dupe("c"),
-        .call = try dupe("z"),
-        .parent = try dupe("s"),
-        .name = try dupe("default"),
-        .title = try dupe("gone"),
-        .cwd = try dupe("/work"),
-    } });
-    try harness.apply(.{ .agent_end = try dupe("c") });
 
     // Open a split pane (on root), then switch that pane to "check the diff".
     try testing.expect(try tui.handle(ctrl('s')));
@@ -5784,7 +5741,7 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
     try testing.expectEqual(0, root.feed.transcript.items.items.len);
 }
 
-test "a pane's bar names an ended agent by its id" {
+test "a pane's bar names its agent by its id once the core ends" {
     var harness: Harness = undefined;
     try splitHarness(&harness);
     defer harness.deinit();
@@ -5795,13 +5752,10 @@ test "a pane's bar names an ended agent by its id" {
     try tui.openPane("s/2", .vertical);
     const two = tui.pane;
     try testing.expectEqualStrings("one", one.bar[0][0].text);
-
-    try harness.apply(.{ .agent_end = try dupe("s/1") });
-    try testing.expectEqualStrings("s/1", one.bar[0][0].text);
-    try testing.expectEqualStrings("ended", one.bar[1][0].text);
-
     try testing.expectEqualStrings("two", two.bar[0][0].text);
+
     try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
+    try testing.expectEqualStrings("s/1", one.bar[0][0].text);
     try testing.expectEqualStrings("s/2", two.bar[0][0].text);
 }
 
@@ -9847,37 +9801,6 @@ test "each pane's jobs strip lists the jobs that its agent started" {
     try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.job_rows[0][0]), "child work") != null);
     try testing.expectEqual(1, (try tui.feedStatus(arena, root.feed)).jobs);
     try testing.expectEqual(1, (try tui.feedStatus(arena, child.feed)).jobs);
-}
-
-test "a pane on a child agent that ends keeps its transcript and follows the agent when it runs again" {
-    var harness: Harness = undefined;
-    try harness.init();
-    defer harness.deinit();
-    const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    const root = tui.pane;
-    try tui.openPane("s/1", .vertical);
-    const child = tui.pane;
-    try harness.applyFor("s/1", .{ .text_delta = try dupe("found") });
-    try tui.focusPane(root);
-
-    try harness.apply(.{ .agent_end = try dupe("s/1") });
-    try harness.apply(.{ .subscription_end = try dupe("s/1") });
-    try testing.expectEqual(1, child.feed.transcript.items.items.len);
-    try testing.expectEqual(0, root.feed.transcript.items.items.len);
-    const subscribed = harness.sent.count(.subscribe);
-
-    try harness.apply(.{ .agent_start = .{
-        .id = try dupe("s/1"),
-        .call = try dupe("c1"),
-        .parent = try dupe("s"),
-        .name = try dupe("default"),
-        .title = try dupe("look"),
-        .cwd = try dupe("/work"),
-    } });
-    try testing.expectEqual(subscribed + 1, harness.sent.count(.subscribe));
-    try testing.expectEqual(0, child.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("s/1", lastMethod(&harness).replay.agent);
 }
 
 test "a job marks its call row in the transcript of its agent, whichever pane has focus" {

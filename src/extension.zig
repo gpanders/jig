@@ -593,38 +593,6 @@ pub const Host = struct {
         }
     }
 
-    /// Cancels all timers bound to `agent_id`. Safe to call from any task.
-    pub fn cancelAgentTimers(self: *Host, agent_id: []const u8) void {
-        var matched = false;
-        {
-            self.timers_lock.lockUncancelable(self.io);
-            defer self.timers_lock.unlock(self.io);
-            for (self.timers.items) |*timer| {
-                const owner = timer.agent_id orelse continue;
-                if (!std.mem.eql(u8, owner, agent_id)) continue;
-                switch (timer.state) {
-                    .armed => {
-                        timer.state = .canceled;
-                        matched = true;
-                    },
-                    .running => timer.state = .canceling,
-                    .canceled, .canceling => {},
-                }
-            }
-        }
-        if (matched) self.lua_actor.wake();
-    }
-
-    /// Callback for `Core.on_agent_end` to cancel timers when an agent ends.
-    pub fn agentEndCallback(self: *Host) Core.AgentEnded {
-        return .{ .ctx = self, .call = onAgentEnd };
-    }
-
-    fn onAgentEnd(ctx: *anyopaque, agent_id: []const u8) void {
-        const self: *Host = @ptrCast(@alignCast(ctx));
-        self.cancelAgentTimers(agent_id);
-    }
-
     pub fn destroy(self: *Host) void {
         self.stopTimers();
         self.stopPosted(null);
@@ -13040,7 +13008,6 @@ test "ctx.after is absent without an agent and delivers agent context when bound
 
     // End sess-b before its timer is due.
     fake.alive_b.store(false, .release);
-    t.host.cancelAgentTimers("sess-b");
 
     timer_clock.store(1_000_000_000 + 20 * std.time.ns_per_s, .release);
     t.host.lua_actor.wake();
@@ -13339,13 +13306,11 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
     });
     defer core.deinit();
     defer {
-        core.on_agent_end = null;
         t.host.sink = null;
         t.host.core = .{};
     }
     t.host.sink = core.notifier();
     t.host.core = .from(core);
-    core.on_agent_end = t.host.agentEndCallback();
     try core.start();
     defer core.stop();
     defer t.host.stopTimers();
@@ -13422,13 +13387,11 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
         });
         defer core.deinit();
         defer {
-            core.on_agent_end = null;
             t.host.sink = null;
             t.host.core = .{};
         }
         t.host.sink = core.notifier();
         t.host.core = .from(core);
-        core.on_agent_end = t.host.agentEndCallback();
         try core.start();
         defer core.stop();
         defer t.host.stopTimers();

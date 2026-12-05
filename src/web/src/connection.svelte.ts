@@ -47,10 +47,10 @@ export class Connection {
     return this.feeds.get(rootId(agent));
   }
 
-  /** The agent's title, kept after it leaves the index. */
+  /** The agent's title. */
   title(agent: string) {
     const info = this.agents.get(rootId(agent));
-    if (!info) return this.feed(agent)?.endedTitle ?? "";
+    if (!info) return "";
     return info.parent ? info.title || info.name : info.title;
   }
 
@@ -206,11 +206,6 @@ export class Connection {
         for (const feed of this.feeds.values()) feed.clear();
         this.jobs.clear();
         break;
-      case "subscription_end": {
-        const feed = this.feed(message.params);
-        if (feed) feed.ended = true;
-        break;
-      }
       case "session":
         if (this.session) this.session = { ...this.session, ...message.params };
         listSessions();
@@ -237,13 +232,6 @@ export class Connection {
         if (feed) feed.selection = this.#selectionOf(key);
         if (feed?.ended) this.#resubscribe(feed);
         if (!message.params.parent) listSessions();
-        break;
-      }
-      case "agent_end": {
-        const key = rootId(message.params);
-        const feed = this.feeds.get(key);
-        if (feed) feed.endedTitle = this.title(key);
-        this.agents.delete(key);
         break;
       }
       case "job_start": this.jobs.set(message.params.id, { ...message.params }); break;

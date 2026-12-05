@@ -490,7 +490,6 @@ test "every message is one line and reads back as the same message" {
         } },
         .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" } },
         .{ .agent_update = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = tricky, .cwd = "/w" } },
-        .{ .agent_end = "s/2" },
         .{ .job_start = .{
             .id = "s/1",
             .agent = "s",
@@ -525,7 +524,6 @@ test "every message is one line and reads back as the same message" {
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
         .{ .models = &.{.{ .name = "fake/kimi", .levels = &.{ .low, .high } }} },
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
-        .{ .subscription_end = "20260102T030405-0123abcd" },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .{ .restart_pending = "end of turn" },
         .restarting,

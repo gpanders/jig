@@ -1,6 +1,6 @@
-//! One agent, from its start to its end, across its runs. It starts a run
-//! for the input that waits, with the run hooks around it. It ends once it
-//! is idle and its child agents ended.
+//! One agent across its runs. It starts a run for the input that waits,
+//! with the run hooks around it. It becomes quiescent once it has no run,
+//! no child agent that runs and no job that runs.
 //!
 //! An agent only decides, as a run does. It receives events and returns
 //! commands. It counts the input that waits. The loop holds the input.
@@ -20,7 +20,7 @@ queued: u32 = 0,
 events: u32 = 0,
 /// How many times in a row `before_run_end` hooks continued the run.
 continues: u8 = 0,
-/// Child agents that it started and that did not end.
+/// Child agents that it started and that are not quiescent yet.
 children: u32 = 0,
 /// Whether background jobs started by this agent still run (refreshed by Loop).
 has_jobs: bool = false,
@@ -48,7 +48,7 @@ pub const max_commands = Run.max_commands + 4;
 pub const Commands = std.ArrayList(Command);
 
 pub const State = union(enum) {
-    /// No run runs. Child agents that it started still run.
+    /// No run runs.
     idle,
     /// Waits for the `run_start` hooks.
     starting,
@@ -57,8 +57,6 @@ pub const State = union(enum) {
     before_end,
     /// Waits for the `run_end` hooks.
     ending,
-    /// No run runs and no child agent that it started runs.
-    ended,
 };
 
 pub const Hooks = enum { start, before_end, end };
@@ -106,10 +104,9 @@ pub const Command = union(enum) {
     /// them for `take_input`.
     show_prompts,
     notice: Problem,
-    /// Tells the agent that started it that it ended. A tree change.
-    notify_parent: Reply,
-    /// Takes it out of its tree. The tree keeps its root. A tree change.
-    remove,
+    /// It has no run, no child agent that runs and no job that runs. Its
+    /// reply goes to the agent that waits for it.
+    quiesced: Reply,
 };
 
 pub const Problem = enum {
@@ -119,11 +116,11 @@ pub const Problem = enum {
     out_of_memory,
 };
 
-/// Reply delivered to the parent agent when this child agent ends.
+/// The reply for the agent that waits for this agent to become quiescent.
 pub const Reply = enum {
     /// Its last reply.
     last_reply,
-    /// Its last reply, and that it ended for lack of memory.
+    /// Its last reply, and that its run ended for lack of memory.
     out_of_memory,
     /// Nothing, because the core stops.
     none,
@@ -132,7 +129,7 @@ pub const Reply = enum {
 /// Whether a run or its hooks run.
 pub fn busy(self: *const Agent) bool {
     return switch (self.state) {
-        .idle, .ended => false,
+        .idle => false,
         .starting, .running, .before_end, .ending => true,
     };
 }
@@ -152,7 +149,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             self.events += 1;
             if (!self.busy()) {
                 if (self.hasInput()) return self.start(out);
-                if (self.state == .idle and self.children == 0 and !self.has_jobs) self.end(out);
+                if (self.state == .idle and self.children == 0 and !self.has_jobs) self.quiesce(out);
             }
         },
         .hooks_ran => |hooks| switch (hooks) {
@@ -176,16 +173,13 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             },
         },
         .run => |run_event| self.forward(run_event, out),
-        .child_started => {
-            if (self.state == .ended) self.state = .idle;
-            self.children += 1;
-        },
+        .child_started => self.children += 1,
         .child_ended => {
             assert(self.children > 0);
             self.children -= 1;
             if (self.state != .idle) return;
             if (self.hasInput()) return self.start(out);
-            if (self.children == 0 and (self.stopping or !self.has_jobs)) self.end(out);
+            if (self.children == 0 and (self.stopping or !self.has_jobs)) self.quiesce(out);
         },
         .interrupt => |kind| self.interrupt(kind, out),
         .stop => {
@@ -330,29 +324,26 @@ fn settle(self: *Agent, out: *Commands) void {
     self.interrupted = false;
     if (self.hasInput()) return self.start(out);
     self.state = .idle;
-    if (self.children == 0 and (stopped or !self.has_jobs)) self.end(out);
+    if (self.children == 0 and (stopped or !self.has_jobs)) self.quiesce(out);
 }
 
-fn end(self: *Agent, out: *Commands) void {
+fn quiesce(self: *Agent, out: *Commands) void {
     assert(self.state == .idle);
     assert(self.children == 0);
-    self.state = .ended;
     const reply: Reply = if (self.stopping) .none else if (self.out_of_memory) .out_of_memory else .last_reply;
-    out.appendAssumeCapacity(.{ .notify_parent = reply });
-    out.appendAssumeCapacity(.remove);
+    out.appendAssumeCapacity(.{ .quiesced = reply });
 }
 
 fn interrupt(self: *Agent, kind: Run.Interrupt, out: *Commands) void {
     switch (kind) {
         .stop => switch (self.state) {
-            .idle => if (self.children == 0 and self.stopping) self.end(out),
-            .ended => {},
+            .idle => if (self.children == 0 and self.stopping) self.quiesce(out),
             .running => self.forward(.{ .interrupt = .stop }, out),
             .starting, .before_end, .ending => self.interrupted = true,
         },
         .steer => switch (self.state) {
             .running => self.forward(.{ .interrupt = .steer }, out),
-            .idle, .starting, .before_end, .ending, .ended => {},
+            .idle, .starting, .before_end, .ending => {},
         },
     }
 }
@@ -374,7 +365,7 @@ fn expectSteps(agent: *Agent, steps: []const Step) !void {
 const started = [_]Command{ .take_input, .{ .run_hooks = .start } };
 const begun_first = [_]Command{ .{ .run = .add_events }, .{ .run = .check_model } };
 const begun = [_]Command{ .take_input, .{ .run = .add_events }, .{ .run = .check_model } };
-const ended = [_]Command{ .{ .notify_parent = .last_reply }, .remove };
+const quiesced = [_]Command{.{ .quiesced = .last_reply }};
 const unavailable: Event = .{ .run = .{ .model = .unavailable } };
 const run_unavailable = [_]Command{ .{ .run = .{ .notice = .model_unavailable } }, .{ .run = .{ .end = .done } } };
 
@@ -408,7 +399,7 @@ test "prompts during a run wait and start the next run without the run_end hooks
     try expectSteps(&agent, &.{
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
-        .{ .{ .hooks_ran = .end }, &ended },
+        .{ .{ .hooks_ran = .end }, &quiesced },
     });
     try testing.expect(!agent.busy());
 }
@@ -425,7 +416,7 @@ test "before_run_end prompts continue a run at most max_continues times in a row
     });
     try expectSteps(&agent, &.{
         .{ unavailable, &(run_unavailable ++ [_]Command{ .{ .notice = .continue_limit }, .{ .run_hooks = .end } }) },
-        .{ .{ .hooks_ran = .end }, &ended },
+        .{ .{ .hooks_ran = .end }, &quiesced },
     });
 
     var prompted: Agent = .{ .continues = max_continues };
@@ -447,7 +438,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
         .{ .{ .prompted = 1 }, &.{} },
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .hooks_ran = .start }, &.{ .{ .notice = .interrupted }, .{ .run_hooks = .end } } },
-        .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
+        .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ quiesced) },
     });
 
     var running: Agent = .{};
@@ -465,7 +456,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
                 .{ .run_hooks = .end },
             },
         },
-        .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
+        .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ quiesced) },
     });
 
     var before_end: Agent = .{};
@@ -475,7 +466,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .hooks_ran = .{ .before_end = 2 } }, &.{.{ .run_hooks = .end }} },
-        .{ .{ .hooks_ran = .end }, &ended },
+        .{ .{ .hooks_ran = .end }, &quiesced },
     });
 
     var ending: Agent = .{};
@@ -486,7 +477,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .prompted = 1 }, &.{} },
         .{ .{ .interrupt = .stop }, &.{} },
-        .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
+        .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ quiesced) },
     });
 }
 
@@ -549,7 +540,7 @@ test "an event wakes an idle agent, but not one that waits for the user" {
     try testing.expectEqual(0, waiting.events);
 }
 
-test "an idle agent with child agents ends once the last one ends" {
+test "an idle agent with child agents becomes quiescent once the last one does" {
     var silent: Agent = .{};
     try expectSteps(&silent, &.{
         .{ .{ .prompted = 1 }, &started },
@@ -560,12 +551,12 @@ test "an idle agent with child agents ends once the last one ends" {
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &.{} },
         .{ .child_ended, &.{} },
-        .{ .child_ended, &ended },
+        .{ .child_ended, &quiesced },
     });
-    try testing.expectEqual(.ended, silent.state);
+    try testing.expectEqual(.idle, silent.state);
 }
 
-test "out of memory ends the run, and the agent ends and says so" {
+test "out of memory ends the run, and the agent becomes quiescent and says so" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .{ .prompted = 1 }, &started },
@@ -578,12 +569,12 @@ test "out of memory ends the run, and the agent ends and says so" {
         },
         .{
             .{ .hooks_ran = .end },
-            &.{ .return_prompts, .{ .notify_parent = .out_of_memory }, .remove },
+            &.{ .return_prompts, .{ .quiesced = .out_of_memory } },
         },
     });
 }
 
-test "stop ends the run, and the agent ends without a reply" {
+test "stop ends the run, and the agent becomes quiescent without a reply" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
         .{ .{ .prompted = 1 }, &started },
@@ -598,6 +589,6 @@ test "stop ends the run, and the agent ends without a reply" {
                 .{ .run_hooks = .end },
             },
         },
-        .{ .{ .hooks_ran = .end }, &.{ .{ .notify_parent = .none }, .remove } },
+        .{ .{ .hooks_ran = .end }, &.{.{ .quiesced = .none }} },
     });
 }

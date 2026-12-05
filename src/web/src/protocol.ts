@@ -110,7 +110,6 @@ export type CodeLineChange = "added" | "removed";
 export interface Notifications {
   replay_start: ReplayStart;
   replay_end: ReplayEnd;
-  subscription_end: string;
   resync: null;
   user_message: Prompt;
   queued_prompt: string;
@@ -135,7 +134,6 @@ export interface Notifications {
   dialog_close: number;
   agent_start: Agent;
   agent_update: Agent;
-  agent_end: string;
   job_start: Job;
   job_end: { id: string; status: JobStatus; code: number | null; result: Array<Part>; ended_ms: number };
   job_remove: string;

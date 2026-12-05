@@ -342,10 +342,8 @@ fn canDrop(message: Message) bool {
         .prompts_returned,
         .dialog_open,
         .dialog_close,
-        .subscription_end,
         .agent_start,
         .agent_update,
-        .agent_end,
         .job_start,
         .job_end,
         .job_remove,
@@ -485,7 +483,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
     outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
     outbox.put(null, .{ .dialog_close = 3 }, .limited);
-    outbox.put(null, .{ .subscription_end = dupe("root") }, .limited);
+    outbox.put(null, .{ .job_remove = dupe("root") }, .limited);
     outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
     var joined = false;
@@ -507,7 +505,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expect(events[0] == .response);
     try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
     try testing.expectEqual(3, events[2].dialog_close);
-    try testing.expectEqualStrings("root", events[3].subscription_end);
+    try testing.expectEqualStrings("root", events[3].job_remove);
     try testing.expect(events[4] == .resync);
     try testing.expectEqual(128, events[5].text_delta.len);
     try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);

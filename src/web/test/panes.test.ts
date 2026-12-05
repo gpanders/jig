@@ -90,8 +90,6 @@ test("a dialog names the agent that asks when the session has child agents", () 
   const { connection, attach } = setup();
   attach();
   assert.equal(connection.asker("s/1"), "child");
-  connection.handle({ method: "agent_end", params: "s/1" });
-  assert.equal(connection.asker("s/0"), "");
 });
 
 test("the root's messages reach a pane on it under either of its ids", () => {
@@ -139,27 +137,6 @@ test("showing an agent in a pane moves the pane's subscription", () => {
     ["subscribe", "s/1"],
     ["replay", { agent: "s/1", limit: 120 }],
   ]);
-});
-
-test("a pane on a child agent that ends keeps its transcript and follows the agent when it runs again", () => {
-  const { connection, sent, open, attach } = setup();
-  open("s");
-  const child = open("s/1");
-  attach();
-  connection.handle({ method: "user_message", params: { text: "look", time: 1 }, agent: "s/1" });
-  connection.handle({ method: "agent_end", params: "s/1" });
-  connection.handle({ method: "subscription_end", params: "s/1" });
-  assert.deepEqual(texts(child), ["look"]);
-  const subscribes = () => sent.filter((call) => call.method === "subscribe" && call.params === "s/1").length;
-  assert.equal(subscribes(), 1);
-
-  connection.handle({
-    method: "agent_start",
-    params: { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low" },
-  });
-  assert.equal(subscribes(), 2);
-  assert.deepEqual(texts(child), []);
-  assert.deepEqual(sent.at(-1), { method: "replay", params: { agent: "s/1", limit: 120 } });
 });
 
 test("attaching clears connection.line, marks absent child feeds ended, and preserves user options", () => {
