@@ -1,6 +1,6 @@
 <script lang="ts">
   import { rootId } from "../ids.ts";
-  import { liveOf, liveTitles } from "../live.ts";
+  import { agentState, liveOf, liveTitles, stateLabel } from "../live.ts";
   import type { Agent, LiveState, SessionEntry } from "../protocol.ts";
   import {
     act,
@@ -504,7 +504,7 @@
                     picked();
                   }}
                 >
-                  <span class="live {live.state}" title={titles[live.state]}></span>
+                  <span class="live {live.state}" class:jobs={row.agent.status.state === "idle"} title={stateLabel(agentState(row.agent.status))}></span>
                   <span class="text">
                     <span class="name">{row.agent.title || row.agent.name}</span>
                     {#if live.activity}
@@ -662,7 +662,7 @@
   .twisty.open { transform: rotate(90deg); }
   .session.agent { color: var(--muted); }
   .session.agent.current { color: var(--fg); }
-  .session.agent .live:not(.working, .blocked, .error) { background: var(--faint); }
+  .session.agent .live:not(.working, .blocked, .error, .jobs) { background: var(--faint); }
   .more {
     display: block; width: 100%; text-align: left; border: 0; border-radius: 6px;
     padding: 4px 8px 4px 22px; color: var(--muted); font-size: var(--tiny);

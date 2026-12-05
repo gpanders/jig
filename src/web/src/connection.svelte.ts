@@ -123,7 +123,7 @@ export class Connection {
     this.#live = false;
     this.dialogs = [];
     for (const feed of this.feeds.values()) {
-      feed.setStatus({ run: null, activity: null, blocked: null, retry: null, failure: null });
+      feed.setStatus({ state: "quiescent", run: null, activity: null, blocked: null, retry: null, failure: null });
     }
   }
 

@@ -1540,8 +1540,9 @@ pub const Tui = struct {
                     .unknown_agent => if (sent.subscribe) |feed| {
                         feed.ended = true;
                     },
-                    // The action, the dialog or the agent ended before the request reached the core.
+                    // The action, the dialog, the run or the agent ended before the request reached the core.
                     .unknown_action,
+                    .not_running,
                     .unknown_model,
                     .unknown_job,
                     .unsupported,
@@ -2358,6 +2359,14 @@ pub const Tui = struct {
         return out;
     }
 
+    fn stateLabel(state: protocol.Status.State) []const u8 {
+        return switch (state) {
+            .running => "running",
+            .idle => "idle with jobs running",
+            .quiescent => "idle",
+        };
+    }
+
     fn paneBar(
         self: *const Tui,
         arena: std.mem.Allocator,
@@ -2376,19 +2385,23 @@ pub const Tui = struct {
         else if (feed.failure != null)
             "failed"
         else
-            "idle";
-        var right: std.ArrayList(u8) = .empty;
-        if (agent) |found| try right.print(arena, "{s} \u{b7} ", .{found.name});
-        try right.appendSlice(arena, state);
+            stateLabel(feed.status.state);
+        var spans: std.ArrayList(row_view.Span) = .empty;
+        if (agent) |found| {
+            try spans.append(arena, .{ .text = try arena.print("{s} \u{b7} ", .{found.name}) });
+        }
+        const role: content.Role = if (std.mem.eql(u8, state, stateLabel(.quiescent))) .muted else .normal;
+        try spans.append(arena, .{ .text = state, .style = .{ .role = role } });
         if (feed.status.run) |current| {
             const started = current.started_ms;
-            try right.print(arena, " {s}", .{try ui_status.formatElapsed(arena, now_ms - started)});
+            const elapsed = try ui_status.formatElapsed(arena, now_ms - started);
+            try spans.append(arena, .{ .text = try arena.print(" {s}", .{elapsed}) });
             const elapsed_s = @divFloor(@max(now_ms - started, 0), std.time.ms_per_s);
             const next_tick = started + (elapsed_s + 1) * std.time.ms_per_s;
             changes_at.* = if (changes_at.*) |prev| @min(prev, next_tick) else next_tick;
         }
         const left = try arena.dupe(row_view.Span, &.{.{ .text = title, .style = .{ .bold = true } }});
-        const rest = try arena.dupe(row_view.Span, &.{.{ .text = right.items }});
+        const rest = spans.items;
         return arena.dupe(row_view.Segment, &.{ left, rest });
     }
 
@@ -3771,8 +3784,8 @@ pub const Tui = struct {
             try ids_buf.append(arena, agent.id);
             var detail: std.Io.Writer.Allocating = .init(arena);
             try detail.writer.print("{s} {s}", .{ agent.name, agent.id });
-            const live: session_list.LiveState = .fromStatus(agent.status);
-            if (live != .idle) try detail.writer.print(" · {s}", .{live.label()});
+            const state = if (agent.status.blocked != null) "waiting on a dialog" else stateLabel(agent.status.state);
+            try detail.writer.print(" · {s}", .{state});
             if (agent.status.activity) |activity| try detail.writer.print(" · {s}", .{activity.text});
             if (agent.status.failure) |failure| try detail.writer.print(" · failed: {s}", .{failure});
             const label = if (agent.title.len > 0)
@@ -5662,6 +5675,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
         .title = try dupe("check the diff"),
         .cwd = try dupe("/work"),
         .status = .{
+            .state = .running,
             .run = .{ .started_ms = 1 },
             .activity = .{ .text = try dupe("Reading src") },
         },
@@ -5687,9 +5701,9 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     const items = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("main", items[0].label);
-    try testing.expectEqualStrings("default s", items[0].detail);
+    try testing.expectEqualStrings("default s · idle", items[0].detail);
     try testing.expectEqualStrings("look", items[1].label);
-    try testing.expectEqualStrings("default a", items[1].detail);
+    try testing.expectEqualStrings("default a · idle", items[1].detail);
     try testing.expectEqualStrings("check the diff", items[2].label);
     try testing.expectEqualStrings("reviewer a/b · running · Reading src", items[2].detail);
     try typeFilter(tui, "diff");
@@ -5789,6 +5803,25 @@ test "a pane's bar names an ended agent by its id" {
     try testing.expectEqualStrings("two", two.bar[0][0].text);
     try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
     try testing.expectEqualStrings("s/2", two.bar[0][0].text);
+}
+
+test "a pane's bar shows whether an idle agent has running jobs, and muted idle otherwise" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try tui.openPane("s/1", .vertical);
+    const one = tui.pane;
+    try harness.applyFor("s/1", .{ .status = .{ .state = .idle } });
+    const waiting = one.bar[1][one.bar[1].len - 1];
+    try testing.expectEqualStrings("idle with jobs running", waiting.text);
+    try testing.expectEqual(content.Role.normal, waiting.style.role);
+
+    try harness.applyFor("s/1", .{ .status = .{ .state = .quiescent } });
+    const idle = one.bar[1][one.bar[1].len - 1];
+    try testing.expectEqualStrings("idle", idle.text);
+    try testing.expectEqual(content.Role.muted, idle.style.role);
 }
 
 /// A harness with session "s", a 24 by 80 terminal and child agents "s/1"

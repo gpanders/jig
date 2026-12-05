@@ -103,7 +103,8 @@ pub const Activity = struct {
 
 /// The status of an agent.
 pub const Status = struct {
-    /// Its run. Null while it is idle.
+    state: State = .quiescent,
+    /// Its run. Null while it has none.
     run: ?Run = null,
     /// Its current activity. Null when idle.
     activity: ?Activity = null,
@@ -114,6 +115,16 @@ pub const Status = struct {
     /// The first error of its current or last run. Null when that run
     /// had none.
     failure: ?[]const u8 = null,
+
+    pub const State = enum {
+        /// It has a run.
+        running,
+        /// It has no run, but a job that it started still runs, or input
+        /// waits for it.
+        idle,
+        /// It has no run, no running job and no input that waits.
+        quiescent,
+    };
 
     pub const Run = struct {
         /// When the run started, in Unix milliseconds.
@@ -377,6 +388,8 @@ pub const Response = struct {
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
+            /// To `interrupt`: the agent has no run.
+            not_running,
             /// To `subscribe`, `replay`, `submit`, `run_action`, `set_model`,
             /// `set_thinking` and `set_title`: no agent of the session has
             /// this id.
@@ -693,8 +706,8 @@ pub const Request = struct {
         /// the same run.
         submit: struct { agent: []const u8, text: []const u8, interrupt: bool = false },
         /// Ends the run of the agent with this id. The root agent's id is
-        /// the session's id. The agents that it started keep running. Its
-        /// queued prompts come back.
+        /// the session's id. The agents and the jobs that it started keep
+        /// running. Its queued prompts come back.
         interrupt: []const u8,
         /// Selects the model with this name for the agent with this id.
         /// The name is `provider/name`, or the name alone when one provider

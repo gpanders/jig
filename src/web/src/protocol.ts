@@ -53,7 +53,9 @@ export interface Input { value: string; placeholder: string }
 
 export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string; status: Status; model: string; level: Level | null }
 
-export interface Status { run: StatusRun | null; activity: Activity | null; blocked: StatusReason | null; retry: StatusRetry | null; failure: string | null }
+export interface Status { state: StatusState; run: StatusRun | null; activity: Activity | null; blocked: StatusReason | null; retry: StatusRetry | null; failure: string | null }
+
+export type StatusState = "running" | "idle" | "quiescent";
 
 export interface StatusRun { started_ms: number }
 

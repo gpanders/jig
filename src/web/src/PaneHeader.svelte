@@ -1,5 +1,6 @@
 <script lang="ts">
   import { usePane } from "./context.ts";
+  import { agentState, stateLabel } from "./live.ts";
   import { workspace } from "./stream.ts";
   import { formatElapsed, ticker } from "./time.svelte.ts";
 
@@ -10,16 +11,16 @@
   const title = $derived(connection.title(pane.agent));
   const started = $derived(feed.status?.run?.started_ms ?? null);
   const clock = ticker(() => started != null);
-  const state = $derived(feed.running ? "running" : connection.known(pane.agent) ? "idle" : "ended");
+  const state = $derived(!connection.known(pane.agent) ? "ended" : feed.status ? agentState(feed.status) : "quiescent");
   const focused = $derived(workspace.focused === pane);
   const zoomed = $derived(workspace.tab?.zoomed ?? false);
 </script>
 
 <div class="header" class:focused>
-  <span class="mark {state}" title={state}></span>
+  <span class="mark {state}" title={stateLabel(state)}></span>
   <span class="name">{info?.name ?? (pane.agent === connection.root ? "main" : pane.agent.split("/").pop())}</span>
   {#if title && title !== info?.name}<span class="title">{title}</span>{/if}
-  <span class="state">{state}{#if started != null} · {formatElapsed(clock.now - started)}{/if}</span>
+  <span class="state {state}">{stateLabel(state)}{#if started != null} · {formatElapsed(clock.now - started)}{/if}</span>
   <span class="grow"></span>
   <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row", pane.agent, pane.id)}>
     <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M10 4v12" /></svg>
@@ -60,4 +61,7 @@
   .mark { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
   .mark.running { background: var(--accent); }
   .mark.idle { background: var(--added); }
+  .mark.waiting { background: var(--warning); }
+  .mark.failed { background: var(--error); }
+  .state.quiescent { color: var(--faint); }
 </style>

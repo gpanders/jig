@@ -297,6 +297,40 @@ pub fn EventLog(comptime T: type) type {
             return self.waitUntil(.run_ends, wanted);
         }
 
+        const StateQuery = struct { id: []const u8, state: protocol.Status.State };
+
+        /// Waits until the last update of agent `id` says that it is in `state`.
+        pub fn waitForState(self: *Self, id: []const u8, state: protocol.Status.State) error{Timeout}!void {
+            return self.waitUntil(StateQuery{ .id = id, .state = state }, 1);
+        }
+
+        /// The state in the last update of agent `id`, or null before one came.
+        pub fn lastState(self: *const Self, id: []const u8) ?protocol.Status.State {
+            var index = self.events.items.len;
+            while (index > 0) {
+                index -= 1;
+                switch (self.events.items[index]) {
+                    .agent_update => |agent| if (std.mem.eql(u8, agent.id, id)) return agent.status.state,
+                    else => {},
+                }
+            }
+            return null;
+        }
+
+        /// The states in the updates of agent `id`, in arrival order.
+        pub fn states(
+            self: *const Self,
+            arena: std.mem.Allocator,
+            id: []const u8,
+        ) error{OutOfMemory}![]const protocol.Status.State {
+            var out: std.ArrayList(protocol.Status.State) = .empty;
+            for (self.events.items) |event| switch (event) {
+                .agent_update => |agent| if (std.mem.eql(u8, agent.id, id)) try out.append(arena, agent.status.state),
+                else => {},
+            };
+            return out.items;
+        }
+
         /// Counts events with a tag, all events for null, or run ends for
         /// `.run_ends`.
         fn waitUntil(self: *Self, query: anytype, wanted: usize) error{Timeout}!void {
@@ -308,6 +342,8 @@ pub fn EventLog(comptime T: type) type {
                 const Query = @TypeOf(query);
                 const have = if (Query == @TypeOf(null))
                     self.events.items.len
+                else if (Query == StateQuery)
+                    @intFromBool(self.lastState(query.id) == query.state)
                 else if (Query == @TypeOf(.enum_literal))
                     self.runEnds()
                 else

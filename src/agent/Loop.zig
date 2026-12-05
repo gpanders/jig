@@ -1001,6 +1001,8 @@ pub const Node = struct {
     blocked: ?protocol.Status.Reason = null,
     /// The activity that its last status reported.
     reported: ?Reported = null,
+    /// The state that its last status reported.
+    state: protocol.Status.State = .quiescent,
     /// The first error of its current or last run.
     failure: ?[]const u8 = null,
     /// The actions that its subscribers last got.
@@ -1048,7 +1050,7 @@ pub const Node = struct {
 
     /// Its status without the retry. Borrows from it.
     fn statusView(self: *const Node) protocol.Status {
-        var now: protocol.Status = .{ .blocked = self.loop.open_dialogs.blockedFor(self.id) };
+        var now: protocol.Status = .{ .state = self.state, .blocked = self.loop.open_dialogs.blockedFor(self.id) };
         if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
         if (self.reported) |*shown| now.activity = .{ .text = shown.text(), .progress = shown.progress };
         now.failure = self.failure;
@@ -1330,7 +1332,9 @@ pub fn main(core: *Core, root: *Session) void {
         switch (next) {
             .message => |message| {
                 self.observe(self.rootAgent(), message);
+                const jobs_changed = message == .job_start or message == .job_end;
                 self.send(message);
+                if (jobs_changed) self.showStates();
             },
             .agent_message => |tagged| self.received(tagged.agent, tagged.message),
             .posted => |posted| {
@@ -1439,7 +1443,7 @@ pub fn main(core: *Core, root: *Session) void {
             .wake => |given| self.deliverWake(given),
             .stop_agent => |id| {
                 defer core.gpa.free(id);
-                if (self.agentWith(id)) |agent| _ = self.interrupt(agent);
+                if (self.agentWith(id)) |agent| self.stopAgent(agent);
             },
             .interrupt_agent => |req| self.handleInterruptAgent(req.agent, req.cause),
             .chosen => |agent| {
@@ -2037,10 +2041,6 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     } else {
         buffer[count] = actions.compact;
         count += 1;
-        if (self.isWaiting(agent)) {
-            buffer[count] = actions.interrupt;
-            count += 1;
-        }
     }
     return buffer[0..count];
 }
@@ -2150,13 +2150,34 @@ fn isBusy(agent: *const Node) bool {
 }
 
 fn isWaiting(self: *const Loop, agent: *const Node) bool {
-    return agent.parent != null and (self.hasRunningJobs(agent) or agent.awaited > 0);
+    return self.hasRunningJobs(agent) or agent.awaited > 0;
 }
 
-/// Ends `agent`'s run, or ends an idle child agent waiting on background jobs
-/// or awaited replies. Child agents below it keep running.
+/// The state of `agent`. Input that waits keeps an agent without a run idle.
+fn stateOf(self: *const Loop, agent: *const Node) protocol.Status.State {
+    if (isBusy(agent)) return .running;
+    if (agent.queued.items.len > 0 or agent.events.items.len > 0 or self.isWaiting(agent)) return .idle;
+    return .quiescent;
+}
+
+/// Sends the status of `agent` when its state changed.
+fn showState(self: *Loop, agent: *Node) void {
+    const now = self.stateOf(agent);
+    if (now == agent.state) return;
+    agent.state = now;
+    self.sendStatus(agent);
+}
+
+fn showStates(self: *Loop) void {
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| self.showState(agent);
+}
+
+/// Ends `agent`'s run. The agents and jobs that it started keep running.
+/// False when it has no run.
 fn interrupt(self: *Loop, agent: *Node) bool {
-    if (!isBusy(agent) and !self.isWaiting(agent)) return false;
+    if (!isBusy(agent)) return false;
     agent.abort.set(self.core.io);
     if (agent.session != null) {
         agent.pending_interrupt = null;
@@ -2165,6 +2186,11 @@ fn interrupt(self: *Loop, agent: *Node) bool {
         agent.pending_interrupt = .stop;
     }
     return true;
+}
+
+/// Ends `agent`'s run, or else `agent` itself once its child agents end.
+fn stopAgent(self: *Loop, agent: *Node) void {
+    if (!self.interrupt(agent)) self.advanceAgent(agent, .stop);
 }
 
 /// Interrupts `agent`'s active turn without a notice so newly queued input runs
@@ -2421,8 +2447,8 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .interrupt => |id| {
             defer self.core.gpa.free(id);
             const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+            if (!self.interrupt(agent)) return self.fail(reply, .not_running);
             self.answer(reply, .interrupt);
-            _ = self.interrupt(agent);
         },
         .set_model => |selected| {
             defer self.core.gpa.free(selected.agent);
@@ -3268,7 +3294,7 @@ fn wakeAgentOnly(self: *Loop, agent: *Node, pending: PendingEvent) void {
         pending.deinit(gpa);
         return self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
     };
-    if (self.holdsEvents(agent)) return;
+    if (self.holdsEvents(agent)) return self.showState(agent);
     self.advanceAgentOnly(agent, .event_added);
 }
 
@@ -3732,6 +3758,7 @@ fn advanceAgentOnly(self: *Loop, agent: *Node, initial: Agent.Event) void {
             self.answerWaiting(agent);
         }
     }
+    self.showState(agent);
 }
 
 fn startActivity(self: *Loop, agent: *Node) void {

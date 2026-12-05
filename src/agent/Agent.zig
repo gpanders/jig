@@ -345,10 +345,7 @@ fn end(self: *Agent, out: *Commands) void {
 fn interrupt(self: *Agent, kind: Run.Interrupt, out: *Commands) void {
     switch (kind) {
         .stop => switch (self.state) {
-            .idle => if (self.children == 0 and (self.has_jobs or self.stopping)) {
-                self.has_jobs = false;
-                self.end(out);
-            },
+            .idle => if (self.children == 0 and self.stopping) self.end(out),
             .ended => {},
             .running => self.forward(.{ .interrupt = .stop }, out),
             .starting, .before_end, .ending => self.interrupted = true,
