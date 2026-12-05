@@ -2124,7 +2124,7 @@ fn runAction(self: *Loop, agent: *Node, name: []const u8, args_json: []const u8)
     }
     const call = self.calls.newest(agent) orelse return false;
     for (call.actions, 0..) |action, index| {
-        if (!std.mem.eql(u8, action.name, name)) continue;
+        if (!protocol.isToolName(name, action.name)) continue;
         const put = agent.call_actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
         return put == 1;
     }

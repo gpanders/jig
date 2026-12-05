@@ -124,7 +124,9 @@ pub fn destroy(self: *Outbox) void {
 /// on the writer. `agent` names the subscription it belongs to. Null for a
 /// response or a message about the whole session.
 pub fn put(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) void {
-    if (self.queue(agent, message, budget) == .gave_up) self.report.deliver(.gave_up);
+    var shown = message;
+    protocol.showToolNames(self.gpa, &shown);
+    if (self.queue(agent, shown, budget) == .gave_up) self.report.deliver(.gave_up);
 }
 
 /// Asks the writer for `marked` once the messages queued before now went to

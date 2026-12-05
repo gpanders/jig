@@ -21,6 +21,7 @@ const chat_completions = @import("../providers/chat_completions.zig");
 const Jobs = tools.Jobs;
 const owned_mem = @import("../owned.zig");
 const protocol = @import("../protocol.zig");
+const wire = @import("../wire.zig");
 const ui_status = @import("../ui/status.zig");
 const Vars = @import("../ui/Vars.zig");
 const actions = @import("../ui/actions.zig");
@@ -6831,6 +6832,96 @@ test "registered tool runs and sends its result to UI and model" {
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "echo", "{\"a\":1}")} } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "echo got {\"a\":1}" } },
     }, harness.request(1).messages);
+}
+
+test "a namespaced tool reaches UIs with a slash and the model with its own name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Quiet = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, out: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(out, "ok", false);
+        }
+    };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(
+        .{
+            .name = "ns__echo",
+            .description = "Echoes.",
+            .parameters_json = "{\"type\":\"object\"}",
+            .execute = Quiet.run,
+            .actions = &.{.{ .name = "stop", .label = "Stop" }},
+        },
+    );
+    const registry = builder.registry();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    options.journal = journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "ns__echo", "{}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-2", "ns__echo", "{\"background\":true}")}, .finish = .tool_calls },
+        .{ .text = &.{"started"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.job_end, 1);
+    try harness.log.waitFor(.text_delta, 2);
+
+    var shown_calls: usize = 0;
+    var shown_jobs: usize = 0;
+    var shown_events: usize = 0;
+    for (harness.log.events.items) |message| {
+        // Tool results and event text are what the model reads, so they keep its name.
+        if (message != .tool_result and message != .event) {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try wire.writeMessage(&out.writer, message);
+            try testing.expect(std.mem.find(u8, out.written(), "ns__") == null);
+        }
+        switch (message) {
+            .tool_call => |call| {
+                try testing.expectEqualStrings("ns/echo", call.name);
+                shown_calls += 1;
+            },
+            .tool_start => |started| try testing.expectEqualStrings("ns/echo.stop", started.actions[0].name),
+            .job_start => |job| {
+                try testing.expectEqualStrings("ns/echo", job.tool);
+                shown_jobs += 1;
+            },
+            .event => |event| {
+                try testing.expectEqualStrings("ns/echo", event.source);
+                shown_events += 1;
+            },
+            else => {},
+        }
+    }
+    try testing.expectEqual(2, shown_calls);
+    try testing.expectEqual(1, shown_jobs);
+    try testing.expectEqual(1, shown_events);
+
+    try testing.expectEqualStrings("ns__echo", harness.request(0).tools[tools.builtin.len]);
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "ns__echo", "{}")} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "ok" } },
+    }, harness.request(1).messages);
+
+    harness.core.stop();
+    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "ns/echo") == null);
+    try testing.expectEqual(2, std.mem.count(u8, text, "\"name\":\"ns__echo\""));
 }
 
 /// Waits for an action, or for the abort so that a lost action fails the test
