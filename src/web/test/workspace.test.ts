@@ -72,11 +72,25 @@ test("showing another session's agent moves the pane to that session's connectio
 
 test("a restored layout reopens the sessions of its panes", () => {
   const first = setup();
-  first.workspace.start("a");
+  assert.equal(first.workspace.start("a"), false);
   first.workspace.split("row", "b/1");
   first.workspace.save();
   const second = setup();
-  second.workspace.start("");
+  assert.equal(second.workspace.start(""), true);
   assert.deepEqual(second.opened, ["a", "b"]);
   assert.deepEqual(second.workspace.panesOf().map((pane) => pane.agent), ["a", "b/1"]);
+});
+
+test("restore skips saved layouts with empty agents and split targets an explicit pane", () => {
+  sessionStorage.setItem(
+    "jig.web.layout",
+    JSON.stringify({ layout: { tabs: [{ root: { pane: 1 }, focused: 1, zoomed: false }], current: 0 }, agents: { 1: "" } }),
+  );
+  const { workspace } = setup();
+  assert.equal(workspace.start("a"), false);
+  const left = workspace.focused!;
+  workspace.split("row", "b");
+  // Focus is now on the right pane; splitting `left` explicitly inserts beside `left`.
+  workspace.split("column", "c", left.id);
+  assert.deepEqual(workspace.panesOf().map((pane) => pane.agent), ["a", "c", "b"]);
 });

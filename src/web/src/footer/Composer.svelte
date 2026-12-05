@@ -75,6 +75,7 @@
     const given = imageFiles(event.dataTransfer);
     if (given.length === 0) return;
     event.preventDefault();
+    event.stopPropagation();
     attach(given);
   }
 
@@ -152,22 +153,26 @@
   </button>
 </div>
 <div class="meta">
-  <Picker
-    title="Model"
-    label={feed.selection.model.split("/").pop() ?? ""}
-    values={connection.models.map((choice) => choice.name)}
-    value={feed.selection.model}
-    choose={(model) => request("set_model", { agent: pane.agent, model })}
-  />
-  {#if choices.length > 0}
+  {#if connection.known(pane.agent)}
     <Picker
-      secondary
-      title="Thinking level"
-      label={feed.selection.level ?? ""}
-      values={choices}
-      value={feed.selection.level ?? ""}
-      choose={(level) => request("set_thinking", { agent: pane.agent, level: level as Level })}
+      title="Model"
+      label={feed.selection.model.split("/").pop() ?? ""}
+      values={connection.models.map((choice) => choice.name)}
+      value={feed.selection.model}
+      choose={(model) => request("set_model", { agent: pane.agent, model })}
     />
+    {#if choices.length > 0}
+      <Picker
+        secondary
+        title="Thinking level"
+        label={feed.selection.level ?? ""}
+        values={choices}
+        value={feed.selection.level ?? ""}
+        choose={(level) => request("set_thinking", { agent: pane.agent, level: level as Level })}
+      />
+    {/if}
+  {:else if feed.selection.model}
+    <span class="cost">{feed.selection.model.split("/").pop() ?? ""}</span>
   {/if}
   <span class="cost">{cost}</span>
   {#if context}

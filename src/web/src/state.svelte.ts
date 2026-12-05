@@ -60,6 +60,7 @@ export const small = new MediaQuery("(max-width: 760px)");
 /** The page's own state, the same for every pane. */
 export const app = $state({
   options: { ...defaults } as Options,
+  optionsLoaded: false,
   look: loadLook(),
   settingsOpen: false,
   paletteOpen: false,

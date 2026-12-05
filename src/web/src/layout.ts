@@ -133,14 +133,37 @@ export function zoom(layout: Layout) {
 
 /** Whether `value` is a layout, such as one read back from storage. */
 export function isLayout(value: unknown): value is Layout {
+  if (!value || typeof value !== "object") return false;
   const layout = value as Layout;
-  const isNode = (node: Node): boolean =>
-    "pane" in node
-      ? Number.isInteger(node.pane)
-      : (node.split === "row" || node.split === "column") && Array.isArray(node.children) && node.children.every(isNode);
-  return Array.isArray(layout?.tabs) && layout.tabs.length > 0 && Number.isInteger(layout.current)
-    && layout.current >= 0 && layout.current < layout.tabs.length
-    && layout.tabs.every((tab) => isNode(tab.root) && panesOf(tab.root).includes(tab.focused));
+  const isNode = (node: unknown): node is Node => {
+    if (!node || typeof node !== "object") return false;
+    const candidate = node as Record<string, unknown>;
+    if ("pane" in candidate) return Number.isInteger(candidate.pane);
+    return (
+      (candidate.split === "row" || candidate.split === "column")
+      && Array.isArray(candidate.children)
+      && candidate.children.length > 0
+      && candidate.children.every(isNode)
+    );
+  };
+  if (
+    !Array.isArray(layout.tabs)
+    || layout.tabs.length === 0
+    || !Number.isInteger(layout.current)
+    || layout.current < 0
+    || layout.current >= layout.tabs.length
+  ) return false;
+  const seen = new Set<number>();
+  for (const tab of layout.tabs) {
+    if (!tab || typeof tab !== "object" || typeof tab.zoomed !== "boolean" || !isNode(tab.root)) return false;
+    const panes = panesOf(tab.root);
+    if (!panes.includes(tab.focused)) return false;
+    for (const id of panes) {
+      if (seen.has(id)) return false;
+      seen.add(id);
+    }
+  }
+  return true;
 }
 
 /** Renames each pane of `layout` by `rename`. */

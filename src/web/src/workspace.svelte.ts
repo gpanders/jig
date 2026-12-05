@@ -35,13 +35,14 @@ export class Workspace {
     return this.tab ? this.panes.get(this.tab.focused) ?? null : null;
   }
 
-  /** Shows the layout of the last visit to this browser tab, or one pane on `agent`. */
-  start(agent: string) {
+  /** Shows the layout of the last visit to this browser tab, or one pane on `agent`. Returns true if restored. */
+  start(agent: string): boolean {
     if (this.#restore()) {
       if (agent && this.focused) this.show(this.focused, agent);
-      return;
+      return true;
     }
     this.layout = model.single(this.#open(agent).id);
+    return false;
   }
 
   /** The connection to the session `id`, which opens if no pane shows the session. */
@@ -87,11 +88,10 @@ export class Workspace {
     }
   }
 
-  /** Opens `agent` in a new pane beside the focused one. */
-  split(direction: Direction, agent = this.focused?.agent ?? "") {
-    const focused = this.focused;
-    if (!focused) return;
-    model.split(this.layout, focused.id, direction, this.#open(agent).id);
+  /** Opens `agent` in a new pane beside `target` (defaulting to the focused pane). */
+  split(direction: Direction, agent = this.focused?.agent ?? "", target = this.focused?.id) {
+    if (target == null || !this.panes.has(target)) return;
+    model.split(this.layout, target, direction, this.#open(agent).id);
   }
 
   newTab(agent = this.focused?.agent ?? "") {
@@ -151,7 +151,7 @@ export class Workspace {
     if (!saved || !model.isLayout(saved.layout)) return false;
     const layout = saved.layout;
     const ids = model.layoutPanes(layout);
-    if (ids.some((id) => typeof saved.agents?.[id] !== "string")) return false;
+    if (ids.some((id) => typeof saved.agents?.[id] !== "string" || !(saved.agents[id] as string).trim())) return false;
     const renamed = new Map(ids.map((id) => [id, this.#open(rootId(saved.agents[id] as string)).id]));
     model.renamePanes(layout, (id) => renamed.get(id)!);
     this.layout = layout;

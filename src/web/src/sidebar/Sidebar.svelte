@@ -240,6 +240,7 @@
 
   $effect(() => {
     document.body.classList.toggle("resizing", dragging);
+    return () => document.body.classList.remove("resizing");
   });
 
   let aside: HTMLElement;

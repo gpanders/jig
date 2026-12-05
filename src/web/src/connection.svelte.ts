@@ -108,8 +108,22 @@ export class Connection {
   }
 
   #subscribe(feed: Feed) {
-    if (this.agents.has(feed.agent)) this.request("subscribe", feed.agent);
+    if (this.agents.has(feed.agent)) {
+      feed.ended = false;
+      this.request("subscribe", feed.agent);
+    } else {
+      feed.ended = true;
+    }
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
+  }
+
+  /** Marks the connection dead when the core ends. */
+  disconnect() {
+    this.#live = false;
+    this.dialogs = [];
+    for (const feed of this.feeds.values()) {
+      feed.setStatus({ run: null, activity: null, blocked: null, retry: null, failure: null });
+    }
   }
 
   /** Starts again before the core attaches, as on a new event stream. */
@@ -123,7 +137,11 @@ export class Connection {
   /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
   attached(result: Attached) {
     const { options, invalid } = readOptions(result.options);
-    app.options = options;
+    if (!app.optionsLoaded) {
+      app.options = options;
+      app.optionsLoaded = true;
+    }
+    this.line = null;
     this.session = result.session;
     this.connecting = result.session.id;
     this.agents = new SvelteMap(result.agents.map((agent) => [rootId(agent.id), agent]));
@@ -141,7 +159,10 @@ export class Connection {
     });
     this.#live = true;
     const root = result.session.id;
-    for (const feed of this.feeds.values()) if (feed.agent !== root) this.#subscribe(feed);
+    for (const feed of this.feeds.values()) {
+      if (feed.agent !== root) this.#subscribe(feed);
+      else feed.ended = false;
+    }
     if (!this.feeds.has(root)) this.request("unsubscribe", root);
   }
 
@@ -174,7 +195,7 @@ export class Connection {
     if (message.agent) {
       const feed = this.feed(message.agent);
       if (!feed || this.#handleFeed(feed, message)) return;
-    } else if (accepts(message)) {
+    } else if (accepts(message) || message.method === "prompts_returned") {
       const feed = this.#fallback();
       if (feed) this.#handleFeed(feed, message);
       return;

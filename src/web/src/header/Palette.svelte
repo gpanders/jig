@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import {
     archiveSession,
+    listSessions,
     projectLabels,
     rootId,
     sessionProject,
@@ -47,6 +48,7 @@
     if (!app.paletteOpen) return dialog.close();
     app.settingsOpen = false;
     app.dirPickerOpen = false;
+    listSessions();
     dialog.showModal();
     showList(commands, "Type a command");
   });
@@ -70,9 +72,10 @@
     for (const action of feed.available.values()) add(action.label, () => pane.run(action.name), action.description);
     add("New session", () => openSession("new"));
     add("New session in directory…", () => (app.dirPickerOpen = true));
+    const known = connection.known(agent);
     if (connection.session) {
       const sid = connection.session.id;
-      add(agent === connection.root ? "Rename session" : "Rename agent", () => (app.renaming = true));
+      if (known) add(agent === connection.root ? "Rename session" : "Rename agent", () => (app.renaming = true));
       if (sidebar.pinnedSessions.has(sid)) add("Unpin session", () => togglePinSession(sid));
       else add("Pin session", () => togglePinSession(sid));
       if (sidebar.archived.has(sid)) add("Unarchive session", () => unarchiveSession(sid));
@@ -95,28 +98,30 @@
       add("Previous tab", () => workspace.nextTab(-1));
       add("Close tab", () => workspace.closeTab());
     }
-    const labels = projectLabels(sidebar.list.map(sessionProject));
-    const sessions = (inSplit: boolean) => () => sidebar.list.map((entry) => {
-      const project = labels.get(sessionProject(entry)) ?? "";
-      const when = sessionWhen(entry.mtime_ms);
-      return {
-        label: entry.title || entry.preview || "Untitled",
-        hint: project ? `${project} · ${when}` : when,
-        run: () => openSession(entry.id, { inSplit }),
-      };
-    });
+    const sessions = (inSplit: boolean) => () => {
+      const labels = projectLabels(sidebar.list.map(sessionProject));
+      return sidebar.list.map((entry) => {
+        const project = labels.get(sessionProject(entry)) ?? "";
+        const when = sessionWhen(entry.mtime_ms);
+        return {
+          label: entry.title || entry.preview || "Untitled",
+          hint: project ? `${project} · ${when}` : when,
+          run: () => openSession(entry.id, { inSplit }),
+        };
+      });
+    };
     if (sidebar.list.length > 0) {
       pick("Open session", "Open a session", sessions(false));
       if (!small.current) pick("Open session in a split", "Open a session beside this pane", sessions(true));
     }
-    if (connection.models.length > 1) {
+    if (known && connection.models.length > 1) {
       pick("Switch model", "Choose a model", () => connection.models.map((choice) => ({
         label: choice.name,
         hint: choice.name === feed.selection.model ? "current" : "",
         run: () => request("set_model", { agent, model: choice.name }),
       })));
     }
-    if (choices.length > 1) {
+    if (known && choices.length > 1) {
       pick("Thinking level", "Choose a thinking level", () => choices.map((level) => ({
         label: level,
         hint: level === feed.selection.level ? "current" : "",

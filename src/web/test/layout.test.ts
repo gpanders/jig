@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { close, closeTab, focus, focusNext, newTab, nextTab, panesOf, single, split, zoom } from "../src/layout.ts";
+import { close, closeTab, focus, focusNext, isLayout, newTab, nextTab, panesOf, single, split, zoom } from "../src/layout.ts";
 import type { Layout } from "../src/layout.ts";
 
 function shape(layout: Layout) {
@@ -147,4 +147,22 @@ test("closing a pane keeps the nodes that remain", () => {
   assert.equal(layout.tabs[0].root, root);
   assert.equal("split" in root && root.children[0], column);
   assert.deepEqual(panesOf(root), [5, 2, 3]);
+});
+
+test("isLayout rejects malformed or duplicate-pane layouts", () => {
+  assert.equal(isLayout(null), false);
+  assert.equal(isLayout({ tabs: [{ root: null, focused: 1, zoomed: false }], current: 0 }), false);
+  assert.equal(isLayout({ tabs: [{ root: { split: "row", children: [] }, focused: 1, zoomed: false }], current: 0 }), false);
+  assert.equal(isLayout({ tabs: [{ root: { pane: 1 }, focused: 1, zoomed: "no" }], current: 0 }), false);
+  assert.equal(
+    isLayout({
+      tabs: [
+        { root: { pane: 1 }, focused: 1, zoomed: false },
+        { root: { pane: 1 }, focused: 1, zoomed: false },
+      ],
+      current: 0,
+    }),
+    false,
+  );
+  assert.equal(isLayout(single(1)), true);
 });

@@ -44,12 +44,21 @@ class Devtools {
 function lineFrom(stream, pattern) {
   return new Promise((resolve, reject) => {
     let text = "";
-    stream.on("data", (chunk) => {
+    const onData = (chunk) => {
       text += chunk;
       const match = text.match(pattern);
-      if (match) resolve(match[1]);
-    });
-    stream.on("end", () => reject(new Error(`no line matched ${pattern}: ${text}`)));
+      if (match) {
+        stream.off("data", onData);
+        stream.off("end", onEnd);
+        resolve(match[1]);
+      }
+    };
+    const onEnd = () => {
+      stream.off("data", onData);
+      reject(new Error(`no line matched ${pattern}: ${text}`));
+    };
+    stream.on("data", onData);
+    stream.on("end", onEnd);
   });
 }
 

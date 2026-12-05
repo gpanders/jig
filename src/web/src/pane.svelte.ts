@@ -30,6 +30,7 @@ export class Pane {
   unseen = $state(false);
   /** The pane's element, which holds its transcript. */
   element: HTMLElement | null = null;
+  #submitting = false;
 
   constructor(connection: Connection, agent: string) {
     this.connection = connection;
@@ -81,24 +82,33 @@ export class Pane {
 
   /** Sends the prompt and the images to the agent, interrupting its run when `interrupt` holds. */
   async submit(interrupt: boolean) {
-    await Promise.all(this.attachments.map((item) => item.done));
-    const failed = this.attachments.find((item) => item.error);
-    if (failed) {
-      this.feed.transcript.note("err", `image upload failed: ${failed.error}`);
-      return;
+    if (this.#submitting) return;
+    this.#submitting = true;
+    const agent = this.agent;
+    const connection = this.connection;
+    try {
+      await Promise.all(this.attachments.map((item) => item.done));
+      if (this.agent !== agent || this.connection !== connection) return;
+      const failed = this.attachments.find((item) => item.error);
+      if (failed) {
+        this.feed.transcript.note("err", `image upload failed: ${failed.error}`);
+        return;
+      }
+      const request = connection.request;
+      const text = this.prompt;
+      const paths = this.attachments.map((item) => item.path).filter(Boolean);
+      if (!text.trim() && paths.length === 0) {
+        if (interrupt && this.feed.queued.length > 0) request("run_action", { agent, name: "send_now" });
+        return;
+      }
+      const combined = paths.length === 0 ? text : text.trim() ? `${paths.join("\n")}\n\n${text}` : paths.join("\n");
+      request("submit", interrupt ? { agent, text: combined, interrupt } : { agent, text: combined });
+      this.prompt = "";
+      for (const item of this.attachments) URL.revokeObjectURL(item.previewUrl);
+      this.attachments = [];
+    } finally {
+      this.#submitting = false;
     }
-    const request = this.connection.request;
-    const text = this.prompt;
-    const paths = this.attachments.map((item) => item.path).filter(Boolean);
-    if (!text.trim() && paths.length === 0) {
-      if (interrupt && this.feed.queued.length > 0) request("run_action", { agent: this.agent, name: "send_now" });
-      return;
-    }
-    const combined = paths.length === 0 ? text : text.trim() ? `${paths.join("\n")}\n\n${text}` : paths.join("\n");
-    request("submit", interrupt ? { agent: this.agent, text: combined, interrupt } : { agent: this.agent, text: combined });
-    this.prompt = "";
-    for (const item of this.attachments) URL.revokeObjectURL(item.previewUrl);
-    this.attachments = [];
   }
 
   /** Runs one of the agent's actions. */

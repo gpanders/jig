@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
+import { app } from "../src/state.svelte.ts";
 
 function setup() {
   const sent: { method: string; params: unknown }[] = [];
@@ -159,4 +160,62 @@ test("a pane on a child agent that ends keeps its transcript and follows the age
   assert.equal(subscribes(), 2);
   assert.deepEqual(texts(child), []);
   assert.deepEqual(sent.at(-1), { method: "replay", params: { agent: "s/1", limit: 120 } });
+});
+
+test("attaching clears connection.line, marks absent child feeds ended, and preserves user options", () => {
+  const { connection, sent, open, attach } = setup();
+  app.optionsLoaded = false;
+  app.options.timestamps = false;
+  open("s");
+  const endedChild = open("s/9");
+  attach();
+  assert.equal(connection.line, null);
+  assert.equal(endedChild.feed.ended, true);
+  assert.equal(app.optionsLoaded, true);
+
+  app.options.timestamps = true;
+  const second = setup();
+  second.open("s");
+  second.attach();
+  assert.equal(app.options.timestamps, true);
+
+  const before = sent.length;
+  connection.handle({
+    method: "agent_start",
+    params: { id: "s/9", parent: "s/0", call: "c9", name: "child", title: "", model: "n", level: null },
+  });
+  assert.equal(endedChild.feed.ended, false);
+  assert.ok(sent.slice(before).some((call) => call.method === "subscribe" && call.params === "s/9"));
+});
+
+test("agentless prompts_returned restores text to the focused pane and disconnect stops unsubscribe", () => {
+  const { connection, sent, open, attach } = setup();
+  const main = open("s");
+  attach();
+  connection.handle({ method: "prompts_returned", params: { count: 1, text: "returned text" } });
+  assert.equal(main.prompt, "returned text");
+
+  connection.handle({ method: "dialog_open", params: { id: 1, agent: "s", questions: [] } });
+  assert.equal(connection.dialogs.length, 1);
+  connection.disconnect();
+  assert.equal(connection.dialogs.length, 0);
+  const before = sent.length;
+  main.close();
+  assert.equal(sent.length, before);
+});
+
+test("pane.submit ignores concurrent submits and aborts if the pane switched agents mid-upload", async () => {
+  const { sent, open, attach } = setup();
+  const pane = open("s");
+  attach();
+  let finishUpload!: (path: string) => void;
+  pane.prompt = "with image";
+  pane.attach(new File(["x"], "a.png", { type: "image/png" }), () => new Promise((resolve) => (finishUpload = resolve)));
+
+  const first = pane.submit(false);
+  const second = pane.submit(false);
+  pane.show("s/1");
+  finishUpload("/tmp/a.png");
+  await Promise.all([first, second]);
+  assert.equal(sent.filter((call) => call.method === "submit").length, 0);
 });

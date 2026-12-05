@@ -48,10 +48,18 @@
   }
 
   // A transcript that starts again shows its end.
+  let lastTranscript = pane.feed.transcript;
+  let lastResets = lastTranscript.resets;
+
   $effect.pre(() => {
-    void transcript.resets;
-    pane.pinned = true;
-    pane.unseen = false;
+    const current = transcript;
+    const resets = current.resets;
+    if (current !== lastTranscript || resets !== lastResets) {
+      lastTranscript = current;
+      lastResets = resets;
+      pane.pinned = true;
+      pane.unseen = false;
+    }
   });
 
   $effect(() => {

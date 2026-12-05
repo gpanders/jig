@@ -107,7 +107,7 @@
             <label class="row">
               <input
                 type={question.multiple ? "checkbox" : "radio"}
-                name="dialog-{dialog.id}-{at}"
+                name="dialog-{connection.root}-{dialog.id}-{at}"
                 checked={answer.chosen.includes(index)}
                 onchange={(event) => choose(at, index, event.currentTarget.checked)}
               />

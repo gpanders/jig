@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { rootId, sidebar } from "../sidebar/store.svelte.ts";
   import { app } from "../state.svelte.ts";
   import { showSidebar, view, workspace } from "../stream.ts";
@@ -16,13 +17,13 @@
 
   $effect(() => {
     if (!app.renaming || !input) return;
-    input.value = title;
+    input.value = untrack(() => title);
     input.focus();
     input.select();
   });
 
   function rename() {
-    if (connection?.session) app.renaming = true;
+    if (connection?.session && connection.known(agent)) app.renaming = true;
   }
 
   function keydown(event: KeyboardEvent) {

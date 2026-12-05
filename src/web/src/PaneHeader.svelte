@@ -21,10 +21,10 @@
   {#if title && title !== info?.name}<span class="title">{title}</span>{/if}
   <span class="state">{state}{#if started != null} · {formatElapsed(clock.now - started)}{/if}</span>
   <span class="grow"></span>
-  <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row", pane.agent)}>
+  <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row", pane.agent, pane.id)}>
     <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M10 4v12" /></svg>
   </button>
-  <button class="icon-button" title="Split down" aria-label="Split down" onclick={() => workspace.split("column", pane.agent)}>
+  <button class="icon-button" title="Split down" aria-label="Split down" onclick={() => workspace.split("column", pane.agent, pane.id)}>
     <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M3 10h14" /></svg>
   </button>
   <button

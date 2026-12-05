@@ -73,7 +73,8 @@ export function agentInHash() {
  * or the latest one for "", in the focused pane or in a split beside it.
  */
 export async function openSession(id: string, { cwd, inSplit = false }: { cwd?: string; inSplit?: boolean } = {}) {
-  const targetCwd = id === "new" ? (cwd ?? focusedConnection()?.session?.cwd ?? "") : "";
+  const targetPane = workspace.focused;
+  const targetCwd = id === "new" ? (cwd ?? targetPane?.connection.session?.cwd ?? "") : "";
   const body: Record<string, string> = {};
   if (id) body.session = id;
   if (targetCwd) body.cwd = targetCwd;
@@ -95,8 +96,8 @@ export async function openSession(id: string, { cwd, inSplit = false }: { cwd?: 
     setLine("Select a session");
     return;
   }
-  const pane = workspace.focused;
-  if (inSplit) workspace.split("row", opened);
+  const pane = targetPane && workspace.panes.has(targetPane.id) ? targetPane : workspace.focused;
+  if (inSplit) workspace.split("row", opened, pane?.id);
   else if (pane) workspace.show(pane, opened);
 }
 
@@ -106,11 +107,15 @@ export function showSidebar(on: boolean) {
   if (on) listSessions();
 }
 
+function setAllLines(text: string, kind = "") {
+  for (const connection of workspace.connections.values()) connection.line = { text, kind };
+}
+
 async function waitForReload() {
   if (reloading) return;
   reloading = true;
   for (const stream of streams.values()) stream.close();
-  setLine("Reloading…", "working");
+  setAllLines("Reloading…", "working");
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 150));
@@ -121,7 +126,7 @@ async function waitForReload() {
     }
   }
   reloading = false;
-  setLine("Reload timed out");
+  setAllLines("Reload timed out");
 }
 
 function reloadProxy() {
@@ -129,9 +134,11 @@ function reloadProxy() {
   waitForReload();
 }
 
-/** Restarts the focused pane's core and reloads the page, at the next safe point unless `force` holds. */
-export function reloadAll(force = Boolean(focusedConnection()?.restartPending)) {
-  const connection = focusedConnection();
+/** Restarts `connection`'s core and reloads the page, at the next safe point unless `force` holds. */
+export function reloadAll(
+  force = Boolean(focusedConnection()?.restartPending),
+  connection: Connection | undefined = focusedConnection(),
+) {
   if (!connection?.session) {
     reloadProxy();
     return;
@@ -190,7 +197,8 @@ class Stream {
     source.addEventListener("reload", () => waitForReload());
     source.addEventListener("end", () => {
       source.close();
-      for (const feed of connection.feeds.values()) feed.setStatus({ run: null, activity: null, blocked: null, retry: null, failure: null });
+      rpc.failPending(null);
+      connection.disconnect();
       connection.line = { text: "The core ended", kind: "" };
     });
     source.onmessage = (event) => {
@@ -250,6 +258,6 @@ export function start() {
     else if (id) view(id);
   });
   const initial = agentInHash();
-  workspace.start(initial === "new" ? "" : initial);
-  if (!initial || initial === "new") openSession(initial);
+  const restored = workspace.start(initial === "new" ? "" : initial);
+  if (initial === "new" || (!initial && !restored)) openSession(initial);
 }

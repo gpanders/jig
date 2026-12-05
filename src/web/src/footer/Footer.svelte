@@ -11,14 +11,9 @@
   const feed = $derived(pane.feed);
   const connection = $derived(pane.connection);
 
-  let runSince = $state(0);
-
-  $effect.pre(() => {
-    if (feed.running) runSince = Date.now();
-  });
-
   const retry = $derived(feed.status?.retry ?? null);
   const waiting = $derived(retry?.next_attempt_ms != null);
+  const started = $derived(feed.status?.run?.started_ms ?? null);
   const retryClock = ticker(() => waiting, 250);
   const runClock = ticker(() => feed.running && !feed.status?.blocked && !feed.status?.activity);
 
@@ -40,7 +35,12 @@
       const { text, progress } = status.activity;
       return { text: progress == null ? text : `${text} ${progress}%`, kind: "working" };
     }
-    if (feed.running) return { text: `Working · ${formatElapsed(runClock.now - runSince)}`, kind: "working" };
+    if (feed.running) {
+      return {
+        text: started != null ? `Working · ${formatElapsed(runClock.now - started)}` : "Working",
+        kind: "working",
+      };
+    }
     return { text: "Ready", kind: "" };
   });
 </script>
@@ -54,7 +54,7 @@
         <span>Restarting now…</span>
       {:else}
         <span>Pending restart ({connection.restartPending})</span>
-        <button type="button" onclick={() => reloadAll(true)}>Restart now</button>
+        <button type="button" onclick={() => reloadAll(true, connection)}>Restart now</button>
       {/if}
     </div>
   {/if}
