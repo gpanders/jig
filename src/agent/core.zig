@@ -779,6 +779,14 @@ pub const Core = struct {
         const entries = self.models;
         self.usage_lock.lockUncancelable(self.io);
         defer self.usage_lock.unlock(self.io);
+        return self.usageReportLocked(session, entries);
+    }
+
+    fn usageReportLocked(
+        self: *Core,
+        session: *const Session,
+        entries: []const models.Entry,
+    ) ?protocol.UsageReport {
         const last = session.last orelse return null;
         const used = session.used;
         var report: protocol.UsageReport = .{
@@ -806,10 +814,9 @@ pub const Core = struct {
         return null;
     }
 
-    /// Adds the usage of a request of `agent` to its totals and to those
-    /// of each agent above it. Returns `agent`'s report. A null `context`
-    /// keeps the context size of `agent`'s last request. Callable from any
-    /// task.
+    /// Adds one request's usage to `agent` and its ancestors, returning
+    /// `agent`'s updated report. A null `context` preserves `agent`'s previous
+    /// context size. Callable from any task.
     pub fn addUsage(
         self: *Core,
         agent: []const u8,
@@ -817,20 +824,19 @@ pub const Core = struct {
         usage: provider.Usage,
         context: ?ContextSize,
     ) ?protocol.UsageReport {
-        {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            const session = self.sessionWith(agent) orelse return null;
-            self.usage_lock.lockUncancelable(self.io);
-            defer self.usage_lock.unlock(self.io);
-            var each: ?*Session = session;
-            while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
-                // ziglint-ignore: Z026
-                models.addUsed(self.gpa, &above.used, name, usage) catch {};
-            }
-            session.keepLast(name, usage, context);
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        const entries = self.models;
+        self.usage_lock.lockUncancelable(self.io);
+        defer self.usage_lock.unlock(self.io);
+        var each: ?*Session = session;
+        while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
+            // ziglint-ignore: Z026
+            models.addUsed(self.gpa, &above.used, name, usage) catch {};
         }
-        return self.usageReport(agent);
+        session.keepLast(name, usage, context);
+        return self.usageReportLocked(session, entries);
     }
 
     pub const Current = struct {
@@ -906,6 +912,14 @@ pub const Core = struct {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const session = self.sessionWith(agent) orelse return null;
+        return try self.snapshotMetadataLocked(arena, session);
+    }
+
+    fn snapshotMetadataLocked(
+        self: *Core,
+        arena: std.mem.Allocator,
+        session: *const Session,
+    ) std.mem.Allocator.Error!tools.Context.Metadata {
         const selected = session.selection;
         const model: ?Writer = if (selected.isNone()) null else .{
             .entry = &self.models[selected.model],
@@ -1281,17 +1295,40 @@ pub const Core = struct {
         builder.free(builder.ctx, place);
     }
 
-    /// The session of `agent`, whose place gets one more user. Null when
-    /// no such session runs.
-    const EnteredSession = struct { session: *Session, place: *Place };
+    const EnteredSnapshot = struct {
+        place: *Place,
+        depth: u32,
+        agent_id: []const u8,
+        metadata: tools.Context.Metadata,
+    };
 
-    fn enterSessionOf(self: *Core, agent: []const u8) ?EnteredSession {
+    fn enterPlaceOf(self: *Core, agent: []const u8) ?*Place {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const session = self.sessionWith(agent) orelse return null;
         const place = session.place;
         self.enter(place);
-        return .{ .session = session, .place = place };
+        return place;
+    }
+
+    fn enterSessionSnapshot(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+    ) std.mem.Allocator.Error!?EnteredSnapshot {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        const metadata = try self.snapshotMetadataLocked(arena, session);
+        const agent_id = try arena.dupe(u8, session.agentId());
+        const place = session.place;
+        self.enter(place);
+        return .{
+            .place = place,
+            .depth = session.depth,
+            .agent_id = agent_id,
+            .metadata = metadata,
+        };
     }
 
     /// The session of the agent `agent`. An empty id and `<session id>/0`
@@ -2080,7 +2117,7 @@ pub const Core = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const cwd = self.rootCwd(arena) catch "";
+        const cwd = (self.cwdOf(work.agent, arena) catch null) orelse (self.rootCwd(arena) catch "");
         const render_ctx: tools.RenderContext = .{
             .cwd = cwd,
             .session = if (self.recorded()) self.id else null,
@@ -2150,13 +2187,11 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
     }
 
-    /// Tells the subscribers of the agent `agent`, from any task.
+    /// Tells `agent`'s subscribers, from any task.
     pub fn postNotice(self: *Core, agent: []const u8, kind: Notice.Kind, text: []const u8) void {
-        const owner = self.gpa.dupe(u8, agent) catch return;
         // A provider detail can hold server text that is not UTF-8, or end inside a code point.
-        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return self.gpa.free(owner);
-        const posted: JobOutput = .{ .agent = owner, .message = .{ .notice = .{ .kind = kind, .text = copy } } };
-        self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
+        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+        self.postTo(agent, .{ .notice = .{ .kind = kind, .text = copy } });
     }
 
     /// Sets the text of the activity of the run of the agent `agent`, on
@@ -2339,9 +2374,8 @@ pub const Core = struct {
         const out_of_memory = "the child agent ran out of memory";
         const parent = tool_ctx.metadata;
         const caller_id = parent.agent_id orelse self.id;
-        const entered = self.enterSessionOf(caller_id) orelse
+        const place = self.enterPlaceOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
-        const place = entered.place;
         defer self.leave(place);
         var above = (parent.agent orelse if (place.agents) |set| set.root() else &agents.default).*;
         if (parent.model) |name| above.model = name;
@@ -2366,7 +2400,7 @@ pub const Core = struct {
             .place = place,
             .task = task,
         }) catch return tools.plainResult(arena, out_of_memory, true);
-        return self.launchAgent(tool_ctx, arena, caller_id, session, title, false);
+        return self.launchAgent(tool_ctx, arena, caller_id, session, title, .start);
     }
 
     fn sendMessage(
@@ -2378,6 +2412,7 @@ pub const Core = struct {
         reply: bool,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
+        if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
         const sender = tool_ctx.metadata.agent_id orelse self.id;
         var sending: Sending = .{ .sender = sender, .to = to, .text = text, .reply = reply, .arena = arena };
         self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
@@ -2428,24 +2463,26 @@ pub const Core = struct {
         text: []const u8,
         reply: bool,
     ) tools.Result {
-        const entered = self.enterSessionOf(agent) orelse
+        const snap = (self.enterSessionSnapshot(arena, agent) catch
+            return tools.plainResult(arena, "not sent: out of memory", true)) orelse
             return tools.plainResult(arena, "not sent: the agent does not run any more", true);
-        defer self.leave(entered.place);
-        const session = entered.session;
+        defer self.leave(snap.place);
+        var abort: Latch = .{};
         const context: tools.Context = .{
             .io = self.io,
             .environ = self.environ,
-            .abort = &session.abort,
+            .abort = &abort,
             .background = true,
             .jobs = self.jobs,
-            .depth = session.depth,
-            .metadata = session.metadataIn(entered.place),
+            .depth = snap.depth,
+            .metadata = snap.metadata,
         };
         return sendMessage(self, context, arena, to, text, reply);
     }
 
     fn listAgents(ctx: *anyopaque, tool_ctx: tools.Context, arena: std.mem.Allocator) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
+        if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not listed: jig is not running", true);
         const sender = tool_ctx.metadata.agent_id orelse self.id;
         var sending: Sending = .{ .sender = sender, .to = null, .text = "", .reply = false, .arena = arena };
         self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
@@ -2512,9 +2549,8 @@ pub const Core = struct {
         prompt: []const u8,
     ) tools.Result {
         const out_of_memory = "the child agent ran out of memory";
-        const entered = self.enterSessionOf(caller_id) orelse
+        const place = self.enterPlaceOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
-        const place = entered.place;
         defer self.leave(place);
         const dir = self.session_dir orelse
             return tools.plainResult(arena, "not run: follow-up requires a saved session", true);
@@ -2601,12 +2637,11 @@ pub const Core = struct {
         }) catch return tools.plainResult(arena, out_of_memory, true);
         keep_file = true;
         loaded.history = .empty;
-        return self.launchAgent(tool_ctx, arena, caller_id, session, title, true);
+        return self.launchAgent(tool_ctx, arena, caller_id, session, title, .follow_up);
     }
 
-    /// Runs the ended child agent `number` again with `prompt`, as a
-    /// follow-up from `owner`, which the loop holds alive for the duration of
-    /// this call.
+    /// Runs the ended child agent `number` again with `prompt` as a follow-up
+    /// from `owner`.
     pub fn promptEnded(
         self: *Core,
         arena: std.mem.Allocator,
@@ -2614,21 +2649,24 @@ pub const Core = struct {
         number: u32,
         prompt: []const u8,
     ) tools.Result {
-        const entered = self.enterSessionOf(owner) orelse
+        const snap = (self.enterSessionSnapshot(arena, owner) catch
+            return tools.plainResult(arena, "not run: out of memory", true)) orelse
             return tools.plainResult(arena, "not run: the agent that started it does not run any more", true);
-        defer self.leave(entered.place);
-        const parent = entered.session;
+        defer self.leave(snap.place);
+        var abort: Latch = .{};
         const context: tools.Context = .{
             .io = self.io,
             .environ = self.environ,
-            .abort = &parent.abort,
+            .abort = &abort,
             .background = true,
             .jobs = self.jobs,
-            .depth = parent.depth,
-            .metadata = parent.metadataIn(entered.place),
+            .depth = snap.depth,
+            .metadata = snap.metadata,
         };
-        return self.startFollowUp(context, arena, parent.agentId(), number, prompt);
+        return self.startFollowUp(context, arena, snap.agent_id, number, prompt);
     }
+
+    const LaunchKind = enum { start, follow_up };
 
     fn launchAgent(
         self: *Core,
@@ -2637,7 +2675,7 @@ pub const Core = struct {
         caller_id: []const u8,
         session: *Session,
         title: []const u8,
-        is_follow_up: bool,
+        kind: LaunchKind,
     ) tools.Result {
         const out_of_memory = "the child agent ran out of memory";
         const number = session.number;
@@ -2750,7 +2788,7 @@ pub const Core = struct {
             };
         };
         waiter.job_id.store(job_id, .release);
-        const msg = if (is_follow_up)
+        const msg = if (kind == .follow_up)
             arena.print(
                 "[sent follow-up to agent {d} in the background; its reply comes as an event when it ends]",
                 .{number},
@@ -2769,12 +2807,9 @@ pub const Core = struct {
         return result;
     }
 
-    /// The selection of a child agent: the model and level of its definition,
-    /// or else those of the root session. Null when its model cannot be
-    /// used.
-    /// The selection of a child of `parent` that runs `definition`: its
-    /// own model and level, else those of `parent`. Null when the model is
-    /// not available or `parent` does not run.
+    /// Returns the selection for a child of `parent` running `definition`: its
+    /// own model and level, or `parent`'s. Null when unavailable or `parent`
+    /// is inactive.
     fn selectionFor(self: *Core, definition: *const agents.Definition, parent: []const u8) ?Selection {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
@@ -4781,6 +4816,8 @@ test "a child agent's tool notices and output reach the child's subscribers" {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
+    var sub: EventLog = .{};
+    defer sub.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -4796,8 +4833,6 @@ test "a child agent's tool notices and output reach the child's subscribers" {
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    var sub: EventLog = .{};
-    defer sub.deinit();
     try harness.run("go");
     try harness.log.waitFor(.agent_start, 1);
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
@@ -4840,6 +4875,8 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
+    var sub: EventLog = .{};
+    defer sub.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -4855,8 +4892,6 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    var sub: EventLog = .{};
-    defer sub.deinit();
     try harness.run("go");
     try harness.log.waitFor(.agent_start, 1);
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
@@ -9792,6 +9827,7 @@ test "every UI gets each agent's model and level in agent_start and agent_update
             .finish = .tool_calls,
             .prompt = "go",
         },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
         .{ .text = &.{"first"}, .hold = true, .prompt = "p" },
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
@@ -9799,8 +9835,7 @@ test "every UI gets each agent's model and level in agent_start and agent_update
     kinds.spawner = harness.core.spawner();
     harness.log.skip = null;
 
-    try harness.submit("go");
-    try harness.script.waitForCount(2);
+    try harness.run("go");
     try harness.log.waitFor(.agent_start, 1);
     const child = try arena.print("{s}/1", .{harness.core.id});
     const started = for (harness.log.events.items) |event| switch (event) {
@@ -9826,7 +9861,7 @@ test "every UI gets each agent's model and level in agent_start and agent_update
     try testing.expectEqual(.medium, updated.?.level);
 
     harness.script.release();
-    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+    try harness.log.waitForRunEnds(2);
 }
 
 test "a UI that is not subscribed to a child agent gets its status in agent updates" {
@@ -10312,7 +10347,10 @@ test "a root replay during background lua shows the nested agent call and not th
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
     const journal = try testing.allocator.create(Journal);
+    errdefer testing.allocator.destroy(journal);
     try journal.create(testing.io, dir.tmp.dir, session_id, dir.root);
+    var journal_owned = true;
+    errdefer if (journal_owned) journal.close();
 
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -10336,6 +10374,7 @@ test "a root replay during background lua shows the nested agent call and not th
     var late: EventLog = .{};
     defer late.deinit();
     var harness: Harness = undefined;
+    journal_owned = false;
     try harness.initOptions(&.{
         .{
             .calls = &.{toolCall("l1", "lua", lua_args)},
@@ -10408,7 +10447,10 @@ test "a root replay while a detached agent from lua runs shows its nested call a
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
     const journal = try testing.allocator.create(Journal);
+    errdefer testing.allocator.destroy(journal);
     try journal.create(testing.io, dir.tmp.dir, session_id, dir.root);
+    var journal_owned = true;
+    errdefer if (journal_owned) journal.close();
 
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -10432,6 +10474,7 @@ test "a root replay while a detached agent from lua runs shows its nested call a
     var late: EventLog = .{};
     defer late.deinit();
     var harness: Harness = undefined;
+    journal_owned = false;
     try harness.initOptions(&.{
         .{
             .calls = &.{toolCall("l1", "lua", lua_args)},
@@ -11265,17 +11308,15 @@ test "a child agent that asks its parent for a reply waits for it and gets the p
     options.registry = &registry;
 
     var root_waits: std.Io.Event = .unset;
+    var child_asked: std.Io.Event = .unset;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        // 0
         .{
             .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"ask\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
-        // 1
         .{ .text = &.{"waiting"}, .prompt = "go" },
-        // 2: the child asks once the root's run ended
         .{
             .calls = &.{
                 toolCall("m", "message", "{\"to\":\"parent\",\"text\":\"which file?\",\"reply\":true}"),
@@ -11284,22 +11325,21 @@ test "a child agent that asks its parent for a reply waits for it and gets the p
             .gate = &root_waits,
             .prompt = "ask",
         },
-        // 3: the child ends its run and waits for the reply
         .{ .text = &.{"asked"}, .prompt = "ask" },
-        // 4: the root answers
-        .{ .text = &.{"use a.zig"}, .prompt = "go" },
-        // 5: the child gets the reply
+        .{ .text = &.{"use a.zig"}, .gate = &child_asked, .prompt = "go" },
         .{ .text = &.{"read a.zig"}, .prompt = "ask" },
-        // 6: the root gets the child's last reply
         .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     defer root_waits.set(testing.io);
+    defer child_asked.set(testing.io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
     root_waits.set(testing.io);
+    try harness.script.waitForCount(4);
+    child_asked.set(testing.io);
     try harness.script.waitForCount(7);
     try harness.waitIdle();
 
@@ -11421,7 +11461,7 @@ test "a message without recipients lists the agents that run" {
     child_runs.set(testing.io);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
-    try harness.waitIdle();
+    try harness.log.waitForRunEnds(2);
 
     const listed = harness.script.answered(3).?.messages;
     try testing.expectEqualStrings(
@@ -14273,6 +14313,8 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
+        var sub: EventLog = .{};
+        defer sub.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(case.steps, options);
         defer harness.deinit();
@@ -14280,17 +14322,24 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         continuer.agent = case.agent orelse harness.core.root.agentId();
 
         try harness.submit("go");
-        if (case.agent != null) try harness.log.waitForRunEnds(1);
+        if (case.agent) |id| {
+            try harness.log.waitFor(.agent_start, 1);
+            try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+            try harness.log.waitForRunEnds(1);
+        }
         harness.script.release();
         try harness.script.waitForCount(case.steps.len);
         try harness.log.waitForRunEnds(case.runs);
 
+        const target = if (case.agent != null) &sub else &harness.log;
+        try target.waitFor(.notice, 1);
         try testing.expectEqual(case.steps.len, harness.script.count());
         try testing.expectEqual(Loop.max_continues, continuer.calls.load(.monotonic));
-        try testing.expectEqual(1, harness.log.count(.notice));
+        try testing.expectEqual(1, target.count(.notice));
+        if (case.agent != null) try testing.expectEqual(0, harness.log.count(.notice));
         try testing.expectEqualStrings(
             "before_run_end hooks continued a run 8 times in a row, so it ends",
-            firstNotice(&harness.log).?,
+            firstNotice(target).?,
         );
     }
 }
@@ -14332,6 +14381,8 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
+        var sub: EventLog = .{};
+        defer sub.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(case.steps, options);
         defer harness.deinit();
@@ -14339,12 +14390,17 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         continuer.agent = case.agent orelse harness.core.root.agentId();
 
         try harness.submit("go");
-        try harness.log.waitFor(.notice, 1);
+        if (case.agent) |id| {
+            try harness.log.waitFor(.agent_start, 1);
+            try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+        }
+        const target = if (case.agent != null) &sub else &harness.log;
+        try target.waitFor(.notice, 1);
         if (case.agent == null) {
             try harness.log.waitForRunEnds(1);
             harness.core.raise("", "bash", "job 1 ended");
         } else harness.script.release();
-        try harness.log.waitFor(.notice, 2);
+        try target.waitFor(.notice, 2);
         try harness.log.waitForRunEnds(2);
 
         try testing.expectEqual(2 * Loop.max_continues, continuer.calls.load(.monotonic));
@@ -15948,4 +16004,171 @@ test "core emits tool_progress for foreground, background, and custom render_pro
     try testing.expect(saw_fg);
     try testing.expect(saw_bg);
     try harness.log.waitForRunEnds(1);
+}
+
+test "unsubscribe with the /0 root form stops root events" {
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"first"} },
+        .{ .text = &.{"second"} },
+    });
+    defer harness.deinit();
+
+    try harness.run("one");
+    try testing.expectEqual(1, harness.log.runEnds());
+    const root_zero = try testing.allocator.print("{s}/0", .{harness.core.id});
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .unsubscribe = root_zero }));
+    try harness.submit("two");
+    try harness.script.waitForCount(2);
+    try harness.waitIdle();
+    try testing.expectEqual(1, harness.log.runEnds());
+}
+
+test "a child agent waiting for a reply can be interrupted" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var root_waits: std.Io.Event = .unset;
+    var hold_answer: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"ask\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("m", "message", "{\"to\":\"parent\",\"text\":\"which file?\",\"reply\":true}")},
+            .finish = .tool_calls,
+            .gate = &root_waits,
+            .prompt = "ask",
+        },
+        .{ .text = &.{"asked"}, .prompt = "ask" },
+        .{ .text = &.{"held"}, .gate = &hold_answer, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer root_waits.set(testing.io);
+    defer hold_answer.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    root_waits.set(testing.io);
+    try harness.script.waitForCount(4);
+    // Wait until the child finishes its run and sits idle with awaited > 0.
+    for (0..2000) |_| {
+        if (harness.core.canRun("s/1", actions.interrupt.name) and
+            harness.core.canRun("s/1", actions.compact.name)) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    try testing.expect(harness.core.canRun("s/1", actions.interrupt.name));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{
+        .interrupt = try testing.allocator.dupe(u8, "s/1"),
+    }));
+    try harness.log.waitFor(.agent_end, 1);
+    hold_answer.set(testing.io);
+    try harness.waitIdle();
+}
+
+test "unseen child notices stay out of root peers and flush to a late child subscriber" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var root_peer: EventLog = .{};
+    defer root_peer.deinit();
+    var child_peer: EventLog = .{};
+    defer child_peer.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"done"}, .hold = true, .prompt = "work" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.agent_start, 1);
+    harness.core.postNotice("s/1", .warning, "child heads-up");
+    _ = try harness.roundTrip(try runAction("none", ""));
+
+    // A new root-only subscriber must not receive s/1's unseen notice.
+    try harness.subscribeFrom(root_peer.deliveries());
+    try root_peer.waitFor(.status, 1);
+    try testing.expectEqual(0, root_peer.count(.notice));
+
+    // Subscribing to s/1 flushes s/1's unseen notice.
+    try harness.sendFrom(child_peer.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, "s/1") });
+    try child_peer.waitFor(.notice, 1);
+    try testing.expectEqualStrings("child heads-up", firstNotice(&child_peer).?);
+
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+}
+
+test "message with duplicate recipient numbers sends once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var child_seen: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{
+            .calls = &.{toolCall("m", "message", "{\"to\":[1,1],\"text\":\"ping\"}")},
+            .finish = .tool_calls,
+            .gate = &child_seen,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "work" },
+        .{ .text = &.{"got ping"}, .prompt = "work" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer child_seen.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.agent_start, 1);
+    child_seen.set(testing.io);
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+
+    var pings: usize = 0;
+    for (harness.script.requests.items) |req| {
+        for (req.messages) |msg| switch (msg) {
+            .event => |ev| if (std.mem.startsWith(u8, ev.text, "message from agent 0:")) {
+                pings += 1;
+            },
+            else => {},
+        };
+    }
+    try testing.expectEqual(1, pings);
 }

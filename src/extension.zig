@@ -546,9 +546,9 @@ pub const Host = struct {
         return self;
     }
 
-    /// The root session's selection. Empty before a session runs.
-    /// The metadata of the agent `agent`, or none when it does not run.
+    /// Returns `agent`'s metadata, or empty when inactive or empty.
     fn metadataOf(self: *const Host, arena: Allocator, agent: []const u8) Allocator.Error!tools.Context.Metadata {
+        if (agent.len == 0) return .{};
         const get = self.core.agent_metadata orelse return .{};
         return try get(self.core.ctx, arena, agent) orelse .{};
     }
@@ -2853,8 +2853,8 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (run.agent) |agent| {
         pushAgent(state, agent, run);
         c.lua_setfield(state, -2, "agent");
-        setAgentClosure(state, host, agent_id, ctxAfter, "after");
     }
+    setAgentClosure(state, host, agent_id, ctxAfter, "after");
     if (run.model) |model| {
         setString(state, "model", model);
         if (run.thinking) |level| setString(state, "thinking", level);
@@ -2864,9 +2864,9 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
 fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metadata) void {
     const agent_id = run.agent_id;
     setAgentClosure(state, host, agent_id, ctxSet, "set");
-    setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxHistory, "history");
-    setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxUsage, "usage");
-    setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxCompact, "compact");
+    setAgentClosure(state, host, agent_id, ctxHistory, "history");
+    setAgentClosure(state, host, agent_id, ctxUsage, "usage");
+    setAgentClosure(state, host, agent_id, ctxCompact, "compact");
     setAgentClosure(state, host, agent_id, ctxInterrupt, "interrupt");
     setAgentClosure(state, host, agent_id, ctxSend, "send");
 }
@@ -3440,7 +3440,7 @@ fn renderToolProgress(state_or_null: ?State) callconv(.c) c_int {
 }
 
 fn pushJobs(state: State, host: *const Host, run: tools.Context.Metadata) void {
-    const agent_id: ?[]const u8 = if (run.agent_id) |id| id else if (run.agent != null) "" else null;
+    const agent_id = run.agent_id;
     c.lua_createtable(state, 0, 2);
     c.lua_pushlightuserdata(state, @constCast(host));
     if (agent_id) |id| lua.pushString(state, id) else c.lua_pushnil(state);
@@ -4089,10 +4089,7 @@ const SandboxRun = struct {
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *SandboxRun = @ptrCast(@alignCast(ctx));
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        const meta: tools.Context.Metadata = if (self.agent.len > 0)
-            self.host.metadataOf(self.arena, self.agent) catch outOfMemory(state)
-        else
-            .{};
+        const meta = self.host.metadataOf(self.arena, self.agent) catch outOfMemory(state);
         pushBase(state, self.host, meta, 0);
         lua.push(state, .{
             .command = self.check.command,
@@ -5059,10 +5056,7 @@ const DeliverRun = struct {
         self.has_fn = true;
         const asker = if (c.lua_getfield(state, entry, "agent") == c.LUA_TSTRING) lua.string(state, -1).? else "";
         const arena = self.host.jobArena();
-        const meta: tools.Context.Metadata = if (asker.len > 0)
-            self.host.metadataOf(arena, asker) catch outOfMemory(state)
-        else
-            .{};
+        const meta = self.host.metadataOf(arena, asker) catch outOfMemory(state);
         c.lua_settop(state, -2);
         pushBase(state, self.host, meta, 0);
         _ = c.lua_getfield(state, entry, "answer");
@@ -5110,8 +5104,14 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         c.lua_settop(state, list);
     }
 
-    const running = if (host.job()) |work| work.running else null;
-    const asker = if (running) |call| call.ctx.metadata.agent_id orelse "" else "";
+    const work = host.job();
+    const running = if (work) |active| active.running else null;
+    const asker = if (running) |call|
+        call.ctx.metadata.agent_id orelse ""
+    else if (work) |active|
+        active.agent orelse ""
+    else
+        "";
     const dialog: dialogs.Dialog = .{ .id = 0, .agent = asker, .questions = questions };
     const id: u32 = if (host.core.open_dialog) |open|
         open(host.core.ctx, dialog, host.dialogHandler()) catch outOfMemory(state)
@@ -5129,7 +5129,11 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         // No UI before the core runs, so it is cancelled at once.
         if (has_fn) {
             c.lua_pushvalue(state, 2);
-            pushBase(state, host, if (running) |call| call.ctx.metadata else .{}, 0);
+            const meta: tools.Context.Metadata = if (running) |call|
+                call.ctx.metadata
+            else
+                host.metadataOf(arena, asker) catch outOfMemory(state);
+            pushBase(state, host, meta, 0);
             c.lua_pushnil(state);
             c.lua_callk(state, 2, 0, 0, null);
         }
@@ -11047,6 +11051,36 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
     t.dir.abort.reset();
 }
 
+test "a dialog opened from a tool_call hook carries the calling agent id" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeDialoger = .{};
+    defer fake.deinit();
+    t.host.core = fake.coreHooks();
+    try t.loadClean(
+        \\jig.tool { name = "act", execute = function() return "acted" end }
+        \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
+    );
+    t.dir.metadata.agent_id = "s/2";
+    const Check = struct {
+        fn run(host: *TestHost, out: *tools.Result) void {
+            out.* = host.call("act", "{}");
+        }
+    };
+    var answer: tools.Result = .{ .text = "unset", .is_error = false };
+    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
+    for (0..2000) |_| {
+        if (fake.openedCount() == 1) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(1, fake.openedCount());
+    try testing.expectEqualStrings("s/2", fake.opened.items[0].agent);
+    deliver(&t, .{ .id = 1, .answer = pickOption(0) });
+    waiting.await(testing.io);
+    try testing.expectEqualStrings("acted", answer.text);
+}
+
 test "a tool_call hook that returns a dialog that already ended blocks the call" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -13129,6 +13163,7 @@ test "ctx.send sends to a number, a list, or a relation and returns the result o
         }
     };
     var cap: Capture = .{};
+    defer cap.reset();
     t.host.core = .{ .ctx = &cap, .send = Capture.send };
 
     try t.loadClean(

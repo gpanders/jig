@@ -237,6 +237,9 @@ fn executeMessage(
         return tools.plainResult(arena, "invalid arguments for message: it needs `to` and `text`", true);
     const spawner = self.spawner orelse return tools.plainResult(arena, "messages cannot be sent here", true);
     const given = args.to orelse {
+        if (args.text != null or args.reply) {
+            return tools.plainResult(arena, "invalid arguments for message: `to` is required when sending", true);
+        }
         const list = spawner.list orelse return tools.plainResult(arena, "agents cannot be listed here", true);
         return list(spawner.ctx, ctx, arena);
     };
@@ -285,10 +288,10 @@ fn promptFor(
 }
 
 pub const Args = struct {
-    description: ?schema.String(.{
-        .description = "A title of the task in three to five words. Required when starting a new child agent.",
+    description: schema.String(.{
+        .description = "A title of the task in three to five words.",
         .min_length = 1,
-    }) = null,
+    }),
     prompt: schema.String(.{ .description = "The task.", .min_length = 1 }),
     agent: ?schema.String(.{ .description = "The name of the agent to start. Omit it for the default agent." }) = null,
 };
@@ -298,11 +301,7 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(arena, "invalid arguments for agent: it needs a description and a prompt", true);
     const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
-    const title = if (args.description) |given| given.value else return tools.plainResult(
-        arena,
-        "invalid arguments for agent: it needs a description and a prompt",
-        true,
-    );
+    const title = args.description.value;
     const name = if (args.agent) |agent| agent.value else default.name;
     const definition = (ctx.agents orelse self).find(name) orelse {
         const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
@@ -322,7 +321,7 @@ fn render(
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return .{ .summary = try tools.content.text(arena, args_json) };
     const name = if (args.agent) |agent| agent.value else default.name;
-    const title = if (args.description) |given| given.value else "";
+    const title = args.description.value;
     return .{
         .summary = try tools.content.text(arena, try arena.print("{s}: {s}", .{ name, title })),
         .body = try tools.content.markdownBody(arena, args.prompt.value),
@@ -476,12 +475,22 @@ test "message refuses an unknown recipient or a message without text" {
         "{\"to\":[],\"text\":\"hi\"}",
         "{\"to\":\"2\"}",
         "{\"to\":\"2\",\"text\":\"\"}",
+        "{\"text\":\"hi\"}",
+        "{\"reply\":true}",
     }) |args| {
         const result = sendMessage(&sent, args);
         try testing.expect(result.is_error);
         try testing.expect(std.mem.startsWith(u8, result.text, "invalid arguments for message"));
     }
     try testing.expectEqual(null, sent.to);
+    try testing.expect(!sent.listed);
+
+    var set: Agents = .{};
+    const agent_tool = set.tool();
+    try testing.expect(
+        std.mem.find(u8, agent_tool.parameters_json, "\"required\":[\"description\",\"prompt\"]") != null or
+            std.mem.find(u8, agent_tool.parameters_json, "\"required\":[\"prompt\",\"description\"]") != null,
+    );
 }
 
 test "message render names the recipients and shows the text as markdown" {

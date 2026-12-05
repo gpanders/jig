@@ -463,6 +463,13 @@ const Clients = struct {
         return false;
     }
 
+    fn peerSubscribesAny(self: *const Clients, serial: u32, list: []const []const u8) bool {
+        for (self.subscriptions.items) |subscription| {
+            if (subscription.peer.serial == serial and listed(list, subscription.agent)) return true;
+        }
+        return false;
+    }
+
     fn listed(list: []const []const u8, agent: []const u8) bool {
         for (list) |each| {
             if (std.mem.eql(u8, each, agent)) return true;
@@ -710,23 +717,21 @@ const Calls = struct {
         self.detached.clearRetainingCapacity();
     }
 
-    /// Drops the foreground calls of `agent`, once its run ended.
-    /// Nested calls (`nested_call != null`) may belong to a still-running
-    /// background job and stay tracked until their own `tool_result` arrives.
+    const DropScope = enum { foreground, all };
+
     fn endRun(self: *Calls, gpa: Allocator, agent: *const Node) void {
-        self.dropFor(gpa, agent, false);
+        self.dropFor(gpa, agent, .foreground);
     }
 
-    /// Drops all calls of `agent`, including nested calls, when `agent` ends.
     fn dropAll(self: *Calls, gpa: Allocator, agent: *const Node) void {
-        self.dropFor(gpa, agent, true);
+        self.dropFor(gpa, agent, .all);
     }
 
-    fn dropFor(self: *Calls, gpa: Allocator, agent: *const Node, include_nested: bool) void {
+    fn dropFor(self: *Calls, gpa: Allocator, agent: *const Node, scope: DropScope) void {
         var at: usize = 0;
         while (at < self.running.items.len) {
             const entry = self.running.items[at];
-            if (entry.agent != agent or (!include_nested and entry.nested_call != null)) {
+            if (entry.agent != agent or (scope == .foreground and entry.nested_call != null)) {
                 at += 1;
                 continue;
             }
@@ -736,14 +741,14 @@ const Calls = struct {
         at = 0;
         while (at < self.pending.items.len) {
             const entry = self.pending.items[at];
-            if (entry.agent != agent or (!include_nested and entry.nested_call != null)) {
+            if (entry.agent != agent or (scope == .foreground and entry.nested_call != null)) {
                 at += 1;
                 continue;
             }
             var pending = self.pending.swapRemove(at);
             pending.deinit(gpa);
         }
-        if (include_nested) {
+        if (scope == .all) {
             at = 0;
             while (at < self.detached.items.len) {
                 if (self.detached.items[at].agent != agent) {
@@ -865,42 +870,35 @@ const Calls = struct {
         call.show(gpa, text) catch {};
     }
 
+    fn moveToDetached(
+        self: *Calls,
+        gpa: Allocator,
+        agent: *const Node,
+        job_id: *?[]const u8,
+        nested_call: *?protocol.Message,
+    ) void {
+        const jid = job_id.* orelse return;
+        const msg = nested_call.* orelse return;
+        if (self.detached.append(gpa, .{ .job_id = jid, .agent = agent, .nested_call = msg })) {
+            job_id.* = null;
+            nested_call.* = null;
+        } else |_| {}
+    }
+
     /// Drops the call `id`. False when it does not run. If the call is a
     /// nested call that detached a still-running background job, preserves its
     /// `.tool_call` in `detached` until `endJob` is called.
     fn end(self: *Calls, gpa: Allocator, id: []const u8) bool {
         if (self.index(id)) |at| {
             var call = self.running.orderedRemove(at);
-            if (call.job_id) |jid| {
-                if (call.nested_call) |msg| {
-                    if (self.detached.append(gpa, .{
-                        .job_id = jid,
-                        .agent = call.agent,
-                        .nested_call = msg,
-                    })) {
-                        call.job_id = null;
-                        call.nested_call = null;
-                    } else |_| {}
-                }
-            }
+            self.moveToDetached(gpa, call.agent, &call.job_id, &call.nested_call);
             call.deinit(gpa);
             return true;
         }
         for (self.pending.items, 0..) |pending, at| {
             if (!std.mem.eql(u8, pending.id, id)) continue;
             var found = self.pending.swapRemove(at);
-            if (found.job_id) |jid| {
-                if (found.nested_call) |msg| {
-                    if (self.detached.append(gpa, .{
-                        .job_id = jid,
-                        .agent = found.agent,
-                        .nested_call = msg,
-                    })) {
-                        found.job_id = null;
-                        found.nested_call = null;
-                    } else |_| {}
-                }
-            }
+            self.moveToDetached(gpa, found.agent, &found.job_id, &found.nested_call);
             found.deinit(gpa);
             break;
         }
@@ -1331,7 +1329,7 @@ pub fn main(core: *Core, root: *Session) void {
         };
         switch (next) {
             .message => |message| {
-                self.observe(message);
+                self.observe(self.rootAgent(), message);
                 self.send(message);
             },
             .agent_message => |tagged| self.received(tagged.agent, tagged.message),
@@ -1873,10 +1871,10 @@ fn showRun(self: *Loop, agent: *Node) void {
 
 /// Tracks the active tool call from its messages so actions route
 /// without locking.
-fn observe(self: *Loop, message: protocol.Message) void {
+fn observe(self: *Loop, agent: *const Node, message: protocol.Message) void {
     switch (message) {
         .tool_start => |start| {
-            self.calls.start(self.core.gpa, start, self.rootAgent()) catch return;
+            self.calls.start(self.core.gpa, start, agent) catch return;
             self.publish();
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
@@ -1898,7 +1896,7 @@ fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.keep(agent, message);
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call, agent);
-    self.observe(message);
+    self.observe(agent, message);
     if (message == .notice) {
         var notice = message.notice;
         self.noteFailure(agent, notice);
@@ -2011,10 +2009,10 @@ fn refreshCustomActions(self: *Loop) bool {
 /// Contextual core and tool actions that `agent` can run now: those of its
 /// running call, then `recall`, `send_now`, and `interrupt` or `compact`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 3);
+    assert(buffer.len >= 4);
     var count: usize = 0;
     if (self.calls.newest(agent)) |call| for (call.actions) |action| {
-        if (count == buffer.len - 3) break;
+        if (count == buffer.len - 4) break;
         buffer[count] = action;
         count += 1;
     };
@@ -2033,8 +2031,17 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
             count += 1;
         }
     }
-    buffer[count] = if (agent.isActive() or self.functions > 0) actions.interrupt else actions.compact;
-    count += 1;
+    if (agent.isActive() or self.functions > 0) {
+        buffer[count] = actions.interrupt;
+        count += 1;
+    } else {
+        buffer[count] = actions.compact;
+        count += 1;
+        if (self.isWaiting(agent)) {
+            buffer[count] = actions.interrupt;
+            count += 1;
+        }
+    }
     return buffer[0..count];
 }
 
@@ -2142,11 +2149,14 @@ fn isBusy(agent: *const Node) bool {
     return agent.isActive() or agent.session == null;
 }
 
-/// Ends the run of `agent`, or ends an idle child agent waiting on its background
-/// jobs. The agents below it keep running. False when it is idle with no jobs.
+fn isWaiting(self: *const Loop, agent: *const Node) bool {
+    return agent.parent != null and (self.hasRunningJobs(agent) or agent.awaited > 0);
+}
+
+/// Ends `agent`'s run, or ends an idle child agent waiting on background jobs
+/// or awaited replies. Child agents below it keep running.
 fn interrupt(self: *Loop, agent: *Node) bool {
-    const waiting_jobs = agent.parent != null and self.hasRunningJobs(agent);
-    if (!isBusy(agent) and !waiting_jobs) return false;
+    if (!isBusy(agent) and !self.isWaiting(agent)) return false;
     agent.abort.set(self.core.io);
     if (agent.session != null) {
         agent.pending_interrupt = null;
@@ -2338,8 +2348,8 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .unsubscribe => |id| {
             defer self.core.gpa.free(id);
-            if (self.agentWith(id) == null) return self.fail(reply, .unknown_agent);
-            self.clients.unsubscribe(self.core.gpa, reply.to.serial, id);
+            const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+            self.clients.unsubscribe(self.core.gpa, reply.to.serial, agent.id);
             self.answer(reply, .unsubscribe);
         },
         .replay => |*req| {
@@ -2715,15 +2725,11 @@ fn replaceModels(
         self.tree.list.lockPointers();
         defer self.tree.list.unlockPointers();
         for (self.tree.all()) |each| {
-            if (each.parent != null) {
-                const update = wire.own(protocol.Agent, self.core.gpa, each.describe()) catch continue;
-                self.send(.{ .agent_update = update });
-            }
+            if (self.core.selectionWith(each.id)) |sel| self.announce(each.id, sel);
             const report = self.core.usageReport(each.id) orelse continue;
             self.clients.sendToAgent(self.core.gpa, each.id, .{ .usage = report });
         }
     }
-    self.announce(core.id, now);
     self.publish();
 }
 
@@ -2794,7 +2800,7 @@ fn pick(
         error.UnknownModel, error.AmbiguousModel, error.ProviderUnavailable => .unknown_model,
         error.NoModel => .no_model,
     });
-    self.announce(protocol.bareId(agent), selected);
+    self.announce(if (agent.len == 0) self.core.id else protocol.bareId(agent), selected);
     self.answer(reply, .done(method));
 }
 
@@ -3039,21 +3045,37 @@ fn greet(self: *Loop, ui: Peer) void {
         defer gpa.free(list);
         for (list) |job| self.send(.{ .job_start = job });
     } else |_| {}
-    self.sendEvents();
+    self.sendEvents(ui);
 }
 
-/// Sends the notices and the returned prompts that wait for a UI.
-fn sendEvents(self: *Loop) void {
+/// Sends queued notices and returned prompts matching `peer`'s subscriptions.
+fn sendEvents(self: *Loop, peer: Peer) void {
     if (self.clients.returned) |text| {
         self.clients.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
     }
     for (self.core.problems) |problem| self.sendNotice(problem.kind, problem.text);
-    // A notice that no connection gets yet goes back to the list.
+    self.sendUnseenTo(peer, null);
+}
+
+fn sendUnseenTo(self: *Loop, peer: Peer, agent: ?[]const u8) void {
+    const gpa = self.core.gpa;
     var unseen = self.clients.unseen;
     self.clients.unseen = .empty;
-    defer unseen.deinit(self.core.gpa);
-    for (unseen.items) |notice| self.send(.{ .notice = notice });
+    defer unseen.deinit(gpa);
+    for (unseen.items) |notice| {
+        const matches = if (notice.agents.len == 0)
+            agent == null
+        else if (agent) |id|
+            Clients.listed(notice.agents, id)
+        else
+            self.clients.peerSubscribesAny(peer.serial, notice.agents);
+        if (matches) {
+            self.send(.{ .notice = notice });
+        } else {
+            self.clients.keepUnseen(gpa, notice);
+        }
+    }
 }
 
 /// Replies to a UI's attach with its options, then attaches it. No-op if it
@@ -3130,7 +3152,7 @@ fn welcome(self: *Loop, peer: Peer) void {
             self.send(.{ .dialog_open = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue });
         }
     }
-    self.sendEvents();
+    self.sendEvents(peer);
     self.sendUiNotes(peer);
 }
 
@@ -3230,9 +3252,12 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
     return jobs.runningFor(agent.id) > 0;
 }
 
-/// Shows `pending` to the subscribers of `agent` and gives it to its
-/// model. Takes ownership of it.
 fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
+    self.wakeAgentOnly(agent, pending);
+    self.applyTreeChanges();
+}
+
+fn wakeAgentOnly(self: *Loop, agent: *Node, pending: PendingEvent) void {
     const gpa = self.core.gpa;
     if (pending.event.dupe(gpa)) |shown| {
         const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
@@ -3241,36 +3266,21 @@ fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     if (self.stopping) return pending.deinit(gpa);
     agent.events.append(gpa, pending) catch {
         pending.deinit(gpa);
-        return self.sendNotice(.err, "out of memory; an event was lost");
-    };
-    if (self.holdsEvents(agent)) return;
-    self.advanceAgent(agent, .event_added);
-}
-
-/// Shows `pending` to the subscribers of `agent` and gives it to its
-/// model, without removing any agent from `agents`. Takes ownership of it.
-fn wakeAgentOnly(self: *Loop, agent: *Node, pending: PendingEvent) void {
-    const gpa = self.core.gpa;
-    if (pending.event.dupe(gpa)) |shown| {
-        self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text } });
-    } else |_| {}
-    if (self.stopping) return pending.deinit(gpa);
-    agent.events.append(gpa, pending) catch {
-        pending.deinit(gpa);
-        return self.sendNotice(.err, "out of memory; an event was lost");
+        return self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
     };
     if (self.holdsEvents(agent)) return;
     self.advanceAgentOnly(agent, .event_added);
 }
 
-/// Wakes `agent` with an event from another agent. Takes ownership of `text`.
-fn wakeFromAgent(self: *Loop, agent: *Node, text: []u8) void {
+fn wakeFromAgent(self: *Loop, agent: *Node, text: []u8) bool {
     const gpa = self.core.gpa;
     const source = gpa.dupe(u8, "agent") catch {
         gpa.free(text);
-        return self.sendNotice(.err, "out of memory; a message was lost");
+        self.sendNoticeTo(agent, .err, "out of memory; a message was lost");
+        return false;
     };
     self.wakeAgentOnly(agent, .{ .event = .{ .source = source, .text = text } });
+    return true;
 }
 
 /// Whether `agent` takes messages: it neither ended nor stops.
@@ -3283,20 +3293,22 @@ fn numberOf(self: *Loop, agent: *const Node) u32 {
     return self.agentNumber(agent.id) orelse 0;
 }
 
-/// The agent numbered `number` in this tree, or null when none runs.
 fn agentNumbered(self: *Loop, number: u32) ?*Node {
     if (number == 0) return self.rootAgent();
+    assert(self.core.id.len <= Journal.id_len);
     var buffer: [Journal.id_len + 16]u8 = undefined;
     const id = std.mem.print(&buffer, "{s}/{d}", .{ self.core.id, number }) catch return null;
     return self.agentWith(id);
 }
 
-/// Delivers the message of `sending` to the agents that take messages, or
-/// lists them when it names no recipients.
 fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     defer sending.answered.set(self.core.io);
     const arena = sending.arena;
     const out_of_memory = "not sent: out of memory";
+    if (self.stopping) {
+        sending.failure = "not sent: jig is stopping";
+        return;
+    }
     const sender = self.agentWith(sending.sender) orelse {
         sending.failure = "not sent: the agent does not run any more";
         return;
@@ -3317,6 +3329,10 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
                 sending.failure = "not sent: the root agent has no parent";
                 return;
             };
+            if (!takesMessages(parent)) {
+                sending.failure = "not sent: the parent agent is stopping";
+                return;
+            }
             targets.append(arena, parent) catch {
                 sending.failure = out_of_memory;
                 return;
@@ -3336,14 +3352,22 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
                 return;
             }
             const target = self.agentNumbered(number);
-            const appended = if (target != null and takesMessages(target.?))
-                targets.append(arena, target.?)
-            else
-                ended.append(arena, number);
-            appended catch {
-                sending.failure = out_of_memory;
+            if (target != null and takesMessages(target.?)) {
+                if (std.mem.findScalar(*Node, targets.items, target.?) != null) continue;
+                targets.append(arena, target.?) catch {
+                    sending.failure = out_of_memory;
+                    return;
+                };
+            } else if (number == 0) {
+                sending.failure = "not sent: the root agent is stopping";
                 return;
-            };
+            } else {
+                if (std.mem.findScalar(u32, ended.items, number) != null) continue;
+                ended.append(arena, number) catch {
+                    sending.failure = out_of_memory;
+                    return;
+                };
+            }
         },
     }
     if (targets.items.len == 0 and ended.items.len == 0) {
@@ -3365,19 +3389,30 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     const gpa = self.core.gpa;
     const from = self.numberOf(sender);
     for (targets.items) |target| {
-        if (sending.reply) {
-            const id = gpa.dupe(u8, sender.id) catch continue;
-            target.replies.append(gpa, id) catch {
-                gpa.free(id);
-                continue;
-            };
-            sender.awaited += 1;
-        }
-        const text = if (sending.reply)
+        const text = (if (sending.reply)
             gpa.print("message from agent {d}, which waits for your reply:\n\n{s}", .{ from, sending.text })
         else
-            gpa.print("message from agent {d}:\n\n{s}", .{ from, sending.text });
-        self.wakeFromAgent(target, text catch continue);
+            gpa.print("message from agent {d}:\n\n{s}", .{ from, sending.text })) catch continue;
+        var reply_id: ?[]u8 = null;
+        if (sending.reply) {
+            reply_id = gpa.dupe(u8, sender.id) catch {
+                gpa.free(text);
+                continue;
+            };
+            target.replies.ensureUnusedCapacity(gpa, 1) catch {
+                gpa.free(reply_id.?);
+                gpa.free(text);
+                continue;
+            };
+        }
+        if (!self.wakeFromAgent(target, text)) {
+            if (reply_id) |id| gpa.free(id);
+            continue;
+        }
+        if (reply_id) |id| {
+            target.replies.appendAssumeCapacity(id);
+            sender.awaited += 1;
+        }
     }
     self.applyTreeChanges();
 }
@@ -3413,11 +3448,16 @@ fn answerWaiting(self: *Loop, agent: *Node) void {
         const waiting = self.agentWith(id) orelse continue;
         waiting.awaited -|= 1;
         if (!takesMessages(waiting)) continue;
-        const text = if (capped.len > 0)
+        const text = (if (capped.len > 0)
             gpa.print("reply from agent {d}:\n\n{s}", .{ from, capped })
         else
-            gpa.print("agent {d} ended its run without a reply", .{from});
-        self.wakeFromAgent(waiting, text catch continue);
+            gpa.print("agent {d} ended its run without a reply", .{from})) catch {
+            if (waiting.awaited == 0 and !waiting.isActive()) self.advanceAgentOnly(waiting, .child_ended);
+            continue;
+        };
+        if (!self.wakeFromAgent(waiting, text) and waiting.awaited == 0 and !waiting.isActive()) {
+            self.advanceAgentOnly(waiting, .child_ended);
+        }
     }
     agent.replies.clearRetainingCapacity();
 }
@@ -3594,6 +3634,16 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     const waiter = agent.waiter.?;
     const waited = childOutcome(gpa, agent, reply_kind);
     self.answerWaiting(agent);
+    for (self.tree.all()) |other| {
+        var at: usize = 0;
+        while (at < other.replies.items.len) {
+            if (std.mem.eql(u8, other.replies.items[at], agent.id)) {
+                gpa.free(other.replies.swapRemove(at));
+            } else {
+                at += 1;
+            }
+        }
+    }
     agent.replies.deinit(gpa);
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
@@ -3672,7 +3722,7 @@ fn advanceAgentOnly(self: *Loop, agent: *Node, initial: Agent.Event) void {
     var next: ?Agent.Event = initial;
     while (next) |event| {
         const was_busy = agent.machine.busy();
-        agent.machine.has_jobs = agent.parent != null and (self.hasRunningJobs(agent) or agent.awaited > 0);
+        agent.machine.has_jobs = self.isWaiting(agent);
         out.clearRetainingCapacity();
         agent.machine.handle(event, &out);
         if (!was_busy and agent.machine.busy()) self.startActivity(agent);
@@ -3771,7 +3821,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                     "before_run_end hooks continued a run {d} times in a row, so it ends",
                     .{max_continues},
                 );
-                self.sendNotice(.info, msg);
+                self.sendNoticeTo(agent, .info, msg);
             },
             .interrupted => {
                 const reason = agent.stop_reason;
@@ -4386,6 +4436,7 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
     if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| {}
     if (self.core.usageReport(agent.id)) |report| self.send(.{ .usage = report });
     self.sendActions(agent);
+    if (!fresh) self.sendUnseenTo(peer, agent.id);
 }
 
 /// Replays a live or ended agent's transcript.
