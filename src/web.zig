@@ -1756,6 +1756,18 @@ test "web: contentType maps file extensions to media types" {
     try testing.expectEqualStrings("application/octet-stream", contentType("LICENSE"));
 }
 
+fn stopFakeCore(
+    io: Io,
+    stopping: *std.atomic.Value(bool),
+    addr: *const Io.net.UnixAddress,
+    task: *Io.Future(void),
+) void {
+    stopping.store(true, .release);
+    // ziglint-ignore: Z026
+    if (addr.connect(io)) |conn| conn.close(io) else |_| {}
+    task.cancel(io);
+}
+
 test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1770,11 +1782,13 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     defer unix_server.deinit(io);
 
     // Minimal echo core over Unix socket (loop to ignore liveness probes).
+    var stopping = std.atomic.Value(bool).init(false);
     var core_task = try io.concurrent(struct {
-        fn run(srv: *Io.net.Server, task_io: Io) void {
-            while (true) {
+        fn run(srv: *Io.net.Server, stop: *std.atomic.Value(bool), task_io: Io) void {
+            while (!stop.load(.acquire)) {
                 const conn = srv.accept(task_io) catch return;
                 defer conn.close(task_io);
+                if (stop.load(.acquire)) return;
                 var rbuf: [1024]u8 = undefined;
                 var wbuf: [1024]u8 = undefined;
                 var r = conn.reader(task_io, &rbuf);
@@ -1789,8 +1803,8 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
                 _ = r.interface.takeByte() catch continue;
             }
         }
-    }.run, .{ &unix_server, io });
-    defer core_task.cancel(io);
+    }.run, .{ &unix_server, &stopping, io });
+    defer stopFakeCore(io, &stopping, &unix_addr, &core_task);
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     const listener = try addr.listen(io, .{ .reuse_address = true });
@@ -1962,11 +1976,13 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
     var unix_server = try unix_addr.listen(io, .{});
     defer unix_server.deinit(io);
 
+    var stopping = std.atomic.Value(bool).init(false);
     var core_task = try io.concurrent(struct {
-        fn run(srv: *Io.net.Server, task_io: Io) void {
-            while (true) {
+        fn run(srv: *Io.net.Server, stop: *std.atomic.Value(bool), task_io: Io) void {
+            while (!stop.load(.acquire)) {
                 const conn = srv.accept(task_io) catch return;
                 defer conn.close(task_io);
+                if (stop.load(.acquire)) return;
                 var rbuf: [1024]u8 = undefined;
                 var wbuf: [1024]u8 = undefined;
                 var r = conn.reader(task_io, &rbuf);
@@ -1982,8 +1998,8 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
                 _ = r.interface.takeByte() catch continue;
             }
         }
-    }.run, .{ &unix_server, io });
-    defer core_task.cancel(io);
+    }.run, .{ &unix_server, &stopping, io });
+    defer stopFakeCore(io, &stopping, &unix_addr, &core_task);
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     const listener = try addr.listen(io, .{ .reuse_address = true });
@@ -2114,11 +2130,13 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
     var unix_server = try unix_addr.listen(io, .{});
     defer unix_server.deinit(io);
 
+    var stopping = std.atomic.Value(bool).init(false);
     var core_task = try io.concurrent(struct {
-        fn run(srv: *Io.net.Server, task_io: Io) void {
-            while (true) {
+        fn run(srv: *Io.net.Server, stop: *std.atomic.Value(bool), task_io: Io) void {
+            while (!stop.load(.acquire)) {
                 const conn = srv.accept(task_io) catch return;
                 defer conn.close(task_io);
+                if (stop.load(.acquire)) return;
                 var rbuf: [4096]u8 = undefined;
                 var wbuf: [4096]u8 = undefined;
                 var r = conn.reader(task_io, &rbuf);
@@ -2153,8 +2171,8 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
                 _ = r.interface.takeByte() catch continue;
             }
         }
-    }.run, .{ &unix_server, io });
-    defer core_task.cancel(io);
+    }.run, .{ &unix_server, &stopping, io });
+    defer stopFakeCore(io, &stopping, &unix_addr, &core_task);
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     const listener = try addr.listen(io, .{ .reuse_address = true });
