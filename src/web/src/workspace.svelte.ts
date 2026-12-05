@@ -1,9 +1,9 @@
 import { SvelteMap } from "svelte/reactivity";
 import type { Connection, PaneHost } from "./connection.svelte.ts";
+import { rootId, sessionOf } from "./ids.ts";
 import * as model from "./layout.ts";
 import type { Direction, Layout } from "./layout.ts";
 import { Pane } from "./pane.svelte.ts";
-import { rootId, sessionOf } from "./sidebar/store.svelte.ts";
 
 const STORAGE_KEY = "jig.web.layout";
 

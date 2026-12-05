@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rootId } from "../ids.ts";
   import { liveOf, liveTitles } from "../live.ts";
   import type { Agent, LiveState, SessionEntry } from "../protocol.ts";
   import {
@@ -9,7 +10,6 @@
     groupLiveState,
     narrow,
     projectLabels,
-    rootId,
     searchSessions,
     sessionCreatedMs,
     sessionProject,

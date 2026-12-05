@@ -1,6 +1,6 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
-import { rootId } from "./sidebar/store.svelte.ts";
+import { rootId } from "./ids.ts";
 
 export interface Attachment {
   id: number;

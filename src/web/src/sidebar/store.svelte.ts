@@ -226,18 +226,6 @@ export function sessionWhen(ms: number) {
   return date.toLocaleDateString(undefined, options);
 }
 
-/** The session ID of an agent's ID, for the main agent of a session. */
-export function rootId(id: string) {
-  return id.endsWith("/0") ? id.slice(0, -2) : id;
-}
-
-/** The session ID of an agent's ID. */
-export function sessionOf(id: string) {
-  const key = rootId(id);
-  const slash = key.lastIndexOf("/");
-  return slash < 0 ? key : key.slice(0, slash);
-}
-
 export function sessionProject(entry: SessionEntry): string {
   return entry.project || entry.cwd || "";
 }

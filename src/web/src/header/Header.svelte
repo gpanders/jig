@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { rootId, sidebar } from "../sidebar/store.svelte.ts";
+  import { rootId } from "../ids.ts";
+  import { sidebar } from "../sidebar/store.svelte.ts";
   import { app } from "../state.svelte.ts";
   import { showSidebar, view, workspace } from "../stream.ts";
 

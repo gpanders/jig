@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import Dialogs from "./dialog/Dialogs.svelte";
   import DirPicker from "./header/DirPicker.svelte";
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
   import Settings from "./header/Settings.svelte";
+  import { rootId } from "./ids.ts";
   import Sidebar from "./sidebar/Sidebar.svelte";
-  import { connectSidebar, narrow, rootId, sidebar } from "./sidebar/store.svelte.ts";
+  import { connectSidebar, narrow, sidebar } from "./sidebar/store.svelte.ts";
   import Split from "./Split.svelte";
   import { app, small, startsOpen } from "./state.svelte.ts";
   import { focusedConnection, openSession, showInHash, showSidebar, split, start, view, workspace } from "./stream.ts";
@@ -83,6 +85,7 @@
       </div>
     {/each}
   </div>
+  <Dialogs />
 </div>
 
 <style>

@@ -1,10 +1,9 @@
 <script lang="ts">
-  import Dialogs from "../dialog/Dialogs.svelte";
   import Composer from "./Composer.svelte";
   import Jobs from "./Jobs.svelte";
   import Queue from "./Queue.svelte";
   import { usePane } from "../context.ts";
-  import { reloadAll, workspace } from "../stream.ts";
+  import { reloadAll } from "../stream.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
 
   const pane = usePane();
@@ -46,7 +45,6 @@
 </script>
 
 <footer>
-  {#if workspace.focused === pane}<div class="dialogs"><Dialogs /></div>{/if}
   <Jobs />
   {#if connection.restartPending}
     <div class="restart">
@@ -73,7 +71,6 @@
     padding: 0 max(20px, calc((100% - var(--column)) / 2)) 16px;
     display: flex; flex-direction: column; gap: 6px;
   }
-  .dialogs { display: contents; }
   .retry { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--warning); font-size: var(--small); }
   .restart {
     display: flex; align-items: center; gap: 10px; padding: 6px 10px;

@@ -1,10 +1,10 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { rootId } from "../ids.ts";
   import {
     archiveSession,
     listSessions,
     projectLabels,
-    rootId,
     sessionProject,
     sessionWhen,
     setSortBy,

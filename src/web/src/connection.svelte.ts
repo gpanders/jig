@@ -1,9 +1,10 @@
 import { SvelteMap } from "svelte/reactivity";
 import { Feed } from "./feed.svelte.ts";
+import { rootId } from "./ids.ts";
 import type { Pane } from "./pane.svelte.ts";
 import type { Agent, Attached, Dialog, Job, Level, Session, SessionChoice } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
-import { expandProject, listSessions, rootId, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
+import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
 import { accepts, REPLAY_PAGE } from "./transcript/model.svelte.ts";
 
