@@ -227,7 +227,7 @@ pub fn renderCall(
 const max_read = 50 * 1024;
 const max_kept = 2 * max_read;
 /// The most result text included directly in a job's end event.
-const max_event_result = 2048;
+pub const max_event_result = 2048;
 
 pub const Jobs = struct {
     gpa: Allocator,

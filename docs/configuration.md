@@ -329,6 +329,8 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 The model starts a child agent with the `agent` tool. The call returns at once. The child agent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the child agents that it started still run. Several child agents run at the same time. `esc` interrupts the run of the agent in the TUI pane with the focus. A child agent's calls and replies show in its transcript, not in its parent's. The TUI's "Open agent" command opens a pane on a chosen child agent, so that `esc` interrupts its run. An interrupt ends only that agent's run. The child agents that it started keep running. An interrupted child agent ends when its child agents end. Its parent receives its reply so far. Jig refuses a restart or a session switch while a child agent runs. An agent can start child agents when its tools include `agent` and it is below the depth limit.
 
+Agents send each other messages with the `message` tool. An agent sends to agent numbers (the root is 0), to its parent, to its running child agents, or to every other running agent. A message to a running agent waits for its next request. Only the user interrupts a run. A message to an ended child agent runs it again from its saved journal. A message can ask for a reply. The recipient's last text of the run that takes the message then comes back to the sender as an event. A child agent that waits for a reply does not end before it comes.
+
 Define a child agent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
 ```markdown

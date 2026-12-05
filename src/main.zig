@@ -1111,6 +1111,7 @@ pub fn main(init: std.process.Init) !void {
     var builder: Registry.Builder = try .init(arena);
     var agent_kinds: tools.agent.Agents = .{};
     try builder.register(agent_kinds.tool());
+    try builder.register(agent_kinds.messageTool());
     var host: ?*extension.Host = null;
     defer if (host) |lua_host| lua_host.destroy();
     if (init_source) |source| {

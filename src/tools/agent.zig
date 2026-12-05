@@ -20,9 +20,20 @@ pub const preamble =
     \\with what it needs: the answer, what you changed, and what is still open.
 ;
 
-/// Starts or follows up with a child agent. `tool_ctx` carries the caller's
-/// metadata, depth, abort latch, jobs table, and whether the call runs in the
-/// background (`background = true` by default). The result points into `arena`.
+/// Who a message goes to, as seen from the agent that sends it.
+pub const Recipients = union(enum) {
+    /// Agents by number. The root is 0.
+    numbers: []const u32,
+    parent,
+    children,
+    /// Every other agent that runs.
+    all,
+};
+
+/// Starts child agents and sends messages between agents. `tool_ctx` carries
+/// the caller's metadata, depth, abort latch, jobs table, and whether the call
+/// runs in the background (`background = true` by default). The result points
+/// into `arena`.
 pub const Spawner = struct {
     ctx: *anyopaque,
     run: *const fn (
@@ -33,13 +44,18 @@ pub const Spawner = struct {
         definition: *const Definition,
         task: []const u8,
     ) tools.Result,
-    follow_up: ?*const fn (
+    /// Sends `text` to `to`. With `reply`, the last text of the run that
+    /// takes the message goes back to the sender.
+    send: ?*const fn (
         ctx: *anyopaque,
         tool_ctx: tools.Context,
         arena: Allocator,
-        number: u32,
-        prompt: []const u8,
+        to: Recipients,
+        text: []const u8,
+        reply: bool,
     ) tools.Result = null,
+    /// Lists the agents that run in the caller's tree.
+    list: ?*const fn (ctx: *anyopaque, tool_ctx: tools.Context, arena: Allocator) tools.Result = null,
 };
 
 /// The definitions that the `agent` tool can start. The core sets
@@ -97,11 +113,25 @@ pub const Agents = struct {
             .render_call = render,
         };
     }
+
+    /// The `message` tool, which sends messages between the agents of a tree.
+    pub fn messageTool(self: *Agents) tools.Tool {
+        return .{
+            .name = message_tool_name,
+            .description = message_description,
+            .parameters_json = schema.schemaJson(MessageSchema),
+            .prompt = message_guidelines,
+            .concurrent = true,
+            .background = .never,
+            .ctx = self,
+            .execute = executeMessage,
+            .render_call = renderMessage,
+        };
+    }
 };
 const description =
     \\Start a child agent as a background job that does one task with a fresh
-    \\context, or send a follow-up prompt to an ended child agent with `to`. A
-    \\new child agent sees none of this conversation, only the prompt. The call
+    \\context. It sees none of this conversation, only the prompt. The call
     \\returns at once with its job number. Its last reply comes as an event
     \\when it ends, and the `job` tool can check, wait on, read, stop, or
     \\close it. Child agents run at the same time.
@@ -113,16 +143,130 @@ const guidelines: []const []const u8 = &.{
         "them at the same time.",
     "Say in the prompt all that the child agent needs: the goal, the files and what to return.",
     "Do other work while child agents run, or end your reply to wait. Each reply comes as an event that names the " ++
-        "child agent by number (e.g. agent 1). Pass `to` with that agent number to send a follow-up prompt after it " ++
-        "ends. Use the job number returned by the agent call with the `job` tool. Do not do the work of a child " ++
-        "agent that still runs.",
+        "child agent by number (e.g. agent 1). Use the `message` tool with that number to send it more work " ++
+        "after it ends. Use the job number returned by the agent call with the `job` tool. Do not do the work of " ++
+        "a child agent that still runs.",
     "The section Agents lists the agents you can start.",
 };
 
 pub const lua_guideline =
     "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent` from a `lua` script " ++
     "(use `background = true` and `timeout = 0` for long runs). Inside `lua`, `agent` blocks by default " ++
-    "and returns `details.number` for `to = details.number` follow-ups without waking the parent conversation.";
+    "and returns `details.number`. `jig.tools.message{ to = details.number, text = ... }` then runs the ended " ++
+    "child agent again and returns its reply, without waking the parent conversation.";
+
+pub const message_tool_name = "message";
+
+const message_description =
+    \\Send a message to other agents of this tree: one agent by number, several
+    \\numbers, your parent, your child agents, or all other agents. The root
+    \\agent is 0. A message to an agent that runs waits for the end of its
+    \\current turn. A message to an idle agent starts a run. A message to an
+    \\ended child agent runs it again. The call returns at once. Omit `to` to
+    \\list the agents that run, with their numbers.
+;
+
+const message_guidelines: []const []const u8 = &.{
+    "Set `reply` when you need an answer. The last text of the run that takes the message comes back to you as " ++
+        "an event, and you wait for it as you wait for a job. End your reply to wait.",
+    "A message from another agent comes as an event that names the sender by number (e.g. message from agent 2).",
+};
+
+const MessageSchema = struct {
+    to: ?schema.String(.{
+        .description = "An agent number such as \"2\", numbers separated by commas such as \"1,3\", or " ++
+            "\"parent\", \"children\" or \"all\". Omit it to list the agents.",
+    }) = null,
+    text: ?schema.String(.{ .description = "The message. Required with `to`.", .min_length = 1 }) = null,
+    reply: ?schema.Boolean(.{
+        .description = "Whether the last text of the run that takes the message comes back to you.",
+    }) = null,
+};
+
+const MessageArgs = struct {
+    to: ?std.json.Value = null,
+    text: ?[]const u8 = null,
+    reply: bool = false,
+};
+
+const invalid_recipients =
+    "invalid arguments for message: `to` must be an agent number, numbers separated by commas, " ++
+    "\"parent\", \"children\" or \"all\"";
+
+/// The recipients that `to` names, or null when it names none that exist.
+fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?Recipients {
+    switch (to) {
+        .integer => |number| {
+            const one = std.math.cast(u32, number) orelse return null;
+            return .{ .numbers = try arena.dupe(u32, &.{one}) };
+        },
+        .array => |items| {
+            if (items.items.len == 0) return null;
+            const numbers = try arena.alloc(u32, items.items.len);
+            for (items.items, numbers) |item, *number| {
+                if (item != .integer) return null;
+                number.* = std.math.cast(u32, item.integer) orelse return null;
+            }
+            return .{ .numbers = numbers };
+        },
+        .string => |text| {
+            inline for (.{ "parent", "children", "all" }) |word| {
+                if (std.mem.eql(u8, text, word)) return @unionInit(Recipients, word, {});
+            }
+            var numbers: std.ArrayList(u32) = .empty;
+            var parts = std.mem.splitScalar(u8, text, ',');
+            while (parts.next()) |part| {
+                const trimmed = std.mem.trim(u8, part, " ");
+                const number = std.fmt.parseInt(u32, trimmed, 10) catch return null;
+                try numbers.append(arena, number);
+            }
+            return .{ .numbers = numbers.items };
+        },
+        else => return null,
+    }
+}
+
+fn executeMessage(
+    self_tool: *const tools.Tool,
+    ctx: tools.Context,
+    arena: Allocator,
+    args_json: []const u8,
+) tools.Result {
+    const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
+    const args = std.json.parseFromSliceLeaky(MessageArgs, arena, args_json, .{ .ignore_unknown_fields = true }) catch
+        return tools.plainResult(arena, "invalid arguments for message: it needs `to` and `text`", true);
+    const spawner = self.spawner orelse return tools.plainResult(arena, "messages cannot be sent here", true);
+    const given = args.to orelse {
+        const list = spawner.list orelse return tools.plainResult(arena, "agents cannot be listed here", true);
+        return list(spawner.ctx, ctx, arena);
+    };
+    const to = (recipients(arena, given) catch return tools.plainResult(arena, "out of memory", true)) orelse
+        return tools.plainResult(arena, invalid_recipients, true);
+    const text = args.text orelse "";
+    if (text.len == 0) return tools.plainResult(arena, "invalid arguments for message: it needs `text`", true);
+    const send = spawner.send orelse return tools.plainResult(arena, "messages cannot be sent here", true);
+    return send(spawner.ctx, ctx, arena, to, text, args.reply);
+}
+
+fn renderMessage(
+    _: *const tools.Tool,
+    _: tools.RenderContext,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!?tools.RenderedCall {
+    const args = std.json.parseFromSliceLeaky(MessageArgs, arena, args_json, .{ .ignore_unknown_fields = true }) catch
+        return .{ .summary = try tools.content.text(arena, args_json) };
+    const to = args.to orelse return .{ .summary = try tools.content.text(arena, "list agents") };
+    const named = switch (to) {
+        .string => |text| text,
+        .integer => |number| try arena.print("{d}", .{number}),
+        else => try std.json.Stringify.valueAlloc(arena, to, .{}),
+    };
+    return .{
+        .summary = try tools.content.text(arena, try arena.print("to {s}", .{named})),
+        .body = try tools.content.markdownBody(arena, args.text orelse ""),
+    };
+}
 
 fn promptFor(
     _: *const tools.Tool,
@@ -145,28 +289,15 @@ pub const Args = struct {
         .description = "A title of the task in three to five words. Required when starting a new child agent.",
         .min_length = 1,
     }) = null,
-    prompt: schema.String(.{ .description = "The task, or a follow-up message when `to` is set.", .min_length = 1 }),
+    prompt: schema.String(.{ .description = "The task.", .min_length = 1 }),
     agent: ?schema.String(.{ .description = "The name of the agent to start. Omit it for the default agent." }) = null,
-    to: ?schema.Integer(.{
-        .description = "Number of an ended child agent that you started, to send it a follow-up prompt.",
-        .min = 1,
-        .max = std.math.maxInt(u32),
-    }) = null,
 };
 
 fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
-        return tools.plainResult(arena, "invalid arguments for agent: it needs a prompt and a description or to", true);
+        return tools.plainResult(arena, "invalid arguments for agent: it needs a description and a prompt", true);
     const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
-    if (args.to) |target| {
-        if (args.agent != null) {
-            return tools.plainResult(arena, "invalid arguments for agent: cannot set agent when using to", true);
-        }
-        const follow = spawner.follow_up orelse
-            return tools.plainResult(arena, "child agent follow-ups are not available here", true);
-        return follow(spawner.ctx, ctx, arena, @intCast(target.value), args.prompt.value);
-    }
     const title = if (args.description) |given| given.value else return tools.plainResult(
         arena,
         "invalid arguments for agent: it needs a description and a prompt",
@@ -190,16 +321,6 @@ fn render(
 ) Allocator.Error!?tools.RenderedCall {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return .{ .summary = try tools.content.text(arena, args_json) };
-    if (args.to) |target| {
-        const line = if (args.description) |given|
-            try arena.print("agent {d}: {s}", .{ target.value, given.value })
-        else
-            try arena.print("follow up agent {d}", .{target.value});
-        return .{
-            .summary = try tools.content.text(arena, line),
-            .body = try tools.content.markdownBody(arena, args.prompt.value),
-        };
-    }
     const name = if (args.agent) |agent| agent.value else default.name;
     const title = if (args.description) |given| given.value else "";
     return .{
@@ -246,7 +367,7 @@ test "the agent tool starts the default agent with the task after the preamble" 
     try testing.expectEqualStrings(preamble ++ "\n\nfind x", started.task);
 }
 
-test "agent render emits a markdown body for spawn and follow-up prompts" {
+test "agent render emits a markdown body for the task" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -257,9 +378,123 @@ test "agent render emits a markdown body for spawn and follow-up prompts" {
     const spawn = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, spawn_args)).?;
     try testing.expectEqual(@as(usize, 1), spawn.body.len);
     try testing.expectEqualStrings("**check** `x`", spawn.body[0].bundle.markdown().?);
+}
 
-    const follow_args = "{\"to\":3,\"prompt\":\"- step 1\"}";
-    const follow = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, follow_args)).?;
-    try testing.expectEqual(@as(usize, 1), follow.body.len);
-    try testing.expectEqualStrings("- step 1", follow.body[0].bundle.markdown().?);
+/// The recipients, text and reply flag of the last message, and whether the
+/// last call listed the agents.
+const Sent = struct {
+    arena: Allocator,
+    to: ?Recipients = null,
+    text: []const u8 = "",
+    reply: bool = false,
+    listed: bool = false,
+
+    fn send(
+        ctx: *anyopaque,
+        _: tools.Context,
+        _: Allocator,
+        to: Recipients,
+        text: []const u8,
+        reply: bool,
+    ) tools.Result {
+        const self: *Sent = @ptrCast(@alignCast(ctx));
+        self.to = switch (to) {
+            .numbers => |numbers| .{ .numbers = self.arena.dupe(u32, numbers) catch &.{} },
+            else => to,
+        };
+        self.text = text;
+        self.reply = reply;
+        return .{ .text = "sent" };
+    }
+
+    fn list(ctx: *anyopaque, _: tools.Context, _: Allocator) tools.Result {
+        const self: *Sent = @ptrCast(@alignCast(ctx));
+        self.listed = true;
+        return .{ .text = "0 root" };
+    }
+};
+
+fn sendMessage(sent: *Sent, args_json: []const u8) tools.Result {
+    var set: Agents = .{ .spawner = .{ .ctx = sent, .run = Started.run, .send = Sent.send, .list = Sent.list } };
+    const tool = set.messageTool();
+    var abort: Latch = .{};
+    return tool.execute(&tool, .{ .io = testing.io, .environ = .empty, .abort = &abort }, sent.arena, args_json);
+}
+
+test "message sends to a number, a list, the parent, the children or all agents" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sent: Sent = .{ .arena = arena_state.allocator() };
+
+    try testing.expect(!sendMessage(&sent, "{\"to\":\"2\",\"text\":\"hi\"}").is_error);
+    try testing.expectEqualSlices(u32, &.{2}, sent.to.?.numbers);
+    try testing.expectEqualStrings("hi", sent.text);
+    try testing.expect(!sent.reply);
+
+    try testing.expect(!sendMessage(&sent, "{\"to\":0,\"text\":\"hi\"}").is_error);
+    try testing.expectEqualSlices(u32, &.{0}, sent.to.?.numbers);
+
+    try testing.expect(!sendMessage(&sent, "{\"to\":\"1, 3\",\"text\":\"hi\",\"reply\":true}").is_error);
+    try testing.expectEqualSlices(u32, &.{ 1, 3 }, sent.to.?.numbers);
+    try testing.expect(sent.reply);
+
+    try testing.expect(!sendMessage(&sent, "{\"to\":[4,5],\"text\":\"hi\"}").is_error);
+    try testing.expectEqualSlices(u32, &.{ 4, 5 }, sent.to.?.numbers);
+
+    for ([_]struct { []const u8, std.meta.Tag(Recipients) }{
+        .{ "parent", .parent },
+        .{ "children", .children },
+        .{ "all", .all },
+    }) |entry| {
+        const args = try sent.arena.print("{{\"to\":\"{s}\",\"text\":\"hi\"}}", .{entry[0]});
+        try testing.expect(!sendMessage(&sent, args).is_error);
+        try testing.expectEqual(entry[1], std.meta.activeTag(sent.to.?));
+    }
+}
+
+test "message lists the agents when it names no recipient" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sent: Sent = .{ .arena = arena_state.allocator() };
+
+    const result = sendMessage(&sent, "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("0 root", result.text);
+    try testing.expect(sent.listed);
+    try testing.expectEqual(null, sent.to);
+}
+
+test "message refuses an unknown recipient or a message without text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sent: Sent = .{ .arena = arena_state.allocator() };
+
+    for ([_][]const u8{
+        "{\"to\":\"everyone\",\"text\":\"hi\"}",
+        "{\"to\":\"1,x\",\"text\":\"hi\"}",
+        "{\"to\":-1,\"text\":\"hi\"}",
+        "{\"to\":[],\"text\":\"hi\"}",
+        "{\"to\":\"2\"}",
+        "{\"to\":\"2\",\"text\":\"\"}",
+    }) |args| {
+        const result = sendMessage(&sent, args);
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.startsWith(u8, result.text, "invalid arguments for message"));
+    }
+    try testing.expectEqual(null, sent.to);
+}
+
+test "message render names the recipients and shows the text as markdown" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var set: Agents = .{};
+    const tool = set.messageTool();
+
+    const sent = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, "{\"to\":\"1,3\",\"text\":\"- step 1\"}")).?;
+    try testing.expectEqualStrings("to 1,3", sent.summary[0].text);
+    try testing.expectEqualStrings("- step 1", sent.body[0].bundle.markdown().?);
+
+    const listed = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, "{}")).?;
+    try testing.expectEqualStrings("list agents", listed.summary[0].text);
 }

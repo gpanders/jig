@@ -677,6 +677,7 @@ fn mayUse(self: *const Session, name: []const u8) bool {
     if (std.mem.eql(u8, name, tools.agent.tool_name)) {
         if (self.core.limits.depth) |limit| if (self.depth >= limit) return false;
     }
+    if (std.mem.eql(u8, name, tools.agent.message_tool_name) and self.core.limits.depth == 0) return false;
     return self.agentDefinition().mayUse(name);
 }
 
@@ -684,7 +685,8 @@ fn mayUse(self: *const Session, name: []const u8) bool {
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     const all = try self.core.registry.definitions(arena);
     const agent = self.agentDefinition();
-    if (agent.tools == null and agent.without.len == 0 and self.mayUse(tools.agent.tool_name)) return all;
+    const unlimited = agent.tools == null and agent.without.len == 0;
+    if (unlimited and self.mayUse(tools.agent.tool_name) and self.mayUse(tools.agent.message_tool_name)) return all;
     var kept: tools.Set = .empty;
     try kept.ensureTotalCapacity(arena, all.count());
     for (all.keys(), all.values()) |name, definition| {

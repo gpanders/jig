@@ -230,6 +230,8 @@ pub const Core = struct {
         batch: Loop.Returned,
         /// A child agent waits for the loop to take it.
         spawn: *Spawn,
+        /// An agent's message waits for the loop to deliver it.
+        send: *Sending,
         /// Interrupts the child agent with this id (owned by core.gpa).
         stop_agent: []const u8,
         /// Interrupts an agent with a cause (empty agent id names the root).
@@ -1653,6 +1655,10 @@ pub const Core = struct {
                 req.cause.deinit(self.gpa);
             },
             .done, .run, .batch, .end, .actions_changed, .published, .resume_run, .started => {},
+            .send => |sending| {
+                sending.failure = "not sent: jig is stopping";
+                sending.answered.set(self.io);
+            },
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
                 spawned.answered.set(self.io);
@@ -2212,9 +2218,10 @@ pub const Core = struct {
         context_window: u32,
     };
 
-    /// Starts or follows up with child agents that the `agent` tool asks for.
+    /// Starts the child agents that the `agent` tool asks for and delivers
+    /// the messages of the `message` tool.
     pub fn spawner(self: *Core) tools.agent.Spawner {
-        return .{ .ctx = self, .run = spawn, .follow_up = followUp };
+        return .{ .ctx = self, .run = spawn, .send = sendMessage, .list = listAgents };
     }
 
     /// Reference-counted completion waiter shared between a running child agent
@@ -2362,22 +2369,113 @@ pub const Core = struct {
         return self.launchAgent(tool_ctx, arena, caller_id, session, title, false);
     }
 
-    fn followUp(
+    fn sendMessage(
         ctx: *anyopaque,
         tool_ctx: tools.Context,
         arena: std.mem.Allocator,
-        number: u32,
-        prompt: []const u8,
+        to: tools.agent.Recipients,
+        text: []const u8,
+        reply: bool,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const caller_id = tool_ctx.metadata.agent_id orelse self.id;
-        return self.startFollowUp(tool_ctx, arena, caller_id, number, prompt);
+        const sender = tool_ctx.metadata.agent_id orelse self.id;
+        var sending: Sending = .{ .sender = sender, .to = to, .text = text, .reply = reply, .arena = arena };
+        self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
+        sending.answered.waitUncancelable(self.io);
+        if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
+        if (sending.sent.len == 0 and sending.ended.len == 1) {
+            return self.messageEnded(tool_ctx, arena, sender, sending.ended[0], text);
+        }
+
+        return self.reportSent(tool_ctx, arena, sender, &sending) catch
+            tools.plainResult(arena, "the message ran out of memory", true);
     }
+
+    fn reportSent(
+        self: *Core,
+        tool_ctx: tools.Context,
+        arena: std.mem.Allocator,
+        sender: []const u8,
+        sending: *const Sending,
+    ) !tools.Result {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const writer = &out.writer;
+        var delivered = sending.sent.len > 0;
+        if (delivered) {
+            try writer.print("sent to agent{s} ", .{if (sending.sent.len == 1) "" else "s"});
+            for (sending.sent, 0..) |number, index| {
+                try writer.print("{s}{d}", .{ if (index == 0) "" else ", ", number });
+            }
+        }
+
+        for (sending.ended) |number| {
+            const result = self.messageEnded(tool_ctx, arena, sender, number, sending.text);
+            if (!result.is_error) delivered = true;
+            if (out.written().len > 0) try writer.writeByte('\n');
+            try writer.writeAll(result.text);
+        }
+        return tools.plainResult(arena, out.written(), !delivered);
+    }
+
+    fn listAgents(ctx: *anyopaque, tool_ctx: tools.Context, arena: std.mem.Allocator) tools.Result {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const sender = tool_ctx.metadata.agent_id orelse self.id;
+        var sending: Sending = .{ .sender = sender, .to = null, .text = "", .reply = false, .arena = arena };
+        self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
+        sending.answered.waitUncancelable(self.io);
+        if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
+        return tools.plainResult(arena, sending.listing, false);
+    }
+
+    /// Runs the ended agent `number` again with `text`. A child of `sender`
+    /// runs as its job, as the agent tool starts one. Any other runs for the
+    /// agent that started it.
+    fn messageEnded(
+        self: *Core,
+        tool_ctx: tools.Context,
+        arena: std.mem.Allocator,
+        sender: []const u8,
+        number: u32,
+        text: []const u8,
+    ) tools.Result {
+        const missing = arena.print("there is no child agent {d}", .{number}) catch "there is no such child agent";
+        const dir = self.session_dir orelse return tools.plainResult(arena, missing, true);
+        const parent = Journal.readAgentParent(arena, self.io, dir, self.id, number) catch |err| {
+            if (err != error.WouldBlock) return tools.plainResult(arena, missing, true);
+            const text_busy = arena.print("not sent: agent {d} is still running", .{number}) catch
+                "not sent: the agent is still running";
+            return tools.plainResult(arena, text_busy, true);
+        };
+        const owner = parent orelse self.id;
+        if (std.mem.eql(u8, Session.bareId(owner), Session.bareId(sender))) {
+            var follow = tool_ctx;
+            follow.background = tool_ctx.background_mode != .explicit;
+            return self.startFollowUp(follow, arena, sender, number, text);
+        }
+        return self.promptEnded(arena, owner, number, text);
+    }
+
+    /// An agent's message for the loop to deliver to the agents that run, or
+    /// a request for the list of them when `to` is null. The loop fills the
+    /// results from `arena` and sets `answered`.
+    pub const Sending = struct {
+        sender: []const u8,
+        to: ?tools.agent.Recipients,
+        text: []const u8,
+        reply: bool,
+        arena: std.mem.Allocator,
+        /// The agents that got the message.
+        sent: []const u32 = &.{},
+        /// The agents named by number that do not run.
+        ended: []const u32 = &.{},
+        listing: []const u8 = "",
+        failure: ?[]const u8 = null,
+        answered: std.Io.Event = .unset,
+    };
 
     /// Loads an ended child agent's journal (`agents/<number>.jsonl`), restores
     /// its last directory, appends `prompt`, and runs it again under job
-    /// `number`. Reusable by both the `agent` tool (`to`) and user prompts to
-    /// an unloaded child agent.
+    /// `number`.
     pub fn startFollowUp(
         self: *Core,
         tool_ctx: tools.Context,
@@ -9115,6 +9213,7 @@ fn agentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry
         },
     );
     try builder.register(kinds.tool());
+    try builder.register(kinds.messageTool());
     var default = agents.default;
     default.prompt = "sub system";
     kinds.definitions = try arena.dupe(agents.Definition, &.{default});
@@ -9844,7 +9943,7 @@ test "a child agent with the agent tool starts a child agent above the depth lim
     try testing.expectEqualStrings("agent 1 ended with this reply:\n\nmiddle", back[back.len - 1].event.text);
 }
 
-test "jig.limits.depth 0 leaves out the agent tool" {
+test "jig.limits.depth 0 leaves out the agent and message tools" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9861,6 +9960,7 @@ test "jig.limits.depth 0 leaves out the agent tool" {
     try harness.run("go");
     try testing.expect(hasTool(harness.request(0).tools, "echo"));
     try testing.expect(!hasTool(harness.request(0).tools, "agent"));
+    try testing.expect(!hasTool(harness.request(0).tools, "message"));
 }
 
 fn hasTool(names: []const []const u8, name: []const u8) bool {
@@ -9940,7 +10040,7 @@ test "an agent call returns at once and the child agent's reply wakes its parent
     );
 }
 
-test "lua calling agent runs synchronously with agent number for follow-ups and no root wake event" {
+test "lua calls to agent and to message for its number run the child agent synchronously with no root wake event" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9961,7 +10061,7 @@ test "lua calling agent runs synchronously with agent number for follow-ups and 
         \\local reply1, err1, info1 = jig.tools.agent({ description = "step one", prompt = "first" })
         \\assert(err1 == nil, tostring(err1))
         \\assert(info1 and info1.number == 1 and type(info1.agent) == "string")
-        \\local reply2, err2, info2 = jig.tools.agent({ to = info1.number, prompt = "second" })
+        \\local reply2, err2, info2 = jig.tools.message({ to = info1.number, text = "second" })
         \\assert(err2 == nil, tostring(err2))
         \\assert(info2 and info2.number == 1 and info2.agent == info1.agent)
         \\return reply1 .. "|" .. reply2
@@ -10876,7 +10976,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
         .{
             .calls = &.{
                 toolCall("j1", "job", "{\"action\":\"status\",\"id\":1}"),
-                toolCall("f1", "agent", "{\"to\":1,\"prompt\":\"follow up\"}"),
+                toolCall("f1", "message", "{\"to\":\"1\",\"text\":\"follow up\"}"),
             },
             .finish = .tool_calls,
             .prompt = "start",
@@ -10924,7 +11024,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     const step7_msgs = harness.script.answered(7).?.messages;
     try testing.expect(std.mem.find(u8, step7_msgs[step7_msgs.len - 2].tool_result.text, "there is no job 1") != null);
     try testing.expect(
-        std.mem.find(u8, step7_msgs[step7_msgs.len - 1].tool_result.text, "started job 3 (agent)") != null,
+        std.mem.find(u8, step7_msgs[step7_msgs.len - 1].tool_result.text, "sent follow-up to agent 1") != null,
     );
 
     // Follow-up request to child agent 1 includes its earlier reply and runs pwd in the restored cwd (…/work/sub).
@@ -10947,7 +11047,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     try testing.expect(std.mem.find(u8, step11_msgs[step11_msgs.len - 1].tool_result.text, "still in sub") != null);
 }
 
-test "follow-up refuses running or unknown child agents and job stop ends a running child agent" {
+test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10974,23 +11074,19 @@ test "follow-up refuses running or unknown child agents and job stop ends a runn
         },
         // 1: child agent 1 holds while running
         .{ .text = &.{"holding"}, .hold = true, .prompt = "hold on" },
-        // 2: root tries follow-up to running agent 1 and unknown agent 99
+        // 2: root messages running agent 1 and unknown agent 99
         .{
             .calls = &.{
-                toolCall("f_run", "agent", "{\"to\":1,\"prompt\":\"too soon\"}"),
-                toolCall("f_bad", "agent", "{\"to\":99,\"prompt\":\"missing\"}"),
+                toolCall("m_run", "message", "{\"to\":\"1\",\"text\":\"still there?\"}"),
+                toolCall("m_bad", "message", "{\"to\":\"99\",\"text\":\"missing\"}"),
             },
             .finish = .tool_calls,
             .gate = &allow_step2,
             .prompt = "go",
         },
-        // 3: wait for both follow-up jobs to fail while agent 1 is still running, then stop job 1
+        // 3: root stops job 1
         .{
-            .calls = &.{
-                toolCall("w2", "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}"),
-                toolCall("w3", "job", "{\"action\":\"wait\",\"id\":3,\"timeout\":5}"),
-                toolCall("s1", "job", "{\"action\":\"stop\",\"id\":1}"),
-            },
+            .calls = &.{toolCall("s1", "job", "{\"action\":\"stop\",\"id\":1}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11010,22 +11106,252 @@ test "follow-up refuses running or unknown child agents and job stop ends a runn
     harness.script.release();
     try harness.waitIdle();
 
-    const step4 = harness.script.answered(4).?.messages;
-    var w2_result: ?[]const u8 = null;
-    var w3_result: ?[]const u8 = null;
-    var stop_result: ?[]const u8 = null;
-    for (step4) |msg| switch (msg) {
+    const step3 = harness.script.answered(3).?.messages;
+    var sent: ?provider.ToolResult = null;
+    var missing: ?provider.ToolResult = null;
+    for (step3) |msg| switch (msg) {
         .tool_result => |res| {
-            if (std.mem.eql(u8, res.call_id, "w2")) w2_result = res.text;
-            if (std.mem.eql(u8, res.call_id, "w3")) w3_result = res.text;
-            if (std.mem.eql(u8, res.call_id, "s1")) stop_result = res.text;
+            if (std.mem.eql(u8, res.call_id, "m_run")) sent = res;
+            if (std.mem.eql(u8, res.call_id, "m_bad")) missing = res;
         },
         else => {},
     };
-    const combined = try arena.print("{s}\n{s}", .{ w2_result orelse "", w3_result orelse "" });
-    try testing.expect(std.mem.find(u8, combined, "agent 1 is still running") != null);
-    try testing.expect(std.mem.find(u8, combined, "there is no child agent 99") != null);
-    try testing.expect(std.mem.find(u8, stop_result orelse "", "stopped job 1") != null);
+    try testing.expectEqualStrings("sent to agent 1", sent.?.text);
+    try testing.expectEqualStrings("there is no child agent 99", missing.?.text);
+    const step4 = harness.script.answered(4).?.messages;
+    try testing.expect(std.mem.find(u8, step4[step4.len - 1].tool_result.text, "stopped job 1") != null);
+}
+
+test "a message to a running child agent reaches it at its next turn boundary" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+
+    var child_asked: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 1: the child's first turn
+        .{ .calls = &.{toolCall("e", "echo", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "work" },
+        // 2: the root sends while the child runs
+        .{
+            .calls = &.{toolCall("m", "message", "{\"to\":\"1\",\"text\":\"also check b\"}")},
+            .finish = .tool_calls,
+            .gate = &child_asked,
+            .prompt = "go",
+        },
+        // 3
+        .{ .text = &.{"sent"}, .prompt = "go" },
+        // 4: the child's second turn
+        .{ .text = &.{"done"}, .prompt = "work" },
+        // 5: the root, woken by the child's end
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer child_asked.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(3);
+    child_asked.set(testing.io);
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.script.waitForCount(6);
+    try harness.waitIdle();
+
+    for (harness.script.answered(1).?.messages) |msg| try testing.expect(msg != .event);
+    const second = harness.script.answered(4).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "message from agent 0:\n\nalso check b" } },
+        second[second.len - 1],
+    );
+    try testing.expect(second[second.len - 2] == .tool_result);
+    const root = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings("sent to agent 1", root[root.len - 1].tool_result.text);
+}
+
+test "a child agent that asks its parent for a reply waits for it and gets the parent's last text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+
+    var root_waits: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"ask\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 1
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 2: the child asks once the root's run ended
+        .{
+            .calls = &.{
+                toolCall("m", "message", "{\"to\":\"parent\",\"text\":\"which file?\",\"reply\":true}"),
+            },
+            .finish = .tool_calls,
+            .gate = &root_waits,
+            .prompt = "ask",
+        },
+        // 3: the child ends its run and waits for the reply
+        .{ .text = &.{"asked"}, .prompt = "ask" },
+        // 4: the root answers
+        .{ .text = &.{"use a.zig"}, .prompt = "go" },
+        // 5: the child gets the reply
+        .{ .text = &.{"read a.zig"}, .prompt = "ask" },
+        // 6: the root gets the child's last reply
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer root_waits.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    root_waits.set(testing.io);
+    try harness.script.waitForCount(7);
+    try harness.waitIdle();
+
+    const asked = harness.script.answered(4).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{
+            .source = "agent",
+            .text = "message from agent 1, which waits for your reply:\n\nwhich file?",
+        } },
+        asked[asked.len - 1],
+    );
+    const answered = harness.script.answered(5).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "reply from agent 0:\n\nuse a.zig" } },
+        answered[answered.len - 1],
+    );
+    const ended = harness.script.answered(6).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nread a.zig" } },
+        ended[ended.len - 1],
+    );
+}
+
+test "a message to all reaches every other agent that runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+
+    var children_run: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0
+        .{
+            .calls = &.{
+                toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"first\"}"),
+                toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"second\"}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 1, 2: the children's first turns
+        .{ .calls = &.{toolCall("e1", "echo", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "first" },
+        .{ .calls = &.{toolCall("e2", "echo", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "second" },
+        // 3
+        .{
+            .calls = &.{toolCall("m", "message", "{\"to\":\"all\",\"text\":\"wrap up\"}")},
+            .finish = .tool_calls,
+            .gate = &children_run,
+            .prompt = "go",
+        },
+        // 4
+        .{ .text = &.{"sent"}, .prompt = "go" },
+        // 5, 6: the children's second turns
+        .{ .text = &.{"done 1"}, .prompt = "first" },
+        .{ .text = &.{"done 2"}, .prompt = "second" },
+        // 7, 8: the root, woken by each child's end
+        .{ .text = &.{"one ended"}, .prompt = "go" },
+        .{ .text = &.{"two ended"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer children_run.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    children_run.set(testing.io);
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.script.waitForCount(8);
+    try harness.waitIdle();
+
+    const wanted: Message = .{ .event = .{ .source = "agent", .text = "message from agent 0:\n\nwrap up" } };
+    for ([_]usize{ 5, 6 }) |step| {
+        const messages = harness.script.answered(step).?.messages;
+        try testing.expectEqualDeep(wanted, messages[messages.len - 1]);
+    }
+    const root = harness.script.answered(4).?.messages;
+    try testing.expectEqualStrings("sent to agents 1, 2", root[root.len - 1].tool_result.text);
+    for (root) |msg| try testing.expect(msg != .event);
+}
+
+test "a message without recipients lists the agents that run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+
+    var child_runs: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"working"}, .hold = true, .prompt = "work" },
+        .{
+            .calls = &.{toolCall("l", "message", "{}")},
+            .finish = .tool_calls,
+            .gate = &child_runs,
+            .prompt = "go",
+        },
+        .{ .text = &.{"listed"}, .prompt = "go" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer child_runs.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(3);
+    child_runs.set(testing.io);
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.waitIdle();
+
+    const listed = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings(
+        "agent 0 (you): running\nagent 1 \"one\", child of agent 0: running",
+        listed[listed.len - 1].tool_result.text,
+    );
 }
 
 test "job and agent ids use separate counters and agent ids advance past existing journals on resume" {
