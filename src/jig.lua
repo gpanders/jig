@@ -15,29 +15,29 @@ jig = {}
 ---@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or wakes the agent if idle).
 
 ---@class jig.SendOptions Options passed to `ctx.send`.
----@field to integer|integer[]|"parent"|"children"|"all" The recipients: agent numbers (the root is 0), the agent's parent, its running child agents, or every other running agent of its tree.
+---@field to integer|integer[]|"parent"|"children"|"all" Recipients: agent numbers (the root is 0), the agent's parent, its running child agents, or every other running agent in its tree.
 ---@field text string Non-empty message text.
----@field reply? boolean When true, each recipient's reply comes back to this agent as an event when the run that takes the message ends.
+---@field reply? boolean When true, each recipient's reply returns to this agent as an event when the run handling the message ends.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
----@field cwd string Working directory of the agent, or the directory where Jig started when the context has no agent.
----@field fs table The functions of `jig.fs`, with relative paths that start at `cwd`.
----@field exec fun(argv: string[], options?: jig.ExecOptions): jig.ExecResult?, string? `jig.exec`, which runs in `cwd` by default and resolves a relative `options.cwd` from it.
----@field session? string Session ID of the agent's session, or nil without an agent or with `--no-session`.
----@field title? string Current title of the agent, or `""` when unset. Nil when the context has no agent.
+---@field cwd string The agent's working directory, or Jig's startup directory when the context has no agent.
+---@field fs table The `jig.fs` functions with relative paths resolved from `cwd`.
+---@field exec fun(argv: string[], options?: jig.ExecOptions): jig.ExecResult?, string? `jig.exec` running in `cwd` by default and resolving relative `options.cwd` from `cwd`.
+---@field session? string The agent's session ID, or nil without an agent or with `--no-session`.
+---@field title? string The agent's current title, or `""` when unset. Nil when the context has no agent.
 ---@field model? string The agent's model as `provider/name`, or nil without an agent or when no model is usable.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
----@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.
----@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for the agent of this context. Raises an error when the context has no agent. Does not change fields already read from `ctx`.
+---@field agent? jig.AgentView The callback's agent, or nil in callbacks without an agent. Changes to the table have no effect.
+---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. Does not change fields already read from `ctx`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects this context's agent. Returns false when the context has no agent, if the core loop is not running, or on allocation failure.
----@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent, as the `message` tool does. Returns the result text, or nil and the error.
+---@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent, like the `message` tool. Returns the result text, or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set. Canceled automatically when the agent ends.
----@field actions? table<string, jig.Action|table<string, jig.Action>> The core, tool, and extension actions that the agent can run now, read-only: `interrupt` while a run is active, `recall` while prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.
+---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core, tool, and extension actions available to this agent: `interrupt` while a run is active or a child agent waits on jobs or replies, `recall` while prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
 ---@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
@@ -577,7 +577,7 @@ function jig.ui.action(name, args) end
 ---@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.
 ---@field label string Human-readable label.
 ---@field description? string Optional longer description shown in UI action pickers.
----@field trigger? fun(): boolean Runs the action for the agent of the context. Returns false if it can no longer run. Only present in `ctx.actions`.
+---@field trigger? fun(): boolean Runs the action for the context's agent. Returns false if it can no longer run. Only present in `ctx.actions`.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
@@ -840,7 +840,7 @@ function jig.fs.path.temp() end
 ---@field text string
 
 ---@class jig.ChatRequest Input table for `jig.model.chat`.
----@field model? string `"provider/name"` or unique model name. Omit to use the model of the calling agent. Required when no agent calls.
+---@field model? string `"provider/name"` or unique model name. Omit to use the calling agent's model. Required when no agent calls.
 ---@field system? string Optional system prompt.
 ---@field prompt? string Shorthand for a single user message. Mutually exclusive with `messages`.
 ---@field messages? jig.ChatMessage[] Non-empty conversation messages. Mutually exclusive with `prompt`.

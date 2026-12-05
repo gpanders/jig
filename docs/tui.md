@@ -67,7 +67,7 @@ The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills ea
 - `\` escapes `$`, `(`, `)`, and `\`.
 - A span's `role` attribute can also be a `$name` variable, such as `{ "($usage.context.percent%/$usage.context.window)", { role = "$usage.context.role" } }`.
 
-The table lists the template variables. In an editor border, the variables of an agent come from the pane's agent. In the footer, they come from the agent of the pane with the focus. `$keys`, `$mode` and `$var.name` are the same in all panes.
+The table lists the template variables. In an editor border, agent variables come from the pane's agent. In the footer, they come from the focused pane's agent. `$keys`, `$mode`, and `$var.name` are shared across all panes.
 
 | Variable | Value |
 | --- | --- |
@@ -75,9 +75,9 @@ The table lists the template variables. In an editor border, the variables of an
 | `$title` | The agent's title, or empty when unset. |
 | `$model` | The agent's model (`"provider/name"`). |
 | `$thinking` | The agent's thinking level, or empty when its model does not reason. |
-| `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted token counts of the agent and its child agents, or empty when zero. |
+| `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted token counts for the agent and its child agents, or empty when zero. |
 | `$usage.cache_hit` | Integer cache hit percentage, or empty with no prompt tokens. |
-| `$usage.cost` | USD cost of the agent and its child agents (`"0.012"` or `"0.012+"` with unpriced turns), or empty when zero. |
+| `$usage.cost` | USD cost for the agent and its child agents (`"0.012"` or `"0.012+"` with unpriced turns), or empty when zero. |
 | `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent` | The agent's context size after its last request, its model's window, and the percentage. |
 | `$usage.context.role` | `"normal"`, `"warning"` (>70%), or `"error"` (>90%). |
 | `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |
@@ -86,7 +86,7 @@ The table lists the template variables. In an editor border, the variables of an
 | `$hints` | Keyed action hints joined by ` · `. |
 | `$keys` | Pending key prefix typed so far (such as `ctrl+s`), or empty when none. |
 | `$mode` | Active mode stack separated by spaces with the top mode last (such as `transcript`), or empty when none. |
-| `$jobs` | Number of running background jobs that the agent started, or empty when zero. |
+| `$jobs` | Number of running background jobs started by the agent, or empty when zero. |
 | `$var.name` | The value of `name` in `jig.var`. |
 
 `$var.name` inserts the text of a string, number or boolean. A segment inserts its styled spans. A value that is missing, nil or an empty string inserts nothing. The TUI does not expand templates in the value.
@@ -123,9 +123,9 @@ More examples:
 
 Each pane shows one agent's transcript and prompt box. See `tui.open_agent` in [Keys and actions](keys.md#ui-actions) to open more panes.
 
-While more than one pane is open, a bar row sits above each pane. The left side shows the agent's title, or its name or ID when it has no title. The right side shows the agent's name, its state (`waiting`, `running`, `ended`, `failed` or `idle`) and the time since its run started. The bar uses the `footer` theme slot. The bar of the pane with the focus is drawn in reverse.
+While more than one pane is open, a bar row sits above each pane. The left side shows the agent's title (falling back to its name or ID). The right side shows the agent's name, state (`waiting`, `running`, `ended`, `failed`, or `idle`), and run elapsed time. The bar uses the `footer` theme slot, and the focused pane's bar draws in reverse.
 
-Panes can also go in tabs. Each tab has its own panes, focus and zoom. While more than one tab is open, a tab bar fills the top row. Each tab shows its number and the title of its focused pane's agent. A `•` mark shows while an agent in the tab runs. The current tab is drawn in reverse. The footer and the dialogs are the same in every tab.
+Panes can also live in tabs, each with its own panes, focus, and zoom. While more than one tab is open, a tab bar fills the top row with each tab's number and its focused pane's agent title. A `•` mark appears while an agent in the tab is running. The current tab draws in reverse. The footer and dialogs are shared across tabs.
 
 ## Themes
 

@@ -108,11 +108,11 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `ctrl+s>t` | Enter `transcript` mode (navigate, expand, and copy transcript items). |
 | `ctrl+s>b` | Enter `jobs` mode (inspect and stop background jobs). |
 | `ctrl+s>v`, `ctrl+s>s` | Open an agent in a new pane to the right or below. |
-| `ctrl+s>h`, `ctrl+s>j`, `ctrl+s>k`, `ctrl+s>l`, `ctrl+s>w` | Move the focus to the pane on the left, below, above, on the right, or next. |
-| `ctrl+s>q`, `ctrl+s>o` | Close the pane with the focus, or every other pane. |
-| `ctrl+s>z` | Show the pane with the focus on the full screen, or show every pane again. |
+| `ctrl+s>h`, `ctrl+s>j`, `ctrl+s>k`, `ctrl+s>l`, `ctrl+s>w` | Move focus to the pane on the left, below, above, on the right, or next. |
+| `ctrl+s>q`, `ctrl+s>o` | Close the focused pane, or every other pane. |
+| `ctrl+s>z` | Zoom the focused pane to fill the screen, or show every pane again. |
 | `ctrl+s>c` | Open an agent in a new tab. |
-| `ctrl+s>n`, `ctrl+s>p`, `ctrl+s>1` to `ctrl+s>9` | Show the next tab, the previous tab, or the tab with that number. |
+| `ctrl+s>n`, `ctrl+s>p`, `ctrl+s>1` to `ctrl+s>9` | Switch to the next tab, previous tab, or numbered tab. |
 | `ctrl+s>x` | Close the current tab. |
 | `pageup`, `pagedown` | Scroll the transcript. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |

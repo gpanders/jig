@@ -103,7 +103,7 @@ jig.platform.arch  -- "aarch64", "x86_64", ...
 
 ```lua
 local reply, err = jig.model.chat({
-  model = "anthropic/claude-haiku-4-5", -- optional; defaults to the model of the calling agent
+  model = "anthropic/claude-haiku-4-5", -- optional; defaults to the calling agent's model
   system = "Write a concise title of at most 6 words.",
   prompt = "Fix session title persistence",
   thinking = "off",
@@ -118,8 +118,8 @@ if reply then print(reply.text) end
 - `thinking` defaults to `"off"` and clamps to the nearest level the model supports.
 - `max_output` overrides the model's output token limit for this request. `timeout` defaults to 60 seconds.
 - On success, returns `{ text, thinking, finish, model, usage = { input, output, cache_read, cache_write } }`.
-- The calling agent is the agent of the callback that calls `jig.model.chat`. Its model answers when `model` is omitted. Its usage counts the reply, without changing its context window.
-- A callback without an agent, such as a `ui_attach` hook, must name `model`. Its usage counts toward no agent.
+- The calling agent owns the callback invoking `jig.model.chat`. When `model` is omitted, that agent's model answers and its usage totals include the reply without changing its context window.
+- A callback without an agent, such as a `ui_attach` hook, must specify `model`. Its usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
 - Yields while waiting so other Lua hooks keep running.
 
