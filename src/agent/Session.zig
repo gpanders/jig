@@ -391,15 +391,6 @@ pub fn agentId(self: *const Session) []const u8 {
     return self.id;
 }
 
-/// `id` in the form that agents hold. `<session id>/0` names the root,
-/// whose id is the bare session id.
-pub fn bareId(id: []const u8) []const u8 {
-    if (!std.mem.endsWith(u8, id, "/0")) return id;
-    const root = id[0 .. id.len - "/0".len];
-    if (root.len == 0 or std.mem.findScalar(u8, root, '/') != null) return id;
-    return root;
-}
-
 /// The id of the agent that started this one. Null for the root.
 pub fn parentId(self: *const Session) ?[]const u8 {
     return self.caller;

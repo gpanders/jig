@@ -1298,7 +1298,7 @@ pub const Core = struct {
     /// name the root.
     pub fn sessionWith(self: *Core, agent: []const u8) ?*Session {
         if (agent.len == 0) return &self.root;
-        const id = Session.bareId(agent);
+        const id = protocol.bareId(agent);
         for (self.sessions.items) |session| {
             if (std.mem.eql(u8, session.agentId(), id)) return session;
         }
@@ -2474,7 +2474,7 @@ pub const Core = struct {
             return tools.plainResult(arena, text_busy, true);
         };
         const owner = parent orelse self.id;
-        if (std.mem.eql(u8, Session.bareId(owner), Session.bareId(sender))) {
+        if (std.mem.eql(u8, protocol.bareId(owner), protocol.bareId(sender))) {
             var follow = tool_ctx;
             follow.background = tool_ctx.background_mode != .explicit;
             return self.startFollowUp(follow, arena, sender, number, text);
@@ -2544,7 +2544,7 @@ pub const Core = struct {
         defer loaded.deinit(self.gpa);
 
         const owner = loaded.meta.parent orelse self.id;
-        if (!std.mem.eql(u8, Session.bareId(owner), Session.bareId(caller_id))) {
+        if (!std.mem.eql(u8, protocol.bareId(owner), protocol.bareId(caller_id))) {
             return tools.plainResult(
                 arena,
                 arena.print("there is no child agent {d} started by this agent", .{number}) catch

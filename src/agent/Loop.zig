@@ -1272,7 +1272,7 @@ const Dialogs = struct {
             left -= 1;
             const open = self.open.items[left];
             const asker = open.dialog.agent;
-            if (asker.len == 0 or std.mem.eql(u8, Session.bareId(asker), id)) return reason(open);
+            if (asker.len == 0 or std.mem.eql(u8, protocol.bareId(asker), id)) return reason(open);
         }
         return null;
     }
@@ -2794,7 +2794,7 @@ fn pick(
         error.UnknownModel, error.AmbiguousModel, error.ProviderUnavailable => .unknown_model,
         error.NoModel => .no_model,
     });
-    self.announce(Session.bareId(agent), selected);
+    self.announce(protocol.bareId(agent), selected);
     self.answer(reply, .done(method));
 }
 
@@ -3565,7 +3565,7 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
 /// The agent with the id `id`.
 fn agentWith(self: *Loop, id: []const u8) ?*Node {
     if (id.len == 0) return self.rootAgent();
-    const bare = Session.bareId(id);
+    const bare = protocol.bareId(id);
     for (self.tree.all()) |agent| {
         if (std.mem.eql(u8, agent.id, bare)) return agent;
     }
