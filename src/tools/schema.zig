@@ -22,6 +22,10 @@ pub const NumberOptions = struct {
     max: ?f64 = null,
 };
 
+pub const BooleanOptions = struct {
+    description: []const u8,
+};
+
 pub const ArrayOptions = struct {
     description: []const u8,
     min_items: ?i64 = null,
@@ -54,6 +58,28 @@ pub fn String(comptime options: StringOptions) type {
 
         pub fn writeSchema(jw: *Stringify) WriterError!void {
             try writeScalar(jw, "string", options);
+        }
+    };
+}
+
+pub fn Boolean(comptime options: BooleanOptions) type {
+    return struct {
+        value: bool = false,
+
+        const Self = @This();
+
+        pub const expected = "true or false";
+
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
+            return .{ .value = try std.json.innerParse(bool, allocator, source, parse_options) };
+        }
+
+        pub fn writeSchema(jw: *Stringify) WriterError!void {
+            try writeScalar(jw, "boolean", options);
         }
     };
 }
@@ -398,6 +424,22 @@ test "string length limits count characters, not bytes" {
     }
     const short = try arena.print("{{\"value\":\"{s}\"}}", .{"\u{e9}"});
     try std.testing.expectError(error.LengthMismatch, std.json.parseFromSliceLeaky(Limited, arena, short, .{}));
+}
+
+test "a boolean field appears as a boolean in the schema and parses true and false" {
+    const Flagged = struct {
+        flag: Boolean(.{ .description = "d" }),
+    };
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\",\"description\":\"d\"}}," ++
+            "\"required\":[\"flag\"]}",
+        schemaJson(Flagged),
+    );
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect((try std.json.parseFromSliceLeaky(Flagged, arena, "{\"flag\":true}", .{})).flag.value);
+    try std.testing.expect(!(try std.json.parseFromSliceLeaky(Flagged, arena, "{\"flag\":false}", .{})).flag.value);
 }
 
 test "schema descriptions are JSON escaped" {
