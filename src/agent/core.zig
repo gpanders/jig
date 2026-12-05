@@ -2417,6 +2417,33 @@ pub const Core = struct {
         return tools.plainResult(arena, out.written(), !delivered);
     }
 
+    /// Sends `text` from the agent `agent` to `to`, from any task but the
+    /// loop's, as the `message` tool does. A child of `agent` that ended runs
+    /// again as its job.
+    pub fn sendFrom(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        to: tools.agent.Recipients,
+        text: []const u8,
+        reply: bool,
+    ) tools.Result {
+        const entered = self.enterSessionOf(agent) orelse
+            return tools.plainResult(arena, "not sent: the agent does not run any more", true);
+        defer self.leave(entered.place);
+        const session = entered.session;
+        const context: tools.Context = .{
+            .io = self.io,
+            .environ = self.environ,
+            .abort = &session.abort,
+            .background = true,
+            .jobs = self.jobs,
+            .depth = session.depth,
+            .metadata = session.metadataIn(entered.place),
+        };
+        return sendMessage(self, context, arena, to, text, reply);
+    }
+
     fn listAgents(ctx: *anyopaque, tool_ctx: tools.Context, arena: std.mem.Allocator) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const sender = tool_ctx.metadata.agent_id orelse self.id;

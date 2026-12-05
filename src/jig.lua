@@ -14,6 +14,11 @@ jig = {}
 ---@field prompt? string Non-empty prompt. Interrupts the active turn without a notice and sends this prompt immediately in the same run (or starts a run if idle).
 ---@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or wakes the agent if idle).
 
+---@class jig.SendOptions Options passed to `ctx.send`.
+---@field to integer|integer[]|"parent"|"children"|"all" The recipients: agent numbers (the root is 0), the agent's parent, its running child agents, or every other running agent of its tree.
+---@field text string Non-empty message text.
+---@field reply? boolean When true, each recipient's reply comes back to this agent as an event when the run that takes the message ends.
+
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
 ---@field cwd string Working directory of the agent, or the directory where Jig started when the context has no agent.
@@ -29,6 +34,7 @@ jig = {}
 ---@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects this context's agent. Returns false when the context has no agent, if the core loop is not running, or on allocation failure.
+---@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent, as the `message` tool does. Returns the result text, or nil and the error.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set. Canceled automatically when the agent ends.
 ---@field actions? table<string, jig.Action|table<string, jig.Action>> The core, tool, and extension actions that the agent can run now, read-only: `interrupt` while a run is active, `recall` while prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.

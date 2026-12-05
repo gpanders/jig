@@ -339,6 +339,14 @@ pub const Host = struct {
         ) bool = null,
         compact: ?*const fn (ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool = null,
         interrupt: ?*const fn (ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool = null,
+        send: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            to: tools.agent.Recipients,
+            text: []const u8,
+            reply: bool,
+        ) tools.Result = null,
         open_dialog: ?*const fn (
             ctx: *anyopaque,
             dialog: dialogs.Dialog,
@@ -380,6 +388,7 @@ pub const Host = struct {
                 .run_ui_action = runUiAction,
                 .compact = runCompact,
                 .interrupt = runInterrupt,
+                .send = runSend,
                 .open_dialog = runOpenDialog,
                 .close_dialog = closeDialog,
                 .fill_usage = fillUsage,
@@ -451,6 +460,17 @@ pub const Host = struct {
 
         fn runInterrupt(ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool {
             return coreOf(ctx).interruptAgent(agent, cause);
+        }
+
+        fn runSend(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            to: tools.agent.Recipients,
+            text: []const u8,
+            reply: bool,
+        ) tools.Result {
+            return coreOf(ctx).sendFrom(arena, agent, to, text, reply);
         }
 
         fn runOpenDialog(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) Allocator.Error!u32 {
@@ -2848,6 +2868,7 @@ fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metada
     setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxUsage, "usage");
     setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxCompact, "compact");
     setAgentClosure(state, host, agent_id, ctxInterrupt, "interrupt");
+    setAgentClosure(state, host, agent_id, ctxSend, "send");
 }
 
 fn setAgentClosure(
@@ -2925,6 +2946,77 @@ fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
     const ok = interrupt(host.core.ctx, agent, &cause);
     c.lua_pushboolean(state, if (ok) 1 else 0);
     return 1;
+}
+
+/// `ctx.send{ to = ..., text = ..., reply = ... }`: sends a message from this
+/// agent. Returns the result text, or nil and the error.
+fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.send: options must be a table", .{});
+    const arena = host.jobArena();
+
+    if (c.lua_getfield(state, 1, "text") != c.LUA_TSTRING) lua.raise(state, "ctx.send: text must be a string", .{});
+    const raw = lua.string(state, -1).?;
+    if (raw.len == 0) lua.raise(state, "ctx.send: text must not be empty", .{});
+    const text = arena.dupe(u8, raw) catch outOfMemory(state);
+    c.lua_pop(state, 1);
+
+    const reply = switch (c.lua_getfield(state, 1, "reply")) {
+        c.LUA_TNIL => false,
+        c.LUA_TBOOLEAN => c.lua_toboolean(state, -1) != 0,
+        else => lua.raise(state, "ctx.send: reply must be a boolean", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const to = sendRecipients(state, arena);
+    const agent = lua.string(state, c.lua_upvalueindex(2)) orelse return pushFailure(state, "not sent: no agent");
+    const send = host.core.send orelse return pushFailure(state, "not sent: no agent runs");
+    const result = send(host.core.ctx, arena, agent, to, text, reply);
+    if (result.is_error) return pushFailure(state, result.text);
+    lua.pushString(state, result.text);
+    return 1;
+}
+
+fn pushFailure(state: State, text: []const u8) c_int {
+    c.lua_pushnil(state);
+    lua.pushString(state, text);
+    return 2;
+}
+
+fn sendRecipients(state: State, arena: Allocator) tools.agent.Recipients {
+    const invalid = "ctx.send: to must be an agent number, a list of them, \"parent\", \"children\" or \"all\"";
+    defer c.lua_pop(state, 1);
+    switch (c.lua_getfield(state, 1, "to")) {
+        c.LUA_TNUMBER => return .{ .numbers = arena.dupe(u32, &.{agentNumberAt(state, -1, invalid)}) catch
+            outOfMemory(state) },
+        c.LUA_TSTRING => {
+            const name = lua.string(state, -1).?;
+            if (std.mem.eql(u8, name, "parent")) return .parent;
+            if (std.mem.eql(u8, name, "children")) return .children;
+            if (std.mem.eql(u8, name, "all")) return .all;
+            lua.raise(state, invalid, .{});
+        },
+        c.LUA_TTABLE => {
+            const count: usize = @intCast(c.lua_rawlen(state, -1));
+            if (count == 0) lua.raise(state, invalid, .{});
+            const numbers = arena.alloc(u32, count) catch outOfMemory(state);
+            for (numbers, 1..) |*number, index| {
+                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TNUMBER) lua.raise(state, invalid, .{});
+                number.* = agentNumberAt(state, -1, invalid);
+                c.lua_pop(state, 1);
+            }
+            return .{ .numbers = numbers };
+        },
+        else => lua.raise(state, invalid, .{}),
+    }
+}
+
+fn agentNumberAt(state: State, index: c_int, invalid: []const u8) u32 {
+    var is_integer: c_int = 0;
+    const value = c.lua_tointegerx(state, index, &is_integer);
+    if (is_integer == 0 or value < 0 or value > std.math.maxInt(u32)) lua.raise(state, "{s}", .{invalid});
+    return @intCast(value);
 }
 
 fn parseInterruptCause(state: State, arena: Allocator) Core.InterruptCause {
@@ -12991,6 +13083,104 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
         \\assert(got["tree-b"].input == 500 and got["tree-b"].context.tokens == 4000)
         \\assert(got["gone"] == nil)
     );
+}
+
+test "ctx.send sends to a number, a list, or a relation and returns the result or nil and the error" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    const Capture = struct {
+        calls: usize = 0,
+        agent: []const u8 = "",
+        to: tools.agent.Recipients = .all,
+        text: []const u8 = "",
+        reply: bool = false,
+        def: agents.Definition = .{ .name = "default", .description = "root" },
+
+        const Self = @This();
+
+        fn send(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            to: tools.agent.Recipients,
+            text: []const u8,
+            reply: bool,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.agent = testing.allocator.dupe(u8, agent) catch unreachable;
+            self.to = switch (to) {
+                .numbers => |numbers| .{ .numbers = testing.allocator.dupe(u32, numbers) catch unreachable },
+                else => to,
+            };
+            self.text = testing.allocator.dupe(u8, text) catch unreachable;
+            self.reply = reply;
+            if (to == .children) return tools.plainResult(arena, "not sent: no child agent of this agent runs", true);
+            return tools.plainResult(arena, "sent", false);
+        }
+
+        fn reset(self: *Self) void {
+            testing.allocator.free(self.agent);
+            if (self.to == .numbers) testing.allocator.free(self.to.numbers);
+            testing.allocator.free(self.text);
+            self.* = .{};
+        }
+    };
+    var cap: Capture = .{};
+    t.host.core = .{ .ctx = &cap, .send = Capture.send };
+
+    try t.loadClean(
+        \\step = 0
+        \\jig.on("run_end", function(ctx)
+        \\  step = step + 1
+        \\  if step == 1 then
+        \\    assert(ctx.send({ to = 2, text = "one" }) == "sent")
+        \\  elseif step == 2 then
+        \\    assert(ctx.send({ to = { 1, 3 }, text = "two", reply = true }) == "sent")
+        \\  elseif step == 3 then
+        \\    assert(ctx.send({ to = "parent", text = "three" }) == "sent")
+        \\  elseif step == 4 then
+        \\    local sent, err = ctx.send({ to = "children", text = "four" })
+        \\    assert(sent == nil and err == "not sent: no child agent of this agent runs")
+        \\  else
+        \\    assert(not pcall(ctx.send, { to = "nobody", text = "x" }))
+        \\    assert(not pcall(ctx.send, { to = 1 }))
+        \\    assert(not pcall(ctx.send, { to = 1, text = "" }))
+        \\    assert(not pcall(ctx.send, { to = { "a" }, text = "x" }))
+        \\    assert(not pcall(ctx.send, { to = 1, text = "x", reply = "yes" }))
+        \\    assert(not pcall(ctx.send, "x"))
+        \\  end
+        \\end)
+    );
+    const made = t.builder.registry();
+    const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1/4" };
+
+    made.runEnd(meta, t.host.sink);
+    try testing.expectEqualStrings("s1/4", cap.agent);
+    try testing.expectEqualSlices(u32, &.{2}, cap.to.numbers);
+    try testing.expectEqualStrings("one", cap.text);
+    try testing.expect(!cap.reply);
+    cap.reset();
+
+    made.runEnd(meta, t.host.sink);
+    try testing.expectEqualSlices(u32, &.{ 1, 3 }, cap.to.numbers);
+    try testing.expect(cap.reply);
+    cap.reset();
+
+    made.runEnd(meta, t.host.sink);
+    try testing.expect(cap.to == .parent);
+    try testing.expectEqualStrings("three", cap.text);
+    cap.reset();
+
+    made.runEnd(meta, t.host.sink);
+    try testing.expect(cap.to == .children);
+    cap.reset();
+
+    made.runEnd(meta, t.host.sink);
+    try testing.expectEqual(@as(usize, 0), cap.calls);
+    try t.loadClean("assert(step == 5)");
 }
 
 test "ctx.compact validates options, returns false without an agent, and forwards instructions" {
