@@ -1,6 +1,6 @@
-//! Background jobs and the `job` tool that manages them. One table holds both
-//! bash process jobs and generic background tool calls, scoped per starting
-//! agent with a per-agent cap.
+//! Background jobs and the `job__*` tools that manage them. One table holds
+//! both bash process jobs and generic background tool calls, scoped per
+//! starting agent.
 
 const std = @import("std");
 const bash = @import("bash.zig");
@@ -14,116 +14,175 @@ const tools = @import("../tools.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const definition = .{
-    .name = "job",
-    .description = "Manage background jobs started by this agent. action=status lists all jobs when id is omitted, " ++
-        "or shows one job's status. action=output reads new output since the last read or the final result. " ++
-        "action=wait blocks until the job ends or times out (default 30s). action=stop cancels a running job. " ++
-        "action=close removes an ended job and frees its output.",
-    .prompt = &.{
-        "Use job to check status, read output, wait on, stop, or close background jobs.",
-    },
-    .background = .never,
-    .Args = Args,
-    .execute = execute,
-};
+const namespace_description =
+    "Background jobs that this agent started. A tool call with background=true runs as a job and returns its " ++
+    "number. An event arrives when a job ends.";
 
-pub const Action = enum { status, output, wait, stop, close };
+const JobId = schema.Integer(.{
+    .description = "The number of the job.",
+    .min = 1,
+    .max = std.math.maxInt(u32),
+});
 
-pub const Args = struct {
-    action: schema.Enum(Action, .{
-        .description = "status checks one job or lists all jobs; output reads new output or the final result; " ++
-            "wait blocks until the job ends or times out; stop cancels a running job; close removes an ended job.",
-    }),
-    id: ?schema.Integer(.{
-        .description = "The number of the job. Optional for status (omit to list all jobs).",
-        .min = 1,
-        .max = std.math.maxInt(u32),
-    }) = null,
-    timeout: ?schema.Integer(.{
-        .description = "Maximum seconds to wait when action=wait (default 30, max 300).",
-        .min = 1,
-        .max = 300,
-    }) = null,
-};
-
-const default_wait_seconds: i64 = 30;
-
-pub const Data = bash.Data;
-pub const resultData = bash.resultData;
-pub const renderResult = bash.renderResult;
-
-pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-    const id: ?u32 = switch (args.action.value) {
-        .status => if (args.id) |given| @intCast(given.value) else null,
-        .output, .wait, .stop, .close => try requireId(ctx, args.id),
+pub const status_tool = struct {
+    pub const definition = .{
+        .name = "job__status",
+        .description = "Show the status of a job, or list every job when id is omitted.",
+        .background = .never,
+        .namespace_description = namespace_description,
+        .Args = Args,
+        .execute = execute,
     };
-    const jobs = ctx.jobs orelse return bash.invalid(ctx, "background jobs are not available here");
-    const agent_id = ctx.metadata.agent_id orelse "";
 
-    switch (args.action.value) {
-        .status => {
-            if (id) |target| {
-                const info = try jobs.statusOf(arena, agent_id, target) orelse {
-                    return bash.invalid(ctx, try arena.print("there is no job {d}", .{target}));
-                };
-                return formatStatus(arena, info);
-            }
-            const listed = try jobs.list(arena, agent_id);
-            return formatList(arena, listed);
-        },
-        .output => {
-            const target = id.?;
-            const report = try jobs.read(arena, agent_id, target) orelse {
-                return bash.invalid(ctx, try arena.print("there is no job {d}", .{target}));
-            };
-            return formatReport(ctx, arena, target, report, null);
-        },
-        .wait => {
-            const target = id.?;
-            const seconds = if (args.timeout) |given| given.value else default_wait_seconds;
-            const timeout_ms: u64 = @intCast(seconds * std.time.ms_per_s);
-            const outcome = try jobs.wait(arena, agent_id, target, timeout_ms, ctx.abort) orelse {
-                return bash.invalid(ctx, try arena.print("there is no job {d}", .{target}));
-            };
-            const wait_note: ?[]const u8 = if (outcome.aborted)
-                try arena.print("[wait interrupted; job {d} is still running]", .{target})
-            else if (outcome.timed_out)
-                try arena.print("[job {d} is still running after waiting {d}s]", .{ target, seconds })
-            else
-                null;
-            return formatReport(ctx, arena, target, outcome.report, wait_note);
-        },
-        .stop => {
-            const target = id.?;
-            return switch (jobs.stop(agent_id, target)) {
-                .stopped => .{
-                    .text = try arena.print("stopped job {d}", .{target}),
-                    .job = .{ .id = target, .state = .{ .ended = .stopped } },
-                },
-                .not_found => bash.invalid(ctx, try arena.print("there is no job {d}", .{target})),
-                .not_running => bash.invalid(ctx, try arena.print("job {d} is not running", .{target})),
-            };
-        },
-        .close => {
-            const target = id.?;
-            return switch (jobs.close(agent_id, target)) {
-                .closed => .{
-                    .text = try arena.print("closed job {d}", .{target}),
-                },
-                .not_found => bash.invalid(ctx, try arena.print("there is no job {d}", .{target})),
-                .still_running => bash.invalid(
-                    ctx,
-                    try arena.print("job {d} is still running; stop it before closing", .{target}),
-                ),
-            };
-        },
+    pub const Args = struct {
+        id: ?schema.Integer(.{
+            .description = "The number of the job. Omit it to list every job.",
+            .min = 1,
+            .max = std.math.maxInt(u32),
+        }) = null,
+    };
+
+    pub const Data = bash.Data;
+    pub const resultData = bash.resultData;
+    pub const renderResult = bash.renderResult;
+
+    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
+        const jobs = try jobsOf(ctx);
+        const agent_id = ctx.metadata.agent_id orelse "";
+        const given = args.id orelse return formatList(arena, try jobs.list(arena, agent_id));
+        const id: u32 = @intCast(given.value);
+        const info = try jobs.statusOf(arena, agent_id, id) orelse return missing(ctx, arena, id);
+        return formatStatus(arena, info);
     }
+
+    pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
+        const given = args.id orelse return .{ .summary = try tools.content.text(arena, "list jobs") };
+        return summarize(arena, "status of job", given.value);
+    }
+};
+
+pub const output_tool = struct {
+    pub const definition = .{
+        .name = "job__output",
+        .description = "Read a job's new output since the last read, and its result once it ended.",
+        .background = .never,
+        .namespace_description = namespace_description,
+        .Args = Args,
+        .execute = execute,
+    };
+
+    pub const Args = struct {
+        id: JobId,
+    };
+
+    pub const Data = bash.Data;
+    pub const resultData = bash.resultData;
+    pub const renderResult = bash.renderResult;
+
+    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
+        const jobs = try jobsOf(ctx);
+        const id: u32 = @intCast(args.id.value);
+        const report = try jobs.read(arena, ctx.metadata.agent_id orelse "", id) orelse return missing(ctx, arena, id);
+        return formatReport(ctx, arena, id, report, null);
+    }
+
+    pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
+        return summarize(arena, "output of job", args.id.value);
+    }
+};
+
+pub const wait_tool = struct {
+    pub const definition = .{
+        .name = "job__wait",
+        .description = "Wait until a job ends or the timeout passes, then read it as job__output does.",
+        .background = .never,
+        .namespace_description = namespace_description,
+        .Args = Args,
+        .execute = execute,
+    };
+
+    pub const Args = struct {
+        id: JobId,
+        timeout: ?schema.Integer(.{
+            .description = "The most seconds to wait (default 30, max 300).",
+            .min = 1,
+            .max = 300,
+        }) = null,
+    };
+
+    const default_seconds: i64 = 30;
+
+    pub const Data = bash.Data;
+    pub const resultData = bash.resultData;
+    pub const renderResult = bash.renderResult;
+
+    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
+        const jobs = try jobsOf(ctx);
+        const id: u32 = @intCast(args.id.value);
+        const seconds = if (args.timeout) |given| given.value else default_seconds;
+        const timeout_ms: u64 = @intCast(seconds * std.time.ms_per_s);
+        const agent_id = ctx.metadata.agent_id orelse "";
+        const outcome = try jobs.wait(arena, agent_id, id, timeout_ms, ctx.abort) orelse return missing(ctx, arena, id);
+        const note: ?[]const u8 = if (outcome.aborted)
+            try arena.print("[wait interrupted; job {d} is still running]", .{id})
+        else if (outcome.timed_out)
+            try arena.print("[job {d} is still running after waiting {d}s]", .{ id, seconds })
+        else
+            null;
+        return formatReport(ctx, arena, id, outcome.report, note);
+    }
+
+    pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
+        return summarize(arena, "wait for job", args.id.value);
+    }
+};
+
+pub const stop_tool = struct {
+    pub const definition = .{
+        .name = "job__stop",
+        .description = "Stop a running job.",
+        .background = .never,
+        .namespace_description = namespace_description,
+        .Args = Args,
+        .execute = execute,
+    };
+
+    pub const Args = struct {
+        id: JobId,
+    };
+
+    pub const Data = bash.Data;
+    pub const resultData = bash.resultData;
+    pub const renderResult = bash.renderResult;
+
+    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
+        const jobs = try jobsOf(ctx);
+        const id: u32 = @intCast(args.id.value);
+        return switch (jobs.stop(ctx.metadata.agent_id orelse "", id)) {
+            .stopped => .{
+                .text = try arena.print("stopped job {d}", .{id}),
+                .job = .{ .id = id, .state = .{ .ended = .stopped } },
+            },
+            .not_found => missing(ctx, arena, id),
+            .not_running => bash.invalid(ctx, try arena.print("job {d} is not running", .{id})),
+        };
+    }
+
+    pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
+        return summarize(arena, "stop job", args.id.value);
+    }
+};
+
+fn jobsOf(ctx: tools.Context) !*Jobs {
+    return ctx.jobs orelse return bash.invalid(ctx, "background jobs are not available here");
 }
 
-fn requireId(ctx: tools.Context, id: @FieldType(Args, "id")) !u32 {
-    const given = id orelse return bash.invalid(ctx, "invalid arguments for job: missing id");
-    return @intCast(given.value);
+fn missing(ctx: tools.Context, arena: Allocator, id: u32) !bash.Output {
+    return bash.invalid(ctx, try arena.print("there is no job {d}", .{id}));
+}
+
+fn summarize(arena: Allocator, verb: []const u8, id: i64) Allocator.Error!tools.RenderedCall {
+    return .{ .summary = try tools.content.text(arena, try arena.print("{s} {d}", .{ verb, id })) };
 }
 
 fn formatStatus(arena: Allocator, info: Jobs.Summary) !bash.Output {
@@ -204,40 +263,21 @@ fn formatReport(
     };
 }
 
-/// Action performed on the target background job.
-pub fn renderCall(
-    arena: Allocator,
-    _: tools.RenderContext,
-    args: Args,
-) Allocator.Error!tools.RenderedCall {
-    if (args.id) |given| {
-        const verb = switch (args.action.value) {
-            .status => "status of job",
-            .output => "output of job",
-            .wait => "wait for job",
-            .stop => "stop job",
-            .close => "close job",
-        };
-        return .{ .summary = try tools.content.text(arena, try arena.print("{s} {d}", .{ verb, given.value })) };
-    }
-    return .{ .summary = try tools.content.text(arena, "list jobs") };
-}
-
 /// The most new output returned by one read.
 const max_read = 50 * 1024;
 const max_kept = 2 * max_read;
 /// The most result text included directly in a job's end event.
 pub const max_event_result = 2048;
+/// The most ended jobs that one agent keeps.
+pub const max_ended_jobs = 16;
 
 pub const Jobs = struct {
     gpa: Allocator,
     io: Io,
-    /// Maximum jobs (running and ended) held per agent. Null means unlimited; 0 disables jobs.
-    max_per_agent: ?u32 = 16,
     /// Held briefly by job tasks and by callers that read or manage them.
     mutex: Io.Mutex = .init,
     /// Insertion-ordered map from job id to job, so the oldest ended entry for
-    /// an agent is the first ended match in iteration order.
+    /// an agent is its first ended match.
     entries: std.array_hash_map.Auto(u32, *Job) = .empty,
     next_id: u32 = 1,
     /// Receives each job that ended, on the job's task. Set it with `listen`.
@@ -338,10 +378,7 @@ pub const Jobs = struct {
 
     pub const incomplete_note = "; output may be incomplete";
 
-    pub const Error = Allocator.Error || Io.ConcurrentError || error{
-        JobsFull,
-        JobsDisabled,
-    };
+    pub const Error = Allocator.Error || Io.ConcurrentError;
 
     /// Replacement task specification for `Handle.handoff`.
     pub const Handoff = struct {
@@ -406,7 +443,7 @@ pub const Jobs = struct {
     /// Result returned by a background task when it finishes.
     pub const Outcome = struct {
         status: Status,
-        /// Optional final result text (shown in end event and `job output`).
+        /// Optional final result text (shown in end event and `job__output`).
         text: []const u8 = "",
         /// Optional MIME-bundled body for UI display once ended.
         body: tools.content.Body = &.{},
@@ -488,7 +525,6 @@ pub const Jobs = struct {
     };
 
     pub const StopResult = enum { stopped, not_found, not_running };
-    pub const CloseResult = enum { closed, not_found, still_running };
 
     pub fn init(gpa: Allocator, io: Io) Jobs {
         return .{ .gpa = gpa, .io = io };
@@ -585,13 +621,7 @@ pub const Jobs = struct {
         job.total = initial_total;
         job.read_to = initial_total - content.partialEnd(task.seen);
 
-        const reserved = try self.reserveSlot(agent_id, job);
-        if (reserved.listener) |listener| {
-            if (reserved.reaped) |old| {
-                if (old.id != job.id) {
-                    if (listener.on_remove) |notify_remove| notify_remove(listener.ctx, old.id);
-                }
-            }
+        if (try self.reserveSlot(job)) |listener| {
             if (listener.on_start) |notify_start| {
                 notify_start(listener.ctx, .{
                     .id = job.id,
@@ -607,59 +637,45 @@ pub const Jobs = struct {
         } else {
             job.ready.set(self.io);
         }
-        if (reserved.reaped) |old| old.awaitAndDeinit(self.gpa, self.io);
         return job.id;
     }
 
-    const Reserved = struct {
-        reaped: ?*Job = null,
-        listener: ?Ended = null,
-    };
-
-    /// Reserves a slot for `job` under `agent_id`, reaping the oldest ended
-    /// entry for that agent if the cap is reached, and starts its task.
-    /// Leaves `job.ready` unset so `startTask` notifies observers before the
-    /// worker task can emit output or finish.
-    fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job) Error!Reserved {
+    /// Adds `job` to the table and starts its task. Returns the listener to
+    /// notify of the start. Leaves `job.ready` unset so `startTask` notifies
+    /// observers before the worker task can emit output or finish.
+    fn reserveSlot(self: *Jobs, job: *Job) Error!?Ended {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const limit = self.max_per_agent;
-        if (limit != null and limit.? == 0) return error.JobsDisabled;
-
-        var reaped: ?*Job = null;
-        if (limit) |cap| {
-            var count: u32 = 0;
-            var oldest_ended: ?u32 = null;
-            for (self.entries.keys(), self.entries.values()) |id, entry| {
-                if (!std.mem.eql(u8, entry.agent_id, agent_id)) continue;
-                count += 1;
-                if (oldest_ended == null and entry.status != null and entry.waiters == 0) {
-                    oldest_ended = id;
-                }
-            }
-            if (count >= cap) {
-                const victim = oldest_ended orelse return error.JobsFull;
-                reaped = self.entries.fetchOrderedRemove(victim).?.value;
-            }
-        }
-        errdefer if (reaped) |old| {
-            self.entries.putAssumeCapacity(old.id, old);
-        };
-
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         job.id = self.next_id;
         job.task = try self.io.concurrent(Job.runTask, .{job});
         job.has_task = true;
         self.next_id += 1;
         self.entries.putAssumeCapacity(job.id, job);
-        const listener: ?Ended = if (self.ended) |ended| blk: {
-            if (ended.on_start != null or (reaped != null and ended.on_remove != null)) {
-                self.sending += 1;
-                break :blk ended;
-            }
-            break :blk null;
-        } else null;
-        return .{ .reaped = reaped, .listener = listener };
+        const ended = self.ended orelse return null;
+        if (ended.on_start == null) return null;
+        self.sending += 1;
+        return ended;
+    }
+
+    /// Removes the ended job of `ended.agent_id` that goes first once the
+    /// agent has more than `max_ended_jobs`: the oldest one whose result was
+    /// read, or else the oldest one. Removes only settled jobs, and never a
+    /// job that is waited on or whose end event is still on its way.
+    fn evictLocked(self: *Jobs, ended: *const Job) ?*Job {
+        var count: usize = 0;
+        var oldest: ?u32 = null;
+        var oldest_read: ?u32 = null;
+        for (self.entries.keys(), self.entries.values()) |id, entry| {
+            if (entry.status == null or !std.mem.eql(u8, entry.agent_id, ended.agent_id)) continue;
+            count += 1;
+            if (!entry.settled or entry.waiters > 0 or entry.notifying) continue;
+            if (oldest == null) oldest = id;
+            if (oldest_read == null and entry.result_read) oldest_read = id;
+        }
+        if (count <= max_ended_jobs) return null;
+        const victim = oldest_read orelse oldest orelse return null;
+        return self.entries.fetchOrderedRemove(victim).?.value;
     }
 
     fn finishSending(self: *Jobs) void {
@@ -924,31 +940,6 @@ pub const Jobs = struct {
         return .stopped;
     }
 
-    /// Removes and frees ended job `id` if it belongs to `agent_id`.
-    pub fn close(self: *Jobs, agent_id: []const u8, id: u32) CloseResult {
-        var listener: ?Ended = null;
-        const job = removed: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            const found = self.findFor(agent_id, id) orelse return .not_found;
-            if (found.status == null or found.waiters > 0) return .still_running;
-            const entry = self.entries.fetchOrderedRemove(id).?.value;
-            if (self.ended) |ended| {
-                if (ended.on_remove != null) {
-                    self.sending += 1;
-                    listener = ended;
-                }
-            }
-            break :removed entry;
-        };
-        if (listener) |ended| {
-            ended.on_remove.?(ended.ctx, id);
-            self.finishSending();
-        }
-        job.awaitAndDeinit(self.gpa, self.io);
-        return .closed;
-    }
-
     /// How many jobs still run across all agents (including ones whose end
     /// event is still being delivered).
     pub fn running(self: *Jobs) usize {
@@ -1097,6 +1088,9 @@ const Job = struct {
     end_body: tools.content.Body = &.{},
     /// True when `end_body` came from `outcome.body` rather than a plain preview.
     has_outcome_body: bool = false,
+    /// Whether a read returned the result text, so later reads leave it out.
+    result_returned: bool = false,
+    /// Whether the agent saw the whole result, from a read or the end event.
     result_read: bool = false,
     incomplete: bool = false,
     status: ?Jobs.Status = null,
@@ -1107,6 +1101,9 @@ const Job = struct {
     /// True while `ended.send` is delivering this job's end event.
     notifying: bool = false,
     stopping: bool = false,
+    /// Whether the job's task chose its ended job to remove. Removing only
+    /// settled jobs keeps two ending jobs from waiting on each other's task.
+    settled: bool = false,
 
     fn awaitAndDeinit(self: *Job, gpa: Allocator, io: Io) void {
         if (self.has_task) self.task.await(io);
@@ -1174,7 +1171,7 @@ const Job = struct {
         var mark_result_read = false;
         var text = try arena.dupe(u8, shown);
         var body: tools.content.Body = &.{};
-        if (self.status != null and !self.result_read and (self.result_text.len > 0 or self.has_outcome_body)) {
+        if (self.status != null and !self.result_returned and (self.result_text.len > 0 or self.has_outcome_body)) {
             mark_result_read = true;
             if (text.len == 0) {
                 text = try arena.dupe(u8, self.result_text);
@@ -1189,7 +1186,8 @@ const Job = struct {
         const tool_name = try arena.dupe(u8, self.tool);
         const file = if (self.spill_fn) |read_spill| try read_spill(self.state, arena, io, self.total) else null;
         self.read_to = next_read_to;
-        if (mark_result_read) self.result_read = true;
+        if (mark_result_read) self.result_returned = true;
+        if (self.status != null and lost + skip == 0) self.result_read = true;
         return .{
             .tool = tool_name,
             .text = text,
@@ -1436,10 +1434,12 @@ const Job = struct {
             self.progress_seq +%= 1;
             self.incomplete = outcome.incomplete;
             self.result_text = owned_text;
+            self.result_read = listener != null and preview.cut == .none and
+                std.mem.trim(u8, preview.text, &std.ascii.whitespace).len <= max_event_result;
             self.done.set(io);
             seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
         }
-        const ended = listener orelse return;
+        const ended = listener orelse return self.evict();
         if (ended.on_end) |notify_end| {
             notify_end(ended.ctx, self.id, final_status, self.end_body, ended_ms);
         }
@@ -1461,6 +1461,32 @@ const Job = struct {
         jobs.sending -= 1;
         if (jobs.sending == 0) jobs.sending_done.broadcast(io);
         jobs.mutex.unlock(io);
+        self.evict();
+    }
+
+    /// Removes an ended job of this job's agent when it has too many.
+    fn evict(self: *Job) void {
+        const jobs = self.jobs;
+        var listener: ?Jobs.Ended = null;
+        const victim = removed: {
+            jobs.mutex.lockUncancelable(jobs.io);
+            defer jobs.mutex.unlock(jobs.io);
+            const evicted = jobs.evictLocked(self);
+            self.settled = true;
+            const found = evicted orelse return;
+            if (jobs.ended) |ended| {
+                if (ended.on_remove != null) {
+                    jobs.sending += 1;
+                    listener = ended;
+                }
+            }
+            break :removed found;
+        };
+        if (listener) |ended| {
+            ended.on_remove.?(ended.ctx, victim.id);
+            jobs.finishSending();
+        }
+        victim.awaitAndDeinit(jobs.gpa, jobs.io);
     }
 };
 
@@ -1551,7 +1577,7 @@ fn formatEvent(
     if (preview.cut == .head) {
         if (preview.text.len == 0) return arena.dupe(u8, header) catch "";
         return arena.print(
-            "{s}\n\n[earlier output omitted; use job output to read more]\n\n{s}",
+            "{s}\n\n[earlier output omitted; use job__output to read more]\n\n{s}",
             .{ header, preview.text },
         ) catch "";
     }
@@ -1562,7 +1588,7 @@ fn formatEvent(
     }
     const cut = content.cut(trimmed, max_event_result);
     return arena.print(
-        "{s}\n\n{s}\n\n[output truncated; use job output to read the rest]",
+        "{s}\n\n{s}\n\n[output truncated; use job__output to read the rest]",
         .{ header, trimmed[0..cut] },
     ) catch "";
 }
@@ -1701,7 +1727,17 @@ test "allowed, always, and never background modes control schema and execution" 
 
     // Schema check: allowed gets background; never and always do not.
     const defs = try reg.definitions(arena);
-    for ([_][]const u8{ "write", "edit", "job", "cd", "always_bg" }) |name| {
+    const without = [_][]const u8{
+        "write",
+        "edit",
+        "job__status",
+        "job__output",
+        "job__wait",
+        "job__stop",
+        "cd",
+        "always_bg",
+    };
+    for (without) |name| {
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, defs.get(name).?.parameters_json, .{});
         if (parsed.object.get("properties")) |props| {
             try testing.expect(!props.object.contains("background"));
@@ -1731,51 +1767,41 @@ test "allowed, always, and never background modes control schema and execution" 
     try testing.expect(!fg.is_error);
     try testing.expectEqualStrings("args={\"x\":\"ok\"}", fg.text);
 
-    // background = true returns immediately with a job number; job tool reads result.
+    // background = true returns immediately with a job number; job__wait reads the result.
     stub.gate.reset();
     defer stub.gate.set(testing.io);
     const started = reg.call(ctx, arena, "slow", "{\"x\":\"bg\",\"background\":true}");
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
 
-    // close on a running job is an error.
-    const bad_close = reg.call(ctx, arena, "job", "{\"action\":\"close\",\"id\":1}");
-    try testing.expect(bad_close.is_error);
-    try testing.expect(std.mem.find(u8, bad_close.text, "still running") != null);
-
     // Another agent cannot see or manage job 1.
     var other_ctx = ctx;
     other_ctx.metadata.agent_id = "agent-b";
-    try testing.expect(reg.call(other_ctx, arena, "job", "{\"action\":\"output\",\"id\":1}").is_error);
-    try testing.expect(reg.call(other_ctx, arena, "job", "{\"action\":\"status\",\"id\":1}").is_error);
-    try testing.expect(reg.call(other_ctx, arena, "job", "{\"action\":\"stop\",\"id\":1}").is_error);
-    try testing.expect(reg.call(other_ctx, arena, "job", "{\"action\":\"close\",\"id\":1}").is_error);
+    try testing.expect(reg.call(other_ctx, arena, "job__output", "{\"id\":1}").is_error);
+    try testing.expect(reg.call(other_ctx, arena, "job__status", "{\"id\":1}").is_error);
+    try testing.expect(reg.call(other_ctx, arena, "job__stop", "{\"id\":1}").is_error);
     try testing.expectEqualStrings(
         "no background jobs",
-        reg.call(other_ctx, arena, "job", "{\"action\":\"status\"}").text,
+        reg.call(other_ctx, arena, "job__status", "{}").text,
     );
 
     // Release job 1 and wait for it to finish.
     stub.gate.set(testing.io);
-    const waited = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    const waited = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expect(std.mem.find(u8, waited.text, "streamed") != null);
     try testing.expect(std.mem.find(u8, waited.text, "args={\"x\":\"bg\"}") != null);
     try testing.expect(std.mem.find(u8, waited.text, "completed") != null);
 
-    // status lists the job; close removes it.
-    const listed = reg.call(ctx, arena, "job", "{\"action\":\"status\"}");
+    const listed = reg.call(ctx, arena, "job__status", "{}");
     try testing.expect(!listed.is_error);
     try testing.expect(std.mem.find(u8, listed.text, "job 1") != null);
-    const closed = reg.call(ctx, arena, "job", "{\"action\":\"close\",\"id\":1}");
-    try testing.expect(!closed.is_error);
-    try testing.expect(reg.call(ctx, arena, "job", "{\"action\":\"status\",\"id\":1}").is_error);
 
     // background = .always starts a job without needing background = true.
     const auto_bg = reg.call(ctx, arena, "always_bg", "{}");
     try testing.expect(!auto_bg.is_error);
     try testing.expect(std.mem.find(u8, auto_bg.text, "job 2") != null);
-    const auto_wait = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}");
+    const auto_wait = reg.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
     try testing.expect(!auto_wait.is_error);
     try testing.expect(std.mem.find(u8, auto_wait.text, "args={}") != null);
 }
@@ -1852,66 +1878,45 @@ test "tools that define their own background parameter keep it untouched" {
     try testing.expectEqualStrings("args={\"background\":true}", cutout_res.text);
     try testing.expectEqualStrings(
         "no background jobs",
-        reg.call(ctx, arena, "job", "{\"action\":\"status\"}").text,
+        reg.call(ctx, arena, "job__status", "{}").text,
     );
 
     // .always tool with its own background parameter still runs as a job and keeps its argument.
     const always_res = reg.call(ctx, arena, "always_with_bg", "{\"background\":\"red\"}");
     try testing.expect(!always_res.is_error);
     try testing.expect(std.mem.find(u8, always_res.text, "job 1") != null);
-    const waited = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    const waited = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expect(std.mem.find(u8, waited.text, "args={\"background\":\"red\"}") != null);
 }
 
-test "per-agent job cap reaps oldest ended job and refuses when all are running" {
+test "a wait on a running job times out and job__stop ends it" {
     const testing = std.testing;
     const Registry = @import("../registry.zig").Registry;
-    const Gate = struct {
-        gate: Io.Event = .unset,
-
-        const Self = @This();
-
-        fn run(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+    const Hold = struct {
+        fn run(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             var wake: Io.Event = .unset;
             var on_abort: Latch.Listener = .{ .event = &wake };
             ctx.abort.listen(ctx.io, &on_abort);
             defer ctx.abort.unlisten(ctx.io, &on_abort);
-            if (self.gate.isSet()) return tools.plainResult(arena, "fast", false);
-            while (!self.gate.isSet() and !ctx.abort.isSet()) {
-                // ziglint-ignore: Z026
-                wake.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
-            }
-            return tools.plainResult(arena, if (ctx.abort.isSet()) "stopped" else "done", ctx.abort.isSet());
+            if (!ctx.abort.isSet()) wake.waitUncancelable(ctx.io);
+            return tools.plainResult(arena, "stopped", true);
         }
     };
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var fast_gate: Gate = .{};
-    fast_gate.gate.set(testing.io);
-    var slow_gate: Gate = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
-        .name = "fast",
-        .description = "Fast.",
+        .name = "hold",
+        .description = "Hold.",
         .parameters_json = "{}",
-        .ctx = &fast_gate,
-        .execute = Gate.run,
-    });
-    try builder.register(.{
-        .name = "slow",
-        .description = "Slow.",
-        .parameters_json = "{}",
-        .ctx = &slow_gate,
-        .execute = Gate.run,
+        .execute = Hold.run,
     });
     const reg = builder.registry();
 
     var jobs: Jobs = .init(testing.allocator, testing.io);
-    jobs.max_per_agent = 2;
     defer jobs.deinit();
     var abort: Latch = .{};
     const ctx: tools.Context = .{
@@ -1923,48 +1928,117 @@ test "per-agent job cap reaps oldest ended job and refuses when all are running"
         .metadata = .{ .agent_id = "s" },
     };
 
-    // Start two fast jobs and wait for both to end.
-    try testing.expect(!reg.call(ctx, arena, "fast", "{\"background\":true}").is_error);
-    try testing.expect(!reg.call(ctx, arena, "fast", "{\"background\":true}").is_error);
-    try testing.expect(!reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}").is_error);
-    try testing.expect(!reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}").is_error);
-
-    // A third job reaps job 1 (oldest ended) and keeps job 2.
-    const third = reg.call(ctx, arena, "slow", "{\"background\":true}");
-    try testing.expect(!third.is_error);
-    try testing.expect(std.mem.find(u8, third.text, "job 3") != null);
-    try testing.expect(reg.call(ctx, arena, "job", "{\"action\":\"status\",\"id\":1}").is_error);
-    try testing.expect(!reg.call(ctx, arena, "job", "{\"action\":\"status\",\"id\":2}").is_error);
-
-    // A fourth job reaps job 2; now jobs 3 and 4 are both running.
-    const fourth = reg.call(ctx, arena, "slow", "{\"background\":true}");
-    try testing.expect(!fourth.is_error);
-    try testing.expect(std.mem.find(u8, fourth.text, "job 4") != null);
-
-    // A fifth job is refused while both slots are running.
-    const fifth = reg.call(ctx, arena, "slow", "{\"background\":true}");
-    try testing.expect(fifth.is_error);
-    try testing.expect(std.mem.find(u8, fifth.text, "too many background jobs") != null);
-
-    // wait times out cleanly while job 3 is still running.
-    const timed = (try jobs.wait(arena, "s", 3, 20, &abort)).?;
+    try testing.expect(!reg.call(ctx, arena, "hold", "{\"background\":true}").is_error);
+    const timed = (try jobs.wait(arena, "s", 1, 20, &abort)).?;
     try testing.expect(timed.timed_out);
     try testing.expect(timed.report.status == null);
 
-    // stop cancels running generic jobs through ctx.abort.
-    try testing.expect(!reg.call(ctx, arena, "job", "{\"action\":\"stop\",\"id\":3}").is_error);
-    const stopped = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":3,\"timeout\":5}");
+    try testing.expect(!reg.call(ctx, arena, "job__stop", "{\"id\":1}").is_error);
+    const stopped = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!stopped.is_error);
     try testing.expect(std.mem.find(u8, stopped.text, "was stopped") != null);
+    try testing.expectEqualStrings("job 1 is not running", reg.call(ctx, arena, "job__stop", "{\"id\":1}").text);
+}
 
-    // With max_per_agent = null (unlimited), additional jobs start without reaping earlier entries.
-    jobs.max_per_agent = null;
-    const unlimited = reg.call(ctx, arena, "fast", "{\"background\":true}");
-    try testing.expect(!unlimited.is_error);
-    try testing.expect(std.mem.find(u8, unlimited.text, "job 5") != null);
-    try testing.expect(!reg.call(ctx, arena, "job", "{\"action\":\"status\",\"id\":3}").is_error);
+test "an agent keeps at most max_ended_jobs ended jobs and removes read ones first" {
+    const testing = std.testing;
+    const Spec = struct {
+        text: []const u8 = "",
+        release: ?*Io.Event = null,
 
-    slow_gate.gate.set(testing.io);
+        const Self = @This();
+
+        fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (self.release) |release| release.waitUncancelable(handle.io());
+            return .{ .status = .completed, .text = self.text };
+        }
+
+        fn deinit(_: Allocator, _: Io, _: *anyopaque) void {}
+    };
+    const Seen = struct {
+        mutex: Io.Mutex = .init,
+        changed: Io.Condition = .init,
+        ended: u32 = 0,
+        removed: std.ArrayList(u32) = .empty,
+
+        const Self = @This();
+
+        fn send(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.ended += 1;
+            self.changed.broadcast(testing.io);
+        }
+
+        fn remove(raw: *anyopaque, id: u32) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.removed.append(testing.allocator, id) catch @panic("OOM");
+            self.changed.broadcast(testing.io);
+        }
+
+        fn waitFor(self: *Self, ended: u32, removed: usize) void {
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            while (self.ended < ended or self.removed.items.len < removed) {
+                self.changed.waitUncancelable(testing.io, &self.mutex);
+            }
+        }
+    };
+
+    var seen: Seen = .{};
+    defer seen.removed.deinit(testing.allocator);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    jobs.listen(.{ .ctx = &seen, .send = Seen.send, .on_remove = Seen.remove });
+    var release: Io.Event = .unset;
+    defer release.set(testing.io);
+
+    const long_text: [max_event_result + 1]u8 = @splat('x');
+    var long: Spec = .{ .text = &long_text };
+    var short: Spec = .{ .text = "ok" };
+    var blocked: Spec = .{ .release = &release };
+    const Start = struct {
+        fn task(spec: *Spec) Jobs.Task {
+            return .{
+                .tool = "t",
+                .label = "t",
+                .started = Io.Clock.awake.now(testing.io),
+                .state = spec,
+                .run = Spec.run,
+                .deinit = Spec.deinit,
+            };
+        }
+    };
+
+    for (1..max_ended_jobs + 1) |id| {
+        const spec = if (id == 2) &short else &long;
+        try testing.expectEqual(id, try jobs.startTask("a", Start.task(spec)));
+        seen.waitFor(@intCast(id), 0);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    _ = (try jobs.read(arena_state.allocator(), "a", 5)).?;
+
+    _ = try jobs.startTask("a", Start.task(&long));
+    seen.waitFor(max_ended_jobs + 1, 1);
+    _ = try jobs.startTask("a", Start.task(&long));
+    seen.waitFor(max_ended_jobs + 2, 2);
+    _ = try jobs.startTask("a", Start.task(&long));
+    seen.waitFor(max_ended_jobs + 3, 3);
+    try testing.expectEqualSlices(u32, &.{ 2, 5, 1 }, seen.removed.items);
+
+    var last: u32 = 0;
+    for (0..100) |_| last = try jobs.startTask("a", Start.task(&blocked));
+    try testing.expectEqual(100, jobs.runningFor("a"));
+    _ = try jobs.startTask("a", Start.task(&long));
+    seen.waitFor(max_ended_jobs + 4, 4);
+    try testing.expectEqual(3, seen.removed.items[3]);
+    try testing.expectEqual(100, jobs.runningFor("a"));
+    try testing.expect((try jobs.statusOf(arena_state.allocator(), "a", last)) != null);
 }
 
 test "Jobs.Handle.handoff transfers a running call to a replacement task without a second job" {
@@ -2140,24 +2214,29 @@ test "job output and wait forward the underlying tool's rich MIME body" {
         try testing.io.sleep(.fromMilliseconds(10), .awake);
     }
 
-    const out = reg.call(ctx, arena, "job", "{\"action\":\"output\",\"id\":1}");
+    const out = reg.call(ctx, arena, "job__output", "{\"id\":1}");
     try testing.expect(!out.is_error);
     try testing.expectEqual(@as(usize, 1), out.body.len);
     try testing.expectEqualStrings("**bold** reply", out.body[0].bundle.markdown().?);
 
     // Journal replay via details_json preserves the rich body too.
-    const parsed = try std.json.parseFromSliceLeaky(Data, arena, out.details_json, .{ .ignore_unknown_fields = true });
-    const replayed = try renderResult(arena, out.text, parsed);
+    const parsed = try std.json.parseFromSliceLeaky(
+        output_tool.Data,
+        arena,
+        out.details_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    const replayed = try output_tool.renderResult(arena, out.text, parsed);
     try testing.expectEqual(@as(usize, 1), replayed.body.len);
     try testing.expectEqualStrings("**bold** reply", replayed.body[0].bundle.markdown().?);
 
     // A second output read after the result was already consumed does not repeat the body.
-    const again = reg.call(ctx, arena, "job", "{\"action\":\"output\",\"id\":1}");
+    const again = reg.call(ctx, arena, "job__output", "{\"id\":1}");
     try testing.expect(!again.is_error);
     try testing.expect(again.body.len == 0 or again.body[0].bundle.markdown() == null);
 
     // action=wait on job 2 also preserves its diff MIME body.
-    const waited = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}");
+    const waited = reg.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expectEqual(@as(usize, 1), waited.body.len);
     try testing.expectEqualStrings("-old\n+new\n", waited.body[0].bundle.diff().?);

@@ -298,21 +298,11 @@ pub const Registry = struct {
         args_json: []const u8,
     ) tools.Result {
         const jobs = ctx.jobs orelse return tools.fail(arena, "background jobs are not available here", .{});
-        const id = jobs.startCall(ctx, tool, args_json) catch |err| switch (err) {
-            error.JobsDisabled => return tools.fail(
-                arena,
-                "background jobs are disabled (jig.limits.jobs is 0)",
-                .{},
-            ),
-            error.JobsFull => return tools.fail(
-                arena,
-                "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
-                .{jobs.max_per_agent orelse 0},
-            ),
-            else => return tools.fail(arena, "cannot start background job: {s}", .{@errorName(err)}),
+        const id = jobs.startCall(ctx, tool, args_json) catch |err| {
+            return tools.fail(arena, "cannot start background job: {s}", .{@errorName(err)});
         };
         const text = arena.print(
-            "[started job {d} ({s}) in the background; check or stop it with the job tool]",
+            "[started job {d} ({s}) in the background; check or stop it with the job__* tools]",
             .{ id, tool.name },
         ) catch return tools.fail(arena, "out of memory", .{});
         const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";

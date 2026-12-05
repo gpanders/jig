@@ -588,7 +588,6 @@ pub const Core = struct {
         const active_jobs: *Jobs = if (options.jobs) |given| given else blk: {
             const made_jobs = try gpa.create(Jobs);
             made_jobs.* = .init(gpa, io);
-            made_jobs.max_per_agent = options.limits.jobs;
             owned_jobs = made_jobs;
             break :blk made_jobs;
         };
@@ -2766,27 +2765,12 @@ pub const Core = struct {
             .state = waiter,
             .run = AgentWaiter.runJob,
             .deinit = AgentWaiter.deinitJob,
-        }) catch |err| {
+        }) catch {
             if (self.gpa.dupe(u8, agent_id)) |copy| {
                 self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
             } else |_| {}
             waiter.release();
-            return switch (err) {
-                error.JobsDisabled => tools.plainResult(
-                    arena,
-                    "background jobs are disabled (jig.limits.jobs is 0)",
-                    true,
-                ),
-                error.JobsFull => tools.plainResult(
-                    arena,
-                    arena.print(
-                        "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
-                        .{jobs.max_per_agent orelse 0},
-                    ) catch "too many background jobs",
-                    true,
-                ),
-                else => tools.plainResult(arena, "cannot start background job for child agent", true),
-            };
+            return tools.plainResult(arena, "cannot start background job for child agent", true);
         };
         waiter.job_id.store(job_id, .release);
         const msg = if (kind == .follow_up)
@@ -10232,7 +10216,7 @@ test "an agent call returns at once and the child agent's reply wakes its parent
 
     const started = harness.script.answered(1).?.messages;
     try testing.expectEqualStrings(
-        "[started job 1 (agent) in the background; check or stop it with the job tool]",
+        "[started job 1 (agent) in the background; check or stop it with the job__* tools]",
         started[started.len - 1].tool_result.text,
     );
     const woken = harness.script.answered(3).?.messages;
@@ -10697,7 +10681,7 @@ test "a new child agent skips ids whose files exist" {
 
     const started = harness.script.answered(1).?.messages;
     try testing.expectEqualStrings(
-        "[started job 1 (agent) in the background; check or stop it with the job tool]",
+        "[started job 1 (agent) in the background; check or stop it with the job__* tools]",
         started[started.len - 1].tool_result.text,
     );
     const woken = harness.script.answered(3).?.messages;
@@ -11107,7 +11091,7 @@ test "any allowed tool called with background=true wakes its agent with its resu
     try testing.expect(std.mem.find(u8, last.event.text, "finished remote call") != null);
 }
 
-test "child agent follow-up reloads journal history, restores cwd, and survives job cap reaping" {
+test "child agent follow-up reloads journal history and restores cwd" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11133,7 +11117,6 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     };
     var places_ctx: u8 = 0;
     var jobs: Jobs = .init(testing.allocator, testing.io);
-    jobs.max_per_agent = 1;
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -11145,7 +11128,6 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     options.session_dir = sessions_dir;
     options.environ = testing.environ;
     options.jobs = &jobs;
-    options.limits.jobs = 1;
 
     const cd_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "sub" }, .{});
     const bg_bash = try std.json.Stringify.valueAlloc(
@@ -11174,7 +11156,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
         },
         // 3: child agent 1 finishes first turn
         .{ .text = &.{"in sub now"}, .gate = &allow_child1_end, .prompt = "move to sub" },
-        // 4: root woken by child agent 1; starts bash job 2 (reaping ended job 1 because max_per_agent = 1)
+        // 4: root woken by child agent 1; starts bash job 2
         .{
             .calls = &.{toolCall("b1", "bash", bg_bash)},
             .finish = .tool_calls,
@@ -11182,12 +11164,9 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
         },
         // 5: root waits for bash job 2
         .{ .text = &.{"started bash"}, .prompt = "start" },
-        // 6: root woken by bash job 2; confirms job 1 was reaped, then sends follow-up to agent 1
+        // 6: root woken by bash job 2; sends follow-up to agent 1
         .{
-            .calls = &.{
-                toolCall("j1", "job", "{\"action\":\"status\",\"id\":1}"),
-                toolCall("f1", "message", "{\"to\":\"1\",\"text\":\"follow up\"}"),
-            },
+            .calls = &.{toolCall("f1", "message", "{\"to\":\"1\",\"text\":\"follow up\"}")},
             .finish = .tool_calls,
             .prompt = "start",
         },
@@ -11203,7 +11182,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
         .{ .text = &.{"still in sub"}, .gate = &allow_followup_end, .prompt = "move to sub" },
         // 10: root woken by follow-up reply, reads job 3 output
         .{
-            .calls = &.{toolCall("j2", "job", "{\"action\":\"output\",\"id\":3}")},
+            .calls = &.{toolCall("j2", "job__output", "{\"id\":3}")},
             .finish = .tool_calls,
             .prompt = "start",
         },
@@ -11230,9 +11209,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     try harness.script.waitForCount(12);
     try harness.log.waitForRunEnds(4);
 
-    // Job 1 was reaped when bash job 2 ran, so status for job 1 returned an error before follow-up.
     const step7_msgs = harness.script.answered(7).?.messages;
-    try testing.expect(std.mem.find(u8, step7_msgs[step7_msgs.len - 2].tool_result.text, "there is no job 1") != null);
     try testing.expect(
         std.mem.find(u8, step7_msgs[step7_msgs.len - 1].tool_result.text, "sent follow-up to agent 1") != null,
     );
@@ -11296,7 +11273,7 @@ test "a message reaches a running child agent, a message to an unknown number fa
         },
         // 3: root stops job 1
         .{
-            .calls = &.{toolCall("s1", "job", "{\"action\":\"stop\",\"id\":1}")},
+            .calls = &.{toolCall("s1", "job__stop", "{\"id\":1}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11634,16 +11611,15 @@ test "job and agent ids use separate counters and agent ids advance past existin
     );
 }
 
-test "background jobs emit lifecycle messages, attach snapshots, replay tails, and reap notices" {
+test "background jobs emit lifecycle messages, attach snapshots, replay tails, and removal notices" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate gate2", .timeout = 10, .cwd = dir.root }).is_error);
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
     var jobs: Jobs = .init(testing.allocator, testing.io);
-    jobs.max_per_agent = 1;
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -11652,27 +11628,22 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     options.cwd = dir.root;
     options.environ = testing.environ;
     options.jobs = &jobs;
-    options.limits.jobs = 1;
 
     const first_bash = try std.json.Stringify.valueAlloc(
         arena,
         .{ .command = "echo hello-stream; read < gate", .cwd = dir.root, .background = true },
         .{},
     );
-    const second_bash = try std.json.Stringify.valueAlloc(
-        arena,
-        .{ .command = "echo second-job; read < gate2", .cwd = dir.root, .background = true },
-        .{},
-    );
 
+    var release_root: std.Io.Event = .unset;
+    defer release_root.set(testing.io);
     var second: EventLog = .{};
     defer second.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("b1", "bash", first_bash)}, .finish = .tool_calls },
         .{ .text = &.{"started first"} },
-        .{ .calls = &.{toolCall("b2", "bash", second_bash)}, .finish = .tool_calls },
-        .{ .text = &.{"started second"} },
+        .{ .text = &.{"woken"}, .gate = &release_root },
         .{ .text = &.{"all done"} },
     }, options);
     defer harness.deinit();
@@ -11708,19 +11679,35 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     }
     try testing.expect(saw_replay_output);
 
-    // Release gate so job 1 ends; root wakes and starts job 2, reaping job 1 (max_per_agent = 1).
     const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
     try gate.writeStreamingAll(testing.io, "\n");
     gate.close(testing.io);
+    try harness.script.waitForCount(3);
 
-    try harness.log.waitForRunEnds(2);
-    const gate2 = try dir.tmp.dir.openFile(testing.io, "gate2", .{ .mode = .write_only });
-    try gate2.writeStreamingAll(testing.io, "\n");
-    gate2.close(testing.io);
+    // More ended jobs than the table keeps remove job 1, whose end event the root read.
+    const Quick = struct {
+        fn run(_: Jobs.Handle, _: *anyopaque) Jobs.Outcome {
+            return .{ .status = .completed };
+        }
 
-    try harness.log.waitFor(.job_end, 2);
+        fn deinit(_: std.mem.Allocator, _: std.Io, _: *anyopaque) void {}
+    };
+    var state: u8 = 0;
+    for (0..tools.job.max_ended_jobs) |_| {
+        _ = try jobs.startTask("s", .{
+            .tool = "quick",
+            .label = "quick",
+            .started = std.Io.Clock.awake.now(testing.io),
+            .state = &state,
+            .run = Quick.run,
+            .deinit = Quick.deinit,
+        });
+    }
+    try harness.log.waitFor(.job_end, tools.job.max_ended_jobs + 1);
     try harness.log.waitFor(.job_remove, 1);
-    try harness.script.waitForCount(5);
+    release_root.set(testing.io);
+    try harness.script.waitForCount(4);
+    try harness.log.waitForRunEnds(2);
 
     var saw_end1 = false;
     var saw_remove1 = false;
@@ -12026,7 +12013,7 @@ test "a child agent past jig.limits.agents does not run" {
             .finish = .tool_calls,
         },
         .{
-            .calls = &.{toolCall("w", "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}")},
+            .calls = &.{toolCall("w", "job__wait", "{\"id\":1,\"timeout\":5}")},
             .finish = .tool_calls,
         },
         .{ .text = &.{"done"} },

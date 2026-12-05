@@ -2686,15 +2686,18 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
         "jig.tools.write",
         "jig.tools.edit",
         "jig.tools.bash",
-        "jig.tools.job",
+        "jig.tools.job__status",
+        "jig.tools.job__output",
+        "jig.tools.job__wait",
+        "jig.tools.job__stop",
     }) |name| {
         try testing.expect(std.mem.find(u8, desc, name) != null);
     }
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    // Keep prompt cost small (< 550 tokens ~= 2200 bytes for the default tool set).
-    try testing.expect(desc.len < 2200);
+    // Keep prompt cost small (< 650 tokens ~= 2600 bytes for the default tool set).
+    try testing.expect(desc.len < 2600);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -2984,7 +2987,7 @@ test "lua tool runs .always background tools synchronously by default and detach
         \\local text, err, details = jig.tools.always_bg({ msg = "later", background = true })
         \\assert(err == nil, tostring(err))
         \\assert(details and details.job == 1, "expected job id")
-        \\local waited, werr = jig.tools.job({ action = "wait", id = details.job })
+        \\local waited, werr = jig.tools.job__wait({ id = details.job })
         \\assert(werr == nil, tostring(werr))
         \\return waited
         ,
@@ -3047,12 +3050,12 @@ test "lua tool streams print and io.write live and avoids duplicating output in 
     try testing.expect(!started.is_error);
 
     gate.entered.waitUncancelable(testing.io);
-    const mid = registry.call(ctx, dir.arena(), "job", "{\"action\":\"output\",\"id\":1}");
+    const mid = registry.call(ctx, dir.arena(), "job__output", "{\"id\":1}");
     try testing.expect(!mid.is_error);
     try testing.expect(std.mem.find(u8, mid.text, "step\t1\n") != null);
 
     gate.release.set(testing.io);
-    const done = registry.call(ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    const done = registry.call(ctx, dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!done.is_error);
     try testing.expect(std.mem.find(u8, done.text, "step 2\nfinal") != null);
     try testing.expect(std.mem.find(u8, done.text, "step\t1") == null);
@@ -3070,7 +3073,7 @@ test "lua tool streams print and io.write live and avoids duplicating output in 
     }, .{});
     const err_started = registry.call(ctx, dir.arena(), "lua", err_args);
     try testing.expect(!err_started.is_error);
-    const err_done = registry.call(ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}");
+    const err_done = registry.call(ctx, dir.arena(), "job__wait", "{\"id\":2,\"timeout\":5}");
     try testing.expect(!err_done.is_error);
     try testing.expect(std.mem.find(u8, err_done.text, "failed") != null);
     const err_inspected = (try jobs.inspect(dir.arena(), "", 2)).?;
@@ -3090,7 +3093,7 @@ test "lua tool streams print and io.write live and avoids duplicating output in 
     }, .{});
     const big_started = registry.call(small_ctx, dir.arena(), "lua", after_big_print);
     try testing.expect(!big_started.is_error);
-    _ = registry.call(small_ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":3,\"timeout\":5}");
+    _ = registry.call(small_ctx, dir.arena(), "job__wait", "{\"id\":3,\"timeout\":5}");
     const big_inspected = (try jobs.inspect(dir.arena(), "", 3)).?;
     try testing.expect(std.mem.endsWith(u8, big_inspected.output, "\nsummary-ok"));
 
@@ -3100,7 +3103,7 @@ test "lua tool streams print and io.write live and avoids duplicating output in 
     }, .{});
     const ret_started = registry.call(small_ctx, dir.arena(), "lua", big_ret_args);
     try testing.expect(!ret_started.is_error);
-    _ = registry.call(small_ctx, dir.arena(), "job", "{\"action\":\"wait\",\"id\":4,\"timeout\":5}");
+    _ = registry.call(small_ctx, dir.arena(), "job__wait", "{\"id\":4,\"timeout\":5}");
     const ret_inspected = (try jobs.inspect(dir.arena(), "", 4)).?;
     try testing.expect(std.mem.find(u8, ret_inspected.output, "[output truncated: output limit reached]") != null);
 }

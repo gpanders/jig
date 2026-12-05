@@ -85,7 +85,7 @@ const background_intro_base: []const []const u8 = &.{
 };
 const background_intro_with_job: []const []const u8 = background_intro_base ++ .{
     "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. Do not poll " ++
-        "`job` in a loop.",
+        "`job__status` in a loop.",
 };
 const background_intro_without_job: []const []const u8 = background_intro_base ++ .{
     "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes.",
@@ -128,7 +128,7 @@ pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set
     }
     const intro: []const []const u8 = if (!has_background)
         &.{}
-    else if (offered.contains("job"))
+    else if (offered.contains("job__status"))
         background_intro_with_job
     else
         background_intro_without_job;
@@ -424,7 +424,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     }
 }
 
-test "the built-in tools have their guidelines, one bullet each" {
+test "the built-in tools have their guidelines and namespace descriptions" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -439,6 +439,7 @@ test "the built-in tools have their guidelines, one bullet each" {
                 .parameters_json = tool.parameters_json,
                 .prompt = tool.prompt,
                 .background = tool.background,
+                .namespace_description = tool.namespace_description,
             },
         );
     }
@@ -451,7 +452,7 @@ test "the built-in tools have their guidelines, one bullet each" {
             "timeout.\n" ++
             "- Skip `background=true` for quick calls or when the next step needs the result immediately.\n" ++
             "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. " ++
-            "Do not poll `job` in a loop.\n\n" ++
+            "Do not poll `job__status` in a loop.\n\n" ++
             "## bash\n\n" ++
             "- Use bash for commands. Commands run in cwd (default: session working directory).\n" ++
             "- Bash commands are killed when their timeout expires (default: 120 seconds). Background commands " ++
@@ -473,12 +474,11 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\
         \\## job
         \\
-        \\- Use job to check status, read output, wait on, stop, or close background jobs.
-        \\
-        \\## lua
-        \\
     ++
-        "\n- Use lua to combine or filter tool calls, run fan-out/fan-in batches with `jig.parallel`, or run " ++
+        "\nBackground jobs that this agent started. A tool call with background=true runs as a job and returns " ++
+        "its number. An event arrives when a job ends.\n\n" ++
+        "## lua\n\n" ++
+        "- Use lua to combine or filter tool calls, run fan-out/fan-in batches with `jig.parallel`, or run " ++
         "multi-step workflows in one call.\n" ++
         "- Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
         "extra turns or context bloat.\n" ++
@@ -519,14 +519,14 @@ test "withTools gates background guidance on offered tools and job availability"
     });
     const rendered_no_job = try render(arena, try withTools(arena, &.{}, bg_no_job));
     try testing.expect(std.mem.find(u8, rendered_no_job, "background=true") != null);
-    try testing.expect(std.mem.find(u8, rendered_no_job, "Do not poll `job` in a loop.") == null);
+    try testing.expect(std.mem.find(u8, rendered_no_job, "Do not poll `job__status` in a loop.") == null);
 
-    try bg_no_job.put(arena, "job", .{ .description = "", .parameters_json = "{}" });
+    try bg_no_job.put(arena, "job__status", .{ .description = "", .parameters_json = "{}" });
     const rendered_with_job = try render(arena, try withTools(arena, &.{}, bg_no_job));
-    try testing.expect(std.mem.find(u8, rendered_with_job, "Do not poll `job` in a loop.") != null);
+    try testing.expect(std.mem.find(u8, rendered_with_job, "Do not poll `job__status` in a loop.") != null);
 }
 
-test "base prompt names no tools while every built-in tool defines guidelines" {
+test "base prompt names no tools while every built-in tool defines guidelines or a namespace description" {
     var words = std.mem.tokenizeAny(u8, base, " \n\t.,;:!?()`'\"-*_/");
     while (words.next()) |word| {
         for (tools.builtin) |tool| {
@@ -536,6 +536,6 @@ test "base prompt names no tools while every built-in tool defines guidelines" {
     }
     for (tools.builtin) |tool| {
         errdefer std.debug.print("{s} has no guidelines\n", .{tool.name});
-        try testing.expect(tool.prompt.len > 0);
+        try testing.expect(tool.prompt.len > 0 or tool.namespace_description != null);
     }
 }

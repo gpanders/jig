@@ -14,8 +14,6 @@ pub const Limits = struct {
     agents: ?u32 = 8,
     /// How many levels of agents the root agent can have below it. Null means unlimited.
     depth: ?u32 = 2,
-    /// How many background jobs (running and ended) each agent may hold. Null means unlimited.
-    jobs: ?u32 = 16,
 };
 
 /// Agent definition: system prompt, allowed tools and model selection.

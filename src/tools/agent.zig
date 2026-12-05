@@ -133,8 +133,8 @@ const description =
     \\Start a child agent as a background job that does one task with a fresh
     \\context. It sees none of this conversation, only the prompt. The call
     \\returns at once with its job number. Its last reply comes as an event
-    \\when it ends, and the `job` tool can check, wait on, read, stop, or
-    \\close it. Child agents run at the same time.
+    \\when it ends, and the `job__*` tools can check, wait on, read, or stop
+    \\it. Child agents run at the same time.
 ;
 
 const guidelines: []const []const u8 = &.{
@@ -144,8 +144,8 @@ const guidelines: []const []const u8 = &.{
     "Say in the prompt all that the child agent needs: the goal, the files and what to return.",
     "Do other work while child agents run, or end your reply to wait. Each reply comes as an event that names the " ++
         "child agent by number (e.g. agent 1). Use the `message` tool with that number to send it more work " ++
-        "after it ends. Use the job number returned by the agent call with the `job` tool. Do not do the work of " ++
-        "a child agent that still runs.",
+        "after it ends. Use the job number returned by the agent call with the `job__*` tools. Do not do the work " ++
+        "of a child agent that still runs.",
     "The section Agents lists the agents you can start.",
 };
 

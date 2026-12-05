@@ -1014,7 +1014,7 @@ fn runCommand(
         tail.file = null;
         handed = true;
         const status = try arena.print(
-            "[moved to the background as job {d} after {d:.2}s; read more with the job tool]",
+            "[moved to the background as job {d} after {d:.2}s; read more with job__output]",
             .{ id, seconds },
         );
         const held = tools.content.partialEnd(seen);
@@ -1951,7 +1951,7 @@ test "background bash returns job immediately and streams incremental output" {
         }
         sleepMs(10);
     }
-    const first = dir.call("job", .{ .action = "output", .id = 1 });
+    const first = dir.call("job__output", .{ .id = 1 });
     try testing.expect(!first.is_error);
     try testing.expectStringStartsWith(first.text, "one\ntwo\n");
     try testing.expect(std.mem.find(u8, first.text, "[job 1 ended with exit code 0") != null);
@@ -1960,9 +1960,9 @@ test "background bash returns job immediately and streams incremental output" {
         "{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}",
         first.details_json,
     );
-    const again = dir.call("job", .{ .action = "output", .id = 1 });
+    const again = dir.call("job__output", .{ .id = 1 });
     try testing.expectStringStartsWith(again.text, "[job 1 ended with exit code 0");
-    const shown = (try dir.registry.renderCall(dir.arena(), .{}, "job", "{\"action\":\"output\",\"id\":1}")).?;
+    const shown = (try dir.registry.renderCall(dir.arena(), .{}, "job__output", "{\"id\":1}")).?;
     try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), shown.summary));
 }
 
@@ -2058,7 +2058,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     // A job counts as running until its end report is delivered.
     jobs.listen(null);
     try testing.expectEqual(0, jobs.running());
-    const result = dir.call("job", .{ .action = "output", .id = id });
+    const result = dir.call("job__output", .{ .id = id });
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n"));
     try testing.expect(std.mem.find(u8, result.text, "output may be incomplete") != null);
 }
@@ -2071,19 +2071,19 @@ test "job stop terminates job and marks output as stopped" {
     dir.jobs = &jobs;
 
     _ = dir.call("bash", .{ .command = "sleep 30", .cwd = dir.root, .background = true });
-    const stopped = dir.call("job", .{ .action = "stop", .id = 1 });
+    const stopped = dir.call("job__stop", .{ .id = 1 });
     try testing.expect(!stopped.is_error);
     try testing.expectEqualStrings("stopped job 1", stopped.text);
     try testing.expectEqualStrings("{\"killed\":\"stopped\",\"job\":1,\"running\":false}", stopped.details_json);
     // The job ends once its command is gone, which a busy machine can take a while for.
-    var out = dir.call("job", .{ .action = "output", .id = 1 });
+    var out = dir.call("job__output", .{ .id = 1 });
     for (0..1000) |_| {
         if (std.mem.find(u8, out.text, "[job 1 was stopped after") != null) break;
         sleepMs(10);
-        out = dir.call("job", .{ .action = "output", .id = 1 });
+        out = dir.call("job__output", .{ .id = 1 });
     }
     try testing.expect(std.mem.find(u8, out.text, "[job 1 was stopped after") != null);
-    try testing.expectEqualStrings("job 1 is not running", dir.call("job", .{ .action = "stop", .id = 1 }).text);
+    try testing.expectEqualStrings("job 1 is not running", dir.call("job__stop", .{ .id = 1 }).text);
 }
 
 test "a bash call runs until its command or job ends" {
@@ -2110,7 +2110,7 @@ test "a bash call runs until its command or job ends" {
         sleepMs(10);
     }
     try testing.expectEqual(1, calls.running(testing.io));
-    _ = dir.call("job", .{ .action = "stop", .id = 1 });
+    _ = dir.call("job__stop", .{ .id = 1 });
     for (0..1000) |_| {
         if (calls.running(testing.io) == 0) break;
         sleepMs(10);
@@ -2143,7 +2143,7 @@ test "the background action moves a running command into a job, with the output 
         }
         sleepMs(10);
     }
-    const out = dir.call("job", .{ .action = "output", .id = 1 });
+    const out = dir.call("job__output", .{ .id = 1 });
     try testing.expect(std.mem.startsWith(u8, out.text, "\u{20AC}b\n[job 1 ended with exit code 0"));
 }
 
@@ -2188,7 +2188,7 @@ test "a command in the background keeps all of its long output in a file" {
         sleepMs(10);
     }
     try testing.expectEqualStrings(try seqText(arena, 40000), try dir.read("session/output/call_1.txt"));
-    const out = dir.call("job", .{ .action = "output", .id = 1 });
+    const out = dir.call("job__output", .{ .id = 1 });
     try testing.expect(std.mem.find(u8, out.text, "; all output is in ") != null);
 
     // A command that starts in the background has a file once its output is long,
@@ -2202,10 +2202,10 @@ test "a command in the background keeps all of its long output in a file" {
     }
     const expected_path_2 = try std.Io.Dir.path.join(arena, &.{ dir.spill.?.path, "call_2.txt" });
     const expected_note_2 = try arena.print("first 1000 bytes: {s}", .{expected_path_2});
-    const capped = dir.call("job", .{ .action = "output", .id = 2 });
+    const capped = dir.call("job__output", .{ .id = 2 });
     const capped_shown = capped.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, capped_shown, expected_note_2) != null);
-    const tail_read = dir.call("job", .{ .action = "output", .id = 2 });
+    const tail_read = dir.call("job__output", .{ .id = 2 });
     const tail_shown = tail_read.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, tail_shown, expected_note_2) != null);
     try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_2.txt")).len);
@@ -2253,7 +2253,7 @@ test "background bash handoff spills output after CallState.arena is freed" {
     }
     const expected_path = try std.Io.Dir.path.join(dir.arena(), &.{ spill_path, "call_handoff.txt" });
     const expected_note = try dir.arena().print("first 1000 bytes: {s}", .{expected_path});
-    const out = dir.call("job", .{ .action = "output", .id = job_id });
+    const out = dir.call("job__output", .{ .id = job_id });
     const shown = out.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, shown, expected_note) != null);
     try testing.expectEqual(@as(usize, 1000), (try dir.read("session/output/call_handoff.txt")).len);
@@ -2328,19 +2328,18 @@ test "bash requires only command and defaults to working directory" {
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
 }
 
-test "bash and job validate arguments and require a Jobs instance" {
+test "bash and job__output validate arguments and require a Jobs instance" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "bash", "{\"cwd\":\".\",\"timeout\":5}", "invalid arguments for bash: missing command" },
-        .{ "job", "{\"action\":\"output\"}", "invalid arguments for job: missing id" },
-        .{ "job", "{\"id\":1}", "invalid arguments for job: missing action" },
+        .{ "job__output", "{}", "invalid arguments for job__output: missing id" },
         .{
             "bash",
             "{\"command\":\"true\",\"cwd\":\".\",\"background\":true}",
             "background jobs are not available here",
         },
-        .{ "job", "{\"action\":\"output\",\"id\":1}", "background jobs are not available here" },
+        .{ "job__output", "{\"id\":1}", "background jobs are not available here" },
     };
     for (cases) |case| {
         const result = dir.callJson(case[0], case[1]);
@@ -2352,7 +2351,7 @@ test "bash and job validate arguments and require a Jobs instance" {
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     dir.jobs = &jobs;
-    try testing.expectEqualStrings("there is no job 9", dir.call("job", .{ .action = "output", .id = 9 }).text);
+    try testing.expectEqualStrings("there is no job 9", dir.call("job__output", .{ .id = 9 }).text);
 }
 
 test "Jobs.deinit kills running jobs and reports each completion once" {
@@ -2493,7 +2492,7 @@ test "background bash end events include short output inline and truncate long o
         }
         if (std.mem.find(u8, line, "job 2 (") != null) {
             saw_long = true;
-            const marker = "\n\n[earlier output omitted; use job output to read more]\n\n";
+            const marker = "\n\n[earlier output omitted; use job__output to read more]\n\n";
             const pos = std.mem.find(u8, line, marker) orelse return error.TestUnexpectedResult;
             const body = line[pos + marker.len ..];
             try testing.expect(std.mem.startsWith(u8, body, "line-"));
@@ -2505,8 +2504,8 @@ test "background bash end events include short output inline and truncate long o
     try testing.expect(saw_short);
     try testing.expect(saw_long);
 
-    // Full output of job 2 is still readable via `job output`.
-    const full = dir.call("job", .{ .action = "output", .id = 2 });
+    // Full output of job 2 is still readable via `job__output`.
+    const full = dir.call("job__output", .{ .id = 2 });
     try testing.expect(!full.is_error);
     try testing.expect(std.mem.find(u8, full.text, "line-001-zzzzzzzzzzzz") != null);
     try testing.expect(std.mem.find(u8, full.text, "line-200-zzzzzzzzzzzz") != null);

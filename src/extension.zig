@@ -1032,7 +1032,7 @@ pub const Host = struct {
                     else
                         readServers(state, self.arena, index),
                     agents.Limits => field.* = switch (kind) {
-                        c.LUA_TNIL => .{ .agents = null, .depth = null, .jobs = null },
+                        c.LUA_TNIL => .{ .agents = null, .depth = null },
                         c.LUA_TTABLE => readLimits(state, self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
                     },
@@ -1051,10 +1051,9 @@ pub const Host = struct {
         const Raw = struct {
             agents: ?u32 = null,
             depth: ?u32 = null,
-            jobs: ?u32 = null,
         };
         const raw = readAt(state, Raw, arena, index, who);
-        return .{ .agents = raw.agents, .depth = raw.depth, .jobs = raw.jobs };
+        return .{ .agents = raw.agents, .depth = raw.depth };
     }
 
     /// Parses the sandbox table at stack `index` (base rules plus per-command rules).
@@ -8809,13 +8808,12 @@ test "jig.limits reads its default and a new limit" {
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.limits.agents == 8 and jig.limits.depth == 2 and jig.limits.jobs == 16)
+        \\assert(jig.limits.agents == 8 and jig.limits.depth == 2 and jig.limits.jobs == nil)
         \\jig.limits.agents = 2
         \\jig.limits.depth = 3
-        \\jig.limits.jobs = 4
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .agents = 2, .depth = 3, .jobs = 4 }, read.limits);
+    try testing.expectEqual(agents.Limits{ .agents = 2, .depth = 3 }, read.limits);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
@@ -8825,19 +8823,19 @@ test "jig.limits treats nil fields and table replacement omissions as unlimited"
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\jig.limits.jobs = nil
+        \\jig.limits.agents = nil
         \\jig.limits.depth = 0
     );
     const partial = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .agents = 8, .depth = 0, .jobs = null }, partial.limits);
+    try testing.expectEqual(agents.Limits{ .agents = null, .depth = 0 }, partial.limits);
 
     try t.loadClean("jig.limits = { agents = 4 }");
     const replaced = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .agents = 4, .depth = null, .jobs = null }, replaced.limits);
+    try testing.expectEqual(agents.Limits{ .agents = 4, .depth = null }, replaced.limits);
 
     try t.loadClean("jig.limits = nil");
     const cleared = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .agents = null, .depth = null, .jobs = null }, cleared.limits);
+    try testing.expectEqual(agents.Limits{ .agents = null, .depth = null }, cleared.limits);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
@@ -9434,7 +9432,7 @@ test "Lua tools declare background mode, run in background as coroutines, and re
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
 
-    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expectStringStartsWith(waited.text, "read:1│ world");
 
@@ -9496,7 +9494,7 @@ test "Lua tool sees ctx.background and does not leak background to sub-tool call
 
     const started = made.call(ctx, t.dir.arena(), "outer_bg", "{\"background\":true}");
     try testing.expect(!started.is_error);
-    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expectStringStartsWith(waited.text, "bg:fg\n");
 }
@@ -9550,7 +9548,7 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (bash) in the background;"));
 
-    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expect(std.mem.find(u8, waited.text, "timed out") == null);
     try testing.expect(std.mem.find(u8, waited.text, "done") != null);
@@ -9630,7 +9628,7 @@ test "Lua wrapper replacing agent runs transparently through job handoff" {
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (agent) in the background;"));
 
-    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
     try testing.expectStringStartsWith(waited.text, "agent reply\n");
     const list = try jobs.list(t.dir.arena(), "agent-a");

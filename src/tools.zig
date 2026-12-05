@@ -529,8 +529,13 @@ pub const Tool = struct {
     }
 };
 
+const job_status = job.status_tool;
+const job_output = job.output_tool;
+const job_wait = job.wait_tool;
+const job_stop = job.stop_tool;
+
 /// The tool modules. Order sets the schema order.
-pub const modules = .{ read, write, edit, bash, job, cd, lua };
+pub const modules = .{ read, write, edit, bash, job_status, job_output, job_wait, job_stop, cd, lua };
 
 fn Builtin(comptime module: type) type {
     return struct {
@@ -538,7 +543,7 @@ fn Builtin(comptime module: type) type {
             .name = module.definition.name,
             .description = module.definition.description,
             .parameters_json = schema.schemaJson(module.definition.Args),
-            .prompt = module.definition.prompt,
+            .prompt = if (@hasField(@TypeOf(module.definition), "prompt")) module.definition.prompt else &.{},
             .prompt_for = if (@hasDecl(module, "promptFor")) module.promptFor else null,
             .actions = if (@hasField(@TypeOf(module.definition), "actions")) module.definition.actions else &.{},
             .annotations = if (@hasField(@TypeOf(module.definition), "annotations"))
@@ -553,6 +558,10 @@ fn Builtin(comptime module: type) type {
                 module.definition.visibility
             else
                 .both,
+            .namespace_description = if (@hasField(@TypeOf(module.definition), "namespace_description"))
+                module.definition.namespace_description
+            else
+                null,
             .execute = run,
             .render_call = show,
             .render_result = showResult,
@@ -1077,7 +1086,18 @@ test "the definitions name the tools in order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const set = try definitionsOf(arena_state.allocator(), &builtin);
-    const names = [_][]const u8{ "read", "write", "edit", "bash", "job", "cd", "lua" };
+    const names = [_][]const u8{
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "job__status",
+        "job__output",
+        "job__wait",
+        "job__stop",
+        "cd",
+        "lua",
+    };
     try testing.expectEqual(names.len, set.count());
     for (set.keys(), set.values(), names) |key, definition, name| {
         try testing.expectEqualStrings(name, key);
