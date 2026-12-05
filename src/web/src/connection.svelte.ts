@@ -165,6 +165,12 @@ export class Connection {
         }
       }
     }
+    if (message.method === "notice" && (message.params.agents.length > 0 || !message.agent)) {
+      const listed = message.params.agents;
+      const feeds = listed.length > 0 ? listed.map((id) => this.feed(id)) : [...this.feeds.values()];
+      for (const feed of new Set(feeds)) feed?.transcript.handle(message);
+      return;
+    }
     if (message.agent) {
       const feed = this.feed(message.agent);
       if (!feed || this.#handleFeed(feed, message)) return;

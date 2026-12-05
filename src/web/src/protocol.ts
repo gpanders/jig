@@ -23,7 +23,7 @@ export interface Available { name: string; label: string; description: string; s
 
 export type AvailableSource = "core" | "extension";
 
-export interface Notice { kind: NoticeKind; text: string }
+export interface Notice { kind: NoticeKind; text: string; agents: Array<string> }
 
 export type NoticeKind = "err" | "warning" | "info";
 

@@ -1727,16 +1727,7 @@ pub const Tui = struct {
                         self.dialogs.close(.model_picker, 0);
                         self.dialogs.close(.thinking_picker, 0);
                     } else update.deinit(self.gpa),
-                    .notice => |notice| {
-                        if (notice.kind == .err and feed.status.run != null and feed.failure == null) {
-                            feed.failure = try self.gpa.dupe(
-                                u8,
-                                notice.text[0 .. std.mem.findScalar(u8, notice.text, '\n') orelse notice.text.len],
-                            );
-                        }
-                        feed.transcript.apply(update);
-                        if (!feed.replaying) self.noteOutput(feed);
-                    },
+                    .notice => |notice| try self.showNotice(if (delivery.agent != null) feed else null, notice),
                     // The replay that follows fills the transcript again.
                     .resync => {
                         self.clearTranscript();
@@ -3204,6 +3195,32 @@ pub const Tui = struct {
             changed = changed or feed.transcript.generation != generation;
         }
         return changed;
+    }
+
+    /// Puts `notice` in the feeds of the agents that it lists. A notice that
+    /// lists none goes to the feed of `tagged`, or else to every feed.
+    fn showNotice(self: *Tui, tagged: ?*Feed, notice: protocol.Notice) !void {
+        defer self.gpa.free(notice.text);
+        defer {
+            for (notice.agents) |id| self.gpa.free(id);
+            self.gpa.free(notice.agents);
+        }
+        for (self.feeds.items) |feed| {
+            const wanted = if (notice.agents.len > 0)
+                for (notice.agents) |id| {
+                    if (std.mem.eql(u8, self.agentOf(feed), id)) break true;
+                } else false
+            else if (tagged) |only| feed == only else true;
+            if (!wanted) continue;
+            if (notice.kind == .err and feed.status.run != null and feed.failure == null) {
+                feed.failure = try self.gpa.dupe(
+                    u8,
+                    notice.text[0 .. std.mem.findScalar(u8, notice.text, '\n') orelse notice.text.len],
+                );
+            }
+            feed.transcript.apply(.{ .notice = .{ .kind = notice.kind, .text = try self.gpa.dupe(u8, notice.text) } });
+            if (!feed.replaying) self.noteOutput(feed);
+        }
     }
 
     /// Whether `pane` is in the tab that shows.
@@ -7265,6 +7282,31 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
     try testing.expect(harness.tui.ctx.redraw);
     const after = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try testing.expectEqual(@as(?i64, null), harness.tui.pane.feed.transcript.nextGroupRevealAt(after));
+}
+
+test "a notice shows in the feeds of the agents it lists, or in every feed" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane.feed;
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane.feed;
+    try tui.openPane("s/2", .vertical);
+    const other = tui.pane.feed;
+
+    const about = try testing.allocator.alloc([]const u8, 1);
+    about[0] = try dupe("s/1");
+    try harness.apply(.{ .notice = .{ .kind = .warning, .text = try dupe("careful"), .agents = about } });
+    try testing.expectEqual(0, root.transcript.items.items.len);
+    try testing.expectEqual(0, other.transcript.items.items.len);
+    try testing.expectEqualStrings("careful", child.transcript.items.items[0].notice.text);
+
+    try harness.apply(.{ .notice = .{ .kind = .info, .text = try dupe("hello") } });
+    for ([_]*Feed{ root, child, other }) |feed| {
+        const items = feed.transcript.items.items;
+        try testing.expectEqualStrings("hello", items[items.len - 1].notice.text);
+    }
 }
 
 test "panes on two agents number their images apart" {

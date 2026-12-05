@@ -49,6 +49,17 @@ test("two panes on two agents get their own transcripts", () => {
   assert.deepEqual(child.feed.queued, ["queued"]);
 });
 
+test("a notice shows in the panes of the agents it lists, or in every pane", () => {
+  const { connection, open, attach } = setup();
+  const main = open("s");
+  const child = open("s/1");
+  attach();
+  connection.handle({ method: "notice", params: { kind: "warning", text: "careful", agents: ["s/1"] } });
+  connection.handle({ method: "notice", params: { kind: "info", text: "hello", agents: [] } });
+  assert.deepEqual(texts(main), ["hello"]);
+  assert.deepEqual(texts(child), ["careful", "hello"]);
+});
+
 test("each pane shows its own agent's usage", () => {
   const { connection, open, attach } = setup();
   const main = open("s");

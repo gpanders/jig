@@ -4811,7 +4811,10 @@ test "a child agent's tool notices and output reach the child's subscribers" {
     try harness.log.waitForRunEnds(2);
     var seen = false;
     for (sub.events.items) |event| {
-        if (event == .notice and std.mem.eql(u8, event.notice.text, "careful")) seen = true;
+        if (event != .notice or !std.mem.eql(u8, event.notice.text, "careful")) continue;
+        try testing.expectEqual(1, event.notice.agents.len);
+        try testing.expectEqualStrings(session_id ++ "/1", event.notice.agents[0]);
+        seen = true;
     }
     try testing.expect(seen);
     for (harness.log.events.items) |event| {
@@ -9625,6 +9628,7 @@ test "a core notice goes to every subscriber, attached or not, and to no UI with
     harness.core.sendNotice(.info, "hello");
     try watcher.waitFor(.notice, 1);
     try harness.log.waitFor(.notice, seen + 1);
+    for (watcher.events.items) |event| if (event == .notice) try testing.expectEqual(0, event.notice.agents.len);
     try testing.expectEqual(.ok, try harness.roundTripOn(&idle, .status));
     try testing.expectEqual(0, idle.count(.notice));
 }
@@ -9724,6 +9728,51 @@ test "a subscriber to a child agent gets the child agent's status and selection"
     harness.script.release();
     try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
     try sub.waitForRunEnds(1);
+}
+
+test "an agent's notice reaches each connection subscribed to that agent once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    var root_only: EventLog = .{ .skip = helpers.isState };
+    defer root_only.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    const id = try arena.print("{s}/1", .{harness.core.id});
+    try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try sub.waitFor(.actions, 1);
+    try harness.subscribeFrom(root_only.deliveries());
+    try root_only.waitFor(.replay_end, 1);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .subscribe = try testing.allocator.dupe(u8, id) }));
+
+    const before = harness.log.count(.notice);
+    harness.core.postNotice(id, .info, "careful");
+    try sub.waitFor(.notice, 1);
+    try harness.log.waitFor(.notice, before + 1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+    try sub.waitForRunEnds(1);
+    try testing.expectEqual(before + 1, harness.log.count(.notice));
+    try testing.expectEqual(0, root_only.count(.notice));
 }
 
 test "every UI gets each agent's model and level in agent_start and agent_update" {

@@ -54,6 +54,9 @@ pub const inbox_capacity = 16;
 pub const Notice = struct {
     kind: Kind,
     text: []const u8,
+    /// The ids of the agents that the notice is about. Empty for the
+    /// session.
+    agents: []const []const u8 = &.{},
 
     pub const Kind = enum { err, warning, info };
 };
@@ -545,9 +548,10 @@ pub const Message = union(enum) {
         time: i64,
         elapsed_ms: ?u64 = null,
     },
-    /// A line for the user. An agent's notice goes to its subscribers. A
-    /// notice of the core goes to each subscriber. A notice that comes
-    /// while there is no subscriber waits for the next one.
+    /// A line for the user. A notice that lists agents goes to each
+    /// connection subscribed to one of them. A notice that lists none goes
+    /// to each subscriber. A notice that comes while no connection can get
+    /// it waits for the next subscriber.
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,

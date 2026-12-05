@@ -148,6 +148,8 @@ const Clients = struct {
         transcript: []const u8,
         /// Each connection with a subscription, once.
         session,
+        /// Each connection subscribed to one of these agents, once.
+        agents: []const []const u8,
     };
 
     /// An attach that waits on `ui_attach` hooks. Its UI gets nothing else
@@ -176,7 +178,7 @@ const Clients = struct {
     }
 
     fn deinit(self: *Clients, gpa: Allocator) void {
-        for (self.unseen.items) |notice| gpa.free(notice.text);
+        for (self.unseen.items) |notice| (protocol.Message{ .notice = notice }).deinit(gpa);
         self.unseen.deinit(gpa);
         if (self.returned) |text| gpa.free(text);
         for (self.subscriptions.items) |subscription| gpa.free(subscription.agent);
@@ -380,6 +382,8 @@ const Clients = struct {
         }
         const audience: Audience = if (forAgent(message))
             .{ .transcript = agent }
+        else if (message == .notice and message.notice.agents.len > 0)
+            .{ .agents = message.notice.agents }
         else
             .session;
         self.sendOrKeep(gpa, audience, message);
@@ -419,6 +423,8 @@ const Clients = struct {
                 const wanted = switch (audience) {
                     .transcript => |agent| std.mem.eql(u8, subscription.agent, agent),
                     .session => !self.subscribedBefore(subscription.peer.serial, index),
+                    .agents => |list| listed(list, subscription.agent) and
+                        !self.listedBefore(subscription.peer.serial, index, list),
                 };
                 const agent = if (audience == .transcript) subscription.agent else null;
                 if (wanted) self.sendBefore(gpa, &last, .{ .peer = subscription.peer, .agent = agent }, message);
@@ -444,6 +450,22 @@ const Clients = struct {
     fn subscribedBefore(self: *const Clients, serial: u32, index: usize) bool {
         for (self.subscriptions.items[0..index]) |subscription| {
             if (subscription.peer.serial == serial) return true;
+        }
+        return false;
+    }
+
+    /// Whether the connection `serial` subscribes to an agent of `list`
+    /// before `index`.
+    fn listedBefore(self: *const Clients, serial: u32, index: usize, list: []const []const u8) bool {
+        for (self.subscriptions.items[0..index]) |subscription| {
+            if (subscription.peer.serial == serial and listed(list, subscription.agent)) return true;
+        }
+        return false;
+    }
+
+    fn listed(list: []const []const u8, agent: []const u8) bool {
+        for (list) |each| {
+            if (std.mem.eql(u8, each, agent)) return true;
         }
         return false;
     }
@@ -594,7 +616,7 @@ const Clients = struct {
         if (self.unseen.items.len < max_unseen) {
             if (self.unseen.append(gpa, notice)) return else |_| {}
         }
-        gpa.free(notice.text);
+        (protocol.Message{ .notice = notice }).deinit(gpa);
     }
 };
 
@@ -1878,8 +1900,14 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call, agent);
     self.observe(message);
     if (message == .notice) {
-        self.noteFailure(agent, message.notice);
-        return self.clients.sendToAgent(self.core.gpa, agent.id, message);
+        var notice = message.notice;
+        self.noteFailure(agent, notice);
+        if (notice.agents.len == 0) {
+            notice.agents = listOf(self.core.gpa, agent.id) catch {
+                return (protocol.Message{ .notice = notice }).deinit(self.core.gpa);
+            };
+        }
+        return self.clients.send(self.core.gpa, agent.id, .{ .notice = notice });
     }
     if (message == .usage) {
         self.clients.sendToAgent(self.core.gpa, agent.id, message);
@@ -3021,12 +3049,11 @@ fn sendEvents(self: *Loop) void {
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
     }
     for (self.core.problems) |problem| self.sendNotice(problem.kind, problem.text);
-    {
-        self.clients.unseen.lockPointers();
-        defer self.clients.unseen.unlockPointers();
-        for (self.clients.unseen.items) |notice| self.send(.{ .notice = notice });
-    }
-    self.clients.unseen.clearRetainingCapacity();
+    // A notice that no connection gets yet goes back to the list.
+    var unseen = self.clients.unseen;
+    self.clients.unseen = .empty;
+    defer unseen.deinit(self.core.gpa);
+    for (unseen.items) |notice| self.send(.{ .notice = notice });
 }
 
 /// Replies to a UI's attach with its options, then attaches it. No-op if it
@@ -4461,13 +4488,24 @@ fn workPromptEnded(core: *Core, reply: Reply, parent: *Node, number: u32, prompt
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
-    self.sendNoticeTo(self.rootAgent(), kind, text);
+    const copy = self.core.gpa.dupe(u8, text) catch return;
+    self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }
 
 /// Tells the subscribers of `agent`.
 fn sendNoticeTo(self: *Loop, agent: *const Node, kind: Notice.Kind, text: []const u8) void {
-    const copy = self.core.gpa.dupe(u8, text) catch return;
-    self.sendTo(agent, .{ .notice = .{ .kind = kind, .text = copy } });
+    const gpa = self.core.gpa;
+    const copy = gpa.dupe(u8, text) catch return;
+    const about = listOf(gpa, agent.id) catch return gpa.free(copy);
+    self.sendTo(agent, .{ .notice = .{ .kind = kind, .text = copy, .agents = about } });
+}
+
+/// A list that holds a copy of `id`.
+fn listOf(gpa: Allocator, id: []const u8) Allocator.Error![]const []const u8 {
+    const list = try gpa.alloc([]const u8, 1);
+    errdefer gpa.free(list);
+    list[0] = try gpa.dupe(u8, id);
+    return list;
 }
 
 const testing = std.testing;
