@@ -22,6 +22,8 @@ const transcript_view = @import("view/transcript.zig");
 const syntax = @import("syntax.zig");
 const View = @import("view/root.zig").View;
 const Screen = @import("view/Screen.zig");
+const Keymap = @import("Keymap.zig");
+const Workspace = @import("Workspace.zig");
 const Pane = @import("Pane.zig");
 const Feed = @import("Feed.zig");
 const layout = @import("layout.zig");
@@ -59,316 +61,10 @@ pub const Event = union(enum) {
 pub const Queue = std.Io.Queue(Event);
 const event_queue_capacity: usize = 512;
 
-/// One key step in a compiled binding sequence.
-const BoundStep = struct {
-    key: keys.Key,
-    codepoint: u21,
-    mods: vaxis.Key.Modifiers,
-
-    fn of(key: keys.Key) BoundStep {
-        return .{
-            .key = key,
-            .codepoint = switch (key.base) {
-                .char => |char| char,
-                .named => |named| codepointOf(named),
-            },
-            .mods = .{
-                .ctrl = key.mods.ctrl,
-                .alt = key.mods.alt,
-                .shift = key.mods.shift,
-                .super = key.mods.super,
-            },
-        };
-    }
-
-    fn matches(self: BoundStep, pressed: vaxis.Key) bool {
-        return pressed.matches(self.codepoint, self.mods);
-    }
-
-    fn codepointOf(named: keys.Named) u21 {
-        const Key = vaxis.Key;
-        return switch (named) {
-            .esc => Key.escape,
-            .enter => Key.enter,
-            .tab => Key.tab,
-            .space => Key.space,
-            .backspace => Key.backspace,
-            .delete => Key.delete,
-            .insert => Key.insert,
-            .left => Key.left,
-            .right => Key.right,
-            .up => Key.up,
-            .down => Key.down,
-            .home => Key.home,
-            .end => Key.end,
-            .pageup => Key.page_up,
-            .pagedown => Key.page_down,
-            inline .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => |f| @field(Key, @tagName(f)),
-        };
-    }
-};
-
-/// A key binding as the TUI matches it.
-const Bound = struct {
-    /// Canonical key sequence spelling shown in hints and the command palette.
-    key_text: []const u8,
-    /// Optional mode scope (`mode/key`), or null for global bindings.
-    mode: ?[]const u8 = null,
-    steps: [keys.max_sequence]BoundStep = undefined,
-    len: u8 = 0,
-    /// Action name, or null to block the key.
-    action: ?[]const u8,
-    /// Action arguments as JSON, or empty.
-    args: []const u8,
-
-    fn of(arena: std.mem.Allocator, binding: tui_options.KeyBinding) error{ InvalidKey, OutOfMemory }!Bound {
-        const seq = try keys.parseSequence(binding.key);
-        var buf: [128]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        seq.format(&w) catch return error.InvalidKey;
-        var out: Bound = .{
-            .key_text = try arena.dupe(u8, w.buffered()),
-            .mode = seq.mode,
-            .len = seq.len,
-            .action = binding.action,
-            .args = binding.args,
-        };
-        for (seq.slice(), 0..) |step, i| out.steps[i] = BoundStep.of(step);
-        return out;
-    }
-};
-
-const UiAction = enum {
-    quit,
-    clear_prompt,
-    submit,
-    submit_now,
-    newline,
-    cursor_home,
-    cursor_end,
-    cursor_left,
-    cursor_right,
-    word_left,
-    word_right,
-    delete_word_back,
-    delete_word_forward,
-    delete_to_start,
-    delete_to_end,
-    delete_forward,
-    page_up,
-    page_down,
-    scroll_bottom,
-    new_session,
-    resume_session,
-    rename_session,
-    open_pane,
-    pick_agent,
-    close_pane,
-    close_other_panes,
-    focus_pane,
-    zoom_pane,
-    close_tab,
-    focus_tab,
-    pick_model,
-    pick_thinking,
-    cycle_tools,
-    toggle_timestamps,
-    set_view,
-    cycle_thinking,
-    cycle_model,
-    cycle_level,
-    command_palette,
-    restart,
-    @"suspend",
-    open_editor,
-    copy_to_prompt,
-    enter_mode,
-    exit_mode,
-    exit_all_modes,
-    show_keys,
-    focus_next,
-    focus_prev,
-    focus_first,
-    focus_last,
-    toggle_focused,
-    copy_focused,
-    scroll_focused_down,
-    scroll_focused_up,
-    job_next,
-    job_prev,
-    job_open,
-    job_stop,
-};
-
-const TuiActionSpec = struct {
-    action: UiAction,
-    label: []const u8 = "",
-    hint: []const u8 = "",
-    description: []const u8 = "",
-    when: When = .always,
-
-    const When = enum {
-        always,
-        has_models,
-        multi_models,
-        has_levels,
-        multi_levels,
-        has_agents,
-        /// More than one pane in all the tabs.
-        multi_panes,
-        /// More than one pane in the current tab.
-        split_tab,
-        multi_tabs,
-    };
-
-    fn name(self: TuiActionSpec) []const u8 {
-        return @tagName(self.action);
-    }
-};
-
-/// The actions that the TUI runs itself, with optional command palette metadata.
-const tui_actions = [_]TuiActionSpec{
-    .{ .action = .quit, .label = "Quit", .description = "Exit jig" },
-    .{ .action = .clear_prompt, .hint = "Clear prompt" },
-    .{ .action = .submit, .hint = "Submit prompt" },
-    .{ .action = .submit_now, .hint = "Send now" },
-    .{ .action = .newline, .hint = "Insert newline" },
-    .{ .action = .cursor_home, .hint = "Line start" },
-    .{ .action = .cursor_end, .hint = "Line end" },
-    .{ .action = .cursor_left, .hint = "Cursor left" },
-    .{ .action = .cursor_right, .hint = "Cursor right" },
-    .{ .action = .word_left, .hint = "Word left" },
-    .{ .action = .word_right, .hint = "Word right" },
-    .{ .action = .delete_word_back, .hint = "Delete word back" },
-    .{ .action = .delete_word_forward, .hint = "Delete word forward" },
-    .{ .action = .delete_to_start, .hint = "Delete to start" },
-    .{ .action = .delete_to_end, .hint = "Delete to end" },
-    .{ .action = .delete_forward, .hint = "Delete char" },
-    .{ .action = .page_up, .hint = "Page up" },
-    .{ .action = .page_down, .hint = "Page down" },
-    .{
-        .action = .scroll_bottom,
-        .label = "Jump to bottom",
-        .description = "Scroll to the end of the transcript and follow new output",
-    },
-    .{ .action = .new_session, .label = "New session", .description = "Start a fresh conversation" },
-    .{ .action = .resume_session, .label = "Resume session", .description = "Switch to a saved session" },
-    .{ .action = .rename_session, .label = "Rename", .description = "Set or clear the title of the focused agent" },
-    .{ .action = .open_pane, .label = "Open pane", .description = "Split the focused pane" },
-    .{
-        .action = .pick_agent,
-        .label = "Switch agent",
-        .description = "Show another agent in the focused pane",
-        .when = .has_agents,
-    },
-    .{
-        .action = .close_pane,
-        .label = "Close pane",
-        .description = "Close the pane with the focus",
-        .when = .multi_panes,
-    },
-    .{
-        .action = .close_other_panes,
-        .label = "Close other panes",
-        .description = "Close every pane in the tab but the one with the focus",
-        .when = .split_tab,
-    },
-    .{
-        .action = .zoom_pane,
-        .label = "Zoom pane",
-        .description = "Show the pane with the focus alone, or show every pane again",
-        .when = .split_tab,
-    },
-    .{ .action = .focus_pane, .hint = "Focus pane", .when = .split_tab },
-    .{ .action = .close_tab, .label = "Close tab", .description = "Close the tab and its panes", .when = .multi_tabs },
-    .{ .action = .focus_tab, .hint = "Focus tab", .when = .multi_tabs },
-    .{
-        .action = .pick_model,
-        .label = "Change model",
-        .description = "Select active model",
-        .when = .has_models,
-    },
-    .{
-        .action = .pick_thinking,
-        .label = "Change thinking level",
-        .description = "Select reasoning effort",
-        .when = .has_levels,
-    },
-    .{
-        .action = .cycle_tools,
-        .label = "Cycle tools display",
-        .description = "Group tool calls, show one row for each call, or open every call",
-    },
-    .{
-        .action = .toggle_timestamps,
-        .label = "Toggle timestamps",
-        .description = "Show or hide the time of each prompt, reply and tool call",
-    },
-    .{
-        .action = .set_view,
-        .label = "Set view",
-        .description = "Set the thinking and tools display",
-    },
-    .{
-        .action = .cycle_thinking,
-        .label = "Cycle thinking display",
-        .description = "Hide model thinking, show one line, or show it all",
-    },
-    .{
-        .action = .cycle_model,
-        .label = "Cycle model",
-        .description = "Switch to next model",
-        .when = .multi_models,
-    },
-    .{
-        .action = .cycle_level,
-        .label = "Cycle thinking level",
-        .description = "Switch to next reasoning level",
-        .when = .multi_levels,
-    },
-    .{ .action = .command_palette, .hint = "Command palette" },
-    .{ .action = .restart, .label = "Restart", .description = "Restart the core process" },
-    .{ .action = .@"suspend", .label = "Suspend", .description = "Background jig" },
-    .{
-        .action = .open_editor,
-        .label = "Edit prompt in editor",
-        .hint = "Open in editor",
-        .description = "Open the current prompt or a file in $VISUAL / $EDITOR",
-    },
-    .{ .action = .copy_to_prompt, .hint = "Copy selection" },
-    .{ .action = .enter_mode, .hint = "Enter mode" },
-    .{ .action = .exit_mode, .hint = "Exit mode" },
-    .{ .action = .exit_all_modes, .hint = "Exit all modes" },
-    .{ .action = .show_keys, .label = "Show key bindings", .description = "Show active key bindings" },
-    .{ .action = .focus_next, .hint = "Next item" },
-    .{ .action = .focus_prev, .hint = "Previous item" },
-    .{ .action = .focus_first, .hint = "First item" },
-    .{ .action = .focus_last, .hint = "Last item" },
-    .{ .action = .toggle_focused, .hint = "Toggle item" },
-    .{ .action = .copy_focused, .hint = "Copy to prompt" },
-    .{ .action = .scroll_focused_down, .hint = "Scroll call down" },
-    .{ .action = .scroll_focused_up, .hint = "Scroll call up" },
-    .{ .action = .job_next, .hint = "Next job" },
-    .{ .action = .job_prev, .hint = "Previous job" },
-    .{ .action = .job_open, .hint = "Open job" },
-    .{ .action = .job_stop, .hint = "Stop job" },
-};
-
-const max_mode_depth: u8 = 16;
-
-const ActiveMode = struct {
-    name: []const u8,
-    exclusive: bool,
-    once: bool,
-};
-
-const own_actions = blk: {
-    var out: [tui_actions.len]actions.UiAction = undefined;
-    for (tui_actions, &out) |spec, *dst| {
-        dst.* = .{ .name = spec.name() };
-    }
-    break :blk out;
-};
+const UiAction = Keymap.UiAction;
+const tui_actions = Keymap.tui_actions;
+const own_actions = Keymap.own_actions;
+const ownAction = Keymap.ownAction;
 
 const PaletteEntry = union(enum) {
     tui: []const u8,
@@ -382,12 +78,6 @@ const PaletteEntry = union(enum) {
         }
     }
 };
-
-/// Strips the `"tui."` prefix from `action`, or returns null.
-fn ownAction(action: []const u8) ?[]const u8 {
-    const prefix = tui_options.name ++ ".";
-    return if (std.mem.startsWith(u8, action, prefix)) action[prefix.len..] else null;
-}
 
 /// Outcome of handling a key in a UI action.
 const KeyResult = enum {
@@ -528,17 +218,10 @@ pub const Tui = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     languages: syntax.Languages,
-    /// The feeds of the agents that the panes show.
-    feeds: std.ArrayList(*Feed) = .empty,
-    /// The panes, in the order they opened.
-    panes: std.ArrayList(*Pane) = .empty,
-    /// The pane with the focus, in the current tab.
+    /// Tabs, panes, feeds, saved session layouts, and image id slots.
+    workspace: Workspace = .{},
+    /// The pane with the focus, kept in sync with `workspace.pane`.
     pane: *Pane,
-    tabs: std.ArrayList(Tab) = .empty,
-    /// The index of the tab that shows.
-    tab: u16 = 0,
-    /// The tabs of the sessions that showed before, oldest first.
-    saved: std.ArrayList(Saved) = .empty,
     screen: Screen,
     paste: PasteBuffer,
     /// The editor with the open paste in it, for the frames until it ends.
@@ -601,18 +284,8 @@ pub const Tui = struct {
     ended_notice: ?[]const u8 = null,
     /// Exit detail reported when the last core terminated.
     end_reason: ?[]const u8 = null,
-    /// Active key bindings, oldest first. Strings live in `options_arena` or static defaults.
-    bindings: std.ArrayList(Bound) = .empty,
-    /// Keys already typed toward a multi-key binding sequence.
-    pending_keys: [keys.max_sequence]keys.Key = undefined,
-    pending_keys_len: u8 = 0,
-    /// Whether the pending-key popup is currently visible.
-    key_hints_visible: bool = false,
-    /// Earliest Unix millisecond timestamp when the pending-key popup may open.
-    key_hints_due_ms: ?i64 = null,
-    /// Active key modes, bottom to top (`mode_stack[mode_depth - 1]` is top).
-    mode_stack: [max_mode_depth]ActiveMode = undefined,
-    mode_depth: u8 = 0,
+    /// Key bindings, mode stack, pending sequences, and hint state.
+    keymap: Keymap = .{},
     /// Action targets matching each open command palette item.
     palette_entries: std.ArrayList(PaletteEntry) = .empty,
     /// Sessions shown by the open session picker.
@@ -643,8 +316,6 @@ pub const Tui = struct {
     tty_buffer: [65536]u8 = undefined,
     tty: vaxis.Tty = undefined,
     vx: vaxis.Vaxis = undefined,
-    /// The image id base of the next feed.
-    image_base: u32 = images.Images.span,
     /// Backing storage for `events`.
     event_buf: [event_queue_capacity]Event = undefined,
     /// The one queue the TUI reads, also before `open`.
@@ -685,7 +356,6 @@ pub const Tui = struct {
     }, error{OutOfMemory});
 
     const open_pane_tw = tripwire.Module(enum {
-        fits,
         focus,
         notify_refused,
     }, error{OutOfMemory});
@@ -732,20 +402,8 @@ pub const Tui = struct {
     }
 
     fn openRootPane(self: *Tui) !void {
-        const feed = try Feed.create(self.gpa, &self.languages);
-        self.feeds.append(self.gpa, feed) catch |err| {
-            feed.destroy(self.gpa);
-            return err;
-        };
-        const pane = try Pane.create(self.gpa, self.io, feed);
-        self.panes.append(self.gpa, pane) catch |err| {
-            pane.destroy(self.gpa);
-            return err;
-        };
-        self.pane = pane;
-        var tree: layout.Tree(*Pane) = try .init(self.gpa, pane);
-        errdefer tree.deinit(self.gpa);
-        try self.tabs.append(self.gpa, .{ .layout = tree, .pane = pane });
+        try self.workspace.initRoot(self.gpa, self.io, &self.languages);
+        self.pane = self.workspace.pane;
     }
 
     fn initLanguages(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!syntax.Languages {
@@ -799,10 +457,7 @@ pub const Tui = struct {
         if (self.opened) {
             self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
         }
-        for (self.feeds.items) |feed| feed.transcript.languages = &self.languages;
-        for (self.saved.items) |saved| {
-            for (saved.feeds.items) |feed| feed.transcript.languages = &self.languages;
-        }
+        self.workspace.setLanguages(&self.languages);
     }
 
     fn postSyntaxReady(ctx: *anyopaque) void {
@@ -896,14 +551,7 @@ pub const Tui = struct {
         self.preview.deinit();
         self.clearJobs();
         self.jobs.deinit(self.gpa);
-        for (self.tabs.items) |*tab| tab.layout.deinit(self.gpa);
-        self.tabs.deinit(self.gpa);
-        for (self.panes.items) |pane| pane.destroy(self.gpa);
-        self.panes.deinit(self.gpa);
-        for (self.feeds.items) |feed| feed.destroy(self.gpa);
-        self.feeds.deinit(self.gpa);
-        for (self.saved.items) |*saved| saved.deinit(self.gpa);
-        self.saved.deinit(self.gpa);
+        self.workspace.deinit(self.gpa);
         self.screen.deinit();
         self.look_arena.deinit();
         self.options_arena.deinit();
@@ -928,7 +576,7 @@ pub const Tui = struct {
         if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
-        self.bindings.deinit(self.gpa);
+        self.keymap.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -1022,7 +670,7 @@ pub const Tui = struct {
         if (self.signal_resize) {
             try self.tty_loop.installResizeHandler();
         }
-        for (self.feeds.items) |feed| feed.uploads.forget();
+        for (self.workspace.feeds.items) |feed| feed.uploads.forget();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -1052,7 +700,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
-        for (self.feeds.items) |feed| feed.uploads.forget();
+        for (self.workspace.feeds.items) |feed| feed.uploads.forget();
         // The shell, not jig, got the signals of a resize while jig was stopped.
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
@@ -1064,7 +712,7 @@ pub const Tui = struct {
         try self.vx.resize(self.gpa, self.tty.writer(), size);
         // Selection rows wrap at the old width.
         if (size.cols != self.width) {
-            for (self.panes.items) |pane| pane.view.unselect();
+            for (self.workspace.panes.items) |pane| pane.view.unselect();
         }
         self.width = size.cols;
         self.height = size.rows;
@@ -1232,7 +880,7 @@ pub const Tui = struct {
             }
             self.vx.setMouseShape(self.mouse_shape);
             if (self.vx.caps.kitty_graphics) {
-                for (self.panes.items) |pane| if (self.shows(pane)) {
+                for (self.workspace.panes.items) |pane| if (self.shows(pane)) {
                     const feed = pane.feed;
                     try feed.uploads.send(self.gpa, self.tty.writer(), &feed.transcript.images, self.vx.screen.buf);
                 };
@@ -1364,13 +1012,13 @@ pub const Tui = struct {
 
     fn onHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         var changed = false;
-        for (self.feeds.items) |feed| changed = try self.showHints(feed, .waited) or changed;
+        for (self.workspace.feeds.items) |feed| changed = try self.showHints(feed, .waited) or changed;
         if (changed) try self.showChrome();
     }
 
     fn onActivityTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         var changed = false;
-        for (self.feeds.items) |feed| changed = try self.showActivity(feed) or changed;
+        for (self.workspace.feeds.items) |feed| changed = try self.showActivity(feed) or changed;
         if (changed) try self.showChrome();
     }
 
@@ -1389,12 +1037,8 @@ pub const Tui = struct {
     }
 
     fn onKeyHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
-        const due = self.key_hints_due_ms orelse return;
-        if (std.Io.Clock.awake.now(self.io).toMilliseconds() < due) return;
-        self.key_hints_due_ms = null;
-        if (self.pending_keys_len == 0 or !self.dialogs.isEmpty()) return;
-        self.key_hints_visible = true;
-        try self.showChrome();
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (self.keymap.onHintsTick(now_ms, !self.dialogs.isEmpty())) try self.showChrome();
     }
 
     fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -1498,19 +1142,10 @@ pub const Tui = struct {
             .focus_out => self.focused = false,
             .key_press => |key| {
                 self.unseen = false;
-                const prev_keys_len = self.pending_keys_len;
-                const prev_mode_depth = self.mode_depth;
-                const prev_hints_visible = self.key_hints_visible;
+                const prev_keymap = self.keymap.snapshot();
                 const prev_jobs_selected = self.jobs_selected;
-                const prev_top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
                 const key_result = try self.pressKey(key);
-                const top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
-                if (self.pending_keys_len != prev_keys_len or
-                    self.mode_depth != prev_mode_depth or
-                    self.key_hints_visible != prev_hints_visible or
-                    self.jobs_selected != prev_jobs_selected or
-                    !std.mem.eql(u8, prev_top_mode, top_mode))
-                {
+                if (!self.keymap.snapshot().eql(prev_keymap) or self.jobs_selected != prev_jobs_selected) {
                     try self.showChrome();
                     try self.animate();
                 }
@@ -1686,7 +1321,7 @@ pub const Tui = struct {
                     },
                     .status => |status| try self.setStatus(feed, status),
                     .dialog_open => |dialog| {
-                        const had_pending = self.pending_keys_len > 0;
+                        const had_pending = self.keymap.pending_keys_len > 0;
                         self.cancelPendingKeys();
                         const id = dialog.id;
                         const label = self.askerLabel(dialog.agent);
@@ -1770,7 +1405,7 @@ pub const Tui = struct {
                             while (at > 0) {
                                 at -= 1;
                                 if (items[at] == .tool and items[at].tool.id.ptr == id) {
-                                    for (self.panes.items) |pane| {
+                                    for (self.workspace.panes.items) |pane| {
                                         if (pane.feed == feed) pane.view.inserted(at);
                                     }
                                     break;
@@ -1838,7 +1473,7 @@ pub const Tui = struct {
             },
             .core_ended => |output| {
                 self.cancelPendingKeys();
-                for (self.panes.items) |pane| {
+                for (self.workspace.panes.items) |pane| {
                     pane.feed.discardPrepend(self.gpa);
                     pane.feed.replaying = false;
                     pane.feed.replay_cursor = null;
@@ -1880,7 +1515,7 @@ pub const Tui = struct {
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
         self.sendBacklog();
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             if (pane.feed.loading_replay_id == sent.id) pane.feed.loading_replay_id = null;
         }
         switch (response.outcome) {
@@ -1931,7 +1566,7 @@ pub const Tui = struct {
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
                     try self.useSnapshot(&rest);
-                    for (self.feeds.items) |feed| try self.subscribe(feed);
+                    for (self.workspace.feeds.items) |feed| try self.subscribe(feed);
                 },
                 .submit => self.gpa.free(sent.prompt.?.text),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
@@ -2013,7 +1648,7 @@ pub const Tui = struct {
 
     /// Clears transcript, usage, and queue state before a fresh attach or resync.
     fn clearTranscript(self: *Tui) void {
-        for (self.feeds.items) |feed| {
+        for (self.workspace.feeds.items) |feed| {
             self.resetTranscript(feed, .all);
             if (feed.usage) |old| old.deinit(self.gpa);
             feed.usage = null;
@@ -2026,7 +1661,7 @@ pub const Tui = struct {
         feed.loading_replay_id = null;
         // The memo and the last frame point into the items.
         self.screen.last = null;
-        for (self.panes.items) |pane| if (pane.feed == feed) {
+        for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
             pane.view.last = null;
             pane.view.memo.reset();
             pane.view.unselect();
@@ -2044,7 +1679,7 @@ pub const Tui = struct {
     /// of the fields it transfers from `rest`.
     fn useSnapshot(self: *Tui, rest: *protocol.Attached) !void {
         const gpa = self.gpa;
-        for (self.feeds.items) |feed| {
+        for (self.workspace.feeds.items) |feed| {
             if (feed.available) |old| old.deinit(gpa);
             feed.available = null;
         }
@@ -2072,7 +1707,7 @@ pub const Tui = struct {
             try self.dialogs.show(dialog, .core);
             try self.dialogs.setLabel(.core, dialog.id, label);
         }
-        for (self.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
+        for (self.workspace.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
         try self.showChrome();
     }
 
@@ -2145,7 +1780,7 @@ pub const Tui = struct {
         feed.prepend_held = .empty;
         feed.transcript.running = feed.status.run != null;
         feed.transcript.generation +%= 1;
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             if (pane.feed == feed) pane.view.prepended(added);
         }
         if (self.wheel) |*wheel| if (wheel.pane.feed == feed) if (wheel.call) |*call| {
@@ -2183,10 +1818,10 @@ pub const Tui = struct {
         self.dialogs.clear();
         self.clearPaletteEntries();
         self.clearSessionChoices();
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             pane.view.retry_text = null;
         }
-        for (self.feeds.items) |feed| {
+        for (self.workspace.feeds.items) |feed| {
             feed.status.deinit(self.gpa);
             feed.status = .{};
         }
@@ -2197,7 +1832,7 @@ pub const Tui = struct {
     /// oldest-first and displays the core's final output as a notice.
     fn coreEnded(self: *Tui, output: []const u8) !void {
         self.resetConnection();
-        for (self.feeds.items) |feed| try self.returnPrompts(feed);
+        for (self.workspace.feeds.items) |feed| try self.returnPrompts(feed);
         try self.returnPrompts(null);
         self.clearPending();
 
@@ -2300,25 +1935,32 @@ pub const Tui = struct {
         return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
+    fn workspaceDefaults(self: *Tui) Workspace.Defaults {
+        return .{
+            .languages = &self.languages,
+            .look = self.screen.look,
+            .thinking = self.options.thinking,
+            .tools = self.options.tools,
+            .timestamps = self.options.timestamps,
+        };
+    }
+
     /// Switches `pane` to show `agent`, unsubscribing from its previous agent
     /// when no other pane displays it.
     pub fn showAgent(self: *Tui, pane: *Pane, agent: []const u8) !void {
-        const shared = self.feedOf(agent);
-        if (shared == pane.feed) return;
-        const next_feed = shared orelse try self.addFeed(agent);
-        const old_feed = pane.feed;
-        pane.feed = next_feed;
-        pane.jobs_expanded = false;
-        pane.view.unselect();
-        pane.view.clearFocus();
-        pane.view.toBottom();
-        pane.view.last = null;
+        const result = try self.workspace.showAgent(
+            self.gpa,
+            pane,
+            agent,
+            self.rootId(),
+            self.workspaceDefaults(),
+        ) orelse return;
         if (self.wheel) |wheel| if (wheel.pane == pane) {
             self.wheel = null;
         };
         self.screen.last = null;
         var drop_err: ?anyerror = null;
-        if (self.firstPaneOn(old_feed) == null) {
+        if (result.orphan) |old_feed| {
             defer self.dropFeed(old_feed);
             if (self.session != null) {
                 if (self.gpa.dupe(u8, self.agentOf(old_feed))) |id| {
@@ -2330,7 +1972,7 @@ pub const Tui = struct {
                 }
             }
         }
-        if (shared == null) try self.subscribe(next_feed);
+        if (result.subscribe) |next_feed| try self.subscribe(next_feed);
         if (pane == self.pane) try self.focusPane(pane) else {
             self.dirty = true;
             try self.showChrome();
@@ -2343,92 +1985,28 @@ pub const Tui = struct {
     /// current one. The pane shares the feed of any other pane on that agent.
     /// Refuses a pane that leaves a pane too small, with a notice.
     pub fn openPane(self: *Tui, agent: []const u8, split: Split) !void {
-        try self.panes.ensureUnusedCapacity(self.gpa, 1);
-        try self.tabs.ensureUnusedCapacity(self.gpa, 1);
-        const shared = self.feedOf(agent);
-        const feed = shared orelse try self.addFeed(agent);
-        const placed = self.placePane(feed, split) catch |err| {
-            if (shared == null) self.dropFeed(feed);
-            return err;
-        };
-        const pane = placed orelse {
-            if (shared == null) self.dropFeed(feed);
+        const opened = try self.workspace.openPane(
+            self.gpa,
+            self.io,
+            agent,
+            self.rootId(),
+            split,
+            self.workspaceDefaults(),
+            self.screen.area(self.width, self.height),
+            self.width,
+            self.height,
+        ) orelse {
             try open_pane_tw.check(.notify_refused);
             return self.notify("the screen has no room for another pane there");
         };
-        self.panes.appendAssumeCapacity(pane);
         self.screen.last = null;
-        if (split == .tab) self.tab += 1 else self.currentTab().zoomed = false;
         try open_pane_tw.check(.focus);
-        try self.focusPane(pane);
-        if (shared == null) try self.subscribe(feed);
-    }
-
-    /// Puts a new pane on `feed` in the layout as `split` says. Returns null,
-    /// with the layout unchanged, when it leaves a pane too small.
-    fn placePane(self: *Tui, feed: *Feed, split: Split) !?*Pane {
-        const pane = try Pane.create(self.gpa, self.io, feed);
-        errdefer pane.destroy(self.gpa);
-        pane.view.setLook(self.pane.view.look);
-        pane.view.timestamps = self.options.timestamps;
-        if (self.firstPaneOn(feed)) |other| pane.view.follow = other.view.follow;
-        switch (split) {
-            .tab => self.tabs.insertAssumeCapacity(self.tab + 1, .{
-                .layout = try .init(self.gpa, pane),
-                .pane = pane,
-            }),
-            .vertical => try self.currentTab().layout.split(self.gpa, self.pane, pane, .vertical),
-            .horizontal => try self.currentTab().layout.split(self.gpa, self.pane, pane, .horizontal),
-        }
-        errdefer self.unplacePane(pane, split);
-        try open_pane_tw.check(.fits);
-        if (try self.fits()) return pane;
-        self.unplacePane(pane, split);
-        pane.destroy(self.gpa);
-        return null;
-    }
-
-    fn unplacePane(self: *Tui, pane: *Pane, split: Split) void {
-        switch (split) {
-            .tab => {
-                var removed = self.tabs.orderedRemove(self.tab + 1);
-                removed.layout.deinit(self.gpa);
-            },
-            .vertical, .horizontal => self.currentTab().layout.remove(self.gpa, pane),
-        }
-    }
-
-    const min_pane_width = 20;
-    /// A bar, four transcript rows and a prompt box of one line.
-    const min_pane_height = 1 + 4 + 3;
-
-    /// Whether every pane of every tab has room, on a screen of known size.
-    fn fits(self: *const Tui) !bool {
-        if (self.width == 0 or self.height == 0) return true;
-        const area = self.paneArea(self.width, self.height);
-        for (self.tabs.items) |tab| {
-            const placed = try tab.layout.place(self.gpa, area);
-            defer self.gpa.free(placed);
-            for (placed) |entry| {
-                if (entry.rect.width < min_pane_width or entry.rect.height < min_pane_height) return false;
-            }
-        }
-        return true;
-    }
-
-    /// The part of a window of `width` by `height` cells that the panes of
-    /// a tab share.
-    fn paneArea(self: *const Tui, width: u16, height: u16) layout.Rect {
-        var area = self.screen.area(width, height);
-        if (self.tabs.items.len > 1) {
-            area.y += 1;
-            area.height -|= 1;
-        }
-        return area;
+        try self.focusPane(opened.pane);
+        if (opened.subscribe) |feed| try self.subscribe(feed);
     }
 
     fn currentTab(self: *const Tui) *Tab {
-        return &self.tabs.items[self.tab];
+        return self.workspace.currentTab();
     }
 
     /// Where each pane of the current tab shows on the screen, in layout
@@ -2438,187 +2016,55 @@ pub const Tui = struct {
     }
 
     fn placementIn(self: *const Tui, gpa: std.mem.Allocator, width: u16, height: u16) ![]layout.Tree(*Pane).Placed {
-        const area = self.paneArea(width, height);
-        const tab = self.currentTab();
-        if (tab.zoomed) {
-            const one = try gpa.alloc(layout.Tree(*Pane).Placed, 1);
-            one[0] = .{ .leaf = self.pane, .rect = area };
-            return one;
-        }
-        return tab.layout.place(gpa, area);
+        std.debug.assert(self.pane == self.workspace.pane);
+        return self.workspace.placement(gpa, self.screen.area(width, height));
     }
 
     /// Shows the tab under a click on the tab bar. Returns whether the click
     /// was on the tab bar.
     fn clickTabBar(self: *Tui, mouse: vaxis.Mouse) !bool {
-        if (self.tabs.items.len < 2 or mouse.row != 0 or mouse.col < 0 or !self.dialogs.isEmpty()) return false;
+        if (self.workspace.tabs.items.len < 2 or mouse.row != 0 or mouse.col < 0 or !self.dialogs.isEmpty()) {
+            return false;
+        }
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const tabs = try self.tabBar(arena_state.allocator());
         const index = Screen.tabAt(tabs, @intCast(mouse.col), self.vx.screen.width_method) orelse return true;
-        if (index != self.tab) try self.showTab(@intCast(index));
+        if (index != self.workspace.tab) try self.showTab(@intCast(index));
         return true;
     }
 
     /// The pane under the pointer while several panes show.
     fn paneAt(self: *const Tui, mouse: vaxis.Mouse) !?*Pane {
-        if (self.currentTab().layout.count() < 2 or mouse.row < 0 or mouse.col < 0) return null;
-        const placed = try self.placement(self.gpa);
-        defer self.gpa.free(placed);
-        for (placed) |entry| {
-            if (entry.rect.contains(@intCast(mouse.col), @intCast(mouse.row))) return entry.leaf;
-        }
-        return null;
+        return self.workspace.paneAt(self.gpa, self.screen.area(self.width, self.height), mouse.col, mouse.row);
     }
 
     /// Moves the focus to the pane in `direction` from the focused one, or
     /// to the next one in layout order.
     fn focusToward(self: *Tui, to: FocusTarget) !void {
-        const tab = self.currentTab();
-        const placed = try tab.layout.place(self.gpa, self.paneArea(self.width, self.height));
-        defer self.gpa.free(placed);
-        const from = for (placed, 0..) |entry, index| {
-            if (entry.leaf == self.pane) break index;
-        } else return;
-        const target = switch (to) {
-            .next => (from + 1) % placed.len,
-            inline else => |tag| target: {
-                const rects = try self.gpa.alloc(layout.Rect, placed.len);
-                defer self.gpa.free(rects);
-                for (placed, rects) |entry, *rect| rect.* = entry.rect;
-                break :target layout.neighbor(rects, from, @field(layout.Direction, @tagName(tag))) orelse return;
-            },
-        };
-        tab.zoomed = false;
-        try self.focusPane(placed[target].leaf);
+        const target = try self.workspace.neighborPane(
+            self.gpa,
+            self.screen.area(self.width, self.height),
+            to,
+        ) orelse return;
+        try self.focusPane(target);
     }
 
-    const FocusTarget = enum { left, right, up, down, next };
-
-    /// Panes that show together, with their split layout.
-    const Tab = struct {
-        layout: layout.Tree(*Pane),
-        /// The pane with the focus while the tab shows.
-        pane: *Pane,
-        /// Whether the focused pane shows alone.
-        zoomed: bool = false,
-    };
-
-    /// Where `tui.open_pane` puts the pane it opens.
-    pub const Split = enum { vertical, horizontal, tab };
-
-    /// The tabs of a session that does not show.
-    const Saved = struct {
-        session: []const u8,
-        feeds: std.ArrayList(*Feed),
-        panes: std.ArrayList(*Pane),
-        tabs: std.ArrayList(Tab),
-        tab: u16,
-
-        fn deinit(self: *Saved, gpa: std.mem.Allocator) void {
-            for (self.tabs.items) |*tab| tab.layout.deinit(gpa);
-            self.tabs.deinit(gpa);
-            for (self.panes.items) |pane| pane.destroy(gpa);
-            self.panes.deinit(gpa);
-            for (self.feeds.items) |feed| feed.destroy(gpa);
-            self.feeds.deinit(gpa);
-            gpa.free(self.session);
-            self.* = undefined;
-        }
-    };
-
-    const saved_max = 8;
+    const FocusTarget = Workspace.FocusTarget;
+    const Tab = Workspace.Tab;
+    pub const Split = Workspace.Split;
 
     /// Keeps the tabs of the session `previous` and shows the tabs that the
     /// current session had when it last showed, or one pane on its root.
     fn showSession(self: *Tui, previous: []const u8) !void {
-        const id = self.rootId();
-        if (std.mem.eql(u8, previous, id)) return;
-        try self.saved.ensureUnusedCapacity(self.gpa, 1);
-        const kept = try self.gpa.dupe(u8, previous);
-        const shown: Saved = shown: {
-            errdefer self.gpa.free(kept);
-            break :shown for (self.saved.items, 0..) |saved, index| {
-                if (std.mem.eql(u8, saved.session, id)) break self.saved.orderedRemove(index);
-            } else try self.rootLayout();
-        };
-        self.gpa.free(shown.session);
-        if (self.saved.items.len == saved_max) {
-            var oldest = self.saved.orderedRemove(0);
-            oldest.deinit(self.gpa);
-        }
-        self.saved.appendAssumeCapacity(.{
-            .session = kept,
-            .feeds = self.feeds,
-            .panes = self.panes,
-            .tabs = self.tabs,
-            .tab = self.tab,
-        });
-        self.feeds = shown.feeds;
-        self.panes = shown.panes;
-        self.tabs = shown.tabs;
-        try self.showTab(shown.tab);
-    }
-
-    fn nextImageBase(self: *Tui) u32 {
-        const span = images.Images.span;
-        const max_base = std.math.maxInt(u32) - span;
-        var candidate = self.image_base;
-        if (candidate > max_base) candidate = 0;
-        var attempts: u32 = 0;
-        const slots = max_base / span + 1;
-        while (attempts < slots) : (attempts += 1) {
-            if (!self.imageBaseInUse(candidate)) break;
-            candidate = if (candidate <= max_base - span) candidate + span else 0;
-        }
-        self.image_base = if (candidate <= max_base - span) candidate + span else 0;
-        return candidate;
-    }
-
-    fn imageBaseInUse(self: *const Tui, base: u32) bool {
-        for (self.feeds.items) |feed| if (feed.transcript.images.base == base) return true;
-        for (self.saved.items) |saved| {
-            for (saved.feeds.items) |feed| if (feed.transcript.images.base == base) return true;
-        }
-        return false;
-    }
-
-    /// One tab with one pane on the root agent.
-    fn rootLayout(self: *Tui) !Saved {
-        var shown: Saved = .{ .session = "", .feeds = .empty, .panes = .empty, .tabs = .empty, .tab = 0 };
-        errdefer shown.deinit(self.gpa);
-        shown.session = try self.gpa.dupe(u8, "");
-        try shown.feeds.ensureTotalCapacity(self.gpa, 1);
-        try shown.panes.ensureTotalCapacity(self.gpa, 1);
-        try shown.tabs.ensureTotalCapacity(self.gpa, 1);
-        const feed = try Feed.create(self.gpa, &self.languages);
-        shown.feeds.appendAssumeCapacity(feed);
-        feed.transcript.images.base = self.nextImageBase();
-        feed.transcript.setThinking(self.options.thinking);
-        feed.transcript.setTools(self.options.tools);
-        feed.activity.timing = self.pane.feed.activity.timing;
-        feed.hints_timing = self.pane.feed.hints_timing;
-        const pane = try Pane.create(self.gpa, self.io, feed);
-        pane.view.setLook(self.screen.look);
-        pane.view.timestamps = self.options.timestamps;
-        shown.panes.appendAssumeCapacity(pane);
-        shown.tabs.appendAssumeCapacity(.{ .layout = try .init(self.gpa, pane), .pane = pane });
-        return shown;
-    }
-
-    fn addFeed(self: *Tui, agent: []const u8) !*Feed {
-        const bare = protocol.bareId(agent);
-        const stored = if (std.mem.eql(u8, bare, self.rootId())) "" else bare;
-        const feed = try Feed.create(self.gpa, &self.languages);
-        errdefer feed.destroy(self.gpa);
-        if (stored.len > 0) feed.agent = try self.gpa.dupe(u8, stored);
-        feed.transcript.images.base = self.nextImageBase();
-        feed.transcript.setThinking(self.options.thinking);
-        feed.transcript.setTools(self.options.tools);
-        feed.activity.timing = .{ .delay_ms = self.pane.feed.activity.timing.delay_ms };
-        feed.hints_timing = .{ .delay_ms = self.pane.feed.hints_timing.delay_ms };
-        try self.feeds.append(self.gpa, feed);
-        return feed;
+        const tab_index = try self.workspace.showSession(
+            self.gpa,
+            self.io,
+            previous,
+            self.rootId(),
+            self.workspaceDefaults(),
+        ) orelse return;
+        try self.showTab(tab_index);
     }
 
     fn dropFeed(self: *Tui, feed: *Feed) void {
@@ -2632,40 +2078,33 @@ pub const Tui = struct {
             // ziglint-ignore: Z026
             images.Uploads.deleteRange(self.tty.writer(), feed.transcript.images.base) catch {};
         }
-        const index = std.mem.findScalar(*Feed, self.feeds.items, feed).?;
-        _ = self.feeds.orderedRemove(index);
-        feed.destroy(self.gpa);
+        self.workspace.dropFeed(self.gpa, feed);
     }
 
     /// Closes `pane` of the current tab. The focus moves to the pane before
     /// it in layout order. Closing the last pane of a tab closes the tab. The
     /// last pane of the last tab stays open.
     pub fn closePane(self: *Tui, pane: *Pane) !void {
-        if (self.panes.items.len == 1) return;
-        const tab = self.currentTab();
-        if (tab.layout.count() == 1) return self.closeTab();
-        const order = try tab.layout.leaves(self.gpa);
-        defer self.gpa.free(order);
-        const at = std.mem.findScalar(*Pane, order, pane).?;
-        tab.layout.remove(self.gpa, pane);
-        if (tab.layout.count() == 1) tab.zoomed = false;
-        if (self.pane == pane) try self.focusPane(order[if (at > 0) at - 1 else 1]);
-        try self.releasePane(pane);
+        switch (try self.workspace.closePane(self.gpa, pane)) {
+            .keep => return,
+            .close_tab => return self.closeTab(),
+            .removed => |removed| {
+                if (removed.next_focus) |next| try self.focusPane(next);
+                try self.releasePane(pane);
+            },
+        }
     }
 
     /// Closes the current tab and shows the tab before it, or the next one
     /// when it is first. The last tab stays open.
     fn closeTab(self: *Tui) !void {
-        if (self.tabs.items.len == 1) return;
-        const panes = try self.currentTab().layout.leaves(self.gpa);
-        defer self.gpa.free(panes);
-        var closed = self.tabs.orderedRemove(self.tab);
-        closed.layout.deinit(self.gpa);
+        const closed = try self.workspace.closeTab(self.gpa) orelse return;
+        defer self.gpa.free(closed.panes);
         var first_err: ?anyerror = null;
-        self.showTab(self.tab -| 1) catch |err| {
+        self.showTab(closed.next_tab) catch |err| {
             first_err = err;
         };
-        for (panes) |pane| {
+        for (closed.panes) |pane| {
             self.releasePane(pane) catch |err| {
                 if (first_err == null) first_err = err;
             };
@@ -2676,13 +2115,9 @@ pub const Tui = struct {
     /// Frees `pane`, which no tab holds. Freeing the last pane on an agent
     /// stops the subscription to it.
     fn releasePane(self: *Tui, pane: *Pane) !void {
-        const index = std.mem.findScalar(*Pane, self.panes.items, pane).?;
-        _ = self.panes.orderedRemove(index);
         self.wheel = null;
         self.screen.last = null;
-        const feed = pane.feed;
-        pane.destroy(self.gpa);
-        if (self.firstPaneOn(feed) != null) return;
+        const feed = self.workspace.releasePane(self.gpa, pane) orelse return;
         defer self.dropFeed(feed);
         if (self.session != null) {
             try self.enqueue(.{ .unsubscribe = try self.gpa.dupe(u8, self.agentOf(feed)) });
@@ -2691,16 +2126,16 @@ pub const Tui = struct {
 
     /// Shows the tab at `index` with the focus on its focused pane.
     fn showTab(self: *Tui, index: u16) !void {
-        self.tab = index;
+        const pane = self.workspace.showTab(index);
         self.wheel = null;
         self.screen.last = null;
-        try self.focusPane(self.currentTab().pane);
+        try self.focusPane(pane);
     }
 
     /// Gives the focus to `pane` of the current tab.
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
+        self.workspace.focusPane(pane);
         self.pane = pane;
-        self.currentTab().pane = pane;
         if (self.hasActiveMode("jobs")) {
             const count = self.agentJobsCount(self.agentOf(pane.feed));
             if (count == 0) {
@@ -2716,48 +2151,31 @@ pub const Tui = struct {
 
     /// The feed of the agent with id `agent`, if a pane shows it.
     fn feedOf(self: *const Tui, agent: []const u8) ?*Feed {
-        const id = protocol.bareId(agent);
-        for (self.feeds.items) |feed| {
-            if (std.mem.eql(u8, self.agentOf(feed), id)) return feed;
-        }
-        return null;
+        return self.workspace.feedOf(agent, self.rootId());
     }
 
     /// The pane that a prompt for `feed` goes back to: the focused pane if it
     /// shows `feed`, or else the first pane that does.
     fn promptPane(self: *const Tui, feed: *const Feed) *Pane {
-        if (self.pane.feed == feed) return self.pane;
-        return self.firstPaneOn(feed).?;
+        return self.workspace.promptPane(feed);
     }
 
     fn noteOutput(self: *Tui, feed: *const Feed) void {
-        for (self.panes.items) |pane| {
-            if (pane.feed == feed) pane.view.noteOutput();
-        }
+        self.workspace.noteOutput(feed);
     }
 
     fn toBottom(self: *Tui, feed: *const Feed) void {
-        for (self.panes.items) |pane| {
-            if (pane.feed == feed) pane.view.toBottom();
-        }
+        self.workspace.toBottom(feed);
     }
 
     /// Drops the last frames that point into the items of `feed`.
     fn forgetFrames(self: *Tui, feed: *const Feed) void {
-        for (self.panes.items) |pane| {
-            if (pane.feed == feed) pane.view.last = null;
-        }
-    }
-
-    /// The first pane that shows `feed`.
-    fn firstPaneOn(self: *const Tui, feed: *const Feed) ?*Pane {
-        for (self.panes.items) |pane| if (pane.feed == feed) return pane;
-        return null;
+        self.workspace.forgetFrames(feed);
     }
 
     /// The id of the agent of `feed`. A feed without an agent follows the root.
     fn agentOf(self: *const Tui, feed: *const Feed) []const u8 {
-        return if (feed.agent.len > 0) feed.agent else self.rootId();
+        return Workspace.agentOf(feed, self.rootId());
     }
 
     /// The id of the session's root agent, or an empty id before the core
@@ -2833,7 +2251,7 @@ pub const Tui = struct {
 
     fn resetChrome(self: *Tui) void {
         self.screen.footer_rows = &.{};
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             pane.view.borders = .{ &.{}, &.{} };
             pane.view.job_rows = &.{};
             pane.view.job_rows_collapsible = false;
@@ -2849,6 +2267,7 @@ pub const Tui = struct {
     /// Expands the configured or default footer and editor border templates
     /// against the current session status.
     fn showChrome(self: *Tui) !void {
+        std.debug.assert(self.pane == self.workspace.pane);
         self.resetChrome();
         const arena = self.chrome_arena.allocator();
         var changes_at: ?i64 = null;
@@ -2859,7 +2278,7 @@ pub const Tui = struct {
         for (footer_rows, made) |row, *segments| segments.* = try chrome.expandRow(arena, row, status);
         self.screen.footer_rows = made;
         const editor = self.options.editor orelse tui_options.default_editor;
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             var shown = if (pane.feed == self.pane.feed) status else try self.feedStatus(arena, pane.feed);
             shown.changes_at = &changes_at;
             pane.view.borders = .{
@@ -2875,14 +2294,14 @@ pub const Tui = struct {
             else
                 null;
         }
-        if (self.key_hints_visible and self.dialogs.isEmpty()) {
-            self.screen.key_hints_prefix = if (self.pending_keys_len > 0)
+        if (self.keymap.hints_visible and self.dialogs.isEmpty()) {
+            self.screen.key_hints_prefix = if (self.keymap.pending_keys_len > 0)
                 status.keys
-            else if (self.mode_depth > 0)
+            else if (self.keymap.mode_depth > 0)
                 status.mode
             else
                 "keys";
-            self.screen.key_hints = try self.collectKeyHints(arena);
+            self.screen.key_hints = try self.keymap.collectHints(arena, self.hintContext());
         } else {
             self.screen.key_hints_prefix = "";
             self.screen.key_hints = &.{};
@@ -2923,8 +2342,8 @@ pub const Tui = struct {
 
     /// The tabs in order, for the tab bar.
     pub fn tabBar(self: *const Tui, arena: std.mem.Allocator) ![]const Screen.Tab {
-        const out = try arena.alloc(Screen.Tab, self.tabs.items.len);
-        for (self.tabs.items, out, 0..) |tab, *entry, index| {
+        const out = try arena.alloc(Screen.Tab, self.workspace.tabs.items.len);
+        for (self.workspace.tabs.items, out, 0..) |tab, *entry, index| {
             const panes = try tab.layout.leaves(arena);
             const running = for (panes) |pane| {
                 if (pane.feed.status.run != null) break true;
@@ -2933,7 +2352,7 @@ pub const Tui = struct {
             entry.* = .{
                 .label = label[0 .. std.mem.findScalar(u8, label, '\n') orelse label.len],
                 .running = running,
-                .current = index == self.tab,
+                .current = index == self.workspace.tab,
             };
         }
         return out;
@@ -3025,109 +2444,8 @@ pub const Tui = struct {
 
     fn armKeyHints(self: *Tui) !void {
         const delay = self.options.key_hints;
-        if (delay == 0 or self.key_hints_visible) return;
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        self.key_hints_due_ms = now_ms + delay;
-        try self.armTimer(delay, onKeyHintsTick);
-    }
-
-    /// Collects the deduplicated next keys available after `self.pending_keys`
-    /// in active mode and global scopes.
-    fn collectKeyHints(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Screen.KeyHint {
-        var out: std.ArrayList(Screen.KeyHint) = .empty;
-        var exclusive = false;
-        var mode_idx = self.mode_depth;
-        while (mode_idx > 0) {
-            mode_idx -= 1;
-            const active = self.mode_stack[mode_idx];
-            try self.collectScopeKeyHints(arena, active.name, &out);
-            if (active.exclusive) exclusive = true;
-        }
-        if (!exclusive) try self.collectScopeKeyHints(arena, null, &out);
-        return out.items;
-    }
-
-    fn collectScopeKeyHints(
-        self: *const Tui,
-        arena: std.mem.Allocator,
-        mode: ?[]const u8,
-        out: *std.ArrayList(Screen.KeyHint),
-    ) std.mem.Allocator.Error!void {
-        var index = self.bindings.items.len;
-        while (index > 0) {
-            index -= 1;
-            const bound = self.bindings.items[index];
-            if (!sameMode(bound.mode, mode)) continue;
-            if (!self.pendingMatches(bound)) continue;
-            var key_buf: [32]u8 = undefined;
-            var w: std.Io.Writer = .fixed(&key_buf);
-            bound.steps[self.pending_keys_len].key.format(&w) catch continue;
-            const step_text = w.buffered();
-            const seen = for (out.items) |existing| {
-                if (std.mem.eql(u8, existing.key, step_text)) break true;
-            } else false;
-            if (seen) continue;
-            if (bound.len > self.pending_keys_len + 1) {
-                try out.append(arena, .{
-                    .key = try arena.dupe(u8, step_text),
-                    .label = "more",
-                    .more = true,
-                });
-                continue;
-            }
-            const action_name = bound.action orelse continue;
-            const label = try self.hintLabel(arena, action_name, bound.args) orelse continue;
-            try out.append(arena, .{
-                .key = try arena.dupe(u8, step_text),
-                .label = label,
-            });
-        }
-    }
-
-    fn hintLabel(
-        self: *const Tui,
-        arena: std.mem.Allocator,
-        action_name: []const u8,
-        args: []const u8,
-    ) std.mem.Allocator.Error!?[]const u8 {
-        if (ownAction(action_name)) |name| {
-            const Args = struct { name: ?[]const u8 = null, to: ?std.json.Value = null, split: ?Split = null };
-            const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-            const json = if (args.len == 0) "{}" else args;
-            const parsed = std.json.parseFromSliceLeaky(Args, arena, json, options) catch Args{};
-            const action = std.meta.stringToEnum(UiAction, name) orelse return name;
-            for (tui_actions) |spec| {
-                if (spec.action == action and !self.applies(spec.when)) return null;
-            }
-            switch (action) {
-                .enter_mode => if (parsed.name) |mode_name| return try arena.print("{s} mode", .{mode_name}),
-                .focus_pane => if (parsed.to) |to| if (to == .string) return try arena.print("Focus {s}", .{to.string}),
-                .focus_tab => if (parsed.to) |to| switch (to) {
-                    .string => |text| return if (std.mem.eql(u8, text, "previous")) "Previous tab" else "Next tab",
-                    .integer => |number| return try arena.print("Tab {d}", .{number}),
-                    else => {},
-                },
-                .open_pane => if (parsed.split) |split| return switch (split) {
-                    .vertical => "Split right",
-                    .horizontal => "Split below",
-                    .tab => "New tab",
-                },
-                else => {},
-            }
-            for (tui_actions) |spec| {
-                if (spec.action != action) continue;
-                if (spec.label.len > 0) return spec.label;
-                if (spec.hint.len > 0) return spec.hint;
-            }
-            return try arena.dupe(u8, name);
-        }
-        const message = self.pane.feed.available orelse return null;
-        for (message.actions) |action| {
-            if (std.mem.eql(u8, action.name, action_name)) {
-                return try arena.dupe(u8, if (action.label.len > 0) action.label else action.name);
-            }
-        }
-        return null;
+        if (self.keymap.armHints(now_ms, delay)) try self.armTimer(delay, onKeyHintsTick);
     }
 
     /// Sets the values named in the JSON object `json` and removes the ones
@@ -3178,8 +2496,8 @@ pub const Tui = struct {
 
     /// The session as the core told it, for the footer and the borders.
     fn feedStatus(self: *const Tui, arena: std.mem.Allocator, feed: *const Feed) !ui_status.Status {
-        const pending_text = try self.formatPendingKeys(arena);
-        const mode_text = try self.formatModes(arena);
+        const pending_text = try self.keymap.formatPending(arena);
+        const mode_text = try self.keymap.formatModes(arena);
         const session = self.session orelse return .{
             .model = "",
             .cwd = "",
@@ -3244,7 +2562,7 @@ pub const Tui = struct {
     fn armGroupReveal(self: *Tui) !void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         var earliest: ?i64 = null;
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             if (!self.shows(pane)) continue;
             const at = pane.feed.transcript.nextGroupRevealAt(now_ms) orelse continue;
             earliest = @min(at, earliest orelse at);
@@ -3257,7 +2575,7 @@ pub const Tui = struct {
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
         for (self.screen.footer_rows) |row| fastest = fastestIn(row, fastest);
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             if (self.shows(pane)) fastest = paneSpinInterval(pane, fastest);
         }
         return fastest;
@@ -3300,14 +2618,14 @@ pub const Tui = struct {
     }
 
     fn clearMemos(self: *Tui) void {
-        for (self.panes.items) |pane| pane.view.clearMemo();
+        self.workspace.clearMemos();
     }
 
     /// Moves the notices that highlighting left into their transcripts.
     /// Returns whether a transcript changed.
     fn drainSyntaxNotices(self: *Tui) bool {
         var changed = false;
-        for (self.feeds.items) |feed| {
+        for (self.workspace.feeds.items) |feed| {
             const generation = feed.transcript.generation;
             feed.transcript.drainSyntaxNotice();
             changed = changed or feed.transcript.generation != generation;
@@ -3323,7 +2641,7 @@ pub const Tui = struct {
             for (notice.agents) |id| self.gpa.free(id);
             self.gpa.free(notice.agents);
         }
-        for (self.feeds.items) |feed| {
+        for (self.workspace.feeds.items) |feed| {
             const wanted = if (notice.agents.len > 0)
                 for (notice.agents) |id| {
                     if (std.mem.eql(u8, self.agentOf(feed), id)) break true;
@@ -3343,8 +2661,7 @@ pub const Tui = struct {
 
     /// Whether `pane` is visible in the current tab.
     fn shows(self: *const Tui, pane: *Pane) bool {
-        const tab = self.currentTab();
-        return if (tab.zoomed) pane == self.pane else tab.layout.contains(pane);
+        return self.workspace.shows(pane);
     }
 
     /// Shows a new selection in the transcript. Takes ownership of the
@@ -3402,31 +2719,19 @@ pub const Tui = struct {
             var next_look_arena: std.heap.ArenaAllocator = .init(self.gpa);
             errdefer next_look_arena.deinit();
             const cloned = try next_look.clone(next_look_arena.allocator());
-            for (self.panes.items) |pane| pane.view.setLook(cloned);
-            for (self.saved.items) |saved| {
-                for (saved.panes.items) |pane| pane.view.setLook(cloned);
-            }
+            self.workspace.setLook(cloned);
             self.screen.setLook(cloned);
             self.look_arena.deinit();
             self.look_arena = next_look_arena;
         }
         if (options.thinking != self.options.thinking) {
-            for (self.feeds.items) |feed| feed.transcript.setThinking(options.thinking);
-            for (self.saved.items) |saved| {
-                for (saved.feeds.items) |feed| feed.transcript.setThinking(options.thinking);
-            }
+            self.workspace.setThinking(options.thinking);
         }
         if (options.tools != self.options.tools) {
-            for (self.feeds.items) |feed| feed.transcript.setTools(options.tools);
-            for (self.saved.items) |saved| {
-                for (saved.feeds.items) |feed| feed.transcript.setTools(options.tools);
-            }
+            self.workspace.setTools(options.tools);
         }
         if (options.timestamps != self.options.timestamps) {
-            for (self.panes.items) |pane| pane.view.timestamps = options.timestamps;
-            for (self.saved.items) |saved| {
-                for (saved.panes.items) |pane| pane.view.timestamps = options.timestamps;
-            }
+            self.workspace.setTimestamps(options.timestamps);
         }
         try self.reloadLanguages(options.syntax.grammars);
         self.reconcileModes(options.modes);
@@ -3435,7 +2740,7 @@ pub const Tui = struct {
         self.options_arena = next_arena;
         arena_committed = true;
         try self.applyBindings(self.options.keys, true);
-        for (self.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
+        for (self.workspace.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
         try self.showChrome();
     }
 
@@ -3471,7 +2776,7 @@ pub const Tui = struct {
         self.next_shape = .default;
         defer {
             if (self.ctx.redraw) self.dirty = true;
-            for (self.panes.items) |pane| {
+            for (self.workspace.panes.items) |pane| {
                 if (self.shows(pane)) pane.view.afterMouse();
             }
             if (self.next_shape != self.mouse_shape) {
@@ -3496,7 +2801,7 @@ pub const Tui = struct {
         }
         try self.runCommands();
         var toggled = false;
-        for (self.panes.items) |pane| if (pane.view.job_rows_toggled) {
+        for (self.workspace.panes.items) |pane| if (pane.view.job_rows_toggled) {
             pane.view.job_rows_toggled = false;
             pane.jobs_expanded = !pane.jobs_expanded;
             toggled = true;
@@ -3555,27 +2860,8 @@ pub const Tui = struct {
         }
     }
 
-    fn isKnownUiAction(name: []const u8) bool {
-        return std.meta.stringToEnum(UiAction, name) != null;
-    }
-
-    fn findModeIn(modes: tui_options.Modes, mode_name: []const u8) ?tui_options.Mode {
-        if (!keys.isValidMode(mode_name)) return null;
-        for (modes.items) |mode| {
-            if (std.mem.eql(u8, mode.name, mode_name)) return mode;
-        }
-        return null;
-    }
-
-    fn hasMode(self: *const Tui, mode_name: []const u8) bool {
-        return findModeIn(self.options.modes, mode_name) != null;
-    }
-
     fn hasActiveMode(self: *const Tui, mode_name: []const u8) bool {
-        for (self.mode_stack[0..self.mode_depth]) |active| {
-            if (std.mem.eql(u8, active.name, mode_name)) return true;
-        }
-        return false;
+        return self.keymap.hasActiveMode(mode_name);
     }
 
     fn syncTranscriptFocus(self: *Tui, was_transcript: bool) void {
@@ -3584,43 +2870,8 @@ pub const Tui = struct {
 
     fn reconcileModes(self: *Tui, modes: tui_options.Modes) void {
         const was_transcript = self.hasActiveMode("transcript");
-        var kept: u8 = 0;
-        for (0..self.mode_depth) |i| {
-            const active = self.mode_stack[i];
-            const found = findModeIn(modes, active.name) orelse continue;
-            self.mode_stack[kept] = .{ .name = found.name, .exclusive = found.exclusive, .once = active.once };
-            kept += 1;
-        }
-        self.mode_depth = kept;
+        self.keymap.reconcileModes(modes);
         self.syncTranscriptFocus(was_transcript);
-    }
-
-    fn formatPendingKeys(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        if (self.pending_keys_len == 0) return "";
-        var out: std.Io.Writer.Allocating = .init(arena);
-        for (self.pending_keys[0..self.pending_keys_len], 0..) |step, i| {
-            if (i > 0) out.writer.writeByte('>') catch return error.OutOfMemory;
-            step.format(&out.writer) catch return error.OutOfMemory;
-        }
-        return out.written();
-    }
-
-    fn formatModes(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        if (self.mode_depth == 0) return "";
-        var out: std.Io.Writer.Allocating = .init(arena);
-        for (self.mode_stack[0..self.mode_depth], 0..) |active, i| {
-            if (i > 0) out.writer.writeByte(' ') catch return error.OutOfMemory;
-            out.writer.writeAll(active.name) catch return error.OutOfMemory;
-        }
-        return out.written();
-    }
-
-    fn removeModeAt(self: *Tui, idx: u8) void {
-        var i = idx;
-        while (i + 1 < self.mode_depth) : (i += 1) {
-            self.mode_stack[i] = self.mode_stack[i + 1];
-        }
-        self.mode_depth -= 1;
     }
 
     fn enterMode(self: *Tui, args: []const u8) !void {
@@ -3632,10 +2883,10 @@ pub const Tui = struct {
             .ignore_unknown_fields = true,
         }) catch return self.note(self.pane.feed, .err, "enter_mode takes { name, once? }");
         const mode_name = parsed.name orelse return self.note(self.pane.feed, .err, "enter_mode takes { name, once? }");
-        const found = findModeIn(self.options.modes, mode_name) orelse {
+        const found = Keymap.findMode(self.options.modes, mode_name) orelse {
             return self.note(self.pane.feed, .err, try arena.print("the TUI has no mode {s}", .{mode_name}));
         };
-        if (self.mode_depth >= max_mode_depth) {
+        if (self.keymap.mode_depth >= Keymap.max_mode_depth) {
             return self.note(self.pane.feed, .err, "too many active modes");
         }
         if (std.mem.eql(u8, found.name, "jobs")) {
@@ -3645,12 +2896,11 @@ pub const Tui = struct {
             }
             self.jobs_selected = 0;
         }
-        self.mode_stack[self.mode_depth] = .{
+        _ = self.keymap.pushMode(.{
             .name = found.name,
             .exclusive = found.exclusive,
             .once = parsed.once,
-        };
-        self.mode_depth += 1;
+        });
         if (std.mem.eql(u8, found.name, "transcript") and self.pane.view.focus == null) {
             _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .last);
         }
@@ -3660,7 +2910,7 @@ pub const Tui = struct {
         for (self.jobs.items) |job| job.deinit(self.gpa);
         self.jobs.clearRetainingCapacity();
         self.jobs_selected = 0;
-        for (self.panes.items) |pane| {
+        for (self.workspace.panes.items) |pane| {
             pane.jobs_expanded = false;
             pane.view.job_rows = &.{};
             pane.view.job_rows_collapsible = false;
@@ -3766,14 +3016,7 @@ pub const Tui = struct {
     }
 
     fn popModeNamed(self: *Tui, name: []const u8) void {
-        var i = self.mode_depth;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, self.mode_stack[i].name, name)) {
-                self.removeModeAt(i);
-                return;
-            }
-        }
+        _ = self.keymap.popModeNamed(name);
     }
 
     fn syncTranscriptJobs(self: *Tui, feed: *Feed) void {
@@ -4101,14 +3344,13 @@ pub const Tui = struct {
         self.screen.last = null;
         self.pane.view.last = null;
         self.pane.view.focusItem(idx);
-        if (!self.hasActiveMode("transcript") and self.mode_depth < max_mode_depth) {
-            if (findModeIn(self.options.modes, "transcript")) |mode| {
-                self.mode_stack[self.mode_depth] = .{
+        if (!self.hasActiveMode("transcript")) {
+            if (Keymap.findMode(self.options.modes, "transcript")) |mode| {
+                _ = self.keymap.pushMode(.{
                     .name = mode.name,
                     .exclusive = mode.exclusive,
                     .once = false,
-                };
-                self.mode_depth += 1;
+                });
             }
         }
     }
@@ -4123,9 +3365,7 @@ pub const Tui = struct {
     }
 
     fn cancelPendingKeys(self: *Tui) void {
-        self.pending_keys_len = 0;
-        self.key_hints_visible = false;
-        self.key_hints_due_ms = null;
+        self.keymap.cancelPending();
     }
 
     /// Parses and installs `list` as the active key bindings.
@@ -4134,36 +3374,21 @@ pub const Tui = struct {
         list: []const tui_options.KeyBinding,
         notify_errors: bool,
     ) std.mem.Allocator.Error!void {
-        self.cancelPendingKeys();
-        self.bindings.clearRetainingCapacity();
-        if (notify_errors) {
-            for (self.options.modes.items) |mode| {
-                if (!keys.isValidMode(mode.name)) try self.notifyFmt("the TUI cannot use the mode {s}", .{mode.name});
-            }
-        }
-        try self.bindings.ensureTotalCapacity(self.gpa, list.len);
-        for (list) |binding| {
-            const bound = Bound.of(self.options_arena.allocator(), binding) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidKey => {
-                    if (notify_errors) try self.notifyFmt("the TUI cannot read the key {s}", .{binding.key});
-                    continue;
-                },
-            };
-            if (bound.mode) |mode_name| {
-                if (!self.hasMode(mode_name)) {
-                    if (notify_errors) try self.notifyFmt("the TUI has no mode {s}", .{mode_name});
-                    continue;
-                }
-            }
-            if (bound.action) |action_name| if (ownAction(action_name)) |wanted| {
-                if (!isKnownUiAction(wanted)) {
-                    if (notify_errors) try self.notifyFmt("the TUI has no action {s}", .{wanted});
-                    continue;
-                }
-            };
-            self.bindings.appendAssumeCapacity(bound);
-        }
+        var problems: std.ArrayList(Keymap.Problem) = .empty;
+        defer problems.deinit(self.gpa);
+        try self.keymap.apply(
+            self.gpa,
+            self.options_arena.allocator(),
+            self.options.modes,
+            list,
+            if (notify_errors) &problems else null,
+        );
+        for (problems.items) |problem| switch (problem) {
+            .invalid_mode => |name| try self.notifyFmt("the TUI cannot use the mode {s}", .{name}),
+            .invalid_key => |key_text| try self.notifyFmt("the TUI cannot read the key {s}", .{key_text}),
+            .unknown_mode => |name| try self.notifyFmt("the TUI has no mode {s}", .{name}),
+            .unknown_action => |name| try self.notifyFmt("the TUI has no action {s}", .{name}),
+        };
     }
 
     /// Whether the core said that the action `name` can run now.
@@ -4182,65 +3407,44 @@ pub const Tui = struct {
         done: KeyResult,
     };
 
-    fn sameMode(a: ?[]const u8, b: ?[]const u8) bool {
-        const left = a orelse return b == null;
-        const right = b orelse return false;
-        return std.mem.eql(u8, left, right);
-    }
-
-    fn pendingMatches(self: *const Tui, bound: Bound) bool {
-        if (bound.len <= self.pending_keys_len) return false;
-        for (0..self.pending_keys_len) |i| {
-            if (!bound.steps[i].key.eql(self.pending_keys[i])) return false;
-        }
-        return true;
-    }
-
     /// Matches `[pending_keys..., key]` against bindings in one mode scope
     /// (or global when `mode == null`), newest first.
     fn matchInScope(self: *Tui, key: vaxis.Key, mode: ?[]const u8, dialog_open: bool) !ScopeMatch {
-        const next_len: u8 = self.pending_keys_len + 1;
-        self.bindings.lockPointers();
-        defer self.bindings.unlockPointers();
-        var index = self.bindings.items.len;
-        while (index > 0) {
-            index -= 1;
-            const bound = self.bindings.items[index];
-            if (!sameMode(bound.mode, mode)) continue;
-            if (!self.pendingMatches(bound)) continue;
-            if (!bound.steps[self.pending_keys_len].matches(key)) continue;
-            if (bound.len > next_len) {
-                if (dialog_open) continue;
-                return .{ .prefix = bound.steps[self.pending_keys_len].key };
-            }
-            const action_name = bound.action orelse {
+        self.keymap.bindings.lockPointers();
+        defer self.keymap.bindings.unlockPointers();
+        var iter = self.keymap.matchScope(key, mode, dialog_open);
+        while (iter.next()) |hit| switch (hit) {
+            .prefix => |step| return .{ .prefix = step },
+            .blocked => {
                 self.cancelPendingKeys();
                 return .blocked;
-            };
-            const saved_len = self.pending_keys_len;
-            self.pending_keys_len = 0;
-            if (ownAction(action_name)) |name| {
-                const result = try self.runUiAction(name, bound.args);
-                if (result == .passed) {
-                    self.pending_keys_len = saved_len;
+            },
+            .action => |act| {
+                const saved_len = self.keymap.pending_keys_len;
+                self.keymap.pending_keys_len = 0;
+                if (ownAction(act.name)) |name| {
+                    const result = try self.runUiAction(name, act.args);
+                    if (result == .passed) {
+                        self.keymap.pending_keys_len = saved_len;
+                        continue;
+                    }
+                    if (std.mem.eql(u8, name, "show_keys")) {
+                        self.keymap.pending_keys_len = 0;
+                        self.keymap.hints_due_ms = null;
+                    } else {
+                        self.cancelPendingKeys();
+                    }
+                    return .{ .done = result };
+                }
+                if (dialog_open or !self.canRun(act.name)) {
+                    self.keymap.pending_keys_len = saved_len;
                     continue;
                 }
-                if (std.mem.eql(u8, name, "show_keys")) {
-                    self.pending_keys_len = 0;
-                    self.key_hints_due_ms = null;
-                } else {
-                    self.cancelPendingKeys();
-                }
-                return .{ .done = result };
-            }
-            if (dialog_open or !self.canRun(action_name)) {
-                self.pending_keys_len = saved_len;
-                continue;
-            }
-            self.cancelPendingKeys();
-            try self.runCoreAction(action_name, bound.args);
-            return .{ .done = .handled };
-        }
+                self.cancelPendingKeys();
+                try self.runCoreAction(act.name, act.args);
+                return .{ .done = .handled };
+            },
+        };
         return .none;
     }
 
@@ -4257,36 +3461,35 @@ pub const Tui = struct {
             .answered => |answered| return try self.answer(answered),
         }
         const dialog_open = outcome == .ignored;
-        const had_pending = self.pending_keys_len > 0;
-        const was_help_open = self.key_hints_visible and !had_pending;
+        const had_pending = self.keymap.pending_keys_len > 0;
+        const was_help_open = self.keymap.hints_visible and !had_pending;
         if (had_pending and key.matches(vaxis.Key.escape, .{})) {
             self.cancelPendingKeys();
             return .handled;
         }
         if (was_help_open and key.matches(vaxis.Key.escape, .{})) {
-            self.key_hints_visible = false;
+            self.keymap.hints_visible = false;
             return .handled;
         }
         var exclusive = false;
-        if (!dialog_open and self.mode_depth > 0) {
-            const top = self.mode_depth - 1;
-            var idx = self.mode_depth;
+        if (!dialog_open and self.keymap.mode_depth > 0) {
+            const top = self.keymap.mode_depth - 1;
+            var idx = self.keymap.mode_depth;
             while (idx > 0) {
                 idx -= 1;
-                const active = self.mode_stack[idx];
-                const depth_before = self.mode_depth;
+                const active = self.keymap.mode_stack[idx];
+                const depth_before = self.keymap.mode_depth;
                 switch (try self.matchInScope(key, active.name, false)) {
                     .prefix => |step| {
-                        if (was_help_open) self.key_hints_visible = false;
-                        self.pending_keys[self.pending_keys_len] = step;
-                        self.pending_keys_len += 1;
+                        if (was_help_open) self.keymap.hints_visible = false;
+                        self.keymap.pushPending(step);
                         try self.armKeyHints();
                         return .handled;
                     },
                     .blocked => return .handled,
                     .done => |result| {
-                        if (active.once and self.mode_depth == depth_before and idx < self.mode_depth) {
-                            self.removeModeAt(idx);
+                        if (active.once and self.keymap.mode_depth == depth_before and idx < self.keymap.mode_depth) {
+                            self.keymap.removeModeAt(idx);
                         }
                         return result;
                     },
@@ -4294,7 +3497,7 @@ pub const Tui = struct {
                 }
                 if (idx == top and !had_pending and key.matches(vaxis.Key.escape, .{})) {
                     const was_transcript = self.hasActiveMode("transcript");
-                    self.mode_depth -= 1;
+                    _ = self.keymap.popMode();
                     self.syncTranscriptFocus(was_transcript);
                     return .handled;
                 }
@@ -4303,12 +3506,11 @@ pub const Tui = struct {
         }
         if (exclusive) {
             if (key.matches('?', .{})) {
-                self.key_hints_due_ms = null;
-                self.key_hints_visible = !self.key_hints_visible;
+                self.keymap.toggleHints();
                 return .handled;
             }
             if (had_pending) self.cancelPendingKeys();
-            if (was_help_open) self.key_hints_visible = false;
+            if (was_help_open) self.keymap.hints_visible = false;
             return .handled;
         }
         if (!had_pending and !dialog_open and key.matches(vaxis.Key.escape, .{})) {
@@ -4323,9 +3525,8 @@ pub const Tui = struct {
         }
         switch (try self.matchInScope(key, null, dialog_open)) {
             .prefix => |step| {
-                if (was_help_open) self.key_hints_visible = false;
-                self.pending_keys[self.pending_keys_len] = step;
-                self.pending_keys_len += 1;
+                if (was_help_open) self.keymap.hints_visible = false;
+                self.keymap.pushPending(step);
                 try self.armKeyHints();
                 return .handled;
             },
@@ -4335,14 +3536,13 @@ pub const Tui = struct {
         }
         if (had_pending) {
             if (key.matches('?', .{})) {
-                self.key_hints_due_ms = null;
-                self.key_hints_visible = !self.key_hints_visible;
+                self.keymap.toggleHints();
                 return .handled;
             }
             self.cancelPendingKeys();
             return .handled;
         }
-        if (was_help_open) self.key_hints_visible = false;
+        if (was_help_open) self.keymap.hints_visible = false;
         if (outcome == .none) _ = try self.pane.editor.handleUnboundKey(key, self.focusedPaneWidth());
         return .handled;
     }
@@ -4601,15 +3801,7 @@ pub const Tui = struct {
     }
 
     fn keyForAction(self: *const Tui, action_name: []const u8) ?[]const u8 {
-        var index = self.bindings.items.len;
-        while (index > 0) {
-            index -= 1;
-            const binding = self.bindings.items[index];
-            if (binding.mode != null) continue;
-            const name = binding.action orelse continue;
-            if (std.mem.eql(u8, name, action_name)) return binding.key_text;
-        }
-        return null;
+        return self.keymap.keyForAction(action_name);
     }
 
     fn activeModelLevels(self: *const Tui) []const protocol.Level {
@@ -4654,19 +3846,19 @@ pub const Tui = struct {
         return arena.dupe(u8, description);
     }
 
-    fn applies(self: *const Tui, when: TuiActionSpec.When) bool {
+    fn hintContext(self: *const Tui) Keymap.HintContext {
         const model_count = if (self.session) |session| session.models.len else 0;
         const level_count = self.activeModelLevels().len;
-        return switch (when) {
-            .always => true,
-            .has_models => model_count > 0,
-            .multi_models => model_count >= 2,
-            .has_levels => level_count > 0,
-            .multi_levels => level_count >= 2,
-            .has_agents => self.hasChildren(),
-            .multi_panes => self.panes.items.len > 1,
-            .split_tab => self.currentTab().layout.count() > 1,
-            .multi_tabs => self.tabs.items.len > 1,
+        return .{
+            .has_models = model_count > 0,
+            .multi_models = model_count >= 2,
+            .has_levels = level_count > 0,
+            .multi_levels = level_count >= 2,
+            .has_agents = self.hasChildren(),
+            .multi_panes = self.workspace.panes.items.len > 1,
+            .split_tab = self.currentTab().layout.count() > 1,
+            .multi_tabs = self.workspace.tabs.items.len > 1,
+            .available = if (self.pane.feed.available) |message| message.actions else &.{},
         };
     }
 
@@ -4679,10 +3871,11 @@ pub const Tui = struct {
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
+        const ctx = self.hintContext();
 
         for (tui_actions) |spec| {
             if (spec.label.len == 0) continue;
-            if (!self.applies(spec.when)) continue;
+            if (!ctx.applies(spec.when)) continue;
             var name_buf: [64]u8 = undefined;
             const full_name = std.mem.print(
                 &name_buf,
@@ -5185,7 +4378,7 @@ pub const Tui = struct {
             .rename_session => try self.openRenameInput(),
             .open_pane => try self.openPaneAction(args),
             .pick_agent => if (!try self.pickAgentAction(args)) return .passed,
-            .close_pane => if (self.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
+            .close_pane => if (self.workspace.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
             .close_other_panes => {
                 const tree = &self.currentTab().layout;
                 if (tree.count() == 1) return .passed;
@@ -5195,7 +4388,7 @@ pub const Tui = struct {
                     try self.closePane(if (order[0] == self.pane) order[1] else order[0]);
                 }
             },
-            .close_tab => if (self.tabs.items.len > 1) try self.closeTab() else return .passed,
+            .close_tab => if (self.workspace.tabs.items.len > 1) try self.closeTab() else return .passed,
             .focus_tab => {
                 const Args = struct { to: std.json.Value = .{ .string = "next" } };
                 var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -5203,12 +4396,15 @@ pub const Tui = struct {
                 const json = if (args.len == 0) "{}" else args;
                 const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
                 const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, options) catch null;
-                const index = if (parsed) |value| tabIndex(value.to, self.tab, self.tabs.items.len) else null;
+                const index = if (parsed) |value|
+                    Workspace.tabIndex(value.to, self.workspace.tab, self.workspace.tabs.items.len)
+                else
+                    null;
                 const to = index orelse {
                     try self.notify("focus_tab takes { to = \"next\", \"previous\" or a tab number }");
                     return .handled;
                 };
-                if (self.tabs.items.len == 1 or to >= self.tabs.items.len) return .passed;
+                if (self.workspace.tabs.items.len == 1 or to >= self.workspace.tabs.items.len) return .passed;
                 try self.showTab(to);
             },
             .focus_pane => {
@@ -5260,21 +4456,16 @@ pub const Tui = struct {
             },
             .enter_mode => try self.enterMode(args),
             .exit_mode => {
-                if (self.mode_depth == 0) return .passed;
                 const was_transcript = self.hasActiveMode("transcript");
-                self.mode_depth -= 1;
+                if (!self.keymap.popMode()) return .passed;
                 self.syncTranscriptFocus(was_transcript);
             },
             .exit_all_modes => {
-                if (self.mode_depth == 0) return .passed;
                 const was_transcript = self.hasActiveMode("transcript");
-                self.mode_depth = 0;
+                if (!self.keymap.clearModes()) return .passed;
                 self.syncTranscriptFocus(was_transcript);
             },
-            .show_keys => {
-                self.key_hints_due_ms = null;
-                self.key_hints_visible = !self.key_hints_visible;
-            },
+            .show_keys => self.keymap.toggleHints(),
             .focus_next => _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .next),
             .focus_prev => {
                 _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .prev);
@@ -5381,11 +4572,12 @@ pub const Tui = struct {
     }
 
     fn render(self: *Tui, win: vaxis.Window) !void {
-        for (self.feeds.items) |feed| {
+        std.debug.assert(self.pane == self.workspace.pane);
+        for (self.workspace.feeds.items) |feed| {
             feed.queued.lockPointers();
             feed.transcript.items.lockPointers();
         }
-        defer for (self.feeds.items) |feed| {
+        defer for (self.workspace.feeds.items) |feed| {
             feed.queued.unlockPointers();
             feed.transcript.items.unlockPointers();
         };
@@ -5413,27 +4605,11 @@ pub const Tui = struct {
                 .focused = pane == self.pane,
             };
         }
-        self.screen.tabs = if (self.tabs.items.len > 1) try self.tabBar(arena) else &.{};
+        self.screen.tabs = if (self.workspace.tabs.items.len > 1) try self.tabBar(arena) else &.{};
         defer self.screen.tabs = &.{};
         try self.screen.render(win, panes);
     }
 };
-
-/// The index of the tab that a `focus_tab` target names: "next",
-/// "previous" or a tab number from 1. Null for anything else.
-fn tabIndex(to: std.json.Value, at: u16, count: usize) ?u16 {
-    const len: u16 = @intCast(count);
-    return switch (to) {
-        .string => |name| if (std.mem.eql(u8, name, "next"))
-            (at + 1) % len
-        else if (std.mem.eql(u8, name, "previous"))
-            (at + len - 1) % len
-        else
-            null,
-        .integer => |number| if (number >= 1 and number <= std.math.maxInt(u16)) @intCast(number - 1) else null,
-        else => null,
-    };
-}
 
 /// Reports whether two timers target the same widget and event handler.
 /// A widget can arm one timer per handler.
@@ -6124,7 +5300,7 @@ test "a pane on the root's /0 id shows the root's feed" {
 
     try tui.openPane("s/0", .vertical);
     try testing.expectEqual(root.feed, tui.pane.feed);
-    try testing.expectEqual(1, tui.feeds.items.len);
+    try testing.expectEqual(1, tui.workspace.feeds.items.len);
     try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
@@ -6451,11 +5627,11 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     // Splitting works even before any child agents exist, sharing the current agent's feed.
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('v');
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expectEqual(root.feed, tui.pane.feed);
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('q');
-    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(1, tui.workspace.panes.items.len);
 
     try testing.expect(try tui.handle(palette_key));
     for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
@@ -6503,7 +5679,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     // Open a split pane (on root), then switch that pane to "check the diff".
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('v');
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "switch agent");
     try harness.key(vaxis.Key.enter);
@@ -6519,7 +5695,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.dialogs.isEmpty());
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expectEqualStrings("a/b", tui.agentOf(tui.pane.feed));
     try testing.expectEqualStrings("a/b", lastMethod(&harness).replay.agent);
 
@@ -6530,7 +5706,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.pane != root);
     try testing.expectEqual(root.feed, tui.pane.feed);
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expectEqualStrings("a/b", lastMethod(&harness).unsubscribe);
 }
 
@@ -6588,7 +5764,7 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
     try testing.expectEqual(root, tui.pane);
-    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(1, tui.workspace.panes.items.len);
 
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("late"), .time = 0 } });
     try testing.expectEqual(0, root.feed.transcript.items.items.len);
@@ -6720,14 +5896,14 @@ test "ctrl+s q closes the focused pane and ctrl+s o closes the others" {
 
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('q');
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expectEqual(layout.Rect{ .x = 41, .y = 0, .width = 39, .height = 24 }, try rectOf(tui, tui.pane));
 
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('h');
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('o');
-    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(1, tui.workspace.panes.items.len);
     try testing.expectEqual(root, tui.pane);
     try testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 80, .height = 24 }, try rectOf(tui, root));
 }
@@ -6793,7 +5969,7 @@ test "a split that leaves a pane too small is refused with a notice" {
 
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('v');
-    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(1, tui.workspace.panes.items.len);
     try testing.expectEqual(root, tui.pane);
     const items = root.feed.transcript.items.items;
     try testing.expectEqualStrings("the screen has no room for another pane there", items[items.len - 1].notice.text);
@@ -6806,13 +5982,13 @@ test "opening a pane leaves every pane open or freed once after an error" {
     const tui = harness.tui;
 
     for ([_]Tui.Split{ .vertical, .tab }) |split| {
-        defer Tui.open_pane_tw.reset();
-        Tui.open_pane_tw.errorAlways(.fits, error.OutOfMemory);
+        defer Workspace.place_tw.reset();
+        Workspace.place_tw.errorAlways(.fits, error.OutOfMemory);
         try testing.expectError(error.OutOfMemory, tui.openPane("s/1", split));
-        try Tui.open_pane_tw.end(.reset);
-        try testing.expectEqual(1, tui.panes.items.len);
-        try testing.expectEqual(1, tui.feeds.items.len);
-        try testing.expectEqual(1, tui.tabs.items.len);
+        try Workspace.place_tw.end(.reset);
+        try testing.expectEqual(1, tui.workspace.panes.items.len);
+        try testing.expectEqual(1, tui.workspace.feeds.items.len);
+        try testing.expectEqual(1, tui.workspace.tabs.items.len);
         try testing.expectEqual(1, tui.currentTab().layout.count());
     }
     {
@@ -6820,7 +5996,7 @@ test "opening a pane leaves every pane open or freed once after an error" {
         Tui.open_pane_tw.errorAlways(.focus, error.OutOfMemory);
         try testing.expectError(error.OutOfMemory, tui.openPane("s/1", .vertical));
         try Tui.open_pane_tw.end(.reset);
-        try testing.expectEqual(2, tui.panes.items.len);
+        try testing.expectEqual(2, tui.workspace.panes.items.len);
         try testing.expectEqual(2, tui.currentTab().layout.count());
     }
     {
@@ -6829,8 +6005,8 @@ test "opening a pane leaves every pane open or freed once after an error" {
         Tui.open_pane_tw.errorAlways(.notify_refused, error.OutOfMemory);
         try testing.expectError(error.OutOfMemory, tui.openPane("s/2", .vertical));
         try Tui.open_pane_tw.end(.reset);
-        try testing.expectEqual(2, tui.panes.items.len);
-        try testing.expectEqual(2, tui.feeds.items.len);
+        try testing.expectEqual(2, tui.workspace.panes.items.len);
+        try testing.expectEqual(2, tui.workspace.feeds.items.len);
     }
 }
 
@@ -6848,17 +6024,17 @@ test "ctrl+s c opens an agent in a new tab after the current one" {
     const root = tui.pane;
 
     try splitWith(&harness, 'c', "one");
-    try testing.expectEqual(2, tui.tabs.items.len);
-    try testing.expectEqual(1, tui.tab);
+    try testing.expectEqual(2, tui.workspace.tabs.items.len);
+    try testing.expectEqual(1, tui.workspace.tab);
     try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
     try testing.expectEqual(layout.Rect{ .x = 0, .y = 1, .width = 80, .height = 23 }, try rectOf(tui, tui.pane));
 
     try prefixed(&harness, 'p');
     try splitWith(&harness, 'c', "two");
-    try testing.expectEqual(3, tui.tabs.items.len);
-    try testing.expectEqual(1, tui.tab);
+    try testing.expectEqual(3, tui.workspace.tabs.items.len);
+    try testing.expectEqual(1, tui.workspace.tab);
     try testing.expectEqualStrings("s/2", tui.agentOf(tui.pane.feed));
-    try testing.expectEqual(root, tui.tabs.items[0].pane);
+    try testing.expectEqual(root, tui.workspace.tabs.items[0].pane);
 }
 
 test "switching tabs keeps each tab's splits and focus" {
@@ -6873,7 +6049,7 @@ test "switching tabs keeps each tab's splits and focus" {
     const two = tui.pane;
 
     try prefixed(&harness, 'n');
-    try testing.expectEqual(0, tui.tab);
+    try testing.expectEqual(0, tui.workspace.tab);
     try testing.expectEqual(root, tui.pane);
     const placed = try tui.placement(testing.allocator);
     defer testing.allocator.free(placed);
@@ -6912,15 +6088,15 @@ test "closing a tab's last pane closes the tab and the last pane of the last tab
     try splitWith(&harness, 'c', "one");
 
     try prefixed(&harness, 'q');
-    try testing.expectEqual(1, tui.tabs.items.len);
-    try testing.expectEqual(0, tui.tab);
+    try testing.expectEqual(1, tui.workspace.tabs.items.len);
+    try testing.expectEqual(0, tui.workspace.tab);
     try testing.expectEqual(root, tui.pane);
     try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
     try testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 80, .height = 24 }, try rectOf(tui, root));
 
     try prefixed(&harness, 'q');
     try prefixed(&harness, 'x');
-    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(1, tui.workspace.panes.items.len);
     try testing.expectEqual(root, tui.pane);
 }
 
@@ -6935,8 +6111,8 @@ test "ctrl+s x closes the tab and stops only the agents that no other pane shows
     const sent = harness.sent.requests.items.len;
 
     try prefixed(&harness, 'x');
-    try testing.expectEqual(1, tui.tabs.items.len);
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(1, tui.workspace.tabs.items.len);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expectEqual(sent + 1, harness.sent.requests.items.len);
     try testing.expectEqualStrings("s/2", lastMethod(&harness).unsubscribe);
     try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
@@ -6986,7 +6162,7 @@ test "a click on the tab bar switches tabs" {
     try testing.expect(screen.style(6, 0).reverse);
 
     try click(tui, 0, 1);
-    try testing.expectEqual(0, tui.tab);
+    try testing.expectEqual(0, tui.workspace.tab);
     try testing.expectEqual(root, tui.pane);
 }
 
@@ -8808,14 +7984,14 @@ test "each session keeps its panes while another session shows" {
 
     var from = harness.sent.requests.items.len;
     try reattach(&harness, "t");
-    try testing.expectEqual(1, tui.panes.items.len);
-    try testing.expectEqual(1, tui.feeds.items.len);
+    try testing.expectEqual(1, tui.workspace.panes.items.len);
+    try testing.expectEqual(1, tui.workspace.feeds.items.len);
     try testing.expectEqualStrings("", tui.pane.editor.slice());
     try testing.expectEqualDeep(&[_][]const u8{"t"}, try subscribedSince(arena, &harness, from));
 
     from = harness.sent.requests.items.len;
     try reattach(&harness, "s");
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
     try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
     try testing.expectEqualDeep(&[_][]const u8{ "s", "s/1" }, try subscribedSince(arena, &harness, from));
@@ -8831,7 +8007,7 @@ test "a detach stops the spinner of every pane" {
     try tui.openPane("s/1", .vertical);
     try harness.applyFor("s/1", .{ .status = .{ .run = test_run } });
     try tui.focusPane(root);
-    const child = tui.panes.items[1];
+    const child = tui.workspace.panes.items[1];
     try testing.expect(child.feed.status.run != null);
 
     try reattach(&harness, "s");
@@ -10090,37 +9266,37 @@ test "key sequences match, drop unmatched keys, cancel on esc and obey newest-av
 
     // When mine.plain is unavailable, ctrl+s falls through to the older prefix.
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
     try testing.expect(tui.pane.view.timestamps);
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
     try testing.expectEqualStrings("", tui.pane.editor.slice());
 
     // Unmatched key after prefix cancels the sequence and does not type into the editor.
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'q', .text = "q" } }));
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
     try testing.expectEqualStrings("", tui.pane.editor.slice());
 
     // Escape cancels a pending prefix.
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
 
     // Three-key sequence advances through intermediate steps and runs its action.
     try harness.allow(&.{"mine.deep"});
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .text = "a" } }));
-    try testing.expectEqual(@as(u8, 2), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 2), tui.keymap.pending_keys_len);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
     try testing.expectEqualDeep(@as([]const []const u8, &.{"mine.deep"}), try harness.ran(arena));
 
     // When mine.plain becomes available, the newer plain ctrl+s wins over the older prefix.
     try harness.allow(&.{ "mine.plain", "mine.deep" });
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.deep", "mine.plain" }), try harness.ran(arena));
 
     // A newer prefix always counts as available and wins over an older plain binding.
@@ -10129,10 +9305,10 @@ test "key sequences match, drop unmatched keys, cancel on esc and obey newest-av
         .{ .key = "ctrl+s>t", .action = "tui.toggle_timestamps" },
     });
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
     try testing.expect(!tui.pane.view.timestamps);
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
 }
 
 test "opening a dialog, resync, or session switch cancels a pending key sequence" {
@@ -10146,21 +9322,21 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
     });
 
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("") }));
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
     try harness.apply(.{ .dialog_close = 5 });
 
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try harness.apply(.{ .replay_start = .{} });
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
     try harness.apply(.{ .replay_end = .{} });
 
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try harness.apply(.{ .session = .{ .id = try dupe("s2"), .cwd = try dupe("/tmp") } });
-    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
 }
 
 test "modes shadow outside keys, enforce exclusive, support once and nested stacks, and keep stack over dialogs" {
@@ -10203,13 +9379,13 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
 
     // Non-exclusive mode lets unbound keys type into the editor and shadows bound keys.
     try harness.key(vaxis.Key.f3);
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .text = "a" } }));
     try testing.expectEqualStrings("a", tui.pane.editor.slice());
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
     try testing.expect(tui.pane.view.timestamps);
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.mode_depth);
 
     // Exclusive mode blocks editor typing and outside bindings, and mode binding shadows global f1.
     try harness.key(vaxis.Key.f2);
@@ -10220,26 +9396,26 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
 
     // Nested mode checks top mode first, falls through to lower mode, and esc pops only one mode.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 's', .text = "s" } }));
-    try testing.expectEqual(@as(u8, 2), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 2), tui.keymap.mode_depth);
     try harness.key(vaxis.Key.f1);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.nav", "mine.sub" }), try harness.ran(arena));
     // Dialog takes keys first while keeping mode stack intact.
     try harness.apply(try dialogOpen(.{ .id = 7, .questions = textQuestion("") }));
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(u8, 2), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 2), tui.keymap.mode_depth);
     // Esc pops top mode ("sub"), leaving "nav".
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
-    try testing.expectEqualStrings("nav", tui.mode_stack[0].name);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
+    try testing.expectEqualStrings("nav", tui.keymap.mode_stack[0].name);
     // exit_all_modes clears the stack.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'q', .text = "q" } }));
-    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.mode_depth);
 
     // `once` leaves after one action runs.
     try harness.key(vaxis.Key.f4);
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
     try harness.key(vaxis.Key.f1);
-    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.mode_depth);
 }
 
 test "editor bottom border displays pending $keys and active $mode" {
@@ -10333,8 +9509,8 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     // Enter default transcript mode with ctrl+s>t.
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
-    try testing.expectEqualStrings("transcript", tui.mode_stack[0].name);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
+    try testing.expectEqualStrings("transcript", tui.keymap.mode_stack[0].name);
     // Focus starts on the last item (the assistant reply at index 3) and stops following.
     try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 3, .group = false }), tui.pane.view.focus);
     try testing.expect(!tui.pane.view.follow);
@@ -10392,7 +9568,7 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
 
     // Leaving transcript mode with `esc` clears focus while keeping the call and group open.
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.mode_depth);
     try testing.expectEqual(@as(?transcript_view.Focus, null), tui.pane.view.focus);
     try testing.expect(tui.pane.feed.transcript.items.items[1].tool.group_open);
     try testing.expect(tui.pane.feed.transcript.items.items[1].tool.open);
@@ -10465,12 +9641,12 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
     // Pressing prefix arms the popup timer without showing immediately.
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
-    try testing.expect(tui.key_hints_due_ms != null);
+    try testing.expect(tui.keymap.hints_due_ms != null);
 
     // Delivering the tick once due opens the non-modal popup listing next keys and "more".
-    tui.key_hints_due_ms = 0;
+    tui.keymap.hints_due_ms = 0;
     try testing.expect(try tui.handle(.{ .tick = tui.timerWidget(Tui.onKeyHintsTick) }));
-    try testing.expect(tui.key_hints_visible);
+    try testing.expect(tui.keymap.hints_visible);
     try testing.expectEqualStrings("ctrl+s", tui.screen.key_hints_prefix);
     try testing.expectEqual(@as(usize, 3), tui.screen.key_hints.len);
     try testing.expectEqualStrings("q", tui.screen.key_hints[0].key);
@@ -10491,7 +9667,7 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
     // Completing the sequence closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
     try testing.expect(tui.pane.view.timestamps);
-    try testing.expect(!tui.key_hints_visible);
+    try testing.expect(!tui.keymap.hints_visible);
     try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
 
     // Setting key_hints = 0 disables the popup completely.
@@ -10504,7 +9680,7 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
         \\}
     );
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(?i64, null), tui.key_hints_due_ms);
+    try testing.expectEqual(@as(?i64, null), tui.keymap.hints_due_ms);
     try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
 }
 
@@ -10521,8 +9697,8 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
-    try testing.expect(tui.key_hints_visible);
-    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expect(tui.keymap.hints_visible);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try testing.expectEqualStrings("ctrl+s", tui.screen.key_hints_prefix);
     try testing.expectEqual(@as(usize, 6), tui.screen.key_hints.len);
     try testing.expectEqualStrings("c", tui.screen.key_hints[0].key);
@@ -10534,31 +9710,31 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
 
     // Completing the sequence enters transcript mode and closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
-    try testing.expect(!tui.key_hints_visible);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
+    try testing.expect(!tui.keymap.hints_visible);
 
     // 2. Pressing ? in transcript mode (exclusive) opens the mode's bindings popup (multi-column on short screen).
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
-    try testing.expect(tui.key_hints_visible);
+    try testing.expect(tui.keymap.hints_visible);
     try testing.expectEqualStrings("transcript", tui.screen.key_hints_prefix);
     try testing.expect(tui.screen.key_hints.len >= 10);
     try tui.draw(screen.win);
 
     // First esc closes the help popup without leaving transcript mode; second esc exits the mode.
     try harness.key(vaxis.Key.escape);
-    try testing.expect(!tui.key_hints_visible);
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expect(!tui.keymap.hints_visible);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
 
     // Opening help again and pressing a bound key runs the key and closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
-    try testing.expect(tui.key_hints_visible);
+    try testing.expect(tui.keymap.hints_visible);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
-    try testing.expect(!tui.key_hints_visible);
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expect(!tui.keymap.hints_visible);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
 
     // Second esc leaves transcript mode.
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.mode_depth);
 
     // 3. Non-exclusive mode still types ? into the editor, while global tui.show_keys shows "keys".
     try harness.setOptions(
@@ -10573,15 +9749,15 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try harness.key(vaxis.Key.f2);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
     try testing.expectEqualStrings("?", tui.pane.editor.slice());
-    try testing.expect(!tui.key_hints_visible);
+    try testing.expect(!tui.keymap.hints_visible);
     try harness.key(vaxis.Key.escape);
 
     try harness.key(vaxis.Key.f1);
-    try testing.expect(tui.key_hints_visible);
+    try testing.expect(tui.keymap.hints_visible);
     try testing.expectEqualStrings("keys", tui.screen.key_hints_prefix);
     try testing.expectEqual(@as(usize, 2), tui.screen.key_hints.len);
     try harness.key(vaxis.Key.f1);
-    try testing.expect(!tui.key_hints_visible);
+    try testing.expect(!tui.keymap.hints_visible);
 }
 
 fn makeJob(
@@ -10952,7 +10128,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "build", now_ms - 500) });
 
     try testing.expect(try tui.handle(ctrl('s')));
-    tui.key_hints_visible = true;
+    tui.keymap.hints_visible = true;
     try tui.showChrome();
 
     const saved_job_rows = tui.pane.view.job_rows;
@@ -10990,7 +10166,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     // Entering jobs mode with no jobs notifies and stays out of mode.
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
-    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 0), tui.keymap.mode_depth);
 
     // Start a tool call that returns a background handle, then receives live tool_output.
     try harness.apply(.{ .tool_call = .{
@@ -11030,7 +10206,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
-    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
     try testing.expect(tui.hasActiveMode("jobs"));
     try testing.expectEqual(@as(usize, 2), tui.pane.view.job_rows.len);
     const first_left = try row_view.plain(arena, tui.pane.view.job_rows[0][0]);
@@ -11119,17 +10295,17 @@ test "useOptions updates look across all live and saved panes without dangling p
     try tui.useOptions(
         "{\"theme\":{\"name\":\"tokyo-night\"},\"thinking\":\"hidden\",\"tools\":\"expanded\",\"timestamps\":true}",
     );
-    for (tui.panes.items) |pane| {
+    for (tui.workspace.panes.items) |pane| {
         try testing.expect(pane.view.look.eql(tui.screen.look));
         try testing.expect(pane.view.timestamps);
     }
-    for (tui.feeds.items) |feed| {
+    for (tui.workspace.feeds.items) |feed| {
         try testing.expectEqual(transcripts.ThinkingDisplay.hidden, feed.transcript.thinking);
         try testing.expectEqual(transcripts.ToolsDisplay.expanded, feed.transcript.tools);
     }
     try tui.showSession("s2");
     try tui.useOptions("{\"theme\":{\"name\":\"catppuccin-mocha\"}}");
-    for (tui.saved.items) |saved| {
+    for (tui.workspace.saved.items) |saved| {
         for (saved.panes.items) |pane| {
             try testing.expect(pane.view.look.eql(tui.screen.look));
         }
@@ -11217,4 +10393,10 @@ test "subscribe unknown_agent marks the feed ended and a later subscribe clears 
     } else return error.TestUnexpectedResult;
     try harness.apply(.{ .response = .{ .id = sub_id_2, .outcome = .{ .result = .subscribe } } });
     try testing.expect(!child_feed.ended);
+}
+
+test {
+    _ = Screen;
+    _ = Keymap;
+    _ = Workspace;
 }

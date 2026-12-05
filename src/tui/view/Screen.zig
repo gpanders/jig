@@ -404,15 +404,23 @@ fn writePopupBorders(
     }
 }
 
-/// Draws `surface` and its children into `win`, as `vxfw.Surface.render`
-/// does. That one sorts the children with `std.mem.sort`, which in a safe
-/// build fills a buffer for 512 children on each call, for every surface of
-/// every frame.
-fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
+const max_surface_depth: usize = 64;
+
+const SurfaceFrame = struct {
+    children: []const vxfw.SubSurface,
+    win: vaxis.Window,
+    next: usize = 0,
+};
+
+fn surfaceVisible(win: vaxis.Window) bool {
     const win_top: i32 = @max(0, -win.y_off, -win.parent_y_off);
     const win_left: i32 = @max(0, -win.x_off, -win.parent_x_off);
-    if (win_top >= win.height or win_left >= win.width) return;
+    return win_top < win.height and win_left < win.width;
+}
 
+fn paintSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
+    const win_top: i32 = @max(0, -win.y_off, -win.parent_y_off);
+    const win_left: i32 = @max(0, -win.x_off, -win.parent_x_off);
     if (surface.buffer.len > 0) {
         // Only the cells inside the window are written, as `writeCell` drops the others.
         const width = surface.size.width;
@@ -451,17 +459,41 @@ fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, c
         }
         if (needs_sort) std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
     }
-    for (surface.children) |child| {
-        const child_win = win.child(.{
+}
+
+/// Draws `root` and its children into `win`, as `vxfw.Surface.render`
+/// does. That one sorts the children with `std.mem.sort`, which in a safe
+/// build fills a buffer for 512 children on each call, for every surface of
+/// every frame.
+fn drawSurface(root: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
+    if (!surfaceVisible(win)) return;
+    paintSurface(root, win, focused, canvas);
+    if (root.children.len == 0) return;
+
+    var stack: [max_surface_depth]SurfaceFrame = undefined;
+    var depth: usize = 1;
+    stack[0] = .{ .children = root.children, .win = win };
+    while (depth > 0) {
+        const frame = &stack[depth - 1];
+        if (frame.next >= frame.children.len) {
+            depth -= 1;
+            continue;
+        }
+        const child = frame.children[frame.next];
+        frame.next += 1;
+        const child_win = frame.win.child(.{
             .x_off = @intCast(child.origin.col),
             .y_off = @intCast(child.origin.row),
             .width = @intCast(child.surface.size.width),
             .height = @intCast(child.surface.size.height),
         });
-        const child_top: i32 = @max(0, -child_win.y_off, -child_win.parent_y_off);
-        const child_left: i32 = @max(0, -child_win.x_off, -child_win.parent_x_off);
-        if (child_top >= child_win.height or child_left >= child_win.width) continue;
-        drawSurface(child.surface, child_win, focused, canvas);
+        if (!surfaceVisible(child_win)) continue;
+        paintSurface(child.surface, child_win, focused, canvas);
+        if (child.surface.children.len > 0) {
+            std.debug.assert(depth < max_surface_depth);
+            stack[depth] = .{ .children = child.surface.children, .win = child_win };
+            depth += 1;
+        }
     }
 }
 
@@ -494,3 +526,90 @@ const Animation = struct {
         return vxfw.Surface.empty(self.widget());
     }
 };
+
+const testing = std.testing;
+const view_testing = @import("testing.zig");
+
+fn dummyDraw(_: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    unreachable;
+}
+
+fn fillSurface(
+    arena: std.mem.Allocator,
+    widget_id: *u8,
+    width: u16,
+    height: u16,
+    grapheme: []const u8,
+) !vxfw.Surface {
+    const w: vxfw.Widget = .{ .userdata = widget_id, .drawFn = dummyDraw };
+    const surface = try vxfw.Surface.init(arena, w, .{ .width = width, .height = height });
+    @memset(surface.buffer, .{ .char = .{ .grapheme = grapheme, .width = 1 } });
+    return surface;
+}
+
+test "drawSurface preserves z-order, nested offsets, clipping, and focused cursor" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fix: view_testing.Fixture = undefined;
+    try fix.init(4, 6);
+    defer fix.deinit();
+
+    var ids: [5]u8 = .{ 0, 1, 2, 3, 4 };
+    var root = try fillSurface(arena, &ids[0], 6, 4, ".");
+
+    // Put the higher z_index child first so sorting must move the lower one beneath it.
+    var top = try fillSurface(arena, &ids[1], 2, 1, "T");
+    var top_inner = try fillSurface(arena, &ids[2], 1, 1, "X");
+    top_inner.cursor = .{ .row = 0, .col = 0, .shape = .beam };
+    top.children = try arena.dupe(vxfw.SubSurface, &.{
+        .{ .origin = .{ .row = 0, .col = 1 }, .surface = top_inner, .z_index = 0 },
+    });
+
+    var low = try fillSurface(arena, &ids[3], 4, 2, "L");
+    low.cursor = .{ .row = 0, .col = 0, .shape = .block };
+
+    // Partially clipped child with negative column offset.
+    const clipped = try fillSurface(arena, &ids[4], 3, 1, "C");
+
+    root.children = try arena.dupe(vxfw.SubSurface, &.{
+        .{ .origin = .{ .row = 1, .col = 2 }, .surface = top, .z_index = 5 },
+        .{ .origin = .{ .row = 1, .col = 1 }, .surface = low, .z_index = 1 },
+        .{ .origin = .{ .row = 3, .col = -1 }, .surface = clipped, .z_index = 2 },
+    });
+
+    const focused: vxfw.Widget = .{ .userdata = &ids[2], .drawFn = dummyDraw };
+    drawSurface(root, fix.win, focused, .{});
+
+    try testing.expectEqualStrings("......", try fix.row(0, arena));
+    try testing.expectEqualStrings(".LTXL.", try fix.row(1, arena));
+    try testing.expectEqualStrings(".LLLL.", try fix.row(2, arena));
+    try testing.expectEqualStrings("CC....", try fix.row(3, arena));
+    try testing.expect(fix.screen.cursor_vis);
+    try testing.expectEqual(@as(u16, 3), fix.screen.cursor.col);
+    try testing.expectEqual(@as(u16, 1), fix.screen.cursor.row);
+    try testing.expectEqual(vaxis.Cell.CursorShape.beam, fix.screen.cursor_shape);
+}
+
+test "drawSurface handles nested surfaces up to max_surface_depth" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fix: view_testing.Fixture = undefined;
+    try fix.init(1, 2);
+    defer fix.deinit();
+
+    var id: u8 = 0;
+    const w: vxfw.Widget = .{ .userdata = &id, .drawFn = dummyDraw };
+    var current = try fillSurface(arena, &id, 1, 1, "Z");
+    for (0..max_surface_depth) |_| {
+        const children = try arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = current, .z_index = 0 },
+        });
+        current = .{ .size = .{ .width = 2, .height = 1 }, .widget = w, .buffer = &.{}, .children = children };
+    }
+    drawSurface(current, fix.win, w, .{});
+    try testing.expectEqualStrings("Z", fix.screen.readCell(0, 0).?.char.grapheme);
+}

@@ -57,6 +57,37 @@ pub fn Tree(comptime Leaf: type) type {
             rect: Rect,
         };
 
+        /// Maximum nesting depth of splits in the tree.
+        pub const max_depth: usize = 128;
+
+        const Frame = struct {
+            node: *Node,
+            next: usize = 0,
+        };
+
+        const ConstFrame = struct {
+            node: *const Node,
+            next: usize = 0,
+        };
+
+        const PlaceFrame = struct {
+            node: *const Node,
+            area: Rect,
+            total: u16,
+            shares: u16,
+            offset: u16 = 0,
+            next: usize = 0,
+
+            fn init(node: *const Node, area: Rect) PlaceFrame {
+                const parts = node.split;
+                const shares: u16 = @intCast(parts.children.items.len);
+                std.debug.assert(shares > 0);
+                const gaps: u16 = if (parts.axis == .vertical) gap *| (shares -| 1) else 0;
+                const total = (if (parts.axis == .vertical) area.width else area.height) -| gaps;
+                return .{ .node = node, .area = area, .total = total, .shares = shares };
+            }
+        };
+
         pub fn init(gpa: std.mem.Allocator, leaf: Leaf) std.mem.Allocator.Error!Self {
             const node = try gpa.create(Node);
             node.* = .{ .leaf = leaf };
@@ -68,28 +99,48 @@ pub fn Tree(comptime Leaf: type) type {
             self.* = undefined;
         }
 
-        fn destroy(gpa: std.mem.Allocator, node: *Node) void {
-            switch (node.*) {
-                .leaf => {},
-                .split => |*parts| {
-                    for (parts.children.items) |child| destroy(gpa, child);
-                    parts.children.deinit(gpa);
-                },
+        fn destroy(gpa: std.mem.Allocator, root: *Node) void {
+            if (root.* == .leaf) {
+                gpa.destroy(root);
+                return;
             }
-            gpa.destroy(node);
+            var stack: [max_depth]Frame = undefined;
+            var depth: usize = 1;
+            stack[0] = .{ .node = root };
+            while (depth > 0) {
+                const frame = &stack[depth - 1];
+                const children = &frame.node.split.children;
+                if (frame.next >= children.items.len) {
+                    const node = frame.node;
+                    depth -= 1;
+                    node.split.children.deinit(gpa);
+                    gpa.destroy(node);
+                    continue;
+                }
+                const child = children.items[frame.next];
+                frame.next += 1;
+                switch (child.*) {
+                    .leaf => gpa.destroy(child),
+                    .split => {
+                        std.debug.assert(depth < max_depth);
+                        stack[depth] = .{ .node = child };
+                        depth += 1;
+                    },
+                }
+            }
         }
 
         /// Places `added` after `target` along `axis`. A split of the same
         /// axis gains a child. Otherwise `target` becomes a split of the two.
         pub fn split(self: *Self, gpa: std.mem.Allocator, target: Leaf, added: Leaf, axis: Axis) !void {
             const found = self.find(target) orelse return error.NotFound;
+            const same_axis = if (found.parent) |parent| parent.split.axis == axis else false;
+            if (!same_axis and found.depth >= max_depth) return error.MaxDepth;
             const leaf = try gpa.create(Node);
             leaf.* = .{ .leaf = added };
             errdefer gpa.destroy(leaf);
-            if (found.parent) |parent| {
-                if (parent.split.axis == axis) {
-                    return parent.split.children.insert(gpa, found.index + 1, leaf);
-                }
+            if (same_axis) {
+                return found.parent.?.split.children.insert(gpa, found.index + 1, leaf);
             }
             const moved = try gpa.create(Node);
             errdefer gpa.destroy(moved);
@@ -124,11 +175,27 @@ pub fn Tree(comptime Leaf: type) type {
         }
 
         /// The split that holds `child`, and its index there.
-        fn parentIn(node: *Node, child: *const Node) ?struct { node: *Node, index: usize } {
-            if (node.* != .split) return null;
-            for (node.split.children.items, 0..) |each, at| {
-                if (each == child) return .{ .node = node, .index = at };
-                if (parentIn(each, child)) |found| return found;
+        fn parentIn(root: *Node, child: *const Node) ?struct { node: *Node, index: usize } {
+            if (root.* != .split) return null;
+            var stack: [max_depth]Frame = undefined;
+            var depth: usize = 1;
+            stack[0] = .{ .node = root };
+            while (depth > 0) {
+                const frame = &stack[depth - 1];
+                const items = frame.node.split.children.items;
+                if (frame.next >= items.len) {
+                    depth -= 1;
+                    continue;
+                }
+                const at = frame.next;
+                frame.next += 1;
+                const each = items[at];
+                if (each == child) return .{ .node = frame.node, .index = at };
+                if (each.* == .split) {
+                    std.debug.assert(depth < max_depth);
+                    stack[depth] = .{ .node = each };
+                    depth += 1;
+                }
             }
             return null;
         }
@@ -138,15 +205,31 @@ pub fn Tree(comptime Leaf: type) type {
             return countIn(self.root);
         }
 
-        fn countIn(node: *const Node) u16 {
-            return switch (node.*) {
-                .leaf => 1,
-                .split => |parts| total: {
-                    var total: u16 = 0;
-                    for (parts.children.items) |child| total += countIn(child);
-                    break :total total;
-                },
-            };
+        fn countIn(root: *const Node) u16 {
+            if (root.* == .leaf) return 1;
+            var stack: [max_depth]ConstFrame = undefined;
+            var depth: usize = 1;
+            stack[0] = .{ .node = root };
+            var total: u16 = 0;
+            while (depth > 0) {
+                const frame = &stack[depth - 1];
+                const items = frame.node.split.children.items;
+                if (frame.next >= items.len) {
+                    depth -= 1;
+                    continue;
+                }
+                const child = items[frame.next];
+                frame.next += 1;
+                switch (child.*) {
+                    .leaf => total += 1,
+                    .split => {
+                        std.debug.assert(depth < max_depth);
+                        stack[depth] = .{ .node = child };
+                        depth += 1;
+                    },
+                }
+            }
+            return total;
         }
 
         /// Whether `leaf` is in the tree.
@@ -162,10 +245,28 @@ pub fn Tree(comptime Leaf: type) type {
             return out.toOwnedSlice(gpa);
         }
 
-        fn collect(gpa: std.mem.Allocator, node: *const Node, out: *std.ArrayList(Leaf)) !void {
-            switch (node.*) {
-                .leaf => |leaf| try out.append(gpa, leaf),
-                .split => |parts| for (parts.children.items) |child| try collect(gpa, child, out),
+        fn collect(gpa: std.mem.Allocator, root: *const Node, out: *std.ArrayList(Leaf)) !void {
+            if (root.* == .leaf) return out.append(gpa, root.leaf);
+            var stack: [max_depth]ConstFrame = undefined;
+            var depth: usize = 1;
+            stack[0] = .{ .node = root };
+            while (depth > 0) {
+                const frame = &stack[depth - 1];
+                const items = frame.node.split.children.items;
+                if (frame.next >= items.len) {
+                    depth -= 1;
+                    continue;
+                }
+                const child = items[frame.next];
+                frame.next += 1;
+                switch (child.*) {
+                    .leaf => |leaf| try out.append(gpa, leaf),
+                    .split => {
+                        std.debug.assert(depth < max_depth);
+                        stack[depth] = .{ .node = child };
+                        depth += 1;
+                    },
+                }
             }
         }
 
@@ -177,35 +278,47 @@ pub fn Tree(comptime Leaf: type) type {
             return out.toOwnedSlice(gpa);
         }
 
-        fn placeNode(gpa: std.mem.Allocator, node: *const Node, area: Rect, out: *std.ArrayList(Placed)) !void {
-            const parts = switch (node.*) {
-                .leaf => |leaf| return out.append(gpa, .{ .leaf = leaf, .rect = area }),
-                .split => |parts| parts,
-            };
-            const shares: u16 = @intCast(parts.children.items.len);
-            const gaps: u16 = if (parts.axis == .vertical) gap *| (shares -| 1) else 0;
-            const total = (if (parts.axis == .vertical) area.width else area.height) -| gaps;
-            var offset: u16 = 0;
-            for (parts.children.items, 0..) |child, index| {
+        fn placeNode(gpa: std.mem.Allocator, root: *const Node, area: Rect, out: *std.ArrayList(Placed)) !void {
+            if (root.* == .leaf) return out.append(gpa, .{ .leaf = root.leaf, .rect = area });
+            var stack: [max_depth]PlaceFrame = undefined;
+            var depth: usize = 1;
+            stack[0] = .init(root, area);
+            while (depth > 0) {
+                const frame = &stack[depth - 1];
+                const parts = frame.node.split;
+                if (frame.next >= parts.children.items.len) {
+                    depth -= 1;
+                    continue;
+                }
+                const index = frame.next;
+                frame.next += 1;
                 const at: u16 = @intCast(index);
-                const size = total / shares + @intFromBool(at < total % shares);
+                const size = frame.total / frame.shares + @intFromBool(at < frame.total % frame.shares);
                 const rect: Rect = switch (parts.axis) {
                     .vertical => .{
-                        .x = area.x +| @min(offset, area.width),
-                        .y = area.y,
+                        .x = frame.area.x +| @min(frame.offset, frame.area.width),
+                        .y = frame.area.y,
                         .width = size,
-                        .height = area.height,
+                        .height = frame.area.height,
                     },
                     .horizontal => .{
-                        .x = area.x,
-                        .y = area.y +| @min(offset, area.height),
-                        .width = area.width,
+                        .x = frame.area.x,
+                        .y = frame.area.y +| @min(frame.offset, frame.area.height),
+                        .width = frame.area.width,
                         .height = size,
                     },
                 };
-                try placeNode(gpa, child, rect, out);
-                const step = size +| @as(u16, if (parts.axis == .vertical and index + 1 < shares) gap else 0);
-                offset +|= step;
+                const step = size +| @as(u16, if (parts.axis == .vertical and index + 1 < frame.shares) gap else 0);
+                frame.offset +|= step;
+                const child = parts.children.items[index];
+                switch (child.*) {
+                    .leaf => |leaf| try out.append(gpa, .{ .leaf = leaf, .rect = rect }),
+                    .split => {
+                        std.debug.assert(depth < max_depth);
+                        stack[depth] = .init(child, rect);
+                        depth += 1;
+                    },
+                }
             }
         }
 
@@ -213,20 +326,42 @@ pub fn Tree(comptime Leaf: type) type {
             node: *Node,
             parent: ?*Node,
             index: usize,
+            depth: usize,
         };
 
         fn find(self: *const Self, leaf: Leaf) ?Found {
-            return findIn(self.root, null, 0, leaf);
+            return findIn(self.root, leaf);
         }
 
-        fn findIn(node: *Node, parent: ?*Node, index: usize, leaf: Leaf) ?Found {
-            switch (node.*) {
-                .leaf => |value| {
-                    if (value == leaf) return .{ .node = node, .parent = parent, .index = index };
-                },
-                .split => |parts| for (parts.children.items, 0..) |child, at| {
-                    if (findIn(child, node, at, leaf)) |found| return found;
-                },
+        fn findIn(root: *Node, leaf: Leaf) ?Found {
+            if (root.* == .leaf) {
+                return if (root.leaf == leaf) .{ .node = root, .parent = null, .index = 0, .depth = 0 } else null;
+            }
+            var stack: [max_depth]Frame = undefined;
+            var depth: usize = 1;
+            stack[0] = .{ .node = root };
+            while (depth > 0) {
+                const frame = &stack[depth - 1];
+                const items = frame.node.split.children.items;
+                if (frame.next >= items.len) {
+                    depth -= 1;
+                    continue;
+                }
+                const at = frame.next;
+                frame.next += 1;
+                const child = items[at];
+                switch (child.*) {
+                    .leaf => |value| {
+                        if (value == leaf) {
+                            return .{ .node = child, .parent = frame.node, .index = at, .depth = depth };
+                        }
+                    },
+                    .split => {
+                        std.debug.assert(depth < max_depth);
+                        stack[depth] = .{ .node = child };
+                        depth += 1;
+                    },
+                }
             }
             return null;
         }
@@ -365,4 +500,40 @@ test "placing vertical splits narrower than the gaps stays within area bounds" {
         try testing.expect(entry.rect.x <= area.x + area.width);
         try testing.expectEqual(@as(u16, 0), entry.rect.width);
     }
+}
+
+test "deeply nested alternating splits traverse, place, collapse, and bound depth" {
+    const DeepTree = Tree(u16);
+    var tree: DeepTree = try .init(testing.allocator, 0);
+    defer tree.deinit(testing.allocator);
+
+    for (0..DeepTree.max_depth) |i| {
+        const axis: Axis = if (i % 2 == 0) .vertical else .horizontal;
+        try tree.split(testing.allocator, @intCast(i), @intCast(i + 1), axis);
+    }
+    try testing.expectError(
+        error.MaxDepth,
+        tree.split(testing.allocator, DeepTree.max_depth, DeepTree.max_depth + 1, .vertical),
+    );
+    // Same-axis split at max_depth still succeeds because depth does not grow.
+    const same_axis: Axis = if ((DeepTree.max_depth - 1) % 2 == 0) .vertical else .horizontal;
+    try tree.split(testing.allocator, DeepTree.max_depth, DeepTree.max_depth + 1, same_axis);
+
+    try testing.expectEqual(@as(u16, DeepTree.max_depth + 2), tree.count());
+    try testing.expect(tree.contains(DeepTree.max_depth + 1));
+    try testing.expect(!tree.contains(DeepTree.max_depth + 2));
+
+    const order = try tree.leaves(testing.allocator);
+    defer testing.allocator.free(order);
+    try testing.expectEqual(@as(usize, DeepTree.max_depth + 2), order.len);
+    for (order, 0..) |leaf, idx| try testing.expectEqual(@as(u16, @intCast(idx)), leaf);
+
+    const placed = try tree.place(testing.allocator, .{ .x = 0, .y = 0, .width = 1000, .height = 1000 });
+    defer testing.allocator.free(placed);
+    try testing.expectEqual(order.len, placed.len);
+
+    var id: u16 = DeepTree.max_depth + 1;
+    while (id > 0) : (id -= 1) tree.remove(testing.allocator, id);
+    try testing.expectEqual(@as(u16, 1), tree.count());
+    try testing.expectEqual(@as(u16, 0), tree.root.leaf);
 }
