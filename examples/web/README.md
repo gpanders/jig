@@ -25,7 +25,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 - Zoom shows the focused pane over the whole tab, until you zoom again or split.
 - Closing a tab's last pane closes the tab. The last pane of the last tab does not close.
 - Each tab has its own panes and focused pane. A tab bar shows while there is more than one tab: each tab's number, its focused pane's agent and a dot while an agent in it works.
-- The command palette opens an agent in a split right, a split down or a new tab, and moves the focus, closes, zooms and switches panes and tabs. Its list of agents shows each agent's state and current activity.
+- The command palette splits right or down or opens a new tab on the focused pane's agent, switches the focused pane's agent (showing each agent's state and current activity), and moves focus, closes, zooms, and switches panes and tabs.
 - The layout stays after a reload of the browser tab.
 - The page keeps one event stream for each session that a pane shows. It closes the stream when the last pane on that session closes.
 - While the panes show more than one session, each question dialog names its session.

@@ -82,12 +82,12 @@
       else add("Archive session", () => archiveSession(sid));
     }
     if (agent !== connection.root) add("Show the main agent", () => view(null));
-    const pickAgent = (label: string, run: (agent: string) => void) => pick(label, "Choose an agent", () => agents(run));
+    if (connection.agents.size > 1) pick("Switch agent", "Choose an agent", () => agents(view));
     if (!small.current) {
-      pickAgent("Split right", (agent) => workspace.split("row", agent));
-      pickAgent("Split down", (agent) => workspace.split("column", agent));
+      add("Split right", () => workspace.split("row"));
+      add("Split down", () => workspace.split("column"));
     }
-    pickAgent("New tab", (agent) => workspace.newTab(agent));
+    add("New tab", () => workspace.newTab());
     if (workspace.panesOf().length > 1) {
       add("Focus next pane", () => workspace.focusNext(1));
       if (!small.current) add(workspace.tab.zoomed ? "Unzoom pane" : "Zoom pane", () => workspace.zoom());

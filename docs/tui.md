@@ -121,7 +121,7 @@ More examples:
 
 ## Panes
 
-Each pane shows one agent's transcript and prompt box. See `tui.open_agent` in [Keys and actions](keys.md#ui-actions) to open more panes.
+Each pane shows one agent's transcript and prompt box. Use `tui.open_pane` to open splits or tabs and `tui.pick_agent` to switch a pane's agent (see [Keys and actions](keys.md#ui-actions)).
 
 While more than one pane is open, a bar row sits above each pane. The left side shows the agent's title (falling back to its name or ID). The right side shows the agent's name, state (`waiting`, `running`, `ended`, `failed`, or `idle`), and run elapsed time. The bar uses the `footer` theme slot, and the focused pane's bar draws in reverse.
 

@@ -161,7 +161,8 @@ const UiAction = enum {
     new_session,
     resume_session,
     rename_session,
-    open_agent,
+    open_pane,
+    pick_agent,
     close_pane,
     close_other_panes,
     focus_pane,
@@ -253,10 +254,11 @@ const tui_actions = [_]TuiActionSpec{
     .{ .action = .new_session, .label = "New session", .description = "Start a fresh conversation" },
     .{ .action = .resume_session, .label = "Resume session", .description = "Switch to a saved session" },
     .{ .action = .rename_session, .label = "Rename", .description = "Set or clear the title of the focused agent" },
+    .{ .action = .open_pane, .label = "Open pane", .description = "Split the focused pane" },
     .{
-        .action = .open_agent,
-        .label = "Open agent",
-        .description = "Show an agent's transcript and prompt in a pane",
+        .action = .pick_agent,
+        .label = "Switch agent",
+        .description = "Show another agent in the focused pane",
         .when = .has_agents,
     },
     .{
@@ -537,8 +539,6 @@ pub const Tui = struct {
     tab: u16 = 0,
     /// The tabs of the sessions that showed before, oldest first.
     saved: std.ArrayList(Saved) = .empty,
-    /// Where the open agent picker puts the pane it opens.
-    picker_split: Split = .vertical,
     screen: Screen,
     paste: PasteBuffer,
     /// The editor with the open paste in it, for the frames until it ends.
@@ -2300,6 +2300,44 @@ pub const Tui = struct {
         return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
+    /// Switches `pane` to show `agent`, unsubscribing from its previous agent
+    /// when no other pane displays it.
+    pub fn showAgent(self: *Tui, pane: *Pane, agent: []const u8) !void {
+        const shared = self.feedOf(agent);
+        if (shared == pane.feed) return;
+        const next_feed = shared orelse try self.addFeed(agent);
+        const old_feed = pane.feed;
+        pane.feed = next_feed;
+        pane.jobs_expanded = false;
+        pane.view.unselect();
+        pane.view.clearFocus();
+        pane.view.toBottom();
+        pane.view.last = null;
+        if (self.wheel) |wheel| if (wheel.pane == pane) {
+            self.wheel = null;
+        };
+        self.screen.last = null;
+        var drop_err: ?anyerror = null;
+        if (self.firstPaneOn(old_feed) == null) {
+            defer self.dropFeed(old_feed);
+            if (self.session != null) {
+                if (self.gpa.dupe(u8, self.agentOf(old_feed))) |id| {
+                    self.enqueue(.{ .unsubscribe = id }) catch |err| {
+                        drop_err = err;
+                    };
+                } else |err| {
+                    drop_err = err;
+                }
+            }
+        }
+        if (shared == null) try self.subscribe(next_feed);
+        if (pane == self.pane) try self.focusPane(pane) else {
+            self.dirty = true;
+            try self.showChrome();
+        }
+        if (drop_err) |err| return err;
+    }
+
     /// Opens a new pane on the agent with id `agent` and gives it the focus.
     /// `split` puts it next to the focused pane or in a new tab after the
     /// current one. The pane shares the feed of any other pane on that agent.
@@ -2466,7 +2504,7 @@ pub const Tui = struct {
         zoomed: bool = false,
     };
 
-    /// Where `tui.open_agent` puts the pane it opens.
+    /// Where `tui.open_pane` puts the pane it opens.
     pub const Split = enum { vertical, horizontal, tab };
 
     /// The tabs of a session that does not show.
@@ -3069,7 +3107,7 @@ pub const Tui = struct {
                     .integer => |number| return try arena.print("Tab {d}", .{number}),
                     else => {},
                 },
-                .open_agent => if (parsed.split) |split| return switch (split) {
+                .open_pane => if (parsed.split) |split| return switch (split) {
                     .vertical => "Split right",
                     .horizontal => "Split below",
                     .tab => "New tab",
@@ -4409,7 +4447,7 @@ pub const Tui = struct {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
-                        try self.openPane(id, self.picker_split);
+                        try self.showAgent(self.pane, id);
                     }
                 }
             },
@@ -4485,9 +4523,9 @@ pub const Tui = struct {
         try self.dialogs.show(copy, source);
     }
 
-    /// Opens a pane on the agent that `args` names, or a picker of the
-    /// agents. Returns false when there is no agent to pick.
-    fn openAgent(self: *Tui, args: []const u8) !bool {
+    /// Opens a new pane (split or tab) on `args.id`, or on the focused pane's
+    /// current agent when `id` is omitted.
+    fn openPaneAction(self: *Tui, args: []const u8) !void {
         const Args = struct { id: ?[]const u8 = null, split: Split = .vertical };
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -4495,15 +4533,30 @@ pub const Tui = struct {
         const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, .{
             .ignore_unknown_fields = true,
         }) catch {
-            try self.notify("open_agent takes { id?, split = \"vertical\", \"horizontal\" or \"tab\" }");
+            try self.notify("open_pane takes { id?, split = \"vertical\", \"horizontal\" or \"tab\" }");
+            return;
+        };
+        try self.openPane(parsed.id orelse self.agentOf(self.pane.feed), parsed.split);
+    }
+
+    /// Switches the focused pane to `args.id`, or opens the agent picker when
+    /// `id` is omitted. Returns false when there are no other agents to pick.
+    fn pickAgentAction(self: *Tui, args: []const u8) !bool {
+        const Args = struct { id: ?[]const u8 = null };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const json = if (args.len == 0) "{}" else args;
+        const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            try self.notify("pick_agent takes { id? }");
             return true;
         };
         if (parsed.id) |id| {
-            try self.openPane(id, parsed.split);
+            try self.showAgent(self.pane, id);
             return true;
         }
         if (!self.hasChildren()) return false;
-        self.picker_split = parsed.split;
         try self.openAgentPicker();
         return true;
     }
@@ -4534,7 +4587,7 @@ pub const Tui = struct {
         errdefer owned.deinit(self.gpa, ids);
         self.dialogs.close(.agent_picker, 0);
         try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Open an agent", .options = items.items }} },
+            .{ .id = 0, .questions = &.{.{ .header = "Switch agent", .options = items.items }} },
             .agent_picker,
         );
         self.clearAgentChoices();
@@ -5130,7 +5183,8 @@ pub const Tui = struct {
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
             .rename_session => try self.openRenameInput(),
-            .open_agent => if (!try self.openAgent(args)) return .passed,
+            .open_pane => try self.openPaneAction(args),
+            .pick_agent => if (!try self.pickAgentAction(args)) return .passed,
             .close_pane => if (self.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
             .close_other_panes => {
                 const tree = &self.currentTab().layout;
@@ -6386,7 +6440,7 @@ fn typeFilter(tui: *Tui, text: []const u8) !void {
 
 const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true, .shift = true } } };
 
-test "Open agent lists the agents and opens a pane on the chosen one" {
+test "Switch agent lists agents and switches the focused pane's feed" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -6394,9 +6448,18 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     const root = tui.pane;
 
+    // Splitting works even before any child agents exist, sharing the current agent's feed.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('v');
+    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(root.feed, tui.pane.feed);
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('q');
+    try testing.expectEqual(1, tui.panes.items.len);
+
     try testing.expect(try tui.handle(palette_key));
     for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
-        try testing.expect(!std.mem.eql(u8, item.label, "Open agent"));
+        try testing.expect(!std.mem.eql(u8, item.label, "Switch agent"));
     }
     try harness.key(vaxis.Key.escape);
     try harness.apply(.{ .agent_start = .{
@@ -6437,8 +6500,12 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
     } });
     try harness.apply(.{ .agent_end = try dupe("c") });
 
+    // Open a split pane (on root), then switch that pane to "check the diff".
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('v');
+    try testing.expectEqual(2, tui.panes.items.len);
     try testing.expect(try tui.handle(palette_key));
-    try typeFilter(tui, "open agent");
+    try typeFilter(tui, "switch agent");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
     const items = tui.dialogs.top().?.dialog.questions[0].options;
@@ -6452,19 +6519,19 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.dialogs.isEmpty());
+    try testing.expectEqual(2, tui.panes.items.len);
     try testing.expectEqualStrings("a/b", tui.agentOf(tui.pane.feed));
     try testing.expectEqualStrings("a/b", lastMethod(&harness).replay.agent);
 
-    const sent = harness.sent.requests.items.len;
-    try testing.expect(try tui.handle(palette_key));
-    try typeFilter(tui, "open agent");
-    try harness.key(vaxis.Key.enter);
+    // Switching back to "main" unsubscribes from "a/b" and reuses root's feed.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('a');
     try typeFilter(tui, "main");
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.pane != root);
     try testing.expectEqual(root.feed, tui.pane.feed);
-    try testing.expectEqual(3, tui.panes.items.len);
-    try testing.expectEqual(sent, harness.sent.requests.items.len);
+    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqualStrings("a/b", lastMethod(&harness).unsubscribe);
 }
 
 test "two panes on one agent show the same messages and keep their own draft and scroll" {
@@ -6567,10 +6634,12 @@ fn splitHarness(harness: *Harness) !void {
     }
 }
 
-/// Opens the agent titled `title` with `ctrl+s` then `key`.
+/// Opens a pane with `ctrl+s` then `key`, then switches it to the agent titled `title`.
 fn splitWith(harness: *Harness, key: u21, title: []const u8) !void {
     try testing.expect(try harness.tui.handle(ctrl('s')));
     try harness.key(key);
+    try testing.expect(try harness.tui.handle(ctrl('s')));
+    try harness.key('a');
     try testing.expectEqual(dialog_view.Source.agent_picker, harness.tui.dialogs.focused().?.source);
     try typeFilter(harness.tui, title);
     try harness.key(vaxis.Key.enter);
@@ -6722,7 +6791,8 @@ test "a split that leaves a pane too small is refused with a notice" {
     tui.width = 30;
     const root = tui.pane;
 
-    try splitWith(&harness, 'v', "one");
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('v');
     try testing.expectEqual(1, tui.panes.items.len);
     try testing.expectEqual(root, tui.pane);
     const items = root.feed.transcript.items.items;
@@ -10454,10 +10524,13 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try testing.expect(tui.key_hints_visible);
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
     try testing.expectEqualStrings("ctrl+s", tui.screen.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 3), tui.screen.key_hints.len);
-    try testing.expectEqualStrings("b", tui.screen.key_hints[0].key);
-    try testing.expectEqualStrings("t", tui.screen.key_hints[1].key);
-    try testing.expectEqualStrings("e", tui.screen.key_hints[2].key);
+    try testing.expectEqual(@as(usize, 6), tui.screen.key_hints.len);
+    try testing.expectEqualStrings("c", tui.screen.key_hints[0].key);
+    try testing.expectEqualStrings("s", tui.screen.key_hints[1].key);
+    try testing.expectEqualStrings("v", tui.screen.key_hints[2].key);
+    try testing.expectEqualStrings("b", tui.screen.key_hints[3].key);
+    try testing.expectEqualStrings("t", tui.screen.key_hints[4].key);
+    try testing.expectEqualStrings("e", tui.screen.key_hints[5].key);
 
     // Completing the sequence enters transcript mode and closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
