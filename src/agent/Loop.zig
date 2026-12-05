@@ -3410,6 +3410,7 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         return;
     };
     for (targets.items, sent) |target, *number| number.* = self.numberOf(target);
+    std.mem.sort(u32, sent, {}, std.sort.asc(u32));
     sending.sent = sent;
     sending.ended = ended.items;
     const gpa = self.core.gpa;
