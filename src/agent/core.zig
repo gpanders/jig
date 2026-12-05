@@ -109,6 +109,7 @@ pub const Core = struct {
     compaction: compaction.Settings,
     limits: agents.Limits,
     lua: tools.lua.Limits,
+    unload_quiescent: Unload,
     /// Where the workers send their messages for clients.
     out: ClientSink,
     /// Rings when `inbox` or `events` gets an item.
@@ -440,7 +441,12 @@ pub const Core = struct {
         /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
         outbox_bytes: u32 = 8 << 20,
+        unload_quiescent: Unload = .immediately,
     };
+
+    /// When the core frees the history of a quiescent child agent whose
+    /// session has a file. It reads the file again before the agent runs.
+    pub const Unload = enum { never, immediately };
 
     /// Automatic retry policy for transient provider and transport failures.
     pub const RetryPolicy = struct {
@@ -616,6 +622,7 @@ pub const Core = struct {
             .session_dir = options.session_dir,
             .spill = options.spill,
             .ends_alone = options.ends_alone,
+            .unload_quiescent = options.unload_quiescent,
             .on_ending = options.on_ending,
             .restart = options.restart,
             .sessions = sessions,
@@ -3145,6 +3152,22 @@ const Harness = struct {
     }
 
     /// Waits until the root agent has no run.
+    /// Waits until the core unloaded the agent `id`, when `wanted` holds.
+    /// Returns whether it is unloaded.
+    fn waitUnloaded(self: *Harness, id: []const u8, wanted: bool) !bool {
+        const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
+        while (true) {
+            const unloaded = unloaded: {
+                self.core.status_lock.lockUncancelable(testing.io);
+                defer self.core.status_lock.unlock(testing.io);
+                break :unloaded !self.core.sessionWith(id).?.isLoaded();
+            };
+            if (unloaded or !wanted) return unloaded;
+            if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+
     fn waitIdle(self: *Harness) !void {
         const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
         while (self.inspect(self.core.id).running) {
@@ -9399,9 +9422,39 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
 }
 
 test "a child agent stays quiescent in the tree, and a user prompt runs it with its history and wakes no agent" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    const kept = try promptQuiescentChild(.never);
+    defer kept.deinit();
+    const unloaded = try promptQuiescentChild(.immediately);
+    defer unloaded.deinit();
+    try testing.expect(!kept.was_unloaded);
+    try testing.expect(unloaded.was_unloaded);
+    try testing.expectEqualSlices(Tag, kept.replay, unloaded.replay);
+    try testing.expectEqual(kept.request.len, unloaded.request.len);
+    for (kept.request, unloaded.request) |a, b| try testing.expectEqualStrings(a, b);
+}
+
+const PromptedChild = struct {
+    arena: std.heap.ArenaAllocator,
+    was_unloaded: bool,
+    /// The kind and text of each message of the child agent's request for the prompt.
+    request: []const []const u8,
+    /// The tags of a replay of the child agent afterwards.
+    replay: []const Tag,
+
+    fn deinit(self: PromptedChild) void {
+        self.arena.deinit();
+    }
+};
+
+fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
+    var result: PromptedChild = .{
+        .arena = .init(testing.allocator),
+        .was_unloaded = false,
+        .request = &.{},
+        .replay = &.{},
+    };
+    errdefer result.arena.deinit();
+    const arena = result.arena.allocator();
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "sessions");
@@ -9416,6 +9469,9 @@ test "a child agent stays quiescent in the tree, and a user prompt runs it with 
     options.session_id = "20260102T030405-0123abcd";
     options.session_dir = sessions_dir;
     options.jobs = &jobs;
+    options.unload_quiescent = unload;
+    var later: EventLog = .{};
+    defer later.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -9439,6 +9495,7 @@ test "a child agent stays quiescent in the tree, and a user prompt runs it with 
     const id = try arena.print("{s}/1", .{harness.core.id});
     try harness.log.waitForState(id, .quiescent);
     try harness.log.waitForState(harness.core.id, .quiescent);
+    result.was_unloaded = try harness.waitUnloaded(id, unload == .immediately);
     try testing.expect(harness.core.canRun(id, actions.compact.name));
 
     const prompt: Request.Method = .{ .submit = .{
@@ -9449,11 +9506,23 @@ test "a child agent stays quiescent in the tree, and a user prompt runs it with 
     try harness.script.waitForCount(5);
     try harness.log.waitForState(id, .quiescent);
     try harness.waitIdle();
+    try testing.expectEqual(5, harness.script.count());
 
     const sub_messages = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings("first", sub_messages[sub_messages.len - 2].assistant.text);
     try testing.expectEqualStrings("again", sub_messages[sub_messages.len - 1].user);
-    try testing.expectEqual(5, harness.script.count());
+    const request = try arena.alloc([]const u8, sub_messages.len);
+    for (sub_messages, request) |message, *line| line.* = switch (message) {
+        .user => |text| try arena.print("user {s}", .{text}),
+        .assistant => |reply| try arena.print("assistant {s}", .{reply.text}),
+        else => @tagName(message),
+    };
+    result.request = request;
+
+    try harness.sendFrom(later.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
+    try later.waitFor(.replay_end, 1);
+    result.replay = try later.tags(arena);
+    return result;
 }
 
 test "a prompt to a quiescent grandchild while its parent finishes runs the grandchild" {
@@ -10932,6 +11001,11 @@ test "any allowed tool called with background=true wakes its agent with its resu
 }
 
 test "a message to a quiescent child agent runs it with its history in its working directory" {
+    try messageQuiescentChild(.never);
+    try messageQuiescentChild(.immediately);
+}
+
+fn messageQuiescentChild(unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10967,6 +11041,7 @@ test "a message to a quiescent child agent runs it with its history in its worki
     options.session_dir = sessions_dir;
     options.environ = testing.environ;
     options.jobs = &jobs;
+    options.unload_quiescent = unload;
 
     const cd_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "sub" }, .{});
     var harness: Harness = undefined;

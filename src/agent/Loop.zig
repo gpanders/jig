@@ -54,6 +54,8 @@ tree: Tree = undefined,
 stopping: bool = false,
 /// The core stops. The loop ends once its work ended.
 ending: bool = false,
+/// A child agent became quiescent since the loop last unloaded agents.
+unload_pending: bool = false,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
 /// The agent whose `change_directory` hooks for a UI `change_dir` run.
@@ -1291,6 +1293,7 @@ pub fn main(core: *Core, root: *Session) void {
     _ = self.refreshCustomActions();
     self.publish();
     while (self.shouldContinue()) {
+        self.unloadQuiescent();
         const queues = .{ .requests = &core.inbox, .events = &core.events };
         const taken = core.doorbell.select(core.io, queues) catch |err| switch (err) {
             error.Canceled => unreachable,
@@ -2133,6 +2136,7 @@ fn showState(self: *Loop, agent: *Node) void {
     const now = self.stateOf(agent);
     if (now == agent.state) return;
     agent.state = now;
+    if (now == .quiescent and agent.parent != null) self.unload_pending = true;
     self.sendStatus(agent);
 }
 
@@ -2931,6 +2935,11 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
 fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
+    if (agent.session) |session| if (!session.loaded) {
+        const file = self.agentFile(agent.id) orelse return null;
+        defer file.close(self.core.io);
+        return try self.replayFromFile(file, before, limit);
+    };
     const journal = (if (agent.parent == null) self.core.root.journal else agent.journal) orelse return null;
     if (journal.openFile()) |file| {
         return try self.replayFromFile(file, before, limit);
@@ -3625,6 +3634,34 @@ fn quiesced(self: *Loop, agent: *Node, reply: Agent.Reply) void {
     self.advanceAgent(agent.parent.?, .child_ended);
 }
 
+/// Reads the history of `agent` again when the core unloaded it. Tells its
+/// subscribers when that fails.
+fn load(self: *Loop, agent: *Node) bool {
+    const session = agent.session orelse return true;
+    if (session.loaded) return true;
+    session.load() catch |err| {
+        var buffer: [128]u8 = undefined;
+        const text = std.mem.print(&buffer, "cannot read the history of agent {d}: {t}", .{ session.number, err }) catch
+            "cannot read the history of the agent";
+        self.sendNoticeTo(agent, .err, text);
+        return false;
+    };
+    return true;
+}
+
+/// Frees the history of each child agent that became quiescent, as the
+/// core's `unload_quiescent` says.
+fn unloadQuiescent(self: *Loop) void {
+    if (!self.unload_pending) return;
+    self.unload_pending = false;
+    if (self.core.unload_quiescent == .never or self.stopping) return;
+    for (self.tree.all()[1..]) |agent| {
+        const session = agent.session orelse continue;
+        if (agent.waiter != null or !session.canUnload() or self.stateOf(agent) != .quiescent) continue;
+        session.unload();
+    }
+}
+
 /// Returns the queued prompts of `agent` and drops its pending events.
 fn dropInput(self: *Loop, agent: *Node) void {
     self.returnQueued(agent);
@@ -3674,6 +3711,13 @@ fn childOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Chi
 
 /// Advances `agent` through `initial`.
 fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
+    switch (initial) {
+        .prompted, .event_added, .resume_run => if (!agent.machine.busy() and !self.load(agent)) {
+            self.dropInput(agent);
+            return self.showState(agent);
+        },
+        else => {},
+    }
     var buffer: [Agent.max_commands]Agent.Command = undefined;
     var out: Agent.Commands = .initBuffer(&buffer);
     var next: ?Agent.Event = initial;
@@ -4138,6 +4182,7 @@ fn startCompact(self: *Loop, agent: *Node, args_json: []const u8) bool {
 
 fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool {
     assert(!agent.isActive());
+    if (!self.load(agent)) return false;
     assert(agent.session.?.run_context == null);
     const core = self.core;
     const instructions = core.gpa.dupe(u8, instructions_in) catch return false;
@@ -4301,6 +4346,7 @@ fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) 
     const agent = self.agentWith(agent_id) orelse return self.fail(reply, .unknown_agent);
     if (!self.canChangeDir()) return self.fail(reply, .busy);
     const session = agent.session orelse return self.fail(reply, .busy);
+    if (!self.load(agent)) return self.fail(reply, .busy);
     const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ session.place.cwd, path }) catch {
         return self.fail(reply, .busy);
     };
@@ -4398,7 +4444,7 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
         self.replayTo(reply.to, agent, req.before, req.limit);
         return;
     }
-    const file = self.endedAgentFile(req.agent) orelse return self.fail(reply, .unknown_agent);
+    const file = self.agentFile(req.agent) orelse return self.fail(reply, .unknown_agent);
     defer file.close(self.core.io);
     self.answer(reply, .replay);
     const before = self.clients.focus(reply.to, req.agent);
@@ -4411,8 +4457,9 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
     self.send(.{ .replay_end = .{ .cursor = cursor } });
 }
 
-/// The open file of the ended child agent `id` of this tree. Null when none exists.
-fn endedAgentFile(self: *Loop, id: []const u8) ?std.Io.File {
+/// A new handle to the file of the child agent `id` of this tree. Null when
+/// none exists.
+fn agentFile(self: *Loop, id: []const u8) ?std.Io.File {
     const core = self.core;
     const dir = core.session_dir orelse return null;
     const number = self.agentNumber(id) orelse return null;

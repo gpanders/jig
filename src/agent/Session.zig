@@ -46,6 +46,8 @@ core: *Core,
 history: Journal.History = .empty,
 /// Guards mutations and cross-task snapshots of `history`.
 history_lock: std.Io.Mutex = .init,
+/// Whether `history` holds the history. Guarded by `history_lock`.
+loaded: bool = true,
 /// Next entry id when no journal records the session (or after a write error).
 next_id: u32 = 0,
 /// The file that records the session, which the session owns. It is
@@ -264,6 +266,49 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     defer self.history_lock.unlock(core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt_copy } });
     return self;
+}
+
+/// Whether the session holds its history. Callable from any task.
+pub fn isLoaded(self: *Session) bool {
+    self.history_lock.lockUncancelable(self.core.io);
+    defer self.history_lock.unlock(self.core.io);
+    return self.loaded;
+}
+
+/// Whether `unload` can free the history: the session of a child agent
+/// whose file holds its history.
+pub fn canUnload(self: *const Session) bool {
+    const journal = self.journal orelse return false;
+    return self.loaded and self.number > 0 and !self.unrecorded and journal.hasFile() and
+        self.core.session_dir != null;
+}
+
+/// Frees the history and closes the file. `load` reads them again.
+pub fn unload(self: *Session) void {
+    assert(self.canUnload());
+    assert(self.run_context == null);
+    assert(self.batch == null);
+    self.history_lock.lockUncancelable(self.core.io);
+    defer self.history_lock.unlock(self.core.io);
+    Journal.deinitHistory(self.core.gpa, &self.history);
+    self.history = .empty;
+    self.journal.?.close();
+    self.loaded = false;
+}
+
+/// Opens the file again and reads the history from it.
+pub fn load(self: *Session) !void {
+    assert(!self.loaded);
+    const core = self.core;
+    const journal = self.journal.?;
+    var loaded = try journal.openAgent(core.gpa, core.io, core.session_dir.?, core.id, self.number, null);
+    defer loaded.deinit(core.gpa);
+    self.history_lock.lockUncancelable(core.io);
+    defer self.history_lock.unlock(core.io);
+    self.history = loaded.history.toMultiArrayList();
+    loaded.history = .empty;
+    self.next_id = nextId(self.history.slice(), journal);
+    self.loaded = true;
 }
 
 /// Takes a session that `create` started out of the core's sessions and
