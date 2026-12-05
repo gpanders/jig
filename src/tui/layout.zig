@@ -183,18 +183,29 @@ pub fn Tree(comptime Leaf: type) type {
                 .split => |parts| parts,
             };
             const shares: u16 = @intCast(parts.children.items.len);
-            const gaps: u16 = if (parts.axis == .vertical) gap * (shares - 1) else 0;
+            const gaps: u16 = if (parts.axis == .vertical) gap *| (shares -| 1) else 0;
             const total = (if (parts.axis == .vertical) area.width else area.height) -| gaps;
             var offset: u16 = 0;
             for (parts.children.items, 0..) |child, index| {
                 const at: u16 = @intCast(index);
                 const size = total / shares + @intFromBool(at < total % shares);
                 const rect: Rect = switch (parts.axis) {
-                    .vertical => .{ .x = area.x + offset, .y = area.y, .width = size, .height = area.height },
-                    .horizontal => .{ .x = area.x, .y = area.y + offset, .width = area.width, .height = size },
+                    .vertical => .{
+                        .x = area.x +| @min(offset, area.width),
+                        .y = area.y,
+                        .width = size,
+                        .height = area.height,
+                    },
+                    .horizontal => .{
+                        .x = area.x,
+                        .y = area.y +| @min(offset, area.height),
+                        .width = area.width,
+                        .height = size,
+                    },
                 };
                 try placeNode(gpa, child, rect, out);
-                offset += size + @as(u16, if (parts.axis == .vertical) gap else 0);
+                const step = size +| @as(u16, if (parts.axis == .vertical and index + 1 < shares) gap else 0);
+                offset +|= step;
             }
         }
 
@@ -231,15 +242,15 @@ pub fn neighbor(rects: []const Rect, from: usize, direction: Direction) ?usize {
     for (rects, 0..) |rect, index| {
         if (index == from) continue;
         const beyond = switch (direction) {
-            .left => rect.x + rect.width <= here.x,
-            .right => rect.x >= here.x + here.width,
-            .up => rect.y + rect.height <= here.y,
-            .down => rect.y >= here.y + here.height,
+            .left => @as(u32, rect.x) + rect.width <= here.x,
+            .right => rect.x >= @as(u32, here.x) + here.width,
+            .up => @as(u32, rect.y) + rect.height <= here.y,
+            .down => rect.y >= @as(u32, here.y) + here.height,
         };
         if (!beyond) continue;
         const overlaps = switch (direction) {
-            .left, .right => rect.y < here.y + here.height and here.y < rect.y + rect.height,
-            .up, .down => rect.x < here.x + here.width and here.x < rect.x + rect.width,
+            .left, .right => rect.y < @as(u32, here.y) + here.height and here.y < @as(u32, rect.y) + rect.height,
+            .up, .down => rect.x < @as(u32, here.x) + here.width and here.x < @as(u32, rect.x) + rect.width,
         };
         if (!overlaps) continue;
         const distance = switch (direction) {
@@ -338,4 +349,20 @@ test "focus moves to the nearest pane in a direction" {
     try testing.expectEqual(@as(?usize, 1), neighbor(rects, 2, .up));
     try testing.expectEqual(@as(?usize, null), neighbor(rects, 0, .left));
     try testing.expectEqual(@as(?usize, null), neighbor(rects, 0, .up));
+}
+
+test "placing vertical splits narrower than the gaps stays within area bounds" {
+    var tree: TestTree = try .init(testing.allocator, 1);
+    defer tree.deinit(testing.allocator);
+    try tree.split(testing.allocator, 1, 2, .vertical);
+    try tree.split(testing.allocator, 2, 3, .vertical);
+    try tree.split(testing.allocator, 3, 4, .vertical);
+    const area: Rect = .{ .x = 10, .y = 0, .width = 2, .height = 10 };
+    const placed = try tree.place(testing.allocator, area);
+    defer testing.allocator.free(placed);
+    for (placed) |entry| {
+        try testing.expect(entry.rect.x >= area.x);
+        try testing.expect(entry.rect.x <= area.x + area.width);
+        try testing.expectEqual(@as(u16, 0), entry.rect.width);
+    }
 }

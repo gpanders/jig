@@ -799,7 +799,10 @@ pub const Tui = struct {
         if (self.opened) {
             self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
         }
-        self.pane.feed.transcript.languages = &self.languages;
+        for (self.feeds.items) |feed| feed.transcript.languages = &self.languages;
+        for (self.saved.items) |saved| {
+            for (saved.feeds.items) |feed| feed.transcript.languages = &self.languages;
+        }
     }
 
     fn postSyntaxReady(ctx: *anyopaque) void {
@@ -858,6 +861,8 @@ pub const Tui = struct {
         id: protocol.RequestId,
         /// The text of a submit, kept until the core answers.
         prompt: ?Prompt = null,
+        /// The feed being subscribed, or null after the feed is freed.
+        subscribe: ?*Feed = null,
     };
 
     const Prompt = struct {
@@ -1058,7 +1063,9 @@ pub const Tui = struct {
     fn resize(self: *Tui, size: vaxis.Winsize) !void {
         try self.vx.resize(self.gpa, self.tty.writer(), size);
         // Selection rows wrap at the old width.
-        if (size.cols != self.width) self.pane.view.unselect();
+        if (size.cols != self.width) {
+            for (self.panes.items) |pane| pane.view.unselect();
+        }
         self.width = size.cols;
         self.height = size.rows;
     }
@@ -1247,7 +1254,7 @@ pub const Tui = struct {
             },
             .app = app_name,
         };
-        if (self.pane.view.working) return self.working();
+        if (self.pane.feed.status.run != null) return self.working();
         if (self.pane.feed.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.unseen) return .{ .state = .done, .app = app_name };
         if (self.pane.feed.activity.current() != null) return self.working();
@@ -1269,9 +1276,6 @@ pub const Tui = struct {
         const running = status.run != null;
         if (running == was_running) return;
         feed.transcript.setRunning(running);
-        for (self.panes.items) |pane| {
-            if (pane.feed == feed) pane.view.working = running;
-        }
         if (running) {
             self.unseen = false;
             if (feed.failure) |text| self.gpa.free(text);
@@ -1532,9 +1536,12 @@ pub const Tui = struct {
                 // A dialog has no use for the wheel, and the transcript is hidden under it.
                 .wheel_up, .wheel_down => |button| if (self.dialogs.isEmpty()) {
                     const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-                    const going = if (self.wheel) |wheel| now - wheel.at_ms <= Wheel.gap_ms else false;
-                    const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null);
                     const pane = try self.paneAt(mouse) orelse self.pane;
+                    const going = if (self.wheel) |wheel|
+                        wheel.pane == pane and now - wheel.at_ms <= Wheel.gap_ms
+                    else
+                        false;
+                    const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null);
                     if (call) |index| {
                         if (going) _ = try self.wheelCall(mouse, index);
                     } else if (button == .wheel_up) {
@@ -1543,7 +1550,7 @@ pub const Tui = struct {
                     } else {
                         pane.view.scrollDown(3);
                     }
-                    self.wheel = .{ .call = call, .at_ms = now };
+                    self.wheel = .{ .pane = pane, .call = call, .at_ms = now };
                     self.dirty = true;
                     self.urgent_frame = true;
                 },
@@ -1566,7 +1573,7 @@ pub const Tui = struct {
                 const feed = if (delivery.agent) |agent| self.feedOf(agent) orelse {
                     update.deinit(self.gpa);
                     return true;
-                } else self.pane.feed;
+                } else self.feedOf(self.rootId()) orelse self.pane.feed;
                 switch (update) {
                     .response => |response| if (try self.receive(response)) {
                         self.attached = false;
@@ -1628,8 +1635,8 @@ pub const Tui = struct {
                             feed.replay_cursor = null;
                             feed.loading_replay_id = null;
                             feed.transcript.running = feed.status.run != null;
+                            if (feed == self.pane.feed) self.cancelPendingKeys();
                         }
-                        self.cancelPendingKeys();
                         feed.replaying = true;
                     },
                     .replay_end => |re| {
@@ -1895,10 +1902,12 @@ pub const Tui = struct {
                     .restart_failed => {},
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .invalid => try self.notify("the core cannot read a request from this UI"),
+                    .unknown_agent => if (sent.subscribe) |feed| {
+                        feed.ended = true;
+                    },
                     // The action, the dialog or the agent ended before the request reached the core.
                     .unknown_action,
                     .unknown_model,
-                    .unknown_agent,
                     .unknown_job,
                     .unsupported,
                     .detached,
@@ -1908,6 +1917,10 @@ pub const Tui = struct {
             },
             .result => |result| switch (result) {
                 .attach => |attached| {
+                    var rest = attached;
+                    rest.session = .{ .model = "", .cwd = "" };
+                    rest.options = .{};
+                    defer rest.deinit(self.gpa);
                     defer self.gpa.free(attached.options.text);
                     self.core_answered = true;
                     const previous = self.session;
@@ -1917,7 +1930,7 @@ pub const Tui = struct {
                     try self.useOptions(attached.options.text);
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
-                    try self.useSnapshot(attached);
+                    try self.useSnapshot(&rest);
                     for (self.feeds.items) |feed| try self.subscribe(feed);
                 },
                 .submit => self.gpa.free(sent.prompt.?.text),
@@ -1931,8 +1944,10 @@ pub const Tui = struct {
                     }
                     try self.setRestartPending(r.reason);
                 },
+                .subscribe => if (sent.subscribe) |feed| {
+                    feed.ended = false;
+                },
                 .detach,
-                .subscribe,
                 .unsubscribe,
                 .replay,
                 .interrupt,
@@ -2025,16 +2040,14 @@ pub const Tui = struct {
         feed.queued.clearRetainingCapacity();
     }
 
-    /// Shows the state of the session in an attach response, which it
-    /// takes.
-    fn useSnapshot(self: *Tui, attached: protocol.Attached) !void {
+    /// Shows the state of the session in an attach response, taking ownership
+    /// of the fields it transfers from `rest`.
+    fn useSnapshot(self: *Tui, rest: *protocol.Attached) !void {
         const gpa = self.gpa;
-        var rest = attached;
-        rest.session = .{ .model = "", .cwd = "" };
-        rest.options = .{};
-        defer rest.deinit(gpa);
-        if (self.pane.feed.available) |old| old.deinit(gpa);
-        self.pane.feed.available = null;
+        for (self.feeds.items) |feed| {
+            if (feed.available) |old| old.deinit(gpa);
+            feed.available = null;
+        }
         if (rest.usage) |usage| if (self.feedOf(self.rootId())) |feed| {
             if (feed.usage) |old| old.deinit(gpa);
             feed.usage = .{ .usage = usage };
@@ -2051,12 +2064,12 @@ pub const Tui = struct {
         const shown = rest.dialogs;
         rest.dialogs = &.{};
         defer gpa.free(shown);
-        for (shown, 0..) |dialog, index| {
+        var next_dialog: usize = 0;
+        errdefer for (shown[next_dialog..]) |left| left.deinit(gpa);
+        for (shown) |dialog| {
+            next_dialog += 1;
             const label = self.askerLabel(dialog.agent);
-            self.dialogs.show(dialog, .core) catch |err| {
-                for (shown[index + 1 ..]) |left| left.deinit(gpa);
-                return err;
-            };
+            try self.dialogs.show(dialog, .core);
             try self.dialogs.setLabel(.core, dialog.id, label);
         }
         for (self.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
@@ -2135,8 +2148,7 @@ pub const Tui = struct {
         for (self.panes.items) |pane| {
             if (pane.feed == feed) pane.view.prepended(added);
         }
-        if (self.pane.feed != feed) return;
-        if (self.wheel) |*wheel| if (wheel.call) |*call| {
+        if (self.wheel) |*wheel| if (wheel.pane.feed == feed) if (wheel.call) |*call| {
             call.* += added;
         };
     }
@@ -2172,7 +2184,6 @@ pub const Tui = struct {
         self.clearPaletteEntries();
         self.clearSessionChoices();
         for (self.panes.items) |pane| {
-            pane.view.working = false;
             pane.view.retry_text = null;
         }
         for (self.feeds.items) |feed| {
@@ -2321,6 +2332,7 @@ pub const Tui = struct {
         const pane = try Pane.create(self.gpa, self.io, feed);
         errdefer pane.destroy(self.gpa);
         pane.view.setLook(self.pane.view.look);
+        pane.view.timestamps = self.options.timestamps;
         if (self.firstPaneOn(feed)) |other| pane.view.follow = other.view.follow;
         switch (split) {
             .tab => self.tabs.insertAssumeCapacity(self.tab + 1, .{
@@ -2405,7 +2417,7 @@ pub const Tui = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const tabs = try self.tabBar(arena_state.allocator());
-        const index = Screen.tabAt(tabs, @intCast(mouse.col)) orelse return true;
+        const index = Screen.tabAt(tabs, @intCast(mouse.col), self.vx.screen.width_method) orelse return true;
         if (index != self.tab) try self.showTab(@intCast(index));
         return true;
     }
@@ -2510,6 +2522,29 @@ pub const Tui = struct {
         try self.showTab(shown.tab);
     }
 
+    fn nextImageBase(self: *Tui) u32 {
+        const span = images.Images.span;
+        const max_base = std.math.maxInt(u32) - span;
+        var candidate = self.image_base;
+        if (candidate > max_base) candidate = 0;
+        var attempts: u32 = 0;
+        const slots = max_base / span + 1;
+        while (attempts < slots) : (attempts += 1) {
+            if (!self.imageBaseInUse(candidate)) break;
+            candidate = if (candidate <= max_base - span) candidate + span else 0;
+        }
+        self.image_base = if (candidate <= max_base - span) candidate + span else 0;
+        return candidate;
+    }
+
+    fn imageBaseInUse(self: *const Tui, base: u32) bool {
+        for (self.feeds.items) |feed| if (feed.transcript.images.base == base) return true;
+        for (self.saved.items) |saved| {
+            for (saved.feeds.items) |feed| if (feed.transcript.images.base == base) return true;
+        }
+        return false;
+    }
+
     /// One tab with one pane on the root agent.
     fn rootLayout(self: *Tui) !Saved {
         var shown: Saved = .{ .session = "", .feeds = .empty, .panes = .empty, .tabs = .empty, .tab = 0 };
@@ -2520,22 +2555,28 @@ pub const Tui = struct {
         try shown.tabs.ensureTotalCapacity(self.gpa, 1);
         const feed = try Feed.create(self.gpa, &self.languages);
         shown.feeds.appendAssumeCapacity(feed);
-        feed.transcript.images.base = self.image_base;
-        self.image_base +%= images.Images.span;
+        feed.transcript.images.base = self.nextImageBase();
+        feed.transcript.setThinking(self.options.thinking);
+        feed.transcript.setTools(self.options.tools);
         feed.activity.timing = self.pane.feed.activity.timing;
         feed.hints_timing = self.pane.feed.hints_timing;
         const pane = try Pane.create(self.gpa, self.io, feed);
+        pane.view.setLook(self.screen.look);
+        pane.view.timestamps = self.options.timestamps;
         shown.panes.appendAssumeCapacity(pane);
         shown.tabs.appendAssumeCapacity(.{ .layout = try .init(self.gpa, pane), .pane = pane });
         return shown;
     }
 
     fn addFeed(self: *Tui, agent: []const u8) !*Feed {
+        const bare = protocol.bareId(agent);
+        const stored = if (std.mem.eql(u8, bare, self.rootId())) "" else bare;
         const feed = try Feed.create(self.gpa, &self.languages);
         errdefer feed.destroy(self.gpa);
-        feed.agent = try self.gpa.dupe(u8, agent);
-        feed.transcript.images.base = self.image_base;
-        self.image_base +%= images.Images.span;
+        if (stored.len > 0) feed.agent = try self.gpa.dupe(u8, stored);
+        feed.transcript.images.base = self.nextImageBase();
+        feed.transcript.setThinking(self.options.thinking);
+        feed.transcript.setTools(self.options.tools);
         feed.activity.timing = .{ .delay_ms = self.pane.feed.activity.timing.delay_ms };
         feed.hints_timing = .{ .delay_ms = self.pane.feed.hints_timing.delay_ms };
         try self.feeds.append(self.gpa, feed);
@@ -2543,9 +2584,16 @@ pub const Tui = struct {
     }
 
     fn dropFeed(self: *Tui, feed: *Feed) void {
-        for (self.pending.items) |*sent| if (sent.prompt) |*prompt| {
-            if (prompt.feed == feed) prompt.feed = null;
-        };
+        for (self.pending.items) |*sent| {
+            if (sent.prompt) |*prompt| {
+                if (prompt.feed == feed) prompt.feed = null;
+            }
+            if (sent.subscribe == feed) sent.subscribe = null;
+        }
+        if (self.opened and self.vx.caps.kitty_graphics and feed.transcript.images.data.items.len > 0) {
+            // ziglint-ignore: Z026
+            images.Uploads.deleteRange(self.tty.writer(), feed.transcript.images.base) catch {};
+        }
         const index = std.mem.findScalar(*Feed, self.feeds.items, feed).?;
         _ = self.feeds.orderedRemove(index);
         feed.destroy(self.gpa);
@@ -2575,8 +2623,16 @@ pub const Tui = struct {
         defer self.gpa.free(panes);
         var closed = self.tabs.orderedRemove(self.tab);
         closed.layout.deinit(self.gpa);
-        try self.showTab(self.tab -| 1);
-        for (panes) |pane| try self.releasePane(pane);
+        var first_err: ?anyerror = null;
+        self.showTab(self.tab -| 1) catch |err| {
+            first_err = err;
+        };
+        for (panes) |pane| {
+            self.releasePane(pane) catch |err| {
+                if (first_err == null) first_err = err;
+            };
+        }
+        if (first_err) |err| return err;
     }
 
     /// Frees `pane`, which no tab holds. Freeing the last pane on an agent
@@ -2589,10 +2645,10 @@ pub const Tui = struct {
         const feed = pane.feed;
         pane.destroy(self.gpa);
         if (self.firstPaneOn(feed) != null) return;
+        defer self.dropFeed(feed);
         if (self.session != null) {
             try self.enqueue(.{ .unsubscribe = try self.gpa.dupe(u8, self.agentOf(feed)) });
         }
-        self.dropFeed(feed);
     }
 
     /// Shows the tab at `index` with the focus on its focused pane.
@@ -2607,6 +2663,15 @@ pub const Tui = struct {
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
         self.pane = pane;
         self.currentTab().pane = pane;
+        if (self.hasActiveMode("jobs")) {
+            const count = self.agentJobsCount(self.agentOf(pane.feed));
+            if (count == 0) {
+                self.jobs_selected = 0;
+                self.popModeNamed("jobs");
+            } else if (self.jobs_selected >= count) {
+                self.jobs_selected = count - 1;
+            }
+        }
         self.dirty = true;
         try self.showChrome();
     }
@@ -2667,10 +2732,11 @@ pub const Tui = struct {
     /// Sends a request and keeps it, with the text of a submit, until the
     /// response. Returns false when the core refused it.
     fn request(self: *Tui, method: protocol.Request.Method, prompt: ?Prompt) bool {
+        const subscribed: ?*Feed = if (method == .subscribe) self.feedOf(method.subscribe) else null;
         if (!self.core.send(.{ .id = self.next_id, .method = method })) {
             return false;
         }
-        self.pending.appendAssumeCapacity(.{ .id = self.next_id, .prompt = prompt });
+        self.pending.appendAssumeCapacity(.{ .id = self.next_id, .prompt = prompt, .subscribe = subscribed });
         self.next_id +%= 1;
         return true;
     }
@@ -3175,7 +3241,7 @@ pub const Tui = struct {
             };
         }
         // Outside a run, a call that still shows as running is stale.
-        if (!view.working) return fastest;
+        if (pane.feed.status.run == null) return fastest;
         for (items) |item| switch (item) {
             .tool => |tool| if (tool.state == .running) {
                 const ms = view.look.running.interval_ms;
@@ -3237,9 +3303,10 @@ pub const Tui = struct {
         }
     }
 
-    /// Whether `pane` is in the tab that shows.
+    /// Whether `pane` is visible in the current tab.
     fn shows(self: *const Tui, pane: *Pane) bool {
-        return self.currentTab().layout.contains(pane);
+        const tab = self.currentTab();
+        return if (tab.zoomed) pane == self.pane else tab.layout.contains(pane);
     }
 
     /// Shows a new selection in the transcript. Takes ownership of the
@@ -3293,18 +3360,36 @@ pub const Tui = struct {
             },
         };
         const next_look = tui_options.Look.of(options);
-        if (!next_look.eql(self.pane.view.look)) {
+        if (!next_look.eql(self.screen.look)) {
             var next_look_arena: std.heap.ArenaAllocator = .init(self.gpa);
             errdefer next_look_arena.deinit();
             const cloned = try next_look.clone(next_look_arena.allocator());
-            self.pane.view.setLook(cloned);
+            for (self.panes.items) |pane| pane.view.setLook(cloned);
+            for (self.saved.items) |saved| {
+                for (saved.panes.items) |pane| pane.view.setLook(cloned);
+            }
             self.screen.setLook(cloned);
             self.look_arena.deinit();
             self.look_arena = next_look_arena;
         }
-        if (options.thinking != self.options.thinking) self.pane.feed.transcript.setThinking(options.thinking);
-        if (options.tools != self.options.tools) self.pane.feed.transcript.setTools(options.tools);
-        if (options.timestamps != self.options.timestamps) self.pane.view.timestamps = options.timestamps;
+        if (options.thinking != self.options.thinking) {
+            for (self.feeds.items) |feed| feed.transcript.setThinking(options.thinking);
+            for (self.saved.items) |saved| {
+                for (saved.feeds.items) |feed| feed.transcript.setThinking(options.thinking);
+            }
+        }
+        if (options.tools != self.options.tools) {
+            for (self.feeds.items) |feed| feed.transcript.setTools(options.tools);
+            for (self.saved.items) |saved| {
+                for (saved.feeds.items) |feed| feed.transcript.setTools(options.tools);
+            }
+        }
+        if (options.timestamps != self.options.timestamps) {
+            for (self.panes.items) |pane| pane.view.timestamps = options.timestamps;
+            for (self.saved.items) |saved| {
+                for (saved.panes.items) |pane| pane.view.timestamps = options.timestamps;
+            }
+        }
         try self.reloadLanguages(options.syntax.grammars);
         self.reconcileModes(options.modes);
         self.options = options;
@@ -3348,7 +3433,9 @@ pub const Tui = struct {
         self.next_shape = .default;
         defer {
             if (self.ctx.redraw) self.dirty = true;
-            self.pane.view.afterMouse();
+            for (self.panes.items) |pane| {
+                if (self.shows(pane)) pane.view.afterMouse();
+            }
             if (self.next_shape != self.mouse_shape) {
                 self.mouse_shape = self.next_shape;
                 self.dirty = true;
@@ -3407,6 +3494,7 @@ pub const Tui = struct {
     /// Target scrolled by the mouse wheel: an open call or the transcript if
     /// `call` is null.
     const Wheel = struct {
+        pane: *Pane,
         call: ?usize,
         /// When the last event of the turn came.
         at_ms: i64,
@@ -3513,7 +3601,7 @@ pub const Tui = struct {
             return self.note(self.pane.feed, .err, "too many active modes");
         }
         if (std.mem.eql(u8, found.name, "jobs")) {
-            if (self.jobs.items.len == 0) {
+            if (self.agentJobsCount(self.agentOf(self.pane.feed)) == 0) {
                 try self.notify("No background jobs");
                 return;
             }
@@ -3540,6 +3628,14 @@ pub const Tui = struct {
             pane.view.job_rows_collapsible = false;
             pane.view.job_rows_toggled = false;
         }
+    }
+
+    fn agentJobsCount(self: *const Tui, agent: []const u8) usize {
+        var count: usize = 0;
+        for (self.jobs.items) |job| {
+            count += @intFromBool(std.mem.eql(u8, job.agent, agent));
+        }
+        return count;
     }
 
     fn runningJobsCount(self: *const Tui, agent: []const u8) usize {
@@ -3622,11 +3718,12 @@ pub const Tui = struct {
             self.jobs.orderedRemove(index).deinit(self.gpa);
             break;
         }
-        if (self.jobs.items.len == 0) {
+        const visible_jobs = self.agentJobsCount(self.agentOf(self.pane.feed));
+        if (visible_jobs == 0) {
             self.jobs_selected = 0;
             if (self.hasActiveMode("jobs")) self.popModeNamed("jobs");
-        } else if (self.jobs_selected >= self.jobs.items.len) {
-            self.jobs_selected = self.jobs.items.len - 1;
+        } else if (self.jobs_selected >= visible_jobs) {
+            self.jobs_selected = visible_jobs - 1;
         }
     }
 
@@ -4208,7 +4305,7 @@ pub const Tui = struct {
             return .handled;
         }
         if (was_help_open) self.key_hints_visible = false;
-        if (outcome == .none) _ = try self.pane.editor.handleUnboundKey(key, self.width);
+        if (outcome == .none) _ = try self.pane.editor.handleUnboundKey(key, self.focusedPaneWidth());
         return .handled;
     }
 
@@ -4385,7 +4482,6 @@ pub const Tui = struct {
 
     fn showDialog(self: *Tui, dialog: dialogs_ui.Dialog, source: dialog_view.Source) !void {
         const copy = try dialog.dupe(self.gpa);
-        errdefer copy.deinit(self.gpa);
         try self.dialogs.show(copy, source);
     }
 
@@ -4426,7 +4522,13 @@ pub const Tui = struct {
             if (live != .idle) try detail.writer.print(" · {s}", .{live.label()});
             if (agent.status.activity) |activity| try detail.writer.print(" · {s}", .{activity.text});
             if (agent.status.failure) |failure| try detail.writer.print(" · failed: {s}", .{failure});
-            try items.append(arena, .{ .label = agent.title, .detail = detail.written() });
+            const label = if (agent.title.len > 0)
+                agent.title
+            else if (agent.name.len > 0)
+                agent.name
+            else
+                agent.id;
+            try items.append(arena, .{ .label = label, .detail = detail.written() });
         }
         const ids = try owned.dupe(self.gpa, ids_buf.items);
         errdefer owned.deinit(self.gpa, ids);
@@ -4700,9 +4802,10 @@ pub const Tui = struct {
     }
 
     /// Sends a request that needs no more than its response, or tells the
-    /// user that the core is busy.
+    /// user that the core is busy. Takes ownership of `method`.
     fn tryRequest(self: *Tui, method: protocol.Request.Method) !void {
         if (!self.canRequest() or !self.request(method, null)) {
+            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
             try self.notify(busy);
         }
     }
@@ -4837,10 +4940,16 @@ pub const Tui = struct {
             }
         }
         if (std.Io.Dir.path.isAbsolute(expanded)) return expanded;
-        if (self.session) |session| {
-            if (session.cwd.len > 0) {
-                return std.Io.Dir.path.resolveAlloc(arena, &.{ session.cwd, expanded });
-            }
+        const base_cwd = if (self.agentInfo(self.pane.feed)) |agent|
+            if (agent.cwd.len > 0) agent.cwd else null
+        else
+            null;
+        const cwd = base_cwd orelse if (self.session) |session|
+            if (session.cwd.len > 0) session.cwd else null
+        else
+            null;
+        if (cwd) |dir| {
+            return std.Io.Dir.path.resolveAlloc(arena, &.{ dir, expanded });
         }
         return expanded;
     }
@@ -4986,8 +5095,8 @@ pub const Tui = struct {
                 try self.submit(.interrupt);
             },
             .newline => try self.pane.editor.newline(),
-            .cursor_home => try self.pane.editor.cursorHome(self.width),
-            .cursor_end => try self.pane.editor.cursorEnd(self.width),
+            .cursor_home => try self.pane.editor.cursorHome(self.focusedPaneWidth()),
+            .cursor_end => try self.pane.editor.cursorEnd(self.focusedPaneWidth()),
             .cursor_left => self.pane.editor.left(),
             .cursor_right => self.pane.editor.right(),
             .word_left => self.pane.editor.wordLeft(),
@@ -5143,11 +5252,12 @@ pub const Tui = struct {
                 if (!self.pane.view.scrollFocused(&self.pane.feed.transcript, -lines)) return .passed;
             },
             .job_next => {
-                if (self.jobs.items.len == 0) return .passed;
-                if (self.jobs_selected + 1 < self.jobs.items.len) self.jobs_selected += 1;
+                const count = self.agentJobsCount(self.agentOf(self.pane.feed));
+                if (count == 0) return .passed;
+                if (self.jobs_selected + 1 < count) self.jobs_selected += 1;
             },
             .job_prev => {
-                if (self.jobs.items.len == 0) return .passed;
+                if (self.agentJobsCount(self.agentOf(self.pane.feed)) == 0) return .passed;
                 self.jobs_selected -|= 1;
             },
             .job_open => try self.jobOpen(),
@@ -5194,6 +5304,15 @@ pub const Tui = struct {
     }
 
     /// Whether the prompt shows the open paste. A dialog shows none.
+    fn focusedPaneWidth(self: *const Tui) u16 {
+        if (self.pane.view.last) |surface| return surface.size.width;
+        if (self.currentTab().layout.count() < 2 or self.currentTab().zoomed) return self.width;
+        const placed = self.placement(self.gpa) catch return self.width;
+        defer self.gpa.free(placed);
+        for (placed) |entry| if (entry.leaf == self.pane) return entry.rect.width;
+        return self.width;
+    }
+
     fn showsPaste(self: *const Tui) bool {
         return self.paste.active and self.paste.target == null and self.dialogs.isEmpty();
     }
@@ -7475,7 +7594,7 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
     const gpa = testing.allocator;
     const choices = try gpa.alloc(protocol.Session.Choice, 2);
     choices[0] = .{ .name = try dupe("fake") };
-    choices[1] = .{ .name = try dupe("kimi"), .levels = try gpa.dupe(protocol.Level, &.{ .low, .high }) };
+    choices[1] = .{ .name = try dupe("model-b"), .levels = try gpa.dupe(protocol.Level, &.{ .low, .high }) };
     tui.session.?.models = choices;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     const root = tui.pane;
@@ -7488,14 +7607,14 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
         .name = try dupe("default"),
         .title = try dupe("look"),
         .cwd = try dupe(""),
-        .model = try dupe("kimi"),
+        .model = try dupe("model-b"),
         .level = .high,
     } });
 
-    try harness.apply(.{ .selection = .{ .agent = try dupe("s/1"), .model = try dupe("kimi"), .level = .high } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe("s/1"), .model = try dupe("model-b"), .level = .high } });
     try testing.expectEqualStrings("fake", tui.session.?.model);
     try testing.expectEqual(0, root.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("kimi • high", child.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("model-b • high", child.feed.transcript.items.items[0].notice.text);
 
     try testing.expect(try tui.handle(ctrl('t')));
     const sent = lastMethod(&harness).set_thinking;
@@ -7548,12 +7667,12 @@ test "a new selection shows as a notice" {
     try testing.expectEqualStrings("fake", tui.session.?.model);
     try testing.expectEqual(null, tui.session.?.level);
 
-    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("kimi"), .level = .high } });
-    try testing.expectEqualStrings("kimi", tui.session.?.model);
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("model-b"), .level = .high } });
+    try testing.expectEqualStrings("model-b", tui.session.?.model);
     try testing.expectEqual(protocol.Level.high, tui.session.?.level.?);
     const first = tui.pane.feed.transcript.items.items[0].notice;
     try testing.expectEqual(protocol.Notice.Kind.info, first.kind);
-    try testing.expectEqualStrings("kimi • high", first.text);
+    try testing.expectEqualStrings("model-b • high", first.text);
 
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("plain"), .level = null } });
     try testing.expectEqualStrings("plain", tui.session.?.model);
@@ -8012,7 +8131,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
 
     try testing.expectEqual(Tui.Outcome.core_ended, tui.outcome);
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.pane.editor.slice());
-    try testing.expect(!tui.pane.view.working);
+    try testing.expectEqual(null, tui.pane.feed.status.run);
     const notice = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1].notice;
     try testing.expectEqual(.err, notice.kind);
     try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", notice.text);
@@ -8517,7 +8636,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
 
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0]);
-    try testing.expect(tui.pane.view.working);
+    try testing.expect(tui.pane.feed.status.run != null);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("next"), .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
@@ -8643,10 +8762,9 @@ test "a detach stops the spinner of every pane" {
     try harness.applyFor("s/1", .{ .status = .{ .run = test_run } });
     try tui.focusPane(root);
     const child = tui.panes.items[1];
-    try testing.expect(child.view.working);
+    try testing.expect(child.feed.status.run != null);
 
     try reattach(&harness, "s");
-    try testing.expect(!child.view.working);
     try testing.expectEqual(null, child.feed.status.run);
 }
 
@@ -10916,4 +11034,114 @@ test "Tui.init, submit, and runCoreAction clean up without double free on tripwi
         try testing.expectError(error.OutOfMemory, tui.runCoreAction("demo.action", "{}"));
         try Tui.run_action_tw.end(.reset);
     }
+}
+
+test "useOptions updates look across all live and saved panes without dangling pointers" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try tui.openPane("s1/1", .vertical);
+    try tui.useOptions(
+        "{\"theme\":{\"name\":\"tokyo-night\"},\"thinking\":\"hidden\",\"tools\":\"expanded\",\"timestamps\":true}",
+    );
+    for (tui.panes.items) |pane| {
+        try testing.expect(pane.view.look.eql(tui.screen.look));
+        try testing.expect(pane.view.timestamps);
+    }
+    for (tui.feeds.items) |feed| {
+        try testing.expectEqual(transcripts.ThinkingDisplay.hidden, feed.transcript.thinking);
+        try testing.expectEqual(transcripts.ToolsDisplay.expanded, feed.transcript.tools);
+    }
+    try tui.showSession("s2");
+    try tui.useOptions("{\"theme\":{\"name\":\"catppuccin-mocha\"}}");
+    for (tui.saved.items) |saved| {
+        for (saved.panes.items) |pane| {
+            try testing.expect(pane.view.look.eql(tui.screen.look));
+        }
+    }
+}
+
+test "zoom hides unfocused panes and jobs mode checks the focused pane's agent" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane;
+
+    try testing.expect(tui.shows(root));
+    try testing.expect(tui.shows(child));
+    tui.currentTab().zoomed = true;
+    try testing.expect(!tui.shows(root));
+    try testing.expect(tui.shows(child));
+
+    try harness.apply(.{ .job_start = .{
+        .id = try dupe("s/j1"),
+        .agent = try dupe("s"),
+        .call = try dupe("c1"),
+        .tool = try dupe("bash"),
+        .summary = try dupe("sleep 1"),
+        .started_ms = 1,
+    } });
+    // Child pane has no jobs of its own, so entering jobs mode refuses.
+    try tui.enterMode("{\"name\":\"jobs\"}");
+    try testing.expect(!tui.hasActiveMode("jobs"));
+    // Root pane has the job, so entering jobs mode succeeds, and switching to child pops it.
+    try tui.focusPane(root);
+    try tui.enterMode("{\"name\":\"jobs\"}");
+    try testing.expect(tui.hasActiveMode("jobs"));
+    try tui.focusPane(child);
+    try testing.expect(!tui.hasActiveMode("jobs"));
+}
+
+test "openAgentPicker falls back to agent name when title is empty" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s/1"),
+        .parent = try dupe("s"),
+        .call = try dupe("c1"),
+        .name = try dupe("researcher"),
+        .title = try dupe(""),
+        .cwd = try dupe("/tmp"),
+    } });
+    try tui.openAgentPicker();
+    const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
+    try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
+}
+
+test "subscribe unknown_agent marks the feed ended and a later subscribe clears it" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const before = harness.sent.requests.items.len;
+    try tui.openPane("s/1", .vertical);
+    const child_feed = tui.pane.feed;
+    try testing.expect(!child_feed.ended);
+
+    const sub_id = for (harness.sent.requests.items[before..]) |req| {
+        if (req.method == .subscribe and std.mem.eql(u8, req.method.subscribe, "s/1")) break req.id;
+    } else return error.TestUnexpectedResult;
+    try harness.apply(.{ .response = .{
+        .id = sub_id,
+        .outcome = .{ .err = .{ .code = .unknown_agent, .message = try dupe("gone") } },
+    } });
+    try testing.expect(child_feed.ended);
+
+    const again = harness.sent.requests.items.len;
+    try tui.subscribe(child_feed);
+    const sub_id_2 = for (harness.sent.requests.items[again..]) |req| {
+        if (req.method == .subscribe and std.mem.eql(u8, req.method.subscribe, "s/1")) break req.id;
+    } else return error.TestUnexpectedResult;
+    try harness.apply(.{ .response = .{ .id = sub_id_2, .outcome = .{ .result = .subscribe } } });
+    try testing.expect(!child_feed.ended);
 }

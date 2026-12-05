@@ -38,7 +38,7 @@ pub const Images = struct {
     /// or the store is full.
     pub fn add(self: *Images, gpa: Allocator, png: []const u8) Allocator.Error!?Picture {
         const size = pngSize(png) orelse return null;
-        if (self.data.items.len >= span) return null;
+        if (self.data.items.len >= span or self.base > std.math.maxInt(u32) - span) return null;
         try self.data.ensureUnusedCapacity(gpa, 1);
         self.data.appendAssumeCapacity(try gpa.dupe(u8, png));
         const index: u32 = @intCast(self.data.items.len);
@@ -112,6 +112,11 @@ pub const Uploads = struct {
         self.sent.unsetAll();
     }
 
+    /// Deletes every image in the terminal belonging to a store at `base`.
+    pub fn deleteRange(writer: *std.Io.Writer, base: u32) std.Io.Writer.Error!void {
+        try writer.print("\x1b_Ga=d,d=R,x={d},y={d},q=2\x1b\\", .{ base +| 1, base +| Images.span });
+    }
+
     /// Sends each image of `images` that `cells` place and the terminal
     /// lacks. When the store emptied since the last call, first deletes the
     /// terminal's images in the store's ids.
@@ -125,7 +130,7 @@ pub const Uploads = struct {
         if (self.epoch != images.epoch) {
             self.epoch = images.epoch;
             self.sent.unsetAll();
-            try writer.print("\x1b_Ga=d,d=R,x={d},y={d},q=2\x1b\\", .{ images.base + 1, images.base + Images.span });
+            try deleteRange(writer, images.base);
         }
         for (cells) |cell| {
             const placement = cell.image orelse continue;

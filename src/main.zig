@@ -4510,7 +4510,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
                 last.?.assistant.text.items,
                 "done",
             );
-            if (answered and !ui.pane.view.working) {
+            if (answered and ui.pane.feed.status.run == null) {
                 break;
             }
         }

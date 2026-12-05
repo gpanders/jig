@@ -70,17 +70,17 @@ pub const Tab = struct {
         return arena.print(" {d} {s}{s} ", .{ number, self.label, if (self.running) mark else "" });
     }
 
-    fn width(self: Tab, number: usize) usize {
+    fn width(self: Tab, number: usize, method: vaxis.gwidth.Method) usize {
         const marked: usize = if (self.running) 2 else 0;
-        return std.fmt.count(" {d} ", .{number}) + vaxis.gwidth.gwidth(self.label, .unicode) + marked + 1;
+        return std.fmt.count(" {d} ", .{number}) + vaxis.gwidth.gwidth(self.label, method) + marked + 1;
     }
 };
 
 /// The index of the tab at column `col` of the tab bar.
-pub fn tabAt(tabs: []const Tab, col: u16) ?usize {
+pub fn tabAt(tabs: []const Tab, col: u16, method: vaxis.gwidth.Method) ?usize {
     var end: usize = 0;
     for (tabs, 1..) |tab, number| {
-        end += tab.width(number);
+        end += tab.width(number, method);
         if (col < end) return number - 1;
     }
     return null;
@@ -273,7 +273,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
             .surface = try view.draw(pane_ctx),
         });
         if (pane.focused) {
-            hints_bottom = rect.y + bar_rows + view.hints_bottom;
+            hints_bottom = rect.y +| bar_rows +| view.hints_bottom;
             now_ms = view.builder.now_ms;
         }
     }

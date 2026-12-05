@@ -256,8 +256,6 @@ pub const View = struct {
     look: Look = .default,
     heights: transcript_view.Heights,
     prompt: Prompt,
-    /// A run goes on.
-    working: bool = false,
     /// True while the view follows new output, i.e. while it sits at the bottom.
     follow: bool = true,
     /// True when new transcript output arrived while not following the bottom.
