@@ -142,7 +142,7 @@ pub const Fake = struct {
         out.toolCall(.{
             .id = "call-agent",
             .name = agent_tool.tool_name,
-            .args_json = "{\"description\":\"Count slowly\",\"prompt\":\"slow\"}",
+            .args_json = "{\"title\":\"Count slowly\",\"prompt\":\"slow\"}",
         });
         return .tool_calls;
     }

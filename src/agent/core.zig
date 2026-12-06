@@ -2609,13 +2609,30 @@ pub const Core = struct {
             .created => |work| self.startWork(call_id, arena, work, line.number),
             else => {},
         };
+        const RecipientDetail = struct {
+            number: u32,
+            agent: ?[]const u8 = null,
+            job: ?u32 = null,
+            sent: bool,
+            @"error": ?[]const u8 = null,
+        };
+        const details = try arena.alloc(RecipientDetail, sending.lines.len);
         var out: std.Io.Writer.Allocating = .init(arena);
         const writer = &out.writer;
         var any_sent = false;
-        for (sending.lines, 0..) |line, index| {
+        for (sending.lines, details, 0..) |line, *detail, index| {
             if (index > 0) try writer.writeByte('\n');
+            const agent_id: ?[]const u8 = if (line.outcome == .failed)
+                null
+            else if (line.number == 0)
+                self.id
+            else
+                try arena.print("{s}/{d}", .{ self.id, line.number });
             switch (line.outcome) {
-                .sent => try writer.print("sent to agent {d}", .{line.number}),
+                .sent => {
+                    try writer.print("sent to agent {d}", .{line.number});
+                    detail.* = .{ .number = line.number, .agent = agent_id, .sent = true };
+                },
                 .created, .joined => |work| {
                     const job = work.jobId();
                     if (job == 0) {
@@ -2623,12 +2640,27 @@ pub const Core = struct {
                     } else {
                         try writer.print("job {d} tracks agent {d}", .{ job, line.number });
                     }
+                    detail.* = .{
+                        .number = line.number,
+                        .agent = agent_id,
+                        .job = if (job == 0) null else job,
+                        .sent = true,
+                    };
                 },
-                .failed => |reason| try writer.print("not sent to agent {d}: {s}", .{ line.number, reason }),
+                .failed => |reason| {
+                    try writer.print("not sent to agent {d}: {s}", .{ line.number, reason });
+                    detail.* = .{ .number = line.number, .sent = false, .@"error" = reason };
+                },
             }
             if (line.outcome != .failed) any_sent = true;
         }
-        return tools.plainResult(arena, out.written(), !any_sent);
+        var result = tools.plainResult(arena, out.written(), !any_sent);
+        result.details_json = std.json.Stringify.valueAlloc(
+            arena,
+            .{ .recipients = details },
+            .{ .emit_null_optional_fields = false },
+        ) catch "";
+        return result;
     }
 
     /// Starts the job that tracks `work` for its owner. Caller keeps its own reference to `work`.
@@ -5004,7 +5036,7 @@ test "a child agent's tool notices and output reach the child's subscribers" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -5063,7 +5095,7 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -5122,7 +5154,7 @@ test "clients that subscribe to different agents each get their own transcript" 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -5209,7 +5241,7 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -5294,7 +5326,7 @@ test "status shows a session as running while any of its agents runs" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -5589,7 +5621,7 @@ test "a replay leaves out the running calls of child agents" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -6060,7 +6092,7 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -6172,7 +6204,7 @@ test "a child agent's calls name its id and the agent that started it" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -6222,7 +6254,7 @@ test "the calls of the session and of its child agents keep long output in the d
             .{
                 .calls = &.{
                     toolCall("call-1", "where", "{}"),
-                    toolCall("call-2", "agent__start", "{\"description\":\"look\",\"prompt\":\"where\"}"),
+                    toolCall("call-2", "agent__start", "{\"title\":\"look\",\"prompt\":\"where\"}"),
                 },
                 .finish = .tool_calls,
                 .prompt = "go",
@@ -6425,7 +6457,7 @@ test "restart while a child agent runs latches until the child finishes and logs
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -7240,7 +7272,7 @@ test "a child agent lists and triggers the actions of its running call" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"worker\",\"prompt\":\"wait\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"worker\",\"prompt\":\"wait\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -7801,7 +7833,7 @@ test "a root and its child agent read the place of the root's directory" {
                 toolCall(
                     "call-1",
                     "agent__start",
-                    "{\"description\":\"help\",\"prompt\":\"help\",\"agent\":\"helper\"}",
+                    "{\"title\":\"help\",\"prompt\":\"help\",\"agent\":\"helper\"}",
                 ),
             },
             .finish = .tool_calls,
@@ -7913,8 +7945,8 @@ test "a cd moves the agent to the place of another directory and its later child
     options.agents = &kinds;
     options.places = .{ .ctx = &places, .build = Places.build, .free = Places.free };
     const pwd = "{\"command\":\"pwd\",\"timeout\":5,\"cwd\":\".\"}";
-    const helper_first = "{\"description\":\"a\",\"prompt\":\"first\",\"agent\":\"helper\"}";
-    const helper_second = "{\"description\":\"b\",\"prompt\":\"second\",\"agent\":\"helper\"}";
+    const helper_first = "{\"title\":\"a\",\"prompt\":\"first\",\"agent\":\"helper\"}";
+    const helper_second = "{\"title\":\"b\",\"prompt\":\"second\",\"agent\":\"helper\"}";
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -8221,7 +8253,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -9530,7 +9562,7 @@ test "the reply of a child agent tells the parent which files that it read the c
         .{
             .calls = &.{
                 toolCall("r", "read", read),
-                toolCall("a", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}"),
+                toolCall("a", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}"),
             },
             .finish = .tool_calls,
             .prompt = "go",
@@ -9606,8 +9638,8 @@ test "agent__start errors return at once and start no agent" {
     try harness.initOptions(&.{
         .{
             .calls = &.{
-                toolCall("a", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\",\"agent\":\"nope\"}"),
-                toolCall("b", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\",\"agent\":\"far\"}"),
+                toolCall("a", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\",\"agent\":\"nope\"}"),
+                toolCall("b", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\",\"agent\":\"far\"}"),
             },
             .finish = .tool_calls,
             .prompt = "go",
@@ -9646,7 +9678,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__st
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -9655,7 +9687,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__st
             .text = &.{"let me see"},
             .calls = &.{
                 toolCall("sub-1", "reach", "{}"),
-                toolCall("sub-2", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}"),
+                toolCall("sub-2", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}"),
             },
             .finish = .tool_calls,
             .prompt = "find x",
@@ -9682,7 +9714,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__st
                 .text = "let me see",
                 .tool_calls = &.{
                     toolCall("sub-1", "reach", "{}"),
-                    toolCall("sub-2", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}"),
+                    toolCall("sub-2", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}"),
                 },
             },
         },
@@ -9736,14 +9768,14 @@ test "an agent with no model of its own runs on its parent's model and level" {
     try harness.initOptions(&.{
         .{
             .calls = &.{
-                toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"scout\",\"agent\":\"scout\"}"),
+                toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"scout\",\"agent\":\"scout\"}"),
             },
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("sub-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"deep\"}")},
+            .calls = &.{toolCall("sub-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"deep\"}")},
             .finish = .tool_calls,
             .prompt = "scout",
         },
@@ -9752,7 +9784,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
         .{ .text = &.{"middle"}, .prompt = "scout" },
         .{ .text = &.{"done"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("call-2", "agent__start", "{\"description\":\"d\",\"prompt\":\"plain\"}")},
+            .calls = &.{toolCall("call-2", "agent__start", "{\"title\":\"d\",\"prompt\":\"plain\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -9812,7 +9844,7 @@ test "a choice for a child agent changes only that child agent's model" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -9844,7 +9876,7 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -9934,7 +9966,7 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10006,13 +10038,13 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("c1", "agent__start", "{\"description\":\"p\",\"prompt\":\"parent\"}")},
+            .calls = &.{toolCall("c1", "agent__start", "{\"title\":\"p\",\"prompt\":\"parent\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{ .text = &.{"root waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("c2", "agent__start", "{\"description\":\"g\",\"prompt\":\"grand\"}")},
+            .calls = &.{toolCall("c2", "agent__start", "{\"title\":\"g\",\"prompt\":\"grand\"}")},
             .finish = .tool_calls,
             .prompt = "parent",
         },
@@ -10078,7 +10110,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10131,7 +10163,7 @@ test "a subscriber to a child agent gets the child agent's status and selection"
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10178,7 +10210,7 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10221,7 +10253,7 @@ test "every UI gets each agent's model and level in agent_start and agent_update
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10273,7 +10305,7 @@ test "a UI that is not subscribed to a child agent gets its status in agent upda
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10322,7 +10354,7 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10369,7 +10401,7 @@ test "a child agent's retry discards its streamed text for its subscribers only"
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10415,13 +10447,13 @@ test "a child agent with agent__start starts a child agent above the depth limit
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"outer\",\"prompt\":\"outer\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"outer\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("sub-1", "agent__start", "{\"description\":\"inner\",\"prompt\":\"inner\"}")},
+            .calls = &.{toolCall("sub-1", "agent__start", "{\"title\":\"inner\",\"prompt\":\"inner\"}")},
             .finish = .tool_calls,
             .prompt = "outer",
         },
@@ -10509,8 +10541,8 @@ test "parallel disallowed tool calls do not run in a child agent" {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.limits = .{ .depth = 1 };
-    const task = "{\"description\":\"look\",\"prompt\":\"find x\"}";
-    const nested = "{\"description\":\"d\",\"prompt\":\"p\"}";
+    const task = "{\"title\":\"look\",\"prompt\":\"find x\"}";
+    const nested = "{\"title\":\"d\",\"prompt\":\"p\"}";
     const calls = [_]ToolCall{ toolCall("sub-1", "agent__start", nested), toolCall("sub-2", "agent__start", nested) };
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -10544,7 +10576,7 @@ test "an agent call sends the task as a message from the caller, and the child a
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -10595,7 +10627,7 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
     options.session_dir = sessions_dir;
 
     const lua_script =
-        \\local started, err1, info1 = jig.tools.agent__start({ description = "step one", prompt = "first" })
+        \\local started, err1, info1 = jig.tools.agent__start({ title = "step one", prompt = "first" })
         \\assert(err1 == nil, tostring(err1))
         \\assert(info1 and info1.number == 1 and info1.job == 1 and type(info1.agent) == "string")
         \\local reply1, werr = jig.tools.job__wait({ id = info1.job, timeout = 30 })
@@ -10664,7 +10696,7 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
 
     const lua_script =
         \\local text, err, info = jig.tools.agent__start({
-        \\  description = "bg task", prompt = "look", background = true,
+        \\  title = "bg task", prompt = "look", background = true,
         \\})
         \\assert(err == nil, tostring(err))
         \\assert(info and info.job == 1)
@@ -10714,7 +10746,7 @@ test "background lua nests its tool calls under the lua call and not its child a
     options.cwd = dir.root;
 
     const lua_script =
-        \\local reply, err = jig.tools.agent__start({ description = "worker", prompt = "read note" })
+        \\local reply, err = jig.tools.agent__start({ title = "worker", prompt = "read note" })
         \\assert(err == nil, tostring(err))
         \\return reply
     ;
@@ -10800,7 +10832,7 @@ test "a root replay during background lua shows the nested agent call and not th
     options.session_dir = dir.tmp.dir;
 
     const lua_script =
-        \\local reply, err = jig.tools.agent__start({ description = "worker", prompt = "read note" })
+        \\local reply, err = jig.tools.agent__start({ title = "worker", prompt = "read note" })
         \\assert(err == nil, tostring(err))
         \\return reply
     ;
@@ -10900,7 +10932,7 @@ test "a root replay while a detached agent from lua runs shows its nested call a
     options.session_dir = dir.tmp.dir;
 
     const lua_script =
-        \\local text, err = jig.tools.agent__start({ description = "worker", prompt = "read note", background = true })
+        \\local text, err = jig.tools.agent__start({ title = "worker", prompt = "read note", background = true })
         \\assert(err == nil, tostring(err))
         \\return text
     ;
@@ -11029,7 +11061,7 @@ test "a new child agent skips ids whose files exist" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11064,8 +11096,8 @@ test "parallel child agent calls run concurrently and each reply names its agent
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{
-            toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"one\"}"),
-            toolCall("b", "agent__start", "{\"description\":\"two\",\"prompt\":\"two\"}"),
+            toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"one\"}"),
+            toolCall("b", "agent__start", "{\"title\":\"two\",\"prompt\":\"two\"}"),
             toolCall("c", "echo", "{}"),
         }, .finish = .tool_calls, .prompt = "go" },
         .{ .text = &.{"waiting"}, .prompt = "go" },
@@ -11114,13 +11146,13 @@ test "a child agent with running child agents ends after their replies" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"outer\",\"prompt\":\"outer\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"outer\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("b", "agent__start", "{\"description\":\"inner\",\"prompt\":\"inner\"}")},
+            .calls = &.{toolCall("b", "agent__start", "{\"title\":\"inner\",\"prompt\":\"inner\"}")},
             .finish = .tool_calls,
             .prompt = "outer",
         },
@@ -11174,7 +11206,7 @@ test "a child agent waits for its background job and gets its end event" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11242,7 +11274,7 @@ test "an event for a child agent waits while it compacts and starts a run after"
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11316,7 +11348,7 @@ test "a stopped child agent's background job event is dropped" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11378,7 +11410,7 @@ test "stop ends an idle child agent waiting on a background job" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11502,7 +11534,7 @@ fn messageQuiescentChild(unload: Core.Unload) !void {
     try harness.initOptions(&.{
         // 0: root starts child agent 1
         .{
-            .calls = &.{toolCall("a1", "agent__start", "{\"description\":\"worker\",\"prompt\":\"move to sub\"}")},
+            .calls = &.{toolCall("a1", "agent__start", "{\"title\":\"worker\",\"prompt\":\"move to sub\"}")},
             .finish = .tool_calls,
             .prompt = "start",
         },
@@ -11598,7 +11630,7 @@ fn messageLines(unload: Core.Unload) !void {
     try harness.initOptions(&.{
         // 0
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11691,7 +11723,7 @@ fn messagesJoin(unload: Core.Unload) !void {
     try harness.initOptions(&.{
         // 0
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11769,12 +11801,12 @@ fn messageOwnership(unload: Core.Unload) !void {
     try harness.initOptions(&.{
         // 0, 1: the root starts agents 1 and 2
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{
-            .calls = &.{toolCall("b", "agent__start", "{\"description\":\"two\",\"prompt\":\"second\"}")},
+            .calls = &.{toolCall("b", "agent__start", "{\"title\":\"two\",\"prompt\":\"second\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11784,7 +11816,7 @@ fn messageOwnership(unload: Core.Unload) !void {
         .{ .text = &.{"two done"}, .gate = &gates[0], .prompt = "second" },
         // 4: agent 1 starts agent 3
         .{
-            .calls = &.{toolCall("c", "agent__start", "{\"description\":\"three\",\"prompt\":\"third\"}")},
+            .calls = &.{toolCall("c", "agent__start", "{\"title\":\"three\",\"prompt\":\"third\"}")},
             .finish = .tool_calls,
             .gate = &gates[0],
             .prompt = "first",
@@ -11864,12 +11896,12 @@ fn operationPermissions(unload: Core.Unload) !void {
     try harness.initOptions(&.{
         // 0, 1: the root starts agents 1 and 2
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{
-            .calls = &.{toolCall("b", "agent__start", "{\"description\":\"two\",\"prompt\":\"second\"}")},
+            .calls = &.{toolCall("b", "agent__start", "{\"title\":\"two\",\"prompt\":\"second\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -11879,7 +11911,7 @@ fn operationPermissions(unload: Core.Unload) !void {
         .{ .text = &.{"two done"}, .gate = &gates[0], .prompt = "second" },
         // 4: agent 1 starts agent 3
         .{
-            .calls = &.{toolCall("c", "agent__start", "{\"description\":\"three\",\"prompt\":\"third\"}")},
+            .calls = &.{toolCall("c", "agent__start", "{\"title\":\"three\",\"prompt\":\"third\"}")},
             .finish = .tool_calls,
             .gate = &gates[0],
             .prompt = "first",
@@ -12017,7 +12049,7 @@ test "agent__message with interrupt steers a running child agent" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"d\",\"prompt\":\"work\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"d\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12068,7 +12100,7 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
     try harness.initOptions(&.{
         // 0
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12140,7 +12172,7 @@ fn stopRequest(unload: Core.Unload) !void {
         // 0, 1: the root starts a bash job and agent 1
         .{ .calls = &.{toolCall("b", "bash", bash_call)}, .finish = .tool_calls, .prompt = "go" },
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12308,12 +12340,12 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
     try harness.initOptions(&.{
         // 0, 1: the root starts agents 1 and 2
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{
-            .calls = &.{toolCall("b", "agent__start", "{\"description\":\"two\",\"prompt\":\"second\"}")},
+            .calls = &.{toolCall("b", "agent__start", "{\"title\":\"two\",\"prompt\":\"second\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12323,7 +12355,7 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
         .{ .text = &.{"two done"}, .gate = &gate, .prompt = "second" },
         // 4, 5: agent 1 starts agent 3 and runs on
         .{
-            .calls = &.{toolCall("c", "agent__start", "{\"description\":\"three\",\"prompt\":\"third\"}")},
+            .calls = &.{toolCall("c", "agent__start", "{\"title\":\"three\",\"prompt\":\"third\"}")},
             .finish = .tool_calls,
             .gate = &gate,
             .prompt = "first",
@@ -12397,7 +12429,7 @@ fn interruptReturns(unload: Core.Unload) !void {
     try harness.initOptions(&.{
         // 0
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12465,7 +12497,7 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12572,7 +12604,7 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"hello\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"hello\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12625,7 +12657,7 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12650,6 +12682,10 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
     // Send a second prompt that succeeds; Session.problem must clear so waitFrom succeeds.
     const sent = harness.core.sendFrom(arena, harness.core.id, &.{1}, "retry", false);
     try testing.expect(!sent.is_error);
+    try testing.expectEqualStrings(
+        "{\"recipients\":[{\"number\":1,\"agent\":\"s/1\",\"job\":2,\"sent\":true}]}",
+        sent.details_json,
+    );
     try harness.script.waitForCount(6);
     try harness.waitIdle();
 
@@ -12744,7 +12780,7 @@ test "a message reaches a running child agent, a message to an unknown number fa
     try harness.initOptions(&.{
         // 0: root starts child agent 1
         .{
-            .calls = &.{toolCall("a1", "agent__start", "{\"description\":\"hold\",\"prompt\":\"hold on\"}")},
+            .calls = &.{toolCall("a1", "agent__start", "{\"title\":\"hold\",\"prompt\":\"hold on\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12812,7 +12848,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
     try harness.initOptions(&.{
         // 0
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12880,7 +12916,7 @@ test "a child agent's message to its parent runs the parent with the prompt and 
     try harness.initOptions(&.{
         // 0
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"ask\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"ask\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -12963,7 +12999,7 @@ test "job and agent ids use separate counters and agent ids advance past existin
         .{
             .calls = &.{
                 toolCall("b1", "bash", bg_bash),
-                toolCall("a1", "agent__start", "{\"description\":\"next\",\"prompt\":\"hi\"}"),
+                toolCall("a1", "agent__start", "{\"title\":\"next\",\"prompt\":\"hi\"}"),
             },
             .finish = .tool_calls,
             .prompt = "go",
@@ -13152,7 +13188,7 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
         .{
             .calls = &.{
                 toolCall("b0", "bash", job0),
-                toolCall("a1", "agent__start", "{\"description\":\"worker\",\"prompt\":\"work\"}"),
+                toolCall("a1", "agent__start", "{\"title\":\"worker\",\"prompt\":\"work\"}"),
             },
             .finish = .tool_calls,
             .prompt = "go",
@@ -13387,7 +13423,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
             .calls = &.{
                 toolCall("c1", "build", "{\"background\":true}"),
                 toolCall("c2", "bash", bg_bash),
-                toolCall("c3", "agent__start", "{\"description\":\"Audit protocol framing\",\"prompt\":\"check\"}"),
+                toolCall("c3", "agent__start", "{\"title\":\"Audit protocol framing\",\"prompt\":\"check\"}"),
             },
             .finish = .tool_calls,
         },
@@ -13478,13 +13514,13 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"outer\",\"prompt\":\"outer\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"outer\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("p/q", "agent__start", "{\"description\":\"inner\",\"prompt\":\"inner\"}")},
+            .calls = &.{toolCall("p/q", "agent__start", "{\"title\":\"inner\",\"prompt\":\"inner\"}")},
             .finish = .tool_calls,
             .prompt = "outer",
         },
@@ -13757,7 +13793,7 @@ test "each agent holds the state of its own run" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"look\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"look\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -13801,13 +13837,13 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         var harness: Harness = undefined;
         try harness.initOptions(&.{
             .{
-                .calls = &.{toolCall("a", "agent__start", "{\"description\":\"look\",\"prompt\":\"look\"}")},
+                .calls = &.{toolCall("a", "agent__start", "{\"title\":\"look\",\"prompt\":\"look\"}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
             .{ .text = &.{"waiting"}, .wait_for_abort = true, .prompt = "go" },
             .{
-                .calls = &.{toolCall("b", "agent__start", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+                .calls = &.{toolCall("b", "agent__start", "{\"title\":\"dig\",\"prompt\":\"dig\"}")},
                 .finish = .tool_calls,
                 .prompt = "look",
             },
@@ -13857,13 +13893,13 @@ test "after a restart, the child agents of the session's files are in the tree, 
         var harness: Harness = undefined;
         try harness.initOptions(&.{
             .{
-                .calls = &.{toolCall("a", "agent__start", "{\"description\":\"look around\",\"prompt\":\"look\"}")},
+                .calls = &.{toolCall("a", "agent__start", "{\"title\":\"look around\",\"prompt\":\"look\"}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
             .{ .text = &.{"waiting"}, .prompt = "go" },
             .{
-                .calls = &.{toolCall("b", "agent__start", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+                .calls = &.{toolCall("b", "agent__start", "{\"title\":\"dig\",\"prompt\":\"dig\"}")},
                 .finish = .tool_calls,
                 .prompt = "look",
             },
@@ -13970,7 +14006,7 @@ fn messageFromSender(unload: Core.Unload) !void {
         var harness: Harness = undefined;
         try harness.initOptions(&.{
             .{
-                .calls = &.{toolCall("a", "agent__start", "{\"description\":\"look around\",\"prompt\":\"look\"}")},
+                .calls = &.{toolCall("a", "agent__start", "{\"title\":\"look around\",\"prompt\":\"look\"}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
@@ -14035,13 +14071,13 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"look around\",\"prompt\":\"look\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"look around\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("b", "agent__start", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+            .calls = &.{toolCall("b", "agent__start", "{\"title\":\"dig\",\"prompt\":\"dig\"}")},
             .finish = .tool_calls,
             .prompt = "look",
         },
@@ -15082,13 +15118,13 @@ test "stop ends a child agent that waits for a pending model along with its idle
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"outer\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("sub-1", "agent__start", "{\"description\":\"d\",\"prompt\":\"inner\"}")},
+            .calls = &.{toolCall("sub-1", "agent__start", "{\"title\":\"d\",\"prompt\":\"inner\"}")},
             .finish = .tool_calls,
             .prompt = "outer",
         },
@@ -15556,7 +15592,7 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .usage = .{ .input = 300 },
             .finish = .tool_calls,
             .prompt = "go",
@@ -15783,7 +15819,7 @@ test "the run hooks fire for each agent's run and name its agent" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -15815,7 +15851,7 @@ test "a before_run_end hook continues a child agent's run" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -15864,7 +15900,7 @@ test "a child agent interrupted during its run_start hooks ends its run" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -15914,7 +15950,7 @@ test "a run_start hook can select the model of its agent" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -16056,7 +16092,7 @@ test "a before_run_end hook continues the run with its prompt" {
 
 test "before_run_end hooks continue any agent's run a limited number of times in a row" {
     const call: Scripted.Step = .{
-        .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+        .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
         .finish = .tool_calls,
         .prompt = "go",
     };
@@ -16120,12 +16156,12 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
     const looks: [twice]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "find x" });
     const tree: [4]Scripted.Step = .{
         .{
-            .calls = &.{toolCall("call-1", "agent__start", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("call-1", "agent__start", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
         .{
-            .calls = &.{toolCall("call-2", "agent__start", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+            .calls = &.{toolCall("call-2", "agent__start", "{\"title\":\"dig\",\"prompt\":\"dig\"}")},
             .finish = .tool_calls,
             .prompt = "find x",
         },
@@ -17815,7 +17851,7 @@ test "unseen child notices stay out of root peers and flush to a late child subs
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
@@ -17859,7 +17895,7 @@ test "message with duplicate recipient numbers sends once" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .calls = &.{toolCall("a", "agent__start", "{\"title\":\"one\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },

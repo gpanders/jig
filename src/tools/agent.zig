@@ -318,7 +318,7 @@ fn promptFor(
 }
 
 pub const Args = struct {
-    description: schema.String(.{
+    title: schema.String(.{
         .description = "A title of the task in three to five words.",
         .min_length = 1,
     }),
@@ -331,11 +331,11 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(
             arena,
-            "invalid arguments for agent__start: it needs a description and a prompt",
+            "invalid arguments for agent__start: it needs a title and a prompt",
             true,
         );
     const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
-    const title = args.description.value;
+    const title = args.title.value;
     const name = if (args.agent) |agent| agent.value else default.name;
     const definition = (ctx.agents orelse self).find(name) orelse {
         const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
@@ -355,7 +355,7 @@ fn render(
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return .{ .summary = try tools.content.text(arena, args_json) };
     const name = if (args.agent) |agent| agent.value else default.name;
-    const title = args.description.value;
+    const title = args.title.value;
     return .{
         .summary = try tools.content.text(arena, try arena.print("{s}: {s}", .{ name, title })),
         .body = try tools.content.markdownBody(arena, args.prompt.value),
@@ -395,7 +395,7 @@ test "agent__start starts the default agent with the task after the preamble" {
         .io = testing.io,
         .environ = .empty,
         .abort = &abort,
-    }, arena, "{\"description\":\"d\",\"prompt\":\"find x\"}");
+    }, arena, "{\"title\":\"d\",\"prompt\":\"find x\"}");
     try testing.expectEqualStrings("default", started.name);
     try testing.expectEqualStrings(preamble ++ "\n\nfind x", started.task);
 }
@@ -407,7 +407,7 @@ test "agent render emits a markdown body for the task" {
     var set: Agents = .{};
     const tool = set.tool();
 
-    const spawn_args = "{\"description\":\"audit\",\"prompt\":\"**check** `x`\"}";
+    const spawn_args = "{\"title\":\"audit\",\"prompt\":\"**check** `x`\"}";
     const spawn = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, spawn_args)).?;
     try testing.expectEqual(@as(usize, 1), spawn.body.len);
     try testing.expectEqualStrings("**check** `x`", spawn.body[0].bundle.markdown().?);

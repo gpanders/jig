@@ -12090,7 +12090,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
     var script: helpers.Scripted = .init(&.{
         .{
             .calls = &.{
-                helpers.toolCall("call-sub", "agent__start", "{\"description\":\"help\",\"prompt\":\"sub task\"}"),
+                helpers.toolCall("call-sub", "agent__start", "{\"title\":\"help\",\"prompt\":\"sub task\"}"),
             },
             .finish = .tool_calls,
             .prompt = "first prompt",
@@ -12532,7 +12532,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         var script: helpers.Scripted = .init(&.{
             .{
                 .calls = &.{
-                    helpers.toolCall("a1", "agent__start", "{\"description\":\"sub\",\"prompt\":\"sub work\"}"),
+                    helpers.toolCall("a1", "agent__start", "{\"title\":\"sub\",\"prompt\":\"sub work\"}"),
                 },
                 .finish = .tool_calls,
                 .prompt = "root prompt",
@@ -13993,7 +13993,7 @@ test "Lua tool composing ctx.spawn, ctx.send, and ctx.wait matches agent__start"
                 },
                 .agent_start => &.{
                     .{
-                        .calls = &.{tc("c1", "agent__start", "{\"description\":\"work\",\"prompt\":\"do it\"}")},
+                        .calls = &.{tc("c1", "agent__start", "{\"title\":\"work\",\"prompt\":\"do it\"}")},
                         .finish = .tool_calls,
                         .prompt = "go",
                     },
