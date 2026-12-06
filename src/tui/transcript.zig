@@ -1093,7 +1093,7 @@ test "consecutive replies separated only by reply_start stay distinct and flush 
     transcript.apply(.{ .reply_start = .{ .time = 10 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "first reply.") });
     transcript.apply(.{ .event = .{
-        .source = try gpa.dupe(u8, "agent/start"),
+        .source = try gpa.dupe(u8, "agent/spawn"),
         .text = try gpa.dupe(u8, "agent 4 finished"),
         .body = &.{},
     } });

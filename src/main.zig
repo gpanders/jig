@@ -2101,7 +2101,7 @@ const CoreSetup = struct {
     session_dir: ?std.Io.Dir = null,
     /// Where calls keep long output. Null when the session is not recorded.
     spill: ?tools.Context.Spill = null,
-    /// Child agent definitions served by `agent__start` once running.
+    /// Child agent definitions served by `agent__spawn` once running.
     agents: ?*tools.agent.Agents = null,
 };
 

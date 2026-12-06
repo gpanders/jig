@@ -171,7 +171,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    /// A child agent's task starts with the preamble that `agent__start` adds.
+    /// A child agent's task starts with the preamble that `agent__spawn` adds.
     fn withoutPreamble(prompt: []const u8) []const u8 {
         const prefix = agent_tool.preamble ++ "\n\n";
         if (std.mem.startsWith(u8, prompt, prefix)) return prompt[prefix.len..];
@@ -228,7 +228,7 @@ test "an event after the agent script gets the closing answer" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "agent" } },
-        .{ .event = .{ .source = "agent__start", .text = "the child agent ended" } },
+        .{ .event = .{ .source = "agent__spawn", .text = "the child agent ended" } },
     };
     var fake: Fake = .{ .io = testing.io };
     var recorder: Recorder = .{ .gpa = testing.allocator };

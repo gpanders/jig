@@ -1,4 +1,4 @@
-//! The `agent` tools: `agent__start` starts an agent in the background that
+//! The `agent` tools: `agent__spawn` starts an agent in the background that
 //! does one task with a fresh context, `agent__message` sends messages
 //! between agents, and `agent__interrupt` ends the run of an agent.
 
@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const Definition = agents.Definition;
 const default = agents.default;
 
-pub const tool_name = "agent__start";
+pub const tool_name = "agent__spawn";
 
 const namespace_description =
     \\Agents form a tree. Each agent has a number. The root is 0. An agent is
@@ -25,7 +25,7 @@ const namespace_description =
     \\on a job with `job__wait`. Stop work you own with `job__stop`.
 ;
 
-/// The text before each task that `agent__start` gives.
+/// The text before each task that `agent__spawn` gives.
 pub const preamble =
     \\You are a child agent: another agent gave you this task. Do it with the
     \\tools you have. Your last reply is all that the other agent sees, so end
@@ -61,7 +61,7 @@ pub const Spawner = struct {
         null,
 };
 
-/// The definitions that `agent__start` can start. The core sets
+/// The definitions that `agent__spawn` can start. The core sets
 /// `spawner` when it runs. The tool fails until then.
 pub const Agents = struct {
     /// Sorted by name, `default` among them.
@@ -101,7 +101,7 @@ pub const Agents = struct {
         return out;
     }
 
-    /// The `agent__start` tool, which starts the agents of `self`.
+    /// The `agent__spawn` tool, which starts the agents of `self`.
     pub fn tool(self: *Agents) tools.Tool {
         return .{
             .name = tool_name,
@@ -185,7 +185,7 @@ const description =
 
 const guidelines: []const []const u8 = &.{
     "Hand a task to a child agent when it needs many reads or searches whose output you do not need to keep, " ++
-        "or when parts of the work do not depend on each other. Call agent__start several times in one reply to " ++
+        "or when parts of the work do not depend on each other. Call agent__spawn several times in one reply to " ++
         "run them at the same time.",
     "Say in the prompt all that the child agent needs: the goal, the files and what to return.",
     "Do other work while child agents run, or end your reply to wait. Do not do the work of a child agent that " ++
@@ -194,7 +194,7 @@ const guidelines: []const []const u8 = &.{
 };
 
 pub const lua_guideline =
-    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__start` from a `lua` script " ++
+    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__spawn` from a `lua` script " ++
     "(use `background = true` and `timeout = 0` for long runs). It returns `details.number` and `details.job`. " ++
     "`jig.tools.job__wait{ id = details.job, timeout = 300 }` returns the child agent's last reply. " ++
     "`jig.tools.agent__message{ to = details.number, text = ... }` then runs the child agent again, and its " ++
@@ -331,7 +331,7 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(
             arena,
-            "invalid arguments for agent__start: it needs a title and a prompt",
+            "invalid arguments for agent__spawn: it needs a title and a prompt",
             true,
         );
     const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
@@ -363,7 +363,7 @@ fn render(
 }
 const testing = std.testing;
 
-/// The agent and the task of the last run that `agent__start` started.
+/// The agent and the task of the last run that `agent__spawn` started.
 const Started = struct {
     name: []const u8 = "",
     task: []const u8 = "",
@@ -383,7 +383,7 @@ const Started = struct {
     }
 };
 
-test "agent__start starts the default agent with the task after the preamble" {
+test "agent__spawn starts the default agent with the task after the preamble" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

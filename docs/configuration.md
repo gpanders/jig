@@ -327,7 +327,7 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 ### Child agents
 
-The model starts a child agent with the `agent__start` tool. The call returns at once. The child agent runs in the background with an empty conversation. The task comes to the child agent as a message from its starter. The starter gets a job that tracks the child agent. When the child agent becomes quiescent, the job ends with its last reply and wakes the starter. A child agent stays in the tree after its work ends. A later message or prompt runs it again with its history. Several child agents can run at once. `esc` interrupts the focused TUI pane's agent. A child agent's calls and replies appear in its own transcript, not its parent's. The TUI's "Switch agent" command (`ctrl+s>a`) switches the focused pane to another agent so `esc` can interrupt it. Interrupting ends only that agent's run. Its jobs and the child agents it started keep running. Stopping the job that tracks a child agent stops that agent and its jobs. A restart waits for the next safe point while a child agent runs. Switching sessions in the TUI leaves the current core running. An agent can start child agents when its tools include `agent__start` and it is below the depth limit. The `agent__interrupt` tool ends the run of the calling agent or an agent below it. It returns the prompts that were in that agent's queue.
+The model starts a child agent with the `agent__spawn` tool. The call returns at once. The child agent runs in the background with an empty conversation. The task comes to the child agent as a message from its starter. The starter gets a job that tracks the child agent. When the child agent becomes quiescent, the job ends with its last reply and wakes the starter. A child agent stays in the tree after its work ends. A later message or prompt runs it again with its history. Several child agents can run at once. `esc` interrupts the focused TUI pane's agent. A child agent's calls and replies appear in its own transcript, not its parent's. The TUI's "Switch agent" command (`ctrl+s>a`) switches the focused pane to another agent so `esc` can interrupt it. Interrupting ends only that agent's run. Its jobs and the child agents it started keep running. Stopping the job that tracks a child agent stops that agent and its jobs. A restart waits for the next safe point while a child agent runs. Switching sessions in the TUI leaves the current core running. An agent can start child agents when its tools include `agent__spawn` and it is below the depth limit. The `agent__interrupt` tool ends the run of the calling agent or an agent below it. It returns the prompts that were in that agent's queue.
 
 Agents send each other messages with the `agent__message` tool. `to` is an agent number or a list of numbers. The root is 0. The recipient gets the message as a prompt from the sender. A message to a running agent waits for its next request. With `interrupt = true`, the message ends the recipient's current turn so the recipient reads it at once. An agent may interrupt only agents below it. A message to a quiescent agent runs it again with its history. A message to an agent below the sender makes the sender the owner of that work. The sender gets a job that ends when the recipient becomes quiescent. The job's result is the recipient's last reply. A message to any other agent makes no job. The result has one line for each recipient.
 
@@ -335,7 +335,7 @@ Every agent primitive is exposed across the model tools, Lua `ctx`, and attached
 
 | Primitive | Model tool | Lua `ctx` | User / UI |
 | --- | --- | --- | --- |
-| Spawn a child agent | `agent__start` | `ctx.spawn(options)` | — |
+| Spawn a child agent | `agent__spawn` | `ctx.spawn(options)` | — |
 | Send a prompt or message | `agent__message` | `ctx.send(options)` | Type a prompt in the agent's pane |
 | Wait until quiescent | `job__wait` on the tracking job | `ctx.wait(agent)` | View the agent's pane |
 | Interrupt a run | `agent__interrupt` or `agent__message` with `interrupt = true` | `ctx.interrupt(options?)` or `ctx.send` with `interrupt = true` | `interrupt` (`esc`, `ctrl+c`) or `send_now` (`alt+enter`) |
@@ -356,20 +356,20 @@ Read the diff and the affected files. List bugs with file names and line numbers
 
 - `name` defaults to the filename without `.md`.
 - `description` tells the model when to use the child agent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
-- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent__start` gives the parent agent's tools without `agent__start`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
-- `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent__start` call fails.
+- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent__spawn` gives the parent agent's tools without `agent__spawn`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
+- `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent__spawn` call fails.
 - The Markdown body replaces Jig's base prompt for that child agent.
 
 All fields except `name` and `description` are optional. An agent that leaves one unset takes the value that its parent agent has when the agent starts. The parent's model and level are the ones it runs with at that time. The root agent has no parent. For a field that it leaves unset, it uses all session tools, the session's model and level, or Jig's base prompt.
 
-Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent__start` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with. A model picked while the session runs replaces them. A switch to a session in another directory uses that directory's `default` when the session has no saved model and level.
+Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent__spawn` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with. A model picked while the session runs replaces them. A switch to a session in another directory uses that directory's `default` when the session has no saved model and level.
 
-The `agent__start` tool puts a short text before each task. The text tells the child agent that another agent started it and that the other agent sees only its last reply.
+The `agent__spawn` tool puts a short text before each task. The text tells the child agent that another agent started it and that the other agent sees only its last reply.
 
 `jig.agents` sets agents by name in `init.lua`. `jig.agents.default` starts as an empty table, so Lua can set fields on it directly or assign a new table. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 
 ```lua
-jig.agents.default = { tools = { "read", "bash", "agent__start", "agent__message", "agent__interrupt" } }
+jig.agents.default = { tools = { "read", "bash", "agent__spawn", "agent__message", "agent__interrupt" } }
 jig.agents.reviewer = {
   description = "Review a change for bugs.",
   tools = { "read", "bash" },
@@ -379,9 +379,9 @@ jig.agents.reviewer = {
 
 | Field in `jig.limits` | Default | Description |
 | --- | --- | --- |
-| `depth` | `2` | How many levels of child agents the root agent can have below it. An agent at this depth does not get the `agent__start` tool. `0` turns off all `agent__*` tools; `nil` removes the limit. |
+| `depth` | `2` | How many levels of child agents the root agent can have below it. An agent at this depth does not get the `agent__spawn` tool. `0` turns off all `agent__*` tools; `nil` removes the limit. |
 
-When session saving is active, Jig writes each child agent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Child agents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. `agent__start` returns the child agent's number at once. Resuming a session restores its saved child agents as quiescent agents that you or the model can inspect or message. A child agent's id is `<session id>/<number>`.
+When session saving is active, Jig writes each child agent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Child agents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. `agent__spawn` returns the child agent's number at once. Resuming a session restores its saved child agents as quiescent agents that you or the model can inspect or message. A child agent's id is `<session id>/<number>`.
 
 ### Lua
 

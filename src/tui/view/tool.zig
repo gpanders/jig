@@ -1446,7 +1446,7 @@ test "markdown tool result renders formatted markdown inside the box" {
 
     var tool: transcripts.ToolResult = .{
         .id = "c1",
-        .name = "agent/start",
+        .name = "agent/spawn",
         .call = .{ .text = "check" },
         .state = .ok,
         .open = true,
@@ -1471,7 +1471,7 @@ test "markdown tool call body renders formatted markdown inside the box" {
 
     var tool: transcripts.ToolResult = .{
         .id = "c1",
-        .name = "agent/start",
+        .name = "agent/spawn",
         .call = .{ .text = "researcher: check" },
         .state = .ok,
         .open = true,
