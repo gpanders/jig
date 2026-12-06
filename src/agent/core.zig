@@ -2255,32 +2255,59 @@ pub const Core = struct {
         return .{ .ctx = self, .run = spawn, .send = sendMessage, .list = listAgents };
     }
 
-    /// Reference-counted completion waiter shared between a running child agent
-    /// in `Loop` and the blocking call or `Jobs` task that waits for it.
-    pub const AgentWaiter = struct {
+    /// The work that an owner gave one of the agents below it. The loop
+    /// keeps it until the recipient is quiescent, then completes it. The
+    /// owner's job or blocking call waits for it.
+    pub const Work = struct {
         core: *Core,
+        owner: []const u8,
         agent_id: []const u8,
         job_id: std.atomic.Value(u32) = .init(0),
+        /// Set once `job_id` is final. A job id of 0 means no job tracks it.
+        job_known: std.Io.Event = .unset,
         lock: std.Io.Mutex = .init,
-        refs: u8 = 2,
+        refs: u32 = 2,
         done: Latch = .{},
         status: Jobs.Status = .completed,
         header: []const u8 = "",
         reply: []const u8 = "",
         body: tools.content.Body = &.{},
 
-        pub fn create(core: *Core, agent_id: []const u8) std.mem.Allocator.Error!*AgentWaiter {
-            const self = try core.gpa.create(AgentWaiter);
+        pub fn create(core: *Core, owner: []const u8, agent_id: []const u8) std.mem.Allocator.Error!*Work {
+            const self = try core.gpa.create(Work);
             errdefer core.gpa.destroy(self);
+            const owner_copy = try core.gpa.dupe(u8, owner);
+            errdefer core.gpa.free(owner_copy);
             self.* = .{
                 .core = core,
+                .owner = owner_copy,
                 .agent_id = try core.gpa.dupe(u8, agent_id),
             };
             return self;
         }
 
+        pub fn retain(self: *Work) void {
+            const io = self.core.io;
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            std.debug.assert(self.refs > 0);
+            self.refs += 1;
+        }
+
+        /// Sets the job that tracks the work, or 0 for none.
+        pub fn setJob(self: *Work, id: u32) void {
+            self.job_id.store(id, .release);
+            self.job_known.set(self.core.io);
+        }
+
+        /// The job that tracks the work, once its starter knows it.
+        pub fn jobId(self: *Work) u32 {
+            self.job_known.waitUncancelable(self.core.io);
+            return self.job_id.load(.acquire);
+        }
+
         pub fn complete(
-            self: *AgentWaiter,
+            self: *Work,
             status: Jobs.Status,
             header: []const u8,
             reply: []const u8,
@@ -2294,7 +2321,7 @@ pub const Core = struct {
             self.release();
         }
 
-        pub fn release(self: *AgentWaiter) void {
+        pub fn release(self: *Work) void {
             const core = self.core;
             self.lock.lockUncancelable(core.io);
             std.debug.assert(self.refs > 0);
@@ -2302,6 +2329,7 @@ pub const Core = struct {
             const last = self.refs == 0;
             self.lock.unlock(core.io);
             if (!last) return;
+            core.gpa.free(self.owner);
             core.gpa.free(self.agent_id);
             if (self.header.len > 0) core.gpa.free(self.header);
             if (self.reply.len > 0) core.gpa.free(self.reply);
@@ -2309,9 +2337,9 @@ pub const Core = struct {
             core.gpa.destroy(self);
         }
 
-        /// Blocks until the agent finishes. If `abort` is set first,
-        /// interrupts the agent and waits for it to wind down.
-        pub fn wait(self: *AgentWaiter, abort: *Latch) void {
+        /// Blocks until the work completes. If `abort` is set first, stops
+        /// the recipient and waits for it to wind down.
+        pub fn wait(self: *Work, abort: *Latch) void {
             const io = self.core.io;
             var wake: std.Io.Event = .unset;
             var on_done: Latch.Listener = .{ .event = &wake };
@@ -2334,8 +2362,21 @@ pub const Core = struct {
             }
         }
 
+        /// The job that tracks the work, for `Jobs.startTask`.
+        pub fn task(self: *Work, label: []const u8, call_id: []const u8) Jobs.Task {
+            return .{
+                .tool = tools.agent.tool_name,
+                .label = label,
+                .call_id = call_id,
+                .started = std.Io.Clock.awake.now(self.core.io),
+                .state = self,
+                .run = runJob,
+                .deinit = deinitJob,
+            };
+        }
+
         fn runJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
-            const self: *AgentWaiter = @ptrCast(@alignCast(raw));
+            const self: *Work = @ptrCast(@alignCast(raw));
             self.wait(handle.abort());
             if (self.status == .completed and self.reply.len > 0) {
                 var body_arena: std.heap.ArenaAllocator = .init(self.core.gpa);
@@ -2353,7 +2394,7 @@ pub const Core = struct {
         }
 
         fn deinitJob(_: std.mem.Allocator, _: std.Io, raw: *anyopaque) void {
-            const self: *AgentWaiter = @ptrCast(@alignCast(raw));
+            const self: *Work = @ptrCast(@alignCast(raw));
             self.release();
         }
     };
@@ -2403,29 +2444,70 @@ pub const Core = struct {
         ctx: *anyopaque,
         tool_ctx: tools.Context,
         arena: std.mem.Allocator,
-        to: tools.agent.Recipients,
+        to: []const u32,
         text: []const u8,
-        reply: bool,
+        interrupt: bool,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
         const sender = tool_ctx.metadata.agent_id orelse self.id;
-        var sending: Sending = .{ .sender = sender, .to = to, .text = text, .reply = reply, .arena = arena };
+        var sending: Sending = .{ .sender = sender, .to = to, .text = text, .interrupt = interrupt, .arena = arena };
         self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
         sending.answered.waitUncancelable(self.io);
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
-        return reportSent(arena, &sending) catch tools.plainResult(arena, "the message ran out of memory", true);
+        return self.reportSent(tool_ctx, arena, &sending) catch
+            tools.plainResult(arena, "the message ran out of memory", true);
     }
 
-    fn reportSent(arena: std.mem.Allocator, sending: *const Sending) !tools.Result {
-        std.debug.assert(sending.sent.len > 0);
+    /// Starts the jobs of the work that `sending` created, and gives one line
+    /// for each recipient. An error when no recipient got the message.
+    fn reportSent(
+        self: *Core,
+        tool_ctx: tools.Context,
+        arena: std.mem.Allocator,
+        sending: *const Sending,
+    ) !tools.Result {
+        std.debug.assert(sending.lines.len > 0);
+        for (sending.lines) |line| switch (line.outcome) {
+            .created => |work| self.startWork(tool_ctx, arena, work, line.number),
+            else => {},
+        };
         var out: std.Io.Writer.Allocating = .init(arena);
         const writer = &out.writer;
-        try writer.print("sent to agent{s} ", .{if (sending.sent.len == 1) "" else "s"});
-        for (sending.sent, 0..) |number, index| {
-            try writer.print("{s}{d}", .{ if (index == 0) "" else ", ", number });
+        var any_sent = false;
+        for (sending.lines, 0..) |line, index| {
+            if (index > 0) try writer.writeByte('\n');
+            switch (line.outcome) {
+                .sent => try writer.print("sent to agent {d}", .{line.number}),
+                .created, .joined => |work| {
+                    const job = work.jobId();
+                    if (line.outcome == .joined) work.release();
+                    if (job == 0) {
+                        try writer.print("sent to agent {d}; no job tracks it", .{line.number});
+                    } else {
+                        try writer.print("job {d} tracks agent {d}", .{ job, line.number });
+                    }
+                },
+                .failed => |reason| try writer.print("not sent to agent {d}: {s}", .{ line.number, reason }),
+            }
+            if (line.outcome != .failed) any_sent = true;
         }
-        return tools.plainResult(arena, out.written(), false);
+        return tools.plainResult(arena, out.written(), !any_sent);
+    }
+
+    /// Starts the job that tracks `work` for its owner, or none when jobs
+    /// cannot run here.
+    fn startWork(self: *Core, tool_ctx: tools.Context, arena: std.mem.Allocator, work: *Work, number: u32) void {
+        const jobs = self.jobs orelse {
+            work.release();
+            return work.setJob(0);
+        };
+        const label = arena.print("agent {d}", .{number}) catch "agent";
+        const job_id = jobs.startTask(work.owner, work.task(label, tool_ctx.call_id)) catch {
+            work.release();
+            return work.setJob(0);
+        };
+        work.setJob(job_id);
     }
 
     /// Sends `text` from the agent `agent` to `to`, from any task but the
@@ -2434,9 +2516,9 @@ pub const Core = struct {
         self: *Core,
         arena: std.mem.Allocator,
         agent: []const u8,
-        to: tools.agent.Recipients,
+        to: []const u32,
         text: []const u8,
-        reply: bool,
+        interrupt: bool,
     ) tools.Result {
         const snap = (self.enterSessionSnapshot(arena, agent) catch
             return tools.plainResult(arena, "not sent: out of memory", true)) orelse
@@ -2452,34 +2534,45 @@ pub const Core = struct {
             .depth = snap.depth,
             .metadata = snap.metadata,
         };
-        return sendMessage(self, context, arena, to, text, reply);
+        return sendMessage(self, context, arena, to, text, interrupt);
     }
 
     fn listAgents(ctx: *anyopaque, tool_ctx: tools.Context, arena: std.mem.Allocator) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not listed: jig is not running", true);
         const sender = tool_ctx.metadata.agent_id orelse self.id;
-        var sending: Sending = .{ .sender = sender, .to = null, .text = "", .reply = false, .arena = arena };
+        var sending: Sending = .{ .sender = sender, .to = null, .text = "", .arena = arena };
         self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
         sending.answered.waitUncancelable(self.io);
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
         return tools.plainResult(arena, sending.listing, false);
     }
 
-    /// An agent's message for the loop to deliver to the agents that run, or
-    /// a request for the list of them when `to` is null. The loop fills the
-    /// results from `arena` and sets `answered`.
+    /// An agent's message for the loop to deliver, or a request for the list
+    /// of agents when `to` is null. The loop fills the results from `arena`
+    /// and sets `answered`.
     pub const Sending = struct {
         sender: []const u8,
-        to: ?tools.agent.Recipients,
+        to: ?[]const u32,
         text: []const u8,
-        reply: bool,
+        interrupt: bool = false,
         arena: std.mem.Allocator,
-        /// The agents that got the message.
-        sent: []const u32 = &.{},
+        /// One line for each recipient, in the order of `to`.
+        lines: []const Line = &.{},
         listing: []const u8 = "",
         failure: ?[]const u8 = null,
         answered: std.Io.Event = .unset,
+
+        pub const Line = struct { number: u32, outcome: Outcome };
+
+        pub const Outcome = union(enum) {
+            sent,
+            /// New work for the sender. Its job is for the sender to start.
+            created: *Work,
+            /// Work of the sender that was active. The line holds a reference.
+            joined: *Work,
+            failed: []const u8,
+        };
     };
 
     fn launchAgent(
@@ -2496,17 +2589,17 @@ pub const Core = struct {
             session.destroy();
             return tools.plainResult(arena, out_of_memory, true);
         };
-        const waiter = AgentWaiter.create(self, agent_id) catch {
+        const work = Work.create(self, caller_id, agent_id) catch {
             session.destroy();
             return tools.plainResult(arena, out_of_memory, true);
         };
-        var spawned: Spawn = .{ .session = session, .waiter = waiter };
+        var spawned: Spawn = .{ .session = session, .work = work };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.answered.waitUncancelable(self.io);
         if (spawned.outcome != .started) {
-            // Loop never took ownership of waiter or session.
-            waiter.release();
-            waiter.release();
+            // Loop never took ownership of the work or the session.
+            work.release();
+            work.release();
             session.destroy();
             return switch (spawned.outcome) {
                 .started => unreachable,
@@ -2525,11 +2618,12 @@ pub const Core = struct {
         }
 
         if (!tool_ctx.background) {
-            waiter.wait(tool_ctx.abort);
-            const text = arena.dupe(u8, if (waiter.reply.len > 0) waiter.reply else waiter.header) catch "";
-            const is_err = waiter.status != .completed;
-            const has_reply = !is_err and waiter.reply.len > 0;
-            waiter.release();
+            work.setJob(0);
+            work.wait(tool_ctx.abort);
+            const text = arena.dupe(u8, if (work.reply.len > 0) work.reply else work.header) catch "";
+            const is_err = work.status != .completed;
+            const has_reply = !is_err and work.reply.len > 0;
+            work.release();
             const details_json = std.json.Stringify.valueAlloc(
                 arena,
                 .{ .agent = agent_id, .number = number },
@@ -2550,42 +2644,35 @@ pub const Core = struct {
         if (tool_ctx.job) |job_handle| {
             job_handle.handoff(.{
                 .label = if (title.len > 0) title else null,
-                .state = waiter,
-                .run = AgentWaiter.runJob,
-                .deinit = AgentWaiter.deinitJob,
+                .state = work,
+                .run = Work.runJob,
+                .deinit = Work.deinitJob,
             }) catch {
-                if (self.gpa.dupe(u8, agent_id)) |copy| {
-                    self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
-                } else |_| {}
-                waiter.release();
+                work.setJob(0);
+                self.stopAgent(agent_id);
+                work.release();
                 return tools.plainResult(arena, "cannot start background job for child agent", true);
             };
+            work.setJob(job_handle.id());
             return tools.plainResult(arena, "", false);
         }
 
         const jobs = self.jobs orelse {
-            if (self.gpa.dupe(u8, agent_id)) |copy| {
-                self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
-            } else |_| {}
-            waiter.release();
+            work.setJob(0);
+            self.stopAgent(agent_id);
+            work.release();
             return tools.plainResult(arena, "background jobs are not available here", true);
         };
-        const job_id = jobs.startTask(caller_id, .{
-            .tool = tools.agent.tool_name,
-            .label = if (title.len > 0) title else tool_ctx.call_summary,
-            .call_id = tool_ctx.call_id,
-            .started = std.Io.Clock.awake.now(self.io),
-            .state = waiter,
-            .run = AgentWaiter.runJob,
-            .deinit = AgentWaiter.deinitJob,
-        }) catch {
-            if (self.gpa.dupe(u8, agent_id)) |copy| {
-                self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
-            } else |_| {}
-            waiter.release();
+        const job_id = jobs.startTask(caller_id, work.task(
+            if (title.len > 0) title else tool_ctx.call_summary,
+            tool_ctx.call_id,
+        )) catch {
+            work.setJob(0);
+            self.stopAgent(agent_id);
+            work.release();
             return tools.plainResult(arena, "cannot start background job for child agent", true);
         };
-        waiter.job_id.store(job_id, .release);
+        work.setJob(job_id);
         const msg = arena.print(
             "[started agent {d} in the background; its reply comes as an event when it ends]",
             .{number},
@@ -2597,6 +2684,12 @@ pub const Core = struct {
             .{},
         ) catch "";
         return result;
+    }
+
+    /// Asks the loop to stop the agent `agent_id`, from any task but the loop's.
+    fn stopAgent(self: *Core, agent_id: []const u8) void {
+        const copy = self.gpa.dupe(u8, agent_id) catch return;
+        self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
     }
 
     /// The session of the child agent `number` from its file in the session
@@ -2717,7 +2810,7 @@ pub const Core = struct {
     /// answers at once and does not touch the value after it answers.
     pub const Spawn = struct {
         session: *Session,
-        waiter: *AgentWaiter,
+        work: *Work,
         outcome: Outcome = .out_of_memory,
         answered: std.Io.Event = .unset,
 
@@ -2936,6 +3029,16 @@ fn lastVars(log: *const EventLog) []const u8 {
         if (log.events.items[index] == .vars) return log.events.items[index].vars.text;
     }
     unreachable;
+}
+
+/// Whether the result of the call `call_id` that `log` got is an error.
+fn failedCall(log: *EventLog, call_id: []const u8) !bool {
+    log.collect();
+    for (log.events.items) |event| switch (event) {
+        .tool_result => |result| if (std.mem.eql(u8, result.call_id, call_id)) return result.is_error,
+        else => {},
+    };
+    return error.TestUnexpectedResult;
 }
 
 /// Waits until the last status that `log` got shows the activity `text`, or
@@ -5794,7 +5897,7 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
 
     try testing.expectEqualStrings("echo got {}", harness.script.answered(3).?.messages[2].tool_result.text);
     const back = harness.script.answered(4).?.messages;
-    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 finished\n\nx is here", back[back.len - 1].event.text);
     try testing.expectEqualSlices(
         Tag,
         &.{
@@ -9243,7 +9346,7 @@ test "the reply of a child agent tells the parent which files that it read the c
     const back = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings(
         try arena.print(
-            "agent 1 ended with this reply:\n\nedited\n\n" ++
+            "agent 1 finished\n\nedited\n\n" ++
                 "[1 file you read changed since you read it: {s}. Read it again before you edit it.]",
             .{path},
         ),
@@ -9336,7 +9439,7 @@ test "a child agent at the depth limit runs in a fresh context without the agent
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
     }, harness.script.answered(3).?.messages);
     const back = harness.script.answered(4).?.messages;
-    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 finished\n\nx is here", back[back.len - 1].event.text);
 }
 
 test "the root agent has the prompt and tools of the default agent" {
@@ -10093,9 +10196,9 @@ test "a child agent with the agent tool starts a child agent above the depth lim
     try testing.expect(!hasTool(inner.tools, "agent"));
     try testing.expect(std.mem.find(u8, inner.system, "# agents") == null);
     const middle = harness.script.answered(5).?.messages;
-    try testing.expectEqualStrings("agent 2 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
+    try testing.expectEqualStrings("agent 2 finished\n\ndeep", middle[middle.len - 1].event.text);
     const back = harness.script.answered(6).?.messages;
-    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nmiddle", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 finished\n\nmiddle", back[back.len - 1].event.text);
 }
 
 test "jig.limits.depth 0 leaves out the agent and message tools" {
@@ -10190,12 +10293,12 @@ test "an agent call returns at once and the child agent's reply wakes its parent
     );
     const woken = harness.script.answered(3).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\nfound" } },
         woken[woken.len - 1],
     );
 }
 
-test "a lua call to agent runs the child agent synchronously, and a message to it runs it again and wakes no agent" {
+test "a lua agent call blocks, and a message to that child agent runs it again as a job of the caller" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10222,6 +10325,7 @@ test "a lua call to agent runs the child agent synchronously, and a message to i
     ;
     const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = lua_script }, .{});
 
+    var root_ended: std.Io.Event = .unset;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -10230,16 +10334,19 @@ test "a lua call to agent runs the child agent synchronously, and a message to i
             .prompt = "go",
         },
         .{ .text = &.{"one"}, .prompt = "first" },
-        .{ .text = &.{"two"}, .prompt = "first" },
+        .{ .text = &.{"two"}, .gate = &root_ended, .prompt = "first" },
         .{ .text = &.{"done"}, .prompt = "go" },
+        .{ .text = &.{"noted"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
+    defer root_ended.set(testing.io);
     kinds.spawner = harness.core.spawner();
 
     harness.log.skip = helpers.isActionState;
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
-    try harness.script.waitForCount(4);
+    root_ended.set(testing.io);
+    try harness.script.waitForCount(5);
     try harness.log.waitForState("20260102T030405-0123abcd/1", .quiescent);
     try harness.waitIdle();
 
@@ -10251,14 +10358,19 @@ test "a lua call to agent runs the child agent synchronously, and a message to i
         if (messages[messages.len - 1] == .user) child_request = messages;
     }
     const after_lua = root_request.?;
-    try testing.expectEqualStrings("one|sent to agent 1", after_lua[after_lua.len - 1].tool_result.text);
+    try testing.expectEqualStrings("one|job 1 tracks agent 1", after_lua[after_lua.len - 1].tool_result.text);
     const again = child_request.?;
     const sent: provider.Prompt = .{ .text = "second", .from = harness.core.id };
     try testing.expectEqualDeep(sent, again[again.len - 1].user);
+    const woken = harness.script.answered(4).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\ntwo" } },
+        woken[woken.len - 1],
+    );
 
     try testing.expectEqual(1, harness.log.count(.agent_start));
-    try testing.expectEqual(0, harness.log.count(.job_start));
-    try testing.expectEqual(4, harness.script.count());
+    try testing.expectEqual(1, harness.log.count(.job_start));
+    try testing.expectEqual(5, harness.script.count());
 }
 
 test "lua calling agent with background=true detaches a parent-owned job that wakes the parent" {
@@ -10299,7 +10411,7 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
 
     const woken = harness.script.answered(3).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\nfound" } },
         woken[woken.len - 1],
     );
 }
@@ -10654,7 +10766,7 @@ test "a new child agent skips ids whose files exist" {
         started[started.len - 1].tool_result.text,
     );
     const woken = harness.script.answered(3).?.messages;
-    try testing.expect(std.mem.find(u8, woken[woken.len - 1].event.text, "agent 2 ended") != null);
+    try testing.expect(std.mem.find(u8, woken[woken.len - 1].event.text, "agent 2 finished") != null);
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ "/agents/2.jsonl", arena, .limited(1 << 16));
     try testing.expect(std.mem.find(u8, text, "look") != null);
 }
@@ -10704,7 +10816,7 @@ test "parallel child agent calls run concurrently and each reply names its agent
     const first_id = texts[0]["agent ".len..][0..1];
     try testing.expect(std.mem.eql(u8, first_id, "1") or std.mem.eql(u8, first_id, "2"));
     const second_id: []const u8 = if (first_id[0] == '1') "2" else "1";
-    const reply = "agent {s} ended with this reply:\n\n{s}";
+    const reply = "agent {s} finished\n\n{s}";
     try testing.expectEqualStrings(try arena.print(reply, .{ first_id, "first" }), texts[0]);
     try testing.expectEqualStrings(try arena.print(reply, .{ second_id, "second" }), texts[1]);
 }
@@ -10746,12 +10858,12 @@ test "a child agent with running child agents ends after their replies" {
 
     const middle = harness.script.answered(5).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent 2 ended with this reply:\n\ndeep" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 2 finished\n\ndeep" } },
         middle[middle.len - 1],
     );
     const back = harness.script.answered(6).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\na done" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\na done" } },
         back[back.len - 1],
     );
 }
@@ -10813,7 +10925,7 @@ test "a child agent waits for its background job and gets its end event" {
 
     const root_wake = harness.script.answered(5).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\njob finished" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\njob finished" } },
         root_wake[root_wake.len - 1],
     );
     for (root_wake) |msg| {
@@ -10896,52 +11008,6 @@ test "an event for a child agent waits while it compacts and starts a run after"
     gate.close(testing.io);
     try harness.script.waitForCount(8);
     try harness.log.waitForRunEnds(2);
-}
-
-test "stopping the job of a child agent that waits for a reply ends the job" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var kinds: tools.agent.Agents = .{};
-    const registry = try agentRegistry(arena, &kinds);
-    var options = testOptions(&.{});
-    options.registry = &registry;
-    var root_waits: std.Io.Event = .unset;
-    var hold_answer: std.Io.Event = .unset;
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{
-            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"ask\"}")},
-            .finish = .tool_calls,
-            .prompt = "go",
-        },
-        .{ .text = &.{"waiting"}, .prompt = "go" },
-        .{
-            .calls = &.{toolCall("m", "message", "{\"to\":\"parent\",\"text\":\"which file?\",\"reply\":true}")},
-            .finish = .tool_calls,
-            .gate = &root_waits,
-            .prompt = "ask",
-        },
-        .{ .text = &.{"asked"}, .prompt = "ask" },
-        .{ .text = &.{"held"}, .gate = &hold_answer, .prompt = "go" },
-    }, options);
-    defer harness.deinit();
-    defer root_waits.set(testing.io);
-    defer hold_answer.set(testing.io);
-    harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
-
-    try harness.submit("go");
-    try harness.log.waitForRunEnds(1);
-    root_waits.set(testing.io);
-    try harness.script.waitForCount(4);
-    try harness.log.waitForState("s/1", .idle);
-    const stop_child: Request.Method = .{ .stop_job = .{ .id = try testing.allocator.dupe(u8, "s/1") } };
-    try testing.expectEqual(.ok, try harness.roundTrip(stop_child));
-    try harness.log.waitFor(.job_end, 1);
-    hold_answer.set(testing.io);
-    try harness.waitIdle();
 }
 
 test "a stopped child agent's background job event is dropped" {
@@ -11202,6 +11268,268 @@ fn messageQuiescentChild(unload: Core.Unload) !void {
     try testing.expect(std.mem.find(u8, pwd_result, "/work/sub") != null);
 }
 
+test "a message gives one line per recipient, and a follow-up to a quiescent child agent is a new job" {
+    try messageLines(.never);
+    try messageLines(.immediately);
+}
+
+fn messageLines(unload: Core.Unload) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    options.unload_quiescent = unload;
+
+    // A job's end must come after its owner's request, or that request takes it and a step is left over.
+    var gates: [2]std.Io.Event = @splat(.unset);
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 1
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 2: agent 1
+        .{ .text = &.{"looked"}, .gate = &gates[0], .prompt = "look" },
+        // 3: the root, woken by job 1
+        .{
+            .calls = &.{
+                toolCall("m1", "message", "{\"to\":[1,99],\"text\":\"again\"}"),
+                toolCall("m2", "message", "{\"to\":[99],\"text\":\"nobody\"}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 4
+        .{ .text = &.{"sent"}, .prompt = "go" },
+        // 5: agent 1
+        .{ .text = &.{"looked again"}, .gate = &gates[1], .prompt = "look" },
+        // 6: the root, woken by job 2
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer for (&gates) |*gate| gate.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    for (&gates, [_]usize{ 1, 4 }) |*gate, step| {
+        try harness.script.waitForStep(step);
+        gate.set(testing.io);
+    }
+    try harness.script.waitForCount(7);
+    try harness.waitIdle();
+
+    const woken = harness.script.answered(3).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\nlooked" } },
+        woken[woken.len - 1],
+    );
+    const results = harness.script.answered(4).?.messages;
+    const both = results[results.len - 2].tool_result;
+    try testing.expectEqualStrings("job 2 tracks agent 1\nnot sent to agent 99: there is no agent 99", both.text);
+    try testing.expect(!try failedCall(&harness.log, "m1"));
+    const nobody = results[results.len - 1].tool_result;
+    try testing.expectEqualStrings("not sent to agent 99: there is no agent 99", nobody.text);
+    try testing.expect(try failedCall(&harness.log, "m2"));
+    const again = harness.script.answered(5).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .user = .{ .text = "again", .from = harness.core.id } },
+        again[again.len - 1],
+    );
+    const ended = harness.script.answered(6).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\nlooked again" } },
+        ended[ended.len - 1],
+    );
+    var tracked = false;
+    for (harness.log.events.items) |event| switch (event) {
+        .job_start => |job| if (std.mem.eql(u8, job.id, "s/2")) {
+            try testing.expectEqualStrings("m1", job.call);
+            tracked = true;
+        },
+        else => {},
+    };
+    try testing.expect(tracked);
+}
+
+test "two messages to a running child agent join the job that tracks it, which ends once" {
+    try messagesJoin(.never);
+    try messagesJoin(.immediately);
+}
+
+fn messagesJoin(unload: Core.Unload) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    options.unload_quiescent = unload;
+
+    var child_runs: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"work\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 1: agent 1's first turn
+        .{ .calls = &.{toolCall("e", "echo", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "work" },
+        // 2: the root sends twice while agent 1 runs
+        .{
+            .calls = &.{
+                toolCall("m1", "message", "{\"to\":1,\"text\":\"first\"}"),
+                toolCall("m2", "message", "{\"to\":1,\"text\":\"second\"}"),
+            },
+            .finish = .tool_calls,
+            .gate = &child_runs,
+            .prompt = "go",
+        },
+        // 3
+        .{ .text = &.{"sent"}, .prompt = "go" },
+        // 4: agent 1's second turn
+        .{ .text = &.{"done"}, .prompt = "work" },
+        // 5: the root, woken by job 1
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer child_runs.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(3);
+    child_runs.set(testing.io);
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.script.waitForCount(6);
+    try harness.waitIdle();
+
+    const results = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings("job 1 tracks agent 1", results[results.len - 2].tool_result.text);
+    try testing.expectEqualStrings("job 1 tracks agent 1", results[results.len - 1].tool_result.text);
+    const second = harness.script.answered(4).?.messages;
+    const taken = second[second.len - 2 ..];
+    for (taken) |msg| try testing.expectEqualStrings(harness.core.id, msg.user.from);
+    const first_at: usize = if (std.mem.eql(u8, taken[0].user.text, "first")) 0 else 1;
+    try testing.expectEqualStrings("first", taken[first_at].user.text);
+    try testing.expectEqualStrings("second", taken[1 - first_at].user.text);
+    const ended = harness.script.answered(5).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\ndone" } },
+        ended[ended.len - 1],
+    );
+    try testing.expectEqual(6, harness.script.count());
+}
+
+test "a message makes a job only for a recipient below the sender, and wakes no other agent" {
+    try messageOwnership(.never);
+    try messageOwnership(.immediately);
+}
+
+fn messageOwnership(unload: Core.Unload) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    options.unload_quiescent = unload;
+
+    // A job's end must come after its owner's request, or that request takes it and a step is left over.
+    var gates: [4]std.Io.Event = @splat(.unset);
+    const owner_asked = [_]usize{ 2, 5, 8, 12 };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0, 1: the root starts agents 1 and 2
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{
+            .calls = &.{toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"second\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 2
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 3: agent 2
+        .{ .text = &.{"two done"}, .gate = &gates[0], .prompt = "second" },
+        // 4: agent 1 starts agent 3
+        .{
+            .calls = &.{toolCall("c", "agent", "{\"description\":\"three\",\"prompt\":\"third\"}")},
+            .finish = .tool_calls,
+            .gate = &gates[0],
+            .prompt = "first",
+        },
+        // 5
+        .{ .text = &.{"waiting for three"}, .prompt = "first" },
+        // 6: agent 3
+        .{ .text = &.{"three done"}, .gate = &gates[1], .prompt = "third" },
+        // 7: agent 1, woken by job 3
+        .{
+            .calls = &.{toolCall("m", "message", "{\"to\":[3,2],\"text\":\"more\"}")},
+            .finish = .tool_calls,
+            .prompt = "first",
+        },
+        // 8
+        .{ .text = &.{"sent"}, .prompt = "first" },
+        // 9: agent 3
+        .{ .text = &.{"three again"}, .gate = &gates[2], .prompt = "third" },
+        // 10: agent 2
+        .{ .text = &.{"two again"}, .prompt = "second" },
+        // 11: agent 1, woken by job 4
+        .{ .text = &.{"all done"}, .gate = &gates[3], .prompt = "first" },
+        // 12, 13: the root, woken by jobs 2 and 1
+        .{ .text = &.{"noted"}, .prompt = "go" },
+        .{ .text = &.{"noted"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer for (&gates) |*gate| gate.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    for (&gates, owner_asked) |*gate, step| {
+        try harness.script.waitForStep(step);
+        gate.set(testing.io);
+    }
+    try harness.script.waitForCount(14);
+    try harness.waitIdle();
+
+    const sent = harness.script.answered(8).?.messages;
+    try testing.expectEqualStrings("job 4 tracks agent 3\nsent to agent 2", sent[sent.len - 1].tool_result.text);
+    const from = try std.mem.concat(arena, u8, &.{ harness.core.id, "/1" });
+    for ([_]usize{ 9, 10 }) |step| {
+        const messages = harness.script.answered(step).?.messages;
+        try testing.expectEqualDeep(Message{ .user = .{ .text = "more", .from = from } }, messages[messages.len - 1]);
+    }
+    const woken = harness.script.answered(11).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 3 finished\n\nthree again" } },
+        woken[woken.len - 1],
+    );
+    try testing.expectEqual(14, harness.script.count());
+}
+
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -11271,8 +11599,8 @@ test "a message reaches a running child agent, a message to an unknown number fa
         },
         else => {},
     };
-    try testing.expectEqualStrings("sent to agent 1", sent.?.text);
-    try testing.expectEqualStrings("not sent: there is no agent 99", missing.?.text);
+    try testing.expectEqualStrings("job 1 tracks agent 1", sent.?.text);
+    try testing.expectEqualStrings("not sent to agent 99: there is no agent 99", missing.?.text);
     const step4 = harness.script.answered(4).?.messages;
     try testing.expect(std.mem.find(u8, step4[step4.len - 1].tool_result.text, "stopped job 1") != null);
 }
@@ -11341,10 +11669,10 @@ test "a message to a running child agent reaches it at its next turn boundary an
     );
     try testing.expect(second[second.len - 2] == .tool_result);
     const root = harness.script.answered(3).?.messages;
-    try testing.expectEqualStrings("sent to agent 1", root[root.len - 1].tool_result.text);
+    try testing.expectEqualStrings("job 1 tracks agent 1", root[root.len - 1].tool_result.text);
 }
 
-test "a child agent that asks its parent for a reply waits for it and gets the parent's last text" {
+test "a child agent's message to its parent runs the parent with the prompt and makes no job" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11354,118 +11682,58 @@ test "a child agent that asks its parent for a reply waits for it and gets the p
     options.registry = &registry;
 
     var root_waits: std.Io.Event = .unset;
-    var child_asked: std.Io.Event = .unset;
+    var root_prompted: std.Io.Event = .unset;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
+        // 0
         .{
             .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"ask\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
+        // 1
         .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 2: agent 1 asks the root
         .{
-            .calls = &.{
-                toolCall("m", "message", "{\"to\":\"parent\",\"text\":\"which file?\",\"reply\":true}"),
-            },
+            .calls = &.{toolCall("m", "message", "{\"to\":0,\"text\":\"which file?\"}")},
             .finish = .tool_calls,
             .gate = &root_waits,
             .prompt = "ask",
         },
-        .{ .text = &.{"asked"}, .prompt = "ask" },
-        .{ .text = &.{"use a.zig"}, .gate = &child_asked, .prompt = "go" },
-        .{ .text = &.{"read a.zig"}, .prompt = "ask" },
-        .{ .text = &.{"thanks"}, .prompt = "go" },
+        // 3: after the root's request, so that the end of job 1 wakes the root again
+        .{ .text = &.{"asked"}, .gate = &root_prompted, .prompt = "ask" },
+        // 4, 5: the root, run by the prompt and woken by job 1
+        .{ .text = &.{"use a.zig"}, .prompt = "go" },
+        .{ .text = &.{"noted"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     defer root_waits.set(testing.io);
-    defer child_asked.set(testing.io);
+    defer root_prompted.set(testing.io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
     root_waits.set(testing.io);
-    try harness.script.waitForCount(4);
-    child_asked.set(testing.io);
-    try harness.script.waitForCount(7);
+    try harness.script.waitForStep(4);
+    root_prompted.set(testing.io);
+    try harness.script.waitForCount(6);
     try harness.waitIdle();
 
-    const asked = harness.script.answered(4).?.messages;
-    try testing.expectEqualDeep(
-        Message{ .user = .{ .text = "which file?\n\nAgent 1 waits for your reply.", .from = "s/1" } },
-        asked[asked.len - 1],
-    );
-    const answered = harness.script.answered(5).?.messages;
-    try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "reply from agent 0:\n\nuse a.zig" } },
-        answered[answered.len - 1],
-    );
-    const ended = harness.script.answered(6).?.messages;
-    try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nread a.zig" } },
-        ended[ended.len - 1],
-    );
-}
-
-test "a message to all reaches every other agent that runs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var kinds: tools.agent.Agents = .{};
-    const registry = try agentRegistry(arena, &kinds);
-    var options = testOptions(&.{});
-    options.registry = &registry;
-
-    var children_run: std.Io.Event = .unset;
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        // 0
-        .{
-            .calls = &.{
-                toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"first\"}"),
-                toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"second\"}"),
-            },
-            .finish = .tool_calls,
-            .prompt = "go",
-        },
-        // 1, 2: the children's first turns
-        .{ .calls = &.{toolCall("e1", "echo", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "first" },
-        .{ .calls = &.{toolCall("e2", "echo", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "second" },
-        // 3
-        .{
-            .calls = &.{toolCall("m", "message", "{\"to\":\"all\",\"text\":\"wrap up\"}")},
-            .finish = .tool_calls,
-            .gate = &children_run,
-            .prompt = "go",
-        },
-        // 4
-        .{ .text = &.{"sent"}, .prompt = "go" },
-        // 5, 6: the children's second turns
-        .{ .text = &.{"done 1"}, .prompt = "first" },
-        .{ .text = &.{"done 2"}, .prompt = "second" },
-        // 7, 8: the root, woken by each child's end
-        .{ .text = &.{"one ended"}, .prompt = "go" },
-        .{ .text = &.{"two ended"}, .prompt = "go" },
-    }, options);
-    defer harness.deinit();
-    defer children_run.set(testing.io);
-    kinds.spawner = harness.core.spawner();
-
-    try harness.submit("go");
-    try harness.script.waitForCount(4);
-    children_run.set(testing.io);
-    try harness.log.waitForRunEnds(1);
-    harness.script.release();
-    try harness.script.waitForCount(8);
-    try harness.waitIdle();
-
-    const wanted: Message = .{ .user = .{ .text = "wrap up", .from = harness.core.id } };
-    for ([_]usize{ 5, 6 }) |step| {
-        const messages = harness.script.answered(step).?.messages;
-        try testing.expectEqualDeep(wanted, messages[messages.len - 1]);
+    const asked = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings("sent to agent 0", asked[asked.len - 1].tool_result.text);
+    const prompt: Message = .{ .user = .{ .text = "which file?", .from = "s/1" } };
+    var prompted = false;
+    for ([_]usize{ 4, 5 }) |step| {
+        for (harness.script.answered(step).?.messages) |msg| {
+            if (std.meta.eql(std.meta.activeTag(msg), .user) and std.mem.eql(u8, msg.user.from, "s/1")) {
+                try testing.expectEqualDeep(prompt, msg);
+                prompted = true;
+            }
+        }
     }
-    const root = harness.script.answered(4).?.messages;
-    try testing.expectEqualStrings("sent to agents 1, 2", root[root.len - 1].tool_result.text);
-    for (root[1..]) |msg| try testing.expect(msg != .user);
+    try testing.expect(prompted);
+    try testing.expectEqual(1, harness.log.count(.job_start));
+    try testing.expectEqual(6, harness.script.count());
 }
 
 test "a message without recipients lists the agents that run" {
@@ -11581,7 +11849,7 @@ test "job and agent ids use separate counters and agent ids advance past existin
     try testing.expect(std.mem.find(u8, agent_result orelse "", "job 2") != null);
     const woken = harness.script.answered(3).?.messages;
     try testing.expectEqualStrings(
-        "agent 6 ended with this reply:\n\nfrom 6",
+        "agent 6 finished\n\nfrom 6",
         woken[woken.len - 1].event.text,
     );
 }
@@ -12108,9 +12376,9 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
         },
     }, started.items);
     const middle = harness.script.answered(5).?.messages;
-    try testing.expectEqualStrings("agent 2 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
+    try testing.expectEqualStrings("agent 2 finished\n\ndeep", middle[middle.len - 1].event.text);
     const back = harness.script.answered(6).?.messages;
-    try testing.expectEqualStrings("agent 1 ended with this reply:\n\na done", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 finished\n\na done", back[back.len - 1].event.text);
 }
 
 test "a child agent past jig.limits.agents does not run" {
@@ -14444,7 +14712,7 @@ test "a before_run_end hook continues a child agent's run" {
     const again = harness.script.answered(3).?.messages;
     try testing.expectEqualStrings("check again", again[again.len - 1].user.text);
     const back = harness.script.answered(4).?.messages;
-    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is still here", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 finished\n\nx is still here", back[back.len - 1].event.text);
     try testing.expectEqual(1, runs.count("start s/1;"));
     try testing.expectEqual(1, runs.count("end s/1;"));
 }

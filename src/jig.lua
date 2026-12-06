@@ -15,9 +15,9 @@ jig = {}
 ---@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or wakes the agent if idle).
 
 ---@class jig.SendOptions Options passed to `ctx.send`.
----@field to integer|integer[]|"parent"|"children"|"all" Recipients: agent numbers (the root is 0), the agent's parent, its running child agents, or every other running agent in its tree.
+---@field to integer|integer[] Recipients: agent numbers. The root is 0.
 ---@field text string Non-empty message text.
----@field reply? boolean When true, each recipient's reply returns to this agent as an event when the run handling the message ends.
+---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. This agent may interrupt only agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).

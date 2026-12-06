@@ -56,6 +56,9 @@ stopping: bool = false,
 ending: bool = false,
 /// A child agent became quiescent since the loop last unloaded agents.
 unload_pending: bool = false,
+/// The work that owners gave agents below them, until each recipient is
+/// quiescent. The loop holds a reference to each.
+works: std.ArrayList(*Core.Work) = .empty,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
 /// The agent whose `change_directory` hooks for a UI `change_dir` run.
@@ -965,10 +968,6 @@ pub const Node = struct {
     queued: std.ArrayList(provider.Prompt) = .empty,
     /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
     hook_prompts: Core.Prompts = .{},
-    /// The ids of the agents that wait for the reply of its run, owned by `core.gpa`.
-    replies: std.ArrayList([]const u8) = .empty,
-    /// How many agents' replies it waits for.
-    awaited: u32 = 0,
     /// When its run started, in Unix milliseconds. Null while idle.
     run_started_ms: ?i64 = null,
     /// A worker writes its summary (activity display).
@@ -994,8 +993,8 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
-    /// Completion waiter for child agents (null for the root node).
-    waiter: ?*Core.AgentWaiter = null,
+    /// How its last run ended, for the work that tracks it.
+    ended: Agent.Reply = .last_reply,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
@@ -1513,8 +1512,8 @@ pub fn main(core: *Core, root: *Session) void {
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
-    for (root_agent.replies.items) |id| core.gpa.free(id);
-    root_agent.replies.deinit(core.gpa);
+    for (self.works.items) |owned| owned.complete(.stopped, "", "");
+    self.works.deinit(core.gpa);
     for (root_agent.hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
     if (root_agent.activity_text) |text| core.gpa.free(text);
     if (root_agent.failure) |text| core.gpa.free(text);
@@ -1650,11 +1649,17 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
     self.showActivity(agent);
-    const waiter = agent.waiter orelse return;
-    const jid = waiter.job_id.load(.acquire);
+    for (self.works.items) |owned| {
+        if (!std.mem.eql(u8, owned.agent_id, agent.id)) continue;
+        self.showWorkProgress(owned, text orelse "");
+    }
+}
+
+fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
+    const jid = owned.job_id.load(.acquire);
     if (jid == 0) return;
     const jobs = self.core.jobs orelse return;
-    const updated = jobs.updateProgress(self.core.gpa, jid, text orelse "") orelse return;
+    const updated = jobs.updateProgress(self.core.gpa, jid, text) orelse return;
     if (updated.call_id.len == 0) return updated.deinit(self.core.gpa);
     if (self.core.registry.hasRenderProgress(updated.tool)) {
         self.dispatchRenderProgress(.{
@@ -2130,7 +2135,7 @@ fn isBusy(agent: *const Node) bool {
 }
 
 fn isWaiting(self: *const Loop, agent: *const Node) bool {
-    return self.hasRunningJobs(agent) or agent.awaited > 0;
+    return self.hasRunningJobs(agent);
 }
 
 /// The state of `agent`. Input that waits keeps an agent without a run idle.
@@ -2145,6 +2150,7 @@ fn showState(self: *Loop, agent: *Node) void {
     const now = self.stateOf(agent);
     if (now == agent.state) return;
     agent.state = now;
+    if (now == .quiescent) self.finishWork(agent);
     if (now == .quiescent and agent.parent != null) self.unload_pending = true;
     self.sendStatus(agent);
 }
@@ -3279,22 +3285,6 @@ fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     self.advanceAgent(agent, .event_added);
 }
 
-fn wakeFromAgent(self: *Loop, agent: *Node, text: []u8) bool {
-    const gpa = self.core.gpa;
-    const source = gpa.dupe(u8, "agent") catch {
-        gpa.free(text);
-        self.sendNoticeTo(agent, .err, "out of memory; a message was lost");
-        return false;
-    };
-    self.wakeAgent(agent, .{ .event = .{ .source = source, .text = text } });
-    return true;
-}
-
-/// Whether `agent` takes messages: it does not stop.
-fn takesMessages(agent: *const Node) bool {
-    return !agent.machine.stopping;
-}
-
 /// The number of `agent` in its tree. The root is 0.
 fn numberOf(self: *Loop, agent: *const Node) u32 {
     return self.agentNumber(agent.id) orelse 0;
@@ -3306,6 +3296,28 @@ fn agentNumbered(self: *Loop, number: u32) ?*Node {
     var buffer: [Journal.id_len + 16]u8 = undefined;
     const id = std.mem.print(&buffer, "{s}/{d}", .{ self.core.id, number }) catch return null;
     return self.agentWith(id);
+}
+
+/// Whether `agent` is below `above` in the tree.
+fn isBelow(agent: *const Node, above: *const Node) bool {
+    var each = agent.parent;
+    while (each) |node| : (each = node.parent) {
+        if (node == above) return true;
+    }
+    return false;
+}
+
+/// Whether `caller` may interrupt or stop `target`: itself or an agent below it.
+fn mayActOn(caller: *const Node, target: *const Node) bool {
+    return caller == target or isBelow(target, caller);
+}
+
+/// The active work of `owner` on `agent`.
+fn workOf(self: *Loop, owner: *const Node, agent: *const Node) ?*Core.Work {
+    for (self.works.items) |owned| {
+        if (std.mem.eql(u8, owned.owner, owner.id) and std.mem.eql(u8, owned.agent_id, agent.id)) return owned;
+    }
+    return null;
 }
 
 fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
@@ -3328,111 +3340,84 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         return;
     };
 
-    var targets: std.ArrayList(*Node) = .empty;
-    switch (to) {
-        .parent => {
-            const parent = sender.parent orelse {
-                sending.failure = "not sent: the root agent has no parent";
-                return;
-            };
-            if (!takesMessages(parent)) {
-                sending.failure = "not sent: the parent agent is stopping";
-                return;
-            }
-            targets.append(arena, parent) catch {
-                sending.failure = out_of_memory;
-                return;
-            };
-        },
-        .children, .all => for (self.tree.all()) |agent| {
-            if (agent == sender or !takesMessages(agent)) continue;
-            if (to == .children and agent.parent != sender) continue;
-            targets.append(arena, agent) catch {
-                sending.failure = out_of_memory;
-                return;
-            };
-        },
-        .numbers => |numbers| for (numbers) |number| {
-            if (number == self.numberOf(sender)) {
-                sending.failure = arena.print("not sent: agent {d} is this agent", .{number}) catch out_of_memory;
-                return;
-            }
-            const target = self.agentNumbered(number) orelse {
-                sending.failure = arena.print("not sent: there is no agent {d}", .{number}) catch out_of_memory;
-                return;
-            };
-            if (!takesMessages(target)) {
-                sending.failure = arena.print("not sent: agent {d} is stopping", .{number}) catch out_of_memory;
-                return;
-            }
-            if (std.mem.findScalar(*Node, targets.items, target) != null) continue;
-            targets.append(arena, target) catch {
-                sending.failure = out_of_memory;
-                return;
-            };
-        },
-    }
-    if (targets.items.len == 0) {
-        sending.failure = switch (to) {
-            .children => "not sent: no child agent of this agent runs",
-            .all => "not sent: no other agent runs",
-            .parent, .numbers => unreachable,
-        };
-        return;
-    }
-
-    const sent = arena.alloc(u32, targets.items.len) catch {
+    var lines: std.ArrayList(Core.Sending.Line) = .empty;
+    lines.ensureTotalCapacity(arena, to.len) catch {
         sending.failure = out_of_memory;
         return;
     };
-    for (targets.items, sent) |target, *number| number.* = self.numberOf(target);
-    std.mem.sort(u32, sent, {}, std.sort.asc(u32));
-    sending.sent = sent;
-    const gpa = self.core.gpa;
-    const from = self.numberOf(sender);
-    for (targets.items) |target| {
-        const text = (if (sending.reply)
-            gpa.print("{s}\n\nAgent {d} waits for your reply.", .{ sending.text, from })
-        else
-            gpa.dupe(u8, sending.text)) catch continue;
-        const prompt: provider.Prompt = .{
-            .text = text,
-            .from = gpa.dupe(u8, sender.id) catch {
-                gpa.free(text);
-                continue;
-            },
-        };
-        var reply_id: ?[]u8 = null;
-        if (sending.reply) {
-            reply_id = gpa.dupe(u8, sender.id) catch {
-                prompt.deinit(gpa);
-                continue;
-            };
-            target.replies.ensureUnusedCapacity(gpa, 1) catch {
-                gpa.free(reply_id.?);
-                prompt.deinit(gpa);
-                continue;
-            };
-        }
-        if (!self.queuePrompt(target, prompt)) {
-            prompt.deinit(gpa);
-            if (reply_id) |id| gpa.free(id);
-            continue;
-        }
-        if (reply_id) |id| {
-            target.replies.appendAssumeCapacity(id);
-            sender.awaited += 1;
-        }
+    for (to, 0..) |number, index| {
+        if (std.mem.findScalar(u32, to[0..index], number) != null) continue;
+        lines.appendAssumeCapacity(.{ .number = number, .outcome = self.sendOne(sender, number, sending) });
     }
+    sending.lines = lines.items;
 }
 
-/// One line per agent that takes messages: its number, title, parent, and
-/// whether it runs.
+/// Sends the message of `sending` from `sender` to the agent `number`.
+fn sendOne(self: *Loop, sender: *Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
+    const gpa = self.core.gpa;
+    const arena = sending.arena;
+    if (number == self.numberOf(sender)) return failed("agent {d} is this agent", arena, .{number});
+    const target = self.agentNumbered(number) orelse return failed("there is no agent {d}", arena, .{number});
+    if (sending.interrupt and !mayActOn(sender, target)) {
+        return failed("not allowed: agent {d} is not below agent {d}", arena, .{ number, self.numberOf(sender) });
+    }
+    if (target.machine.stopping) return failed("agent {d} is stopping", arena, .{number});
+
+    const text = gpa.dupe(u8, sending.text) catch return .{ .failed = "out of memory" };
+    const prompt: provider.Prompt = .{
+        .text = text,
+        .from = gpa.dupe(u8, sender.id) catch {
+            gpa.free(text);
+            return .{ .failed = "out of memory" };
+        },
+    };
+    var outcome: Core.Sending.Outcome = .sent;
+    if (isBelow(target, sender)) {
+        if (self.workOf(sender, target)) |owned| {
+            owned.retain();
+            outcome = .{ .joined = owned };
+        } else {
+            const owned = Core.Work.create(self.core, sender.id, target.id) catch {
+                prompt.deinit(gpa);
+                return .{ .failed = "out of memory" };
+            };
+            self.works.append(gpa, owned) catch {
+                owned.release();
+                owned.release();
+                prompt.deinit(gpa);
+                return .{ .failed = "out of memory" };
+            };
+            outcome = .{ .created = owned };
+        }
+    }
+    if (!self.enqueue(target, prompt)) {
+        prompt.deinit(gpa);
+        switch (outcome) {
+            .joined => |owned| owned.release(),
+            .created => |owned| {
+                _ = self.works.pop();
+                owned.release();
+                owned.release();
+            },
+            else => {},
+        }
+        return failed("the queue of agent {d} is full", arena, .{number});
+    }
+    self.prompted(target);
+    if (sending.interrupt) _ = self.steer(target);
+    if (self.stateOf(target) == .quiescent) self.finishWork(target);
+    return outcome;
+}
+
+fn failed(comptime format: []const u8, arena: Allocator, args: anytype) Core.Sending.Outcome {
+    return .{ .failed = arena.print(format, args) catch "out of memory" };
+}
+
+/// One line per agent: its number, title, parent, and whether it runs.
 fn listAgents(self: *Loop, arena: Allocator, sender: *const Node) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     for (self.tree.all()) |agent| {
-        if (!takesMessages(agent)) continue;
         if (out.written().len > 0) try writer.writeByte('\n');
         try writer.print("agent {d}", .{self.numberOf(agent)});
         if (agent.parent) |parent| {
@@ -3443,32 +3428,6 @@ fn listAgents(self: *Loop, arena: Allocator, sender: *const Node) ![]const u8 {
         try writer.writeAll(if (agent.isActive()) ": running" else ": idle");
     }
     return out.written();
-}
-
-/// Gives the agents that wait for the reply of `agent` its last text.
-fn answerWaiting(self: *Loop, agent: *Node) void {
-    if (agent.replies.items.len == 0) return;
-    const gpa = self.core.gpa;
-    const said = if (agent.session) |session| lastText(session) else "";
-    const capped = said[0..tools.content.cut(said, tools.job.max_event_result)];
-    const from = self.numberOf(agent);
-    for (agent.replies.items) |id| {
-        defer gpa.free(id);
-        const waiting = self.agentWith(id) orelse continue;
-        waiting.awaited -|= 1;
-        if (!takesMessages(waiting)) continue;
-        const text = (if (capped.len > 0)
-            gpa.print("reply from agent {d}:\n\n{s}", .{ from, capped })
-        else
-            gpa.print("agent {d} ended its run without a reply", .{from})) catch {
-            if (waiting.awaited == 0 and !waiting.isActive()) self.advanceAgent(waiting, .child_ended);
-            continue;
-        };
-        if (!self.wakeFromAgent(waiting, text) and waiting.awaited == 0 and !waiting.isActive()) {
-            self.advanceAgent(waiting, .child_ended);
-        }
-    }
-    agent.replies.clearRetainingCapacity();
 }
 
 /// The last assistant text in the history of `session`, trimmed.
@@ -3574,8 +3533,13 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.* = .init(self, session, parent);
     child.title = child_title;
     child.cwd = child_cwd;
-    child.waiter = spawn.waiter;
     session.out = child.directSink();
+    self.works.ensureUnusedCapacity(core.gpa, 1) catch {
+        core.gpa.free(child.title);
+        core.gpa.free(child.cwd);
+        core.gpa.destroy(child);
+        return answerSpawn(core, spawn, .out_of_memory);
+    };
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.free(child.title);
         core.gpa.free(child.cwd);
@@ -3589,7 +3553,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
-    self.advanceAgent(parent, .child_started);
+    self.works.appendAssumeCapacity(spawn.work);
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
     self.advanceAgent(child, .{ .prompted = 0 });
@@ -3642,11 +3606,8 @@ fn agentWith(self: *Loop, id: []const u8) ?*Node {
 fn freeChild(self: *Loop, agent: *Node) void {
     const gpa = self.core.gpa;
     assert(agent.parent != null);
-    assert(agent.waiter == null);
     assert(agent.activity_text == null);
     assert(agent.retry == null);
-    for (agent.replies.items) |id| gpa.free(id);
-    agent.replies.deinit(gpa);
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
     for (agent.queued.items) |prompt| prompt.deinit(gpa);
@@ -3663,19 +3624,31 @@ fn freeChild(self: *Loop, agent: *Node) void {
     gpa.destroy(agent);
 }
 
-/// Completes the job that started `agent`, once, and wakes the agent that
-/// started it. A stopped agent takes prompts again unless the core stops.
+/// Records how the run of `agent` ended, for the work that tracks it. Stops
+/// the jobs of a stopped agent. A stopped agent takes prompts again unless
+/// the core stops.
 fn quiesced(self: *Loop, agent: *Node, reply: Agent.Reply) void {
     if (agent.machine.stopping) {
         if (self.core.jobs) |jobs| jobs.stopFor(agent.id);
         self.dropInput(agent);
         if (!self.stopping) agent.machine.stopping = false;
     }
-    const waiter = agent.waiter orelse return;
-    agent.waiter = null;
-    const waited = childOutcome(self.core.gpa, agent, reply);
-    waiter.complete(waited.status, waited.header, waited.reply);
-    self.advanceAgent(agent.parent.?, .child_ended);
+    agent.ended = reply;
+}
+
+/// Completes the work that tracks `agent`, which is quiescent.
+fn finishWork(self: *Loop, agent: *Node) void {
+    var index: usize = 0;
+    while (index < self.works.items.len) {
+        const owned = self.works.items[index];
+        if (!std.mem.eql(u8, owned.agent_id, agent.id)) {
+            index += 1;
+            continue;
+        }
+        _ = self.works.orderedRemove(index);
+        const outcome = workOutcome(self.core.gpa, agent);
+        owned.complete(outcome.status, outcome.header, outcome.reply);
+    }
 }
 
 /// Reads the history of `agent` again when the core unloaded it. Tells its
@@ -3701,7 +3674,7 @@ fn unloadQuiescent(self: *Loop) void {
     if (self.core.unload_quiescent == .never or self.stopping) return;
     for (self.tree.all()[1..]) |agent| {
         const session = agent.session orelse continue;
-        if (agent.waiter != null or !session.canUnload() or self.stateOf(agent) != .quiescent) continue;
+        if (!session.canUnload() or self.stateOf(agent) != .quiescent) continue;
         session.unload();
     }
 }
@@ -3714,13 +3687,16 @@ fn dropInput(self: *Loop, agent: *Node) void {
     agent.events.clearRetainingCapacity();
 }
 
-const ChildOutcome = struct {
+const WorkOutcome = struct {
     status: tools.Jobs.Status,
     header: []const u8,
     reply: []const u8,
 };
 
-fn childOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) ChildOutcome {
+/// The result of the work on `agent`: a header, then its last reply or why
+/// its run ended.
+fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
+    const reply_kind = agent.ended;
     const session = agent.session.?;
     const reply = lastText(session);
     const ending: []const u8 = if (reply_kind == .out_of_memory)
@@ -3738,10 +3714,7 @@ fn childOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Chi
     else
         .completed;
     const number = session.number;
-    const header = if (reply.len > 0)
-        gpa.print("agent {d} ended with this reply:", .{number}) catch ""
-    else
-        gpa.print("agent {d} ended with no reply", .{number}) catch "";
+    const header = gpa.print("agent {d} finished", .{number}) catch "";
     const body = if (reply.len > 0 and ending.len > 0)
         gpa.print("{s}\n\n[{s}]", .{ reply, ending }) catch ""
     else if (reply.len > 0)
@@ -3772,10 +3745,7 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
         agent.machine.handle(event, &out);
         if (!was_busy and agent.machine.busy()) self.startActivity(agent);
         next = self.executeAgent(agent, out.items);
-        if (was_busy and !agent.machine.busy()) {
-            self.stopActivity(agent);
-            self.answerWaiting(agent);
-        }
+        if (was_busy and !agent.machine.busy()) self.stopActivity(agent);
     }
     self.showState(agent);
 }

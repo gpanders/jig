@@ -20,16 +20,6 @@ pub const preamble =
     \\with what it needs: the answer, what you changed, and what is still open.
 ;
 
-/// Who a message goes to, as seen from the agent that sends it.
-pub const Recipients = union(enum) {
-    /// Agents by number. The root is 0.
-    numbers: []const u32,
-    parent,
-    children,
-    /// Every other agent that runs.
-    all,
-};
-
 /// Starts child agents and sends messages between agents. `tool_ctx` carries
 /// the caller's metadata, depth, abort latch, jobs table, and whether the call
 /// runs in the background (`background = true` by default). The result points
@@ -44,15 +34,15 @@ pub const Spawner = struct {
         definition: *const Definition,
         task: []const u8,
     ) tools.Result,
-    /// Sends `text` to `to`. With `reply`, the last text of the run that
-    /// takes the message goes back to the sender.
+    /// Sends `text` to the agents numbered `to`. With `interrupt`, ends the
+    /// current turn of each recipient that runs.
     send: ?*const fn (
         ctx: *anyopaque,
         tool_ctx: tools.Context,
         arena: Allocator,
-        to: Recipients,
+        to: []const u32,
         text: []const u8,
-        reply: bool,
+        interrupt: bool,
     ) tools.Result = null,
     /// Lists the agents that run in the caller's tree.
     list: ?*const fn (ctx: *anyopaque, tool_ctx: tools.Context, arena: Allocator) tools.Result = null,
@@ -153,53 +143,52 @@ pub const lua_guideline =
     "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent` from a `lua` script " ++
     "(use `background = true` and `timeout = 0` for long runs). Inside `lua`, `agent` blocks by default " ++
     "and returns `details.number`. `jig.tools.message{ to = details.number, text = ... }` then runs the " ++
-    "child agent again, without waking the parent conversation.";
+    "child agent again, and a job tracks it.";
 
 pub const message_tool_name = "message";
 
 const message_description =
-    \\Send a message to other agents of this tree: one agent by number, several
-    \\numbers, your parent, your child agents, or all other agents. The root
-    \\agent is 0. A message to an agent that runs waits for the end of its
-    \\current turn. A message to an idle agent starts a run. A message to a
-    \\child agent that finished its work runs it again. The call returns at
-    \\once. Omit `to` to list the agents that run, with their numbers.
+    \\Send a message to other agents of this tree by number. The root agent is
+    \\0. A message to an agent that runs waits for the end of its current
+    \\turn. A message to a quiescent agent starts a run. A message to an agent
+    \\below you makes you the owner of that work: you get a job that ends with
+    \\the agent's last reply when it becomes quiescent. A message to any other
+    \\agent returns at once. Omit `to` to list the agents, with their numbers.
 ;
 
 const message_guidelines: []const []const u8 = &.{
-    "Set `reply` when you need an answer. The last text of the run that takes the message comes back to you as " ++
-        "an event, and you wait for it as you wait for a job. End your reply to wait.",
+    "To answer a message, send a message to its sender.",
     "A message from another agent comes as a prompt inside a `<message from=\"N\">` tag, where N is the " ++
         "sender's number.",
 };
 
 const MessageSchema = struct {
     to: ?schema.String(.{
-        .description = "An agent number such as \"2\", numbers separated by commas such as \"1,3\", or " ++
-            "\"parent\", \"children\" or \"all\". Omit it to list the agents.",
+        .description = "An agent number such as \"2\", or numbers separated by commas such as \"1,3\". " ++
+            "Omit it to list the agents.",
     }) = null,
     text: ?schema.String(.{ .description = "The message. Required with `to`.", .min_length = 1 }) = null,
-    reply: ?schema.Boolean(.{
-        .description = "Whether the last text of the run that takes the message comes back to you.",
+    interrupt: ?schema.Boolean(.{
+        .description = "Whether to end the current turn of each recipient that runs, so that it reads the " ++
+            "message at once.",
     }) = null,
 };
 
 const MessageArgs = struct {
     to: ?std.json.Value = null,
     text: ?[]const u8 = null,
-    reply: bool = false,
+    interrupt: bool = false,
 };
 
 const invalid_recipients =
-    "invalid arguments for message: `to` must be an agent number, numbers separated by commas, " ++
-    "\"parent\", \"children\" or \"all\"";
+    "invalid arguments for message: `to` must be an agent number or numbers separated by commas";
 
-/// The recipients that `to` names, or null when it names none that exist.
-fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?Recipients {
+/// The agent numbers that `to` names, or null when it is not a list of numbers.
+fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?[]const u32 {
     switch (to) {
         .integer => |number| {
             const one = std.math.cast(u32, number) orelse return null;
-            return .{ .numbers = try arena.dupe(u32, &.{one}) };
+            return try arena.dupe(u32, &.{one});
         },
         .array => |items| {
             if (items.items.len == 0) return null;
@@ -208,12 +197,9 @@ fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?Recipients 
                 if (item != .integer) return null;
                 number.* = std.math.cast(u32, item.integer) orelse return null;
             }
-            return .{ .numbers = numbers };
+            return numbers;
         },
         .string => |text| {
-            inline for (.{ "parent", "children", "all" }) |word| {
-                if (std.mem.eql(u8, text, word)) return @unionInit(Recipients, word, {});
-            }
             var numbers: std.ArrayList(u32) = .empty;
             var parts = std.mem.splitScalar(u8, text, ',');
             while (parts.next()) |part| {
@@ -221,7 +207,7 @@ fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?Recipients 
                 const number = std.fmt.parseInt(u32, trimmed, 10) catch return null;
                 try numbers.append(arena, number);
             }
-            return .{ .numbers = numbers.items };
+            return numbers.items;
         },
         else => return null,
     }
@@ -238,7 +224,7 @@ fn executeMessage(
         return tools.plainResult(arena, "invalid arguments for message: it needs `to` and `text`", true);
     const spawner = self.spawner orelse return tools.plainResult(arena, "messages cannot be sent here", true);
     const given = args.to orelse {
-        if (args.text != null or args.reply) {
+        if (args.text != null or args.interrupt) {
             return tools.plainResult(arena, "invalid arguments for message: `to` is required when sending", true);
         }
         const list = spawner.list orelse return tools.plainResult(arena, "agents cannot be listed here", true);
@@ -249,7 +235,7 @@ fn executeMessage(
     const text = args.text orelse "";
     if (text.len == 0) return tools.plainResult(arena, "invalid arguments for message: it needs `text`", true);
     const send = spawner.send orelse return tools.plainResult(arena, "messages cannot be sent here", true);
-    return send(spawner.ctx, ctx, arena, to, text, args.reply);
+    return send(spawner.ctx, ctx, arena, to, text, args.interrupt);
 }
 
 fn renderMessage(
@@ -380,30 +366,27 @@ test "agent render emits a markdown body for the task" {
     try testing.expectEqualStrings("**check** `x`", spawn.body[0].bundle.markdown().?);
 }
 
-/// The recipients, text and reply flag of the last message, and whether the
-/// last call listed the agents.
+/// The recipients, text and interrupt flag of the last message, and whether
+/// the last call listed the agents.
 const Sent = struct {
     arena: Allocator,
-    to: ?Recipients = null,
+    to: ?[]const u32 = null,
     text: []const u8 = "",
-    reply: bool = false,
+    interrupt: bool = false,
     listed: bool = false,
 
     fn send(
         ctx: *anyopaque,
         _: tools.Context,
         _: Allocator,
-        to: Recipients,
+        to: []const u32,
         text: []const u8,
-        reply: bool,
+        interrupt: bool,
     ) tools.Result {
         const self: *Sent = @ptrCast(@alignCast(ctx));
-        self.to = switch (to) {
-            .numbers => |numbers| .{ .numbers = self.arena.dupe(u32, numbers) catch &.{} },
-            else => to,
-        };
+        self.to = self.arena.dupe(u32, to) catch &.{};
         self.text = text;
-        self.reply = reply;
+        self.interrupt = interrupt;
         return .{ .text = "sent" };
     }
 
@@ -421,35 +404,25 @@ fn sendMessage(sent: *Sent, args_json: []const u8) tools.Result {
     return tool.execute(&tool, .{ .io = testing.io, .environ = .empty, .abort = &abort }, sent.arena, args_json);
 }
 
-test "message sends to a number, a list, the parent, the children or all agents" {
+test "message sends to a number or a list of numbers" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var sent: Sent = .{ .arena = arena_state.allocator() };
 
     try testing.expect(!sendMessage(&sent, "{\"to\":\"2\",\"text\":\"hi\"}").is_error);
-    try testing.expectEqualSlices(u32, &.{2}, sent.to.?.numbers);
+    try testing.expectEqualSlices(u32, &.{2}, sent.to.?);
     try testing.expectEqualStrings("hi", sent.text);
-    try testing.expect(!sent.reply);
+    try testing.expect(!sent.interrupt);
 
     try testing.expect(!sendMessage(&sent, "{\"to\":0,\"text\":\"hi\"}").is_error);
-    try testing.expectEqualSlices(u32, &.{0}, sent.to.?.numbers);
+    try testing.expectEqualSlices(u32, &.{0}, sent.to.?);
 
-    try testing.expect(!sendMessage(&sent, "{\"to\":\"1, 3\",\"text\":\"hi\",\"reply\":true}").is_error);
-    try testing.expectEqualSlices(u32, &.{ 1, 3 }, sent.to.?.numbers);
-    try testing.expect(sent.reply);
+    try testing.expect(!sendMessage(&sent, "{\"to\":\"1, 3\",\"text\":\"hi\",\"interrupt\":true}").is_error);
+    try testing.expectEqualSlices(u32, &.{ 1, 3 }, sent.to.?);
+    try testing.expect(sent.interrupt);
 
     try testing.expect(!sendMessage(&sent, "{\"to\":[4,5],\"text\":\"hi\"}").is_error);
-    try testing.expectEqualSlices(u32, &.{ 4, 5 }, sent.to.?.numbers);
-
-    for ([_]struct { []const u8, std.meta.Tag(Recipients) }{
-        .{ "parent", .parent },
-        .{ "children", .children },
-        .{ "all", .all },
-    }) |entry| {
-        const args = try sent.arena.print("{{\"to\":\"{s}\",\"text\":\"hi\"}}", .{entry[0]});
-        try testing.expect(!sendMessage(&sent, args).is_error);
-        try testing.expectEqual(entry[1], std.meta.activeTag(sent.to.?));
-    }
+    try testing.expectEqualSlices(u32, &.{ 4, 5 }, sent.to.?);
 }
 
 test "message lists the agents when it names no recipient" {
@@ -471,13 +444,14 @@ test "message refuses an unknown recipient or a message without text" {
 
     for ([_][]const u8{
         "{\"to\":\"everyone\",\"text\":\"hi\"}",
+        "{\"to\":\"parent\",\"text\":\"hi\"}",
         "{\"to\":\"1,x\",\"text\":\"hi\"}",
         "{\"to\":-1,\"text\":\"hi\"}",
         "{\"to\":[],\"text\":\"hi\"}",
         "{\"to\":\"2\"}",
         "{\"to\":\"2\",\"text\":\"\"}",
         "{\"text\":\"hi\"}",
-        "{\"reply\":true}",
+        "{\"interrupt\":true}",
     }) |args| {
         const result = sendMessage(&sent, args);
         try testing.expect(result.is_error);

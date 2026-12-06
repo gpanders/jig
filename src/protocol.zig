@@ -255,7 +255,8 @@ pub const Agent = struct {
 
 /// A background job managed by the core (a backgrounded tool call or child agent).
 pub const Job = struct {
-    /// `<session id>/<number>`. Matches the agent's id for a child agent job.
+    /// `<session id>/<number>`, where the number is the job's number. Job
+    /// numbers and agent numbers are independent.
     id: []const u8,
     /// Id of the agent that started this job.
     agent: []const u8,

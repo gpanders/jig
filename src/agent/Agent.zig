@@ -20,8 +20,6 @@ queued: u32 = 0,
 events: u32 = 0,
 /// How many times in a row `before_run_end` hooks continued the run.
 continues: u8 = 0,
-/// Child agents that it started and that are not quiescent yet.
-children: u32 = 0,
 /// Whether background jobs started by this agent still run (refreshed by Loop).
 has_jobs: bool = false,
 /// The user interrupted the current run.
@@ -75,8 +73,6 @@ pub const Event = union(enum) {
     },
     /// For the run.
     run: Run.Event,
-    child_started,
-    child_ended,
     /// The loop interrupted the agent (`.stop` to end, `.steer` to redirect).
     interrupt: Run.Interrupt,
     /// The loop set the agent's latch and dropped its queued prompts.
@@ -149,7 +145,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             self.events += 1;
             if (!self.busy()) {
                 if (self.hasInput()) return self.start(out);
-                if (self.state == .idle and self.children == 0 and !self.has_jobs) self.quiesce(out);
+                if (self.state == .idle and !self.has_jobs) self.quiesce(out);
             }
         },
         .hooks_ran => |hooks| switch (hooks) {
@@ -173,14 +169,6 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             },
         },
         .run => |run_event| self.forward(run_event, out),
-        .child_started => self.children += 1,
-        .child_ended => {
-            assert(self.children > 0);
-            self.children -= 1;
-            if (self.state != .idle) return;
-            if (self.hasInput()) return self.start(out);
-            if (self.children == 0 and (self.stopping or !self.has_jobs)) self.quiesce(out);
-        },
         .interrupt => |kind| self.interrupt(kind, out),
         .stop => {
             self.stopping = true;
@@ -313,7 +301,6 @@ fn runEndHooks(self: *Agent, out: *Commands) void {
 
 /// Starts a run for the input that waits, or leaves the agent idle.
 fn settle(self: *Agent, out: *Commands) void {
-    const stopped = self.interrupted or self.stopping;
     if (self.interrupted or self.out_of_memory) {
         if (!self.pausing) {
             if (self.queued > 0) out.appendAssumeCapacity(.return_prompts);
@@ -324,12 +311,11 @@ fn settle(self: *Agent, out: *Commands) void {
     self.interrupted = false;
     if (self.hasInput()) return self.start(out);
     self.state = .idle;
-    if (self.children == 0 and (stopped or !self.has_jobs)) self.quiesce(out);
+    if (self.stopping or !self.has_jobs) self.quiesce(out);
 }
 
 fn quiesce(self: *Agent, out: *Commands) void {
     assert(self.state == .idle);
-    assert(self.children == 0);
     const reply: Reply = if (self.stopping) .none else if (self.out_of_memory) .out_of_memory else .last_reply;
     out.appendAssumeCapacity(.{ .quiesced = reply });
 }
@@ -337,7 +323,7 @@ fn quiesce(self: *Agent, out: *Commands) void {
 fn interrupt(self: *Agent, kind: Run.Interrupt, out: *Commands) void {
     switch (kind) {
         .stop => switch (self.state) {
-            .idle => if (self.children == 0 and self.stopping) self.quiesce(out),
+            .idle => if (self.stopping) self.quiesce(out),
             .running => self.forward(.{ .interrupt = .stop }, out),
             .starting, .before_end, .ending => self.interrupted = true,
         },
@@ -505,11 +491,10 @@ test "a steer interrupt continues the same run without ending hooks or a notice"
 }
 
 test "an event wakes an idle agent, but not one that waits for the user" {
-    var awake: Agent = .{};
+    var awake: Agent = .{ .has_jobs = true };
     try expectSteps(&awake, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ .child_started, &.{} },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &.{} },
@@ -518,11 +503,10 @@ test "an event wakes an idle agent, but not one that waits for the user" {
     });
     try testing.expectEqual(0, awake.events);
 
-    var waiting: Agent = .{};
+    var waiting: Agent = .{ .has_jobs = true };
     try expectSteps(&waiting, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ .child_started, &.{} },
         .{
             .{ .interrupt = .stop },
             &.{
@@ -538,22 +522,6 @@ test "an event wakes an idle agent, but not one that waits for the user" {
         .{ .{ .hooks_ran = .start }, &begun_first },
     });
     try testing.expectEqual(0, waiting.events);
-}
-
-test "an idle agent with child agents becomes quiescent once the last one does" {
-    var silent: Agent = .{};
-    try expectSteps(&silent, &.{
-        .{ .{ .prompted = 1 }, &started },
-        .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ .child_started, &.{} },
-        .{ .child_started, &.{} },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
-        .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
-        .{ .{ .hooks_ran = .end }, &.{} },
-        .{ .child_ended, &.{} },
-        .{ .child_ended, &quiesced },
-    });
-    try testing.expectEqual(.idle, silent.state);
 }
 
 test "out of memory ends the run, and the agent becomes quiescent and says so" {

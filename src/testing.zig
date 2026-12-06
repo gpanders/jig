@@ -97,6 +97,15 @@ pub const Scripted = struct {
         return error.Timeout;
     }
 
+    /// Waits until a request came for step `index`.
+    pub fn waitForStep(self: *Scripted, index: usize) !void {
+        for (0..10_000) |_| {
+            if (self.answered(index) != null) return;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+
     /// The request that step `index` answered.
     pub fn answered(self: *Scripted, index: usize) ?Request {
         self.lock.lockUncancelable(io);

@@ -2253,7 +2253,7 @@ test "open event with a markdown body renders formatted inside a rounded box" {
     const parts = try ui_content.markdownBody(arena, "**bold** answer");
     owned.apply(.{ .event = .{
         .source = try testing.allocator.dupe(u8, "agent"),
-        .text = try testing.allocator.dupe(u8, "agent 6 ended with this reply:\n\n**bold** answer"),
+        .text = try testing.allocator.dupe(u8, "agent 6 finished\n\n**bold** answer"),
         .body = try ui_content.dupeBody(testing.allocator, parts),
     } });
     try testing.expect(owned.items.items[0].event.expandable());
