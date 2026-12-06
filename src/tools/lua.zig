@@ -1641,16 +1641,21 @@ const Runner = struct {
             break :blk lua.string(state, 1).?;
         } else "";
 
-        lua.c.lua_createtable(state, 0, 0);
-        lua.markArray(state, -1);
+        _ = self.scratch.reset(.retain_capacity);
+        lua.createArray(state, 0);
         var out_idx: lua.c.lua_Integer = 0;
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (self.offered_tools) |tool| {
             if (prefix.len > 0 and !std.mem.startsWith(u8, tool.name, prefix)) continue;
             out_idx += 1;
+            const param_info = rootParamType(self.scratch.allocator(), tool.parameters_json) catch ParamInfo{
+                .type_text = "table",
+                .optional = true,
+            };
             lua.push(state, .{
                 .name = tool.name,
                 .description = summaryParagraph(tool.description, &summary_buf) orelse "",
+                .signature = param_info.type_text,
             });
             lua.c.lua_rawseti(state, -2, out_idx);
         }
@@ -1904,10 +1909,20 @@ fn executeNestedCall(
         .depth = available.depth +| 1,
     };
 
-    const result = if (found == null and registered != null)
+    var result = if (found == null and registered != null)
         tools.plainResult(arena, "not run: this agent cannot use the tool", true)
     else
         available.registry.call(child_ctx, arena, name, args_json);
+
+    if (result.is_error and isValidationError(result.text)) {
+        if (registered) |tool| {
+            if (rootParamType(arena, tool.parameters_json)) |param_info| {
+                if (param_info.type_text.len > 0 and !std.mem.eql(u8, param_info.type_text, "table")) {
+                    result.text = try arena.print("{s}\nexpected args: {s}", .{ result.text, param_info.type_text });
+                }
+            } else |_| {} // ziglint-ignore: Z026
+        }
+    }
 
     const elapsed_ns = started.untilNow(ctx.io, .awake).nanoseconds;
     const elapsed_ms: u64 = @intCast(@divTrunc(@max(elapsed_ns, 0), std.time.ns_per_ms));
@@ -2466,14 +2481,71 @@ fn failProtected(vm: *lua.Vm, runner: *Runner, thread: lua.State) Allocator.Erro
     return failScript(vm, runner, thread, msg);
 }
 
+fn isValidationError(text: []const u8) bool {
+    return std.mem.find(u8, text, "Input validation error") != null or
+        std.mem.find(u8, text, "Invalid arguments") != null or
+        std.mem.find(u8, text, "invalid arguments") != null or
+        std.mem.find(u8, text, "MCP error -32602") != null;
+}
+
+fn suggestUnknownTool(
+    arena: Allocator,
+    offered: []const *const tools.Tool,
+    message: []const u8,
+) Allocator.Error![]const u8 {
+    const marker = "attempt to call a nil value (field '";
+    const start_idx = std.mem.find(u8, message, marker) orelse return message;
+    const rest = message[start_idx + marker.len ..];
+    const end_idx = std.mem.findScalar(u8, rest, '\'') orelse return message;
+    const missing = rest[0..end_idx];
+    if (missing.len == 0 or offered.len == 0) return message;
+
+    const ns_prefix: []const u8 = if (std.mem.find(u8, missing, "__")) |sep| missing[0 .. sep + 2] else "";
+    var token_buf: [max_search_tokens][]const u8 = undefined;
+    const tokens = tokenizeQuery(missing, &token_buf);
+    if (tokens.len == 0) return message;
+
+    const max_suggestions = 5;
+    const Hit = struct { tool: *const tools.Tool, score: u32 };
+    var hits: [max_suggestions]Hit = undefined;
+    var hit_len: usize = 0;
+    for (offered) |tool| {
+        if (ns_prefix.len > 0 and !std.mem.startsWith(u8, tool.name, ns_prefix)) continue;
+        const score = scoreTool(tool, missing, tokens);
+        if (score == 0) continue;
+        var pos: usize = hit_len;
+        while (pos > 0) : (pos -= 1) {
+            const prev = hits[pos - 1];
+            const better = score > prev.score or
+                (score == prev.score and std.mem.order(u8, tool.name, prev.tool.name) == .lt);
+            if (!better) break;
+            if (pos < max_suggestions) hits[pos] = prev;
+        }
+        if (pos < max_suggestions) {
+            hits[pos] = .{ .tool = tool, .score = score };
+            if (hit_len < max_suggestions) hit_len += 1;
+        }
+    }
+    if (hit_len == 0) return message;
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "{s}\nhint: unknown tool '{s}'; similar: ", .{ message, missing });
+    for (hits[0..hit_len], 0..) |hit, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, hit.tool.name);
+    }
+    return out.items;
+}
+
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
+    const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, message);
     if (runner.ctx.background and runner.ctx.output != null) {
-        const err_only = try formatError(vm, runner.arena, "", message, thread);
+        const err_only = try formatError(vm, runner.arena, "", detailed, thread);
         if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
         runner.emitStream(err_only);
         return .{ .text = "", .is_error = true, .nested = runner.nested.items };
     }
-    const text = try formatError(vm, runner.arena, try runner.errorPrefix(), message, thread);
+    const text = try formatError(vm, runner.arena, try runner.errorPrefix(), detailed, thread);
     return .{ .text = text, .is_error = true, .nested = runner.nested.items };
 }
 
@@ -3683,6 +3755,12 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\assert(not pcall(jig.catalog.describe, nil))
         \\assert(not pcall(jig.catalog.list, 42))
         \\
+        \\-- jig.catalog.list includes compact parameter signatures alongside name and description.
+        \\local listed = jig.catalog.list("tracker__")
+        \\assert(#listed == 2)
+        \\assert(listed[1].name == "tracker__get_ticket" and listed[1].signature:find("id: string") ~= nil)
+        \\assert(listed[2].name == "tracker__update_ticket" and listed[2].signature == "{ id: string }")
+        \\
         \\-- Discovered tool can be called directly in the same script.
         \\local text, err = jig.tools[hits[1].name]({ id = "T-42" })
         \\assert(err == nil)
@@ -3692,6 +3770,57 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
     const res = registry.call(ctx, arena, "lua", args);
     try testing.expect(!res.is_error);
     try testing.expectEqualStrings("{\"id\":\"T-42\"}", res.text);
+
+    const bad_call = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .script = "assert(jig.tools.tracker__get_issue == nil)\njig.tools.tracker__get_issue({ id = 'T-1' })" },
+        .{},
+    );
+    const bad_res = registry.call(ctx, arena, "lua", bad_call);
+    try testing.expect(bad_res.is_error);
+    try testing.expect(std.mem.find(u8, bad_res.text, "hint: unknown tool 'tracker__get_issue'; similar:") != null);
+    try testing.expect(std.mem.find(u8, bad_res.text, "tracker__get_ticket") != null);
+}
+
+test "nested tool validation errors include expected parameter signature" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const Handlers = struct {
+        fn badArgs(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(a, "Input validation error: Invalid arguments for tool record: ref missing", true);
+        }
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "notes__get_record",
+        .description = "Fetch a record.",
+        .parameters_json =
+        \\{"type":"object","properties":{"topic":{"type":"string"},"ref":{"type":"string"}},"required":["topic","ref"]}
+        ,
+        .visibility = .lua,
+        .execute = Handlers.badArgs,
+    });
+    const registry = builder.registry();
+
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    const script =
+        \\local text, err = jig.tools.notes__get_record({ id = "R-1" })
+        \\assert(text == nil and err ~= nil)
+        \\assert(err:find("Input validation error", 1, true) ~= nil)
+        \\assert(err:find("expected args:", 1, true) ~= nil)
+        \\assert(err:find("topic: string", 1, true) ~= nil)
+        \\assert(err:find("ref: string", 1, true) ~= nil)
+        \\return "ok"
+    ;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const res = registry.call(ctx, arena, "lua", args);
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("ok", res.text);
 }
 
 test "lua renderCall emits a lua code part with the script lines" {
