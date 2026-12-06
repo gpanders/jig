@@ -1,5 +1,6 @@
-//! The `agent` tool: it starts an agent in the background that does one task
-//! with a fresh context. Its last reply comes back as an event.
+//! The `agent` tools: `agent__start` starts an agent in the background that
+//! does one task with a fresh context, `agent__message` sends messages
+//! between agents, and `agent__interrupt` ends the run of an agent.
 
 const std = @import("std");
 const tools = @import("../tools.zig");
@@ -11,7 +12,18 @@ const Allocator = std.mem.Allocator;
 const Definition = agents.Definition;
 const default = agents.default;
 
-pub const tool_name = "agent";
+pub const tool_name = "agent__start";
+
+const namespace_description =
+    \\Agents form a tree. Each agent has a number. The root is 0. An agent is
+    \\running (it has a run), idle (no run, but jobs) or quiescent (no run, no
+    \\jobs, no unread messages). A message from another agent comes as a
+    \\prompt in `<message from="N">` tags. To answer it, send a message to
+    \\agent N. A message to an agent below you makes you the owner of that
+    \\work: you get a job that ends with the agent's last reply when it
+    \\becomes quiescent. A message to any other agent returns at once. Block
+    \\on a job with `job__wait`. Stop work you own with `job__stop`.
+;
 
 /// The text before each task that the `agent` tool gives.
 pub const preamble =
@@ -44,6 +56,10 @@ pub const Spawner = struct {
         text: []const u8,
         interrupt: bool,
     ) tools.Result = null,
+    /// Ends the run of the agent numbered `number` and returns the prompts
+    /// in its queue.
+    interrupt: ?*const fn (ctx: *anyopaque, tool_ctx: tools.Context, arena: Allocator, number: u32) tools.Result =
+        null,
     /// Lists the agents that run in the caller's tree.
     list: ?*const fn (ctx: *anyopaque, tool_ctx: tools.Context, arena: Allocator) tools.Result = null,
 };
@@ -88,11 +104,12 @@ pub const Agents = struct {
         return out;
     }
 
-    /// The `agent` tool, which starts the agents of `self`.
+    /// The `agent__start` tool, which starts the agents of `self`.
     pub fn tool(self: *Agents) tools.Tool {
         return .{
             .name = tool_name,
             .description = description,
+            .namespace_description = namespace_description,
             .parameters_json = schema.schemaJson(Args),
             .prompt = guidelines,
             .prompt_for = promptFor,
@@ -104,11 +121,13 @@ pub const Agents = struct {
         };
     }
 
-    /// The `message` tool, which sends messages between the agents of a tree.
+    /// The `agent__message` tool, which sends messages between the agents of
+    /// a tree.
     pub fn messageTool(self: *Agents) tools.Tool {
         return .{
             .name = message_tool_name,
             .description = message_description,
+            .namespace_description = namespace_description,
             .parameters_json = schema.schemaJson(MessageSchema),
             .prompt = message_guidelines,
             .concurrent = true,
@@ -118,7 +137,49 @@ pub const Agents = struct {
             .render_call = renderMessage,
         };
     }
+
+    /// The `agent__interrupt` tool, which ends the run of an agent.
+    pub fn interruptTool(self: *Agents) tools.Tool {
+        return .{
+            .name = interrupt_tool_name,
+            .description = interrupt_description,
+            .namespace_description = namespace_description,
+            .parameters_json = schema.schemaJson(InterruptArgs),
+            .concurrent = true,
+            .background = .never,
+            .ctx = self,
+            .execute = executeInterrupt,
+        };
+    }
 };
+
+pub const interrupt_tool_name = "agent__interrupt";
+
+const interrupt_description =
+    \\End the current run of an agent: yourself or an agent below you. Its
+    \\jobs and the agents it started keep running. The result holds the
+    \\prompts that were in its queue, which it will not see.
+;
+
+const InterruptArgs = struct {
+    agent: schema.Integer(.{ .description = "The number of the agent.", .min = 0 }),
+};
+
+fn executeInterrupt(
+    self_tool: *const tools.Tool,
+    ctx: tools.Context,
+    arena: Allocator,
+    args_json: []const u8,
+) tools.Result {
+    const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
+    const Parsed = struct { agent: u32 };
+    const args = std.json.parseFromSliceLeaky(Parsed, arena, args_json, .{ .ignore_unknown_fields = true }) catch
+        return tools.plainResult(arena, "invalid arguments for agent__interrupt: it needs `agent`", true);
+    const spawner = self.spawner orelse return tools.plainResult(arena, "agents cannot be interrupted here", true);
+    const interrupt = spawner.interrupt orelse
+        return tools.plainResult(arena, "agents cannot be interrupted here", true);
+    return interrupt(spawner.ctx, ctx, arena, args.agent);
+}
 const description =
     \\Start a child agent as a background job that does one task with a fresh
     \\context. It sees none of this conversation, only the prompt. The call
@@ -129,23 +190,23 @@ const description =
 
 const guidelines: []const []const u8 = &.{
     "Hand a task to a child agent when it needs many reads or searches whose output you do not need to keep, " ++
-        "or when parts of the work do not depend on each other. Call agent several times in one reply to run " ++
+        "or when parts of the work do not depend on each other. Call agent__start several times in one reply to run " ++
         "them at the same time.",
     "Say in the prompt all that the child agent needs: the goal, the files and what to return.",
     "Do other work while child agents run, or end your reply to wait. Each reply comes as an event that names the " ++
-        "child agent by number (e.g. agent 1). Use the `message` tool with that number to send it more work " ++
-        "after it ends. Use the job number returned by the agent call with the `job__*` tools. Do not do the work " ++
+        "child agent by number (e.g. agent 1). Use `agent__message` with that number to send it more work " ++
+        "after it ends. Use the job number returned by agent__start with the `job__*` tools. Do not do the work " ++
         "of a child agent that still runs.",
     "The section Agents lists the agents you can start.",
 };
 
 pub const lua_guideline =
-    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent` from a `lua` script " ++
-    "(use `background = true` and `timeout = 0` for long runs). Inside `lua`, `agent` blocks by default " ++
-    "and returns `details.number`. `jig.tools.message{ to = details.number, text = ... }` then runs the " ++
+    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__start` from a `lua` script " ++
+    "(use `background = true` and `timeout = 0` for long runs). Inside `lua`, `agent__start` blocks by default " ++
+    "and returns `details.number`. `jig.tools.agent__message{ to = details.number, text = ... }` then runs the " ++
     "child agent again, and a job tracks it.";
 
-pub const message_tool_name = "message";
+pub const message_tool_name = "agent__message";
 
 const message_description =
     \\Send a message to other agents of this tree by number. The root agent is

@@ -212,7 +212,7 @@ test "an event after the agent script gets the closing answer" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "agent" } },
-        .{ .event = .{ .source = "agent", .text = "the child agent ended" } },
+        .{ .event = .{ .source = "agent__start", .text = "the child agent ended" } },
     };
     var fake: Fake = .{ .io = testing.io };
     var recorder: Recorder = .{ .gpa = testing.allocator };

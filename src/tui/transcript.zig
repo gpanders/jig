@@ -1093,8 +1093,8 @@ test "consecutive replies separated only by reply_start stay distinct and flush 
     transcript.apply(.{ .reply_start = .{ .time = 10 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "first reply.") });
     transcript.apply(.{ .event = .{
-        .source = try gpa.dupe(u8, "agent"),
-        .text = try gpa.dupe(u8, "agent 4 ended"),
+        .source = try gpa.dupe(u8, "agent/start"),
+        .text = try gpa.dupe(u8, "agent 4 finished"),
         .body = &.{},
     } });
     transcript.apply(.{ .reply_start = .{ .time = 20 } });
@@ -1107,7 +1107,7 @@ test "consecutive replies separated only by reply_start stay distinct and flush 
     try testing.expectEqual(@as(usize, 4), items.len);
     try testing.expectEqualStrings("first reply.", items[0].assistant.text.items);
     try testing.expectEqual(10, items[0].assistant.time);
-    try testing.expectEqualStrings("agent 4 ended", items[1].event.text);
+    try testing.expectEqualStrings("agent 4 finished", items[1].event.text);
     try testing.expectEqualStrings("second reply.", items[2].assistant.text.items);
     try testing.expectEqual(20, items[2].assistant.time);
     try testing.expectEqualStrings("third reply.", items[3].assistant.text.items);

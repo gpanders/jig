@@ -9562,16 +9562,16 @@ test "Lua wrapper replacing agent runs transparently through job handoff" {
     try t.builder.register(kinds.tool());
 
     try t.loadClean(
-        \\local orig = jig.tools.agent
+        \\local orig = jig.tools.agent__start
         \\jig.tool {
-        \\  name = "agent",
+        \\  name = "agent__start",
         \\  description = orig.description,
         \\  prompt = orig.prompt,
         \\  parameters = orig.parameters,
         \\  background = orig.background,
         \\  execute = function(ctx, args)
         \\    assert(ctx.background == true, "wrapped agent must see ctx.background")
-        \\    return ctx.tools.agent.execute(args)
+        \\    return ctx.tools.agent__start.execute(args)
         \\  end,
         \\}
     );
@@ -9586,9 +9586,9 @@ test "Lua wrapper replacing agent runs transparently through job handoff" {
     ctx.tools = .{ .registry = &made };
     ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
 
-    const started = made.call(ctx, t.dir.arena(), "agent", "{\"description\":\"check\",\"prompt\":\"go\"}");
+    const started = made.call(ctx, t.dir.arena(), "agent__start", "{\"description\":\"check\",\"prompt\":\"go\"}");
     try testing.expect(!started.is_error);
-    try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (agent) in the background;"));
+    try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (agent__start) in the background;"));
 
     const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
@@ -9700,7 +9700,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
         \\}
         \\-- Extend built-in agent in place without touching prompt: inherits prompt_for, concurrent, background.
         \\jig.tool {
-        \\  extends = "agent",
+        \\  extends = "agent__start",
         \\  description = "Custom agent.",
         \\}
         \\-- Extend a Lua tool that has a dynamic prompt(ctx): omitting prompt inherits it; setting prompt overrides it.
@@ -9763,13 +9763,13 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
     try testing.expectEqualStrings("DERIVED:1│ hello\n", derived_res.text);
 
     // Extended agent inherited concurrent, background = .always, and prompt_for.
-    const ext_agent = made.find("agent").?;
+    const ext_agent = made.find("agent__start").?;
     try testing.expectEqualStrings("Custom agent.", ext_agent.description);
     try testing.expect(ext_agent.concurrent);
     try testing.expectEqual(tools.Tool.Background.always, ext_agent.background);
     try testing.expect(ext_agent.prompt_for != null);
     var offered: tools.Set = .empty;
-    try offered.put(arena, "agent", try ext_agent.definition(arena));
+    try offered.put(arena, "agent__start", try ext_agent.definition(arena));
     try offered.put(arena, "lua", .{ .description = "Lua", .parameters_json = "{}", .visibility = .direct });
     const agent_lines = try ext_agent.prompt_for.?(ext_agent, arena, ext_agent.prompt, offered);
     try testing.expectEqualStrings(tools.agent.lua_guideline, agent_lines[agent_lines.len - 1]);
@@ -11825,7 +11825,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
         .{ .id = 6, .body = .{ .user = .{ .text = "second" } } },
         .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_bash } } },
         .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
-        .{ .id = 9, .body = .{ .event = .{ .source = "agent", .text = "done" } } },
+        .{ .id = 9, .body = .{ .event = .{ .source = "agent__start", .text = "done" } } },
     };
     var source: Source = .{ .entries = &entries };
     t.host.core = .{ .ctx = &source, .read_history = Source.read };
@@ -11843,7 +11843,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
         \\  assert(#all[3].images == 1 and img.media_type == "image/png" and img.bytes == 1234 and img.data == nil)
         \\  assert(all[4].kind == "summary" and all[4].text == "earlier summary")
         \\  assert(all[7].images == nil)
-        \\  assert(all[8].kind == "event" and all[8].source == "agent" and all[8].text == "done")
+        \\  assert(all[8].kind == "event" and all[8].source == "agent__start" and all[8].text == "done")
         \\
         \\  -- Kind filter and positions count after filter (positive and negative).
         \\  local u, un = ctx.history({ kind = "user", from = -1 })
@@ -11931,7 +11931,9 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
 
     var script: helpers.Scripted = .init(&.{
         .{
-            .calls = &.{helpers.toolCall("call-sub", "agent", "{\"description\":\"help\",\"prompt\":\"sub task\"}")},
+            .calls = &.{
+                helpers.toolCall("call-sub", "agent__start", "{\"description\":\"help\",\"prompt\":\"sub task\"}"),
+            },
             .finish = .tool_calls,
             .prompt = "first prompt",
         },
@@ -12371,7 +12373,9 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         const made = t.builder.registry();
         var script: helpers.Scripted = .init(&.{
             .{
-                .calls = &.{helpers.toolCall("a1", "agent", "{\"description\":\"sub\",\"prompt\":\"sub work\"}")},
+                .calls = &.{
+                    helpers.toolCall("a1", "agent__start", "{\"description\":\"sub\",\"prompt\":\"sub work\"}"),
+                },
                 .finish = .tool_calls,
                 .prompt = "root prompt",
             },

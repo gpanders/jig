@@ -1112,6 +1112,7 @@ pub fn main(init: std.process.Init) !void {
     var agent_kinds: tools.agent.Agents = .{};
     try builder.register(agent_kinds.tool());
     try builder.register(agent_kinds.messageTool());
+    try builder.register(agent_kinds.interruptTool());
     var host: ?*extension.Host = null;
     defer if (host) |lua_host| lua_host.destroy();
     if (init_source) |source| {

@@ -34,7 +34,7 @@ jig = {}
 ---@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects this context's agent. Returns false when the context has no agent, if the core loop is not running, or on allocation failure.
----@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent, like the `message` tool. Returns the result text, or nil and an error string.
+---@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent, like the `agent__message` tool. Returns the result text, or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
 ---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core, tool, and extension actions available to this agent: `interrupt` while a run is active or a child agent waits on jobs or replies, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.
@@ -404,7 +404,7 @@ jig.resources.skills = {}
 ---@field description? string When to use the agent. An agent other than `default` needs one, here or in its file.
 
 ---@class jig.Agents: { [string]: jig.Agent }
----@field default jig.DefaultAgent The root agent and the `agent` tool's default.
+---@field default jig.DefaultAgent The root agent and the `agent__start` tool's default.
 
 ---Agents by name. A field here overrides that field in the agent's Markdown
 ---file or in the built-in agent. A name with no file adds an agent. An
@@ -415,7 +415,7 @@ jig.resources.skills = {}
 jig.agents = { default = {} }
 
 ---@class jig.Limits
----@field depth? integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns child agents off; `nil` removes the limit.
+---@field depth? integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent__start` tool. `0` turns off all `agent__*` tools; `nil` removes the limit.
 
 ---Limits for the whole agent tree.
 ---@type jig.Limits
