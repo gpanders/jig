@@ -43,7 +43,7 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - When the core restarts, each browser tab reconnects and attaches to the new core.
 - Reload from Settings or the command palette restarts the active core and reloads `jig web`, then refreshes the page.
 
-The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent`, `message TO TEXT` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a child agent that runs `slow`. The `message` script sends `TEXT` to the agents in `TO`, for example `message 1 check again`.
+The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent`, `message TO TEXT`, `wait JOB` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a child agent that runs `slow`. The `message` script sends `TEXT` to the agents in `TO`, for example `message 1 check again`. The `wait` script waits on job `JOB` with `job__wait`.
 
 ## Changing the web UI
 
