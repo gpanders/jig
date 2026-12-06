@@ -9089,10 +9089,16 @@ test "jig.lua reads lua tool limit defaults and overrides" {
         \\assert(jig.lua.output_bytes == 50 * 1024)
         \\assert(jig.lua.output_lines == 2000)
         \\assert(jig.lua.calls == 200)
+        \\assert(jig.lua.model_calls == 50)
+        \\assert(jig.lua.store_bytes == 8 * 1024 * 1024)
         \\jig.lua.calls = 50
+        \\jig.lua.model_calls = 10
+        \\jig.lua.store_bytes = 1024 * 1024
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
     try testing.expectEqual(@as(u32, 50), read.lua.calls);
+    try testing.expectEqual(@as(u32, 10), read.lua.model_calls);
+    try testing.expectEqual(@as(usize, 1024 * 1024), read.lua.store_bytes);
     try testing.expectEqual(tools.lua.default_memory_limit, read.lua.memory);
 }
 

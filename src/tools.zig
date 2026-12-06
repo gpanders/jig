@@ -99,6 +99,8 @@ pub const Context = struct {
     nested: ?Nested = null,
     /// Resource limits for the `lua` tool.
     lua: lua.Limits = .{},
+    /// Core capabilities exposed to the sandboxed `lua` tool.
+    lua_runtime: ?lua.Runtime = null,
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
 
@@ -199,7 +201,7 @@ pub const Context = struct {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
                 .detail, .notify, .activity, .actions, .cd, .seen, .nested, .output, .progress, .job => null,
-                .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .tools => @field(self, name),
+                .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .lua_runtime, .tools => @field(self, name),
                 .background => true,
                 .background_mode => .tool_default,
                 .call_id => try arena.dupe(u8, self.call_id),

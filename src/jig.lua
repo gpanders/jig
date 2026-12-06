@@ -437,13 +437,22 @@ jig.limits = { depth = 2, agents = 64, jobs = 64 }
 
 ---@class jig.LuaLimits
 ---@field memory integer Memory cap in bytes for one `lua` VM. Defaults to `67108864` (64 MiB).
----@field output_bytes integer Maximum output bytes captured from `print`, `io.write`, and return values. Defaults to `51200`.
----@field output_lines integer Maximum output lines captured from `print`, `io.write`, and return values. Defaults to `2000`.
+---@field output_bytes integer Maximum output bytes captured from `print` and return values. Defaults to `51200`.
+---@field output_lines integer Maximum output lines captured from `print` and return values. Defaults to `2000`.
 ---@field calls integer Maximum nested tool calls per `lua` script. Defaults to `200`.
+---@field model_calls integer Maximum `jig.models.*` calls per `lua` script. Defaults to `50`.
+---@field store_bytes integer Maximum total bytes kept in the session `jig.store`. Defaults to `8388608` (8 MiB).
 
 ---Resource limits for the built-in `lua` tool.
 ---@type jig.LuaLimits
-jig.lua = { memory = 67108864, output_bytes = 51200, output_lines = 2000, calls = 200 }
+jig.lua = {
+  memory = 67108864,
+  output_bytes = 51200,
+  output_lines = 2000,
+  calls = 200,
+  model_calls = 50,
+  store_bytes = 8388608,
+}
 
 ---@class jig.Compaction
 ---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.

@@ -2221,6 +2221,11 @@ pub const Core = struct {
         context_window: u32,
     };
 
+    /// Capabilities that `Core` exposes to the sandboxed `lua` tool.
+    pub fn luaRuntime(self: *Core) tools.lua.Runtime {
+        return .{ .ctx = self };
+    }
+
     /// Starts the child agents that `agent__spawn` asks for and delivers
     /// the messages that `agent__message` sends.
     pub fn spawner(self: *Core) tools.agent.Spawner {

@@ -14,19 +14,34 @@ pub const default_memory_limit: usize = 64 * 1024 * 1024;
 pub const default_hook_instructions: c_int = 1_000;
 pub const default_timeout: f64 = 300;
 pub const default_max_calls: u32 = 200;
+pub const default_max_model_calls: u32 = 50;
+pub const default_store_bytes: usize = 8 * 1024 * 1024;
 const max_nesting: u8 = 4;
 const max_concurrent_calls: usize = 16;
+const max_pattern_bytes: usize = 1024;
+const max_pattern_repeats: usize = 16;
+const max_pattern_optionals: usize = 8;
+const max_pattern_wildcards: usize = 4;
+
+/// Core capabilities exposed to the sandboxed `lua` tool without coupling it to `Core`.
+pub const Runtime = struct {
+    ctx: *anyopaque,
+};
 
 /// Resource limits for one `lua` script execution.
 pub const Limits = struct {
     /// Memory cap for the throwaway Lua VM, in bytes.
     memory: usize = default_memory_limit,
-    /// Maximum output bytes captured from `print`, `io.write`, and return values.
+    /// Maximum output bytes captured from `print` and return values.
     output_bytes: usize = tools.max_output_bytes,
-    /// Maximum output lines captured from `print`, `io.write`, and return values.
+    /// Maximum output lines captured from `print` and return values.
     output_lines: usize = tools.max_output_lines,
     /// Maximum nested tool calls allowed per script.
     calls: u32 = default_max_calls,
+    /// Maximum `jig.models.*` calls allowed per script.
+    model_calls: u32 = default_max_model_calls,
+    /// Maximum total bytes kept in the session `jig.store`.
+    store_bytes: usize = default_store_bytes,
 };
 
 fn timeoutMs(seconds: f64) ?i64 {
@@ -46,7 +61,7 @@ pub const definition = .{
         "Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
             "extra turns or context bloat.",
         "Keep intermediate tool output in Lua variables, stay within the 200-call budget, and print concise " ++
-            "progress or a final summary (`print` and `io.write` stream live while running).",
+            "progress or a final summary (`print` streams live while running).",
     },
     .visibility = .direct,
     .Args = Args,
@@ -99,10 +114,10 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
 
     try out.print(
         arena,
-        "Run a Lua 5.5 script in a fresh sandboxed VM. `print` and `io.write` stream live. Only printed output " ++
+        "Run a Lua 5.5 script in a fresh sandboxed VM. `print` streams live. Only printed output " ++
             "and non-nil return values are returned.\n" ++
-            "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, `io.write`, text-only `load`, " ++
-            "`jig`. No `os`, file `io`, `require`, or `debug`.\n" ++
+            "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, text-only `load`, " ++
+            "`jig`. No `io`, `os`, `require`, or `debug`.\n" ++
             "Call tools with `local text, err, details = jig.tools.<name>(args)` (blocks by default, " ++
             "`background = true` detaches).\n" ++
             "Concurrent branches: `local results, errors = jig.parallel(f1, f2, ...)` (non-lockstep, " ++
@@ -455,54 +470,63 @@ const ToolPool = struct {
         self.* = undefined;
     }
 
-    fn step(self: *ToolPool, submitted: []const PoolSubmit) Allocator.Error![]const PoolReply {
-        const arena = self.runner.arena;
+    fn step(self: *ToolPool, reply_arena: Allocator, submitted: []const PoolSubmit) Allocator.Error![]const PoolReply {
+        const queue_arena = self.runner.arena;
         if (self.queued_head == self.queued.items.len) {
             self.queued.clearRetainingCapacity();
             self.queued_head = 0;
         }
-        try self.queued.appendSlice(arena, submitted);
+        for (submitted) |item| {
+            try self.queued.append(queue_arena, .{
+                .token = item.token,
+                .name = try queue_arena.dupe(u8, item.name),
+                .args_json = try queue_arena.dupe(u8, item.args_json),
+            });
+        }
 
         var replies: std.ArrayList(PoolReply) = .empty;
-        try self.dispatchQueued(&replies);
+        try self.dispatchQueued(reply_arena, &replies);
         if (replies.items.len > 0 or self.active == 0) {
-            if (self.active > 0) try self.drainDone(&replies, 0);
-            try self.dispatchQueued(&replies);
+            if (self.active > 0) try self.drainDone(reply_arena, &replies, 0);
+            try self.dispatchQueued(reply_arena, &replies);
             return replies.items;
         }
-        try self.drainDone(&replies, 1);
-        try self.dispatchQueued(&replies);
+        try self.drainDone(reply_arena, &replies, 1);
+        try self.dispatchQueued(reply_arena, &replies);
         return replies.items;
     }
 
-    fn dispatchQueued(self: *ToolPool, replies: *std.ArrayList(PoolReply)) Allocator.Error!void {
-        const arena = self.runner.arena;
+    fn dispatchQueued(
+        self: *ToolPool,
+        reply_arena: Allocator,
+        replies: *std.ArrayList(PoolReply),
+    ) Allocator.Error!void {
         while (self.queued_head < self.queued.items.len) {
             const item = self.queued.items[self.queued_head];
             if (self.runner.ctx.abort.isSet()) {
                 self.queued_head += 1;
-                try replies.append(arena, .{
+                try replies.append(reply_arena, .{
                     .token = item.token,
-                    .result = tools.plainResult(arena, "interrupted", true),
+                    .result = tools.plainResult(reply_arena, "interrupted", true),
                 });
                 continue;
             }
             if (self.runner.calls_made >= self.runner.limits.calls) {
                 self.queued_head += 1;
-                const msg = try arena.print(
+                const msg = try reply_arena.print(
                     "tool call limit reached ({d} calls per script)",
                     .{self.runner.limits.calls},
                 );
-                try replies.append(arena, .{
+                try replies.append(reply_arena, .{
                     .token = item.token,
-                    .result = tools.plainResult(arena, msg, true),
+                    .result = tools.plainResult(reply_arena, msg, true),
                 });
                 continue;
             }
             const gpa = self.gpa orelse {
                 self.queued_head += 1;
-                const result = try self.runner.runToolCall(item.name, item.args_json);
-                try replies.append(arena, .{ .token = item.token, .result = result });
+                const result = try self.runner.runToolCall(reply_arena, item.name, item.args_json);
+                try replies.append(reply_arena, .{ .token = item.token, .result = result });
                 break;
             };
             if (self.active >= max_concurrent_calls) break;
@@ -510,13 +534,13 @@ const ToolPool = struct {
             const idx = self.findFreeSlot();
             self.queued_head += 1;
             self.runner.calls_made += 1;
-            const call_id = try self.runner.nextChildId();
             var slot_arena: std.heap.ArenaAllocator = .init(gpa);
             errdefer slot_arena.deinit();
             const slot_alloc = slot_arena.allocator();
+            const call_id = try self.runner.nextChildId(slot_alloc);
             self.slots[idx] = .{
                 .token = item.token,
-                .call_id = try slot_alloc.dupe(u8, call_id),
+                .call_id = call_id,
                 .name = try slot_alloc.dupe(u8, item.name),
                 .args_json = try slot_alloc.dupe(u8, item.args_json),
                 .arena = slot_arena,
@@ -529,10 +553,15 @@ const ToolPool = struct {
         }
     }
 
-    fn drainDone(self: *ToolPool, replies: *std.ArrayList(PoolReply), min: usize) Allocator.Error!void {
+    fn drainDone(
+        self: *ToolPool,
+        reply_arena: Allocator,
+        replies: *std.ArrayList(PoolReply),
+        min: usize,
+    ) Allocator.Error!void {
         var indices: [max_concurrent_calls]u8 = undefined;
         const count = self.done_queue.getUncancelable(self.runner.ctx.io, &indices, min) catch unreachable;
-        const arena = self.runner.arena;
+        const persist_arena = self.runner.arena;
         for (indices[0..count]) |idx| {
             std.debug.assert(self.slot_used[idx]);
             const slot = &self.slots[idx];
@@ -542,11 +571,11 @@ const ToolPool = struct {
                 self.active -= 1;
             }
             if (slot.oom) return error.OutOfMemory;
-            const duped = try owned.dupe(arena, slot.result);
+            const duped = try owned.dupe(reply_arena, slot.result);
             if (slot.nested) |nested| {
-                try self.runner.nested.append(arena, try owned.dupe(arena, nested));
+                try self.runner.nested.append(persist_arena, try owned.dupe(persist_arena, nested));
             }
-            try replies.append(arena, .{ .token = slot.token, .result = duped });
+            try replies.append(reply_arena, .{ .token = slot.token, .result = duped });
         }
     }
 
@@ -580,6 +609,9 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
 const Runner = struct {
     ctx: tools.Context,
     arena: Allocator,
+    backing_gpa: Allocator,
+    scratch: std.heap.ArenaAllocator,
+    vm: *lua.Vm,
     limits: Limits,
     output: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
@@ -604,11 +636,7 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaPrint, 1);
         lua.c.lua_setglobal(state, "print");
 
-        lua.c.lua_createtable(state, 0, 1);
-        lua.c.lua_pushlightuserdata(state, self);
-        lua.c.lua_pushcclosure(state, luaIoWrite, 1);
-        lua.c.lua_setfield(state, -2, "write");
-        lua.c.lua_setglobal(state, "io");
+        wrapStringPatterns(state, self);
 
         lua.c.lua_createtable(state, 0, 5);
 
@@ -788,6 +816,99 @@ const Runner = struct {
         return @ptrCast(@alignCast(lua.c.lua_touserdata(state, lua.c.lua_upvalueindex(1)).?));
     }
 
+    fn wrapStringPatterns(state: lua.State, self: *Runner) void {
+        if (lua.c.lua_getglobal(state, "string") != lua.c.LUA_TTABLE) {
+            lua.c.lua_pop(state, 1);
+            return;
+        }
+        const entries = .{
+            .{ "find", true },
+            .{ "match", false },
+            .{ "gmatch", false },
+            .{ "gsub", false },
+        };
+        inline for (entries) |entry| {
+            if (lua.c.lua_getfield(state, -1, entry[0]) == lua.c.LUA_TFUNCTION) {
+                lua.c.lua_pushlightuserdata(state, self);
+                lua.c.lua_pushvalue(state, -2);
+                lua.c.lua_pushboolean(state, if (entry[1]) 1 else 0);
+                lua.c.lua_pushcclosure(state, luaGuardedPattern, 3);
+                lua.c.lua_setfield(state, -3, entry[0]);
+            }
+            lua.c.lua_pop(state, 1);
+        }
+        lua.c.lua_pop(state, 1);
+    }
+
+    fn luaGuardedPattern(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (self.ctx.abort.isSet()) return lua.raise(state, "interrupted", .{});
+        if (self.vm.deadline) |limit| {
+            if (std.Io.Timestamp.now(self.ctx.io, .awake).compare(.gte, limit)) {
+                return lua.raise(state, "stopped: time limit", .{});
+            }
+        }
+        const is_find = lua.c.lua_toboolean(state, lua.c.lua_upvalueindex(3)) != 0;
+        const plain = is_find and lua.c.lua_gettop(state) >= 4 and lua.c.lua_toboolean(state, 4) != 0;
+        if (!plain and lua.c.lua_gettop(state) >= 2 and lua.c.lua_type(state, 2) == lua.c.LUA_TSTRING) {
+            const pattern = lua.string(state, 2).?;
+            if (checkPattern(pattern)) |problem| {
+                return lua.raise(state, "{s}", .{problem});
+            }
+        }
+        const argc = lua.c.lua_gettop(state);
+        lua.c.lua_pushvalue(state, lua.c.lua_upvalueindex(2));
+        lua.c.lua_insert(state, 1);
+        lua.c.lua_callk(state, argc, lua.c.LUA_MULTRET, 0, null);
+        return lua.c.lua_gettop(state);
+    }
+
+    fn checkPattern(pattern: []const u8) ?[]const u8 {
+        if (pattern.len > max_pattern_bytes) return "pattern too long (max 1024 bytes)";
+        var repeats: usize = 0;
+        var optionals: usize = 0;
+        var wildcards: usize = 0;
+        var i: usize = 0;
+        while (i < pattern.len) {
+            const ch = pattern[i];
+            var is_dot = false;
+            if (ch == '%') {
+                i += 2;
+            } else if (ch == '[') {
+                i += 1;
+                if (i < pattern.len and pattern[i] == '^') i += 1;
+                if (i < pattern.len and pattern[i] == ']') i += 1;
+                while (i < pattern.len and pattern[i] != ']') {
+                    if (pattern[i] == '%' and i + 1 < pattern.len) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if (i < pattern.len) i += 1;
+            } else {
+                is_dot = (ch == '.');
+                i += 1;
+            }
+            if (i < pattern.len) {
+                switch (pattern[i]) {
+                    '*', '+', '-', '?' => |q| {
+                        repeats += 1;
+                        if (q == '?') optionals += 1;
+                        if (is_dot and q != '?') wildcards += 1;
+                        if (repeats > max_pattern_repeats) return "pattern has too many repetitions";
+                        if (optionals > max_pattern_optionals) return "pattern has too many optional quantifiers";
+                        if (wildcards > max_pattern_wildcards) return "pattern has too many wildcard repetitions";
+                        i += 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+        return null;
+    }
+
     fn luaToolCall(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         if (lua.c.lua_isyieldable(state) == 0) {
@@ -795,7 +916,8 @@ const Runner = struct {
         }
         const self = fromUpvalue(state);
         const name = lua.string(state, lua.c.lua_upvalueindex(2)) orelse "";
-        const args_json = encodeArgs(state, self.arena);
+        _ = self.scratch.reset(.retain_capacity);
+        const args_json = encodeArgs(state, self.scratch.allocator());
         lua.c.lua_settop(state, 0);
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
         lua.pushString(state, name);
@@ -818,26 +940,31 @@ const Runner = struct {
         return buffer.written();
     }
 
-    fn nextChildId(self: *Runner) Allocator.Error![]const u8 {
+    fn nextChildId(self: *Runner, alloc: Allocator) Allocator.Error![]const u8 {
         self.call_seq += 1;
         return if (self.ctx.call_id.len > 0)
-            self.arena.print("{s}/{d}", .{ self.ctx.call_id, self.call_seq })
+            alloc.print("{s}/{d}", .{ self.ctx.call_id, self.call_seq })
         else
-            self.arena.print("{d}", .{self.call_seq});
+            alloc.print("{d}", .{self.call_seq});
     }
 
-    fn runToolCall(self: *Runner, name: []const u8, args_json: []const u8) Allocator.Error!tools.Result {
+    fn runToolCall(
+        self: *Runner,
+        call_arena: Allocator,
+        name: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error!tools.Result {
         if (self.calls_made >= self.limits.calls) {
             return tools.plainResult(
-                self.arena,
-                try self.arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls}),
+                call_arena,
+                try call_arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls}),
                 true,
             );
         }
         self.calls_made += 1;
-        const child_id = try self.nextChildId();
-        const outcome = try executeNestedCall(self.ctx, self.arena, child_id, name, args_json);
-        if (outcome.nested) |nested| try self.nested.append(self.arena, nested);
+        const child_id = try self.nextChildId(call_arena);
+        const outcome = try executeNestedCall(self.ctx, call_arena, child_id, name, args_json);
+        if (outcome.nested) |nested| try self.nested.append(self.arena, try owned.dupe(self.arena, nested));
         return outcome.result;
     }
 
@@ -868,26 +995,6 @@ const Runner = struct {
         stream.flush();
         lua.c.lua_settop(state, count);
         return 0;
-    }
-
-    fn luaIoWrite(raw: ?lua.State) callconv(.c) c_int {
-        const state = raw.?;
-        const self = fromUpvalue(state);
-        const count = lua.c.lua_gettop(state);
-        var index: c_int = 1;
-        while (index <= count) : (index += 1) {
-            _ = lua.c.luaL_checklstring(state, index, null);
-        }
-        var stream: StreamBuffer = .{ .runner = self };
-        index = 1;
-        while (index <= count) : (index += 1) {
-            const text = lua.string(state, index) orelse "";
-            self.append(state, text);
-            stream.write(text);
-        }
-        stream.flush();
-        lua.c.lua_pushboolean(state, 1);
-        return 1;
     }
 
     fn emitStream(self: *Runner, bytes: []const u8) void {
@@ -970,15 +1077,18 @@ const Runner = struct {
             return 1;
         };
 
-        const def = tool.definition(self.arena) catch return lua.outOfMemory(state);
-        const params_json = luaParametersJson(self.arena, def) catch return lua.outOfMemory(state);
+        _ = self.scratch.reset(.retain_capacity);
+        const scratch_alloc = self.scratch.allocator();
+
+        const def = tool.definition(scratch_alloc) catch return lua.outOfMemory(state);
+        const params_json = luaParametersJson(scratch_alloc, def) catch return lua.outOfMemory(state);
         var sig_buf: std.ArrayList(u8) = .empty;
-        appendToolSignature(self.arena, tool.name, def, &sig_buf) catch return lua.outOfMemory(state);
+        appendToolSignature(scratch_alloc, tool.name, def, &sig_buf) catch return lua.outOfMemory(state);
         const sig = std.mem.trimEnd(u8, sig_buf.items, "\n");
         const params: std.json.Value = if (params_json.len == 0)
             .{ .object = .empty }
         else
-            std.json.parseFromSliceLeaky(std.json.Value, self.arena, params_json, .{}) catch .{
+            std.json.parseFromSliceLeaky(std.json.Value, scratch_alloc, params_json, .{}) catch .{
                 .object = .empty,
             };
 
@@ -1057,9 +1167,10 @@ const Runner = struct {
             }
         }
 
+        _ = self.scratch.reset(.retain_capacity);
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (hits[0..hit_len], 1..) |hit, idx| {
-            const param_info = rootParamType(self.arena, hit.tool.parameters_json) catch ParamInfo{
+            const param_info = rootParamType(self.scratch.allocator(), hit.tool.parameters_json) catch ParamInfo{
                 .type_text = "table",
                 .optional = true,
             };
@@ -1225,12 +1336,12 @@ fn executeNestedCall(
             .parent_call_id = ctx.call_id,
             .name = name,
             .display_name = display_name,
-            .call_summary = if (rendered) |shown| shown.summary else &.{},
-            .call_body = if (rendered) |shown| shown.body else &.{},
+            .call_summary = if (hidden) &.{} else if (rendered) |shown| shown.summary else &.{},
+            .call_body = if (hidden) &.{} else if (rendered) |shown| shown.body else &.{},
             .hidden = hidden,
             .is_error = result.is_error,
-            .result_summary = result.summary,
-            .result_body = result.body,
+            .result_summary = if (hidden) &.{} else result.summary,
+            .result_body = if (hidden) &.{} else result.body,
             .time = finished_ms,
             .elapsed_ms = elapsed_ms,
         },
@@ -1366,9 +1477,15 @@ fn scoreTool(tool: *const tools.Tool, trimmed_query: []const u8, tokens: []const
     return score;
 }
 
-fn collectOfferedTools(arena: Allocator, ctx: tools.Context) Allocator.Error![]const *const tools.Tool {
+fn collectOfferedTools(
+    arena: Allocator,
+    scratch_gpa: Allocator,
+    ctx: tools.Context,
+) Allocator.Error![]const *const tools.Tool {
     const available = ctx.tools orelse return &.{};
-    const defs = try available.registry.definitions(arena);
+    var scratch: std.heap.ArenaAllocator = .init(scratch_gpa);
+    defer scratch.deinit();
+    const defs = try available.registry.definitions(scratch.allocator());
     var list: std.ArrayList(*const tools.Tool) = .empty;
     for (defs.keys()) |name| {
         const tool = available.find(name) orelse continue;
@@ -1445,6 +1562,9 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     defer vm.destroy();
 
     const timeout_seconds = if (args.timeout) |given| given.value else default_timeout;
+    if (!std.math.isFinite(timeout_seconds) or timeout_seconds < 0) {
+        return .{ .text = "invalid timeout: must be a finite non-negative number", .is_error = true };
+    }
     const deadline: ?std.Io.Timestamp = if (timeoutMs(timeout_seconds)) |ms|
         std.Io.Timestamp.now(ctx.io, .awake).addDuration(.fromMilliseconds(ms))
     else
@@ -1454,18 +1574,23 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     var timed_out: std.atomic.Value(bool) = .init(false);
 
     var wake_watchdog: Latch.Listener = .{ .event = &done_event };
-    ctx.abort.listen(ctx.io, &wake_watchdog);
-    defer ctx.abort.unlisten(ctx.io, &wake_watchdog);
+    if (deadline != null) {
+        ctx.abort.listen(ctx.io, &wake_watchdog);
+    }
+    defer if (deadline != null) ctx.abort.unlisten(ctx.io, &wake_watchdog);
     if (ctx.abort.isSet()) child_abort.set(ctx.io);
 
-    var watch: ?std.Io.Future(void) = ctx.io.concurrent(Watchdog.run, .{Watchdog{
-        .io = ctx.io,
-        .parent_abort = ctx.abort,
-        .child_abort = &child_abort,
-        .done = &done_event,
-        .timed_out = &timed_out,
-        .deadline = deadline,
-    }}) catch null;
+    var watch: ?std.Io.Future(void) = null;
+    if (deadline != null) {
+        watch = ctx.io.concurrent(Watchdog.run, .{Watchdog{
+            .io = ctx.io,
+            .parent_abort = ctx.abort,
+            .child_abort = &child_abort,
+            .done = &done_event,
+            .timed_out = &timed_out,
+            .deadline = deadline,
+        }}) catch return .{ .text = "cannot start timeout watchdog", .is_error = true };
+    }
     defer {
         done_event.set(ctx.io);
         if (watch) |*future| future.await(ctx.io);
@@ -1477,12 +1602,17 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     vm.abort = ctx.abort;
     vm.deadline = deadline;
 
+    const backing_gpa = ctx.gpa orelse arena;
     var runner: Runner = .{
         .ctx = run_ctx,
         .arena = arena,
+        .backing_gpa = backing_gpa,
+        .scratch = .init(backing_gpa),
+        .vm = vm,
         .limits = limits,
-        .offered_tools = try collectOfferedTools(arena, run_ctx),
+        .offered_tools = try collectOfferedTools(arena, backing_gpa, run_ctx),
     };
+    defer runner.scratch.deinit();
     var pool: ToolPool = undefined;
     pool.init(&runner, if (watch != null) &child_abort else null);
     defer pool.deinit();
@@ -1550,31 +1680,39 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &batch_call_tag) and
                     lua.c.lua_type(thread.state, -1) == lua.c.LUA_TTABLE;
                 if (is_tool_call) {
-                    const name = try arena.dupe(u8, lua.string(thread.state, -2).?);
-                    const args_json = try arena.dupe(u8, lua.string(thread.state, -1).?);
+                    var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
+                    defer call_scratch.deinit();
+                    const call_alloc = call_scratch.allocator();
+
+                    const name = try call_alloc.dupe(u8, lua.string(thread.state, -2).?);
+                    const args_json = try call_alloc.dupe(u8, lua.string(thread.state, -1).?);
                     lua.c.lua_settop(thread.state, -4);
 
-                    const result = try runner.runToolCall(name, args_json);
+                    const result = try runner.runToolCall(call_alloc, name, args_json);
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
-                    var payload: PushResult = .{ .thread = thread.state, .arena = arena, .result = result };
+                    var payload: PushResult = .{ .thread = thread.state, .arena = call_alloc, .result = result };
                     vm.protect(PushResult, pushToolResult, &payload) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
                     resume_args = 3;
                 } else if (is_batch_call) {
-                    var read_submit: ReadPoolSubmit = .{ .thread = thread.state, .arena = arena };
+                    var step_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
+                    defer step_scratch.deinit();
+                    const step_alloc = step_scratch.allocator();
+
+                    var read_submit: ReadPoolSubmit = .{ .thread = thread.state, .arena = step_alloc };
                     vm.protect(ReadPoolSubmit, readPoolSubmitProtected, &read_submit) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
                     lua.c.lua_settop(thread.state, -2);
 
-                    const replies = try pool.step(read_submit.calls);
+                    const replies = try pool.step(step_alloc, read_submit.calls);
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
-                    var payload: PushPoolReplies = .{ .thread = thread.state, .arena = arena, .replies = replies };
+                    var payload: PushPoolReplies = .{ .thread = thread.state, .arena = step_alloc, .replies = replies };
                     vm.protect(PushPoolReplies, pushPoolReplies, &payload) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
@@ -1751,31 +1889,29 @@ const registry_mod = @import("../registry.zig");
 const Registry = registry_mod.Registry;
 const sandbox = @import("../sandbox.zig");
 
-test "lua tool captures print and io.write output" {
+test "lua tool captures print output" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const printed = dir.call("lua", .{ .script = "print('hello', 42)\nio.write('a', 'b')\nprint()" });
+    const printed = dir.call("lua", .{ .script = "print('hello', 42)\nprint('ab')" });
     try testing.expect(!printed.is_error);
     try testing.expectEqualStrings("hello\t42\nab\n", printed.text);
 }
 
-test "lua tool exposes only safe libraries and removes os, file io, require, debug, dofile, loadfile" {
+test "lua tool exposes only safe libraries and removes io, os, require, debug, dofile, loadfile" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
     const check = dir.call("lua", .{
         .script =
         \\local blocked = {
+        \\  io = io,
         \\  os = os,
         \\  require = require,
         \\  package = package,
         \\  debug = debug,
         \\  dofile = dofile,
         \\  loadfile = loadfile,
-        \\  io_open = io and io.open,
-        \\  io_popen = io and io.popen,
-        \\  io_read = io and io.read,
         \\}
         \\for name, value in pairs(blocked) do
         \\  assert(value == nil, name .. " must be nil")
@@ -1785,7 +1921,6 @@ test "lua tool exposes only safe libraries and removes os, file io, require, deb
         \\assert(type(math.floor) == "function")
         \\assert(type(utf8.len) == "function")
         \\assert(type(coroutine.create) == "function")
-        \\assert(type(io.write) == "function")
         \\assert(type(print) == "function")
         \\local fn = assert(load("return 2 + 3"))
         \\print(fn())
@@ -1846,7 +1981,7 @@ test "lua tool appends formatted return values after printed output" {
 
     const multi = dir.call("lua", .{
         .script =
-        \\io.write("prefix")
+        \\print("prefix")
         \\return "plain text", 7, false, nil, { 10, 20 }
         ,
     });
@@ -1993,7 +2128,7 @@ test "lua tool runs nested calls through tool_call and tool_result hooks" {
         \\print("write_err=" .. werr)
         \\local rtext, rerr = jig.tools.read{{ path = "{s}" }}
         \\assert(rerr == nil, tostring(rerr))
-        \\io.write(rtext)
+        \\print((rtext:gsub("\n$", "")))
     , .{path});
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
     const result = registry.call(ctx, dir.arena(), "lua", args);
@@ -2370,7 +2505,7 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
         \\for i = 1, 3 do
         \\  print("row " .. i)
         \\end
-        \\io.write("row 4\n")
+        \\print("row 4")
         \\print()
         ,
     }, .{});
@@ -2543,7 +2678,7 @@ test "lua tool bounds shared DAG return formatting and simultaneous byte+line tr
     both_ctx.lua.output_lines = 2;
     both_ctx.lua.output_bytes = 5;
     const both_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
-        .script = "io.write('abcdef\\nghi\\n')",
+        .script = "print('abcdef')\nprint('ghi')",
     }, .{});
     const both = dir.registry.call(both_ctx, dir.arena(), "lua", both_args);
     try testing.expect(!both.is_error);
@@ -3000,7 +3135,7 @@ test "lua tool runs .always background tools synchronously by default and detach
     try testing.expect(probe.last_background);
 }
 
-test "lua tool streams print and io.write live and avoids duplicating output in background jobs" {
+test "lua tool streams print live and avoids duplicating output in background jobs" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
@@ -3039,7 +3174,7 @@ test "lua tool streams print and io.write live and avoids duplicating output in 
     const script =
         \\print("step", 1)
         \\jig.tools.wait_gate{}
-        \\io.write("step 2\n")
+        \\print("step 2")
         \\return "final"
     ;
     const bg_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
@@ -3538,4 +3673,107 @@ test "lua tool jig.progress reports live progress, clears on nil, and ignores ne
     }, .{});
     const bad_res = reg.call(ctx, arena, "lua", bad_args);
     try testing.expect(bad_res.is_error);
+}
+
+test "lua tool rejects non-finite or negative timeouts, guards backtracking patterns, and bounds host scratch" {
+    const CountingAllocator = @import("../CountingAllocator.zig");
+
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    // 1) Non-finite and negative timeouts fail cleanly in execute.
+    for ([_]f64{ -1, std.math.nan(f64), std.math.inf(f64) }) |bad_timeout| {
+        const res = try execute(dir.context(), arena, .{
+            .script = .{ .value = "return 1" },
+            .timeout = .{ .value = bad_timeout },
+        });
+        try testing.expect(res.is_error);
+        try testing.expect(std.mem.find(u8, res.text, "invalid timeout") != null);
+    }
+
+    // 2) Pathological backtracking patterns fail immediately; normal patterns and plain find work.
+    const pat_res = dir.call("lua", .{
+        .script =
+        \\local ok1, e1 = pcall(string.find, string.rep("a", 40), string.rep("a?", 25) .. string.rep("a", 25))
+        \\assert(not ok1 and tostring(e1):find("pattern", 1, true), tostring(e1))
+        \\local ok2, e2 = pcall(string.match, string.rep("a", 40), string.rep(".*", 6) .. "x")
+        \\assert(not ok2 and tostring(e2):find("wildcard", 1, true), tostring(e2))
+        \\local ok3, e3 = pcall(string.gsub, "abc", string.rep("a", 1025), "")
+        \\assert(not ok3 and tostring(e3):find("too long", 1, true), tostring(e3))
+        \\local s, e = string.find("2026-12-06T12:34:56Z", "^(%d+)%-(%d+)%-(%d+)T(%d+):(%d+):(%d+)Z$")
+        \\assert(s == 1 and e == 20)
+        \\-- Plain string.find bypasses pattern complexity limits.
+        \\local long_plain = string.rep("a?", 20)
+        \\assert(string.find(long_plain, long_plain, 1, true) == 1)
+        \\return "patterns-ok"
+        ,
+    });
+    try testing.expect(!pat_res.is_error);
+    try testing.expectEqualStrings("patterns-ok", pat_res.text);
+
+    // 3) Repeated large nested tool calls reset host scratch memory instead of growing unbounded.
+    const BigTool = struct {
+        fn exec(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            const buf = a.alloc(u8, 16 * 1024) catch return tools.plainResult(a, "oom", true);
+            @memset(buf, 'x');
+            const detail_pad = a.alloc(u8, 8 * 1024) catch return tools.plainResult(a, "oom", true);
+            @memset(detail_pad, 'd');
+            const details = a.print("{{\"pad\":\"{s}\"}}", .{detail_pad}) catch "";
+            return .{ .text = buf, .details_json = details };
+        }
+
+        fn render(
+            _: *const tools.Tool,
+            _: tools.RenderContext,
+            _: Allocator,
+            _: []const u8,
+        ) Allocator.Error!?tools.RenderedCall {
+            return .{ .summary = &.{} };
+        }
+    };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "big_blob",
+        .description = "Returns 16 KiB text and 8 KiB details.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = BigTool.exec,
+        .render_call = BigTool.render,
+    });
+    const reg = builder.registry();
+
+    var host_counter: CountingAllocator = .init(testing.allocator);
+    var call_arena: std.heap.ArenaAllocator = .init(host_counter.allocator());
+    defer call_arena.deinit();
+
+    var gpa_counter: CountingAllocator = .init(testing.allocator);
+    var ctx = dir.context();
+    ctx.gpa = gpa_counter.allocator();
+    ctx.lua.memory = 512 * 1024;
+    ctx.tools = .{ .registry = &reg };
+
+    // 80 calls x (16 KiB text + 8 KiB details + 4 KiB arg) = ~2.2 MiB of transient payloads;
+    // call_arena stays tiny and total VM+scratch peak stays bounded well below 900 KiB.
+    const res = try execute(ctx, call_arena.allocator(), .{
+        .script = .{ .value =
+        \\local total = 0
+        \\for i = 1, 80 do
+        \\  local text, err, det = jig.tools.big_blob({ i = i, pad = string.rep("z", 4096) })
+        \\  assert(err == nil and #det.pad == 8192, tostring(err))
+        \\  total = total + #text
+        \\end
+        \\return total
+        },
+    });
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("1310720", res.text);
+    try testing.expect(host_counter.peak.load(.acquire) < 128 * 1024);
+    try testing.expect(gpa_counter.peak.load(.acquire) < 900 * 1024);
+
+    // 4) tools.Context.snapshot preserves lua_runtime for background lua jobs.
+    var sentinel: u8 = 42;
+    var snap_ctx = dir.context();
+    snap_ctx.lua_runtime = .{ .ctx = &sentinel };
+    const snap = try snap_ctx.snapshot(arena);
+    try testing.expectEqual(@as(?*anyopaque, &sentinel), snap.lua_runtime.?.ctx);
 }

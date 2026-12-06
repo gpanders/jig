@@ -392,9 +392,11 @@ When session saving is active, Jig writes each child agent's conversation to `<s
 | Field in `jig.lua` | Default | Description |
 | --- | --- | --- |
 | `memory` | `67108864` | Memory cap in bytes for one throwaway `lua` VM (64 MiB). |
-| `output_bytes` | `51200` | Maximum bytes captured from `print`, `io.write`, and return values (50 KiB). |
-| `output_lines` | `2000` | Maximum lines captured from `print`, `io.write`, and return values. |
+| `output_bytes` | `51200` | Maximum bytes captured from `print` and return values (50 KiB). |
+| `output_lines` | `2000` | Maximum lines captured from `print` and return values. |
 | `calls` | `200` | Maximum nested tool calls allowed in one `lua` script. |
+| `model_calls` | `50` | Maximum `jig.models.*` calls allowed in one `lua` script. |
+| `store_bytes` | `8388608` | Maximum total bytes kept in the session `jig.store` (8 MiB). |
 
 ## Paths and editor support
 
