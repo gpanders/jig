@@ -772,6 +772,42 @@ function jig.crypto.randombytes(count) end
 ---@return string
 function jig.crypto.sha256(text) end
 
+---@class jig.DateTable
+---@field year integer Full four-digit year.
+---@field month integer Month (1 to 12).
+---@field day integer Day of month (1 to 31).
+---@field hour integer Hour (0 to 23).
+---@field min integer Minute (0 to 59).
+---@field sec integer Second (0 to 60).
+---@field wday integer Day of week (1 = Sunday to 7 = Saturday).
+---@field yday integer Day of year (1 to 366).
+---@field isdst boolean True when daylight saving time is active.
+
+---Wall clock, monotonic clock, calendar formatting, and interruptible sleep.
+jig.time = {}
+
+---Current wall-clock time as fractional Unix seconds.
+---@return number
+function jig.time.now() end
+
+---Monotonic clock in fractional seconds for measuring elapsed durations.
+---@return number
+function jig.time.monotonic() end
+
+---Sleeps for `seconds`. Yields while waiting and returns `true` when the full
+---duration elapsed, or `false` if interrupted.
+---@param seconds number
+---@return boolean
+function jig.time.sleep(seconds) end
+
+---Formats a Unix timestamp using a `strftime` format string or returns a calendar
+---table for `"*t"` / `"!*t"`. Prefix `format` with `"!"` for UTC.
+---Defaults to `"!%Y-%m-%dT%H:%M:%SZ"` and the current time.
+---@param format? string
+---@param timestamp? number
+---@return string|jig.DateTable
+function jig.time.date(format, timestamp) end
+
 ---@class jig.ExecResult
 ---@field ok boolean True when the command exited with code 0 and did not time out.
 ---@field code integer The exit code, or -1 when a signal ended the command.

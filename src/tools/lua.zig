@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Latch = @import("../Latch.zig");
+const library = @import("../library.zig");
 const lua = @import("../lua.zig");
 const owned = @import("../owned.zig");
 const tools = @import("../tools.zig");
@@ -404,25 +405,38 @@ fn firstLine(script: []const u8) []const u8 {
 }
 
 var tool_call_tag: u8 = 0;
+var sleep_call_tag: u8 = 0;
 var batch_call_tag: u8 = 0;
 var parallel_spawn_tag: u8 = 0;
 
 const PoolSubmit = struct {
     token: u32,
-    name: []const u8,
-    args_json: []const u8,
+    payload: Payload,
+
+    const Payload = union(enum) {
+        tool: struct { name: []const u8, args_json: []const u8 },
+        sleep: f64,
+    };
 };
 
 const PoolReply = struct {
     token: u32,
-    result: tools.Result,
+    payload: Payload,
+
+    const Payload = union(enum) {
+        tool: tools.Result,
+        sleep: bool,
+    };
 };
 
 const PoolSlot = struct {
     token: u32 = 0,
+    kind: enum { tool, sleep } = .tool,
     call_id: []const u8 = "",
     name: []const u8 = "",
     args_json: []const u8 = "",
+    sleep_seconds: f64 = 0,
+    sleep_ok: bool = false,
     arena: std.heap.ArenaAllocator = undefined,
     result: tools.Result = .{ .text = "" },
     nested: ?tools.NestedCall = null,
@@ -479,8 +493,13 @@ const ToolPool = struct {
         for (submitted) |item| {
             try self.queued.append(queue_arena, .{
                 .token = item.token,
-                .name = try queue_arena.dupe(u8, item.name),
-                .args_json = try queue_arena.dupe(u8, item.args_json),
+                .payload = switch (item.payload) {
+                    .tool => |call| .{ .tool = .{
+                        .name = try queue_arena.dupe(u8, call.name),
+                        .args_json = try queue_arena.dupe(u8, call.args_json),
+                    } },
+                    .sleep => |seconds| .{ .sleep = seconds },
+                },
             });
         }
 
@@ -507,49 +526,85 @@ const ToolPool = struct {
                 self.queued_head += 1;
                 try replies.append(reply_arena, .{
                     .token = item.token,
-                    .result = tools.plainResult(reply_arena, "interrupted", true),
+                    .payload = switch (item.payload) {
+                        .tool => .{ .tool = tools.plainResult(reply_arena, "interrupted", true) },
+                        .sleep => .{ .sleep = false },
+                    },
                 });
                 continue;
             }
-            if (self.runner.calls_made >= self.runner.limits.calls) {
-                self.queued_head += 1;
-                const msg = try reply_arena.print(
-                    "tool call limit reached ({d} calls per script)",
-                    .{self.runner.limits.calls},
-                );
-                try replies.append(reply_arena, .{
-                    .token = item.token,
-                    .result = tools.plainResult(reply_arena, msg, true),
-                });
-                continue;
-            }
-            const gpa = self.gpa orelse {
-                self.queued_head += 1;
-                const result = try self.runner.runToolCall(reply_arena, item.name, item.args_json);
-                try replies.append(reply_arena, .{ .token = item.token, .result = result });
-                break;
-            };
-            if (self.active >= max_concurrent_calls) break;
+            switch (item.payload) {
+                .tool => |call| {
+                    if (self.runner.calls_made >= self.runner.limits.calls) {
+                        self.queued_head += 1;
+                        const msg = try reply_arena.print(
+                            "tool call limit reached ({d} calls per script)",
+                            .{self.runner.limits.calls},
+                        );
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .tool = tools.plainResult(reply_arena, msg, true) },
+                        });
+                        continue;
+                    }
+                    const gpa = self.gpa orelse {
+                        self.queued_head += 1;
+                        const result = try self.runner.runToolCall(reply_arena, call.name, call.args_json);
+                        try replies.append(reply_arena, .{ .token = item.token, .payload = .{ .tool = result } });
+                        break;
+                    };
+                    if (self.active >= max_concurrent_calls) break;
 
-            const idx = self.findFreeSlot();
-            self.queued_head += 1;
-            self.runner.calls_made += 1;
-            var slot_arena: std.heap.ArenaAllocator = .init(gpa);
-            errdefer slot_arena.deinit();
-            const slot_alloc = slot_arena.allocator();
-            const call_id = try self.runner.nextChildId(slot_alloc);
-            self.slots[idx] = .{
-                .token = item.token,
-                .call_id = call_id,
-                .name = try slot_alloc.dupe(u8, item.name),
-                .args_json = try slot_alloc.dupe(u8, item.args_json),
-                .arena = slot_arena,
-            };
-            self.slot_used[idx] = true;
-            self.active += 1;
-            const task_args = .{ self, idx };
-            self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
-                @call(.auto, runPoolSlot, task_args);
+                    const idx = self.findFreeSlot();
+                    self.queued_head += 1;
+                    self.runner.calls_made += 1;
+                    var slot_arena: std.heap.ArenaAllocator = .init(gpa);
+                    errdefer slot_arena.deinit();
+                    const slot_alloc = slot_arena.allocator();
+                    const call_id = try self.runner.nextChildId(slot_alloc);
+                    self.slots[idx] = .{
+                        .token = item.token,
+                        .kind = .tool,
+                        .call_id = call_id,
+                        .name = try slot_alloc.dupe(u8, call.name),
+                        .args_json = try slot_alloc.dupe(u8, call.args_json),
+                        .arena = slot_arena,
+                    };
+                    self.slot_used[idx] = true;
+                    self.active += 1;
+                    const task_args = .{ self, idx };
+                    self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
+                        @call(.auto, runPoolSlot, task_args);
+                },
+                .sleep => |seconds| {
+                    const gpa = self.gpa orelse {
+                        self.queued_head += 1;
+                        const ok = library.sleepInterruptible(
+                            self.runner.ctx.io,
+                            seconds,
+                            self.runner.ctx.abort,
+                            null,
+                        );
+                        try replies.append(reply_arena, .{ .token = item.token, .payload = .{ .sleep = ok } });
+                        break;
+                    };
+                    if (self.active >= max_concurrent_calls) break;
+
+                    const idx = self.findFreeSlot();
+                    self.queued_head += 1;
+                    self.slots[idx] = .{
+                        .token = item.token,
+                        .kind = .sleep,
+                        .sleep_seconds = seconds,
+                        .arena = .init(gpa),
+                    };
+                    self.slot_used[idx] = true;
+                    self.active += 1;
+                    const task_args = .{ self, idx };
+                    self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
+                        @call(.auto, runPoolSlot, task_args);
+                },
+            }
         }
     }
 
@@ -571,11 +626,18 @@ const ToolPool = struct {
                 self.active -= 1;
             }
             if (slot.oom) return error.OutOfMemory;
-            const duped = try owned.dupe(reply_arena, slot.result);
-            if (slot.nested) |nested| {
-                try self.runner.nested.append(persist_arena, try owned.dupe(persist_arena, nested));
+            switch (slot.kind) {
+                .tool => {
+                    const duped = try owned.dupe(reply_arena, slot.result);
+                    if (slot.nested) |nested| {
+                        try self.runner.nested.append(persist_arena, try owned.dupe(persist_arena, nested));
+                    }
+                    try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .tool = duped } });
+                },
+                .sleep => {
+                    try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .sleep = slot.sleep_ok } });
+                },
             }
-            try replies.append(reply_arena, .{ .token = slot.token, .result = duped });
         }
     }
 
@@ -590,19 +652,31 @@ const ToolPool = struct {
 fn runPoolSlot(pool: *ToolPool, idx: u8) void {
     const slot = &pool.slots[idx];
     const io = pool.runner.ctx.io;
-    const outcome = executeNestedCall(
-        pool.runner.ctx,
-        slot.arena.allocator(),
-        slot.call_id,
-        slot.name,
-        slot.args_json,
-    ) catch {
-        slot.oom = true;
-        pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
-        return;
-    };
-    slot.result = outcome.result;
-    slot.nested = outcome.nested;
+    switch (slot.kind) {
+        .tool => {
+            const outcome = executeNestedCall(
+                pool.runner.ctx,
+                slot.arena.allocator(),
+                slot.call_id,
+                slot.name,
+                slot.args_json,
+            ) catch {
+                slot.oom = true;
+                pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
+                return;
+            };
+            slot.result = outcome.result;
+            slot.nested = outcome.nested;
+        },
+        .sleep => {
+            slot.sleep_ok = library.sleepInterruptible(
+                io,
+                slot.sleep_seconds,
+                pool.runner.ctx.abort,
+                null,
+            );
+        },
+    }
     pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
 }
 
@@ -638,10 +712,19 @@ const Runner = struct {
 
         wrapStringPatterns(state, self);
 
-        lua.c.lua_createtable(state, 0, 5);
+        lua.c.lua_createtable(state, 0, 8);
 
         lua.pushJsonTable(state);
         lua.c.lua_setfield(state, -2, "json");
+
+        library.pushPlatformTable(state);
+        lua.c.lua_setfield(state, -2, "platform");
+
+        library.pushCryptoTable(state, &self.ctx.io);
+        lua.c.lua_setfield(state, -2, "crypto");
+
+        library.pushTimeTable(state, &self.ctx.io, luaTimeSleep, self);
+        lua.c.lua_setfield(state, -2, "time");
 
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaProgress, 1);
@@ -670,7 +753,7 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "catalog");
 
         const parallel_src =
-            \\local tool_tag, spawn_tag, step_pool = ...
+            \\local tool_tag, sleep_tag, spawn_tag, step_pool = ...
             \\local select, type, error, tostring, pcall, setmetatable =
             \\  select, type, error, tostring, pcall, setmetatable
             \\local unpack = table.unpack
@@ -744,7 +827,12 @@ const Runner = struct {
             \\        next_token = next_token + 1
             \\        waiting[next_token] = task
             \\        inflight = inflight + 1
-            \\        submit[#submit + 1] = { next_token, b, c }
+            \\        submit[#submit + 1] = { next_token, 0, b, c }
+            \\      elseif a == sleep_tag then
+            \\        next_token = next_token + 1
+            \\        waiting[next_token] = task
+            \\        inflight = inflight + 1
+            \\        submit[#submit + 1] = { next_token, 1, b }
             \\      elseif a == spawn_tag then
             \\        local child_group = { parent = task, results = {}, errors = {}, remaining = #b }
             \\        add_group(child_group, b)
@@ -763,8 +851,11 @@ const Runner = struct {
             \\      if task then
             \\        waiting[token] = nil
             \\        inflight = inflight - 1
-            \\        task.args = { reply[2], reply[3], reply[4] }
-            \\        task.n = 3
+            \\        local nargs = reply[2]
+            \\        local args = {}
+            \\        for j = 1, nargs do args[j] = reply[j + 2] end
+            \\        task.args = args
+            \\        task.n = nargs
             \\        enqueue(task)
             \\      end
             \\    end
@@ -776,12 +867,29 @@ const Runner = struct {
             _ = lua.c.lua_error(state);
         }
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
+        lua.c.lua_pushlightuserdata(state, &sleep_call_tag);
         lua.c.lua_pushlightuserdata(state, &parallel_spawn_tag);
         lua.c.lua_pushcclosure(state, luaBatchCall, 0);
-        lua.c.lua_callk(state, 3, 1, 0, null);
+        lua.c.lua_callk(state, 4, 1, 0, null);
         lua.c.lua_setfield(state, -2, "parallel");
 
         lua.c.lua_setglobal(state, "jig");
+    }
+
+    fn luaTimeSleep(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const seconds = library.parseSleepSeconds(state);
+        if (lua.c.lua_isyieldable(state) == 0) {
+            return lua.raise(state, "jig.time.sleep cannot run inside a C callback such as table.sort", .{});
+        }
+        lua.c.lua_settop(state, 0);
+        lua.c.lua_pushlightuserdata(state, &sleep_call_tag);
+        lua.c.lua_pushnumber(state, seconds);
+        return lua.c.lua_yieldk(state, 2, 0, afterSleepYield);
+    }
+
+    fn afterSleepYield(_: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
+        return 1;
     }
 
     fn luaProgress(raw: ?lua.State) callconv(.c) c_int {
@@ -1367,17 +1475,32 @@ const PushPoolReplies = struct {
 
 fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
     const state = vm.state;
-    if (lua.c.lua_checkstack(state, 6) == 0) lua.raise(state, "not enough stack space", .{});
+    if (lua.c.lua_checkstack(state, 7) == 0) lua.raise(state, "not enough stack space", .{});
     if (lua.c.lua_checkstack(payload.thread, 1) == 0) lua.raise(state, "not enough stack space", .{});
     lua.c.lua_createtable(state, @intCast(payload.replies.len), 0);
     for (payload.replies, 0..) |reply, index| {
-        lua.c.lua_createtable(state, 4, 0);
-        lua.c.lua_pushinteger(state, @intCast(reply.token));
-        lua.c.lua_rawseti(state, -2, 1);
-        pushResultTriple(state, payload.arena, reply.result);
-        lua.c.lua_rawseti(state, -4, 4);
-        lua.c.lua_rawseti(state, -3, 3);
-        lua.c.lua_rawseti(state, -2, 2);
+        switch (reply.payload) {
+            .tool => |result| {
+                lua.c.lua_createtable(state, 5, 0);
+                lua.c.lua_pushinteger(state, @intCast(reply.token));
+                lua.c.lua_rawseti(state, -2, 1);
+                lua.c.lua_pushinteger(state, 3);
+                lua.c.lua_rawseti(state, -2, 2);
+                pushResultTriple(state, payload.arena, result);
+                lua.c.lua_rawseti(state, -4, 5);
+                lua.c.lua_rawseti(state, -3, 4);
+                lua.c.lua_rawseti(state, -2, 3);
+            },
+            .sleep => |ok| {
+                lua.c.lua_createtable(state, 3, 0);
+                lua.c.lua_pushinteger(state, @intCast(reply.token));
+                lua.c.lua_rawseti(state, -2, 1);
+                lua.c.lua_pushinteger(state, 1);
+                lua.c.lua_rawseti(state, -2, 2);
+                lua.c.lua_pushboolean(state, @intFromBool(ok));
+                lua.c.lua_rawseti(state, -2, 3);
+            },
+        }
         lua.c.lua_rawseti(state, -2, @intCast(index + 1));
     }
     lua.c.lua_xmove(state, payload.thread, 1);
@@ -1407,17 +1530,49 @@ fn readPoolSubmitProtected(vm: *lua.Vm, payload: *ReadPoolSubmit) void {
             lua.raise(state, "invalid batch entry", .{});
         }
         lua.c.lua_settop(state, -2);
-        if (lua.c.lua_rawgeti(state, -1, 2) != lua.c.LUA_TSTRING) {
-            lua.raise(state, "invalid batch tool name", .{});
-        }
-        const name = payload.arena.dupe(u8, lua.string(state, -1).?) catch lua.raise(state, "out of memory", .{});
+        _ = lua.c.lua_rawgeti(state, -1, 2);
+        var kind_ok: c_int = 0;
+        const kind_val = lua.c.lua_tointegerx(state, -1, &kind_ok);
         lua.c.lua_settop(state, -2);
-        if (lua.c.lua_rawgeti(state, -1, 3) != lua.c.LUA_TSTRING) {
-            lua.raise(state, "invalid batch tool arguments", .{});
+        if (kind_ok == 0) lua.raise(state, "invalid batch entry kind", .{});
+        switch (kind_val) {
+            0 => {
+                if (lua.c.lua_rawgeti(state, -1, 3) != lua.c.LUA_TSTRING) {
+                    lua.raise(state, "invalid batch tool name", .{});
+                }
+                const name = payload.arena.dupe(u8, lua.string(state, -1).?) catch lua.raise(
+                    state,
+                    "out of memory",
+                    .{},
+                );
+                lua.c.lua_settop(state, -2);
+                if (lua.c.lua_rawgeti(state, -1, 4) != lua.c.LUA_TSTRING) {
+                    lua.raise(state, "invalid batch tool arguments", .{});
+                }
+                const args_json = payload.arena.dupe(u8, lua.string(state, -1).?) catch lua.raise(
+                    state,
+                    "out of memory",
+                    .{},
+                );
+                lua.c.lua_settop(state, -3);
+                slot.* = .{
+                    .token = @intCast(token_val),
+                    .payload = .{ .tool = .{ .name = name, .args_json = args_json } },
+                };
+            },
+            1 => {
+                if (lua.c.lua_rawgeti(state, -1, 3) != lua.c.LUA_TNUMBER) {
+                    lua.raise(state, "invalid batch sleep duration", .{});
+                }
+                const seconds = lua.c.lua_tonumberx(state, -1, null);
+                lua.c.lua_settop(state, -3);
+                slot.* = .{
+                    .token = @intCast(token_val),
+                    .payload = .{ .sleep = seconds },
+                };
+            },
+            else => lua.raise(state, "invalid batch entry kind", .{}),
         }
-        const args_json = payload.arena.dupe(u8, lua.string(state, -1).?) catch lua.raise(state, "out of memory", .{});
-        lua.c.lua_settop(state, -3);
-        slot.* = .{ .token = @intCast(token_val), .name = name, .args_json = args_json };
     }
     lua.c.lua_settop(state, table_index - 1);
     payload.calls = list;
@@ -1675,6 +1830,10 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_touserdata(thread.state, -3) == @as(*anyopaque, &tool_call_tag) and
                     lua.c.lua_type(thread.state, -2) == lua.c.LUA_TSTRING and
                     lua.c.lua_type(thread.state, -1) == lua.c.LUA_TSTRING;
+                const is_sleep_call = yielded == 2 and
+                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
+                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &sleep_call_tag) and
+                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TNUMBER;
                 const is_batch_call = yielded == 2 and
                     lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
                     lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &batch_call_tag) and
@@ -1697,6 +1856,15 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                         return failProtected(vm, &runner, thread.state);
                     };
                     resume_args = 3;
+                } else if (is_sleep_call) {
+                    const seconds = lua.c.lua_tonumberx(thread.state, -1, null);
+                    lua.c.lua_settop(thread.state, -3);
+                    const ok = library.sleepInterruptible(run_ctx.io, seconds, run_ctx.abort, null);
+                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                        return failScript(vm, &runner, thread.state, reason);
+                    }
+                    lua.c.lua_pushboolean(thread.state, @intFromBool(ok));
+                    resume_args = 1;
                 } else if (is_batch_call) {
                     var step_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
                     defer step_scratch.deinit();
@@ -3776,4 +3944,78 @@ test "lua tool rejects non-finite or negative timeouts, guards backtracking patt
     snap_ctx.lua_runtime = .{ .ctx = &sentinel };
     const snap = try snap_ctx.snapshot(arena);
     try testing.expectEqual(@as(?*anyopaque, &sentinel), snap.lua_runtime.?.ctx);
+}
+
+test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel interruptible sleep" {
+    var dir: tools.TestDir = try .init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    var ctx = dir.context();
+    ctx.gpa = testing.allocator;
+    ctx.lua.calls = 1;
+
+    const out = try execute(ctx, arena, .{
+        .script = .{ .value =
+        \\assert(jig.platform.os == "macos" or jig.platform.os == "linux")
+        \\assert(type(jig.platform.arch) == "string" and #jig.platform.arch > 0)
+        \\assert(jig.crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        \\local id = jig.crypto.randomuuid()
+        \\assert(id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-4%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"))
+        \\assert(#jig.crypto.randombytes(32) == 32)
+        \\local now = jig.time.now()
+        \\local mono = jig.time.monotonic()
+        \\assert(now > 1e9 and mono >= 0)
+        \\assert(jig.time.date(nil, 0) == "1970-01-01T00:00:00Z")
+        \\local parts = jig.time.date("!*t", 1796048459)
+        \\assert(parts.year == 2026 and parts.month == 11 and parts.day == 30)
+        \\assert(jig.time.sleep(0) == true)
+        \\-- Concurrent sleeps do not count against the 1-call tool budget.
+        \\local t0 = jig.time.monotonic()
+        \\local res, errs = jig.parallel(
+        \\  function() return jig.time.sleep(0.04) end,
+        \\  function() return jig.time.sleep(0.04) end,
+        \\  function() return jig.time.sleep(0.04) end
+        \\)
+        \\local dt = jig.time.monotonic() - t0
+        \\assert(errs[1] == nil and errs[2] == nil and errs[3] == nil)
+        \\assert(res[1] == true and res[2] == true and res[3] == true)
+        \\assert(dt < 0.11, "sleeps should run concurrently: " .. tostring(dt))
+        \\assert(not pcall(jig.time.sleep, -1))
+        \\return "ok"
+        },
+    });
+    try testing.expect(!out.is_error);
+    try testing.expectEqualStrings("ok", out.text);
+
+    // Timeout interrupts jig.time.sleep promptly.
+    const timed = try execute(ctx, arena, .{
+        .script = .{ .value = "jig.time.sleep(10)" },
+        .timeout = .{ .value = 0.05 },
+    });
+    try testing.expect(timed.is_error);
+    try testing.expect(std.mem.find(u8, timed.text, "stopped: time limit") != null);
+
+    // Abort interrupts parallel jig.time.sleep promptly.
+    var abort: Latch = .{};
+    var abort_ctx = ctx;
+    abort_ctx.abort = &abort;
+    const Setter = struct {
+        fn run(target: *Latch) void {
+            testing.io.sleep(.fromMilliseconds(30), .awake) catch return;
+            target.set(testing.io);
+        }
+    };
+    var setter = try testing.io.concurrent(Setter.run, .{&abort});
+    defer setter.cancel(testing.io);
+    const interrupted = try execute(abort_ctx, arena, .{
+        .script = .{ .value =
+        \\jig.parallel(
+        \\  function() jig.time.sleep(10) end,
+        \\  function() jig.time.sleep(10) end
+        \\)
+        },
+    });
+    try testing.expect(interrupted.is_error);
+    try testing.expect(std.mem.find(u8, interrupted.text, "interrupted") != null);
 }

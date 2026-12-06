@@ -1,5 +1,6 @@
 //! The standard library of jig for Lua: files, paths, commands and hashes.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
@@ -35,6 +36,13 @@ pub const crypto_functions = .{
     .{ "sha256", cryptoSha256 },
 };
 
+pub const time_functions = .{
+    .{ "now", timeNow },
+    .{ "monotonic", timeMonotonic },
+    .{ "sleep", timeSleepHost },
+    .{ "date", timeDate },
+};
+
 pub const global_functions = .{
     .{ "loadfile", luaLoadfile },
     .{ "dofile", luaDofile },
@@ -42,6 +50,13 @@ pub const global_functions = .{
 
 /// The most bytes returned by `jig.crypto.randombytes`.
 const max_random = 1024 * 1024;
+/// Upper bound on `jig.time.sleep` duration in seconds.
+const max_sleep_seconds: f64 = 1e9;
+/// Maximum `jig.time.date` format string length in bytes.
+const max_date_fmt_bytes = 256;
+/// Allowed Unix timestamp range for `jig.time.date` (0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z).
+const min_date_timestamp: f64 = -62_135_596_800.0;
+const max_date_timestamp: f64 = 253_402_300_799.0;
 
 /// Seconds that `jig.exec` waits for a command when it is given no timeout.
 const default_timeout: f64 = 30;
@@ -966,8 +981,99 @@ const CommandRun = struct {
     }
 };
 
+/// Pushes `{ os = ..., arch = ... }` onto the Lua stack.
+pub fn pushPlatformTable(state: State) void {
+    c.lua_createtable(state, 0, 2);
+    lua.pushString(state, @tagName(builtin.os.tag));
+    c.lua_setfield(state, -2, "os");
+    lua.pushString(state, @tagName(builtin.cpu.arch));
+    c.lua_setfield(state, -2, "arch");
+}
+
+/// Pushes the `jig.crypto` table (`randomuuid`, `randombytes`, `sha256`) bound to `io_ptr`.
+pub fn pushCryptoTable(state: State, io_ptr: *const std.Io) void {
+    c.lua_createtable(state, 0, crypto_functions.len);
+    inline for (crypto_functions) |entry| {
+        c.lua_pushlightuserdata(state, @constCast(io_ptr));
+        c.lua_pushcclosure(state, entry[1], 1);
+        c.lua_setfield(state, -2, entry[0]);
+    }
+}
+
+/// Pushes the `jig.time` table (`now`, `monotonic`, `sleep`, `date`).
+/// `now`, `monotonic`, and `date` bind `io_ptr`; `sleep` binds `sleep_ctx`.
+pub fn pushTimeTable(
+    state: State,
+    io_ptr: *const std.Io,
+    sleep_fn: c.lua_CFunction,
+    sleep_ctx: *anyopaque,
+) void {
+    c.lua_createtable(state, 0, time_functions.len);
+    c.lua_pushlightuserdata(state, @constCast(io_ptr));
+    c.lua_pushcclosure(state, timeNow, 1);
+    c.lua_setfield(state, -2, "now");
+    c.lua_pushlightuserdata(state, @constCast(io_ptr));
+    c.lua_pushcclosure(state, timeMonotonic, 1);
+    c.lua_setfield(state, -2, "monotonic");
+    c.lua_pushlightuserdata(state, sleep_ctx);
+    c.lua_pushcclosure(state, sleep_fn, 1);
+    c.lua_setfield(state, -2, "sleep");
+    c.lua_pushlightuserdata(state, @constCast(io_ptr));
+    c.lua_pushcclosure(state, timeDate, 1);
+    c.lua_setfield(state, -2, "date");
+}
+
+/// Validates and returns the `seconds` argument to `jig.time.sleep`.
+pub fn parseSleepSeconds(state: State) f64 {
+    if (c.lua_type(state, 1) != c.LUA_TNUMBER) {
+        lua.raise(state, "jig.time.sleep: seconds must be a finite non-negative number", .{});
+    }
+    const seconds = c.lua_tonumberx(state, 1, null);
+    if (!std.math.isFinite(seconds) or seconds < 0 or seconds > max_sleep_seconds) {
+        lua.raise(state, "jig.time.sleep: seconds must be a finite non-negative number", .{});
+    }
+    return seconds;
+}
+
+/// Sleeps for `seconds` unless `abort`, `cancel`, or `io` cancellation wakes it early.
+/// Returns `true` if the full duration elapsed, `false` if interrupted.
+pub fn sleepInterruptible(
+    io: std.Io,
+    seconds: f64,
+    abort: ?*const Latch,
+    cancel: ?*const Latch,
+) bool {
+    if (abort) |latch| if (latch.isSet()) return false;
+    if (cancel) |latch| if (latch.isSet()) return false;
+    if (seconds <= 0) return true;
+    const ns: i96 = @intFromFloat(@round(seconds * @as(f64, @floatFromInt(std.time.ns_per_s))));
+    if (ns <= 0) return true;
+
+    var wake: std.Io.Event = .unset;
+    var abort_listener: Latch.Listener = .{ .event = &wake };
+    var cancel_listener: Latch.Listener = .{ .event = &wake };
+    if (abort) |latch| latch.listen(io, &abort_listener);
+    defer if (abort) |latch| latch.unlisten(io, &abort_listener);
+    if (cancel) |latch| latch.listen(io, &cancel_listener);
+    defer if (cancel) |latch| latch.unlisten(io, &cancel_listener);
+    if (wake.isSet()) return false;
+
+    wake.waitTimeout(io, .{
+        .duration = .{ .raw = .{ .nanoseconds = ns }, .clock = .awake },
+    }) catch |err| switch (err) {
+        error.Timeout => return true,
+        error.Canceled => return false,
+    };
+    return false;
+}
+
+fn ioOf(state: State) std.Io {
+    const ptr: *const std.Io = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    return ptr.*;
+}
+
 fn randomFill(state: State, buffer: []u8) void {
-    Host.of(state).io.randomSecure(buffer) catch |err| lua.raise(state, "no random bytes: {t}", .{err});
+    ioOf(state).randomSecure(buffer) catch |err| lua.raise(state, "no random bytes: {t}", .{err});
 }
 
 fn cryptoRandomUuid(state_or_null: ?State) callconv(.c) c_int {
@@ -991,9 +1097,11 @@ fn cryptoRandomBytes(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const count = c.luaL_checkinteger(state, 1);
     if (count < 0 or count > max_random) _ = c.luaL_argerror(state, 1, "must be from 0 to 1 MiB");
-    const bytes = Host.of(state).jobArena().alloc(u8, @intCast(count)) catch outOfMemory(state);
-    randomFill(state, bytes);
-    lua.pushString(state, bytes);
+    const len: usize = @intCast(count);
+    var buf: c.luaL_Buffer = undefined;
+    const ptr = c.luaL_buffinitsize(state, &buf, len);
+    if (len > 0) randomFill(state, ptr[0..len]);
+    c.luaL_pushresultsize(&buf, len);
     return 1;
 }
 
@@ -1002,6 +1110,170 @@ fn cryptoSha256(state_or_null: ?State) callconv(.c) c_int {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(checkString(state, 1), &digest, .{});
     lua.pushString(state, &std.fmt.bytesToHex(digest, .lower));
+    return 1;
+}
+
+fn timeNow(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const ns = std.Io.Clock.real.now(ioOf(state)).nanoseconds;
+    c.lua_pushnumber(state, @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(std.time.ns_per_s)));
+    return 1;
+}
+
+fn timeMonotonic(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const ns = std.Io.Clock.awake.now(ioOf(state)).nanoseconds;
+    c.lua_pushnumber(state, @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(std.time.ns_per_s)));
+    return 1;
+}
+
+const SleepWait = struct {
+    seconds: f64,
+    abort: ?*const Latch,
+    cancel: ?*const Latch,
+    completed: bool = false,
+    wait: LuaActor.Wait,
+
+    fn run(raw: *anyopaque, io: std.Io) void {
+        const self: *SleepWait = @ptrCast(@alignCast(raw));
+        self.completed = sleepInterruptible(io, self.seconds, self.abort, self.cancel);
+    }
+
+    fn finish(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null.?;
+        const self: *SleepWait = @ptrFromInt(@as(usize, @intCast(context)));
+        c.lua_pushboolean(state, @intFromBool(self.completed));
+        return 1;
+    }
+};
+
+pub fn timeSleepHost(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const seconds = parseSleepSeconds(state);
+    const host = Host.of(state);
+    if (host.lua_actor.canWait(state)) {
+        const work = host.jobArena().create(SleepWait) catch outOfMemory(state);
+        work.* = .{
+            .seconds = seconds,
+            .abort = host.vm.abort,
+            .cancel = host.vm.cancel,
+            .wait = .{ .ctx = work, .run = SleepWait.run },
+        };
+        return host.lua_actor.wait(state, &work.wait, SleepWait.finish, @intCast(@intFromPtr(work)));
+    }
+    const ok = sleepInterruptible(host.io, seconds, host.vm.abort, host.vm.cancel);
+    c.lua_pushboolean(state, @intFromBool(ok));
+    return 1;
+}
+
+const Tm = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+    gmtoff: c_long,
+    zone: ?[*:0]const u8,
+};
+
+extern "c" fn gmtime_r(time: *const c_long, result: *Tm) ?*Tm;
+extern "c" fn localtime_r(time: *const c_long, result: *Tm) ?*Tm;
+extern "c" fn strftime(buf: [*]u8, maxsize: usize, fmt: [*:0]const u8, tm: *const Tm) usize;
+
+fn isValidDateSpecifier(ch: u8) bool {
+    return switch (ch) {
+        'a', 'A', 'b', 'B', 'c', 'C', 'd', 'D', 'e', 'F', 'g', 'G', 'h', 'H', 'I', 'j', 'm', 'M', 'n',
+        'p', 'r', 'R', 'S', 't', 'T', 'u', 'U', 'V', 'w', 'W', 'x', 'X', 'y', 'Y', 'z', 'Z', '%',
+        => true,
+        else => false,
+    };
+}
+
+fn timeDate(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const fmt: []const u8 = if (c.lua_isnoneornil(state, 1))
+        "!%Y-%m-%dT%H:%M:%SZ"
+    else if (c.lua_type(state, 1) == c.LUA_TSTRING)
+        lua.string(state, 1).?
+    else
+        lua.raise(state, "jig.time.date: format must be a string", .{});
+
+    if (fmt.len > max_date_fmt_bytes) {
+        lua.raise(state, "jig.time.date: format string is too long", .{});
+    }
+    if (std.mem.findScalar(u8, fmt, 0) != null) {
+        lua.raise(state, "jig.time.date: format cannot contain NUL bytes", .{});
+    }
+
+    const secs_f: f64 = if (c.lua_isnoneornil(state, 2)) blk: {
+        const ns = std.Io.Clock.real.now(ioOf(state)).nanoseconds;
+        break :blk @as(f64, @floatFromInt(@divFloor(ns, std.time.ns_per_s)));
+    } else if (c.lua_type(state, 2) == c.LUA_TNUMBER)
+        c.lua_tonumberx(state, 2, null)
+    else
+        lua.raise(state, "jig.time.date: timestamp must be a finite number", .{});
+
+    if (!std.math.isFinite(secs_f) or secs_f < min_date_timestamp or secs_f > max_date_timestamp) {
+        lua.raise(state, "jig.time.date: timestamp out of range", .{});
+    }
+    const secs: c_long = @intFromFloat(@floor(secs_f));
+
+    const utc = fmt.len > 0 and fmt[0] == '!';
+    const spec = if (utc) fmt[1..] else fmt;
+
+    var tm: Tm = undefined;
+    const converted = if (utc) gmtime_r(&secs, &tm) else localtime_r(&secs, &tm);
+    if (converted == null) lua.raise(state, "jig.time.date: timestamp out of range", .{});
+
+    if (std.mem.eql(u8, spec, "*t")) {
+        c.lua_createtable(state, 0, 9);
+        c.lua_pushinteger(state, tm.year + 1900);
+        c.lua_setfield(state, -2, "year");
+        c.lua_pushinteger(state, tm.mon + 1);
+        c.lua_setfield(state, -2, "month");
+        c.lua_pushinteger(state, tm.mday);
+        c.lua_setfield(state, -2, "day");
+        c.lua_pushinteger(state, tm.hour);
+        c.lua_setfield(state, -2, "hour");
+        c.lua_pushinteger(state, tm.min);
+        c.lua_setfield(state, -2, "min");
+        c.lua_pushinteger(state, tm.sec);
+        c.lua_setfield(state, -2, "sec");
+        c.lua_pushinteger(state, tm.wday + 1);
+        c.lua_setfield(state, -2, "wday");
+        c.lua_pushinteger(state, tm.yday + 1);
+        c.lua_setfield(state, -2, "yday");
+        c.lua_pushboolean(state, @intFromBool(tm.isdst > 0));
+        c.lua_setfield(state, -2, "isdst");
+        return 1;
+    }
+
+    var idx: usize = 0;
+    while (idx < spec.len) : (idx += 1) {
+        if (spec[idx] != '%') continue;
+        if (idx + 1 >= spec.len or !isValidDateSpecifier(spec[idx + 1])) {
+            lua.raise(state, "jig.time.date: invalid conversion specifier in format", .{});
+        }
+        idx += 1;
+    }
+
+    if (spec.len == 0) {
+        lua.pushString(state, "");
+        return 1;
+    }
+
+    var fmt_z: [max_date_fmt_bytes + 1]u8 = undefined;
+    @memcpy(fmt_z[0..spec.len], spec);
+    fmt_z[spec.len] = 0;
+
+    var out: [1024]u8 = undefined;
+    const written = strftime(&out, out.len, @ptrCast(&fmt_z), &tm);
+    if (written == 0) lua.raise(state, "jig.time.date: formatted result is too long", .{});
+    lua.pushString(state, out[0..written]);
     return 1;
 }
 
@@ -1383,7 +1655,96 @@ test "crypto hashes text and makes random ids and bytes" {
         \\local id = crypto.randomuuid()
         \\assert(id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-4%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"), id)
         \\assert(id ~= crypto.randomuuid() and id == id:lower())
+        \\assert(#crypto.randombytes(0) == 0)
         \\assert(#crypto.randombytes(16) == 16 and crypto.randombytes(16) ~= crypto.randombytes(16))
         \\assert(not pcall(crypto.randombytes, 1024 * 1024 + 1))
     );
+}
+
+test "time exposes now, monotonic, date, and interruptible sleep" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local t1 = jig.time.now()
+        \\local m1 = jig.time.monotonic()
+        \\assert(type(t1) == "number" and t1 > 1e9)
+        \\assert(type(m1) == "number" and m1 >= 0)
+        \\assert(jig.time.sleep(0) == true)
+        \\assert(jig.time.sleep(0.01) == true)
+        \\assert(jig.time.monotonic() >= m1)
+        \\assert(jig.time.date(nil, 0) == "1970-01-01T00:00:00Z")
+        \\assert(jig.time.date("!%Y-%m-%d %H:%M:%S", 1796048459) == "2026-11-30 14:20:59")
+        \\local parts = jig.time.date("!*t", 1796048459)
+        \\assert(parts.year == 2026 and parts.month == 11 and parts.day == 30)
+        \\assert(parts.hour == 14 and parts.min == 20 and parts.sec == 59)
+        \\assert(parts.wday == 2 and parts.yday == 334 and parts.isdst == false)
+        \\local local_parts = jig.time.date("*t", 1796048459)
+        \\assert(local_parts.year == 2026 and local_parts.month >= 1 and local_parts.month <= 12)
+        \\assert(not pcall(jig.time.sleep, -1))
+        \\assert(not pcall(jig.time.sleep, 0 / 0))
+        \\assert(not pcall(jig.time.sleep, 1 / 0))
+        \\assert(not pcall(jig.time.date, "!%q", 0))
+        \\assert(not pcall(jig.time.date, "!%", 0))
+        \\assert(not pcall(jig.time.date, nil, 0 / 0))
+        \\assert(jig.platform.os == "macos" or jig.platform.os == "linux")
+    );
+
+    var abort: Latch = .{};
+    const Setter = struct {
+        fn run(target: *Latch) void {
+            testing.io.sleep(.fromMilliseconds(25), .awake) catch return;
+            target.set(testing.io);
+        }
+    };
+    var setter = try testing.io.concurrent(Setter.run, .{&abort});
+    defer setter.cancel(testing.io);
+    try t.loadWith(
+        \\local t0 = jig.time.monotonic()
+        \\assert(jig.time.sleep(10) == false)
+        \\assert(jig.time.monotonic() - t0 < 2)
+    , &abort);
+}
+
+test "time.sleep yields without blocking other Lua callbacks" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local started = false
+        \\local flag = "waiting"
+        \\jig.tool { name = "nap", execute = function()
+        \\  started = true
+        \\  assert(jig.time.sleep(0.06) == true)
+        \\  return flag
+        \\end }
+        \\jig.tool { name = "poke", execute = function()
+        \\  if not started then return "not_started" end
+        \\  flag = "poked"
+        \\  return "ok"
+        \\end }
+    );
+    const reg = t.builder.registry();
+    var base_ctx = t.dir.context();
+    base_ctx.tools = .{ .registry = &reg };
+    const CallTask = struct {
+        fn run(r: *const @TypeOf(reg), ctx: tools.Context, a: std.mem.Allocator) tools.Result {
+            return r.call(ctx, a, "nap", "{}");
+        }
+    };
+    var nap_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer nap_arena.deinit();
+    var nap = try testing.io.concurrent(CallTask.run, .{ &reg, base_ctx, nap_arena.allocator() });
+
+    var poke_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer poke_arena.deinit();
+    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5));
+    while (true) {
+        _ = poke_arena.reset(.retain_capacity);
+        const poke = reg.call(base_ctx, poke_arena.allocator(), "poke", "{}");
+        if (std.mem.eql(u8, poke.text, "ok")) break;
+        try testing.expect(std.Io.Timestamp.now(testing.io, .awake).durationTo(deadline).nanoseconds > 0);
+        try testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try testing.expectEqualStrings("poked", nap.await(testing.io).text);
 }

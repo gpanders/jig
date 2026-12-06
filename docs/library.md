@@ -82,7 +82,25 @@ jig.exec({ "/bin/sh", "-c", "ls | wc -l" })
 - `exec` returns `nil, err` if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
 - When called from a tool, hook, sandbox command callback, action, dialog callback, or `init.lua`, `exec` yields so other Lua code keeps running. When called from a Lua coroutine, all Lua execution blocks until the command exits. Keep those commands short.
 
+## Time
+
+`jig.time` provides wall-clock time, a monotonic clock, calendar formatting, and interruptible sleep. It is also available inside the `lua` tool.
+
+```lua
+local start = jig.time.monotonic()
+local wall = jig.time.now()                    -- fractional Unix seconds
+local iso = jig.time.date()                    -- default: "!%Y-%m-%dT%H:%M:%SZ"
+local parts = jig.time.date("!*t", wall)       -- { year, month, day, hour, min, sec, wday, yday, isdst }
+local ok = jig.time.sleep(0.5)                 -- true if elapsed, false if interrupted
+local elapsed = jig.time.monotonic() - start
+```
+
+- `jig.time.sleep(seconds)` yields in host callbacks and inside `jig.parallel` in the `lua` tool. It wakes immediately on interrupt or timeout.
+- `jig.time.date(format, timestamp)` prefixes `format` with `"!"` for UTC, or uses local time without `"!"`. Unknown format specifiers raise.
+
 ## Hashes and random values
+
+`jig.crypto` is available in both extensions and the `lua` tool.
 
 ```lua
 jig.crypto.sha256("abc")     -- "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -92,7 +110,7 @@ jig.crypto.randombytes(16)   -- 16 random bytes, at most 1 MiB
 
 ## Platform
 
-`jig.platform` holds the host operating system and CPU architecture as read-only strings:
+`jig.platform` holds the host operating system and CPU architecture as read-only strings. It is available in both extensions and the `lua` tool.
 
 ```lua
 jig.platform.os    -- "macos", "linux", ...

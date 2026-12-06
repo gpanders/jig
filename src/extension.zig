@@ -709,9 +709,10 @@ pub const Host = struct {
         c.lua_pushlightuserdata(state, self);
         c.lua_pushcclosure(state, library.exec, 1);
         c.lua_setfield(state, -2, "exec");
-        c.lua_createtable(state, 0, library.crypto_functions.len);
-        registerFunctions(state, self, library.crypto_functions);
+        library.pushCryptoTable(state, &self.io);
         c.lua_setfield(state, -2, "crypto");
+        library.pushTimeTable(state, &self.io, library.timeSleepHost, self);
+        c.lua_setfield(state, -2, "time");
         c.lua_createtable(state, 0, model_functions.len);
         registerFunctions(state, self, model_functions);
         c.lua_setfield(state, -2, "model");
@@ -741,9 +742,7 @@ pub const Host = struct {
         self.open_dialogs = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
         c.lua_createtable(state, 0, 0);
         c.lua_setfield(state, -2, "paths");
-        c.lua_createtable(state, 0, 2);
-        setString(state, "os", @tagName(builtin.os.tag));
-        setString(state, "arch", @tagName(builtin.cpu.arch));
+        library.pushPlatformTable(state);
         c.lua_setfield(state, -2, "platform");
         c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 2);
@@ -11454,12 +11453,16 @@ test "the type definitions have an entry for every function of jig" {
     inline for (library.crypto_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.crypto." ++ entry[0] ++ "(") != null);
     }
+    inline for (library.time_functions) |entry| {
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.time." ++ entry[0] ++ "(") != null);
+    }
     inline for (model_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.model." ++ entry[0] ++ "(") != null);
     }
     try testing.expect(std.mem.find(u8, types, "\njig.fs = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.time = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.model = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
@@ -11495,18 +11498,22 @@ test "the type definitions have an entry for every function of jig" {
         \\for _ in pairs(jig.crypto) do count = count + 1 end
         \\assert(count == {d}, count)
         \\count = 0
+        \\for _ in pairs(jig.time) do count = count + 1 end
+        \\assert(count == {d}, count)
+        \\count = 0
         \\for _ in pairs(jig.model) do count = count + 1 end
         \\assert(count == {d}, count)
         \\count = 0
         \\for _ in pairs(jig.platform) do count = count + 1 end
         \\assert(count == 2, count)
     , .{
-        functions.len + 11 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
+        functions.len + 12 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,
         library.path_functions.len,
         library.crypto_functions.len,
+        library.time_functions.len,
         model_functions.len,
     }));
 }
