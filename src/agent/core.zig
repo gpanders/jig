@@ -5129,10 +5129,84 @@ test "lua tool description in provider request includes LuaLS types for offered 
     try testing.expect(cm_desc != null);
     const desc = cm_desc.?;
     try testing.expect(std.mem.find(u8, desc, "80 tool calls") != null);
+    try testing.expect(std.mem.find(u8, desc, "50 model calls") != null);
+    try testing.expect(std.mem.find(u8, desc, "`jig.store`") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.models.text(req) end") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.read(args) end") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.bash(args) end") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
+}
+
+test "Core wires luaRuntime end to end across store, models, time, and read-only introspection" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    var options = testOptions(&.{});
+    options.registry = &dir.registry;
+    options.cwd = dir.root;
+    options.session_dir = dir.tmp.dir;
+    options.session_id = "e2e-lua";
+    options.lua = .{ .calls = 40, .model_calls = 10, .store_bytes = 64 * 1024 };
+
+    const script1 =
+        \\assert(io == nil and os == nil and debug == nil and require == nil)
+        \\assert(jig.fs == nil and jig.exec == nil and jig.auth == nil and jig.model == nil)
+        \\assert(jig.platform.os == "macos" or jig.platform.os == "linux")
+        \\assert(#jig.crypto.sha256("abc") == 64)
+        \\assert(jig.time.sleep(0) == true)
+        \\assert(jig.agent.id == "e2e-lua" and jig.agent.number == 0)
+        \\assert(jig.limits.calls == 40 and jig.limits.model_calls == 10)
+        \\local ms = jig.models.list()
+        \\assert(#ms >= 1 and ms[1].full_name == "fake/model", tostring(ms[1] and ms[1].full_name))
+        \\local agents = jig.agents.list()
+        \\assert(#agents == 1 and agents[1].number == 0 and agents[1].state == "running")
+        \\local entries, total = jig.history({ kind = "user" })
+        \\assert(total >= 1 and entries[1].text == "turn1")
+        \\local u = jig.usage()
+        \\assert(type(u) == "table" and type(u.input) == "number")
+        \\local r, e = jig.models.text({ prompt = "summarize" })
+        \\assert(e == nil and r.text == "model-reply", tostring(e))
+        \\assert(jig.store.set("helper", "return function(x) return x .. ':' .. jig.store.get('val') end"))
+        \\assert(jig.store.set("val", r.text))
+        \\return "saved"
+    ;
+    const script2 =
+        \\local fn = assert(load(jig.store.get("helper"), "=helper", "t"))()
+        \\return fn("reloaded")
+    ;
+    const args1 = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script1 }, .{});
+    const args2 = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script2 }, .{});
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{.{ .id = "c1", .name = "lua", .args_json = args1 }} },
+        // Reply consumed by jig.models.text inside script1.
+        .{ .text = &.{"model-reply"} },
+        // Final assistant reply after c1 returns.
+        .{ .text = &.{"done1"} },
+        // Turn 2 invokes lua in a fresh VM and loads persisted store helper.
+        .{ .calls = &.{.{ .id = "c2", .name = "lua", .args_json = args2 }} },
+        .{ .text = &.{"done2"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("turn1");
+    try harness.run("turn2");
+
+    // Verify tool_result of turn 1 and turn 2.
+    var saw_saved = false;
+    var saw_reloaded = false;
+    for (0..harness.script.requests.items.len) |idx| {
+        for (harness.request(idx).messages) |msg| {
+            if (msg == .tool_result) {
+                if (std.mem.eql(u8, msg.tool_result.text, "saved")) saw_saved = true;
+                if (std.mem.eql(u8, msg.tool_result.text, "reloaded:model-reply")) saw_reloaded = true;
+            }
+        }
+    }
+    try testing.expect(saw_saved);
+    try testing.expect(saw_reloaded);
 }
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
     const journal = try testing.allocator.create(Journal);

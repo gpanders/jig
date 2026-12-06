@@ -120,12 +120,18 @@ pub const definition = .{
     .name = "lua",
     .description = "Run a Lua script in a fresh sandboxed VM. Print what you want returned.",
     .prompt = &.{
-        "Use lua to combine or filter tool calls, run fan-out/fan-in batches with `jig.parallel`, or run " ++
+        "Use `lua` to combine or filter tool calls, run concurrent batches with `jig.parallel`, or run " ++
             "multi-step workflows in one call.",
         "Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
             "extra turns or context bloat.",
-        "Keep intermediate tool output in Lua variables, stay within the 200-call budget, and print concise " ++
-            "progress or a final summary (`print` streams live while running).",
+        "Use `jig.time.sleep(seconds)` for interruptible waits and polling backoff instead of shell sleeps. " ++
+            "It does not count toward the tool call limit.",
+        "Persist structured JSON checkpoints and reusable Lua helper source strings across calls with " ++
+            "`jig.store`. Load stored helpers with text-only `load(jig.store.get(key), \"=\" .. key, \"t\")()`.",
+        "Use `jig.models.text(req)` (including inside `jig.parallel`) for stateless classification, " ++
+            "summarization, or extraction without growing conversation context.",
+        "Keep intermediate tool output in Lua variables, stay within the tool and model call budgets, and " ++
+            "print concise progress or a final summary (`print` streams live while running).",
     },
     .visibility = .direct,
     .Args = Args,
@@ -175,39 +181,35 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
     var out: std.ArrayList(u8) = .empty;
     const mem_text = try tools.sizeText(arena, limits.memory);
     const out_text = try tools.sizeText(arena, limits.output_bytes);
+    const store_text = try tools.sizeText(arena, limits.store_bytes);
 
     try out.print(
         arena,
-        "Run a Lua 5.5 script in a fresh sandboxed VM. `print` streams live. Only printed output " ++
-            "and non-nil return values are returned.\n" ++
-            "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, text-only `load`, " ++
-            "`jig`. No `io`, `os`, `require`, or `debug`.\n" ++
-            "Call tools with `local text, err, details = jig.tools.<name>(args)` (blocks by default, " ++
-            "`background = true` detaches).\n" ++
-            "Concurrent branches: `local results, errors = jig.parallel(f1, f2, ...)` (non-lockstep, " ++
-            "nestable, max 16).\n" ++
-            "Catalog: `jig.catalog.search`, `describe`, `list`. " ++
-            "JSON: `jig.json.encode`, `decode`, `array`, `null`. " ++
-            "Progress: `jig.progress(text?)`.\n" ++
-            "Limits: {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
+        "Run Lua 5.5 in a fresh sandboxed VM. `print` streams live. Only printed output and non-nil " ++
+            "returns are kept. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
+            "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
+            "Tools: `local text, err, details = jig.tools.<name>(args)` (`background = true` detaches). " ++
+            "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
+            "`jig.models.text`).\n" ++
+            "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
+            "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
+            "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`), `jig.models.list()`.\n" ++
+            "Introspection: `jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
+            "`jig.history(opts?)`, `jig.usage()`, `jig.limits`.\n" ++
+            "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
-            "---@param text string?\n" ++
             "function jig.progress(text) end\n" ++
-            "---@param ... fun(): any\n" ++
             "---@return table results, table errors\n" ++
             "function jig.parallel(...) end\n" ++
-            "---@param query string\n" ++
+            "---@param req {{ model?: string, system?: string, prompt?: string, messages?: table[], " ++
+            "thinking?: string, max_output?: integer, timeout?: number }}\n" ++
+            "---@return table? reply, string? err\n" ++
+            "function jig.models.text(req) end\n" ++
             "---@param opts? {{ limit?: integer, prefix?: string }}\n" ++
-            "---@return {{ name: string, description: string, signature: string }}[]\n" ++
             "function jig.catalog.search(query, opts) end\n" ++
-            "---@param name string\n" ++
-            "---@return {{ name: string, description: string, signature: string, parameters: table, " ++
-            "read_only: boolean }}?\n" ++
             "function jig.catalog.describe(name) end\n" ++
-            "---@param prefix? string\n" ++
-            "---@return {{ name: string, description: string }}[]\n" ++
             "function jig.catalog.list(prefix) end\n",
-        .{ mem_text, limits.calls, out_text, limits.output_lines },
+        .{ mem_text, limits.calls, limits.model_calls, store_text, out_text, limits.output_lines },
     );
 
     const UnlistedEntry = struct {

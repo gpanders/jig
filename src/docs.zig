@@ -224,8 +224,23 @@ test "the section of the prompt names the docs and how to search them" {
 
 fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
+    var table_prefix: ?[]const u8 = null;
     var lines = std.mem.splitScalar(u8, types, '\n');
     while (lines.next()) |line| {
+        if (table_prefix) |prefix| {
+            if (std.mem.startsWith(u8, line, "}")) {
+                table_prefix = null;
+                continue;
+            }
+            const trimmed = std.mem.trim(u8, line, " \t");
+            if (std.mem.findScalar(u8, trimmed, '=')) |eq| {
+                const field = std.mem.trim(u8, trimmed[0..eq], " \t");
+                if (field.len > 0 and (std.ascii.isAlphabetic(field[0]) or field[0] == '_')) {
+                    try names.append(arena, try arena.print("{s}.{s}", .{ prefix, field }));
+                }
+            }
+            continue;
+        }
         const start = if (std.mem.startsWith(u8, line, "function jig."))
             "function ".len
         else if (std.mem.startsWith(u8, line, "---@class jig."))
@@ -233,7 +248,11 @@ fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {
         else if (std.mem.startsWith(u8, line, "jig.")) 0 else continue;
         const rest = line[start..];
         const end = std.mem.findAny(u8, rest, " (:") orelse rest.len;
-        try names.append(arena, rest[0..end]);
+        const name = rest[0..end];
+        try names.append(arena, name);
+        if (start == 0 and std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " \t\r"), "= {")) {
+            table_prefix = name;
+        }
     }
     return names.items;
 }
@@ -261,11 +280,16 @@ test "every name of the Lua API in the docs is in its types" {
     };
     // Globals exposed only inside the `lua` tool's sandbox VM, not in `init.lua`.
     const lua_sandbox = [_][]const u8{
+        "jig.agent",
+        "jig.catalog",
         "jig.catalog.describe",
         "jig.catalog.list",
         "jig.catalog.search",
+        "jig.history",
+        "jig.jobs",
         "jig.parallel",
         "jig.progress",
+        "jig.usage",
     };
 
     var docs = try Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true });

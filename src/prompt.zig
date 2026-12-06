@@ -478,12 +478,18 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         "\nBackground jobs that this agent started. A tool call with background=true runs as a job and returns " ++
         "its number. An event arrives when a job ends.\n\n" ++
         "## lua\n\n" ++
-        "- Use lua to combine or filter tool calls, run fan-out/fan-in batches with `jig.parallel`, or run " ++
+        "- Use `lua` to combine or filter tool calls, run concurrent batches with `jig.parallel`, or run " ++
         "multi-step workflows in one call.\n" ++
         "- Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
         "extra turns or context bloat.\n" ++
-        "- Keep intermediate tool output in Lua variables, stay within the 200-call budget, and print concise " ++
-        "progress or a final summary (`print` and `io.write` stream live while running).\n" ++
+        "- Use `jig.time.sleep(seconds)` for interruptible waits and polling backoff instead of shell sleeps. " ++
+        "It does not count toward the tool call limit.\n" ++
+        "- Persist structured JSON checkpoints and reusable Lua helper source strings across calls with " ++
+        "`jig.store`. Load stored helpers with text-only `load(jig.store.get(key), \"=\" .. key, \"t\")()`.\n" ++
+        "- Use `jig.models.text(req)` (including inside `jig.parallel`) for stateless classification, " ++
+        "summarization, or extraction without growing conversation context.\n" ++
+        "- Keep intermediate tool output in Lua variables, stay within the tool and model call budgets, and " ++
+        "print concise progress or a final summary (`print` streams live while running).\n" ++
         \\
         \\## read
         \\
