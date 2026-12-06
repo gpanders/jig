@@ -516,8 +516,6 @@ pub const Tui = struct {
         id: protocol.RequestId,
         /// The text of a submit, kept until the core answers.
         prompt: ?Prompt = null,
-        /// The feed being subscribed, or null after the feed is freed.
-        subscribe: ?*Feed = null,
     };
 
     const Prompt = struct {
@@ -1338,7 +1336,6 @@ pub const Tui = struct {
                             agent.deinit(self.gpa);
                             return err;
                         };
-                        if (self.feedOf(agent.id)) |shown| if (shown.ended) try self.resubscribe(shown);
                     },
                     .agent_update => |agent| {
                         var replaced = false;
@@ -1527,11 +1524,9 @@ pub const Tui = struct {
                     .restart_failed => {},
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .invalid => try self.notify("the core cannot read a request from this UI"),
-                    .unknown_agent => if (sent.subscribe) |feed| {
-                        feed.ended = true;
-                    },
                     // The action, the dialog, the run or the agent ended before the request reached the core.
                     .unknown_action,
+                    .unknown_agent,
                     .unknown_model,
                     .unknown_job,
                     .unsupported,
@@ -1569,10 +1564,8 @@ pub const Tui = struct {
                     }
                     try self.setRestartPending(r.reason);
                 },
-                .subscribe => if (sent.subscribe) |feed| {
-                    feed.ended = false;
-                },
                 .detach,
+                .subscribe,
                 .unsubscribe,
                 .replay,
                 .interrupt,
@@ -1699,15 +1692,6 @@ pub const Tui = struct {
         }
         for (self.workspace.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
         try self.showChrome();
-    }
-
-    /// Subscribes to live events and replays the latest page of the root agent's transcript.
-    fn resubscribe(self: *Tui, feed: *Feed) !void {
-        feed.ended = false;
-        self.resetTranscript(feed, .all);
-        if (feed.usage) |old| old.deinit(self.gpa);
-        feed.usage = null;
-        try self.subscribe(feed);
     }
 
     fn subscribe(self: *Tui, feed: *Feed) !void {
@@ -2074,7 +2058,6 @@ pub const Tui = struct {
             if (sent.prompt) |*prompt| {
                 if (prompt.feed == feed) prompt.feed = null;
             }
-            if (sent.subscribe == feed) sent.subscribe = null;
         }
         if (self.opened and self.vx.caps.kitty_graphics and feed.transcript.images.data.items.len > 0) {
             // ziglint-ignore: Z026
@@ -2190,11 +2173,10 @@ pub const Tui = struct {
     /// Sends a request and keeps it, with the text of a submit, until the
     /// response. Returns false when the core refused it.
     fn request(self: *Tui, method: protocol.Request.Method, prompt: ?Prompt) bool {
-        const subscribed: ?*Feed = if (method == .subscribe) self.feedOf(method.subscribe) else null;
         if (!self.core.send(.{ .id = self.next_id, .method = method })) {
             return false;
         }
-        self.pending.appendAssumeCapacity(.{ .id = self.next_id, .prompt = prompt, .subscribe = subscribed });
+        self.pending.appendAssumeCapacity(.{ .id = self.next_id, .prompt = prompt });
         self.next_id +%= 1;
         return true;
     }
@@ -2360,11 +2342,19 @@ pub const Tui = struct {
         return out;
     }
 
-    fn stateLabel(state: protocol.Status.State) []const u8 {
+    fn hasRunningJobs(self: *const Tui, agent_id: []const u8) bool {
+        const wanted = protocol.bareId(if (agent_id.len == 0) self.rootId() else agent_id);
+        for (self.jobs.items) |job| {
+            if (job.status != null) continue;
+            if (std.mem.eql(u8, protocol.bareId(job.agent), wanted)) return true;
+        }
+        return false;
+    }
+
+    fn stateLabel(state: protocol.Status.State, has_jobs: bool) []const u8 {
         return switch (state) {
             .running => "running",
-            .idle => "idle with jobs running",
-            .quiescent => "idle",
+            .idle => if (has_jobs) "idle with jobs running" else "idle",
         };
     }
 
@@ -2377,21 +2367,20 @@ pub const Tui = struct {
     ) ![]const row_view.Segment {
         const agent = self.agentInfo(feed);
         const title = self.agentLabel(feed);
+        const has_jobs = self.hasRunningJobs(self.agentOf(feed));
         const state = if (feed.status.blocked != null)
             "waiting"
         else if (feed.status.run != null)
             "running"
-        else if (agent == null and feed.agent.len > 0)
-            "ended"
         else if (feed.failure != null)
             "failed"
         else
-            stateLabel(feed.status.state);
+            stateLabel(feed.status.state, has_jobs);
         var spans: std.ArrayList(row_view.Span) = .empty;
         if (agent) |found| {
             try spans.append(arena, .{ .text = try arena.print("{s} \u{b7} ", .{found.name}) });
         }
-        const role: content.Role = if (std.mem.eql(u8, state, stateLabel(.quiescent))) .muted else .normal;
+        const role: content.Role = if (std.mem.eql(u8, state, "idle")) .muted else .normal;
         try spans.append(arena, .{ .text = state, .style = .{ .role = role } });
         if (feed.status.run) |current| {
             const started = current.started_ms;
@@ -3785,7 +3774,10 @@ pub const Tui = struct {
             try ids_buf.append(arena, agent.id);
             var detail: std.Io.Writer.Allocating = .init(arena);
             try detail.writer.print("{s} {s}", .{ agent.name, agent.id });
-            const state = if (agent.status.blocked != null) "waiting on a dialog" else stateLabel(agent.status.state);
+            const state = if (agent.status.blocked != null)
+                "waiting on a dialog"
+            else
+                stateLabel(agent.status.state, self.hasRunningJobs(agent.id));
             try detail.writer.print(" · {s}", .{state});
             if (agent.status.activity) |activity| try detail.writer.print(" · {s}", .{activity.text});
             if (agent.status.failure) |failure| try detail.writer.print(" · failed: {s}", .{failure});
@@ -5803,12 +5795,12 @@ test "a pane's bar shows whether an idle agent has running jobs, and muted idle 
 
     try tui.openPane("s/1", .vertical);
     const one = tui.pane;
-    try harness.applyFor("s/1", .{ .status = .{ .state = .idle } });
+    try harness.apply(.{ .job_start = try makeAgentJob(testing.allocator, "s/1", "s/7", "c1", "bash", "work", 10) });
     const waiting = one.bar[1][one.bar[1].len - 1];
     try testing.expectEqualStrings("idle with jobs running", waiting.text);
     try testing.expectEqual(content.Role.normal, waiting.style.role);
 
-    try harness.applyFor("s/1", .{ .status = .{ .state = .quiescent } });
+    try harness.apply(.{ .job_end = .{ .id = try dupe("s/7"), .status = .completed, .ended_ms = 20 } });
     const idle = one.bar[1][one.bar[1].len - 1];
     try testing.expectEqualStrings("idle", idle.text);
     try testing.expectEqual(content.Role.muted, idle.style.role);
@@ -10367,35 +10359,6 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try tui.openAgentPicker();
     const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
-}
-
-test "subscribe unknown_agent marks the feed ended and a later subscribe clears it" {
-    var harness: Harness = undefined;
-    try harness.init();
-    defer harness.deinit();
-    const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    const before = harness.sent.requests.items.len;
-    try tui.openPane("s/1", .vertical);
-    const child_feed = tui.pane.feed;
-    try testing.expect(!child_feed.ended);
-
-    const sub_id = for (harness.sent.requests.items[before..]) |req| {
-        if (req.method == .subscribe and std.mem.eql(u8, req.method.subscribe, "s/1")) break req.id;
-    } else return error.TestUnexpectedResult;
-    try harness.apply(.{ .response = .{
-        .id = sub_id,
-        .outcome = .{ .err = .{ .code = .unknown_agent, .message = try dupe("gone") } },
-    } });
-    try testing.expect(child_feed.ended);
-
-    const again = harness.sent.requests.items.len;
-    try tui.subscribe(child_feed);
-    const sub_id_2 = for (harness.sent.requests.items[again..]) |req| {
-        if (req.method == .subscribe and std.mem.eql(u8, req.method.subscribe, "s/1")) break req.id;
-    } else return error.TestUnexpectedResult;
-    try harness.apply(.{ .response = .{ .id = sub_id_2, .outcome = .{ .result = .subscribe } } });
-    try testing.expect(!child_feed.ended);
 }
 
 test {

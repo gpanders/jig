@@ -11,8 +11,6 @@ export class Feed {
   available = $state(new SvelteMap<string, Available>());
   selection = $state({ model: "", level: null as Level | null });
   usage = $state<UsageReport | null>(null);
-  /** Whether the core did not list the agent when the feed subscribed. */
-  ended = false;
 
   constructor(readonly agent: string, fetch: (cursor: number, failed: () => void) => void) {
     this.transcript = new Transcript({ running: () => this.running, fetch });

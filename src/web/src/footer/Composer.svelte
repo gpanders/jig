@@ -16,12 +16,14 @@
   let composer = $state<HTMLElement>();
   let files = $state<HTMLInputElement>();
   let dropping = $state(false);
+  let shiftHeld = $state(false);
 
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
 
   const stop = $derived(feed.running && !pane.prompt.trim() && pane.attachments.length === 0);
-  const placeholder = $derived(connection.known(pane.agent) ? "Message jig" : "This agent ended");
+  const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
+  const placeholder = "Message jig";
 
   const cost = $derived.by(() => {
     if (!feed.usage) return "";
@@ -83,12 +85,26 @@
     return event.dataTransfer?.types?.includes("Files") ?? false;
   }
 
-  function sendOrStop() {
-    if (stop) request("interrupt", pane.agent);
-    else pane.submit(false);
+  function sendOrStop(event: MouseEvent) {
+    if (stop) {
+      if (event.shiftKey) pane.run("stop");
+      else request("interrupt", pane.agent);
+    } else {
+      pane.submit(false);
+    }
     prompt?.focus();
   }
 </script>
+
+<svelte:window
+  onkeydown={(event) => {
+    if (event.key === "Shift") shiftHeld = true;
+  }}
+  onkeyup={(event) => {
+    if (event.key === "Shift") shiftHeld = false;
+  }}
+  onblur={() => (shiftHeld = false)}
+/>
 
 <svelte:document
   onpaste={pasteAnywhere}
@@ -139,8 +155,8 @@
   <button
     class="icon-button send"
     type="button"
-    title={stop ? "Stop the current turn" : feed.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
-    aria-label={stop ? "Stop" : "Send"}
+    title={stop ? stopTitle : feed.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
+    aria-label={stop ? stopTitle : "Send"}
     onclick={sendOrStop}
   >
     {#if stop}

@@ -102,20 +102,19 @@ export class Connection {
     if (this.#live) this.request("unsubscribe", key);
   }
 
-  #resubscribe(feed: Feed) {
-    feed.ended = false;
-    feed.clear();
-    this.#subscribe(feed);
-  }
-
   #subscribe(feed: Feed) {
     if (this.agents.has(feed.agent)) {
-      feed.ended = false;
       this.request("subscribe", feed.agent);
-    } else {
-      feed.ended = true;
     }
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
+  }
+
+  hasRunningJobs(agent: string): boolean {
+    const target = rootId(agent);
+    for (const job of this.jobs.values()) {
+      if (!job.status && rootId(job.agent) === target) return true;
+    }
+    return false;
   }
 
   /** Marks the connection dead when the core ends. */
@@ -123,7 +122,7 @@ export class Connection {
     this.#live = false;
     this.dialogs = [];
     for (const feed of this.feeds.values()) {
-      feed.setStatus({ state: "quiescent", run: null, activity: null, blocked: null, retry: null, failure: null });
+      feed.setStatus({ state: "idle", run: null, activity: null, blocked: null, retry: null, failure: null });
     }
   }
 
@@ -162,7 +161,6 @@ export class Connection {
     const root = result.session.id;
     for (const feed of this.feeds.values()) {
       if (feed.agent !== root) this.#subscribe(feed);
-      else feed.ended = false;
     }
     if (!this.feeds.has(root)) this.request("unsubscribe", root);
   }
@@ -230,7 +228,6 @@ export class Connection {
         this.agents.set(key, message.params);
         const feed = this.feeds.get(key);
         if (feed) feed.selection = this.#selectionOf(key);
-        if (feed?.ended) this.#resubscribe(feed);
         if (!message.params.parent) listSessions();
         break;
       }

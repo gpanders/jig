@@ -3538,6 +3538,14 @@ const Harness = struct {
         }
     }
 
+    fn waitQuiescent(self: *Harness, id: []const u8) !void {
+        const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
+        while (!self.inspect(id).quiescent) {
+            if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+
     fn submit(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
         const answered = self.log.count(.response);
@@ -9944,8 +9952,8 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     harness.script.release();
     try harness.log.waitForRunEnds(2);
     const id = try arena.print("{s}/1", .{harness.core.id});
-    try harness.log.waitForState(id, .quiescent);
-    try harness.log.waitForState(harness.core.id, .quiescent);
+    try harness.waitQuiescent(id);
+    try harness.waitQuiescent(harness.core.id);
     result.was_unloaded = try harness.waitUnloaded(id, unload == .immediately);
     try testing.expect(harness.core.canRun(id, actions.compact.name));
 
@@ -9955,7 +9963,7 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     } };
     try testing.expectEqual(.ok, try harness.roundTrip(prompt));
     try harness.script.waitForCount(5);
-    try harness.log.waitForState(id, .quiescent);
+    try harness.waitQuiescent(id);
     try harness.waitIdle();
     try testing.expectEqual(5, harness.script.count());
 
@@ -10023,7 +10031,7 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
 
     try harness.submit("go");
     const grandchild_id = try arena.print("{s}/2", .{harness.core.id});
-    try harness.log.waitForState(grandchild_id, .quiescent);
+    try harness.waitQuiescent(grandchild_id);
     try harness.script.waitForCount(6);
 
     parent_finish.set(testing.io);
@@ -10620,7 +10628,7 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
     try harness.log.waitForRunEnds(1);
     root_ended.set(testing.io);
     try harness.script.waitForCount(5);
-    try harness.log.waitForState("20260102T030405-0123abcd/1", .quiescent);
+    try harness.waitQuiescent("20260102T030405-0123abcd/1");
     try harness.waitIdle();
 
     const again = harness.script.answered(2).?.messages;
@@ -12095,7 +12103,7 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
     } else return error.MissingToolResult;
     try testing.expectEqualStrings("interrupted agent 1. These prompts were in its queue:\n\ntyped", interrupted.text);
     try testing.expect(!try failedCall(&harness.log, "i"));
-    try harness.log.waitForState("s/1", .quiescent);
+    try harness.waitQuiescent("s/1");
 }
 
 test "stop action on an idle agent stops its bash job and the child agent whose work it owns" {
@@ -12155,8 +12163,8 @@ fn stopRequest(unload: Core.Unload) !void {
         .name = try testing.allocator.dupe(u8, "stop"),
     } };
     try testing.expectEqual(.ok, try harness.roundTrip(stop));
-    try harness.log.waitForState(UnloadDir.sid ++ "/1", .quiescent);
-    try harness.log.waitForState(UnloadDir.sid, .quiescent);
+    try harness.waitQuiescent(UnloadDir.sid ++ "/1");
+    try harness.waitQuiescent(UnloadDir.sid);
     try testing.expectEqual(0, jobs.running());
     try testing.expectEqual(4, harness.script.count());
 }
@@ -12264,8 +12272,8 @@ fn grandchildMessage(unload: Core.Unload) !void {
     try harness.script.waitForStep(1);
     gate.set(testing.io);
     try harness.script.waitForCount(4);
-    try harness.log.waitForState(UnloadDir.sid, .quiescent);
-    try harness.log.waitForState(UnloadDir.sid ++ "/2", .quiescent);
+    try harness.waitQuiescent(UnloadDir.sid);
+    try harness.waitQuiescent(UnloadDir.sid ++ "/2");
 
     const msg_res = harness.script.answered(1).?.messages;
     try testing.expectEqualStrings("job 1 tracks agent 2", msg_res[msg_res.len - 1].tool_result.text);
@@ -12347,6 +12355,7 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
         .text = try testing.allocator.dupe(u8, "more"),
     } });
     try harness.script.waitForStep(8);
+    try harness.log.waitForState(s2, .running);
 
     if (first == .interrupt) {
         const interrupted = harness.core.interruptFrom(arena, null, 1);
@@ -12357,11 +12366,11 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
     }
     const stopped = harness.core.stopFrom(arena, null, 0);
     try testing.expectEqualStrings("stopped agent 0", stopped.text);
-    for ([_][]const u8{ s3, s1, s0 }) |id| try harness.log.waitForState(id, .quiescent);
-    try testing.expectEqual(.running, harness.log.lastState(s2));
+    for ([_][]const u8{ s3, s1, s0 }) |id| try harness.waitQuiescent(id);
+    try testing.expect(harness.inspect(s2).running);
 
     _ = harness.core.stopFrom(arena, null, 2);
-    try harness.log.waitForState(s2, .quiescent);
+    try harness.waitQuiescent(s2);
     try testing.expectEqual(9, harness.script.count());
 }
 
@@ -12482,7 +12491,9 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
     try testing.expectEqual(.ok, try harness.roundTrip(follow));
     child_hold.set(testing.io);
     try harness.script.waitForCount(5);
-    try harness.log.waitForState(UnloadDir.sid, .quiescent);
+    try harness.waitQuiescent(UnloadDir.sid);
+    try harness.log.waitFor(.job_end, 1);
+    harness.log.collect();
 
     const woken = harness.script.answered(4).?.messages;
     try testing.expectEqualDeep(
@@ -12539,7 +12550,7 @@ test "interrupting a running agent leaves its running bash job alive" {
 
     const stopped = harness.core.stopFrom(arena, null, 0);
     try testing.expect(!stopped.is_error);
-    try harness.log.waitForState("s", .quiescent);
+    try harness.waitQuiescent("s");
     try testing.expectEqual(@as(usize, 0), jobs.running());
 }
 
@@ -12703,19 +12714,13 @@ test "an interrupted agent becomes quiescent after its remaining background job 
     turn_gate.set(testing.io);
     try harness.waitIdle();
     // Background job is still running, so agent is idle (not quiescent).
-    try testing.expectEqual(protocol.Status.State.idle, harness.inspect(harness.core.id).state);
+    try testing.expect(!harness.inspect(harness.core.id).quiescent);
 
     // Finish the background job: agent is waiting_for_user so event stays buffered,
-    // and agent must transition to .quiescent instead of staying .idle forever.
+    // and agent must become quiescent instead of staying non-quiescent forever.
     job_gate.set(testing.io);
-    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-    while (harness.inspect(harness.core.id).state != .quiescent) {
-        if (std.Io.Clock.awake.now(testing.io).nanoseconds >= deadline.nanoseconds) {
-            return error.TimedOut;
-        }
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
-    }
-    try testing.expectEqual(protocol.Status.State.quiescent, harness.inspect(harness.core.id).state);
+    try harness.waitQuiescent(harness.core.id);
+    try testing.expect(harness.inspect(harness.core.id).quiescent);
 }
 
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
@@ -13170,18 +13175,18 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
     const gate1 = try dir.tmp.dir.openFile(testing.io, "gate1", .{ .mode = .write_only });
     try gate1.writeStreamingAll(testing.io, "\n");
     gate1.close(testing.io);
-    try harness.log.waitForState("s/1", .quiescent);
+    try harness.waitQuiescent("s/1");
     try harness.script.waitForCount(6);
     try harness.log.waitForState("s", .idle);
 
     const gate0 = try dir.tmp.dir.openFile(testing.io, "gate0", .{ .mode = .write_only });
     try gate0.writeStreamingAll(testing.io, "\n");
     gate0.close(testing.io);
-    try harness.log.waitForState("s", .quiescent);
+    try harness.waitQuiescent("s");
     try testing.expectEqual(7, harness.script.count());
 }
 
-test "a prompt queued when a run ends starts the next run without a quiescent state between" {
+test "a prompt queued when a run ends starts the next run without an idle state between" {
     var gate: std.Io.Event = .unset;
     defer gate.set(testing.io);
     var harness: Harness = undefined;
@@ -13194,20 +13199,22 @@ test "a prompt queued when a run ends starts the next run without a quiescent st
 
     try harness.submit("first");
     try harness.script.waitForCount(1);
+    try harness.log.waitForState("s", .running);
     try harness.submit("second");
     gate.set(testing.io);
     try harness.script.waitForCount(2);
-    try harness.log.waitForState("s", .quiescent);
+    try harness.waitQuiescent("s");
+    try harness.log.waitForState("s", .idle);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const states = try harness.log.states(arena_state.allocator(), "s");
     const running = std.mem.findScalar(protocol.Status.State, states, .running).?;
-    const quiescent = std.mem.findScalarPos(protocol.Status.State, states, running, .quiescent).?;
-    try testing.expectEqual(states.len - 1, quiescent);
+    const idle_idx = std.mem.findScalarPos(protocol.Status.State, states, running, .idle).?;
+    try testing.expectEqual(states.len - 1, idle_idx);
 }
 
-test "an interrupt of an agent without a run fails and leaves its jobs running" {
+test "an interrupt of an agent without a run is a no-op and leaves its jobs running" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -13240,6 +13247,8 @@ test "an interrupt of an agent without a run fails and leaves its jobs running" 
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
+    try harness.script.waitForCount(2);
+    try harness.waitIdle();
     try harness.log.waitForState("s", .idle);
     try testing.expectEqual(
         Answered.ok,
@@ -13251,7 +13260,7 @@ test "an interrupt of an agent without a run fails and leaves its jobs running" 
     const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
     try gate.writeStreamingAll(testing.io, "\n");
     gate.close(testing.io);
-    try harness.log.waitForState("s", .quiescent);
+    try harness.waitQuiescent("s");
 }
 
 test "stop_job stops a running job and validates job ids" {
@@ -13821,7 +13830,7 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         } else return error.Timeout;
         harness.script.release();
         try harness.script.waitForCount(6);
-        try harness.log.waitForState("s/2", .quiescent);
+        try harness.waitQuiescent("s/2");
     }
 }
 
@@ -13890,7 +13899,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
     try listing.waitFor(.response, 1);
     const listed = try arena.dupe(protocol.Agent, listing.events.items[0].response.outcome.result.attach.agents);
     for (listed) |*agent| {
-        try testing.expectEqual(.quiescent, agent.status.state);
+        try testing.expectEqual(.idle, agent.status.state);
         agent.status = .{};
         agent.model = "";
     }
@@ -14109,7 +14118,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
     try third.waitFor(.response, 1);
     const kept = third.events.items[0].response.outcome.result.attach.agents;
     try testing.expectEqual(3, kept.len);
-    for (kept) |agent| try testing.expectEqual(.quiescent, agent.status.state);
+    for (kept) |agent| try testing.expectEqual(.idle, agent.status.state);
 }
 
 test "set_title updates an agent's title for every UI, updates status, persists across resume, and rejects bad ids" {

@@ -103,7 +103,7 @@ pub const Activity = struct {
 
 /// The status of an agent.
 pub const Status = struct {
-    state: State = .quiescent,
+    state: State = .idle,
     /// Its run. Null while it has none.
     run: ?Run = null,
     /// Its current activity. Null when idle.
@@ -117,13 +117,10 @@ pub const Status = struct {
     failure: ?[]const u8 = null,
 
     pub const State = enum {
-        /// It has a run.
-        running,
-        /// It has no run, but a job that it started still runs, or input
-        /// waits for it.
+        /// It has no active run.
         idle,
-        /// It has no run, no running job and no input that waits.
-        quiescent,
+        /// It has an active run.
+        running,
     };
 
     pub const Run = struct {

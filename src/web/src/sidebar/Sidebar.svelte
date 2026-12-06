@@ -492,6 +492,7 @@
             {#if current && nested && sidebar.agentsOpen}
               {#each agentRows as row (row.agent.id)}
                 {@const live = liveOf(row.agent.status)}
+                {@const hasJobs = sidebar.busyAgents.has(rootId(row.agent.id))}
                 <button
                   type="button"
                   class="session agent"
@@ -504,7 +505,7 @@
                     picked();
                   }}
                 >
-                  <span class="live {live.state}" class:jobs={row.agent.status.state === "idle"} title={stateLabel(agentState(row.agent.status))}></span>
+                  <span class="live {live.state}" class:jobs={row.agent.status.state === "idle" && hasJobs} title={stateLabel(agentState(row.agent.status, hasJobs))}></span>
                   <span class="text">
                     <span class="name">{row.agent.title || row.agent.name}</span>
                     {#if live.activity}

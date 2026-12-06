@@ -11,7 +11,7 @@
   const title = $derived(connection.title(pane.agent));
   const started = $derived(feed.status?.run?.started_ms ?? null);
   const clock = ticker(() => started != null);
-  const state = $derived(!connection.known(pane.agent) ? "ended" : feed.status ? agentState(feed.status) : "quiescent");
+  const state = $derived(feed.status ? agentState(feed.status, connection.hasRunningJobs(pane.agent)) : "idle");
   const focused = $derived(workspace.focused === pane);
   const zoomed = $derived(workspace.tab?.zoomed ?? false);
 </script>
@@ -60,8 +60,8 @@
   .icon-button svg { width: 15px; height: 15px; }
   .mark { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
   .mark.running { background: var(--accent); }
-  .mark.idle { background: var(--added); }
+  .mark.jobs { background: var(--added); }
   .mark.waiting { background: var(--warning); }
   .mark.failed { background: var(--error); }
-  .state.quiescent { color: var(--faint); }
+  .state.idle { color: var(--faint); }
 </style>

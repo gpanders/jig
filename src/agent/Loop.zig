@@ -1031,7 +1031,9 @@ pub const Node = struct {
     /// The activity that its last status reported.
     reported: ?Reported = null,
     /// The state that its last status reported.
-    state: protocol.Status.State = .quiescent,
+    state: protocol.Status.State = .idle,
+    /// Whether the agent was last seen quiescent (no run, no running jobs, no pending input).
+    quiescent: bool = true,
     /// The first error of its current or last run.
     failure: ?[]const u8 = null,
     /// The actions that its subscribers last got.
@@ -1651,7 +1653,7 @@ pub const Inspect = struct {
     running: bool = false,
     started: bool = false,
     waiting_model: bool = false,
-    state: protocol.Status.State = .quiescent,
+    quiescent: bool = true,
     /// The start of its reply so far.
     text: [16]u8 = undefined,
     text_len: usize = 0,
@@ -1667,7 +1669,7 @@ fn inspect(self: *Loop, seen: *Inspect) void {
     const agent = self.agentWith(seen.agent) orelse return;
     seen.running = agent.isActive();
     seen.started = agent.run_started_ms != null;
-    seen.state = self.stateOf(agent);
+    seen.quiescent = self.isQuiescent(agent);
     seen.waiting_model = if (agent.currentRunConst()) |run| run.state == .waiting_model else false;
     const text = agent.streaming.text.items;
     seen.text_len = @min(text.len, seen.text.len);
@@ -2075,7 +2077,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         buffer[count] = actions.compact;
         count += 1;
     }
-    if (self.stateOf(agent) != .quiescent) {
+    if (!self.isQuiescent(agent)) {
         buffer[count] = actions.stop;
         count += 1;
     }
@@ -2151,7 +2153,7 @@ fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, ar
         return ran;
     }
     if (std.mem.eql(u8, name, actions.stop.name)) {
-        if (self.stateOf(agent) == .quiescent) return false;
+        if (self.isQuiescent(agent)) return false;
         agent.return_to = caller_serial;
         self.stopAgent(agent);
         return true;
@@ -2193,7 +2195,7 @@ fn rootAgent(self: *const Loop) *Node {
 fn childCount(self: *const Loop) usize {
     var count: usize = 0;
     for (self.tree.all()) |agent| {
-        count += @intFromBool(agent.parent != null and self.stateOf(agent) != .quiescent);
+        count += @intFromBool(agent.parent != null and !self.isQuiescent(agent));
     }
     return count;
 }
@@ -2207,23 +2209,33 @@ fn isWaiting(self: *const Loop, agent: *const Node) bool {
     return self.hasRunningJobs(agent);
 }
 
-/// The state of `agent`. Input that waits keeps an agent without a run idle.
-fn stateOf(self: *const Loop, agent: *const Node) protocol.Status.State {
-    if (isBusy(agent)) return .running;
+/// Whether `agent` has no active run, no running jobs, and no wakeable input.
+fn isQuiescent(self: *const Loop, agent: *const Node) bool {
+    if (isBusy(agent)) return false;
     const wakeable_events = agent.events.items.len > 0 and !agent.machine.waiting_for_user and
         !agent.machine.out_of_memory;
-    if (agent.queued.items.len > 0 or wakeable_events or self.isWaiting(agent)) return .idle;
-    return .quiescent;
+    return agent.queued.items.len == 0 and !wakeable_events and !self.isWaiting(agent);
 }
 
-/// Sends the status of `agent` when its state changed.
+/// The wire state of `agent`: `running` while busy, else `idle`.
+fn stateOf(agent: *const Node) protocol.Status.State {
+    return if (isBusy(agent)) .running else .idle;
+}
+
+/// Sends the status and actions of `agent` when its state or quiescence changed.
 fn showState(self: *Loop, agent: *Node) void {
-    const now = self.stateOf(agent);
-    if (now == agent.state) return;
+    const now = stateOf(agent);
+    const now_quiescent = self.isQuiescent(agent);
+    const state_changed = now != agent.state;
+    const quiescence_changed = now_quiescent != agent.quiescent;
+    if (!state_changed and !quiescence_changed) return;
     agent.state = now;
-    if (now == .quiescent) self.finishWork(agent);
-    if (now == .quiescent and agent.parent != null) self.unload_pending = true;
-    self.sendStatus(agent);
+    agent.quiescent = now_quiescent;
+    if (quiescence_changed and now_quiescent) {
+        self.finishWork(agent);
+        if (agent.parent != null) self.unload_pending = true;
+    }
+    if (state_changed) self.sendStatus(agent);
     self.publishFor(agent, false);
 }
 
@@ -2250,7 +2262,7 @@ fn interrupt(self: *Loop, agent: *Node) bool {
 /// Ends `agent`'s run and stops its jobs. The agent becomes quiescent and
 /// runs again only for a new prompt.
 fn stopAgent(self: *Loop, agent: *Node) void {
-    if (agent.machine.stopping or self.stateOf(agent) == .quiescent) return;
+    if (agent.machine.stopping or self.isQuiescent(agent)) return;
     agent.abort.set(self.core.io);
     if (agent.session != null) return self.advanceAgent(agent, .stop);
     agent.machine.stopping = true;
@@ -3463,7 +3475,7 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
     if (outcome == .created) outcome.created.retain();
     self.prompted(target);
     if (sending.interrupt) _ = self.steer(target);
-    if (self.stateOf(target) == .quiescent) self.finishWork(target);
+    if (self.isQuiescent(target)) self.finishWork(target);
     return outcome;
 }
 
@@ -3566,7 +3578,7 @@ fn refuse(operation: *Core.Operation, reason: []const u8) void {
 /// work that completes when `target` becomes quiescent.
 fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *Node) void {
     const arena = operation.arena;
-    if (self.stateOf(target) == .quiescent) {
+    if (self.isQuiescent(target)) {
         if (!self.load(target)) return refuse(operation, "cannot read the history of the agent");
         if (target.parent != null) self.unload_pending = true;
         const outcome = workOutcome(self.core.gpa, target);
@@ -3859,7 +3871,7 @@ fn unloadQuiescent(self: *Loop) void {
     if (self.core.unload_quiescent == .never or self.stopping) return;
     for (self.tree.all()[1..]) |agent| {
         const session = agent.session orelse continue;
-        if (!session.canUnload() or self.stateOf(agent) != .quiescent) continue;
+        if (!session.canUnload() or !self.isQuiescent(agent)) continue;
         session.unload();
     }
 }

@@ -152,15 +152,13 @@ test("showing an agent in a pane moves the pane's subscription", () => {
   ]);
 });
 
-test("attaching clears connection.line, marks absent child feeds ended, and preserves user options", () => {
-  const { connection, sent, open, attach } = setup();
+test("attaching clears connection.line and preserves user options", () => {
+  const { connection, open, attach } = setup();
   app.optionsLoaded = false;
   app.options.timestamps = false;
   open("s");
-  const endedChild = open("s/9");
   attach();
   assert.equal(connection.line, null);
-  assert.equal(endedChild.feed.ended, true);
   assert.equal(app.optionsLoaded, true);
 
   app.options.timestamps = true;
@@ -168,14 +166,6 @@ test("attaching clears connection.line, marks absent child feeds ended, and pres
   second.open("s");
   second.attach();
   assert.equal(app.options.timestamps, true);
-
-  const before = sent.length;
-  connection.handle({
-    method: "agent_start",
-    params: { id: "s/9", parent: "s/0", call: "c9", name: "child", title: "", model: "n", level: null },
-  });
-  assert.equal(endedChild.feed.ended, false);
-  assert.ok(sent.slice(before).some((call) => call.method === "subscribe" && call.params === "s/9"));
 });
 
 test("agentless prompts_returned restores text to the focused pane and disconnect stops unsubscribe", () => {

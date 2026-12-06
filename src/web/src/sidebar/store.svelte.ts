@@ -60,6 +60,7 @@ export const sidebar = $state({
   current: "",
   viewing: null as string | null,
   agents: [] as Agent[],
+  busyAgents: new Set<string>(),
   agentsOpen: true,
   filter: "",
   sortBy: initialSort.by,

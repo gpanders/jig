@@ -15,27 +15,26 @@ export function liveOf(status: Status): LiveStatus {
   return { state: "idle", activity: null };
 }
 
-export type AgentState = "waiting" | "running" | "failed" | StatusState;
+export type AgentState = "waiting" | "running" | "failed" | "jobs" | "idle";
 
-/** "waiting" while a dialog waits for the user, else "running" during a run, else "failed" after a failed run, else the status's state. */
-export function agentState(status: Status): AgentState {
+/** "waiting" while a dialog waits for the user, else "running" during a run, else "failed" after a failed run, else "jobs" when idle with running jobs, else "idle". */
+export function agentState(status: Status, hasJobs = false): AgentState {
   if (status.blocked) return "waiting";
-  if (status.run) return "running";
+  if (status.run || status.state === "running") return "running";
   if (status.failure) return "failed";
-  return status.state;
+  return hasJobs ? "jobs" : "idle";
 }
 
-/** The words that show `state`: an agent that only waits on its jobs or input is idle with jobs running, and one with nothing left to do is idle. */
+/** The words that show `state`: an agent that only waits on its jobs is idle with jobs running, and one with nothing left to do is idle. */
 export function stateLabel(state: string): string {
-  if (state === "quiescent") return "idle";
-  if (state === "idle") return "idle with jobs running";
+  if (state === "jobs") return "idle with jobs running";
   return state;
 }
 
 /** The agent's id, or "main" for the root, then its state and activity. */
-export function agentHint(agent: Agent): string {
+export function agentHint(agent: Agent, hasJobs = false): string {
   const live = liveOf(agent.status);
-  const parts = [agent.parent ? agent.id : "main", stateLabel(agentState(agent.status))];
+  const parts = [agent.parent ? agent.id : "main", stateLabel(agentState(agent.status, hasJobs))];
   if (live.activity) parts.push(live.activity);
   return parts.join(" · ");
 }

@@ -14260,7 +14260,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         } },
     }));
     try log.waitForRunEnds(2);
-    try log.waitForState("s", .quiescent);
+    try log.waitForState("s", .idle);
     try t.loadClean(
         \\assert(hook_job_result and hook_job_result:find('job ', 1, true)
         \\  and hook_job_result:find('tracks agent 1', 1, true))
@@ -14319,6 +14319,6 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
             .name = try testing.allocator.dupe(u8, "stop_one"),
         } },
     }));
-    try log.waitForState("s/1", .quiescent);
+    try log.waitForState("s/1", .idle);
     try t.loadClean("assert(action_stop_result == 'stopped agent 1')");
 }

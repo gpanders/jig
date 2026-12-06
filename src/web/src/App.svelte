@@ -47,6 +47,9 @@
     const agent = workspace.focused?.agent ?? "";
     sidebar.viewing = connection && agent && rootId(agent) !== connection.root ? agent : null;
     sidebar.agents = connection ? [...connection.agents.values()] : [];
+    sidebar.busyAgents = new Set(
+      connection ? [...connection.jobs.values()].filter((job) => !job.status).map((job) => rootId(job.agent)) : [],
+    );
   });
 
   $effect(() => {
