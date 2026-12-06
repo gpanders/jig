@@ -19,6 +19,7 @@ const registry = @import("registry.zig");
 const system_prompt = @import("prompt.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
+const Store = @import("Store.zig");
 const tools = @import("tools.zig");
 const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
@@ -397,6 +398,7 @@ pub const Host = struct {
             arena: Allocator,
             agent: []const u8,
         ) Allocator.Error!?tools.Context.Metadata = null,
+        store: ?*Store = null,
 
         pub const SelectionError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
         pub const TitleError = error{ UnknownAgent, OutOfMemory };
@@ -425,6 +427,7 @@ pub const Host = struct {
                 .fill_usage = fillUsage,
                 .fill_agent_usage = fillAgentUsage,
                 .agent_metadata = getAgentMetadata,
+                .store = &core.store,
             };
         }
 
@@ -713,6 +716,8 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "crypto");
         library.pushTimeTable(state, &self.io, library.timeSleepHost, self);
         c.lua_setfield(state, -2, "time");
+        Store.pushTable(state, &self.core.store);
+        c.lua_setfield(state, -2, "store");
         c.lua_createtable(state, 0, model_functions.len);
         registerFunctions(state, self, model_functions);
         c.lua_setfield(state, -2, "model");
@@ -11456,6 +11461,9 @@ test "the type definitions have an entry for every function of jig" {
     inline for (library.time_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.time." ++ entry[0] ++ "(") != null);
     }
+    inline for (Store.lua_functions) |entry| {
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.store." ++ entry[0] ++ "(") != null);
+    }
     inline for (model_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.model." ++ entry[0] ++ "(") != null);
     }
@@ -11463,6 +11471,7 @@ test "the type definitions have an entry for every function of jig" {
     try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.time = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.store = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.model = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
@@ -11501,19 +11510,23 @@ test "the type definitions have an entry for every function of jig" {
         \\for _ in pairs(jig.time) do count = count + 1 end
         \\assert(count == {d}, count)
         \\count = 0
+        \\for _ in pairs(jig.store) do count = count + 1 end
+        \\assert(count == {d}, count)
+        \\count = 0
         \\for _ in pairs(jig.model) do count = count + 1 end
         \\assert(count == {d}, count)
         \\count = 0
         \\for _ in pairs(jig.platform) do count = count + 1 end
         \\assert(count == 2, count)
     , .{
-        functions.len + 12 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
+        functions.len + 13 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,
         library.path_functions.len,
         library.crypto_functions.len,
         library.time_functions.len,
+        Store.lua_functions.len,
         model_functions.len,
     }));
 }

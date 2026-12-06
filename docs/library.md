@@ -98,6 +98,23 @@ local elapsed = jig.time.monotonic() - start
 - `jig.time.sleep(seconds)` yields in host callbacks and inside `jig.parallel` in the `lua` tool. It wakes immediately on interrupt or timeout.
 - `jig.time.date(format, timestamp)` prefixes `format` with `"!"` for UTC, or uses local time without `"!"`. Unknown format specifiers raise.
 
+## Session store
+
+`jig.store` is a session-scoped key-value store of JSON values shared across extensions, the root agent, child agents, and repeated `lua` tool calls. Recorded sessions persist it atomically to `<session_dir>/<id>/store.json`.
+
+```lua
+jig.store.set("run/step", { index = 1, done = false })
+local state = jig.store.get("run/step")
+local keys = jig.store.keys("run/")   -- sorted list of matching keys
+jig.store.delete("run/step")          -- true if removed
+jig.store.clear()
+```
+
+- Keys must be non-empty strings of at most 256 bytes.
+- Values must be JSON-serializable (`string`, `number`, `boolean`, tables, or `jig.json.null`). Passing `nil` to `jig.store.set` deletes the key.
+- Total stored key and JSON bytes are capped by `jig.lua.store_bytes` (default 8 MiB).
+- To reuse Lua helpers across `lua` tool calls, store the Lua source string under a key and run `assert(load(jig.store.get(key), "=" .. key, "t"))()`.
+
 ## Hashes and random values
 
 `jig.crypto` is available in both extensions and the `lua` tool.

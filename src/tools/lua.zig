@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Latch = @import("../Latch.zig");
+const Store = @import("../Store.zig");
 const library = @import("../library.zig");
 const lua = @import("../lua.zig");
 const owned = @import("../owned.zig");
@@ -26,7 +27,8 @@ const max_pattern_wildcards: usize = 4;
 
 /// Core capabilities exposed to the sandboxed `lua` tool without coupling it to `Core`.
 pub const Runtime = struct {
-    ctx: *anyopaque,
+    ctx: ?*anyopaque = null,
+    store: ?*Store = null,
 };
 
 /// Resource limits for one `lua` script execution.
@@ -687,6 +689,7 @@ const Runner = struct {
     scratch: std.heap.ArenaAllocator,
     vm: *lua.Vm,
     limits: Limits,
+    store: ?*Store = null,
     output: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
     kept_lines: usize = 0,
@@ -712,7 +715,7 @@ const Runner = struct {
 
         wrapStringPatterns(state, self);
 
-        lua.c.lua_createtable(state, 0, 8);
+        lua.c.lua_createtable(state, 0, 9);
 
         lua.pushJsonTable(state);
         lua.c.lua_setfield(state, -2, "json");
@@ -725,6 +728,9 @@ const Runner = struct {
 
         library.pushTimeTable(state, &self.ctx.io, luaTimeSleep, self);
         lua.c.lua_setfield(state, -2, "time");
+
+        Store.pushTable(state, &self.store);
+        lua.c.lua_setfield(state, -2, "store");
 
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaProgress, 1);
@@ -1765,6 +1771,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         .scratch = .init(backing_gpa),
         .vm = vm,
         .limits = limits,
+        .store = if (run_ctx.lua_runtime) |rt| rt.store else null,
         .offered_tools = try collectOfferedTools(arena, backing_gpa, run_ctx),
     };
     defer runner.scratch.deinit();
@@ -4018,4 +4025,69 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     });
     try testing.expect(interrupted.is_error);
     try testing.expect(std.mem.find(u8, interrupted.text, "interrupted") != null);
+}
+
+test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
+    var dir: tools.TestDir = try .init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    var store: Store = try .init(testing.allocator, testing.io, 512, dir.tmp.dir, "sess-lua");
+    defer store.deinit();
+
+    var ctx = dir.context();
+    ctx.gpa = testing.allocator;
+    ctx.lua_runtime = .{ .store = &store };
+
+    // Call 1 stores structured data and a reusable Lua helper string.
+    const first = try execute(ctx, arena, .{
+        .script = .{ .value =
+        \\assert(jig.store.get("missing") == nil)
+        \\assert(jig.store.set("run/state", { step = 2, tags = { "a", jig.json.null, "b" } }))
+        \\assert(jig.store.set("null_val", jig.json.null))
+        \\assert(jig.store.set("lib/math_util", "return { double = function(x) return x * 2 end }"))
+        \\assert(jig.store.set("tmp", 123))
+        \\assert(jig.store.set("tmp", nil))
+        \\assert(jig.store.get("tmp") == nil)
+        \\return table.concat(jig.store.keys(), ",")
+        },
+    });
+    try testing.expect(!first.is_error);
+    try testing.expectEqualStrings("lib/math_util,null_val,run/state", first.text);
+
+    // Call 2 runs in a fresh VM, reads persisted state, and loads the stored helper with text-only load().
+    const second = try execute(ctx, arena, .{
+        .script = .{ .value =
+        \\local st = jig.store.get("run/state")
+        \\assert(st.step == 2 and st.tags[2] == jig.json.null and st.tags[3] == "b")
+        \\assert(jig.store.get("null_val") == jig.json.null)
+        \\local helper = assert(load(jig.store.get("lib/math_util"), "=lib/math_util", "t"))()
+        \\assert(helper.double(21) == 42)
+        \\local run_keys = jig.store.keys("run/")
+        \\assert(#run_keys == 1 and run_keys[1] == "run/state")
+        \\assert(not pcall(jig.store.set, "too_big", string.rep("x", 600)))
+        \\assert(jig.store.delete("run/state") == true)
+        \\assert(jig.store.delete("run/state") == false)
+        \\return helper.double(st.step)
+        },
+    });
+    try testing.expect(!second.is_error);
+    try testing.expectEqualStrings("4", second.text);
+
+    // Reloading the store from disk preserves remaining entries.
+    var reloaded: Store = try .init(testing.allocator, testing.io, 512, dir.tmp.dir, "sess-lua");
+    defer reloaded.deinit();
+    var ctx2 = dir.context();
+    ctx2.gpa = testing.allocator;
+    ctx2.lua_runtime = .{ .store = &reloaded };
+    const third = try execute(ctx2, arena, .{
+        .script = .{ .value =
+        \\local helper = assert(load(jig.store.get("lib/math_util"), "=lib/math_util", "t"))()
+        \\jig.store.clear()
+        \\assert(#jig.store.keys() == 0)
+        \\return helper.double(9)
+        },
+    });
+    try testing.expect(!third.is_error);
+    try testing.expectEqualStrings("18", third.text);
 }

@@ -808,6 +808,35 @@ function jig.time.sleep(seconds) end
 ---@return string|jig.DateTable
 function jig.time.date(format, timestamp) end
 
+---Session-scoped key-value store of JSON values, persisted to the session directory.
+---Shared by extensions, the root agent, and child agents within a session.
+jig.store = {}
+
+---Returns the decoded JSON value for `key`, or `nil` if absent.
+---@param key string
+---@return any
+function jig.store.get(key) end
+
+---Stores a JSON-serializable `value` under `key`. Passing `nil` deletes `key`.
+---Raises if the value cannot be encoded as JSON or if `jig.lua.store_bytes` would be exceeded.
+---@param key string
+---@param value any
+---@return boolean
+function jig.store.set(key, value) end
+
+---Removes `key`. Returns `true` if `key` existed, `false` otherwise.
+---@param key string
+---@return boolean
+function jig.store.delete(key) end
+
+---Returns stored keys in sorted order, optionally filtered by `prefix`.
+---@param prefix? string
+---@return string[]
+function jig.store.keys(prefix) end
+
+---Removes all entries from the session store.
+function jig.store.clear() end
+
 ---@class jig.ExecResult
 ---@field ok boolean True when the command exited with code 0 and did not time out.
 ---@field code integer The exit code, or -1 when a signal ended the command.

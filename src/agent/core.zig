@@ -29,6 +29,7 @@ const dialogs = @import("../ui/dialog.zig");
 const ui_content = @import("../ui/content.zig");
 const ui_options = @import("../ui/options.zig");
 const Journal = @import("../Journal.zig");
+const Store = @import("../Store.zig");
 const tripwire = @import("../tripwire.zig");
 const session_dirs = @import("../session_dirs.zig");
 const compaction = @import("../compaction.zig");
@@ -109,6 +110,7 @@ pub const Core = struct {
     compaction: compaction.Settings,
     limits: agents.Limits,
     lua: tools.lua.Limits,
+    store: Store,
     unload_quiescent: Unload,
     /// Where the workers send their messages for clients.
     out: ClientSink,
@@ -580,6 +582,8 @@ pub const Core = struct {
             std.math.add(u32, Journal.maxAgentNumber(io, dir, sid), 1) catch std.math.maxInt(u32)
         else
             1;
+        var store = try Store.init(gpa, io, options.lua.store_bytes, options.session_dir, sid);
+        errdefer store.deinit();
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -614,6 +618,7 @@ pub const Core = struct {
             .compaction = options.compaction,
             .limits = options.limits,
             .lua = options.lua,
+            .store = store,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),
@@ -1707,6 +1712,7 @@ pub const Core = struct {
         if (self.vars) |vars| vars.changed = null;
         owned_mem.deinit(self.gpa, self.attached_uis);
         self.root.deinit();
+        self.store.deinit();
         self.gpa.free(self.id);
         for (self.enterable.items) |dir| self.gpa.free(dir);
         self.enterable.deinit(self.gpa);
@@ -2223,7 +2229,7 @@ pub const Core = struct {
 
     /// Capabilities that `Core` exposes to the sandboxed `lua` tool.
     pub fn luaRuntime(self: *Core) tools.lua.Runtime {
-        return .{ .ctx = self };
+        return .{ .ctx = self, .store = &self.store };
     }
 
     /// Starts the child agents that `agent__spawn` asks for and delivers
