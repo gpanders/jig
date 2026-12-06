@@ -385,6 +385,55 @@ const Clients = struct {
         self.sendOrKeep(gpa, .{ .transcript = agent }, message);
     }
 
+    /// Sends returned prompt text to `to_serial` (if connected) and clears
+    /// queued prompt counts on every other subscriber of `agent`.
+    fn sendReturned(
+        self: *Clients,
+        gpa: Allocator,
+        agent: []const u8,
+        count: u32,
+        text: []const u8,
+        to_serial: ?u32,
+    ) void {
+        const serial = to_serial orelse {
+            return self.sendToAgent(gpa, agent, .{ .prompts_returned = .{ .count = count, .text = text } });
+        };
+        if (self.only != null or !self.hasPeer(agent, serial)) {
+            return self.sendToAgent(gpa, agent, .{ .prompts_returned = .{ .count = count, .text = text } });
+        }
+        var delivered_to_sender = false;
+        {
+            self.subscriptions.lockPointers();
+            defer self.subscriptions.unlockPointers();
+            for (self.subscriptions.items) |sub| {
+                if (!std.mem.eql(u8, sub.agent, agent)) continue;
+                if (sub.peer.serial == serial and !delivered_to_sender) {
+                    delivered_to_sender = true;
+                    sub.peer.sendFor(sub.agent, .{
+                        .prompts_returned = .{ .count = count, .text = text },
+                    }, self.budget);
+                } else {
+                    sub.peer.sendFor(sub.agent, .{
+                        .prompts_returned = .{ .count = count, .text = "" },
+                    }, self.budget);
+                }
+            }
+        }
+        if (!delivered_to_sender) {
+            const idx = self.uiIndex(serial).?;
+            self.uis.items[idx].peer.sendFor(agent, .{
+                .prompts_returned = .{ .count = count, .text = text },
+            }, self.budget);
+        }
+    }
+
+    fn hasPeer(self: *const Clients, agent: []const u8, serial: u32) bool {
+        for (self.subscriptions.items) |sub| {
+            if (sub.peer.serial == serial and std.mem.eql(u8, sub.agent, agent)) return true;
+        }
+        return self.uiIndex(serial) != null;
+    }
+
     fn sendOnly(self: *Clients, gpa: Allocator, peer: Peer, agent: ?[]const u8, message: protocol.Message) void {
         const filtered = self.filterForPeer(gpa, peer, message);
         if (agent) |name| peer.sendFor(name, filtered, self.budget) else peer.send(filtered, self.budget);
@@ -966,6 +1015,9 @@ pub const Node = struct {
     events: std.ArrayList(PendingEvent) = .empty,
     /// Prompts for its next request.
     queued: std.ArrayList(provider.Prompt) = .empty,
+    /// Client serial that requested interrupt, stop, or recall, so returned
+    /// prompt text goes only to that UI.
+    return_to: ?u32 = null,
     /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
     hook_prompts: Core.Prompts = .{},
     /// When its run started, in Unix milliseconds. Null while idle.
@@ -1536,6 +1588,9 @@ fn shouldContinue(self: *Loop) bool {
 /// Drops every reference to the connection `serial`.
 fn forget(self: *Loop, serial: u32) void {
     self.clients.forget(self.core.gpa, serial);
+    for (self.tree.all()) |agent| {
+        if (agent.return_to == serial) agent.return_to = null;
+    }
     self.syncAttachedUis();
     self.endIfAlone();
     if (self.removeRestartMark(serial)) {
@@ -2087,20 +2142,27 @@ fn sendActions(self: *Loop, agent: *const Node) void {
 
 /// Runs the action `name` of the core with the arguments `args_json`,
 /// which may be empty. Returns false when it cannot run now.
-fn runAction(self: *Loop, agent: *Node, name: []const u8, args_json: []const u8) bool {
+fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, args_json: []const u8) bool {
     const core = self.core;
+    const caller_serial: ?u32 = switch (from) {
+        .client => |client| client.serial,
+        .core => null,
+    };
     if (std.mem.eql(u8, name, actions.interrupt.name)) {
         const stopped = self.functions > 0;
         if (stopped) if (core.caller) |caller| caller.stop(caller.ctx);
+        agent.return_to = caller_serial;
         return self.interrupt(agent) or stopped;
     }
     if (std.mem.eql(u8, name, actions.stop.name)) {
         if (self.stateOf(agent) == .quiescent) return false;
+        agent.return_to = caller_serial;
         self.stopAgent(agent);
         return true;
     }
     if (std.mem.eql(u8, name, actions.recall.name)) {
         if (!hasUserPrompts(agent)) return false;
+        agent.return_to = caller_serial;
         self.returnQueued(agent, true);
         agent.machine.queued = @intCast(agent.queued.items.len);
         self.publish();
@@ -2258,7 +2320,7 @@ const ActionCaller = union(enum) {
 };
 
 fn runNamedAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, args_json: []const u8) ActionRun {
-    if (self.runAction(agent, name, args_json)) return .ran;
+    if (self.runAction(agent, from, name, args_json)) return .ran;
     switch (from) {
         .core => {},
         .client => |client| for (self.custom_actions) |entry| {
@@ -2453,12 +2515,17 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .interrupt => |id| {
             defer self.core.gpa.free(id);
             const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
-            if (!self.interrupt(agent)) return self.fail(reply, .not_running);
+            agent.return_to = reply.to.serial;
+            if (!self.interrupt(agent)) {
+                agent.return_to = null;
+                return self.fail(reply, .not_running);
+            }
             self.answer(reply, .interrupt);
         },
         .stop_agent => |id| {
             defer self.core.gpa.free(id);
             const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+            agent.return_to = reply.to.serial;
             self.stopAgent(agent);
             self.answer(reply, .stop_agent);
         },
@@ -4420,6 +4487,8 @@ fn stop(self: *Loop) void {
 /// agents join the queue again.
 fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
     const gpa = self.core.gpa;
+    const to_serial = agent.return_to;
+    agent.return_to = null;
     const taken = agent.queued.items;
     if (taken.len == 0) {
         return;
@@ -4441,7 +4510,7 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
             self.sendNoticeTo(agent, .err, "out of memory; the queued prompts were lost");
             break :text "";
         };
-        self.sendTo(agent, .{ .prompts_returned = .{ .count = @intCast(taken.len), .text = text } });
+        self.clients.sendReturned(gpa, agent.id, @intCast(taken.len), text, to_serial);
         for (taken) |prompt| {
             if (keep_messages and prompt.from.len > 0) {
                 taken[kept] = prompt;

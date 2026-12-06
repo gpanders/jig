@@ -257,3 +257,32 @@ test("a narrow screen shows only the focused pane", { skip }, async () => {
     await devtools.send("Emulation.clearDeviceMetricsOverride", {}, session);
   }
 });
+
+test("the command palette lists Stop while an agent has jobs and hides it when quiescent", { skip }, async () => {
+  await load();
+  const labels = () =>
+    evaluate(`[...document.querySelectorAll('dialog[open] [role="option"] > span:first-child')].map((el) => el.textContent)`);
+  const openPalette = async () => {
+    await evaluate(`document.querySelector('button[aria-label="Commands"]').click()`);
+    await until(`document.querySelector('dialog[open] [role="option"]')`);
+  };
+  const closePalette = async () => {
+    await evaluate(`document.querySelector('dialog[open]')?.close()`);
+    await until(`!document.querySelector('dialog[open]')`);
+  };
+
+  await openPalette();
+  assert.ok(!(await labels()).includes("Stop"));
+  await closePalette();
+
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector(".session.agent")`);
+  await openPalette();
+  await until(`[...document.querySelectorAll('dialog[open] [role="option"] > span:first-child')].some((el) => el.textContent === "Stop")`);
+  await evaluate(`[...document.querySelectorAll('dialog[open] [role="option"]')].find((el) => el.querySelector("span")?.textContent === "Stop").click()`);
+  await until(`!document.querySelector('dialog[open]')`);
+
+  await openPalette();
+  await until(`![...document.querySelectorAll('dialog[open] [role="option"] > span:first-child')].some((el) => el.textContent === "Stop")`);
+  await closePalette();
+});

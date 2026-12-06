@@ -11979,6 +11979,53 @@ fn stopRequest(unload: Core.Unload) !void {
     try testing.expectEqual(4, harness.script.count());
 }
 
+test "stop_agent returns queued prompt text only to the sending UI" {
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
+    });
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+
+    var other_log: EventLog = .{ .skip = helpers.isActionState };
+    defer other_log.deinit();
+    const other = try harness.core.connect(other_log.deliveries(), null);
+    defer other.close();
+    try testing.expect(other.requests().send(.{ .id = 1, .method = .{ .attach = .{} } }));
+    try testing.expect(other.requests().send(.{
+        .id = 2,
+        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
+    }));
+    try other_log.waitFor(.response, 2);
+
+    try harness.submit("first");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.submit("queued text");
+    try harness.log.waitFor(.queued_prompt, 1);
+    try other_log.waitFor(.queued_prompt, 1);
+
+    const stop: Request.Method = .{ .stop_agent = try testing.allocator.dupe(u8, "s") };
+    try testing.expectEqual(.ok, try harness.roundTrip(stop));
+    try harness.log.waitFor(.prompts_returned, 1);
+    try other_log.waitFor(.prompts_returned, 1);
+    harness.log.collect();
+    other_log.collect();
+
+    const Returned = @FieldType(protocol.Message, "prompts_returned");
+    var sender_returned: ?Returned = null;
+    for (harness.log.events.items) |event| {
+        if (event == .prompts_returned) sender_returned = event.prompts_returned;
+    }
+    var other_returned: ?Returned = null;
+    for (other_log.events.items) |event| {
+        if (event == .prompts_returned) other_returned = event.prompts_returned;
+    }
+    try testing.expectEqualStrings("queued text", sender_returned.?.text);
+    try testing.expectEqual(@as(u32, 1), sender_returned.?.count);
+    try testing.expectEqualStrings("", other_returned.?.text);
+    try testing.expectEqual(@as(u32, 1), other_returned.?.count);
+}
+
 test "stop on an agent stops the agents whose work it owns, and interrupt leaves them running" {
     for ([_]Core.Unload{ .never, .immediately }) |unload| {
         try stopReach(unload, .stop);

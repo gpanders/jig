@@ -6263,6 +6263,17 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try typeFilter(tui, "new session");
     try testing.expect(!try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(Tui.Outcome.new_session, tui.outcome);
+    try testing.expect(try tui.handle(palette_key));
+    for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
+        try testing.expect(!std.mem.eql(u8, item.label, "Stop"));
+    }
+    try harness.key(vaxis.Key.escape);
+
+    try harness.apply(.{ .actions = try actions.copyList(gpa, &.{actions.stop}) });
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "stop");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("stop", lastMethod(&harness).run_action.name);
 }
 
 test "resume session picker shows live status, rejects older-core locks, and switches cores" {
