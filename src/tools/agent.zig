@@ -197,8 +197,8 @@ pub const lua_guideline =
     "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__spawn` from a `lua` script " ++
     "(use `background = true` and `timeout = 0` for long runs). It returns `details.number` and `details.job`. " ++
     "`jig.tools.job__wait{ id = details.job, timeout = 300 }` returns the child agent's last reply. " ++
-    "`jig.tools.agent__message{ to = details.number, text = ... }` then runs the child agent again, and its " ++
-    "result names the job that tracks it.";
+    "`jig.tools.agent__message{ to = details.number, text = ... }` then runs the child agent again and returns " ++
+    "`details.recipients[1].job` to wait on.";
 
 pub const message_tool_name = "agent__message";
 

@@ -10,7 +10,7 @@ table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, `jig.lua`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction`, `jig.limits`, or `jig.lua` resets it to its defaults.
+Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, `jig.lua`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.limits` removes all limits. Assigning `nil` to `jig.compaction` or `jig.lua` resets it to its defaults.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
