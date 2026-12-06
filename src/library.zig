@@ -1433,7 +1433,7 @@ pub fn pushChatOutcomePair(state: State, outcome: provider.ChatOutcome) void {
 
 /// Pushes a 1-indexed Lua array of `jig.ModelInfo` tables for `jig.models.list()`.
 pub fn pushModelList(state: State, items: []const models.Info) void {
-    c.lua_createtable(state, @intCast(items.len), 0);
+    lua.createArray(state, items.len);
     for (items, 1..) |info, idx| {
         c.lua_createtable(state, 0, 8);
         lua.pushString(state, info.name);
@@ -1449,7 +1449,7 @@ pub fn pushModelList(state: State, items: []const models.Info) void {
         c.lua_pushboolean(state, @intFromBool(info.images));
         c.lua_setfield(state, -2, "images");
 
-        c.lua_createtable(state, 5, 0);
+        lua.createArray(state, 5);
         var level_idx: c_int = 1;
         for (std.meta.tags(models.Level)) |level| {
             if (info.levels.get(level)) {
@@ -1761,7 +1761,7 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
                 lua.pushString(state, reply.thinking);
                 c.lua_setfield(state, -2, "thinking");
             }
-            c.lua_createtable(state, @intCast(reply.calls.len), 0);
+            lua.createArray(state, reply.calls.len);
             for (reply.calls, 1..) |call, index| {
                 c.lua_createtable(state, 0, 3);
                 lua.pushString(state, call.id);

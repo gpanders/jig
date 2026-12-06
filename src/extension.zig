@@ -3405,7 +3405,7 @@ fn modelsList(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const list_fn = host.core.list_models orelse {
-        c.lua_createtable(state, 0, 0);
+        lua.createArray(state, 0);
         return 1;
     };
     const items = list_fn(host.core.ctx, host.jobArena()) catch outOfMemory(state);
@@ -3454,7 +3454,7 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     };
     const at_id: ?u32 = if (opts.at) |raw|
         std.fmt.parseInt(u32, raw, 10) catch {
-            c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             c.lua_pushinteger(state, 0);
             return 2;
         }
@@ -3472,7 +3472,7 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
 
     const kept = library.filterHistory(arena, branch, opts) catch outOfMemory(state);
     const shown = library.sliceHistory(branch, kept, opts.from, opts.to);
-    c.lua_createtable(state, @intCast(shown.len), 0);
+    lua.createArray(state, shown.len);
     for (shown, 1..) |item, index| {
         library.pushHistoryEntry(state, arena, item.entry);
         c.lua_rawseti(state, -2, @intCast(index));
@@ -3551,16 +3551,16 @@ fn ctxJobsList(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     if (c.lua_isnil(state, c.lua_upvalueindex(2))) {
-        c.lua_createtable(state, 0, 0);
+        lua.createArray(state, 0);
         return 1;
     }
     const jobs = activeJobs(host) orelse {
-        c.lua_createtable(state, 0, 0);
+        lua.createArray(state, 0);
         return 1;
     };
     const agent_id = lua.string(state, c.lua_upvalueindex(2)).?;
     const listed = jobs.list(host.jobArena(), agent_id) catch outOfMemory(state);
-    c.lua_createtable(state, @intCast(listed.len), 0);
+    lua.createArray(state, listed.len);
     for (listed, 1..) |summary, index| {
         library.pushJobInfo(state, summary, null);
         c.lua_rawseti(state, -2, @intCast(index));

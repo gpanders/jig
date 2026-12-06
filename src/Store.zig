@@ -450,7 +450,7 @@ fn luaKeys(state_or_null: ?lua.State) callconv(.c) c_int {
         items: []const []const u8,
         fn run(s: ?lua.State) callconv(.c) c_int {
             const payload: *const Self = @ptrCast(@alignCast(c.lua_touserdata(s, 1).?));
-            c.lua_createtable(s.?, @intCast(payload.items.len), 0);
+            lua.createArray(s.?, payload.items.len);
             for (payload.items, 1..) |item, idx| {
                 lua.pushString(s.?, item);
                 c.lua_rawseti(s.?, -2, @intCast(idx));

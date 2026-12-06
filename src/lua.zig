@@ -486,7 +486,7 @@ pub fn push(state: State, value: anytype) void {
             .slice => if (ptr.child == u8) {
                 pushString(state, value);
             } else {
-                c.lua_createtable(state, @intCast(value.len), 0);
+                createArray(state, value.len);
                 for (value, 1..) |item, index| {
                     push(state, item);
                     c.lua_rawseti(state, -2, @intCast(index));
@@ -528,6 +528,13 @@ pub fn raise(state: State, comptime format: []const u8, args: anytype) noreturn 
     c.lua_concat(state, 2);
     _ = c.lua_error(state);
     unreachable;
+}
+
+/// Creates a 1-based array table with space for `len` elements and marks it so
+/// `jig.json.encode` serializes it as `[]` even when empty.
+pub fn createArray(state: State, len: usize) void {
+    c.lua_createtable(state, @intCast(@min(len, std.math.maxInt(c_int))), 0);
+    markArray(state, -1);
 }
 
 pub fn markArray(state: State, index: c_int) void {

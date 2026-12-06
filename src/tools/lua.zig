@@ -1126,15 +1126,15 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const rt = self.ctx.lua_runtime orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         const ctx_ptr = rt.ctx orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         const list_fn = rt.model_list orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
@@ -1172,20 +1172,20 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const rt = self.ctx.lua_runtime orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         const ctx_ptr = rt.ctx orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         const list_fn = rt.agents_list orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
         const items = list_fn(ctx_ptr, self.scratch.allocator()) catch return lua.outOfMemory(state);
-        lua.c.lua_createtable(state, @intCast(items.len), 0);
+        lua.createArray(state, items.len);
         for (items, 1..) |agent, idx| {
             lua.push(state, .{
                 .number = agent.number,
@@ -1208,21 +1208,21 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const rt = self.ctx.lua_runtime orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         const ctx_ptr = rt.ctx orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         const defs_fn = rt.agents_defs orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
         const items = defs_fn(ctx_ptr, self.scratch.allocator(), self.ctx.metadata.agent_id orelse "") catch
             return lua.outOfMemory(state);
-        lua.c.lua_createtable(state, @intCast(items.len), 0);
+        lua.createArray(state, items.len);
         for (items, 1..) |def, idx| {
             lua.push(state, .{
                 .name = def.name,
@@ -1240,16 +1240,16 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const jobs = self.ctx.jobs orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         const agent_id = self.ctx.metadata.agent_id orelse {
-            lua.c.lua_createtable(state, 0, 0);
+            lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
         const listed = jobs.list(self.scratch.allocator(), agent_id) catch return lua.outOfMemory(state);
-        lua.c.lua_createtable(state, @intCast(listed.len), 0);
+        lua.createArray(state, listed.len);
         for (listed, 1..) |summary, idx| {
             library.pushJobInfo(state, summary, null);
             lua.c.lua_rawseti(state, -2, @intCast(idx));
@@ -1279,7 +1279,7 @@ const Runner = struct {
         };
         const at_id: ?u32 = if (opts.at) |at_raw|
             std.fmt.parseInt(u32, at_raw, 10) catch {
-                lua.c.lua_createtable(state, 0, 0);
+                lua.createArray(state, 0);
                 lua.c.lua_pushinteger(state, 0);
                 return 2;
             }
@@ -1297,7 +1297,7 @@ const Runner = struct {
         };
         const kept = library.filterHistory(scratch_alloc, branch, opts) catch return lua.outOfMemory(state);
         const shown = library.sliceHistory(branch, kept, opts.from, opts.to);
-        lua.c.lua_createtable(state, @intCast(shown.len), 0);
+        lua.createArray(state, shown.len);
         for (shown, 1..) |item, idx| {
             library.pushHistoryEntry(state, scratch_alloc, item.entry);
             lua.c.lua_rawseti(state, -2, @intCast(idx));
@@ -4634,7 +4634,7 @@ test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
         .script = .{ .value =
         \\local helper = assert(load(jig.store.get("lib/math_util"), "=lib/math_util", "t"))()
         \\jig.store.clear()
-        \\assert(#jig.store.keys() == 0)
+        \\assert(#jig.store.keys() == 0 and jig.json.encode(jig.store.keys()) == "[]")
         \\return helper.double(9)
         },
     });
@@ -4872,13 +4872,17 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\assert(list[2].number == 1 and list[2].parent == 0 and list[2].state == "quiescent")
         \\local defs = jig.agents.definitions()
         \\assert(#defs == 1 and defs[1].name == "reviewer" and #defs[1].tools == 2)
-        \\-- jig.jobs
-        \\assert(#jig.jobs() == 0)
+        \\-- jig.jobs & empty-array JSON encoding
+        \\assert(#jig.jobs() == 0 and jig.json.encode(jig.jobs()) == "[]")
+        \\assert(jig.json.encode(jig.models.list()) == "[]")
         \\-- jig.history
         \\local entries, total = jig.history({ kind = "user" })
         \\assert(total == 1 and #entries == 1 and entries[1].text == "hello")
+        \\local empty_hist = jig.history({ tool = "no_such_tool" })
+        \\assert(jig.json.encode(empty_hist) == "[]")
         \\local all_entries, all_total = jig.history()
         \\assert(all_total == 2 and all_entries[2].text == "hi there")
+        \\assert(jig.json.encode(all_entries[2].calls) == "[]")
         \\-- jig.usage
         \\local u = jig.usage()
         \\assert(u.input == 100 and u.output == 40 and u.context.window == 100000)
