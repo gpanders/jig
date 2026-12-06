@@ -25,7 +25,7 @@ const namespace_description =
     \\on a job with `job__wait`. Stop work you own with `job__stop`.
 ;
 
-/// The text before each task that the `agent` tool gives.
+/// The text before each task that `agent__start` gives.
 pub const preamble =
     \\You are a child agent: another agent gave you this task. Do it with the
     \\tools you have. Your last reply is all that the other agent sees, so end
@@ -62,7 +62,7 @@ pub const Spawner = struct {
         null,
 };
 
-/// The definitions that the `agent` tool can start. The core sets
+/// The definitions that `agent__start` can start. The core sets
 /// `spawner` when it runs. The tool fails until then.
 pub const Agents = struct {
     /// Sorted by name, `default` among them.
@@ -325,7 +325,11 @@ pub const Args = struct {
 fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
-        return tools.plainResult(arena, "invalid arguments for agent: it needs a description and a prompt", true);
+        return tools.plainResult(
+            arena,
+            "invalid arguments for agent__start: it needs a description and a prompt",
+            true,
+        );
     const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
     const title = args.description.value;
     const name = if (args.agent) |agent| agent.value else default.name;
@@ -355,7 +359,7 @@ fn render(
 }
 const testing = std.testing;
 
-/// The agent and the task of the last run that the `agent` tool started.
+/// The agent and the task of the last run that `agent__start` started.
 const Started = struct {
     name: []const u8 = "",
     task: []const u8 = "",
@@ -375,7 +379,7 @@ const Started = struct {
     }
 };
 
-test "the agent tool starts the default agent with the task after the preamble" {
+test "agent__start starts the default agent with the task after the preamble" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

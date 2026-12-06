@@ -159,7 +159,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    /// A child agent's task starts with the agent tool's preamble.
+    /// A child agent's task starts with the preamble that `agent__start` adds.
     fn withoutPreamble(prompt: []const u8) []const u8 {
         const prefix = agent_tool.preamble ++ "\n\n";
         if (std.mem.startsWith(u8, prompt, prefix)) return prompt[prefix.len..];

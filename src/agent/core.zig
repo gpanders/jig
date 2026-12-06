@@ -2256,8 +2256,8 @@ pub const Core = struct {
         context_window: u32,
     };
 
-    /// Starts the child agents that the `agent` tool asks for and delivers
-    /// the messages of the `message` tool.
+    /// Starts the child agents that `agent__start` asks for and delivers
+    /// the messages that `agent__message` sends.
     pub fn spawner(self: *Core) tools.agent.Spawner {
         return .{ .ctx = self, .run = spawn, .send = sendMessage, .interrupt = interruptFor };
     }
@@ -2542,7 +2542,7 @@ pub const Core = struct {
     }
 
     /// Sends `text` from the agent `agent` to `to`, from any task but the
-    /// loop's, as the `message` tool does.
+    /// loop's, as `agent__message` does.
     pub fn sendFrom(
         self: *Core,
         arena: std.mem.Allocator,
@@ -9432,15 +9432,15 @@ test "the reply of a child agent tells the parent which files that it read the c
     );
 }
 
-/// Tells whether the call may run `echo` and `agent` itself.
+/// Tells whether the call may run `echo` and `agent__start` itself.
 fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     const available = ctx.tools.?;
     const echo = if (available.find("echo") != null) "yes" else "no";
-    const core = if (available.find("agent") != null) "yes" else "no";
+    const core = if (available.find("agent__start") != null) "yes" else "no";
     return tools.plainResult(arena, arena.print("echo {s}, agent {s}", .{ echo, core }) catch "", false);
 }
 
-/// A registry with `echo`, `reach` and the `agent` tool of `kinds`, whose
+/// A registry with `echo`, `reach` and the agent tools of `kinds`, whose
 /// one agent has the system prompt "sub system".
 fn agentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry {
     var builder: Registry.Builder = try .init(arena);
@@ -9464,7 +9464,51 @@ fn agentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry
     return builder.registry();
 }
 
-test "a child agent at the depth limit runs in a fresh context without the agent tool" {
+test "agent__start errors return at once and start no agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    kinds.definitions = try arena.dupe(agents.Definition, &.{
+        agents.default,
+        .{ .name = "far", .description = "Far.", .model = "nowhere/none" },
+    });
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{
+                toolCall("a", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\",\"agent\":\"nope\"}"),
+                toolCall("b", "agent__start", "{\"description\":\"d\",\"prompt\":\"p\",\"agent\":\"far\"}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+
+    try expectMessages(&.{
+        .{ .tool_result = .{ .call_id = "a", .text = "there is no agent named nope" } },
+        .{
+            .tool_result = .{
+                .call_id = "b",
+                .text = "not run: the model nowhere/none of the agent far is not available",
+            },
+        },
+    }, harness.script.answered(1).?.messages[2..]);
+    try testing.expect(try failedCall(&harness.log, "a"));
+    try testing.expect(try failedCall(&harness.log, "b"));
+    try testing.expectEqual(0, harness.log.count(.agent_start));
+    try testing.expectEqual(0, harness.log.count(.job_start));
+}
+
+test "a child agent at the depth limit runs in a fresh context without agent__start" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9502,7 +9546,9 @@ test "a child agent at the depth limit runs in a fresh context without the agent
     const sub = harness.script.answered(2).?;
     try testing.expectStringStartsWith(sub.system, "<section name=\"jig\">\nsub system\n");
     try expectMessages(&.{.{ .user = .{ .text = task, .from = "s" } }}, sub.messages);
-    for (sub.tools) |name| try testing.expect(!std.mem.eql(u8, name, "agent"));
+    try testing.expect(!hasTool(sub.tools, "agent__start"));
+    try testing.expect(hasTool(sub.tools, "agent__message"));
+    try testing.expect(hasTool(sub.tools, "agent__interrupt"));
     try expectMessages(&.{
         .{ .user = .{ .text = task, .from = "s" } },
         .{
@@ -10221,7 +10267,7 @@ test "a child agent's retry discards its streamed text for its subscribers only"
     try testing.expectEqual(0, harness.log.count(.stream_discard));
 }
 
-test "a child agent with the agent tool starts a child agent above the depth limit" {
+test "a child agent with agent__start starts a child agent above the depth limit" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10283,7 +10329,26 @@ test "a child agent with the agent tool starts a child agent above the depth lim
     try testing.expectEqualStrings("agent 1 finished\n\nmiddle", back[back.len - 1].event.text);
 }
 
-test "jig.limits.depth 0 leaves out the agent and message tools" {
+test "the system prompt shows the agent namespace description once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+
+    const system = harness.script.answered(0).?.system;
+    try testing.expectEqual(1, std.mem.count(u8, system, "Agents form a tree."));
+}
+
+test "jig.limits.depth 0 leaves out every agent tool" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10299,8 +10364,9 @@ test "jig.limits.depth 0 leaves out the agent and message tools" {
 
     try harness.run("go");
     try testing.expect(hasTool(harness.request(0).tools, "echo"));
-    try testing.expect(!hasTool(harness.request(0).tools, "agent"));
-    try testing.expect(!hasTool(harness.request(0).tools, "message"));
+    try testing.expect(!hasTool(harness.request(0).tools, "agent__start"));
+    try testing.expect(!hasTool(harness.request(0).tools, "agent__message"));
+    try testing.expect(!hasTool(harness.request(0).tools, "agent__interrupt"));
 }
 
 fn hasTool(names: []const []const u8, name: []const u8) bool {
@@ -11753,6 +11819,53 @@ fn operationPermissions(unload: Core.Unload) !void {
 
 fn notBelow(comptime agent: u32, comptime above: u32) []const u8 {
     return std.fmt.comptimePrint("not allowed: agent {d} is not below agent {d}", .{ agent, above });
+}
+
+test "agent__message with interrupt steers a running child agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var child_asked: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"d\",\"prompt\":\"work\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{
+            .calls = &.{toolCall("m", "agent__message", "{\"to\":1,\"text\":\"turn\",\"interrupt\":true}")},
+            .finish = .tool_calls,
+            .gate = &child_asked,
+            .prompt = "go",
+        },
+        .{ .wait_for_abort = true, .prompt = "work" },
+        .{ .text = &.{"steered"}, .prompt = "work" },
+        .{ .text = &.{"sent"}, .prompt = "go" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer child_asked.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForStep(2);
+    child_asked.set(testing.io);
+    try harness.script.waitForCount(6);
+    try harness.waitIdle();
+
+    try testing.expect(!try failedCall(&harness.log, "m"));
+    const steered = harness.script.answered(3).?.messages;
+    const sent: provider.Prompt = .{ .text = "turn", .from = harness.core.id };
+    try testing.expectEqualDeep(sent, steered[steered.len - 1].user);
+    const woken = harness.script.answered(5).?.messages;
+    try testing.expectEqualStrings("agent 1 finished\n\nsteered", woken[woken.len - 1].event.text);
+    try testing.expectEqual(1, harness.log.count(.agent_start));
+    try testing.expectEqual(0, harness.log.count(.notice));
 }
 
 test "agent__interrupt ends a child agent's run and returns its queued prompts" {

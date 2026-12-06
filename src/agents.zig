@@ -281,7 +281,7 @@ fn byName(_: void, a: Definition, b: Definition) bool {
 /// The section of the system prompt that lists the agents.
 pub fn section(arena: Allocator, definitions: []const Definition) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "The agents that the agent tool can start:\n");
+    try out.appendSlice(arena, "The agents that `agent__start` can start:\n");
     for (definitions) |definition| {
         var words = std.mem.tokenizeAny(u8, definition.description, " \n\t");
         try out.print(arena, "\n- {s}:", .{definition.name});

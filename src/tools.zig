@@ -84,7 +84,7 @@ pub const Context = struct {
     tools: ?Tools = null,
     /// The files whose contents went to the model. Null when nothing tracks them.
     seen: ?*Seen = null,
-    /// The agents that the `agent` tool can start. Null uses the tool's own.
+    /// The agents that `agent__start` can start. Null uses the tool's own.
     agents: ?*const agent.Agents = null,
     /// Shows the output of the call to the user while it runs. Null when
     /// nothing shows it.
