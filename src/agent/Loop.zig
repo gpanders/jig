@@ -401,10 +401,10 @@ const Clients = struct {
         if (self.only != null or !self.hasPeer(agent, serial)) {
             return self.sendToAgent(gpa, agent, .{ .prompts_returned = .{ .count = count, .text = text } });
         }
-        var delivered_to_sender = false;
         {
             self.subscriptions.lockPointers();
             defer self.subscriptions.unlockPointers();
+            var delivered_to_sender = false;
             for (self.subscriptions.items) |sub| {
                 if (!std.mem.eql(u8, sub.agent, agent)) continue;
                 if (sub.peer.serial == serial and !delivered_to_sender) {
@@ -419,19 +419,13 @@ const Clients = struct {
                 }
             }
         }
-        if (!delivered_to_sender) {
-            const idx = self.uiIndex(serial).?;
-            self.uis.items[idx].peer.sendFor(agent, .{
-                .prompts_returned = .{ .count = count, .text = text },
-            }, self.budget);
-        }
     }
 
     fn hasPeer(self: *const Clients, agent: []const u8, serial: u32) bool {
         for (self.subscriptions.items) |sub| {
             if (sub.peer.serial == serial and std.mem.eql(u8, sub.agent, agent)) return true;
         }
-        return self.uiIndex(serial) != null;
+        return false;
     }
 
     fn sendOnly(self: *Clients, gpa: Allocator, peer: Peer, agent: ?[]const u8, message: protocol.Message) void {
@@ -1657,6 +1651,7 @@ pub const Inspect = struct {
     running: bool = false,
     started: bool = false,
     waiting_model: bool = false,
+    state: protocol.Status.State = .quiescent,
     /// The start of its reply so far.
     text: [16]u8 = undefined,
     text_len: usize = 0,
@@ -1672,6 +1667,7 @@ fn inspect(self: *Loop, seen: *Inspect) void {
     const agent = self.agentWith(seen.agent) orelse return;
     seen.running = agent.isActive();
     seen.started = agent.run_started_ms != null;
+    seen.state = self.stateOf(agent);
     seen.waiting_model = if (agent.currentRunConst()) |run| run.state == .waiting_model else false;
     const text = agent.streaming.text.items;
     seen.text_len = @min(text.len, seen.text.len);
@@ -2152,7 +2148,9 @@ fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, ar
         const stopped = self.functions > 0;
         if (stopped) if (core.caller) |caller| caller.stop(caller.ctx);
         agent.return_to = caller_serial;
-        return self.interrupt(agent) or stopped;
+        const ran = self.interrupt(agent) or stopped;
+        if (!ran) agent.return_to = null;
+        return ran;
     }
     if (std.mem.eql(u8, name, actions.stop.name)) {
         if (self.stateOf(agent) == .quiescent) return false;
@@ -2179,7 +2177,7 @@ fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, ar
     }
     const call = self.calls.newest(agent) orelse return false;
     for (call.actions, 0..) |action, index| {
-        if (!protocol.isToolName(name, action.name)) continue;
+        if (!std.mem.eql(u8, name, action.name) and !protocol.isToolName(name, action.name)) continue;
         const put = agent.call_actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
         return put == 1;
     }
@@ -2214,7 +2212,9 @@ fn isWaiting(self: *const Loop, agent: *const Node) bool {
 /// The state of `agent`. Input that waits keeps an agent without a run idle.
 fn stateOf(self: *const Loop, agent: *const Node) protocol.Status.State {
     if (isBusy(agent)) return .running;
-    if (agent.queued.items.len > 0 or agent.events.items.len > 0 or self.isWaiting(agent)) return .idle;
+    const wakeable_events = agent.events.items.len > 0 and !agent.machine.waiting_for_user and
+        !agent.machine.out_of_memory;
+    if (agent.queued.items.len > 0 or wakeable_events or self.isWaiting(agent)) return .idle;
     return .quiescent;
 }
 
@@ -2252,7 +2252,7 @@ fn interrupt(self: *Loop, agent: *Node) bool {
 /// Ends `agent`'s run and stops its jobs. The agent becomes quiescent and
 /// runs again only for a new prompt.
 fn stopAgent(self: *Loop, agent: *Node) void {
-    if (agent.machine.stopping) return;
+    if (agent.machine.stopping or self.stateOf(agent) == .quiescent) return;
     agent.abort.set(self.core.io);
     if (agent.session != null) return self.advanceAgent(agent, .stop);
     agent.machine.stopping = true;
@@ -3431,6 +3431,10 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
         }
     }
     if (target.machine.stopping) return failed("agent {d} is stopping", arena, .{number});
+    if (self.selectionOf(target).isNone()) return failed("no model is selected", arena, .{});
+    if (!target.machine.busy() and !self.load(target)) {
+        return failed("could not load agent {d}", arena, .{number});
+    }
 
     const text = gpa.dupe(u8, sending.text) catch return .{ .failed = "out of memory" };
     const from: []const u8 = if (sender) |by|
@@ -3525,10 +3529,14 @@ fn operate(self: *Loop, operation: *Core.Operation) void {
                     if (target.stop_reason) |old| self.core.gpa.free(old);
                     target.stop_reason = copy;
                 }
-                operation.text = self.takePrompts(arena, target, "interrupted", number);
+                operation.text = self.takePrompts(arena, target, "interrupted", number) catch
+                    return refuse(operation, "out of memory");
                 _ = self.interrupt(target);
             },
             .prompt => |text| {
+                if (target.machine.stopping) {
+                    return refuse(operation, arena.print("agent {d} is stopping", .{number}) catch "agent is stopping");
+                }
                 if (self.selectionOf(target).isNone()) return refuse(operation, "no model is selected");
                 const duped_text = self.core.gpa.dupe(u8, text) catch return refuse(operation, "out of memory");
                 const duped_from: []const u8 = if (caller) |by|
@@ -3558,7 +3566,8 @@ fn operate(self: *Loop, operation: *Core.Operation) void {
             },
         },
         .stop => {
-            operation.text = self.takePrompts(arena, target, "stopped", number);
+            operation.text = self.takePrompts(arena, target, "stopped", number) catch
+                return refuse(operation, "out of memory");
             self.stopAgent(target);
         },
     }
@@ -3600,10 +3609,10 @@ fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *N
 
 /// Takes the prompts out of the queue of `agent` for the caller of an
 /// operation. Each prompt from an agent keeps its frame.
-fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, number: u32) []const u8 {
+fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, number: u32) ![]const u8 {
     const gpa = self.core.gpa;
     const taken = agent.queued.items;
-    const text = promptsText(arena, taken, done, number) catch "out of memory";
+    const text = try promptsText(arena, taken, done, number);
     if (taken.len == 0) return text;
     self.sendTo(agent, .{ .prompts_returned = .{ .count = @intCast(taken.len), .text = "" } });
     for (taken) |prompt| prompt.deinit(gpa);
@@ -3945,6 +3954,7 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
 }
 
 fn startActivity(self: *Loop, agent: *Node) void {
+    if (agent.session) |session| session.problem.clearRetainingCapacity();
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
     if (agent.failure) |old| self.core.gpa.free(old);
@@ -3965,6 +3975,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.run_started_ms = null;
+    agent.return_to = null;
     self.publish();
     self.sendStatus(agent);
     self.showActivity(agent);
@@ -4347,14 +4358,19 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     if ((aborted and !steered) or oom) {
         self.returnQueued(agent, false);
         agent.machine.waiting_for_user = true;
+        self.showState(agent);
         return;
     }
     if (steered) agent.abort.reset();
-    if (self.stopping) return;
+    if (self.stopping) {
+        self.showState(agent);
+        return;
+    }
     if (agent.queued.items.len > 0) {
         self.advanceAgent(agent, .{ .prompted = @intCast(agent.queued.items.len) });
     } else {
         self.wakeHeldAgent(agent);
+        self.showState(agent);
     }
 }
 
@@ -4404,12 +4420,13 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
     };
     agent.manual_compact = true;
     self.startActivity(agent);
+    self.showState(agent);
     if (self.runCommand(agent, .{ .compact = .manual })) |event| self.compacted(agent, event);
     return true;
 }
 
 fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: []const u8, interrupt_now: bool) void {
-    if (self.stopping) {
+    if (self.stopping or agent.machine.stopping) {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     }

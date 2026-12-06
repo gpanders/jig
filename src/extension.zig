@@ -359,8 +359,8 @@ pub const Host = struct {
             arena: Allocator,
             from: ?[]const u8,
             number: u32,
-            abort: *Latch,
-            cancel: ?*Latch,
+            abort: *const Latch,
+            cancel: ?*const Latch,
         ) tools.Result = null,
         interrupt: ?*const fn (
             ctx: *anyopaque,
@@ -516,8 +516,8 @@ pub const Host = struct {
             arena: Allocator,
             agent: ?[]const u8,
             number: u32,
-            abort: *Latch,
-            cancel: ?*Latch,
+            abort: *const Latch,
+            cancel: ?*const Latch,
         ) tools.Result {
             return coreOf(ctx).waitFromCancelable(arena, agent, number, abort, cancel);
         }
@@ -3040,6 +3040,9 @@ fn ctxWait(state_or_null: ?State) callconv(.c) c_int {
         if (work.running) |running| {
             run.abort = running.ctx.abort;
             run.cancel = &work.request.cancel;
+        } else if (work.request.abort) |hook_abort| {
+            run.abort = hook_abort;
+            run.cancel = &work.request.cancel;
         } else {
             run.abort = &work.request.cancel;
         }
@@ -3065,14 +3068,14 @@ const AgentWaitRun = struct {
         arena: Allocator,
         from: ?[]const u8,
         number: u32,
-        abort: *Latch,
-        cancel: ?*Latch,
+        abort: *const Latch,
+        cancel: ?*const Latch,
     ) tools.Result,
     arena: Allocator,
     caller: ?[]const u8,
     number: u32,
-    abort: *Latch,
-    cancel: ?*Latch,
+    abort: *const Latch,
+    cancel: ?*const Latch,
     fallback_abort: Latch = .{},
     result: tools.Result = undefined,
     wait: LuaActor.Wait,
@@ -13834,8 +13837,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             arena: Allocator,
             _: ?[]const u8,
             number: u32,
-            _: *Latch,
-            _: ?*Latch,
+            _: *const Latch,
+            _: ?*const Latch,
         ) tools.Result {
             const self: *Self = @ptrCast(@alignCast(raw));
             self.waiting.set(testing.io);
@@ -14145,9 +14148,8 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         \\        local d, de = ctx.send({ to = bad, text = "hi", interrupt = true })
         \\        assert(d == nil and de:find(want, 1, true), tostring(de))
         \\      end
-        \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed (3 was stopped by root earlier).
-        \\      local w3, w3err = ctx.wait(3)
-        \\      assert(w3 == nil and w3err:find("stopped", 1, true), tostring(w3err))
+        \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed (stopping quiescent 3 earlier kept its finished outcome).
+        \\      assert(ctx.wait(3) == "agent 3 finished")
         \\      assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
         \\      assert(ctx.stop({ agent = 3 }) ~= nil)
         \\      -- Depth limit 2: spawning from depth 1 succeeds (agent 4 at depth 2), and wait returns at once.

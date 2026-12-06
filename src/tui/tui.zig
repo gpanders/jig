@@ -1221,6 +1221,7 @@ pub const Tui = struct {
                         feed.transcript.release();
                         feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt.text);
+                            self.gpa.free(prompt.from);
                             return err;
                         };
                         self.toBottom(feed);
@@ -1309,6 +1310,7 @@ pub const Tui = struct {
                         feed.transcript.release();
                         feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt.text);
+                            self.gpa.free(prompt.from);
                             return err;
                         };
                     },

@@ -2367,7 +2367,7 @@ pub const Core = struct {
 
         /// Blocks until the work completes or `abort`/`cancel` is set. True when
         /// it completed.
-        pub fn waitDone(self: *Work, abort: *Latch, cancel: ?*Latch) bool {
+        pub fn waitDone(self: *Work, abort: *const Latch, cancel: ?*const Latch) bool {
             const io = self.core.io;
             var wake: std.Io.Event = .unset;
             var on_done: Latch.Listener = .{ .event = &wake };
@@ -2722,7 +2722,7 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         caller: ?[]const u8,
         number: u32,
-        abort: *Latch,
+        abort: *const Latch,
     ) tools.Result {
         return self.waitFromCancelable(arena, caller, number, abort, null);
     }
@@ -2732,8 +2732,8 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         caller: ?[]const u8,
         number: u32,
-        abort: *Latch,
-        cancel: ?*Latch,
+        abort: *const Latch,
+        cancel: ?*const Latch,
     ) tools.Result {
         var operation: Operation = .{ .kind = .wait, .caller = caller, .number = number, .arena = arena };
         self.operate(&operation);
@@ -12644,6 +12644,125 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
     try harness.waitIdle();
     try testing.expect(try harness.waitUnloaded(child_id, true));
     try testing.expect(!harness.core.sessionWith(child_id).?.unrecorded);
+}
+
+test "stopping a quiescent child preserves its finished wait outcome and a second run clears prior failure" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var jobs: tools.job.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .fail = error.Provider, .detail = "boom", .prompt = "first" },
+        .{ .text = &.{"saw fail"}, .prompt = "go" },
+        .{ .text = &.{"recovered"}, .prompt = "first" },
+        .{ .text = &.{"saw ok"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    try harness.waitIdle();
+
+    var abort: Latch = .{};
+    const first_wait = harness.core.waitFrom(arena, null, 1, &abort);
+    try testing.expect(first_wait.is_error);
+
+    // Send a second prompt that succeeds; Session.problem must clear so waitFrom succeeds.
+    const sent = harness.core.sendFrom(arena, harness.core.id, &.{1}, "retry", false);
+    try testing.expect(!sent.is_error);
+    try harness.script.waitForCount(6);
+    try harness.waitIdle();
+
+    const second_wait = harness.core.waitFrom(arena, null, 1, &abort);
+    try testing.expect(!second_wait.is_error);
+    try testing.expect(std.mem.find(u8, second_wait.text, "recovered") != null);
+
+    // Stopping an already-quiescent child must not overwrite its outcome with "stopped".
+    const stop_res = harness.core.stopFrom(arena, null, 1);
+    try testing.expect(!stop_res.is_error);
+    const after_stop = harness.core.waitFrom(arena, null, 1, &abort);
+    try testing.expect(!after_stop.is_error);
+    try testing.expect(std.mem.find(u8, after_stop.text, "recovered") != null);
+}
+
+test "an interrupted agent becomes quiescent after its remaining background job finishes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var jobs: tools.job.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var job_gate: std.Io.Event = .unset;
+    const Runner = struct {
+        gate: *std.Io.Event,
+        fn run(_: tools.job.Jobs.Handle, ctx: *anyopaque) tools.job.Jobs.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.gate.waitUncancelable(testing.io);
+            return .{ .status = .completed, .text = "ok" };
+        }
+        fn deinit(_: std.mem.Allocator, _: std.Io, _: *anyopaque) void {}
+    };
+    var runner: Runner = .{ .gate = &job_gate };
+
+    var turn_gate: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"running"}, .gate = &turn_gate },
+    }, blk: {
+        var opts = testOptions(&.{});
+        opts.jobs = &jobs;
+        break :blk opts;
+    });
+    defer harness.deinit();
+    defer job_gate.set(testing.io);
+    defer turn_gate.set(testing.io);
+
+    const job_id = try jobs.startTask(harness.core.id, .{
+        .tool = "bg",
+        .label = "bg",
+        .started = std.Io.Clock.awake.now(testing.io),
+        .state = &runner,
+        .run = Runner.run,
+        .deinit = Runner.deinit,
+    });
+    try testing.expect(job_id > 0);
+
+    try harness.submit("go");
+    try harness.script.waitForStep(0);
+    _ = harness.core.interruptWithCause(arena, null, 0, .{ .stop = null });
+    turn_gate.set(testing.io);
+    try harness.waitIdle();
+    // Background job is still running, so agent is idle (not quiescent).
+    try testing.expectEqual(protocol.Status.State.idle, harness.inspect(harness.core.id).state);
+
+    // Finish the background job: agent is waiting_for_user so event stays buffered,
+    // and agent must transition to .quiescent instead of staying .idle forever.
+    job_gate.set(testing.io);
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (harness.inspect(harness.core.id).state != .quiescent) {
+        if (std.Io.Clock.awake.now(testing.io).nanoseconds >= deadline.nanoseconds) {
+            return error.TimedOut;
+        }
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(protocol.Status.State.quiescent, harness.inspect(harness.core.id).state);
 }
 
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {

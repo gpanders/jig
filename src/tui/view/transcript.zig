@@ -1062,7 +1062,7 @@ const Stacked = struct {
         return .{
             .size = .{
                 .width = @max(top.size.width, bottom.size.width),
-                .height = top.size.height + bottom.size.height,
+                .height = top.size.height +| bottom.size.height,
             },
             .widget = self.widget(),
             .buffer = &.{},
