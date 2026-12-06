@@ -166,12 +166,6 @@ pub const Core = struct {
         }
     };
 
-    pub const InterruptCause = union(enum) {
-        stop: ?[]const u8,
-        prompt: []const u8,
-        event: provider.Event,
-    };
-
     pub const JobOutput = struct {
         agent: []const u8,
         message: protocol.Message,
@@ -2234,7 +2228,7 @@ pub const Core = struct {
 
     fn interruptFor(ctx: *anyopaque, tool_ctx: tools.Context, arena: std.mem.Allocator, number: u32) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.interruptFrom(arena, tool_ctx.metadata.agent_id orelse self.id, number);
+        return self.interruptFrom(arena, tool_ctx.metadata.agent_id orelse self.id, number, null);
     }
 
     /// The work that an owner gave one of the agents below it. The loop
@@ -2402,8 +2396,14 @@ pub const Core = struct {
         }
     };
 
+    pub const Spawned = struct {
+        agent: []const u8,
+        number: u32,
+        job: ?u32,
+    };
+
     pub const SpawnResult = union(enum) {
-        ok: u32,
+        ok: Spawned,
         err: []const u8,
     };
 
@@ -2480,15 +2480,15 @@ pub const Core = struct {
         }
     }
 
-    /// Spawns a child agent under `caller_id`, quiescent when `prompt` is null
-    /// or followed by a message from `caller_id` when non-null.
+    /// Spawns a child agent under `caller_id` with initial `prompt`, returning
+    /// its `{ agent, number, job }` or an error.
     pub fn spawnFrom(
         self: *Core,
         arena: std.mem.Allocator,
         caller_id: ?[]const u8,
         title: []const u8,
         agent_name: ?[]const u8,
-        prompt: ?[]const u8,
+        prompt: []const u8,
     ) SpawnResult {
         if (!self.loop_running.load(.acquire)) return .{ .err = "not spawned: jig is not running" };
         const caller = caller_id orelse return .{ .err = "not spawned: no agent" };
@@ -2522,13 +2522,7 @@ pub const Core = struct {
             .ok => |s| s,
             .err => |msg| return .{ .err = msg },
         };
-        const number = session.number;
-        if (self.registerChild(arena, session)) |err| return .{ .err = err };
-        if (prompt) |text| {
-            const sent = self.sendInternal(arena, caller, "", &.{number}, text, false);
-            if (sent.is_error) return .{ .err = sent.text };
-        }
-        return .{ .ok = number };
+        return self.launchChild(arena, caller, "", title, session, prompt);
     }
 
     fn spawn(
@@ -2558,7 +2552,11 @@ pub const Core = struct {
             .ok => |s| s,
             .err => |msg| return tools.plainResult(arena, msg, true),
         };
-        return self.launchAgent(tool_ctx, arena, caller_id, session, title, task);
+        const label = if (tool_ctx.call_summary.len > 0) tool_ctx.call_summary else title;
+        return switch (self.launchChild(arena, caller_id, tool_ctx.call_id, label, session, task)) {
+            .ok => |started| startedResult(arena, started.agent, started.number, started.job),
+            .err => |msg| tools.plainResult(arena, msg, true),
+        };
     }
 
     fn sendMessage(
@@ -2571,7 +2569,7 @@ pub const Core = struct {
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const sender = tool_ctx.metadata.agent_id orelse self.id;
-        return self.sendInternal(arena, sender, tool_ctx.call_id, to, text, interrupt);
+        return self.sendInternal(arena, sender, tool_ctx.call_id, to, .{ .text = text }, interrupt, false);
     }
 
     fn sendInternal(
@@ -2580,12 +2578,20 @@ pub const Core = struct {
         sender: ?[]const u8,
         call_id: []const u8,
         to: []const u32,
-        text: []const u8,
+        payload: Sending.Payload,
         interrupt: bool,
+        allow_self: bool,
     ) tools.Result {
         if (to.len == 0) return tools.plainResult(arena, "not sent: no recipients", true);
         if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
-        var sending: Sending = .{ .sender = sender, .to = to, .text = text, .interrupt = interrupt, .arena = arena };
+        var sending: Sending = .{
+            .sender = sender,
+            .to = to,
+            .payload = payload,
+            .interrupt = interrupt,
+            .allow_self = allow_self,
+            .arena = arena,
+        };
         if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
         return self.reportSent(call_id, arena, &sending) catch
@@ -2676,7 +2682,7 @@ pub const Core = struct {
     }
 
     /// Sends `text` from `caller` (an agent id, or null for the user) to `to`,
-    /// from any task but the loop's, as `agent__message` does.
+    /// from any task but the loop's.
     pub fn sendFrom(
         self: *Core,
         arena: std.mem.Allocator,
@@ -2685,7 +2691,21 @@ pub const Core = struct {
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
-        return self.sendInternal(arena, caller, "", to, text, interrupt);
+        return self.sendInternal(arena, caller, "", to, .{ .text = text }, interrupt, false);
+    }
+
+    /// Sends a prompt or event payload from `caller` (an agent id, or null for
+    /// the user) to `to`, allowing self-delivery when `allow_self` is true.
+    pub fn sendPayloadFrom(
+        self: *Core,
+        arena: std.mem.Allocator,
+        caller: ?[]const u8,
+        to: []const u32,
+        payload: Sending.Payload,
+        interrupt: bool,
+        allow_self: bool,
+    ) tools.Result {
+        return self.sendInternal(arena, caller, "", to, payload, interrupt, allow_self);
     }
 
     /// Waits until the agent `number` is quiescent, as `caller` (an agent id,
@@ -2724,32 +2744,26 @@ pub const Core = struct {
         return tools.plainResult(arena, text, work.status != .completed);
     }
 
-    /// Ends or steers the run of the agent `number` as `caller` (an agent id,
-    /// or null for the user), returning queued prompts for a stop interrupt.
-    /// Callable from any task but the loop's.
-    pub fn interruptWithCause(
+    /// Ends the run of the agent `number` as `caller` (an agent id, or null
+    /// for the user), optionally with a custom warning `reason`, and returns
+    /// the prompts in its queue. Its jobs keep running. Callable from any task
+    /// but the loop's.
+    pub fn interruptFrom(
         self: *Core,
         arena: std.mem.Allocator,
         caller: ?[]const u8,
         number: u32,
-        cause: InterruptCause,
+        reason: ?[]const u8,
     ) tools.Result {
         var operation: Operation = .{
             .kind = .interrupt,
             .caller = caller,
             .number = number,
-            .cause = cause,
+            .reason = reason,
             .arena = arena,
         };
         self.operate(&operation);
         return tools.plainResult(arena, operation.text, operation.is_error);
-    }
-
-    /// Ends the run of the agent `number` as `caller` (an agent id, or null
-    /// for the user), and returns the prompts in its queue. Its jobs keep
-    /// running. Callable from any task but the loop's.
-    pub fn interruptFrom(self: *Core, arena: std.mem.Allocator, caller: ?[]const u8, number: u32) tools.Result {
-        return self.interruptWithCause(arena, caller, number, .{ .stop = null });
     }
 
     /// Ends the run of the agent `number` and stops its jobs, as `caller`
@@ -2784,7 +2798,7 @@ pub const Core = struct {
         /// An agent id, or null for the user.
         caller: ?[]const u8,
         number: u32,
-        cause: InterruptCause = .{ .stop = null },
+        reason: ?[]const u8 = null,
         arena: std.mem.Allocator,
         text: []const u8 = "",
         is_error: bool = false,
@@ -2801,13 +2815,19 @@ pub const Core = struct {
     pub const Sending = struct {
         sender: ?[]const u8,
         to: []const u32,
-        text: []const u8,
+        payload: Payload,
         interrupt: bool = false,
+        allow_self: bool = false,
         arena: std.mem.Allocator,
         /// One line for each recipient, in the order of `to`.
         lines: []const Line = &.{},
         failure: ?[]const u8 = null,
         answered: std.Io.Event = .unset,
+
+        pub const Payload = union(enum) {
+            text: []const u8,
+            event: provider.Event,
+        };
 
         pub const Line = struct { number: u32, outcome: Outcome };
 
@@ -2823,26 +2843,31 @@ pub const Core = struct {
 
     /// Adds the child agent of `session` to the tree, then sends it `task`
     /// from `caller_id`. The work of the child becomes a job of the caller.
-    fn launchAgent(
+    fn launchChild(
         self: *Core,
-        tool_ctx: tools.Context,
         arena: std.mem.Allocator,
         caller_id: []const u8,
+        call_id: []const u8,
+        label: []const u8,
         session: *Session,
-        title: []const u8,
         task: []const u8,
-    ) tools.Result {
+    ) SpawnResult {
         const out_of_memory = "the child agent ran out of memory";
         const number = session.number;
         const agent_id = arena.dupe(u8, session.id) catch {
             session.destroy();
-            return tools.plainResult(arena, out_of_memory, true);
+            return .{ .err = out_of_memory };
         };
-        if (self.registerChild(arena, session)) |err| return tools.plainResult(arena, err, true);
+        if (self.registerChild(arena, session)) |err| return .{ .err = err };
 
-        var sending: Sending = .{ .sender = caller_id, .to = &.{number}, .text = task, .arena = arena };
+        var sending: Sending = .{
+            .sender = caller_id,
+            .to = &.{number},
+            .payload = .{ .text = task },
+            .arena = arena,
+        };
         if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
-        if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
+        if (sending.failure) |failure| return .{ .err = failure };
         std.debug.assert(sending.lines.len == 1);
         defer switch (sending.lines[0].outcome) {
             .created, .joined => |work| work.release(),
@@ -2852,24 +2877,21 @@ pub const Core = struct {
             .created => |created| created,
             .joined => |existing| {
                 const job_id = existing.jobId();
-                return startedResult(arena, agent_id, number, if (job_id == 0) null else job_id);
+                return .{ .ok = .{ .agent = agent_id, .number = number, .job = if (job_id == 0) null else job_id } };
             },
-            .sent => return startedResult(arena, agent_id, number, null),
-            .failed => |reason| return tools.plainResult(arena, reason, true),
+            .sent => return .{ .ok = .{ .agent = agent_id, .number = number, .job = null } },
+            .failed => |reason| return .{ .err = reason },
         };
 
         work.retain();
-        const job_id = self.jobs.startTask(caller_id, work.task(
-            if (tool_ctx.call_summary.len > 0) tool_ctx.call_summary else title,
-            tool_ctx.call_id,
-        )) catch {
+        const job_id = self.jobs.startTask(caller_id, work.task(label, call_id)) catch {
             work.setJob(0);
             self.stopAgent(agent_id);
             work.release();
-            return tools.plainResult(arena, "cannot start a job for the child agent", true);
+            return .{ .err = "cannot start a job for the child agent" };
         };
         work.setJob(job_id);
-        return startedResult(arena, agent_id, number, job_id);
+        return .{ .ok = .{ .agent = agent_id, .number = number, .job = job_id } };
     }
 
     fn startedResult(arena: std.mem.Allocator, agent_id: []const u8, number: u32, job: ?u32) tools.Result {
@@ -12020,7 +12042,7 @@ fn operationPermissions(unload: Core.Unload) !void {
         var abort: Latch = .{};
         const result = switch (row.op) {
             .wait => harness.core.waitFrom(arena, row.caller, row.target, &abort),
-            .interrupt => harness.core.interruptFrom(arena, row.caller, row.target),
+            .interrupt => harness.core.interruptFrom(arena, row.caller, row.target, null),
             .stop => harness.core.stopFrom(arena, row.caller, row.target),
             .send => harness.core.sendFrom(arena, row.caller, &.{row.target}, "hi", true),
         };
@@ -12273,17 +12295,25 @@ fn grandchildMessage(unload: Core.Unload) !void {
     var gate: std.Io.Event = .unset;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        // 0: root messages grandchild 2 directly
+        // 0: child 1 initial spawn prompt
+        .{ .text = &.{"c1 ready"}, .prompt = "init child" },
+        // 1: root woken by child 1's initial spawn job
+        .{ .text = &.{"c1 noted"} },
+        // 2: grandchild 2 initial spawn prompt
+        .{ .text = &.{"g2 ready"}, .prompt = "init grand" },
+        // 3: child 1 woken by grandchild 2's initial spawn job
+        .{ .text = &.{"g2 noted"}, .prompt = "init child" },
+        // 4: root messages grandchild 2 directly
         .{
             .calls = &.{toolCall("m", "agent__message", "{\"to\":2,\"text\":\"direct to g\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
-        // 1: root ends turn waiting on its job for grandchild 2
+        // 5: root ends turn waiting on its job for grandchild 2
         .{ .text = &.{"waiting"}, .prompt = "go" },
-        // 2: grandchild 2 answers after root finishes step 1
-        .{ .text = &.{"grandchild answer"}, .gate = &gate, .prompt = "direct to g" },
-        // 3: root wakes with grandchild 2's reply
+        // 6: grandchild 2 answers after root finishes step 5
+        .{ .text = &.{"grandchild answer"}, .gate = &gate, .prompt = "init grand" },
+        // 7: root wakes with grandchild 2's reply
         .{ .text = &.{"got grandchild"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
@@ -12292,25 +12322,30 @@ fn grandchildMessage(unload: Core.Unload) !void {
     kinds.spawner = harness.core.spawner();
 
     try testing.expectEqual(
-        Core.SpawnResult{ .ok = 1 },
-        harness.core.spawnFrom(arena, UnloadDir.sid, "child", null, null),
+        @as(u32, 1),
+        harness.core.spawnFrom(arena, UnloadDir.sid, "child", null, "init child").ok.number,
     );
+    try harness.waitQuiescent(UnloadDir.sid ++ "/1");
+    try harness.waitQuiescent(UnloadDir.sid);
     try testing.expectEqual(
-        Core.SpawnResult{ .ok = 2 },
-        harness.core.spawnFrom(arena, UnloadDir.sid ++ "/1", "grandchild", null, null),
+        @as(u32, 2),
+        harness.core.spawnFrom(arena, UnloadDir.sid ++ "/1", "grandchild", null, "init grand").ok.number,
     );
+    try harness.waitQuiescent(UnloadDir.sid ++ "/2");
+    try harness.waitQuiescent(UnloadDir.sid ++ "/1");
+    try harness.waitQuiescent(UnloadDir.sid);
 
     try harness.submit("go");
-    try harness.script.waitForStep(1);
+    try harness.script.waitForStep(5);
     gate.set(testing.io);
-    try harness.script.waitForCount(4);
+    try harness.script.waitForCount(8);
     try harness.waitQuiescent(UnloadDir.sid);
     try harness.waitQuiescent(UnloadDir.sid ++ "/2");
 
-    const msg_res = harness.script.answered(1).?.messages;
-    try testing.expectEqualStrings("job 1 tracks agent 2", msg_res[msg_res.len - 1].tool_result.text);
-    // Parent (agent 1) never ran: total model requests == 4 (root x3 + grandchild x1).
-    try testing.expectEqual(@as(usize, 4), harness.script.count());
+    const msg_res = harness.script.answered(5).?.messages;
+    try testing.expectEqualStrings("job 3 tracks agent 2", msg_res[msg_res.len - 1].tool_result.text);
+    // Parent (agent 1) was not woken by root->grandchild message: total requests == 8.
+    try testing.expectEqual(@as(usize, 8), harness.script.count());
 }
 
 test "stop on an agent stops the agents whose work it owns, and interrupt leaves them running" {
@@ -12390,7 +12425,7 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
     try harness.log.waitForState(s2, .running);
 
     if (first == .interrupt) {
-        const interrupted = harness.core.interruptFrom(arena, null, 1);
+        const interrupted = harness.core.interruptFrom(arena, null, 1, null);
         try testing.expectEqualStrings("interrupted agent 1", interrupted.text);
         try testing.expect(!interrupted.is_error);
         try harness.log.waitForState(s1, .idle);
@@ -12466,7 +12501,7 @@ fn interruptReturns(unload: Core.Unload) !void {
     defer wait_arena.deinit();
     var never: Latch = .{};
     var waiting = try testing.io.concurrent(Core.waitFrom, .{ harness.core, wait_arena.allocator(), null, 1, &never });
-    const interrupted = harness.core.interruptFrom(arena, null, 1);
+    const interrupted = harness.core.interruptFrom(arena, null, 1, null);
     try testing.expectEqualStrings(
         "interrupted agent 1. These prompts were in its queue:\n\ntyped\n\n" ++
             "<message from=\"0\">from the root</message>",
@@ -12574,7 +12609,7 @@ test "interrupting a running agent leaves its running bash job alive" {
     try harness.script.waitForStep(1);
     try testing.expectEqual(@as(usize, 1), jobs.running());
 
-    const interrupted = harness.core.interruptFrom(arena, null, 0);
+    const interrupted = harness.core.interruptFrom(arena, null, 0, null);
     try testing.expect(!interrupted.is_error);
     try testing.expectEqualStrings("interrupted agent 0", interrupted.text);
     try harness.log.waitForState("s", .idle);
@@ -12746,7 +12781,7 @@ test "an interrupted agent becomes quiescent after its remaining background job 
 
     try harness.submit("go");
     try harness.script.waitForStep(0);
-    _ = harness.core.interruptWithCause(arena, null, 0, .{ .stop = null });
+    _ = harness.core.interruptFrom(arena, null, 0, null);
     turn_gate.set(testing.io);
     try harness.waitIdle();
     // Background job is still running, so agent is idle (not quiescent).
@@ -16702,7 +16737,7 @@ test "submit with interrupt starts a normal run when idle" {
     try expectMessages(&.{.{ .user = .{ .text = "hello" } }}, harness.request(0).messages);
 }
 
-test "interruptWithCause supports stop with custom reason and urgent event steering" {
+test "interruptFrom supports custom reason and sendPayloadFrom supports urgent event steering" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -16717,7 +16752,7 @@ test "interruptWithCause supports stop with custom reason and urgent event steer
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        const res = harness.core.interruptWithCause(arena, null, 0, .{ .stop = "budget exceeded" });
+        const res = harness.core.interruptFrom(arena, null, 0, "budget exceeded");
         try testing.expect(!res.is_error);
         try harness.log.waitForRunEnds(1);
 
@@ -16749,10 +16784,10 @@ test "interruptWithCause supports stop with custom reason and urgent event steer
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        const res = harness.core.interruptWithCause(arena, null, 0, .{ .event = .{
+        const res = harness.core.sendPayloadFrom(arena, null, &.{0}, .{ .event = .{
             .source = "watcher",
             .text = "config changed",
-        } });
+        } }, true, true);
         try testing.expect(!res.is_error);
         try harness.log.waitForRunEnds(1);
 
@@ -16773,10 +16808,10 @@ test "interruptWithCause supports stop with custom reason and urgent event steer
         });
         defer harness.deinit();
 
-        const res = harness.core.interruptWithCause(arena, null, 0, .{ .event = .{
+        const res = harness.core.sendPayloadFrom(arena, null, &.{0}, .{ .event = .{
             .source = "watcher",
             .text = "wake up",
-        } });
+        } }, true, true);
         try testing.expect(!res.is_error);
         try harness.log.waitForRunEnds(1);
 

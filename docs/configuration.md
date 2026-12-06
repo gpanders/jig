@@ -335,10 +335,10 @@ Every agent primitive is exposed across the model tools, Lua `ctx`, and attached
 
 | Primitive | Model tool | Lua `ctx` | User / UI |
 | --- | --- | --- | --- |
-| Spawn a child agent | `agent__start` (spawns, then sends the task) | `ctx.spawn(options)` | — |
+| Spawn a child agent | `agent__start` | `ctx.spawn(options)` | — |
 | Send a prompt or message | `agent__message` | `ctx.send(options)` | Type a prompt in the agent's pane |
 | Wait until quiescent | `job__wait` on the tracking job | `ctx.wait(agent)` | View the agent's pane |
-| Interrupt a run | `agent__interrupt` or `agent__message` with `interrupt = true` | `ctx.interrupt(options?)` | `interrupt` (`esc`, `ctrl+c`) or `send_now` (`alt+enter`) |
+| Interrupt a run | `agent__interrupt` or `agent__message` with `interrupt = true` | `ctx.interrupt(options?)` or `ctx.send` with `interrupt = true` | `interrupt` (`esc`, `ctrl+c`) or `send_now` (`alt+enter`) |
 | Stop an agent and its jobs | `job__stop` on the tracking job | `ctx.stop(options?)` | `stop` action in the command palette |
 
 Define a child agent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:

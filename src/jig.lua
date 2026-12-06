@@ -42,10 +42,10 @@ jig = {}
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
----@field spawn fun(options: jig.SpawnOptions): integer?, string? Spawns a child agent under this context's agent and returns its number, or nil and an error string.
----@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent (or as the user when the context has no agent). Returns the result text, or nil and an error string.
----@field wait fun(agent: integer): string?, string? Waits until `agent` becomes quiescent and returns its result text, or nil and an error string. Yields the calling coroutine.
----@field interrupt fun(options?: jig.InterruptOptions): string?, string? Interrupts or steers `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
+---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ number, agent, job }`, or nil and an error string.
+---@field send fun(options: jig.SendOptions): string?, string?, table? Delivers a prompt or event from this context's agent (or as the user when the context has no agent). Returns `(text, nil, details)` or `(nil, err, details)`.
+---@field wait fun(agent: integer): string?, string? Waits until `agent` becomes quiescent and returns its result text, or nil and an error string. Raises an error outside a yieldable callback.
+---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current run of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent) and its jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
