@@ -144,13 +144,17 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    /// Sends a message. `script` is the recipients, a space, then the text.
+    /// Sends a message. `script` is the recipients separated by commas, a
+    /// space, then the text.
     fn sendMessage(out: provider.StreamSink, script: []const u8) provider.StreamError!provider.Finish {
         const space = std.mem.findScalar(u8, script, ' ') orelse script.len;
         const text = if (space < script.len) script[space + 1 ..] else "";
         var buffer: [4096]u8 = undefined;
-        const fields = .{ .to = script[0..space], .text = text };
-        const args = std.mem.print(&buffer, "{f}", .{std.json.fmt(fields, .{})}) catch return error.Provider;
+        const args = std.mem.print(
+            &buffer,
+            "{{\"to\":[{s}],\"text\":{f}}}",
+            .{ script[0..space], std.json.fmt(text, .{}) },
+        ) catch return error.Provider;
         out.toolCall(.{ .id = "call-message", .name = agent_tool.message_tool_name, .args_json = args });
         return .tool_calls;
     }
@@ -238,7 +242,7 @@ test "the message script sends its text to the agents it names" {
     const finish = try fake.asProvider().stream(request, recorder.sink(), &abort, &diagnostics);
     try testing.expectEqual(provider.Finish.tool_calls, finish);
     try testing.expectEqualStrings(agent_tool.message_tool_name, recorder.calls.items[0].name);
-    try testing.expectEqualStrings("{\"to\":\"1\",\"text\":\"check again\"}", recorder.calls.items[0].args_json);
+    try testing.expectEqualStrings("{\"to\":[1],\"text\":\"check again\"}", recorder.calls.items[0].args_json);
 }
 
 test "the image script writes a PNG and reads it" {

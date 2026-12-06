@@ -3358,13 +3358,7 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         sending.failure = "not sent: the agent does not run any more";
         return;
     };
-    const to = sending.to orelse {
-        sending.listing = self.listAgents(arena, sender) catch {
-            sending.failure = "cannot list the agents: out of memory";
-            return;
-        };
-        return;
-    };
+    const to = sending.to;
 
     var lines: std.ArrayList(Core.Sending.Line) = .empty;
     lines.ensureTotalCapacity(arena, to.len) catch {
@@ -3547,23 +3541,6 @@ fn promptsText(arena: Allocator, prompts: []const provider.Prompt, done: []const
 
 fn failed(comptime format: []const u8, arena: Allocator, args: anytype) Core.Sending.Outcome {
     return .{ .failed = arena.print(format, args) catch "out of memory" };
-}
-
-/// One line per agent: its number, title, parent, and whether it runs.
-fn listAgents(self: *Loop, arena: Allocator, sender: *const Node) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const writer = &out.writer;
-    for (self.tree.all()) |agent| {
-        if (out.written().len > 0) try writer.writeByte('\n');
-        try writer.print("agent {d}", .{self.numberOf(agent)});
-        if (agent.parent) |parent| {
-            if (agent.title.len > 0) try writer.print(" \"{s}\"", .{agent.title});
-            try writer.print(", child of agent {d}", .{self.numberOf(parent)});
-        }
-        if (agent == sender) try writer.writeAll(" (you)");
-        try writer.writeAll(if (agent.isActive()) ": running" else ": idle");
-    }
-    return out.written();
 }
 
 /// The last assistant text in the history of `session`, trimmed.

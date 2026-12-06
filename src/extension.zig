@@ -9517,86 +9517,6 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
     try testing.expect(std.mem.find(u8, waited.text, "exit code 7") != null);
 }
 
-test "Lua wrapper replacing agent runs transparently through job handoff" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-
-    const Stub = struct {
-        fn spawn(
-            _: *anyopaque,
-            tool_ctx: tools.Context,
-            arena: Allocator,
-            title: []const u8,
-            _: *const agents.Definition,
-            _: []const u8,
-        ) tools.Result {
-            const handle = tool_ctx.job orelse return tools.plainResult(arena, "missing job", true);
-            const TaskState = struct {
-                fn run(_: tools.Jobs.Handle, _: *anyopaque) tools.Jobs.Outcome {
-                    return .{
-                        .status = .completed,
-                        .text = "agent reply",
-                        .event_header = "agent 1 finished",
-                    };
-                }
-                fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
-                    gpa.destroy(@as(*u8, @ptrCast(@alignCast(raw))));
-                }
-            };
-            const box = handle.gpa().create(u8) catch return tools.plainResult(arena, "oom", true);
-            box.* = 0;
-            handle.handoff(.{
-                .label = title,
-                .state = box,
-                .run = TaskState.run,
-                .deinit = TaskState.deinit,
-            }) catch {
-                handle.gpa().destroy(box);
-                return tools.plainResult(arena, "oom", true);
-            };
-            return tools.plainResult(arena, "", false);
-        }
-    };
-    var kinds: tools.agent.Agents = .{ .spawner = .{ .ctx = @ptrFromInt(8), .run = Stub.spawn } };
-    try t.builder.register(kinds.tool());
-
-    try t.loadClean(
-        \\local orig = jig.tools.agent__start
-        \\jig.tool {
-        \\  name = "agent__start",
-        \\  description = orig.description,
-        \\  prompt = orig.prompt,
-        \\  parameters = orig.parameters,
-        \\  background = orig.background,
-        \\  execute = function(ctx, args)
-        \\    assert(ctx.background == true, "wrapped agent must see ctx.background")
-        \\    return ctx.tools.agent__start.execute(args)
-        \\  end,
-        \\}
-    );
-    const made = t.builder.registry();
-    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
-    defer jobs.deinit();
-    t.host.jobs = &jobs;
-    defer t.host.jobs = null;
-
-    var ctx = t.dir.context();
-    ctx.jobs = &jobs;
-    ctx.tools = .{ .registry = &made };
-    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
-
-    const started = made.call(ctx, t.dir.arena(), "agent__start", "{\"description\":\"check\",\"prompt\":\"go\"}");
-    try testing.expect(!started.is_error);
-    try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (agent__start) in the background;"));
-
-    const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
-    try testing.expect(!waited.is_error);
-    try testing.expectStringStartsWith(waited.text, "agent reply\n");
-    const list = try jobs.list(t.dir.arena(), "agent-a");
-    try testing.expectEqual(@as(usize, 1), list.len);
-}
-
 test "Lua tool prompt function builds guidelines from ctx.tools and falls back on error" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -9762,11 +9682,11 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
     try testing.expect(!derived_res.is_error);
     try testing.expectEqualStrings("DERIVED:1│ hello\n", derived_res.text);
 
-    // Extended agent inherited concurrent, background = .always, and prompt_for.
+    // Extended agent inherited concurrent, background = .never, and prompt_for.
     const ext_agent = made.find("agent__start").?;
     try testing.expectEqualStrings("Custom agent.", ext_agent.description);
     try testing.expect(ext_agent.concurrent);
-    try testing.expectEqual(tools.Tool.Background.always, ext_agent.background);
+    try testing.expectEqual(tools.Tool.Background.never, ext_agent.background);
     try testing.expect(ext_agent.prompt_for != null);
     var offered: tools.Set = .empty;
     try offered.put(arena, "agent__start", try ext_agent.definition(arena));
