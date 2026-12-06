@@ -74,6 +74,8 @@ pub const AgentMeta = struct {
     title: ?[]const u8 = null,
     /// Depth of the child agent in the agent tree.
     depth: ?u32 = null,
+    /// The wire id of the call that started the child agent.
+    call: ?[]const u8 = null,
 };
 
 pub const Header = struct {
@@ -87,6 +89,7 @@ pub const Header = struct {
     agent: ?[]const u8 = null,
     title: ?[]const u8 = null,
     depth: ?u32 = null,
+    call: ?[]const u8 = null,
 };
 
 pub const User = struct {
@@ -392,6 +395,7 @@ pub const Loaded = struct {
         if (self.meta.parent) |p| gpa.free(p);
         if (self.meta.agent) |a| gpa.free(a);
         if (self.meta.title) |t| gpa.free(t);
+        if (self.meta.call) |call| gpa.free(call);
         var used = self.used;
         models.freeUsed(gpa, &used);
     }
@@ -892,7 +896,13 @@ fn readLines(
     return .{
         .id = head.id,
         .header_cwd = head.cwd,
-        .meta = .{ .parent = head.parent, .agent = head.agent, .title = head.title, .depth = head.depth },
+        .meta = .{
+            .parent = head.parent,
+            .agent = head.agent,
+            .title = head.title,
+            .depth = head.depth,
+            .call = head.call,
+        },
         .path = path.items,
         .used = used,
         .last_request = last_request,
@@ -1094,6 +1104,7 @@ fn parseLinearReader(
                     .agent = head.agent,
                     .title = head.title,
                     .depth = head.depth,
+                    .call = head.call,
                 });
             }
             continue;
@@ -1650,6 +1661,7 @@ pub fn createAgent(
         .agent = meta.agent,
         .title = meta.title,
         .depth = meta.depth,
+        .call = meta.call,
     });
 }
 

@@ -2599,6 +2599,101 @@ pub const Core = struct {
         return result;
     }
 
+    /// The session of the child agent `number` from its file in the session
+    /// directory, without its history. Null when no file holds it, when the
+    /// agent that started it is not known, or when it cannot be read. Tells
+    /// the user in the last case.
+    pub fn restoreAgent(self: *Core, number: u32) ?*Session {
+        const gpa = self.gpa;
+        const dir = self.session_dir orelse return null;
+        const file = gpa.create(Journal) catch return self.cannotRestore(number, error.OutOfMemory);
+        var loaded = file.openAgent(gpa, self.io, dir, self.id, number, null) catch |err| {
+            gpa.destroy(file);
+            if (err == error.FileNotFound) return null;
+            return self.cannotRestore(number, err);
+        };
+        defer loaded.deinit(gpa);
+        var keep_file = false;
+        defer if (!keep_file) {
+            file.close();
+            gpa.destroy(file);
+        };
+        file.close();
+
+        const caller = loaded.meta.parent orelse self.id;
+        const parent = parent: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            break :parent self.sessionWith(caller) orelse return null;
+        };
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const place = parent.place;
+        const above = if (parent.agent) |definition|
+            definition.*
+        else if (place.agents) |set|
+            set.root().*
+        else
+            agents.default;
+        const name = loaded.meta.agent orelse agents.default.name;
+        const found = if (place.agents) |set| set.find(name) orelse &agents.default else &agents.default;
+        const inherited = agents.inherit(arena, found.*, above) catch
+            return self.cannotRestore(number, error.OutOfMemory);
+        var selection = self.selectionFor(&inherited, caller) orelse parent.selection;
+        if (loaded.selection) |saved| {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            if (models.indexOf(self.models, saved.model)) |index| {
+                if (self.usable(&self.models[index])) {
+                    selection.model = @intCast(index);
+                    selection.wanted = saved.level;
+                    selection.level = models.clamp(&self.models[index], saved.level);
+                }
+            }
+        }
+        const session = Session.restore(self, .{
+            .number = number,
+            .caller = caller,
+            .call_id = loaded.meta.call orelse "",
+            .depth = loaded.meta.depth orelse parent.depth + 1,
+            .quiet = false,
+            .title = loaded.title orelse loaded.meta.title orelse name,
+            .agent = inherited,
+            .selection = selection,
+            .place = place,
+            .file = file,
+            .loaded = &loaded,
+        }) catch return self.cannotRestore(number, error.OutOfMemory);
+        keep_file = true;
+        self.addRestoredUsage(session);
+        return session;
+    }
+
+    fn cannotRestore(self: *Core, number: u32, err: anyerror) ?*Session {
+        var buffer: [128]u8 = undefined;
+        const text = std.mem.print(&buffer, "cannot read the session file of agent {d}: {t}", .{ number, err }) catch
+            "cannot read the session file of an agent";
+        self.sendNotice(.err, text);
+        return null;
+    }
+
+    /// Adds the usage of the restored session `child` to the agents above it,
+    /// since each file records only its own agent's requests.
+    fn addRestoredUsage(self: *Core, child: *Session) void {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        self.usage_lock.lockUncancelable(self.io);
+        defer self.usage_lock.unlock(self.io);
+        var each = if (child.caller) |caller| self.sessionWith(caller) else null;
+        while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
+            for (child.used.map.keys(), child.used.map.values()) |model, usage| {
+                // ziglint-ignore: Z026
+                models.addUsed(self.gpa, &above.used, model, usage) catch {};
+            }
+        }
+    }
+
     /// Returns the selection for a child of `parent` running `definition`: its
     /// own model and level, or `parent`'s. Null when unavailable or `parent`
     /// is inactive.
@@ -12337,6 +12432,107 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         try harness.script.waitForCount(6);
         try harness.log.waitForState("s/2", .quiescent);
     }
+}
+
+test "after a restart, the child agents of the session's files are in the tree, replay and run with their history" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(testing.io);
+    const sid = "20260102T030405-0123abcd";
+    const first_id = sid ++ "/1";
+    const second_id = sid ++ "/2";
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = sid;
+    options.session_dir = sessions_dir;
+    {
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{
+            .{
+                .calls = &.{toolCall("a", "agent", "{\"description\":\"look around\",\"prompt\":\"look\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{
+                .calls = &.{toolCall("b", "agent", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+                .finish = .tool_calls,
+                .prompt = "look",
+            },
+            .{ .text = &.{"a waits"}, .prompt = "look" },
+            .{ .text = &.{"deep"}, .prompt = "dig" },
+            .{ .text = &.{"a done"}, .prompt = "look" },
+            .{ .text = &.{"thanks"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+        try harness.submit("go");
+        try harness.script.waitForCount(7);
+        try harness.waitIdle();
+    }
+
+    var listing: EventLog = .{};
+    defer listing.deinit();
+    var later: EventLog = .{};
+    defer later.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"deeper"}, .prompt = "dig" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.sendFrom(listing.deliveries(), .{ .attach = .{} });
+    try listing.waitFor(.response, 1);
+    const listed = try arena.dupe(protocol.Agent, listing.events.items[0].response.outcome.result.attach.agents);
+    for (listed) |*agent| {
+        try testing.expectEqual(.quiescent, agent.status.state);
+        agent.status = .{};
+        agent.model = "";
+    }
+    try testing.expectEqualDeep(&[_]protocol.Agent{
+        .{ .id = sid, .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work", .model = "" },
+        .{
+            .id = first_id,
+            .parent = sid,
+            .call = "a",
+            .name = "default",
+            .title = "look around",
+            .cwd = "/work",
+            .model = "",
+        },
+        .{
+            .id = second_id,
+            .parent = first_id,
+            .call = first_id ++ "/b",
+            .name = "default",
+            .title = "dig",
+            .cwd = "/work",
+            .model = "",
+        },
+    }, listed);
+
+    try harness.sendFrom(later.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, second_id) } });
+    try later.waitFor(.replay_end, 1);
+    try testing.expectEqualStrings("deep", try later.text(arena));
+
+    const prompt: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, second_id),
+        .text = try testing.allocator.dupe(u8, "more"),
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(prompt));
+    try harness.script.waitForCount(1);
+    try harness.waitIdle();
+    const messages = harness.script.answered(0).?.messages;
+    try testing.expectEqualStrings("deep", messages[messages.len - 2].assistant.text);
+    try testing.expectEqualStrings("more", messages[messages.len - 1].user);
 }
 
 test "UIs learn when an agent joins the tree, and it stays after its work ends" {

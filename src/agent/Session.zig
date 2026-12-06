@@ -142,9 +142,9 @@ pub const Options = struct {
     task: []const u8,
 };
 
-pub const ReopenOptions = struct {
+pub const RestoreOptions = struct {
     number: u32,
-    /// The id of the agent whose call sends the follow-up.
+    /// The id of the agent whose call started it.
     caller: []const u8,
     call_id: []const u8,
     depth: u32,
@@ -152,10 +152,12 @@ pub const ReopenOptions = struct {
     title: []const u8,
     agent: agents.Definition,
     selection: Core.Selection,
+    /// The place of the caller's session.
     place: *Place,
+    /// The closed file of the session.
     file: *Journal,
-    loaded: Journal.Loaded,
-    prompt: []const u8,
+    /// What the file holds.
+    loaded: *const Journal.Loaded,
 };
 
 fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
@@ -212,10 +214,10 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     return self;
 }
 
-/// Reopens an ended child agent from its loaded journal, restores its last
-/// working directory, appends `prompt`, and registers it in `core.sessions`.
-/// Takes ownership of `options.file` and `options.loaded.history`.
-pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
+/// Makes the session of a child agent from its file, without its history,
+/// and adds it to `core.sessions`. It runs in the file's last working
+/// directory. Takes ownership of `options.file`. `load` reads the history.
+pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
     const self = try initChild(core, options);
     errdefer {
@@ -223,7 +225,7 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
         gpa.destroy(self);
     }
     self.number = options.number;
-    self.next_id = nextId(options.loaded.history, options.file);
+    self.loaded = false;
     self.used = try models.cloneUsed(gpa, options.loaded.used);
     if (options.loaded.last_request) |last| {
         const window = window: {
@@ -235,36 +237,20 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
         self.keepLast(last.model, last.usage, .{ .tokens = last.usage.total(), .window = window });
     }
     self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
-    const prompt_copy = try gpa.dupe(u8, options.prompt);
-    errdefer gpa.free(prompt_copy);
     const saved_cwd = options.loaded.cwd orelse if (options.loaded.header_cwd.len > 0)
         options.loaded.header_cwd
     else
         null;
     if (saved_cwd) |cwd| {
-        const before = self.place.cwd;
-        if (self.moveTo(cwd)) |_| {
-            if (!options.file.isPending()) self.journaled_cwd = before;
-        } else |_| {}
-    }
-    {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
-        try core.sessions.ensureUnusedCapacity(gpa, 1);
-        var history = options.loaded.history.toMultiArrayList();
-        try history.ensureUnusedCapacity(gpa, 1);
-        self.history = history;
-        self.useFile(options.file);
-        core.sessions.appendAssumeCapacity(self);
-    }
-    if (options.file.isPending() and !std.mem.eql(u8, self.place.cwd, options.place.cwd)) {
         // ziglint-ignore: Z026
-        options.file.changeDir(self.place.cwd) catch {};
+        self.moveTo(cwd) catch {};
+        self.journaled_cwd = self.place.cwd;
     }
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.user(prompt_copy, self.clock()) else null);
-    self.history_lock.lockUncancelable(core.io);
-    defer self.history_lock.unlock(core.io);
-    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt_copy } });
+    core.status_lock.lockUncancelable(core.io);
+    defer core.status_lock.unlock(core.io);
+    try core.sessions.ensureUnusedCapacity(gpa, 1);
+    self.useFile(options.file);
+    core.sessions.appendAssumeCapacity(self);
     return self;
 }
 
@@ -401,6 +387,7 @@ fn record(self: *Session) u32 {
         .agent = if (self.agent) |def| def.name else null,
         .title = self.title,
         .depth = self.depth,
+        .call = self.call_id,
     };
     for (0..max_taken_ids) |_| {
         file.createAgent(core.io, dir, core.id, id, self.place.cwd, meta) catch |err| switch (err) {

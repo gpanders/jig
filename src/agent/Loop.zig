@@ -1281,6 +1281,7 @@ pub fn main(core: *Core, root: *Session) void {
     root.out = root_agent.directSink();
     self.tree.init(core.gpa, &root_agent);
     defer self.tree.deinit();
+    self.restoreChildren();
     for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
     defer root_agent.streaming.deinit(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
@@ -3578,6 +3579,35 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
     self.advanceAgent(child, .{ .prompted = 0 });
+}
+
+/// Adds the child agents that the files of the session hold to the tree,
+/// without their history. A parent comes before its children, since it has
+/// the lower number.
+fn restoreChildren(self: *Loop) void {
+    const core = self.core;
+    const next = core.next_agent.load(.monotonic);
+    for (1..next) |number| {
+        const session = core.restoreAgent(@intCast(number)) orelse continue;
+        self.addRestored(session) catch {
+            session.destroy();
+            core.sendNotice(.err, "out of memory; a child agent of the session is missing");
+        };
+    }
+}
+
+fn addRestored(self: *Loop, session: *Session) !void {
+    const gpa = self.core.gpa;
+    const parent = self.agentWith(session.caller.?).?;
+    const child = try gpa.create(Node);
+    errdefer gpa.destroy(child);
+    child.* = .init(self, session, parent);
+    child.title = try gpa.dupe(u8, session.title);
+    errdefer gpa.free(child.title);
+    child.cwd = try gpa.dupe(u8, session.place.cwd);
+    errdefer gpa.free(child.cwd);
+    try self.tree.add(child);
+    session.out = child.directSink();
 }
 
 fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
