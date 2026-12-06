@@ -12591,6 +12591,61 @@ test "interrupting a running agent leaves its running bash job alive" {
     try testing.expectEqual(@as(usize, 0), jobs.running());
 }
 
+test "readHistory and setTitle work on an unloaded quiescent child agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    var store = try UnloadDir.init(&options, .immediately);
+    defer store.deinit();
+
+    var gate: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"hello\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"child reply"}, .gate = &gate, .prompt = "hello" },
+        .{ .text = &.{"noted"}, .prompt = "go" },
+        .{ .text = &.{"second reply"}, .prompt = "hello" },
+        .{ .text = &.{"noted 2"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer gate.set(testing.io);
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    const child_id = UnloadDir.sid ++ "/1";
+    try harness.submit("go");
+    try harness.script.waitForStep(1);
+    gate.set(testing.io);
+    try harness.script.waitForCount(4);
+    try harness.waitIdle();
+    try testing.expect(try harness.waitUnloaded(child_id, true));
+
+    const entries = (try harness.core.readHistory(arena, child_id, null, false)).?;
+    try testing.expectEqual(@as(usize, 2), entries.len);
+    try testing.expectEqualStrings("child reply", entries[1].body.assistant.text);
+
+    try harness.core.setTitle(child_id, "renamed while unloaded");
+    // Reload child via a follow-up message and verify the deferred title flushes without marking unrecorded.
+    const sent = harness.core.sendFrom(arena, UnloadDir.sid, &.{1}, "again", false);
+    try testing.expect(!sent.is_error);
+    try harness.script.waitForCount(6);
+    try harness.waitIdle();
+    try testing.expect(try harness.waitUnloaded(child_id, true));
+    try testing.expect(!harness.core.sessionWith(child_id).?.unrecorded);
+}
+
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

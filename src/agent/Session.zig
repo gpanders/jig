@@ -271,8 +271,11 @@ pub fn unload(self: *Session) void {
     assert(self.canUnload());
     assert(self.run_context == null);
     assert(self.batch == null);
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const io = self.core.io;
+    self.core.status_lock.lockUncancelable(io);
+    defer self.core.status_lock.unlock(io);
+    self.history_lock.lockUncancelable(io);
+    defer self.history_lock.unlock(io);
     Journal.deinitHistory(self.core.gpa, &self.history);
     self.history = .empty;
     self.journal.?.close();
@@ -284,14 +287,19 @@ pub fn load(self: *Session) !void {
     assert(!self.loaded);
     const core = self.core;
     const journal = self.journal.?;
-    var loaded = try journal.openAgent(core.gpa, core.io, core.session_dir.?, core.id, self.number, null);
-    defer loaded.deinit(core.gpa);
-    self.history_lock.lockUncancelable(core.io);
-    defer self.history_lock.unlock(core.io);
-    self.history = loaded.history.toMultiArrayList();
-    loaded.history = .empty;
-    self.next_id = nextId(self.history.slice(), journal);
-    self.loaded = true;
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        var loaded = try journal.openAgent(core.gpa, core.io, core.session_dir.?, core.id, self.number, null);
+        defer loaded.deinit(core.gpa);
+        self.history_lock.lockUncancelable(core.io);
+        defer self.history_lock.unlock(core.io);
+        self.history = loaded.history.toMultiArrayList();
+        loaded.history = .empty;
+        self.next_id = nextId(self.history.slice(), journal);
+        self.loaded = true;
+    }
+    self.flushTitle();
 }
 
 /// Takes a session that `create` started out of the core's sessions and
@@ -328,6 +336,7 @@ pub fn deinit(self: *Session) void {
 /// Writes any pending title change to `journal`. Called only by the task that
 /// currently owns this session.
 pub fn flushTitle(self: *Session) void {
+    if (!self.loaded) return;
     const gpa = self.core.gpa;
     const text = blk: {
         self.core.status_lock.lockUncancelable(self.core.io);
@@ -591,10 +600,12 @@ pub fn snapshotHistory(
     at: ?u32,
     context: bool,
 ) ![]const Journal.Snapshot {
+    var loaded = true;
     {
         self.history_lock.lockUncancelable(self.core.io);
         defer self.history_lock.unlock(self.core.io);
-        if ((context and at == null) or !self.hasCompacted() or self.journal == null) {
+        loaded = self.loaded;
+        if (loaded and ((context and at == null) or !self.hasCompacted() or self.journal == null)) {
             const ids = self.history.items(.id);
             const messages = self.history.items(.message);
             const count = if (at) |target| found: {
@@ -611,10 +622,30 @@ pub fn snapshotHistory(
     // Use a scratch arena for raw journal bytes so image base64 is freed before returning.
     var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer scratch.deinit();
-    const raw = try self.snapshotJournalEntries(scratch.allocator(), at, context);
+    const raw = if (loaded)
+        try self.snapshotJournalEntries(scratch.allocator(), at, context)
+    else
+        try self.snapshotUnloadedEntries(scratch.allocator(), at, context);
     const out = try arena.alloc(Journal.Snapshot, raw.len);
     for (out, raw) |*dst, entry| dst.* = try Journal.Snapshot.fromEntry(arena, entry);
     return out;
+}
+
+fn snapshotUnloadedEntries(
+    self: *Session,
+    scratch: std.mem.Allocator,
+    at: ?u32,
+    context: bool,
+) ![]const Journal.Entry {
+    const dir = self.core.session_dir orelse return &.{};
+    var path_buf: [Journal.id_len + 32]u8 = undefined;
+    const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ self.core.id, self.number }) catch return &.{};
+    const file = dir.openFile(self.core.io, path, .{ .mode = .read_only }) catch return &.{};
+    defer file.close(self.core.io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(self.core.io, &buffer);
+    const text = try reader.interface.allocRemaining(scratch, .limited(1 << 30));
+    return Journal.branchEntries(scratch, text, at, context);
 }
 
 fn snapshotJournalEntries(
@@ -624,7 +655,12 @@ fn snapshotJournalEntries(
     context: bool,
 ) ![]const Journal.Entry {
     const journal = self.journal.?;
-    if (!self.unrecorded) {
+    const unrecorded = blk: {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        break :blk self.unrecorded;
+    };
+    if (!unrecorded) {
         const text = try journal.snapshot(scratch);
         return Journal.branchEntries(scratch, text, at, context);
     }
