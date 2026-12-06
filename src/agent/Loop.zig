@@ -3511,8 +3511,8 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     }
 }
 
-/// Takes the session of `spawn` and starts its run. Its reply wakes the
-/// agent that started it.
+/// Takes the session of `spawn` and adds its agent to the tree. The agent
+/// is quiescent until a prompt comes.
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const core = self.core;
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
@@ -3533,12 +3533,6 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.title = child_title;
     child.cwd = child_cwd;
     session.out = child.directSink();
-    self.works.ensureUnusedCapacity(core.gpa, 1) catch {
-        core.gpa.free(child.title);
-        core.gpa.free(child.cwd);
-        core.gpa.destroy(child);
-        return answerSpawn(core, spawn, .out_of_memory);
-    };
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.free(child.title);
         core.gpa.free(child.cwd);
@@ -3552,10 +3546,8 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
-    self.works.appendAssumeCapacity(spawn.work);
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
-    self.advanceAgent(child, .{ .prompted = 0 });
 }
 
 /// Adds the child agents that the files of the session hold to the tree,

@@ -138,8 +138,6 @@ pub const Options = struct {
     selection: Core.Selection,
     /// The place of the caller's session.
     place: *Place,
-    /// The first prompt.
-    task: []const u8,
 };
 
 pub const RestoreOptions = struct {
@@ -206,7 +204,6 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
         gpa.destroy(self);
     }
     try self.assignId();
-    try self.addPrompt(.{ .text = try gpa.dupe(u8, options.task) }, self.clock());
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
     try create_tw.check(.append_session);

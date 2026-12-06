@@ -2435,9 +2435,8 @@ pub const Core = struct {
             .agent = inherited,
             .selection = selection,
             .place = place,
-            .task = task,
         }) catch return tools.plainResult(arena, out_of_memory, true);
-        return self.launchAgent(tool_ctx, arena, caller_id, session, title);
+        return self.launchAgent(tool_ctx, arena, caller_id, session, title, task);
     }
 
     fn sendMessage(
@@ -2575,6 +2574,8 @@ pub const Core = struct {
         };
     };
 
+    /// Adds the child agent of `session` to the tree, then sends it `task`
+    /// from `caller_id`. The work of the child becomes a job of the caller.
     fn launchAgent(
         self: *Core,
         tool_ctx: tools.Context,
@@ -2582,6 +2583,7 @@ pub const Core = struct {
         caller_id: []const u8,
         session: *Session,
         title: []const u8,
+        task: []const u8,
     ) tools.Result {
         const out_of_memory = "the child agent ran out of memory";
         const number = session.number;
@@ -2589,29 +2591,37 @@ pub const Core = struct {
             session.destroy();
             return tools.plainResult(arena, out_of_memory, true);
         };
-        const work = Work.create(self, caller_id, agent_id) catch {
-            session.destroy();
-            return tools.plainResult(arena, out_of_memory, true);
-        };
-        var spawned: Spawn = .{ .session = session, .work = work };
+        var spawned: Spawn = .{ .session = session };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.answered.waitUncancelable(self.io);
-        if (spawned.outcome != .started) {
-            // Loop never took ownership of the work or the session.
-            work.release();
-            work.release();
-            session.destroy();
-            return switch (spawned.outcome) {
-                .started => unreachable,
-                .out_of_memory => tools.plainResult(arena, out_of_memory, true),
-                .stopping => tools.plainResult(arena, "not run: jig is stopping", true),
-                .already_running => tools.plainResult(
-                    arena,
-                    arena.print("not run: agent {d} is still running", .{number}) catch "agent is still running",
-                    true,
-                ),
-            };
+        switch (spawned.outcome) {
+            .started => {},
+            .out_of_memory => {
+                session.destroy();
+                return tools.plainResult(arena, out_of_memory, true);
+            },
+            .stopping => {
+                session.destroy();
+                return tools.plainResult(arena, "not run: jig is stopping", true);
+            },
+            .already_running => {
+                session.destroy();
+                const text = arena.print("not run: agent {d} is still running", .{number}) catch
+                    "agent is still running";
+                return tools.plainResult(arena, text, true);
+            },
         }
+
+        var sending: Sending = .{ .sender = caller_id, .to = &.{number}, .text = task, .arena = arena };
+        self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
+        sending.answered.waitUncancelable(self.io);
+        if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
+        std.debug.assert(sending.lines.len == 1);
+        const work = switch (sending.lines[0].outcome) {
+            .created => |created| created,
+            .failed => |reason| return tools.plainResult(arena, reason, true),
+            .sent, .joined => unreachable,
+        };
 
         if (!tool_ctx.background) {
             work.setJob(0);
@@ -2806,12 +2816,11 @@ pub const Core = struct {
     /// answers at once and does not touch the value after it answers.
     pub const Spawn = struct {
         session: *Session,
-        work: *Work,
         outcome: Outcome = .out_of_memory,
         answered: std.Io.Event = .unset,
 
         pub const Outcome = enum {
-            /// The loop owns the session and drives its run.
+            /// The loop owns the session. Its agent is quiescent.
             started,
             out_of_memory,
             already_running,
@@ -9416,10 +9425,10 @@ test "a child agent at the depth limit runs in a fresh context without the agent
     const task = tools.agent.preamble ++ "\n\nfind x";
     const sub = harness.script.answered(2).?;
     try testing.expectStringStartsWith(sub.system, "<section name=\"jig\">\nsub system\n");
-    try expectMessages(&.{.{ .user = .{ .text = task } }}, sub.messages);
+    try expectMessages(&.{.{ .user = .{ .text = task, .from = "s" } }}, sub.messages);
     for (sub.tools) |name| try testing.expect(!std.mem.eql(u8, name, "agent"));
     try expectMessages(&.{
-        .{ .user = .{ .text = task } },
+        .{ .user = .{ .text = task, .from = "s" } },
         .{
             .assistant = .{
                 .text = "let me see",
@@ -10186,7 +10195,10 @@ test "a child agent with the agent tool starts a child agent above the depth lim
     try testing.expect(hasTool(outer.tools, "agent"));
     try testing.expect(std.mem.find(u8, outer.system, "# agents") != null);
     const inner = harness.script.answered(4).?;
-    try expectMessages(&.{.{ .user = .{ .text = tools.agent.preamble ++ "\n\ninner" } }}, inner.messages);
+    try expectMessages(
+        &.{.{ .user = .{ .text = tools.agent.preamble ++ "\n\ninner", .from = "s/1" } }},
+        inner.messages,
+    );
     try testing.expect(!hasTool(inner.tools, "agent"));
     try testing.expect(std.mem.find(u8, inner.system, "# agents") == null);
     const middle = harness.script.answered(5).?.messages;
@@ -10246,14 +10258,14 @@ test "parallel disallowed tool calls do not run in a child agent" {
     try harness.runAndWake("go");
 
     try expectMessages(&.{
-        .{ .user = .{ .text = tools.agent.preamble ++ "\n\nfind x" } },
+        .{ .user = .{ .text = tools.agent.preamble ++ "\n\nfind x", .from = "s" } },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "sub-1", .text = "not run: this agent cannot use the tool" } },
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
     }, harness.script.answered(3).?.messages);
 }
 
-test "an agent call returns at once and the child agent's reply wakes its parent" {
+test "an agent call sends the task as a message from the caller, and the child agent's reply wakes its parent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10290,6 +10302,11 @@ test "an agent call returns at once and the child agent's reply wakes its parent
         Message{ .event = .{ .source = "agent", .text = "agent 1 finished\n\nfound" } },
         woken[woken.len - 1],
     );
+
+    const task = harness.script.answered(2).?.messages;
+    try testing.expectEqual(1, task.len);
+    try testing.expectEqualStrings(harness.core.id, task[0].user.from);
+    try testing.expect(std.mem.endsWith(u8, task[0].user.text, "look"));
 }
 
 test "a lua agent call blocks, and a message to that child agent runs it again as a job of the caller" {
@@ -12853,7 +12870,7 @@ fn expectPrompts(log: *const EventLog, root_id: []const u8) !void {
     defer found.deinit(testing.allocator);
     for (log.events.items) |event| if (event == .user_message) try found.append(testing.allocator, event.user_message);
     try testing.expectEqual(2, found.items.len);
-    try testing.expectEqualStrings("", found.items[0].from);
+    try testing.expectEqualStrings(root_id, found.items[0].from);
     try testing.expectEqualStrings("again", found.items[1].text);
     try testing.expectEqualStrings(root_id, found.items[1].from);
 }
@@ -16480,7 +16497,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
             .agent = .{ .name = "helper", .description = "Helper", .prompt = "Help" },
             .selection = harness.core.root.selection,
             .place = harness.core.root.place,
-            .task = "help",
         }));
         try Session.create_tw.end(.reset);
     }
@@ -16718,7 +16734,7 @@ test "message with duplicate recipient numbers sends once" {
     var pings: usize = 0;
     for (harness.script.requests.items) |req| {
         for (req.messages) |msg| switch (msg) {
-            .user => |prompt| if (prompt.from.len > 0) {
+            .user => |prompt| if (std.mem.eql(u8, prompt.text, "ping")) {
                 pings += 1;
             },
             else => {},
