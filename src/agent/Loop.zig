@@ -3712,6 +3712,9 @@ fn addEvents(self: *Loop, agent: *Node) !void {
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const core = self.core;
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
+    if (core.limits.agents) |limit| {
+        if (self.tree.list.items.len -| 1 >= limit) return answerSpawn(core, spawn, .agent_limit);
+    }
     const session = spawn.session;
     if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
     const child = core.gpa.create(Node) catch return answerSpawn(core, spawn, .out_of_memory);

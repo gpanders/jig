@@ -280,6 +280,8 @@ pub const Jobs = struct {
     /// an agent is its first ended match.
     entries: std.array_hash_map.Auto(u32, *Job) = .empty,
     next_id: u32 = 1,
+    /// Maximum running background jobs across the session. Null means unlimited.
+    max_running: ?u32 = null,
     /// Receives each job that ended, on the job's task. Set it with `listen`.
     ended: ?Ended = null,
     /// How many end reports are on their way to `ended`.
@@ -378,7 +380,7 @@ pub const Jobs = struct {
 
     pub const incomplete_note = "; output may be incomplete";
 
-    pub const Error = Allocator.Error || Io.ConcurrentError;
+    pub const Error = Allocator.Error || Io.ConcurrentError || error{TooManyJobs};
 
     /// Replacement task specification for `Handle.handoff`.
     pub const Handoff = struct {
@@ -530,6 +532,29 @@ pub const Jobs = struct {
         return .{ .gpa = gpa, .io = io };
     }
 
+    /// Sets the maximum number of concurrently running jobs (null for unlimited).
+    pub fn setMaxRunning(self: *Jobs, limit: ?u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.max_running = limit;
+    }
+
+    /// Returns whether another running job fits under `max_running`.
+    pub fn hasCapacity(self: *Jobs) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const limit = self.max_running orelse return true;
+        return self.runningCountLocked() < limit;
+    }
+
+    fn runningCountLocked(self: *const Jobs) u32 {
+        var count: u32 = 0;
+        for (self.entries.values()) |entry| {
+            if (entry.status == null) count += 1;
+        }
+        return count;
+    }
+
     /// Stops every running job, waits for all tasks to exit, and disconnects
     /// the listener. Safe to call more than once.
     pub fn shutdown(self: *Jobs) void {
@@ -648,6 +673,9 @@ pub const Jobs = struct {
     fn reserveSlot(self: *Jobs, job: *Job) Error!?Ended {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.max_running) |limit| {
+            if (self.runningCountLocked() >= limit) return error.TooManyJobs;
+        }
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         job.id = self.next_id;
         job.task = try self.io.concurrent(Job.runTask, .{job});
@@ -2436,4 +2464,59 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
     const snaps3 = try jobs.snapshot(arena);
     try testing.expectEqualStrings("", snaps3[0].progress);
     try testing.expectEqualStrings("", snaps3[0].display.text);
+}
+
+test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on completion" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    jobs.setMaxRunning(2);
+
+    var release: Io.Event = .unset;
+    defer release.set(testing.io);
+    const Waiter = struct {
+        gate: *Io.Event,
+
+        const Self = @This();
+
+        fn run(_: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.gate.waitUncancelable(testing.io);
+            return .{ .status = .completed };
+        }
+
+        fn noopDeinit(_: Allocator, _: Io, _: *anyopaque) void {}
+
+        fn task(self: *Self) Jobs.Task {
+            return .{
+                .tool = "test",
+                .label = "wait",
+                .started = Io.Clock.awake.now(testing.io),
+                .state = self,
+                .run = run,
+                .deinit = noopDeinit,
+            };
+        }
+    };
+    var waiter: Waiter = .{ .gate = &release };
+    const id1 = try jobs.startTask("a", waiter.task());
+    const id2 = try jobs.startTask("a", waiter.task());
+    try testing.expect(!jobs.hasCapacity());
+    try testing.expectError(error.TooManyJobs, jobs.startTask("a", waiter.task()));
+
+    release.set(testing.io);
+    var abort: Latch = .{};
+    try testing.expect((try jobs.wait(arena, "a", id1, 5000, &abort)) != null);
+    try testing.expect((try jobs.wait(arena, "a", id2, 5000, &abort)) != null);
+    try testing.expect(jobs.hasCapacity());
+
+    // Starting another job succeeds once running jobs complete; null removes the cap.
+    const id3 = try jobs.startTask("a", waiter.task());
+    try testing.expect((try jobs.wait(arena, "a", id3, 5000, &abort)) != null);
+    jobs.setMaxRunning(null);
+    try testing.expect(jobs.hasCapacity());
 }

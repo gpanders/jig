@@ -12,6 +12,10 @@ const Io = std.Io;
 pub const Limits = struct {
     /// How many levels of agents the root agent can have below it. Null means unlimited.
     depth: ?u32 = 2,
+    /// Maximum child agents in the session tree. Null means unlimited.
+    agents: ?u32 = 64,
+    /// Maximum running background jobs across the session. Null means unlimited.
+    jobs: ?u32 = 64,
 };
 
 /// Agent definition: system prompt, allowed tools and model selection.

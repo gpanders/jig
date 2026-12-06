@@ -299,7 +299,14 @@ pub const Registry = struct {
     ) tools.Result {
         const jobs = ctx.jobs orelse return tools.fail(arena, "background jobs are not available here", .{});
         const id = jobs.startCall(ctx, tool, args_json) catch |err| {
-            return tools.fail(arena, "cannot start background job: {s}", .{@errorName(err)});
+            return switch (err) {
+                error.TooManyJobs => tools.fail(
+                    arena,
+                    "cannot start background job: maximum running jobs reached",
+                    .{},
+                ),
+                else => tools.fail(arena, "cannot start background job: {s}", .{@errorName(err)}),
+            };
         };
         const text = arena.print(
             "[started job {d} ({s}) in the background; check or stop it with the job__* tools]",

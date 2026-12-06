@@ -643,6 +643,7 @@ pub const Core = struct {
         self.root.call_actions = .init(&self.root.call_actions_buffer);
         self.root.used = used;
         self.sessions.appendAssumeCapacity(&self.root);
+        self.jobs.setMaxRunning(self.limits.jobs);
         if (self.caller) |caller| if (caller.set_changed) |set| {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
         };
@@ -2473,6 +2474,10 @@ pub const Core = struct {
                 session.destroy();
                 return "not run: jig is stopping";
             },
+            .agent_limit => {
+                session.destroy();
+                return "not run: maximum agent count reached";
+            },
             .already_running => {
                 session.destroy();
                 return arena.print("not run: agent {d} is still running", .{number}) catch "agent is still running";
@@ -2583,6 +2588,13 @@ pub const Core = struct {
         allow_self: bool,
     ) tools.Result {
         if (to.len == 0) return tools.plainResult(arena, "not sent: no recipients", true);
+        if (to.len > tools.agent.max_recipients) {
+            const text = arena.print(
+                "not sent: at most {d} recipients per message",
+                .{tools.agent.max_recipients},
+            ) catch "not sent: too many recipients";
+            return tools.plainResult(arena, text, true);
+        }
         if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
         var sending: Sending = .{
             .sender = sender,
@@ -2858,6 +2870,10 @@ pub const Core = struct {
             session.destroy();
             return .{ .err = out_of_memory };
         };
+        if (!self.jobs.hasCapacity()) {
+            session.destroy();
+            return .{ .err = "not run: maximum running jobs reached" };
+        }
         if (self.registerChild(arena, session)) |err| return .{ .err = err };
 
         var sending: Sending = .{
@@ -2884,11 +2900,14 @@ pub const Core = struct {
         };
 
         work.retain();
-        const job_id = self.jobs.startTask(caller_id, work.task(label, call_id)) catch {
+        const job_id = self.jobs.startTask(caller_id, work.task(label, call_id)) catch |err| {
             work.setJob(0);
             self.stopAgent(agent_id);
             work.release();
-            return .{ .err = "cannot start a job for the child agent" };
+            return .{ .err = switch (err) {
+                error.TooManyJobs => "not run: maximum running jobs reached",
+                else => "cannot start a job for the child agent",
+            } };
         };
         work.setJob(job_id);
         return .{ .ok = .{ .agent = agent_id, .number = number, .job = job_id } };
@@ -3040,6 +3059,7 @@ pub const Core = struct {
             started,
             out_of_memory,
             already_running,
+            agent_limit,
             stopping,
         };
     };
@@ -10547,6 +10567,67 @@ test "jig.limits.depth 0 leaves out every agent tool" {
     try testing.expect(!hasTool(harness.request(0).tools, "agent__spawn"));
     try testing.expect(!hasTool(harness.request(0).tools, "agent__message"));
     try testing.expect(!hasTool(harness.request(0).tools, "agent__interrupt"));
+}
+
+test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jobs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+
+    // 1) agents = 1 allows one child and refuses the second.
+    {
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.limits = .{ .depth = 2, .agents = 1, .jobs = 64 };
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{
+            .{ .text = &.{"c1"}, .prompt = "p1" },
+            .{ .text = &.{"root"} },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+
+        const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1");
+        try testing.expectEqual(@as(u32, 1), first.ok.number);
+        try harness.waitQuiescent("s/1");
+        try harness.waitQuiescent(harness.core.id);
+
+        const second = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
+        try testing.expectEqualStrings("not run: maximum agent count reached", second.err);
+
+        // Core.sendFrom also enforces the 64-recipient cap.
+        var many: [tools.agent.max_recipients + 1]u32 = undefined;
+        @memset(&many, 1);
+        const sent = harness.core.sendFrom(arena, null, &many, "ping", false);
+        try testing.expect(sent.is_error);
+        try testing.expectEqualStrings("not sent: at most 64 recipients per message", sent.text);
+    }
+
+    // 2) jobs = 1 refuses a second concurrent child spawn while the first job is running.
+    {
+        var gate: std.Io.Event = .unset;
+        defer gate.set(testing.io);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.limits = .{ .depth = 2, .agents = 64, .jobs = 1 };
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{
+            .{ .text = &.{"c1"}, .gate = &gate, .prompt = "p1" },
+            .{ .text = &.{"root"} },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+
+        const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1");
+        try testing.expectEqual(@as(u32, 1), first.ok.number);
+        const blocked = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
+        try testing.expectEqualStrings("not run: maximum running jobs reached", blocked.err);
+        gate.set(testing.io);
+        try harness.waitQuiescent("s/1");
+        try harness.waitQuiescent(harness.core.id);
+    }
 }
 
 fn hasTool(names: []const []const u8, name: []const u8) bool {

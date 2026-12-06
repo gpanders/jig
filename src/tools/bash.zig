@@ -1000,7 +1000,7 @@ fn runCommand(
             }
         }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
-        const id = try DetachedProcess.start(
+        const id = DetachedProcess.start(
             ctx.jobs.?,
             ctx.metadata.agent_id orelse "",
             ctx.call_id,
@@ -1010,7 +1010,16 @@ fn runCommand(
             tail.total,
             start,
             tail.file,
-        );
+        ) catch |err| switch (err) {
+            error.TooManyJobs => {
+                killGroup(pid);
+                // ziglint-ignore: Z026
+                _ = child.wait(ctx.io) catch {};
+                handed = true;
+                return invalid(ctx, "cannot move command to background: maximum running jobs reached");
+            },
+            else => |e| return e,
+        };
         tail.file = null;
         handed = true;
         const status = try arena.print(

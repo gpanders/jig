@@ -202,6 +202,9 @@ pub const lua_guideline =
 
 pub const message_tool_name = "agent__message";
 
+/// Maximum recipients allowed in one message.
+pub const max_recipients: usize = 64;
+
 const message_description =
     \\Send a message to other agents by number. A message to an agent that
     \\runs waits for the end of its current turn. A message to a quiescent
@@ -226,7 +229,12 @@ const Recipients = struct {
         try jw.objectField("anyOf");
         try jw.beginArray();
         try jw.write(.{ .type = "integer", .minimum = 0 });
-        try jw.write(.{ .type = "array", .items = .{ .type = "integer", .minimum = 0 }, .minItems = 1 });
+        try jw.write(.{
+            .type = "array",
+            .items = .{ .type = "integer", .minimum = 0 },
+            .minItems = 1,
+            .maxItems = max_recipients,
+        });
         try jw.endArray();
         try jw.endObject();
     }
@@ -273,6 +281,11 @@ fn executeMessage(
         return tools.plainResult(arena, invalid_message, true);
     const to = (recipients(arena, args.to) catch return tools.plainResult(arena, "out of memory", true)) orelse
         return tools.plainResult(arena, invalid_message, true);
+    if (to.len > max_recipients) {
+        const text = arena.print("not sent: at most {d} recipients per message", .{max_recipients}) catch
+            "not sent: too many recipients";
+        return tools.plainResult(arena, text, true);
+    }
     if (args.text.len == 0) return tools.plainResult(arena, invalid_message, true);
     const spawner = self.spawner orelse return tools.plainResult(arena, "messages cannot be sent here", true);
     const send = spawner.send orelse return tools.plainResult(arena, "messages cannot be sent here", true);
@@ -484,7 +497,20 @@ test "agent__message refuses arguments without recipients or text" {
     var set: Agents = .{};
     const message_tool = set.messageTool();
     try testing.expect(std.mem.find(u8, message_tool.parameters_json, "\"anyOf\"") != null);
+    try testing.expect(std.mem.find(u8, message_tool.parameters_json, "\"maxItems\":64") != null);
     try testing.expect(std.mem.find(u8, message_tool.parameters_json, "\"required\":[\"to\",\"text\"]") != null);
+
+    var over: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    try over.writer.writeAll("{\"to\":[");
+    for (0..max_recipients + 1) |i| {
+        if (i > 0) try over.writer.writeByte(',');
+        try over.writer.writeByte('1');
+    }
+    try over.writer.writeAll("],\"text\":\"hi\"}");
+    const capped = sendMessage(&sent, over.written());
+    try testing.expect(capped.is_error);
+    try testing.expectEqualStrings("not sent: at most 64 recipients per message", capped.text);
+    try testing.expectEqual(null, sent.to);
 }
 
 test "agent__message render names the recipients and shows the text as markdown" {

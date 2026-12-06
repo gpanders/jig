@@ -380,6 +380,8 @@ jig.agents.reviewer = {
 | Field in `jig.limits` | Default | Description |
 | --- | --- | --- |
 | `depth` | `2` | How many levels of child agents the root agent can have below it. An agent at this depth does not get the `agent__spawn` tool. `0` turns off all `agent__*` tools; `nil` removes the limit. |
+| `agents` | `64` | Maximum child agents in the session tree. `nil` removes the limit. |
+| `jobs` | `64` | Maximum running background jobs across the session. `nil` removes the limit. |
 
 When session saving is active, Jig writes each child agent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Child agents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. `agent__spawn` returns the child agent's number at once. Resuming a session restores its saved child agents as quiescent agents that you or the model can inspect or message. A child agent's id is `<session id>/<number>`.
 
