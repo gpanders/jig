@@ -1555,6 +1555,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.send(.{ .dialog_close = id });
                 self.showBlocked();
             },
+            .jobs_changed => self.showStates(),
         }
         if (self.restart_pending) self.tryPendingRestart();
     }
@@ -3315,7 +3316,14 @@ fn endIfAlone(self: *Loop) void {
 /// Displays an event to the user and delivers it to the target agent.
 fn deliverWake(self: *Loop, given: Core.Wake) void {
     const gpa = self.core.gpa;
-    if (given.job_id != 0) if (self.core.jobs) |jobs| jobs.markNotified(given.job_id);
+    if (given.job_id != 0) if (self.core.jobs) |jobs| {
+        var removed: [16]u32 = undefined;
+        for (jobs.markNotified(given.job_id, &removed)) |id| {
+            if (gpa.print("{s}/{d}", .{ self.core.id, id })) |wire_id| {
+                self.send(.{ .job_remove = wire_id });
+            } else |_| {}
+        }
+    };
     const pending: PendingEvent = .{ .event = given.event, .body = given.body };
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
@@ -3445,7 +3453,6 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
             };
             self.works.append(gpa, owned) catch {
                 owned.release();
-                owned.release();
                 prompt.deinit(gpa);
                 return .{ .failed = "out of memory" };
             };
@@ -3457,14 +3464,15 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
         switch (outcome) {
             .joined => |owned| owned.release(),
             .created => |owned| {
-                _ = self.works.pop();
-                owned.release();
+                const popped = self.works.pop().?;
+                assert(popped == owned);
                 owned.release();
             },
             else => {},
         }
         return failed("the queue of agent {d} is full", arena, .{number});
     }
+    if (outcome == .created) outcome.created.retain();
     self.prompted(target);
     if (sending.interrupt) _ = self.steer(target);
     if (self.stateOf(target) == .quiescent) self.finishWork(target);
@@ -3584,9 +3592,9 @@ fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *N
     waited.setJob(0);
     self.works.append(self.core.gpa, waited) catch {
         waited.release();
-        waited.release();
         return refuse(operation, "out of memory");
     };
+    waited.retain();
     operation.work = waited;
 }
 
@@ -3745,9 +3753,14 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
 /// the lower number.
 fn restoreChildren(self: *Loop) void {
     const core = self.core;
-    const next = core.next_agent.load(.monotonic);
-    for (1..next) |number| {
-        const session = core.restoreAgent(@intCast(number)) orelse continue;
+    const dir = core.session_dir orelse return;
+    const numbers = Journal.agentNumbers(core.gpa, core.io, dir, core.id) catch {
+        core.sendNotice(.err, "out of memory; child agents of the session could not be restored");
+        return;
+    };
+    defer core.gpa.free(numbers);
+    for (numbers) |number| {
+        const session = core.restoreAgent(number) orelse continue;
         self.addRestored(session) catch {
             session.destroy();
             core.sendNotice(.err, "out of memory; a child agent of the session is missing");

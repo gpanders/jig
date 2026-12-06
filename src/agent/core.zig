@@ -300,6 +300,8 @@ pub const Core = struct {
         stale: u32,
         /// What the loop sent to connection `serial` before its mark went out.
         marked: u32,
+        /// A job settled without a wake event (for example on OOM); refresh states.
+        jobs_changed,
     };
 
     /// Resolved UI options after `ui_attach` hooks, its actions and notices.
@@ -589,7 +591,7 @@ pub const Core = struct {
             gpa.destroy(j);
         };
         const next_agent: u32 = if (options.session_dir) |dir|
-            Journal.maxAgentNumber(io, dir, sid) + 1
+            std.math.add(u32, Journal.maxAgentNumber(io, dir, sid), 1) catch std.math.maxInt(u32)
         else
             1;
         self.* = .{
@@ -1512,7 +1514,7 @@ pub const Core = struct {
     fn jobRemoved(ctx: *anyopaque, id: u32) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
-        self.events.putUncancelable(self.io, .{ .message = .{ .job_remove = wire_id } }) catch unreachable;
+        _ = self.postEvent(.{ .message = .{ .job_remove = wire_id } });
     }
 
     fn postAgentMessage(self: *Core, agent_id: []const u8, message: protocol.Message) void {
@@ -1521,7 +1523,7 @@ pub const Core = struct {
             return;
         };
         const posted: JobOutput = .{ .agent = owner, .message = message };
-        self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
+        _ = self.postEvent(.{ .posted = posted });
     }
 
     fn jobNestedCall(
@@ -1571,22 +1573,29 @@ pub const Core = struct {
         body: tools.content.Body,
     ) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
+        var dropped: [16]u32 = undefined;
         const event = self.textEvent(tool, text) catch {
-            if (self.jobs) |jobs| jobs.markNotified(id);
+            if (self.jobs) |jobs| {
+                for (jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
+            }
+            _ = self.postEvent(.jobs_changed);
             return;
         };
         const target: ?[]const u8 = if (agent_id.len > 0) self.gpa.dupe(u8, agent_id) catch {
             event.deinit(self.gpa);
-            if (self.jobs) |jobs| jobs.markNotified(id);
+            if (self.jobs) |jobs| {
+                for (jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
+            }
+            _ = self.postEvent(.jobs_changed);
             return;
         } else null;
         const owned_body = tools.content.dupeBody(self.gpa, body) catch &.{};
-        self.events.putUncancelable(self.io, .{ .wake = .{
+        _ = self.postEvent(.{ .wake = .{
             .agent = target,
             .event = event,
             .body = owned_body,
             .job_id = id,
-        } }) catch unreachable;
+        } });
     }
 
     /// Opens a connection to `ui`. Valid after `start`. The caller closes
@@ -1628,26 +1637,20 @@ pub const Core = struct {
         if (self.on_ending) |hook| hook.run(hook.ctx);
     }
 
-    pub fn stop(self: *Core) void {
-        // While the loop runs, so that a report on its way can still reach it.
-        if (self.loop_task != null) {
-            if (self.jobs) |jobs| jobs.listen(null);
-        }
-        // The loop takes the queued requests before `stop`.
-        self.inbox.close(self.io);
-        if (self.loop_task) |*task| {
-            self.loop_running.store(false, .release);
-            self.events.putUncancelable(self.io, .end) catch unreachable;
-            task.await(self.io);
-            self.loop_task = null;
-        }
-        if (self.jobs) |jobs| jobs.shutdown();
+    fn postEvent(self: *Core, event: Event) bool {
+        self.events.putUncancelable(self.io, event) catch {
+            self.discardEvent(event);
+            return false;
+        };
+        return true;
     }
 
-    pub fn deinit(self: *Core) void {
-        self.stop();
-        while (self.inbox.take(self.io)) |incoming| incoming.deinit(self.gpa);
-        while (self.events.take(self.io)) |unread| switch (unread) {
+    fn drainEvents(self: *Core) void {
+        while (self.events.take(self.io)) |unread| self.discardEvent(unread);
+    }
+
+    fn discardEvent(self: *Core, unread: Event) void {
+        switch (unread) {
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .posted => |out| out.deinit(self.gpa),
@@ -1680,7 +1683,7 @@ pub const Core = struct {
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| prompt.deinit(self.gpa),
             .chosen, .titled, .stop_agent => |agent| self.gpa.free(agent),
-            .done, .run, .batch, .end, .actions_changed, .published, .resume_run, .started => {},
+            .done, .run, .batch, .end, .actions_changed, .published, .resume_run, .started, .jobs_changed => {},
             .send => |sending| {
                 sending.failure = "not sent: jig is stopping";
                 sending.answered.set(self.io);
@@ -1699,7 +1702,31 @@ pub const Core = struct {
             .moved => |id| self.gpa.free(id),
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
-        };
+        }
+    }
+
+    pub fn stop(self: *Core) void {
+        // While the loop runs, so that a report on its way can still reach it.
+        if (self.loop_task != null) {
+            if (self.jobs) |jobs| jobs.listen(null);
+        }
+        // The loop takes the queued requests before `stop`.
+        self.inbox.close(self.io);
+        if (self.loop_task) |*task| {
+            self.loop_running.store(false, .release);
+            _ = self.postEvent(.end);
+            task.await(self.io);
+            self.loop_task = null;
+        }
+        self.events.close(self.io);
+        self.drainEvents();
+        if (self.jobs) |jobs| jobs.shutdown();
+    }
+
+    pub fn deinit(self: *Core) void {
+        self.stop();
+        while (self.inbox.take(self.io)) |incoming| incoming.deinit(self.gpa);
+        self.drainEvents();
         if (self.caller) |caller| if (caller.set_changed) |set| set(caller.ctx, null);
         if (self.vars) |vars| vars.changed = null;
         owned_mem.deinit(self.gpa, self.attached_uis);
@@ -2244,7 +2271,7 @@ pub const Core = struct {
         /// Whether a later message from the owner joins it. False for a wait.
         joinable: bool = true,
         lock: std.Io.Mutex = .init,
-        refs: u32 = 2,
+        refs: u32 = 1,
         done: Latch = .{},
         status: Jobs.Status = .completed,
         header: []const u8 = "",
@@ -2331,9 +2358,7 @@ pub const Core = struct {
             while (!self.done.isSet()) {
                 if (!interrupted and abort.isSet()) {
                     interrupted = true;
-                    if (self.core.gpa.dupe(u8, self.agent_id)) |copy| {
-                        self.core.events.putUncancelable(io, .{ .stop_agent = copy }) catch unreachable;
-                    } else |_| {}
+                    self.core.stopAgent(self.agent_id);
                 }
                 wake.waitUncancelable(io);
                 wake.reset();
@@ -2430,10 +2455,13 @@ pub const Core = struct {
         const inherited = agents.inherit(arena, definition.*, above) catch
             return .{ .err = out_of_memory };
         const selection = self.selectionFor(&inherited, caller_id) orelse {
-            const text = arena.print(
-                "not run: the model {s} of the agent {s} is not available",
-                .{ inherited.model.?, inherited.name },
-            ) catch "not run: the model of the agent is not available";
+            const text = if (inherited.model) |model_name|
+                arena.print(
+                    "not run: the model {s} of the agent {s} is not available",
+                    .{ model_name, inherited.name },
+                ) catch "not run: the model of the agent is not available"
+            else
+                "not run: no model is selected";
             return .{ .err = text };
         };
         const session = Session.create(self, .{
@@ -2453,8 +2481,7 @@ pub const Core = struct {
         const out_of_memory = "the child agent ran out of memory";
         const number = session.number;
         var spawned: Spawn = .{ .session = session };
-        self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
-        spawned.answered.waitUncancelable(self.io);
+        if (self.postEvent(.{ .spawn = &spawned })) spawned.answered.waitUncancelable(self.io);
         switch (spawned.outcome) {
             .started => return null,
             .out_of_memory => {
@@ -2576,11 +2603,11 @@ pub const Core = struct {
         interrupt: bool,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
+        if (to.len == 0) return tools.plainResult(arena, "not sent: no recipients", true);
         if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
         const sender = tool_ctx.metadata.agent_id orelse self.id;
         var sending: Sending = .{ .sender = sender, .to = to, .text = text, .interrupt = interrupt, .arena = arena };
-        self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
-        sending.answered.waitUncancelable(self.io);
+        if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
         return self.reportSent(tool_ctx, arena, &sending) catch
             tools.plainResult(arena, "the message ran out of memory", true);
@@ -2595,6 +2622,10 @@ pub const Core = struct {
         sending: *const Sending,
     ) !tools.Result {
         std.debug.assert(sending.lines.len > 0);
+        defer for (sending.lines) |line| switch (line.outcome) {
+            .created, .joined => |work| work.release(),
+            else => {},
+        };
         for (sending.lines) |line| switch (line.outcome) {
             .created => |work| self.startWork(tool_ctx, arena, work, line.number),
             else => {},
@@ -2608,7 +2639,6 @@ pub const Core = struct {
                 .sent => try writer.print("sent to agent {d}", .{line.number}),
                 .created, .joined => |work| {
                     const job = work.jobId();
-                    if (line.outcome == .joined) work.release();
                     if (job == 0) {
                         try writer.print("sent to agent {d}; no job tracks it", .{line.number});
                     } else {
@@ -2623,16 +2653,18 @@ pub const Core = struct {
     }
 
     /// Starts the job that tracks `work` for its owner, or none when jobs
-    /// cannot run here.
+    /// cannot run here. Caller keeps its own reference to `work`.
     fn startWork(self: *Core, tool_ctx: tools.Context, arena: std.mem.Allocator, work: *Work, number: u32) void {
         const jobs = self.jobs orelse {
-            work.release();
-            return work.setJob(0);
+            work.setJob(0);
+            return;
         };
         const label = arena.print("agent {d}", .{number}) catch "agent";
+        work.retain();
         const job_id = jobs.startTask(work.owner, work.task(label, tool_ctx.call_id)) catch {
+            work.setJob(0);
             work.release();
-            return work.setJob(0);
+            return;
         };
         work.setJob(job_id);
     }
@@ -2647,6 +2679,7 @@ pub const Core = struct {
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
+        if (to.len == 0) return tools.plainResult(arena, "not sent: no recipients", true);
         if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
         const agent = caller orelse {
             var sending: Sending = .{
@@ -2656,8 +2689,7 @@ pub const Core = struct {
                 .interrupt = interrupt,
                 .arena = arena,
             };
-            self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
-            sending.answered.waitUncancelable(self.io);
+            if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
             if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
             var abort: Latch = .{};
             const context: tools.Context = .{ .io = self.io, .environ = self.environ, .abort = &abort };
@@ -2761,8 +2793,7 @@ pub const Core = struct {
             operation.is_error = true;
             return;
         }
-        self.events.putUncancelable(self.io, .{ .operate = operation }) catch unreachable;
-        operation.answered.waitUncancelable(self.io);
+        if (self.postEvent(.{ .operate = operation })) operation.answered.waitUncancelable(self.io);
     }
 
     /// The result of work: its header, then the reply or why it ended.
@@ -2835,21 +2866,28 @@ pub const Core = struct {
         if (self.registerChild(arena, session)) |err| return tools.plainResult(arena, err, true);
 
         var sending: Sending = .{ .sender = caller_id, .to = &.{number}, .text = task, .arena = arena };
-        self.events.putUncancelable(self.io, .{ .send = &sending }) catch unreachable;
-        sending.answered.waitUncancelable(self.io);
+        if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
         std.debug.assert(sending.lines.len == 1);
+        defer switch (sending.lines[0].outcome) {
+            .created, .joined => |work| work.release(),
+            else => {},
+        };
         const work = switch (sending.lines[0].outcome) {
             .created => |created| created,
+            .joined => |existing| {
+                const job_id = existing.jobId();
+                return startedResult(arena, agent_id, number, if (job_id == 0) null else job_id);
+            },
+            .sent => return startedResult(arena, agent_id, number, null),
             .failed => |reason| return tools.plainResult(arena, reason, true),
-            .sent, .joined => unreachable,
         };
 
         const jobs = self.jobs orelse {
             work.setJob(0);
-            work.release();
             return startedResult(arena, agent_id, number, null);
         };
+        work.retain();
         const job_id = jobs.startTask(caller_id, work.task(
             if (tool_ctx.call_summary.len > 0) tool_ctx.call_summary else title,
             tool_ctx.call_id,
@@ -2880,7 +2918,7 @@ pub const Core = struct {
     /// Asks the loop to stop the agent `agent_id`, from any task but the loop's.
     fn stopAgent(self: *Core, agent_id: []const u8) void {
         const copy = self.gpa.dupe(u8, agent_id) catch return;
-        self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
+        _ = self.postEvent(.{ .stop_agent = copy });
     }
 
     /// The session of the child agent `number` from its file in the session

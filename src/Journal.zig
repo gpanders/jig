@@ -1715,6 +1715,29 @@ pub fn readAgentParent(
 
 /// Returns the highest numeric child agent journal in `<session_id>/agents/`, or
 /// 0 when no child agent journals exist.
+/// Returns sorted child agent numbers saved in `<session_id>/agents/`.
+pub fn agentNumbers(gpa: Allocator, io: Io, dir: Io.Dir, session_id: []const u8) Allocator.Error![]u32 {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (fileName(&name_buffer, session_id) catch return &.{})[0..id_len];
+    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    const path = std.mem.print(&path_buffer, "{s}/agents", .{session}) catch return &.{};
+    var sub = dir.openDir(io, path, .{ .iterate = true }) catch return &.{};
+    defer sub.close(io);
+    var numbers: std.ArrayList(u32) = .empty;
+    errdefer numbers.deinit(gpa);
+    var iter = sub.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, extension)) continue;
+        const stem = entry.name[0 .. entry.name.len - extension.len];
+        const number = std.fmt.parseInt(u32, stem, 10) catch continue;
+        if (number == 0) continue;
+        try numbers.append(gpa, number);
+    }
+    std.mem.sort(u32, numbers.items, {}, std.sort.asc(u32));
+    return numbers.toOwnedSlice(gpa);
+}
+
 pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const session = (fileName(&name_buffer, session_id) catch return 0)[0..id_len];

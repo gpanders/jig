@@ -621,10 +621,12 @@ pub const Jobs = struct {
         job.total = initial_total;
         job.read_to = initial_total - content.partialEnd(task.seen);
 
-        if (try self.reserveSlot(job)) |listener| {
+        const maybe_listener = try self.reserveSlot(job);
+        const id = job.id;
+        if (maybe_listener) |listener| {
             if (listener.on_start) |notify_start| {
                 notify_start(listener.ctx, .{
-                    .id = job.id,
+                    .id = id,
                     .agent_id = job.agent_id,
                     .call_id = job.call_id,
                     .tool = job.tool,
@@ -637,7 +639,7 @@ pub const Jobs = struct {
         } else {
             job.ready.set(self.io);
         }
-        return job.id;
+        return id;
     }
 
     /// Adds `job` to the table and starts its task. Returns the listener to
@@ -658,16 +660,15 @@ pub const Jobs = struct {
         return ended;
     }
 
-    /// Removes the ended job of `ended.agent_id` that goes first once the
-    /// agent has more than `max_ended_jobs`: the oldest one whose result was
-    /// read, or else the oldest one. Removes only settled jobs, and never a
-    /// job that is waited on or whose end event is still on its way.
-    fn evictLocked(self: *Jobs, ended: *const Job) ?*Job {
-        var count: usize = 0;
+    /// Removes the oldest settled ended job of `agent_id` once it has more than
+    /// `max_ended_jobs` ended jobs, preferring ones whose result was read.
+    /// Never removes a job that is waited on or whose end event is in flight.
+    fn evictLocked(self: *Jobs, agent_id: []const u8) ?*Job {
+        var count: u32 = 0;
         var oldest: ?u32 = null;
         var oldest_read: ?u32 = null;
         for (self.entries.keys(), self.entries.values()) |id, entry| {
-            if (entry.status == null or !std.mem.eql(u8, entry.agent_id, ended.agent_id)) continue;
+            if (entry.status == null or !std.mem.eql(u8, entry.agent_id, agent_id)) continue;
             count += 1;
             if (!entry.settled or entry.waiters > 0 or entry.notifying) continue;
             if (oldest == null) oldest = id;
@@ -676,6 +677,32 @@ pub const Jobs = struct {
         if (count <= max_ended_jobs) return null;
         const victim = oldest_read orelse oldest orelse return null;
         return self.entries.fetchOrderedRemove(victim).?.value;
+    }
+
+    fn evictAgent(self: *Jobs, agent_id: []const u8, settle: ?*Job) void {
+        while (true) {
+            var listener: ?Ended = null;
+            const victim = removed: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const evicted = self.evictLocked(agent_id) orelse {
+                    if (settle) |job| job.settled = true;
+                    return;
+                };
+                if (self.ended) |ended| {
+                    if (ended.on_remove != null) {
+                        self.sending += 1;
+                        listener = ended;
+                    }
+                }
+                break :removed evicted;
+            };
+            if (listener) |ended| {
+                ended.on_remove.?(ended.ctx, victim.id);
+                self.finishSending();
+            }
+            victim.awaitAndDeinit(self.gpa, self.io);
+        }
     }
 
     fn finishSending(self: *Jobs) void {
@@ -786,23 +813,43 @@ pub const Jobs = struct {
             error.Canceled => false,
         };
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        job.waiters -= 1;
-        const report = try job.readLocked(arena, self.io);
-        return .{
-            .report = report,
-            .timed_out = timed_out and report.status == null,
-            .aborted = abort.isSet() and report.status == null,
+        const result: WaitOutcome = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            job.waiters -= 1;
+            const report = try job.readLocked(arena, self.io);
+            break :blk .{
+                .report = report,
+                .timed_out = timed_out and report.status == null,
+                .aborted = abort.isSet() and report.status == null,
+            };
         };
+        if (result.report.status != null) self.evictAgent(agent_id, null);
+        return result;
     }
 
     /// Clears the in-flight notification flag for job `id` once its end event
-    /// is handled by the loop.
-    pub fn markNotified(self: *Jobs, id: u32) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.entries.get(id)) |job| job.notifying = false;
+    /// is handled by the loop, and evicts excess settled jobs for that agent.
+    /// Writes evicted job IDs into `removed` without calling `on_remove` so
+    /// callers on the event-loop thread can broadcast removals directly.
+    pub fn markNotified(self: *Jobs, id: u32, removed: []u32) []const u32 {
+        var victims: [16]*Job = undefined;
+        var count: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const job = self.entries.get(id) orelse return removed[0..0];
+            job.notifying = false;
+            const limit = @min(victims.len, removed.len);
+            while (count < limit) {
+                const victim = self.evictLocked(job.agent_id) orelse break;
+                victims[count] = victim;
+                removed[count] = victim.id;
+                count += 1;
+            }
+        }
+        for (victims[0..count]) |victim| victim.awaitAndDeinit(self.gpa, self.io);
+        return removed[0..count];
     }
 
     pub const UpdatedProgress = struct {
@@ -852,15 +899,52 @@ pub const Jobs = struct {
     }
 
     /// Updates live progress text for running job `id` and notifies the listener.
-    pub fn setProgress(self: *Jobs, id: u32, text: []const u8) void {
-        const job = blk: {
+    pub fn setProgress(self: *Jobs, id: u32, raw: []const u8) void {
+        const clean = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
+        var listener: ?Ended = null;
+        var seq: u64 = 0;
+        var agent_copy: []const u8 = "";
+        var call_copy: []const u8 = "";
+        var tool_copy: []const u8 = "";
+        var label_copy: []const u8 = "";
+        var progress_copy: []const u8 = "";
+        {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            const found = self.entries.get(id) orelse return;
-            if (found.status != null) return;
-            break :blk found;
-        };
-        job.setProgress(text);
+            const job = self.entries.get(id) orelse return;
+            seq = job.applyProgressLocked(clean) orelse return;
+            if (self.ended) |ended| {
+                if (ended.on_progress != null) {
+                    agent_copy = if (job.agent_id.len > 0) self.gpa.dupe(u8, job.agent_id) catch "" else "";
+                    call_copy = if (job.call_id.len > 0) self.gpa.dupe(u8, job.call_id) catch "" else "";
+                    tool_copy = if (job.tool.len > 0) self.gpa.dupe(u8, job.tool) catch "" else "";
+                    label_copy = if (job.label.len > 0) self.gpa.dupe(u8, job.label) catch "" else "";
+                    progress_copy = if (job.progress.len > 0) self.gpa.dupe(u8, job.progress) catch "" else "";
+                    self.sending += 1;
+                    listener = ended;
+                }
+            }
+        }
+        defer {
+            if (agent_copy.len > 0) self.gpa.free(agent_copy);
+            if (call_copy.len > 0) self.gpa.free(call_copy);
+            if (tool_copy.len > 0) self.gpa.free(tool_copy);
+            if (label_copy.len > 0) self.gpa.free(label_copy);
+            if (progress_copy.len > 0) self.gpa.free(progress_copy);
+        }
+        if (listener) |ended| {
+            ended.on_progress.?(
+                ended.ctx,
+                agent_copy,
+                id,
+                seq,
+                call_copy,
+                tool_copy,
+                label_copy,
+                progress_copy,
+            );
+            self.finishSending();
+        }
     }
 
     /// Stores a rendered display block for running job `id` when `seq` still matches.
@@ -1400,6 +1484,7 @@ const Job = struct {
         var ended_ms: i64 = 0;
         var preview: EventText = .{ .text = owned_text };
         var short_preview: []const u8 = "";
+        var quiet = false;
         {
             jobs.mutex.lockUncancelable(io);
             defer jobs.mutex.unlock(io);
@@ -1420,9 +1505,10 @@ const Job = struct {
                 } else |_| {}
             }
             listener = jobs.ended;
+            quiet = self.quiet;
             if (listener != null) {
                 jobs.sending += 1;
-                self.notifying = !self.quiet;
+                self.notifying = !quiet;
             }
             self.ended = self.started.untilNow(io, .awake);
             ended_ms = Io.Clock.real.now(io).toMilliseconds();
@@ -1438,7 +1524,7 @@ const Job = struct {
             self.progress_seq +%= 1;
             self.incomplete = outcome.incomplete;
             self.result_text = owned_text;
-            self.result_read = listener != null and !self.quiet and preview.cut == .none and
+            self.result_read = listener != null and !quiet and preview.cut == .none and
                 std.mem.trim(u8, preview.text, &std.ascii.whitespace).len <= max_event_result;
             self.done.set(io);
             seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
@@ -1459,7 +1545,7 @@ const Job = struct {
             outcome.command_event,
             outcome.event_header,
         );
-        if (!self.quiet) ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
+        if (!quiet) ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
         jobs.mutex.lockUncancelable(io);
         if (!ended.ack_on_deliver) self.notifying = false;
         jobs.sending -= 1;
@@ -1468,29 +1554,9 @@ const Job = struct {
         self.evict();
     }
 
-    /// Removes an ended job of this job's agent when it has too many.
+    /// Evicts excess ended jobs for this job's agent, then marks this job settled.
     fn evict(self: *Job) void {
-        const jobs = self.jobs;
-        var listener: ?Jobs.Ended = null;
-        const victim = removed: {
-            jobs.mutex.lockUncancelable(jobs.io);
-            defer jobs.mutex.unlock(jobs.io);
-            const evicted = jobs.evictLocked(self);
-            self.settled = true;
-            const found = evicted orelse return;
-            if (jobs.ended) |ended| {
-                if (ended.on_remove != null) {
-                    jobs.sending += 1;
-                    listener = ended;
-                }
-            }
-            break :removed found;
-        };
-        if (listener) |ended| {
-            ended.on_remove.?(ended.ctx, victim.id);
-            jobs.finishSending();
-        }
-        victim.awaitAndDeinit(jobs.gpa, jobs.io);
+        self.jobs.evictAgent(self.agent_id, self);
     }
 };
 
