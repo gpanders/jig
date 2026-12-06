@@ -111,8 +111,18 @@ pub const Context = struct {
         explicit,
     };
 
-    /// `path` from the agent's working directory when it is relative.
+    /// Resolves `path`, expanding a leading `~` or `~/` from `HOME` and
+    /// joining relative paths onto the agent's working directory.
     pub fn resolve(self: Context, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        if (std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/")) {
+            if (self.environ.getPosix("HOME")) |home| {
+                if (home.len > 0) {
+                    const rest = if (path.len > 2) path[2..] else "";
+                    if (rest.len == 0) return std.Io.Dir.path.resolveAlloc(arena, &.{home});
+                    return std.Io.Dir.path.resolveAlloc(arena, &.{ home, rest });
+                }
+            }
+        }
         const cwd = self.metadata.cwd orelse return path;
         if (std.Io.Dir.path.isAbsolute(path)) return path;
         return std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, path });
@@ -1635,4 +1645,30 @@ test "the file tools and bash resolve relative paths from the agent's cwd" {
     const below = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = "sub" });
     const sub = try std.Io.Dir.path.join(dir.arena(), &.{ dir.root, "sub" });
     try testing.expect(std.mem.startsWith(u8, below.text, try dir.arena().print("{s}\n", .{sub})));
+}
+
+test "Context.resolve expands leading tilde from HOME" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    var env_map: std.process.Environ.Map = .init(arena);
+    try env_map.put("HOME", dir.root);
+    const block = try env_map.createPosixBlock(arena, .{});
+
+    var ctx = dir.context();
+    ctx.environ = .{ .block = block };
+    ctx.metadata.cwd = "/other/work";
+
+    try testing.expectEqualStrings(dir.root, try ctx.resolve(arena, "~"));
+    const expected = try std.Io.Dir.path.join(arena, &.{ dir.root, "cfg/init.lua" });
+    try testing.expectEqualStrings(expected, try ctx.resolve(arena, "~/cfg/init.lua"));
+    // User-specific ~name is not expanded; it stays relative to cwd.
+    try testing.expectEqualStrings("/other/work/~other/file", try ctx.resolve(arena, "~other/file"));
+
+    // Empty HOME falls back to cwd resolution.
+    var empty_map: std.process.Environ.Map = .init(arena);
+    try empty_map.put("HOME", "");
+    ctx.environ = .{ .block = try empty_map.createPosixBlock(arena, .{}) };
+    try testing.expectEqualStrings("/other/work/~/cfg", try ctx.resolve(arena, "~/cfg"));
 }
