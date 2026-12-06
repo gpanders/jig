@@ -1,6 +1,8 @@
 //! Runs a short Lua script in a fresh sandboxed VM per call.
 
 const std = @import("std");
+const agents = @import("../agents.zig");
+const Journal = @import("../Journal.zig");
 const Latch = @import("../Latch.zig");
 const Store = @import("../Store.zig");
 const library = @import("../library.zig");
@@ -11,6 +13,7 @@ const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
 const content = @import("../ui/content.zig");
+const ui_status = @import("../ui/status.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,6 +30,31 @@ const max_pattern_repeats: usize = 16;
 const max_pattern_optionals: usize = 8;
 const max_pattern_wildcards: usize = 4;
 
+/// Read-only snapshot of one live agent in the session tree.
+pub const AgentSummary = struct {
+    number: u32,
+    id: []const u8,
+    parent: ?u32 = null,
+    name: []const u8 = "",
+    title: []const u8 = "",
+    state: []const u8 = "quiescent",
+    model: ?[]const u8 = null,
+    thinking: ?[]const u8 = null,
+    cwd: []const u8 = "",
+    running_jobs: u32 = 0,
+};
+
+/// Read-only metadata for one configured agent definition.
+pub const AgentDefInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    model: ?[]const u8 = null,
+    thinking: ?[]const u8 = null,
+    tools: ?[]const []const u8 = null,
+};
+
+pub const HistoryError = error{ OutOfMemory, ReadFailed };
+
 /// Core capabilities exposed to the sandboxed `lua` tool without coupling it to `Core`.
 pub const Runtime = struct {
     ctx: ?*anyopaque = null,
@@ -40,6 +68,28 @@ pub const Runtime = struct {
         ctx: *anyopaque,
         arena: Allocator,
     ) Allocator.Error![]const models.Info = null,
+    agents_list: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+    ) Allocator.Error![]const AgentSummary = null,
+    agents_defs: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        agent_id: []const u8,
+    ) Allocator.Error![]const AgentDefInfo = null,
+    read_history: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        agent: []const u8,
+        at: ?u32,
+        context: bool,
+    ) HistoryError!?[]const Journal.Snapshot = null,
+    fill_usage: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        agent: []const u8,
+        status: *ui_status.Status,
+    ) Allocator.Error!bool = null,
 };
 
 /// Resource limits for one `lua` script execution.
@@ -836,7 +886,7 @@ const Runner = struct {
 
         wrapStringPatterns(state, self);
 
-        lua.c.lua_createtable(state, 0, 10);
+        lua.c.lua_createtable(state, 0, 16);
 
         lua.pushJsonTable(state);
         lua.c.lua_setfield(state, -2, "json");
@@ -861,6 +911,40 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaModelsList, 1);
         lua.c.lua_setfield(state, -2, "list");
         lua.c.lua_setfield(state, -2, "models");
+
+        pushAgentMetadata(state, self.ctx.metadata);
+        lua.c.lua_setfield(state, -2, "agent");
+
+        lua.c.lua_createtable(state, 0, 2);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaAgentsList, 1);
+        lua.c.lua_setfield(state, -2, "list");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaAgentsDefinitions, 1);
+        lua.c.lua_setfield(state, -2, "definitions");
+        lua.c.lua_setfield(state, -2, "agents");
+
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaJobs, 1);
+        lua.c.lua_setfield(state, -2, "jobs");
+
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaHistory, 1);
+        lua.c.lua_setfield(state, -2, "history");
+
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaUsage, 1);
+        lua.c.lua_setfield(state, -2, "usage");
+
+        lua.push(state, .{
+            .memory = self.limits.memory,
+            .output_bytes = self.limits.output_bytes,
+            .output_lines = self.limits.output_lines,
+            .calls = self.limits.calls,
+            .model_calls = self.limits.model_calls,
+            .store_bytes = self.limits.store_bytes,
+        });
+        lua.c.lua_setfield(state, -2, "limits");
 
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaProgress, 1);
@@ -1054,6 +1138,200 @@ const Runner = struct {
         _ = self.scratch.reset(.retain_capacity);
         const items = list_fn(ctx_ptr, self.scratch.allocator()) catch return lua.outOfMemory(state);
         library.pushModelList(state, items);
+        return 1;
+    }
+
+    fn pushAgentMetadata(state: lua.State, meta: tools.Context.Metadata) void {
+        const number: ?u32 = if (meta.agent_id) |id| blk: {
+            if (std.mem.findScalarLast(u8, id, '/')) |slash| {
+                break :blk std.fmt.parseInt(u32, id[slash + 1 ..], 10) catch 0;
+            }
+            break :blk 0;
+        } else null;
+        const name: ?[]const u8 = if (meta.agent) |def|
+            def.name
+        else if (meta.agent_id != null)
+            "default"
+        else
+            null;
+        lua.push(state, .{
+            .id = meta.agent_id,
+            .session = meta.session,
+            .number = number,
+            .parent = meta.parent,
+            .name = name,
+            .model = meta.model,
+            .thinking = meta.thinking,
+            .cwd = meta.cwd,
+        });
+    }
+
+    fn luaAgentsList(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const rt = self.ctx.lua_runtime orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const list_fn = rt.agents_list orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const items = list_fn(ctx_ptr, self.scratch.allocator()) catch return lua.outOfMemory(state);
+        lua.c.lua_createtable(state, @intCast(items.len), 0);
+        for (items, 1..) |agent, idx| {
+            lua.push(state, .{
+                .number = agent.number,
+                .id = agent.id,
+                .parent = agent.parent,
+                .name = agent.name,
+                .title = agent.title,
+                .state = agent.state,
+                .model = agent.model,
+                .thinking = agent.thinking,
+                .cwd = agent.cwd,
+                .running_jobs = agent.running_jobs,
+            });
+            lua.c.lua_rawseti(state, -2, @intCast(idx));
+        }
+        return 1;
+    }
+
+    fn luaAgentsDefinitions(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const rt = self.ctx.lua_runtime orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const defs_fn = rt.agents_defs orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const items = defs_fn(ctx_ptr, self.scratch.allocator(), self.ctx.metadata.agent_id orelse "") catch
+            return lua.outOfMemory(state);
+        lua.c.lua_createtable(state, @intCast(items.len), 0);
+        for (items, 1..) |def, idx| {
+            lua.push(state, .{
+                .name = def.name,
+                .description = def.description,
+                .model = def.model,
+                .thinking = def.thinking,
+                .tools = def.tools,
+            });
+            lua.c.lua_rawseti(state, -2, @intCast(idx));
+        }
+        return 1;
+    }
+
+    fn luaJobs(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const jobs = self.ctx.jobs orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const agent_id = self.ctx.metadata.agent_id orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const listed = jobs.list(self.scratch.allocator(), agent_id) catch return lua.outOfMemory(state);
+        lua.c.lua_createtable(state, @intCast(listed.len), 0);
+        for (listed, 1..) |summary, idx| {
+            library.pushJobInfo(state, summary, null);
+            lua.c.lua_rawseti(state, -2, @intCast(idx));
+        }
+        return 1;
+    }
+
+    fn luaHistory(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const opts = library.parseHistoryOptions(state, "jig.history");
+        const agent_id = self.ctx.metadata.agent_id orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const rt = self.ctx.lua_runtime orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const read_fn = rt.read_history orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const at_id: ?u32 = if (opts.at) |at_raw|
+            std.fmt.parseInt(u32, at_raw, 10) catch {
+                lua.c.lua_createtable(state, 0, 0);
+                lua.c.lua_pushinteger(state, 0);
+                return 2;
+            }
+        else
+            null;
+
+        _ = self.scratch.reset(.retain_capacity);
+        const scratch_alloc = self.scratch.allocator();
+        const branch = (read_fn(ctx_ptr, scratch_alloc, agent_id, at_id, opts.context) catch |err| switch (err) {
+            error.OutOfMemory => return lua.outOfMemory(state),
+            error.ReadFailed => return lua.raise(state, "jig.history: cannot read session history", .{}),
+        }) orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const kept = library.filterHistory(scratch_alloc, branch, opts) catch return lua.outOfMemory(state);
+        const shown = library.sliceHistory(branch, kept, opts.from, opts.to);
+        lua.c.lua_createtable(state, @intCast(shown.len), 0);
+        for (shown, 1..) |item, idx| {
+            library.pushHistoryEntry(state, scratch_alloc, item.entry);
+            lua.c.lua_rawseti(state, -2, @intCast(idx));
+        }
+        lua.c.lua_pushinteger(state, @intCast(kept.len));
+        return 2;
+    }
+
+    fn luaUsage(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const agent_id = self.ctx.metadata.agent_id orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const rt = self.ctx.lua_runtime orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const fill_fn = rt.fill_usage orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        var status: ui_status.Status = .{ .model = "", .cwd = "" };
+        const found = fill_fn(ctx_ptr, self.scratch.allocator(), agent_id, &status) catch
+            return lua.outOfMemory(state);
+        if (!found) {
+            lua.c.lua_pushnil(state);
+            return 1;
+        }
+        library.pushUsage(state, status);
         return 1;
     }
 
@@ -4467,4 +4745,147 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
     try testing.expectEqualStrings("echo:default:par:a|echo:default:par:b", out.text);
     try testing.expectEqual(@as(u32, 3), fake.calls.load(.acquire));
     try testing.expect(fake.peak_active.load(.acquire) >= 2);
+}
+
+test "lua tool exposes read-only introspection and withholds host capabilities" {
+    var dir: tools.TestDir = try .init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const FakeRuntime = struct {
+        fn agentsList(_: *anyopaque, a: Allocator) Allocator.Error![]const AgentSummary {
+            const list = try a.alloc(AgentSummary, 2);
+            list[0] = .{
+                .number = 0,
+                .id = "sess-1",
+                .name = "default",
+                .title = "Main",
+                .state = "running",
+                .model = "fake/m",
+                .thinking = "medium",
+                .cwd = "/repo",
+                .running_jobs = 1,
+            };
+            list[1] = .{
+                .number = 1,
+                .id = "sess-1/1",
+                .parent = 0,
+                .name = "reviewer",
+                .title = "Review",
+                .state = "quiescent",
+                .cwd = "/repo",
+            };
+            return list;
+        }
+
+        fn agentsDefs(_: *anyopaque, a: Allocator, _: []const u8) Allocator.Error![]const AgentDefInfo {
+            const tools_slice = try a.alloc([]const u8, 2);
+            tools_slice[0] = "read";
+            tools_slice[1] = "lua";
+            const defs = try a.alloc(AgentDefInfo, 1);
+            defs[0] = .{
+                .name = "reviewer",
+                .description = "Reviews diffs.",
+                .model = "fake/m",
+                .thinking = "high",
+                .tools = tools_slice,
+            };
+            return defs;
+        }
+
+        fn readHistory(
+            _: *anyopaque,
+            a: Allocator,
+            _: []const u8,
+            _: ?u32,
+            _: bool,
+        ) HistoryError!?[]const Journal.Snapshot {
+            const entries = try a.alloc(Journal.Snapshot, 2);
+            entries[0] = .{ .id = 1, .body = .{ .user = .{ .text = "hello" } } };
+            entries[1] = .{ .id = 2, .body = .{ .assistant = .{ .text = "hi there", .thinking = "", .calls = &.{} } } };
+            return entries;
+        }
+
+        fn fillUsage(
+            _: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+            status: *ui_status.Status,
+        ) Allocator.Error!bool {
+            status.usage = .{ .input = 100, .output = 40, .cache_read = 20 };
+            status.cost = .{ .usd = 0.05 };
+            status.context = .{ .tokens = 120, .window = 100_000 };
+            return true;
+        }
+    };
+
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+
+    const def: agents.Definition = .{ .name = "reviewer", .description = "Reviews diffs." };
+    var sentinel: u8 = 0;
+    var ctx = dir.context();
+    ctx.gpa = testing.allocator;
+    ctx.jobs = &jobs;
+    ctx.metadata = .{
+        .session = "sess-1",
+        .agent_id = "sess-1/2",
+        .parent = "sess-1",
+        .agent = &def,
+        .model = "fake/m",
+        .thinking = "high",
+        .cwd = "/repo",
+    };
+    ctx.lua = .{
+        .memory = 16 * 1024 * 1024,
+        .output_bytes = 32 * 1024,
+        .output_lines = 500,
+        .calls = 50,
+        .model_calls = 12,
+        .store_bytes = 1024 * 1024,
+    };
+    ctx.lua_runtime = .{
+        .ctx = &sentinel,
+        .agents_list = FakeRuntime.agentsList,
+        .agents_defs = FakeRuntime.agentsDefs,
+        .read_history = FakeRuntime.readHistory,
+        .fill_usage = FakeRuntime.fillUsage,
+    };
+
+    const out = try execute(ctx, arena, .{
+        .script = .{ .value =
+        \\-- Security invariants: host globals and extension APIs are absent.
+        \\assert(io == nil and os == nil and debug == nil)
+        \\assert(require == nil and dofile == nil and loadfile == nil)
+        \\assert(jig.fs == nil and jig.exec == nil and jig.auth == nil)
+        \\assert(jig.on == nil and jig.tool == nil and jig.ui == nil and jig.model == nil)
+        \\-- jig.agent
+        \\assert(jig.agent.id == "sess-1/2" and jig.agent.session == "sess-1")
+        \\assert(jig.agent.number == 2 and jig.agent.parent == "sess-1")
+        \\assert(jig.agent.name == "reviewer" and jig.agent.model == "fake/m")
+        \\assert(jig.agent.thinking == "high" and jig.agent.cwd == "/repo")
+        \\-- jig.agents
+        \\local list = jig.agents.list()
+        \\assert(#list == 2 and list[1].number == 0 and list[1].state == "running" and list[1].running_jobs == 1)
+        \\assert(list[2].number == 1 and list[2].parent == 0 and list[2].state == "quiescent")
+        \\local defs = jig.agents.definitions()
+        \\assert(#defs == 1 and defs[1].name == "reviewer" and #defs[1].tools == 2)
+        \\-- jig.jobs
+        \\assert(#jig.jobs() == 0)
+        \\-- jig.history
+        \\local entries, total = jig.history({ kind = "user" })
+        \\assert(total == 1 and #entries == 1 and entries[1].text == "hello")
+        \\local all_entries, all_total = jig.history()
+        \\assert(all_total == 2 and all_entries[2].text == "hi there")
+        \\-- jig.usage
+        \\local u = jig.usage()
+        \\assert(u.input == 100 and u.output == 40 and u.context.window == 100000)
+        \\-- jig.limits
+        \\assert(jig.limits.calls == 50 and jig.limits.model_calls == 12)
+        \\assert(jig.limits.store_bytes == 1024 * 1024 and jig.limits.output_lines == 500)
+        \\return "ok"
+        },
+    });
+    try testing.expect(!out.is_error);
+    try testing.expectEqualStrings("ok", out.text);
 }

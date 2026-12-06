@@ -1525,6 +1525,7 @@ pub fn main(core: *Core, root: *Session) void {
                 for (self.tree.all()) |agent| self.showActivity(agent);
             },
             .inspect => |seen| self.inspect(seen),
+            .list_agents => |snap| self.listAgents(snap),
             .trigger => |asked| {
                 defer core.gpa.free(asked.agent);
                 defer core.gpa.free(asked.name);
@@ -1674,6 +1675,52 @@ fn inspect(self: *Loop, seen: *Inspect) void {
     const text = agent.streaming.text.items;
     seen.text_len = @min(text.len, seen.text.len);
     @memcpy(seen.text[0..seen.text_len], text[0..seen.text_len]);
+}
+
+fn listAgents(self: *Loop, snap: *Core.AgentsSnapshot) void {
+    defer snap.done.set(self.core.io);
+    const arena = snap.arena;
+    var items: std.ArrayList(tools.lua.AgentSummary) = .empty;
+    for (self.tree.all()) |node| {
+        const meta = self.core.agentMetadata(arena, node.id) catch {
+            snap.oom = true;
+            return;
+        };
+        const state_name: []const u8 = if (node.isActive())
+            "running"
+        else if (self.isQuiescent(node))
+            "quiescent"
+        else
+            "idle";
+        items.append(arena, .{
+            .number = node.number,
+            .id = arena.dupe(u8, node.id) catch {
+                snap.oom = true;
+                return;
+            },
+            .parent = if (node.parent) |p| p.number else null,
+            .name = arena.dupe(u8, if (node.name.len > 0) node.name else "default") catch {
+                snap.oom = true;
+                return;
+            },
+            .title = arena.dupe(u8, node.title) catch {
+                snap.oom = true;
+                return;
+            },
+            .state = state_name,
+            .model = if (meta) |m| m.model else null,
+            .thinking = if (meta) |m| m.thinking else null,
+            .cwd = arena.dupe(u8, node.cwd) catch {
+                snap.oom = true;
+                return;
+            },
+            .running_jobs = @intCast(self.core.jobs.runningFor(node.id)),
+        }) catch {
+            snap.oom = true;
+            return;
+        };
+    }
+    snap.items = items.items;
 }
 
 /// Whether any agent runs or compacts.

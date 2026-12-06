@@ -2,6 +2,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const Journal = @import("Journal.zig");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
 const LuaActor = @import("LuaActor.zig");
@@ -9,6 +10,7 @@ const models = @import("models.zig");
 const provider = @import("provider.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
+const ui_status = @import("ui/status.zig");
 const Latch = @import("Latch.zig");
 
 const c = lua.c;
@@ -1468,6 +1470,322 @@ pub fn pushModelList(state: State, items: []const models.Info) void {
             c.lua_setfield(state, -2, "cost");
         }
         c.lua_rawseti(state, -2, @intCast(idx));
+    }
+}
+
+/// Pushes a usage summary table onto the Lua stack.
+pub fn pushUsage(state: State, status: ui_status.Status) void {
+    lua.push(state, .{
+        .input = status.usage.input,
+        .output = status.usage.output,
+        .cache_read = status.usage.cache_read,
+        .cache_write = status.usage.cache_write,
+        .cost = status.cost.usd,
+        .unpriced = status.cost.unpriced,
+        .cache_hit = ui_status.cacheHit(status.usage),
+        .context = status.context,
+    });
+    c.lua_createtable(state, 0, @intCast(@min(status.models.len, std.math.maxInt(c_int))));
+    for (status.models) |model| {
+        c.luaL_checkstack(state, 4, "too many models");
+        lua.push(state, .{
+            .input = model.usage.input,
+            .output = model.usage.output,
+            .cache_read = model.usage.cache_read,
+            .cache_write = model.usage.cache_write,
+            .cost = model.cost,
+        });
+        lua.pushString(state, model.name);
+        c.lua_insert(state, -2);
+        c.lua_settable(state, -3);
+    }
+    c.lua_setfield(state, -2, "models");
+}
+
+/// Pushes a background job summary table onto the Lua stack.
+pub fn pushJobInfo(state: State, summary: tools.Jobs.Summary, output: ?[]const u8) void {
+    const status_name: []const u8 = if (summary.status) |ended| @tagName(ended) else "running";
+    const code: ?u32 = if (summary.status) |ended| (if (ended == .exited) ended.exited else null) else null;
+    const signal: ?u32 = if (summary.status) |ended| (if (ended == .signal) ended.signal else null) else null;
+    lua.push(state, .{
+        .id = summary.id,
+        .tool = summary.tool,
+        .label = summary.label,
+        .progress = summary.progress,
+        .running = summary.status == null,
+        .status = status_name,
+        .code = code,
+        .signal = signal,
+        .elapsed = @as(f64, @floatFromInt(summary.elapsed_ms)) / std.time.ms_per_s,
+        .output = output,
+    });
+}
+
+pub const HistoryKind = std.meta.Tag(Journal.Snapshot.Body);
+pub const HistoryKinds = std.EnumSet(HistoryKind);
+
+pub const HistoryBound = union(enum) {
+    position: i64,
+    id: []const u8,
+};
+
+pub const HistoryOptions = struct {
+    kinds: HistoryKinds = .full,
+    tool: ?[]const u8 = null,
+    from: ?HistoryBound = null,
+    to: ?HistoryBound = null,
+    at: ?[]const u8 = null,
+    context: bool = false,
+};
+
+pub const KeptHistoryEntry = struct {
+    branch_index: usize,
+    entry: Journal.Snapshot,
+};
+
+/// Parses optional `history(opts?)` table at stack index 1, raising with `fn_name` on invalid arguments.
+pub fn parseHistoryOptions(state: State, fn_name: []const u8) HistoryOptions {
+    var opts: HistoryOptions = .{};
+    const arg_type = c.lua_type(state, 1);
+    if (arg_type == c.LUA_TNONE or arg_type == c.LUA_TNIL) return opts;
+    if (arg_type != c.LUA_TTABLE) lua.raise(state, "{s} takes a table", .{fn_name});
+
+    if (c.lua_getfield(state, 1, "kind") != c.LUA_TNIL) {
+        opts.kinds = parseHistoryKinds(state, -1, fn_name);
+    }
+    c.lua_pop(state, 1);
+
+    switch (c.lua_getfield(state, 1, "tool")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => opts.tool = lua.string(state, -1).?,
+        else => lua.raise(state, "{s}: tool must be a string", .{fn_name}),
+    }
+    c.lua_pop(state, 1);
+
+    opts.from = parseHistoryBound(state, 1, "from", fn_name);
+    opts.to = parseHistoryBound(state, 1, "to", fn_name);
+
+    switch (c.lua_getfield(state, 1, "at")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => opts.at = lua.string(state, -1).?,
+        else => lua.raise(state, "{s}: at must be an entry id", .{fn_name}),
+    }
+    c.lua_pop(state, 1);
+
+    switch (c.lua_getfield(state, 1, "context")) {
+        c.LUA_TNIL => {},
+        c.LUA_TBOOLEAN => opts.context = c.lua_toboolean(state, -1) != 0,
+        else => lua.raise(state, "{s}: context must be a boolean", .{fn_name}),
+    }
+    c.lua_pop(state, 1);
+    return opts;
+}
+
+fn parseHistoryKinds(state: State, index: c_int, fn_name: []const u8) HistoryKinds {
+    const abs = c.lua_absindex(state, index);
+    var kinds: HistoryKinds = .empty;
+    if (c.lua_type(state, abs) == c.LUA_TSTRING) {
+        kinds.insert(parseHistoryKind(state, lua.string(state, abs).?, fn_name));
+        return kinds;
+    }
+    if (c.lua_type(state, abs) != c.LUA_TTABLE) {
+        lua.raise(state, "{s}: kind must be a kind name or list of kind names", .{fn_name});
+    }
+    const len = c.lua_rawlen(state, abs);
+    for (1..len + 1) |i| {
+        if (c.lua_rawgeti(state, abs, @intCast(i)) != c.LUA_TSTRING) {
+            lua.raise(state, "{s}: kind must be a kind name or list of kind names", .{fn_name});
+        }
+        kinds.insert(parseHistoryKind(state, lua.string(state, -1).?, fn_name));
+        c.lua_pop(state, 1);
+    }
+    return kinds;
+}
+
+fn parseHistoryKind(state: State, name: []const u8, fn_name: []const u8) HistoryKind {
+    return std.meta.stringToEnum(HistoryKind, name) orelse
+        lua.raise(state, "{s}: kind must be one of user, assistant, tool_result, event, summary", .{fn_name});
+}
+
+fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8, fn_name: []const u8) ?HistoryBound {
+    defer c.lua_pop(state, 1);
+    switch (c.lua_getfield(state, table, field)) {
+        c.LUA_TNIL => return null,
+        c.LUA_TSTRING => return .{ .id = lua.string(state, -1).? },
+        c.LUA_TNUMBER => {
+            var is_int: c_int = 0;
+            const value = c.lua_tointegerx(state, -1, &is_int);
+            if (is_int == 0) {
+                lua.raise(state, "{s}: {s} must be an integer or entry id", .{ fn_name, field });
+            }
+            return .{ .position = @intCast(value) };
+        },
+        else => lua.raise(state, "{s}: {s} must be an integer or entry id", .{ fn_name, field }),
+    }
+}
+
+pub fn filterHistory(
+    arena: std.mem.Allocator,
+    branch: []const Journal.Snapshot,
+    opts: HistoryOptions,
+) std.mem.Allocator.Error![]const KeptHistoryEntry {
+    var call_names: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var kept: std.ArrayList(KeptHistoryEntry) = .empty;
+    for (branch, 0..) |entry, branch_index| {
+        if (entry.body == .assistant) {
+            for (entry.body.assistant.calls) |call| {
+                try call_names.put(arena, call.id, call.name);
+            }
+        }
+        const tag = std.meta.activeTag(entry.body);
+        if (!opts.kinds.contains(tag)) continue;
+        if (opts.tool) |wanted| {
+            const matched = switch (entry.body) {
+                .assistant => |reply| blk: {
+                    for (reply.calls) |call| if (std.mem.eql(u8, call.name, wanted)) break :blk true;
+                    break :blk false;
+                },
+                .tool_result => |result| blk: {
+                    const name = call_names.get(result.call_id) orelse break :blk false;
+                    break :blk std.mem.eql(u8, name, wanted);
+                },
+                .user, .event, .summary => false,
+            };
+            if (!matched) continue;
+        }
+        try kept.append(arena, .{ .branch_index = branch_index, .entry = entry });
+    }
+    return kept.items;
+}
+
+pub fn sliceHistory(
+    branch: []const Journal.Snapshot,
+    kept: []const KeptHistoryEntry,
+    from: ?HistoryBound,
+    to: ?HistoryBound,
+) []const KeptHistoryEntry {
+    if (kept.len == 0) return &.{};
+    const start = resolveHistoryStart(branch, kept, from) orelse return &.{};
+    const end = resolveHistoryEnd(branch, kept, to) orelse return &.{};
+    if (start > end or start >= kept.len) return &.{};
+    return kept[start .. end + 1];
+}
+
+fn resolveHistoryStart(
+    branch: []const Journal.Snapshot,
+    kept: []const KeptHistoryEntry,
+    bound: ?HistoryBound,
+) ?usize {
+    const some = bound orelse return 0;
+    switch (some) {
+        .position => |pos| {
+            if (pos > 0) {
+                const idx: usize = @intCast(pos - 1);
+                return if (idx < kept.len) idx else null;
+            }
+            if (pos == 0) return 0;
+            const resolved = @as(i64, @intCast(kept.len)) + pos;
+            return if (resolved <= 0) 0 else @intCast(resolved);
+        },
+        .id => |raw| {
+            const target = std.fmt.parseInt(u32, raw, 10) catch return null;
+            const branch_start = findHistoryBranchIndex(branch, target) orelse return null;
+            for (kept, 0..) |item, index| if (item.branch_index >= branch_start) return index;
+            return null;
+        },
+    }
+}
+
+fn resolveHistoryEnd(
+    branch: []const Journal.Snapshot,
+    kept: []const KeptHistoryEntry,
+    bound: ?HistoryBound,
+) ?usize {
+    const some = bound orelse return kept.len - 1;
+    switch (some) {
+        .position => |pos| {
+            if (pos > 0) return @min(@as(usize, @intCast(pos - 1)), kept.len - 1);
+            if (pos == 0) return null;
+            const resolved = @as(i64, @intCast(kept.len)) + pos;
+            return if (resolved < 0) null else @intCast(resolved);
+        },
+        .id => |raw| {
+            const target = std.fmt.parseInt(u32, raw, 10) catch return null;
+            const branch_end = findHistoryBranchIndex(branch, target) orelse return null;
+            var index = kept.len;
+            while (index > 0) {
+                index -= 1;
+                if (kept[index].branch_index <= branch_end) return index;
+            }
+            return null;
+        },
+    }
+}
+
+fn findHistoryBranchIndex(branch: []const Journal.Snapshot, id: u32) ?usize {
+    for (branch, 0..) |entry, index| if (entry.id == id) return index;
+    return null;
+}
+
+pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {
+    var id_buf: [16]u8 = undefined;
+    const id_text = std.mem.print(&id_buf, "{d}", .{entry.id}) catch unreachable;
+    c.lua_createtable(state, 0, 5);
+    lua.pushString(state, id_text);
+    c.lua_setfield(state, -2, "id");
+    lua.pushString(state, @tagName(std.meta.activeTag(entry.body)));
+    c.lua_setfield(state, -2, "kind");
+    switch (entry.body) {
+        .user => |prompt| {
+            lua.pushString(state, prompt.text);
+            c.lua_setfield(state, -2, "text");
+            if (prompt.from.len > 0) {
+                lua.pushString(state, prompt.from);
+                c.lua_setfield(state, -2, "from");
+            }
+        },
+        .summary => |text| {
+            lua.pushString(state, text);
+            c.lua_setfield(state, -2, "text");
+        },
+        .event => |ev| {
+            lua.pushString(state, ev.source);
+            c.lua_setfield(state, -2, "source");
+            lua.pushString(state, ev.text);
+            c.lua_setfield(state, -2, "text");
+        },
+        .assistant => |reply| {
+            lua.pushString(state, reply.text);
+            c.lua_setfield(state, -2, "text");
+            if (reply.thinking.len > 0) {
+                lua.pushString(state, reply.thinking);
+                c.lua_setfield(state, -2, "thinking");
+            }
+            c.lua_createtable(state, @intCast(reply.calls.len), 0);
+            for (reply.calls, 1..) |call, index| {
+                c.lua_createtable(state, 0, 3);
+                lua.pushString(state, call.id);
+                c.lua_setfield(state, -2, "id");
+                lua.pushString(state, call.name);
+                c.lua_setfield(state, -2, "name");
+                if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
+                    lua.pushJson(state, args);
+                    c.lua_setfield(state, -2, "args");
+                } else |_| {}
+                c.lua_rawseti(state, -2, @intCast(index));
+            }
+            c.lua_setfield(state, -2, "calls");
+        },
+        .tool_result => |result| {
+            lua.pushString(state, result.call_id);
+            c.lua_setfield(state, -2, "call_id");
+            lua.pushString(state, result.text);
+            c.lua_setfield(state, -2, "text");
+            if (result.images.len > 0) {
+                lua.push(state, result.images);
+                c.lua_setfield(state, -2, "images");
+            }
+        },
     }
 }
 

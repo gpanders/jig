@@ -281,6 +281,8 @@ pub const Core = struct {
         delivered,
         /// Tests read the run state of an agent.
         inspect: *Loop.Inspect,
+        /// Snapshots all agents in the tree for `jig.agents.list()`.
+        list_agents: *AgentsSnapshot,
         /// The connection `serial` closed. The loop sets `forgotten` once
         /// it holds no reference to it.
         disconnected: struct { serial: u32, forgotten: *std.Io.Event },
@@ -290,6 +292,13 @@ pub const Core = struct {
         marked: u32,
         /// A job settled without a wake event (for example on OOM); refresh states.
         jobs_changed,
+    };
+
+    pub const AgentsSnapshot = struct {
+        arena: std.mem.Allocator,
+        items: []const tools.lua.AgentSummary = &.{},
+        oom: bool = false,
+        done: std.Io.Event = .unset,
     };
 
     /// Resolved UI options after `ui_attach` hooks, its actions and notices.
@@ -1685,6 +1694,7 @@ pub const Core = struct {
             .moved => |id| self.gpa.free(id),
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
+            .list_agents => |snap| snap.done.set(self.io),
         }
     }
 
@@ -2253,6 +2263,74 @@ pub const Core = struct {
         return list.items;
     }
 
+    /// Returns a read-only snapshot of all agents in the session tree. Safe from any task.
+    pub fn listAgents(
+        self: *Core,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]const tools.lua.AgentSummary {
+        if (self.loop_running.load(.acquire)) {
+            var snap: AgentsSnapshot = .{ .arena = arena };
+            if (self.postEvent(.{ .list_agents = &snap })) {
+                snap.done.waitUncancelable(self.io);
+                if (snap.oom) return error.OutOfMemory;
+                return snap.items;
+            }
+        }
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        var items: std.ArrayList(tools.lua.AgentSummary) = .empty;
+        for (self.sessions.items) |session| {
+            const meta = try self.snapshotMetadataLocked(arena, session);
+            const parent_num: ?u32 = if (meta.parent) |p| blk: {
+                if (std.mem.findScalarLast(u8, p, '/')) |slash| {
+                    break :blk std.fmt.parseInt(u32, p[slash + 1 ..], 10) catch 0;
+                }
+                break :blk 0;
+            } else null;
+            try items.append(arena, .{
+                .number = session.number,
+                .id = try arena.dupe(u8, session.id),
+                .parent = parent_num,
+                .name = if (session.agent) |def| try arena.dupe(u8, def.name) else "default",
+                .title = try arena.dupe(u8, session.title),
+                .state = "quiescent",
+                .model = meta.model,
+                .thinking = meta.thinking,
+                .cwd = try arena.dupe(u8, session.place.cwd),
+                .running_jobs = @intCast(self.jobs.runningFor(session.id)),
+            });
+        }
+        return items.items;
+    }
+
+    /// Returns read-only metadata for agent definitions available to `agent_id`. Safe from any task.
+    pub fn listAgentDefinitions(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent_id: []const u8,
+    ) std.mem.Allocator.Error![]const tools.lua.AgentDefInfo {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent_id) orelse &self.root;
+        var items: std.ArrayList(tools.lua.AgentDefInfo) = .empty;
+        const defs: []const agents.Definition = if (session.place.agents) |a| a.definitions else &.{};
+        for (defs) |def| {
+            const tool_names: ?[]const []const u8 = if (def.tools) |names| blk: {
+                const copy = try arena.alloc([]const u8, names.len);
+                for (names, 0..) |name, i| copy[i] = try arena.dupe(u8, name);
+                break :blk copy;
+            } else null;
+            try items.append(arena, .{
+                .name = try arena.dupe(u8, def.name),
+                .description = try arena.dupe(u8, def.description),
+                .model = if (def.model) |m| try arena.dupe(u8, m) else null,
+                .thinking = if (def.thinking) |lvl| @tagName(lvl) else null,
+                .tools = tool_names,
+            });
+        }
+        return items.items;
+    }
+
     /// Capabilities that `Core` exposes to the sandboxed `lua` tool.
     pub fn luaRuntime(self: *Core) tools.lua.Runtime {
         return .{
@@ -2260,6 +2338,10 @@ pub const Core = struct {
             .store = &self.store,
             .model_text = luaModelText,
             .model_list = luaModelList,
+            .agents_list = luaAgentsList,
+            .agents_defs = luaAgentsDefs,
+            .read_history = luaReadHistory,
+            .fill_usage = luaFillUsage,
         };
     }
 
@@ -2278,6 +2360,44 @@ pub const Core = struct {
     ) std.mem.Allocator.Error![]const models.Info {
         const self: *Core = @ptrCast(@alignCast(ctx));
         return self.listModels(arena);
+    }
+
+    fn luaAgentsList(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]const tools.lua.AgentSummary {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        return self.listAgents(arena);
+    }
+
+    fn luaAgentsDefs(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        agent_id: []const u8,
+    ) std.mem.Allocator.Error![]const tools.lua.AgentDefInfo {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        return self.listAgentDefinitions(arena, agent_id);
+    }
+
+    fn luaReadHistory(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        at: ?u32,
+        context: bool,
+    ) tools.lua.HistoryError!?[]const Journal.Snapshot {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        return self.readHistory(arena, agent, at, context);
+    }
+
+    fn luaFillUsage(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        status: *ui_status.Status,
+    ) std.mem.Allocator.Error!bool {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        return self.fillAgentUsage(arena, agent, status);
     }
 
     /// Starts the child agents that `agent__spawn` asks for and delivers
