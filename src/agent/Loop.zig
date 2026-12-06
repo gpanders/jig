@@ -1370,6 +1370,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .spawn => |spawn| self.startChild(spawn),
             .send => |sending| self.deliverMessage(sending),
+            .operate => |operation| self.operate(operation),
             .end => {
                 self.ending = true;
                 self.stop();
@@ -2175,9 +2176,16 @@ fn interrupt(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-/// Ends `agent`'s run, or else `agent` itself once its child agents end.
+/// Ends `agent`'s run and stops its jobs. The agent becomes quiescent and
+/// runs again only for a new prompt.
 fn stopAgent(self: *Loop, agent: *Node) void {
-    if (!self.interrupt(agent)) self.advanceAgent(agent, .stop);
+    if (agent.machine.stopping) return;
+    agent.abort.set(self.core.io);
+    if (agent.session != null) return self.advanceAgent(agent, .stop);
+    agent.machine.stopping = true;
+    agent.machine.queued = 0;
+    agent.machine.waiting_for_user = true;
+    agent.pending_interrupt = .stop;
 }
 
 /// Interrupts `agent`'s active turn without a notice so newly queued input runs
@@ -3315,6 +3323,7 @@ fn mayActOn(caller: *const Node, target: *const Node) bool {
 /// The active work of `owner` on `agent`.
 fn workOf(self: *Loop, owner: *const Node, agent: *const Node) ?*Core.Work {
     for (self.works.items) |owned| {
+        if (!owned.joinable) continue;
         if (std.mem.eql(u8, owned.owner, owner.id) and std.mem.eql(u8, owned.agent_id, agent.id)) return owned;
     }
     return null;
@@ -3407,6 +3416,116 @@ fn sendOne(self: *Loop, sender: *Node, number: u32, sending: *const Core.Sending
     if (sending.interrupt) _ = self.steer(target);
     if (self.stateOf(target) == .quiescent) self.finishWork(target);
     return outcome;
+}
+
+/// Why `caller` may not run `kind` on `target`, or null when it may. A null
+/// caller is the user, who may act on every agent.
+fn refusal(
+    self: *Loop,
+    arena: Allocator,
+    caller: ?*const Node,
+    target: *const Node,
+    kind: Core.Operation.Kind,
+) ?[]const u8 {
+    const by = caller orelse return null;
+    if (kind == .wait and by == target) return "an agent cannot wait on itself";
+    const allowed = switch (kind) {
+        .wait => isBelow(target, by),
+        .interrupt, .stop => mayActOn(by, target),
+    };
+    if (allowed) return null;
+    const numbers = .{ self.numberOf(target), self.numberOf(by) };
+    return arena.print("not allowed: agent {d} is not below agent {d}", numbers) catch "not allowed";
+}
+
+/// Runs a wait, interrupt or stop that another task asked for.
+fn operate(self: *Loop, operation: *Core.Operation) void {
+    defer operation.answered.set(self.core.io);
+    const arena = operation.arena;
+    const number = operation.number;
+    if (self.stopping) return refuse(operation, "jig is stopping");
+    const caller: ?*Node = if (operation.caller) |id|
+        self.agentWith(id) orelse return refuse(operation, "the agent does not run any more")
+    else
+        null;
+    const target = self.agentNumbered(number) orelse
+        return refuse(operation, arena.print("there is no agent {d}", .{number}) catch "there is no such agent");
+    if (self.refusal(arena, caller, target, operation.kind)) |reason| return refuse(operation, reason);
+    switch (operation.kind) {
+        .wait => self.startWait(operation, caller, target),
+        .interrupt => {
+            if (!isBusy(target)) {
+                operation.text = arena.print("agent {d} has no run", .{number}) catch "the agent has no run";
+                return;
+            }
+            operation.text = self.takePrompts(arena, target, "interrupted", number);
+            _ = self.interrupt(target);
+        },
+        .stop => {
+            operation.text = self.takePrompts(arena, target, "stopped", number);
+            self.stopAgent(target);
+        },
+    }
+}
+
+fn refuse(operation: *Core.Operation, reason: []const u8) void {
+    operation.text = reason;
+    operation.is_error = true;
+}
+
+/// Answers `operation` at once when `target` is quiescent. Otherwise gives it
+/// work that completes when `target` becomes quiescent.
+fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *Node) void {
+    const arena = operation.arena;
+    if (self.stateOf(target) == .quiescent) {
+        if (!self.load(target)) return refuse(operation, "cannot read the history of the agent");
+        if (target.parent != null) self.unload_pending = true;
+        const outcome = workOutcome(self.core.gpa, target);
+        defer {
+            if (outcome.header.len > 0) self.core.gpa.free(outcome.header);
+            if (outcome.reply.len > 0) self.core.gpa.free(outcome.reply);
+        }
+        operation.text = Core.workText(arena, outcome.header, outcome.reply) catch
+            return refuse(operation, "out of memory");
+        operation.is_error = outcome.status != .completed;
+        return;
+    }
+    const owner = if (caller) |by| by.id else "";
+    const waited = Core.Work.create(self.core, owner, target.id) catch return refuse(operation, "out of memory");
+    waited.joinable = false;
+    waited.setJob(0);
+    self.works.append(self.core.gpa, waited) catch {
+        waited.release();
+        waited.release();
+        return refuse(operation, "out of memory");
+    };
+    operation.work = waited;
+}
+
+/// Takes the prompts out of the queue of `agent` for the caller of an
+/// operation. Each prompt from an agent keeps its frame.
+fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, number: u32) []const u8 {
+    const gpa = self.core.gpa;
+    const taken = agent.queued.items;
+    const text = promptsText(arena, taken, done, number) catch "out of memory";
+    if (taken.len == 0) return text;
+    self.sendTo(agent, .{ .prompts_returned = .{ .count = @intCast(taken.len), .text = "" } });
+    for (taken) |prompt| prompt.deinit(gpa);
+    agent.queued.clearRetainingCapacity();
+    agent.machine.queued = 0;
+    self.publish();
+    return text;
+}
+
+fn promptsText(arena: Allocator, prompts: []const provider.Prompt, done: []const u8, number: u32) ![]const u8 {
+    if (prompts.len == 0) return arena.print("{s} agent {d}", .{ done, number });
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.print("{s} agent {d}. These prompts were in its queue:", .{ done, number });
+    for (prompts) |prompt| {
+        try out.writer.writeAll("\n\n");
+        for (prompt.parts()) |part| try out.writer.writeAll(part);
+    }
+    return out.written();
 }
 
 fn failed(comptime format: []const u8, arena: Allocator, args: anytype) Core.Sending.Outcome {
@@ -4140,6 +4259,7 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     agent.session.?.release();
     agent.streaming.clear(self.core.gpa);
     self.stopActivity(agent);
+    if (agent.machine.stopping and !self.stopping) return self.advanceAgent(agent, .stop);
     if ((aborted and !steered) or oom) {
         self.returnQueued(agent, false);
         agent.machine.waiting_for_user = true;

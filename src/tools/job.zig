@@ -964,12 +964,14 @@ pub const Jobs = struct {
         return count;
     }
 
-    /// Stops every running job started by `agent_id`.
+    /// Stops every running job started by `agent_id`. Their ends reach
+    /// `on_end` but not `send`, so they wake no agent.
     pub fn stopFor(self: *Jobs, agent_id: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.entries.values()) |job| {
             if (job.status != null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
+            job.quiet = true;
             stopLocked(self.io, job);
         }
     }
@@ -1101,6 +1103,8 @@ const Job = struct {
     /// True while `ended.send` is delivering this job's end event.
     notifying: bool = false,
     stopping: bool = false,
+    /// Its end goes to `on_end` only, and not to `send`.
+    quiet: bool = false,
     /// Whether the job's task chose its ended job to remove. Removing only
     /// settled jobs keeps two ending jobs from waiting on each other's task.
     settled: bool = false,
@@ -1418,7 +1422,7 @@ const Job = struct {
             listener = jobs.ended;
             if (listener != null) {
                 jobs.sending += 1;
-                self.notifying = true;
+                self.notifying = !self.quiet;
             }
             self.ended = self.started.untilNow(io, .awake);
             ended_ms = Io.Clock.real.now(io).toMilliseconds();
@@ -1434,7 +1438,7 @@ const Job = struct {
             self.progress_seq +%= 1;
             self.incomplete = outcome.incomplete;
             self.result_text = owned_text;
-            self.result_read = listener != null and preview.cut == .none and
+            self.result_read = listener != null and !self.quiet and preview.cut == .none and
                 std.mem.trim(u8, preview.text, &std.ascii.whitespace).len <= max_event_result;
             self.done.set(io);
             seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
@@ -1455,7 +1459,7 @@ const Job = struct {
             outcome.command_event,
             outcome.event_header,
         );
-        ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
+        if (!self.quiet) ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
         jobs.mutex.lockUncancelable(io);
         if (!ended.ack_on_deliver) self.notifying = false;
         jobs.sending -= 1;

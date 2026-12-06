@@ -173,6 +173,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
         .stop => {
             self.stopping = true;
             self.queued = 0;
+            self.waiting_for_user = true;
             self.interrupt(.stop, out);
         },
         .pause_for_restart => {

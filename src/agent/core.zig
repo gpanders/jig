@@ -227,6 +227,8 @@ pub const Core = struct {
         spawn: *Spawn,
         /// An agent's message waits for the loop to deliver it.
         send: *Sending,
+        /// A wait, interrupt or stop waits for the loop to run it.
+        operate: *Operation,
         /// Interrupts the child agent with this id (owned by core.gpa).
         stop_agent: []const u8,
         /// Interrupts an agent with a cause (empty agent id names the root).
@@ -1692,6 +1694,11 @@ pub const Core = struct {
                 sending.failure = "not sent: jig is stopping";
                 sending.answered.set(self.io);
             },
+            .operate => |operation| {
+                operation.text = "jig is stopping";
+                operation.is_error = true;
+                operation.answered.set(self.io);
+            },
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
                 spawned.answered.set(self.io);
@@ -2265,6 +2272,8 @@ pub const Core = struct {
         job_id: std.atomic.Value(u32) = .init(0),
         /// Set once `job_id` is final. A job id of 0 means no job tracks it.
         job_known: std.Io.Event = .unset,
+        /// Whether a later message from the owner joins it. False for a wait.
+        joinable: bool = true,
         lock: std.Io.Mutex = .init,
         refs: u32 = 2,
         done: Latch = .{},
@@ -2360,6 +2369,24 @@ pub const Core = struct {
                 wake.waitUncancelable(io);
                 wake.reset();
             }
+        }
+
+        /// Blocks until the work completes or `abort` is set. True when it
+        /// completed.
+        pub fn waitDone(self: *Work, abort: *Latch) bool {
+            const io = self.core.io;
+            var wake: std.Io.Event = .unset;
+            var on_done: Latch.Listener = .{ .event = &wake };
+            var on_abort: Latch.Listener = .{ .event = &wake };
+            self.done.listen(io, &on_done);
+            defer self.done.unlisten(io, &on_done);
+            abort.listen(io, &on_abort);
+            defer abort.unlisten(io, &on_abort);
+            while (!self.done.isSet() and !abort.isSet()) {
+                wake.waitUncancelable(io);
+                wake.reset();
+            }
+            return self.done.isSet();
         }
 
         /// The job that tracks the work, for `Jobs.startTask`.
@@ -2546,6 +2573,84 @@ pub const Core = struct {
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
         return tools.plainResult(arena, sending.listing, false);
     }
+
+    /// Waits until the agent `number` is quiescent, as `caller` (an agent id,
+    /// or null for the user). Returns its result, or an error when `caller`
+    /// may not wait on it. Setting `abort` ends the wait and leaves the agent
+    /// alone. Callable from any task but the loop's.
+    pub fn waitFrom(
+        self: *Core,
+        arena: std.mem.Allocator,
+        caller: ?[]const u8,
+        number: u32,
+        abort: *Latch,
+    ) tools.Result {
+        var operation: Operation = .{ .kind = .wait, .caller = caller, .number = number, .arena = arena };
+        self.operate(&operation);
+        const work = operation.work orelse return tools.plainResult(arena, operation.text, operation.is_error);
+        defer work.release();
+        if (!work.waitDone(abort)) {
+            const text = arena.print("the wait ended before agent {d} was quiescent", .{number}) catch
+                "the wait ended before the agent was quiescent";
+            return tools.plainResult(arena, text, true);
+        }
+        const text = workText(arena, work.header, work.reply) catch
+            return tools.plainResult(arena, "out of memory", true);
+        return tools.plainResult(arena, text, work.status != .completed);
+    }
+
+    /// Ends the run of the agent `number` as `caller` (an agent id, or null
+    /// for the user), and returns the prompts in its queue. Its jobs keep
+    /// running. Callable from any task but the loop's.
+    pub fn interruptFrom(self: *Core, arena: std.mem.Allocator, caller: ?[]const u8, number: u32) tools.Result {
+        var operation: Operation = .{ .kind = .interrupt, .caller = caller, .number = number, .arena = arena };
+        self.operate(&operation);
+        return tools.plainResult(arena, operation.text, operation.is_error);
+    }
+
+    /// Ends the run of the agent `number` and stops its jobs, as `caller`
+    /// (an agent id, or null for the user). Stopping a job that tracks the
+    /// work of another agent stops that agent too. Returns the prompts in its
+    /// queue. Callable from any task but the loop's.
+    pub fn stopFrom(self: *Core, arena: std.mem.Allocator, caller: ?[]const u8, number: u32) tools.Result {
+        var operation: Operation = .{ .kind = .stop, .caller = caller, .number = number, .arena = arena };
+        self.operate(&operation);
+        return tools.plainResult(arena, operation.text, operation.is_error);
+    }
+
+    fn operate(self: *Core, operation: *Operation) void {
+        if (!self.loop_running.load(.acquire)) {
+            operation.text = "jig is not running";
+            operation.is_error = true;
+            return;
+        }
+        self.events.putUncancelable(self.io, .{ .operate = operation }) catch unreachable;
+        operation.answered.waitUncancelable(self.io);
+    }
+
+    /// The result of work: its header, then the reply or why it ended.
+    pub fn workText(arena: std.mem.Allocator, header: []const u8, reply: []const u8) ![]const u8 {
+        if (reply.len == 0) return arena.dupe(u8, header);
+        return arena.print("{s}\n\n{s}", .{ header, reply });
+    }
+
+    /// A wait, interrupt or stop for the loop. The loop fills the result
+    /// from `arena` and sets `answered`.
+    pub const Operation = struct {
+        kind: Kind,
+        /// An agent id, or null for the user.
+        caller: ?[]const u8,
+        number: u32,
+        arena: std.mem.Allocator,
+        text: []const u8 = "",
+        is_error: bool = false,
+        /// For a wait on an agent that is not quiescent: the work to wait
+        /// for. The operation holds a reference.
+        work: ?*Work = null,
+        answered: std.Io.Event = .unset,
+
+        pub const Kind = enum { wait, interrupt, stop };
+    };
 
     /// An agent's message for the loop to deliver, or a request for the list
     /// of agents when `to` is null. The loop fills the results from `arena`
@@ -11539,6 +11644,300 @@ fn messageOwnership(unload: Core.Unload) !void {
         woken[woken.len - 1],
     );
     try testing.expectEqual(14, harness.script.count());
+}
+
+test "wait, interrupt, stop and an interrupting message follow the permission rule" {
+    try operationPermissions(.never);
+    try operationPermissions(.immediately);
+}
+
+fn operationPermissions(unload: Core.Unload) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    options.unload_quiescent = unload;
+
+    // A job's end must come after its owner's request, or that request takes it and a step is left over.
+    var gates: [3]std.Io.Event = @splat(.unset);
+    const owner_asked = [_]usize{ 2, 5, 8 };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0, 1: the root starts agents 1 and 2
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{
+            .calls = &.{toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"second\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 2
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 3: agent 2
+        .{ .text = &.{"two done"}, .gate = &gates[0], .prompt = "second" },
+        // 4: agent 1 starts agent 3
+        .{
+            .calls = &.{toolCall("c", "agent", "{\"description\":\"three\",\"prompt\":\"third\"}")},
+            .finish = .tool_calls,
+            .gate = &gates[0],
+            .prompt = "first",
+        },
+        // 5
+        .{ .text = &.{"waiting for three"}, .prompt = "first" },
+        // 6: agent 3
+        .{ .text = &.{"three done"}, .gate = &gates[1], .prompt = "third" },
+        // 7: agent 1, woken by job 3
+        .{ .text = &.{"one done"}, .gate = &gates[2], .prompt = "first" },
+        // 8, 9: the root, woken by jobs 2 and 1
+        .{ .text = &.{"noted"}, .prompt = "go" },
+        .{ .text = &.{"noted"}, .prompt = "go" },
+        // 10: agent 3, sent to by the root
+        .{ .text = &.{"three again"}, .prompt = "third" },
+        // 11: the root, woken by job 4
+        .{ .text = &.{"noted again"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer for (&gates) |*gate| gate.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    for (&gates, owner_asked) |*gate, step| {
+        try harness.script.waitForStep(step);
+        gate.set(testing.io);
+    }
+    try harness.script.waitForCount(10);
+    try harness.waitIdle();
+    const sent = harness.core.sendFrom(arena, harness.core.id, &.{3}, "again", false);
+    try testing.expectEqualStrings("job 4 tracks agent 3", sent.text);
+    try harness.script.waitForCount(12);
+    try harness.waitIdle();
+
+    const Op = enum { wait, interrupt, stop, send };
+    const Row = struct { op: Op, caller: ?[]const u8, target: u32, text: []const u8, is_error: bool };
+    const rows = [_]Row{
+        .{ .op = .wait, .caller = null, .target = 0, .text = "agent 0 finished\n\nnoted again", .is_error = false },
+        .{ .op = .wait, .caller = "s", .target = 1, .text = "agent 1 finished\n\none done", .is_error = false },
+        .{ .op = .wait, .caller = "s", .target = 3, .text = "agent 3 finished\n\nthree again", .is_error = false },
+        .{ .op = .wait, .caller = "s/1", .target = 3, .text = "agent 3 finished\n\nthree again", .is_error = false },
+        .{ .op = .wait, .caller = "s", .target = 0, .text = "an agent cannot wait on itself", .is_error = true },
+        .{ .op = .wait, .caller = "s/1", .target = 1, .text = "an agent cannot wait on itself", .is_error = true },
+        .{ .op = .wait, .caller = "s/1", .target = 0, .text = notBelow(0, 1), .is_error = true },
+        .{ .op = .wait, .caller = "s/1", .target = 2, .text = notBelow(2, 1), .is_error = true },
+        .{ .op = .wait, .caller = "s/3", .target = 1, .text = notBelow(1, 3), .is_error = true },
+        .{ .op = .wait, .caller = null, .target = 9, .text = "there is no agent 9", .is_error = true },
+        .{ .op = .interrupt, .caller = null, .target = 2, .text = "agent 2 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = "s", .target = 3, .text = "agent 3 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = "s/1", .target = 1, .text = "agent 1 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = "s/1", .target = 3, .text = "agent 3 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = "s/1", .target = 0, .text = notBelow(0, 1), .is_error = true },
+        .{ .op = .interrupt, .caller = "s/1", .target = 2, .text = notBelow(2, 1), .is_error = true },
+        .{ .op = .stop, .caller = "s/1", .target = 3, .text = "stopped agent 3", .is_error = false },
+        .{ .op = .stop, .caller = "s/1", .target = 1, .text = "stopped agent 1", .is_error = false },
+        .{ .op = .stop, .caller = "s/1", .target = 2, .text = notBelow(2, 1), .is_error = true },
+        .{ .op = .stop, .caller = "s/3", .target = 1, .text = notBelow(1, 3), .is_error = true },
+        .{ .op = .stop, .caller = null, .target = 0, .text = "stopped agent 0", .is_error = false },
+        .{
+            .op = .send,
+            .caller = "s/1",
+            .target = 2,
+            .text = "not sent to agent 2: " ++ comptime notBelow(2, 1),
+            .is_error = true,
+        },
+        .{
+            .op = .send,
+            .caller = "s/1",
+            .target = 0,
+            .text = "not sent to agent 0: " ++ comptime notBelow(0, 1),
+            .is_error = true,
+        },
+    };
+    for (rows) |row| {
+        var abort: Latch = .{};
+        const result = switch (row.op) {
+            .wait => harness.core.waitFrom(arena, row.caller, row.target, &abort),
+            .interrupt => harness.core.interruptFrom(arena, row.caller, row.target),
+            .stop => harness.core.stopFrom(arena, row.caller, row.target),
+            .send => harness.core.sendFrom(arena, row.caller.?, &.{row.target}, "hi", true),
+        };
+        testing.expectEqualStrings(row.text, result.text) catch |err| {
+            std.debug.print("{t} from {?s} on agent {d}\n", .{ row.op, row.caller, row.target });
+            return err;
+        };
+        try testing.expectEqual(row.is_error, result.is_error);
+    }
+    try testing.expectEqual(12, harness.script.count());
+}
+
+fn notBelow(comptime agent: u32, comptime above: u32) []const u8 {
+    return std.fmt.comptimePrint("not allowed: agent {d} is not below agent {d}", .{ agent, above });
+}
+
+test "stop on an agent stops the agents whose work it owns, and interrupt leaves them running" {
+    for ([_]Core.Unload{ .never, .immediately }) |unload| {
+        try stopReach(unload, .stop);
+        try stopReach(unload, .interrupt);
+    }
+}
+
+fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    options.unload_quiescent = unload;
+
+    // A job's end must come after its owner's request, or that request takes it and a step is left over.
+    var gate: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0, 1: the root starts agents 1 and 2
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{
+            .calls = &.{toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"second\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 2
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 3: agent 2
+        .{ .text = &.{"two done"}, .gate = &gate, .prompt = "second" },
+        // 4, 5: agent 1 starts agent 3 and runs on
+        .{
+            .calls = &.{toolCall("c", "agent", "{\"description\":\"three\",\"prompt\":\"third\"}")},
+            .finish = .tool_calls,
+            .gate = &gate,
+            .prompt = "first",
+        },
+        .{ .text = &.{"waiting for three"}, .wait_for_abort = true, .prompt = "first" },
+        // 6: agent 3
+        .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "third" },
+        // 7: the root, woken by job 2
+        .{ .text = &.{"noted"}, .prompt = "go" },
+        // 8: agent 2 works for the user
+        .{ .text = &.{"busy"}, .wait_for_abort = true, .prompt = "second" },
+    }, options);
+    defer harness.deinit();
+    defer gate.set(testing.io);
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForStep(2);
+    gate.set(testing.io);
+    for ([_]usize{ 5, 6, 7 }) |step| try harness.script.waitForStep(step);
+    try harness.log.waitForState("s", .idle);
+    try harness.send(.{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, "s/2"),
+        .text = try testing.allocator.dupe(u8, "more"),
+    } });
+    try harness.script.waitForStep(8);
+
+    if (first == .interrupt) {
+        const interrupted = harness.core.interruptFrom(arena, null, 1);
+        try testing.expectEqualStrings("interrupted agent 1", interrupted.text);
+        try testing.expect(!interrupted.is_error);
+        try harness.log.waitForState("s/1", .idle);
+        try testing.expectEqual(.running, harness.log.lastState("s/3"));
+    }
+    const stopped = harness.core.stopFrom(arena, null, 0);
+    try testing.expectEqualStrings("stopped agent 0", stopped.text);
+    for ([_][]const u8{ "s/3", "s/1", "s" }) |id| try harness.log.waitForState(id, .quiescent);
+    try testing.expectEqual(.running, harness.log.lastState("s/2"));
+
+    _ = harness.core.stopFrom(arena, null, 2);
+    try harness.log.waitForState("s/2", .quiescent);
+    try testing.expectEqual(9, harness.script.count());
+}
+
+test "interrupt returns a typed prompt and an agent message in queue order, the message in its frame" {
+    try interruptReturns(.never);
+    try interruptReturns(.immediately);
+}
+
+fn interruptReturns(unload: Core.Unload) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    options.unload_quiescent = unload;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 1
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 2: agent 1
+        .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
+        // 3: the root, woken by job 1
+        .{ .text = &.{"noted"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForStep(2);
+    try harness.log.waitForState("s", .idle);
+    const typed: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, "s/1"),
+        .text = try testing.allocator.dupe(u8, "typed"),
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(typed));
+    const sent = harness.core.sendFrom(arena, harness.core.id, &.{1}, "from the root", false);
+    try testing.expectEqualStrings("job 1 tracks agent 1", sent.text);
+
+    var given_up: Latch = .{};
+    given_up.set(testing.io);
+    const ended = harness.core.waitFrom(arena, null, 1, &given_up);
+    try testing.expectEqualStrings("the wait ended before agent 1 was quiescent", ended.text);
+    try testing.expect(ended.is_error);
+    try testing.expectEqual(.running, harness.log.lastState("s/1"));
+
+    var wait_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer wait_arena.deinit();
+    var never: Latch = .{};
+    var waiting = try testing.io.concurrent(Core.waitFrom, .{ harness.core, wait_arena.allocator(), null, 1, &never });
+    const interrupted = harness.core.interruptFrom(arena, null, 1);
+    try testing.expectEqualStrings(
+        "interrupted agent 1. These prompts were in its queue:\n\ntyped\n\n" ++
+            "<message from=\"0\">from the root</message>",
+        interrupted.text,
+    );
+    const waited = waiting.await(testing.io);
+    try testing.expectStringStartsWith(waited.text, "agent 1 finished\n\nworking");
+    try harness.script.waitForCount(4);
+    try harness.waitIdle();
+    try testing.expectEqual(4, harness.script.count());
 }
 
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
