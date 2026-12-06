@@ -1466,7 +1466,6 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(id);
                 if (self.agentWith(id)) |agent| self.stopAgent(agent);
             },
-            .interrupt_agent => |req| self.handleInterruptAgent(req.agent, req.cause),
             .chosen => |agent| {
                 defer core.gpa.free(agent);
                 const selected: ?Core.Selection = selected: {
@@ -2275,38 +2274,6 @@ fn steer(self: *Loop, agent: *Node) bool {
         agent.pending_interrupt = .steer;
     }
     return true;
-}
-
-fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.InterruptCause) void {
-    const gpa = self.core.gpa;
-    defer gpa.free(agent_id);
-    const agent = if (agent_id.len == 0)
-        self.rootAgent()
-    else
-        self.agentWith(agent_id) orelse return cause.deinit(gpa);
-    switch (cause) {
-        .stop => |reason| {
-            if (reason) |text| {
-                if (agent.stop_reason) |old| gpa.free(old);
-                agent.stop_reason = text;
-            }
-            if (!self.interrupt(agent)) {
-                if (agent.stop_reason) |old| {
-                    gpa.free(old);
-                    agent.stop_reason = null;
-                }
-            }
-        },
-        .prompt => |text| {
-            if (self.stopping or self.selectionOf(agent).isNone()) return gpa.free(text);
-            if (!self.queuePrompt(agent, .{ .text = text })) return gpa.free(text);
-            if (agent.queued.items.len > 0) _ = self.steer(agent);
-        },
-        .event => |event| {
-            self.wakeAgent(agent, .{ .event = event });
-            if (agent.events.items.len > 0) _ = self.steer(agent);
-        },
-    }
 }
 
 const ActionRun = enum { ran, unknown, busy };
@@ -3421,10 +3388,13 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         sending.failure = "not sent: jig is stopping";
         return;
     }
-    const sender = self.agentWith(sending.sender) orelse {
-        sending.failure = "not sent: the agent does not run any more";
-        return;
-    };
+    const sender: ?*Node = if (sending.sender) |id|
+        self.agentWith(id) orelse {
+            sending.failure = "not sent: the agent does not run any more";
+            return;
+        }
+    else
+        null;
     const to = sending.to;
 
     var lines: std.ArrayList(Core.Sending.Line) = .empty;
@@ -3439,32 +3409,37 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     sending.lines = lines.items;
 }
 
-/// Sends the message of `sending` from `sender` to the agent `number`.
-fn sendOne(self: *Loop, sender: *Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
+/// Sends the message of `sending` from `sender` (null for the user) to the agent `number`.
+fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
     const gpa = self.core.gpa;
     const arena = sending.arena;
-    if (number == self.numberOf(sender)) return failed("agent {d} is this agent", arena, .{number});
+    if (sender) |by| {
+        if (number == self.numberOf(by)) return failed("agent {d} is this agent", arena, .{number});
+    }
     const target = self.agentNumbered(number) orelse return failed("there is no agent {d}", arena, .{number});
-    if (sending.interrupt and !mayActOn(sender, target)) {
-        return failed("not allowed: agent {d} is not below agent {d}", arena, .{ number, self.numberOf(sender) });
+    if (sender) |by| {
+        if (sending.interrupt and !mayActOn(by, target)) {
+            return failed("not allowed: agent {d} is not below agent {d}", arena, .{ number, self.numberOf(by) });
+        }
     }
     if (target.machine.stopping) return failed("agent {d} is stopping", arena, .{number});
 
     const text = gpa.dupe(u8, sending.text) catch return .{ .failed = "out of memory" };
-    const prompt: provider.Prompt = .{
-        .text = text,
-        .from = gpa.dupe(u8, sender.id) catch {
+    const from: []const u8 = if (sender) |by|
+        gpa.dupe(u8, by.id) catch {
             gpa.free(text);
             return .{ .failed = "out of memory" };
-        },
-    };
+        }
+    else
+        "";
+    const prompt: provider.Prompt = .{ .text = text, .from = from };
     var outcome: Core.Sending.Outcome = .sent;
-    if (isBelow(target, sender)) {
-        if (self.workOf(sender, target)) |owned| {
+    if (sender) |by| if (isBelow(target, by)) {
+        if (self.workOf(by, target)) |owned| {
             owned.retain();
             outcome = .{ .joined = owned };
         } else {
-            const owned = Core.Work.create(self.core, sender.id, target.id) catch {
+            const owned = Core.Work.create(self.core, by.id, target.id) catch {
                 prompt.deinit(gpa);
                 return .{ .failed = "out of memory" };
             };
@@ -3476,7 +3451,7 @@ fn sendOne(self: *Loop, sender: *Node, number: u32, sending: *const Core.Sending
             };
             outcome = .{ .created = owned };
         }
-    }
+    };
     if (!self.enqueue(target, prompt)) {
         prompt.deinit(gpa);
         switch (outcome) {
@@ -3531,13 +3506,48 @@ fn operate(self: *Loop, operation: *Core.Operation) void {
     if (self.refusal(arena, caller, target, operation.kind)) |reason| return refuse(operation, reason);
     switch (operation.kind) {
         .wait => self.startWait(operation, caller, target),
-        .interrupt => {
-            if (!isBusy(target)) {
-                operation.text = arena.print("agent {d} has no run", .{number}) catch "the agent has no run";
-                return;
-            }
-            operation.text = self.takePrompts(arena, target, "interrupted", number);
-            _ = self.interrupt(target);
+        .interrupt => switch (operation.cause) {
+            .stop => |reason| {
+                if (!isBusy(target)) {
+                    operation.text = arena.print("agent {d} has no run", .{number}) catch "the agent has no run";
+                    return;
+                }
+                if (reason) |text| {
+                    const copy = self.core.gpa.dupe(u8, text) catch return refuse(operation, "out of memory");
+                    if (target.stop_reason) |old| self.core.gpa.free(old);
+                    target.stop_reason = copy;
+                }
+                operation.text = self.takePrompts(arena, target, "interrupted", number);
+                _ = self.interrupt(target);
+            },
+            .prompt => |text| {
+                if (self.selectionOf(target).isNone()) return refuse(operation, "no model is selected");
+                const duped_text = self.core.gpa.dupe(u8, text) catch return refuse(operation, "out of memory");
+                const duped_from: []const u8 = if (caller) |by|
+                    if (by != target)
+                        self.core.gpa.dupe(u8, by.id) catch {
+                            self.core.gpa.free(duped_text);
+                            return refuse(operation, "out of memory");
+                        }
+                    else
+                        ""
+                else
+                    "";
+                if (!self.queuePrompt(target, .{ .text = duped_text, .from = duped_from })) {
+                    self.core.gpa.free(duped_text);
+                    if (duped_from.len > 0) self.core.gpa.free(duped_from);
+                    const msg = arena.print("the queue of agent {d} is full", .{number}) catch "the queue is full";
+                    return refuse(operation, msg);
+                }
+                if (target.queued.items.len > 0) _ = self.steer(target);
+                operation.text = arena.print("interrupted agent {d}", .{number}) catch "interrupted";
+            },
+            .event => |event| {
+                const copy = event.dupe(self.core.gpa) catch return refuse(operation, "out of memory");
+                self.wakeAgent(target, .{ .event = copy });
+                if (target.events.items.len > 0) _ = self.steer(target);
+                operation.text = arena.print("interrupted agent {d}", .{number}) catch "interrupted";
+            },
         },
         .stop => {
             operation.text = self.takePrompts(arena, target, "stopped", number);

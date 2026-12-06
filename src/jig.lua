@@ -9,15 +9,24 @@ jig = {}
 ---@class jig.CompactOptions Options passed to `ctx.compact`.
 ---@field instructions? string Extra instructions appended to the compaction prompt.
 
----@class jig.InterruptOptions Options passed to `ctx.interrupt`. Set at most one field.
+---@class jig.SpawnOptions Options passed to `ctx.spawn`.
+---@field title string Non-empty title for the new child agent.
+---@field prompt? string Optional non-empty initial message sent from this context's agent.
+---@field agent? string Optional agent definition name (defaults to `"default"`).
+
+---@class jig.InterruptOptions Options passed to `ctx.interrupt`. Set at most one of `reason`, `prompt`, or `event`.
+---@field agent? integer Target agent number (defaults to this context's agent).
 ---@field reason? string Stops the active run with this warning notice and history marker instead of `"interrupted"`.
 ---@field prompt? string Non-empty prompt. Interrupts the active turn without a notice and sends this prompt immediately in the same run (or starts a run if idle).
 ---@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or wakes the agent if idle).
 
+---@class jig.StopOptions Options passed to `ctx.stop`.
+---@field agent? integer Target agent number (defaults to this context's agent).
+
 ---@class jig.SendOptions Options passed to `ctx.send`.
 ---@field to integer|integer[] Recipients: agent numbers. The root is 0.
 ---@field text string Non-empty message text.
----@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. This agent may interrupt only agents below it.
+---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
@@ -33,8 +42,11 @@ jig = {}
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
----@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects this context's agent. Returns false when the context has no agent, if the core loop is not running, or on allocation failure.
----@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent, like the `agent__message` tool. Returns the result text, or nil and an error string.
+---@field spawn fun(options: jig.SpawnOptions): integer?, string? Spawns a child agent under this context's agent and returns its number, or nil and an error string.
+---@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent (or as the user when the context has no agent). Returns the result text, or nil and an error string.
+---@field wait fun(agent: integer): string?, string? Waits until `agent` becomes quiescent and returns its result text, or nil and an error string. Yields the calling coroutine.
+---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Interrupts or steers `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
+---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent) and its jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
 ---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core, tool, and extension actions available to this agent: `interrupt` while a run is active or a child agent waits on jobs or replies, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.

@@ -338,14 +338,42 @@ pub const Host = struct {
             args_json: []const u8,
         ) bool = null,
         compact: ?*const fn (ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool = null,
-        interrupt: ?*const fn (ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool = null,
+        spawn: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            caller: ?[]const u8,
+            title: []const u8,
+            agent_name: ?[]const u8,
+            prompt: ?[]const u8,
+        ) Core.SpawnResult = null,
         send: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
-            agent: []const u8,
+            caller: ?[]const u8,
             to: []const u32,
             text: []const u8,
             interrupt: bool,
+        ) tools.Result = null,
+        wait: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            from: ?[]const u8,
+            number: u32,
+            abort: *Latch,
+            cancel: ?*Latch,
+        ) tools.Result = null,
+        interrupt: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            caller: ?[]const u8,
+            number: u32,
+            cause: *const Core.InterruptCause,
+        ) tools.Result = null,
+        stop: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            caller: ?[]const u8,
+            number: u32,
         ) tools.Result = null,
         open_dialog: ?*const fn (
             ctx: *anyopaque,
@@ -387,8 +415,11 @@ pub const Host = struct {
                 .trigger_action = runTriggerAction,
                 .run_ui_action = runUiAction,
                 .compact = runCompact,
-                .interrupt = runInterrupt,
+                .spawn = runSpawn,
                 .send = runSend,
+                .wait = runWait,
+                .interrupt = runInterrupt,
+                .stop = runStop,
                 .open_dialog = runOpenDialog,
                 .close_dialog = closeDialog,
                 .fill_usage = fillUsage,
@@ -458,19 +489,56 @@ pub const Host = struct {
             return coreOf(ctx).compactAgent(agent, instructions);
         }
 
-        fn runInterrupt(ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool {
-            return coreOf(ctx).interruptAgent(agent, cause);
+        fn runSpawn(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: ?[]const u8,
+            title: []const u8,
+            agent_name: ?[]const u8,
+            prompt: ?[]const u8,
+        ) Core.SpawnResult {
+            return coreOf(ctx).spawnFrom(arena, agent, title, agent_name, prompt);
         }
 
         fn runSend(
             ctx: *anyopaque,
             arena: Allocator,
-            agent: []const u8,
+            agent: ?[]const u8,
             to: []const u32,
             text: []const u8,
             interrupt: bool,
         ) tools.Result {
             return coreOf(ctx).sendFrom(arena, agent, to, text, interrupt);
+        }
+
+        fn runWait(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: ?[]const u8,
+            number: u32,
+            abort: *Latch,
+            cancel: ?*Latch,
+        ) tools.Result {
+            return coreOf(ctx).waitFromCancelable(arena, agent, number, abort, cancel);
+        }
+
+        fn runInterrupt(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: ?[]const u8,
+            number: u32,
+            cause: *const Core.InterruptCause,
+        ) tools.Result {
+            return coreOf(ctx).interruptWithCause(arena, agent, number, cause.*);
+        }
+
+        fn runStop(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: ?[]const u8,
+            number: u32,
+        ) tools.Result {
+            return coreOf(ctx).stopFrom(arena, agent, number);
         }
 
         fn runOpenDialog(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) Allocator.Error!u32 {
@@ -2833,8 +2901,11 @@ fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metada
     setAgentClosure(state, host, agent_id, ctxHistory, "history");
     setAgentClosure(state, host, agent_id, ctxUsage, "usage");
     setAgentClosure(state, host, agent_id, ctxCompact, "compact");
-    setAgentClosure(state, host, agent_id, ctxInterrupt, "interrupt");
+    setAgentClosure(state, host, agent_id, ctxSpawn, "spawn");
     setAgentClosure(state, host, agent_id, ctxSend, "send");
+    setAgentClosure(state, host, agent_id, ctxWait, "wait");
+    setAgentClosure(state, host, agent_id, ctxInterrupt, "interrupt");
+    setAgentClosure(state, host, agent_id, ctxStop, "stop");
 }
 
 fn setAgentClosure(
@@ -2892,30 +2963,194 @@ fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
     return instructions;
 }
 
-/// `ctx.interrupt(options?)`: stops or redirects this context's agent.
+/// `ctx.spawn{ title, prompt?, agent? }`: spawns a child agent under this
+/// context's agent and returns its number, or nil and the error.
+fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.spawn: options must be a table", .{});
+    const arena = host.jobArena();
+
+    if (c.lua_getfield(state, 1, "title") != c.LUA_TSTRING) lua.raise(state, "ctx.spawn: title must be a string", .{});
+    const raw_title = lua.string(state, -1).?;
+    if (raw_title.len == 0) lua.raise(state, "ctx.spawn: title must not be empty", .{});
+    const title = arena.dupe(u8, raw_title) catch outOfMemory(state);
+    c.lua_pop(state, 1);
+
+    const prompt: ?[]const u8 = switch (c.lua_getfield(state, 1, "prompt")) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => text: {
+            const raw = lua.string(state, -1).?;
+            if (raw.len == 0) lua.raise(state, "ctx.spawn: prompt must not be empty", .{});
+            break :text arena.dupe(u8, raw) catch outOfMemory(state);
+        },
+        else => lua.raise(state, "ctx.spawn: prompt must be a string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const agent_name: ?[]const u8 = switch (c.lua_getfield(state, 1, "agent")) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => name: {
+            const raw = lua.string(state, -1).?;
+            if (raw.len == 0) lua.raise(state, "ctx.spawn: agent must not be empty", .{});
+            break :name arena.dupe(u8, raw) catch outOfMemory(state);
+        },
+        else => lua.raise(state, "ctx.spawn: agent must be a string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const caller = lua.string(state, c.lua_upvalueindex(2));
+    const spawn_fn = host.core.spawn orelse return pushFailure(state, "not spawned: no agent runs");
+    return switch (spawn_fn(host.core.ctx, arena, caller, title, agent_name, prompt)) {
+        .ok => |number| {
+            c.lua_pushinteger(state, @intCast(number));
+            return 1;
+        },
+        .err => |msg| pushFailure(state, msg),
+    };
+}
+
+/// `ctx.wait(number)`: waits until agent `number` becomes quiescent and
+/// returns its result text, or nil and the error. Yields the calling coroutine.
+fn ctxWait(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    const invalid = "ctx.wait: agent must be an agent number";
+    if (c.lua_type(state, 1) != c.LUA_TNUMBER) lua.raise(state, "{s}", .{invalid});
+    const number = agentNumberAt(state, 1, invalid);
+    const wait_fn = host.core.wait orelse return pushFailure(state, "not waited: no agent runs");
+    const arena = host.jobArena();
+    const caller: ?[]const u8 = if (lua.string(state, c.lua_upvalueindex(2))) |id|
+        arena.dupe(u8, id) catch outOfMemory(state)
+    else
+        null;
+
+    const run = arena.create(AgentWaitRun) catch outOfMemory(state);
+    run.* = .{
+        .ctx = host.core.ctx,
+        .wait_fn = wait_fn,
+        .arena = arena,
+        .caller = caller,
+        .number = number,
+        .abort = undefined,
+        .cancel = null,
+        .wait = .{ .ctx = run, .run = AgentWaitRun.run },
+    };
+    if (host.job()) |work| {
+        if (work.running) |running| {
+            run.abort = running.ctx.abort;
+            run.cancel = &work.request.cancel;
+        } else {
+            run.abort = &work.request.cancel;
+        }
+    } else {
+        run.abort = &run.fallback_abort;
+    }
+    if (host.lua_actor.canWait(state)) {
+        return host.lua_actor.wait(state, &run.wait, finishedAgentWait, @intCast(@intFromPtr(run)));
+    }
+    run.result = wait_fn(host.core.ctx, arena, caller, number, run.abort, run.cancel);
+    return run.push(state);
+}
+
+fn finishedAgentWait(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+    const run: *AgentWaitRun = @ptrFromInt(@as(usize, @intCast(context)));
+    return run.push(state.?);
+}
+
+const AgentWaitRun = struct {
+    ctx: *anyopaque,
+    wait_fn: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        from: ?[]const u8,
+        number: u32,
+        abort: *Latch,
+        cancel: ?*Latch,
+    ) tools.Result,
+    arena: Allocator,
+    caller: ?[]const u8,
+    number: u32,
+    abort: *Latch,
+    cancel: ?*Latch,
+    fallback_abort: Latch = .{},
+    result: tools.Result = undefined,
+    wait: LuaActor.Wait,
+
+    fn run(raw: *anyopaque, _: Io) void {
+        const self: *AgentWaitRun = @ptrCast(@alignCast(raw));
+        self.result = self.wait_fn(self.ctx, self.arena, self.caller, self.number, self.abort, self.cancel);
+    }
+
+    fn push(self: *const AgentWaitRun, state: State) c_int {
+        if (self.result.is_error) return pushFailure(state, self.result.text);
+        lua.pushString(state, self.result.text);
+        return 1;
+    }
+};
+
+/// `ctx.interrupt(options?)`: interrupts or steers `options.agent` (defaulting
+/// to this context's agent) and returns the result text, or nil and the error.
 fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    const agent = lua.string(state, c.lua_upvalueindex(2)) orelse {
-        c.lua_pushboolean(state, 0);
-        return 1;
-    };
-    const cause: Core.InterruptCause = switch (c.lua_type(state, 1)) {
-        c.LUA_TNIL, c.LUA_TNONE => .{ .stop = null },
-        c.LUA_TTABLE => parseInterruptCause(state, host.jobArena()),
+    const caller = lua.string(state, c.lua_upvalueindex(2));
+    const arena = host.jobArena();
+    const has_opts = switch (c.lua_type(state, 1)) {
+        c.LUA_TNIL, c.LUA_TNONE => false,
+        c.LUA_TTABLE => true,
         else => lua.raise(state, "ctx.interrupt: options must be a table or nil", .{}),
     };
-    const interrupt = host.core.interrupt orelse {
-        c.lua_pushboolean(state, 0);
-        return 1;
-    };
-    const ok = interrupt(host.core.ctx, agent, &cause);
-    c.lua_pushboolean(state, if (ok) 1 else 0);
+    const target = resolveTargetAgent(state, if (has_opts) 1 else null, caller, "ctx.interrupt") orelse
+        return pushFailure(state, "not interrupted: no agent");
+    const cause: Core.InterruptCause = if (has_opts) parseInterruptCause(state, arena) else .{ .stop = null };
+    const interrupt = host.core.interrupt orelse return pushFailure(state, "not interrupted: no agent runs");
+    const result = interrupt(host.core.ctx, arena, caller, target, &cause);
+    if (result.is_error) return pushFailure(state, result.text);
+    lua.pushString(state, result.text);
     return 1;
 }
 
+/// `ctx.stop(options?)`: stops `options.agent` (defaulting to this context's
+/// agent) and its jobs, returning the result text, or nil and the error.
+fn ctxStop(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    const caller = lua.string(state, c.lua_upvalueindex(2));
+    const arena = host.jobArena();
+    const has_opts = switch (c.lua_type(state, 1)) {
+        c.LUA_TNIL, c.LUA_TNONE => false,
+        c.LUA_TTABLE => true,
+        else => lua.raise(state, "ctx.stop: options must be a table or nil", .{}),
+    };
+    const target = resolveTargetAgent(state, if (has_opts) 1 else null, caller, "ctx.stop") orelse
+        return pushFailure(state, "not stopped: no agent");
+    const stop = host.core.stop orelse return pushFailure(state, "not stopped: no agent runs");
+    const result = stop(host.core.ctx, arena, caller, target);
+    if (result.is_error) return pushFailure(state, result.text);
+    lua.pushString(state, result.text);
+    return 1;
+}
+
+fn resolveTargetAgent(state: State, opt_idx: ?c_int, caller: ?[]const u8, fn_name: []const u8) ?u32 {
+    if (opt_idx) |idx| {
+        const field_type = c.lua_getfield(state, idx, "agent");
+        defer c.lua_pop(state, 1);
+        if (field_type != c.LUA_TNIL) {
+            var msg_buf: [64]u8 = undefined;
+            const msg = std.mem.print(&msg_buf, "{s}: agent must be an agent number", .{fn_name}) catch
+                "agent must be an agent number";
+            if (field_type != c.LUA_TNUMBER) lua.raise(state, "{s}", .{msg});
+            return agentNumberAt(state, -1, msg);
+        }
+    }
+    const id = caller orelse return null;
+    return std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch null;
+}
+
 /// `ctx.send{ to = ..., text = ..., interrupt = ... }`: sends a message from this
-/// agent. Returns the result text, or nil and the error.
+/// context's agent (or the user when `ctx` has no agent). Returns the result
+/// text, or nil and the error.
 fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
@@ -2936,9 +3171,9 @@ fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
     c.lua_pop(state, 1);
 
     const to = sendRecipients(state, arena);
-    const agent = lua.string(state, c.lua_upvalueindex(2)) orelse return pushFailure(state, "not sent: no agent");
+    const caller = lua.string(state, c.lua_upvalueindex(2));
     const send = host.core.send orelse return pushFailure(state, "not sent: no agent runs");
-    const result = send(host.core.ctx, arena, agent, to, text, interrupt);
+    const result = send(host.core.ctx, arena, caller, to, text, interrupt);
     if (result.is_error) return pushFailure(state, result.text);
     lua.pushString(state, result.text);
     return 1;
@@ -12463,9 +12698,10 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
     );
 }
 
-test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects invalid options" {
+test "ctx.interrupt parses agent, stop, reason, prompt, and event causes and rejects invalid options" {
     const Capture = struct {
-        agent: []const u8 = "",
+        caller: ?[]const u8 = null,
+        number: u32 = 99,
         kind: enum { none, stop, prompt, event } = .none,
         reason: ?[]const u8 = null,
         prompt: []const u8 = "",
@@ -12475,10 +12711,17 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
 
         const Self = @This();
 
-        fn interrupt(raw: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool {
+        fn interrupt(
+            raw: *anyopaque,
+            arena: Allocator,
+            caller: ?[]const u8,
+            number: u32,
+            cause: *const Core.InterruptCause,
+        ) tools.Result {
             const self: *Self = @ptrCast(@alignCast(raw));
             const a = self.arena.allocator();
-            self.agent = a.dupe(u8, agent) catch "";
+            self.caller = if (caller) |id| a.dupe(u8, id) catch null else null;
+            self.number = number;
             switch (cause.*) {
                 .stop => |r| {
                     self.kind = .stop;
@@ -12494,7 +12737,7 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
                     self.text = a.dupe(u8, e.text) catch "";
                 },
             }
-            return true;
+            return tools.plainResult(arena, "interrupted", false);
         }
     };
 
@@ -12514,20 +12757,21 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
         \\  execute = function(ctx, args)
         \\    local mode = args.mode
         \\    if mode == "stop" then
-        \\      assert(ctx.interrupt() == true)
+        \\      assert(ctx.interrupt() == "interrupted")
+        \\    elseif mode == "target" then
+        \\      assert(ctx.interrupt({ agent = 5 }) == "interrupted")
         \\    elseif mode == "reason" then
-        \\      assert(ctx.interrupt({ reason = "policy limit" }) == true)
+        \\      assert(ctx.interrupt({ reason = "policy limit" }) == "interrupted")
         \\    elseif mode == "prompt" then
-        \\      assert(ctx.interrupt({ prompt = "redirect now" }) == true)
+        \\      assert(ctx.interrupt({ prompt = "redirect now" }) == "interrupted")
         \\    elseif mode == "event" then
-        \\      assert(ctx.interrupt({ event = { source = "watch", text = "changed" } }) == true)
+        \\      assert(ctx.interrupt({ event = { source = "watch", text = "changed" } }) == "interrupted")
         \\    elseif mode == "bad" then
-        \\      local ok1 = pcall(ctx.interrupt, { prompt = "a", reason = "b" })
-        \\      assert(not ok1)
-        \\      local ok2 = pcall(ctx.interrupt, { prompt = "" })
-        \\      assert(not ok2)
-        \\      local ok3 = pcall(ctx.interrupt, 42)
-        \\      assert(not ok3)
+        \\      assert(not pcall(ctx.interrupt, { prompt = "a", reason = "b" }))
+        \\      assert(not pcall(ctx.interrupt, { prompt = "" }))
+        \\      assert(not pcall(ctx.interrupt, { agent = -1 }))
+        \\      assert(not pcall(ctx.interrupt, { agent = "1" }))
+        \\      assert(not pcall(ctx.interrupt, 42))
         \\    end
         \\    return "ok"
         \\  end,
@@ -12539,9 +12783,13 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
     ctx.metadata.agent_id = "s/2";
 
     try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"stop\"}").is_error);
-    try testing.expectEqualStrings("s/2", cap.agent);
+    try testing.expectEqualStrings("s/2", cap.caller.?);
+    try testing.expectEqual(@as(u32, 2), cap.number);
     try testing.expectEqual(.stop, cap.kind);
     try testing.expectEqual(@as(?[]const u8, null), cap.reason);
+
+    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"target\"}").is_error);
+    try testing.expectEqual(@as(u32, 5), cap.number);
 
     try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"reason\"}").is_error);
     try testing.expectEqual(.stop, cap.kind);
@@ -13020,14 +13268,14 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
         fn send(
             ctx: *anyopaque,
             arena: Allocator,
-            agent: []const u8,
+            agent: ?[]const u8,
             to: []const u32,
             text: []const u8,
             interrupt: bool,
         ) tools.Result {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.calls += 1;
-            self.agent = testing.allocator.dupe(u8, agent) catch unreachable;
+            self.agent = if (agent) |id| testing.allocator.dupe(u8, id) catch unreachable else "";
             self.to = testing.allocator.dupe(u32, to) catch unreachable;
             self.text = testing.allocator.dupe(u8, text) catch unreachable;
             self.interrupt = interrupt;
@@ -13533,4 +13781,535 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
     const probe = reg.call(ctx, t.dir.arena(), "probe_leaked", "{}");
     try testing.expect(!probe.is_error);
     try testing.expectEqualStrings("[2/3] job", probe.text);
+}
+
+test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and validate options" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    const StateBox = struct {
+        gate: Io.Event = .unset,
+        waiting: Io.Event = .unset,
+        spawn_calls: usize = 0,
+        stop_calls: usize = 0,
+        last_stop_target: u32 = 99,
+        last_send_agentless: bool = false,
+        def: agents.Definition = .{ .name = "default", .description = "root" },
+
+        const Self = @This();
+
+        fn spawn(
+            raw: *anyopaque,
+            _: Allocator,
+            from: ?[]const u8,
+            title: []const u8,
+            agent_name: ?[]const u8,
+            prompt: ?[]const u8,
+        ) Core.SpawnResult {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (from == null) return .{ .err = "not spawned: no agent" };
+            if (!std.mem.eql(u8, title, "task")) return .{ .err = "bad title" };
+            if (agent_name) |n| if (!std.mem.eql(u8, n, "scout")) return .{ .err = "bad agent" };
+            if (prompt) |p| if (!std.mem.eql(u8, p, "go")) return .{ .err = "bad prompt" };
+            self.spawn_calls += 1;
+            return .{ .ok = @intCast(self.spawn_calls) };
+        }
+
+        fn send(
+            raw: *anyopaque,
+            arena: Allocator,
+            from: ?[]const u8,
+            _: []const u32,
+            _: []const u8,
+            _: bool,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.last_send_agentless = (from == null);
+            return tools.plainResult(arena, "sent as user", false);
+        }
+
+        fn wait(
+            raw: *anyopaque,
+            arena: Allocator,
+            _: ?[]const u8,
+            number: u32,
+            _: *Latch,
+            _: ?*Latch,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.waiting.set(testing.io);
+            self.gate.waitUncancelable(testing.io);
+            const txt = arena.print("agent {d} finished\n\ndone", .{number}) catch "done";
+            return tools.plainResult(arena, txt, false);
+        }
+
+        fn stop(raw: *anyopaque, arena: Allocator, _: ?[]const u8, number: u32) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.stop_calls += 1;
+            self.last_stop_target = number;
+            return tools.plainResult(arena, "stopped", false);
+        }
+    };
+
+    var box: StateBox = .{};
+    t.host.core = .{
+        .ctx = &box,
+        .spawn = StateBox.spawn,
+        .send = StateBox.send,
+        .wait = StateBox.wait,
+        .stop = StateBox.stop,
+    };
+
+    try t.loadClean(
+        \\jig.on("ui_attach", function(ctx)
+        \\  assert(ctx.send({ to = 0, text = "hi", interrupt = true }) == "sent as user")
+        \\  assert(ctx.stop({ agent = 2 }) == "stopped")
+        \\  local n, err = ctx.spawn({ title = "task" })
+        \\  assert(n == nil and err == "not spawned: no agent")
+        \\  local s, serr = ctx.stop()
+        \\  assert(s == nil and serr == "not stopped: no agent")
+        \\  local i, ierr = ctx.interrupt()
+        \\  assert(i == nil and ierr == "not interrupted: no agent")
+        \\end)
+        \\jig.tool({
+        \\  name = "waiter",
+        \\  execute = function(ctx)
+        \\    assert(ctx.spawn({ title = "task" }) == 1)
+        \\    assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go" }) == 2)
+        \\    assert(not pcall(ctx.spawn, "bad"))
+        \\    assert(not pcall(ctx.spawn, { title = "" }))
+        \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "" }))
+        \\    assert(not pcall(ctx.spawn, { title = "task", agent = "" }))
+        \\    assert(not pcall(ctx.wait, "1"))
+        \\    assert(not pcall(ctx.wait, -1))
+        \\    assert(not pcall(ctx.stop, 42))
+        \\    assert(not pcall(ctx.stop, { agent = "1" }))
+        \\    return assert(ctx.wait(2))
+        \\  end,
+        \\})
+        \\jig.tool({
+        \\  name = "ping",
+        \\  execute = function() return "pong" end,
+        \\})
+    );
+
+    _ = try t.uiOptions();
+    try testing.expect(box.last_send_agentless);
+    try testing.expectEqual(@as(u32, 2), box.last_stop_target);
+
+    const made = t.builder.registry();
+    const Run = struct {
+        fn callWait(reg: *const registry.Registry, ctx: tools.Context, state: *StateBox, out: *[]const u8) void {
+            defer state.waiting.set(testing.io);
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const res = reg.call(ctx, arena_state.allocator(), "waiter", "{}");
+            out.* = testing.allocator.dupe(u8, res.text) catch "";
+        }
+    };
+    var wait_ctx = t.dir.context();
+    wait_ctx.metadata = .{ .agent_id = "s", .agent = &box.def };
+    var out: []const u8 = "";
+    defer testing.allocator.free(out);
+    var task = try testing.io.concurrent(Run.callWait, .{ &made, wait_ctx, &box, &out });
+    var joined = false;
+    defer if (!joined) {
+        box.gate.set(testing.io);
+        task.await(testing.io);
+    };
+
+    try box.waiting.wait(testing.io);
+    // While ctx.wait is yielded on the worker, another Lua tool runs on LuaActor without blocking.
+    const ping = made.call(t.dir.context(), t.dir.arena(), "ping", "{}");
+    try testing.expect(!ping.is_error);
+    try testing.expectEqualStrings("pong", ping.text);
+
+    box.gate.set(testing.io);
+    task.await(testing.io);
+    joined = true;
+    try testing.expectEqualStrings("agent 2 finished\n\ndone", out);
+}
+
+test "Lua tool composing ctx.spawn, ctx.send, and ctx.wait matches agent__start (invariant 10)" {
+    const Mode = enum { compose_prompt, compose_split, agent_start };
+    const Runner = struct {
+        fn run(mode: Mode, arena: Allocator) ![]const u8 {
+            var t: TestHost = undefined;
+            try t.init(.{});
+            defer t.deinit();
+
+            try t.loadClean(
+                \\child_hooks = 0
+                \\jig.on("run_start", function(ctx)
+                \\  if ctx.agent and ctx.agent.parent then child_hooks = child_hooks + 1 end
+                \\end)
+                \\jig.tool({
+                \\  name = "compose_prompt",
+                \\  execute = function(ctx)
+                \\    local n = assert(ctx.spawn({ title = "work", prompt = "do it" }))
+                \\    return assert(ctx.wait(n))
+                \\  end,
+                \\})
+                \\jig.tool({
+                \\  name = "compose_split",
+                \\  execute = function(ctx)
+                \\    local n = assert(ctx.spawn({ title = "work" }))
+                \\    assert(ctx.send({ to = n, text = "do it" }))
+                \\    return assert(ctx.wait(n))
+                \\  end,
+                \\})
+            );
+
+            var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+            defer jobs.deinit();
+            var kinds: tools.agent.Agents = .{};
+            try t.builder.register(kinds.tool());
+            try t.builder.register(kinds.messageTool());
+            try t.builder.register(kinds.interruptTool());
+            const made = t.builder.registry();
+
+            const tc = struct {
+                fn call(id: []const u8, name: []const u8, args: []const u8) provider.ToolCall {
+                    return .{ .id = id, .name = name, .args_json = args };
+                }
+            }.call;
+
+            const steps: []const helpers.Scripted.Step = switch (mode) {
+                .compose_prompt => &.{
+                    .{ .calls = &.{tc("c1", "compose_prompt", "{}")}, .finish = .tool_calls, .prompt = "go" },
+                    .{ .text = &.{"child answer"}, .prompt = "do it" },
+                    .{ .text = &.{"done"}, .prompt = "go" },
+                    .{ .text = &.{"noted"}, .prompt = "child answer" },
+                },
+                .compose_split => &.{
+                    .{ .calls = &.{tc("c1", "compose_split", "{}")}, .finish = .tool_calls, .prompt = "go" },
+                    .{ .text = &.{"child answer"}, .prompt = "do it" },
+                    .{ .text = &.{"done"}, .prompt = "go" },
+                    .{ .text = &.{"noted"}, .prompt = "child answer" },
+                },
+                .agent_start => &.{
+                    .{
+                        .calls = &.{tc("c1", "agent__start", "{\"description\":\"work\",\"prompt\":\"do it\"}")},
+                        .finish = .tool_calls,
+                        .prompt = "go",
+                    },
+                    .{ .calls = &.{tc("c2", "job__wait", "{\"id\":1}")}, .finish = .tool_calls, .prompt = "go" },
+                    .{ .text = &.{"child answer"}, .prompt = "do it" },
+                    .{ .text = &.{"done"}, .prompt = "go" },
+                    .{ .text = &.{"noted"}, .prompt = "child answer" },
+                },
+            };
+
+            var script: helpers.Scripted = .init(steps);
+            defer script.deinit();
+            var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isActionState };
+            defer log.deinit();
+            const model: models.Entry = .{
+                .name = "model",
+                .id = "provider/model",
+                .provider = "fake",
+                .context_window = 100_000,
+                .max_output = 0,
+            };
+            const core = try Core.init(testing.allocator, testing.io, .{
+                .environ = .empty,
+                .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+                .base_prompt = "system",
+                .registry = &made,
+                .jobs = &jobs,
+                .models = (&model)[0..1],
+                .model = 0,
+                .cwd = t.dir.root,
+                .session_id = "s",
+            });
+            defer core.deinit();
+            defer {
+                t.host.sink = null;
+                t.host.core = .{};
+            }
+            t.host.sink = core.notifier();
+            t.host.core = .from(core);
+            kinds.spawner = core.spawner();
+            try core.start();
+            defer core.stop();
+            const link = try core.connect(log.deliveries(), null);
+            defer link.close();
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+            try testing.expect(link.requests().send(.{
+                .id = 1,
+                .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
+            }));
+            try log.waitFor(.response, 2);
+
+            try testing.expect(link.requests().send(.{
+                .id = 2,
+                .method = .{ .submit = .{
+                    .agent = try testing.allocator.dupe(u8, "s"),
+                    .text = try testing.allocator.dupe(u8, "go"),
+                } },
+            }));
+            const final_step: usize = if (mode == .agent_start) 3 else 2;
+            try script.waitForStep(final_step);
+            // Child run_start hook ran while parent ctx.wait yielded on LuaActor.
+            try t.loadClean("assert(child_hooks == 1)");
+            const msgs = script.answered(final_step).?.messages;
+            const want_call = if (mode == .agent_start) "c2" else "c1";
+            for (msgs) |msg| {
+                if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, want_call)) {
+                    return try arena.dupe(u8, msg.tool_result.text);
+                }
+            }
+            return error.MissingToolResult;
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const via_prompt = try Runner.run(.compose_prompt, arena);
+    const via_split = try Runner.run(.compose_split, arena);
+    const via_agent = try Runner.run(.agent_start, arena);
+    try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_prompt);
+    try testing.expectEqualStrings(via_prompt, via_split);
+    try testing.expect(std.mem.find(u8, via_agent, "child answer") != null);
+}
+
+test "Lua ctx permissions table, self-wait refusal, hook ownership job, action stop, and depth limit" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\hook_job_result = nil
+        \\action_stop_result = nil
+        \\user_perms_ok = false
+        \\jig.on("run_end", function(ctx)
+        \\  if ctx.agent and ctx.agent.id == "s" and hook_job_result == nil then
+        \\    hook_job_result = ctx.send({ to = 1, text = "from hook" })
+        \\  end
+        \\end)
+        \\jig.on("ui_attach", function(ctx)
+        \\  -- User ctx (no agent) may wait, interrupt, stop, and send with interrupt on any agent.
+        \\  if _G.check_user_perms then
+        \\    local w0 = assert(ctx.wait(0))
+        \\    local w1 = assert(ctx.wait(1))
+        \\    local w3 = assert(ctx.wait(3))
+        \\    assert(w0:find("agent 0", 1, true) and w1:find("agent 1", 1, true) and w3:find("agent 3", 1, true))
+        \\    assert(ctx.interrupt({ agent = 0 }) == "agent 0 has no run")
+        \\    assert(ctx.interrupt({ agent = 1 }) == "agent 1 has no run")
+        \\    assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
+        \\    assert(ctx.stop({ agent = 3 }) ~= nil)
+        \\    user_perms_ok = true
+        \\  end
+        \\end)
+        \\jig.action({
+        \\  name = "stop_one",
+        \\  label = "Stop one",
+        \\  execute = function(ctx)
+        \\    action_stop_result = assert(ctx.stop({ agent = 1 }))
+        \\  end,
+        \\})
+        \\jig.tool({
+        \\  name = "check_perms",
+        \\  execute = function(ctx)
+        \\    if ctx.agent.id == "s" then
+        \\      -- Root (0): self wait fails; child (1) & grandchild (3) allowed; self interrupt allowed.
+        \\      local wself, werr = ctx.wait(0)
+        \\      assert(wself == nil and werr == "an agent cannot wait on itself")
+        \\      assert(ctx.wait(2) ~= nil)
+        \\      assert(ctx.wait(3) ~= nil)
+        \\      assert(ctx.interrupt({ agent = 2 }) == "agent 2 has no run")
+        \\      assert(ctx.stop({ agent = 2 }) ~= nil)
+        \\      assert(ctx.stop({ agent = 3 }) ~= nil)
+        \\      return "root-ok"
+        \\    else
+        \\      -- Child 1 (depth 1): self wait fails; parent (0) & sibling (2) refused.
+        \\      local wself, werr = ctx.wait(1)
+        \\      assert(wself == nil and werr == "an agent cannot wait on itself")
+        \\      for _, bad in ipairs({ 0, 2 }) do
+        \\        local want = "not allowed: agent " .. bad .. " is not below agent 1"
+        \\        local a, ae = ctx.wait(bad)
+        \\        assert(a == nil and ae == want, tostring(ae))
+        \\        local b, be = ctx.interrupt({ agent = bad })
+        \\        assert(b == nil and be == want, tostring(be))
+        \\        local c, ce = ctx.stop({ agent = bad })
+        \\        assert(c == nil and ce == want, tostring(ce))
+        \\        local d, de = ctx.send({ to = bad, text = "hi", interrupt = true })
+        \\        assert(d == nil and de:find(want, 1, true), tostring(de))
+        \\      end
+        \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed (3 was stopped by root earlier).
+        \\      local w3, w3err = ctx.wait(3)
+        \\      assert(w3 == nil and w3err:find("stopped", 1, true), tostring(w3err))
+        \\      assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
+        \\      assert(ctx.stop({ agent = 3 }) ~= nil)
+        \\      -- Depth limit 2: spawning from depth 1 succeeds (agent 4 at depth 2), and wait returns at once.
+        \\      local n4 = assert(ctx.spawn({ title = "leaf" }))
+        \\      assert(n4 == 4)
+        \\      assert(ctx.wait(4) == "agent 4 finished")
+        \\      return "child-ok"
+        \\    end
+        \\  end,
+        \\})
+        \\jig.tool({
+        \\  name = "try_spawn_deep",
+        \\  execute = function(ctx)
+        \\    local n, err = ctx.spawn({ title = "too deep" })
+        \\    assert(n == nil and err:find("depth", 1, true), tostring(err))
+        \\    return "depth-ok"
+        \\  end,
+        \\})
+    );
+
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    const made = t.builder.registry();
+
+    const tc = struct {
+        fn call(id: []const u8, name: []const u8, args: []const u8) provider.ToolCall {
+            return .{ .id = id, .name = name, .args_json = args };
+        }
+    }.call;
+
+    var script: helpers.Scripted = .init(&.{
+        // 0: root runs check_perms
+        .{ .calls = &.{tc("p0", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "check-root" },
+        // 1: root replies -> triggers run_end hook which calls ctx.send({to=1, text="from hook"})
+        .{ .text = &.{"root-done"}, .prompt = "check-root" },
+        // 2: agent 1 answers "from hook"
+        .{ .text = &.{"hook-reply"}, .prompt = "from hook" },
+        // 3: root wakes from owned-work job created by its run_end hook
+        .{ .text = &.{"root-noticed-hook-job"}, .prompt = "check-root" },
+        // 4: agent 1 runs check_perms
+        .{ .calls = &.{tc("p1", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "from hook" },
+        // 5: agent 1 finishes
+        .{ .text = &.{"child-done"}, .prompt = "from hook" },
+        // 6: grandchild 3 runs try_spawn_deep (at depth 2 == limit)
+        .{ .calls = &.{tc("p3", "try_spawn_deep", "{}")}, .finish = .tool_calls, .prompt = "check-depth" },
+        // 7: grandchild 3 finishes
+        .{ .text = &.{"depth-done"}, .prompt = "check-depth" },
+        // 8: agent 1 starts a long run that extension action stop_one stops
+        .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "from hook" },
+    });
+    defer script.deinit();
+
+    var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isActionState };
+    defer log.deinit();
+    const model: models.Entry = .{
+        .name = "model",
+        .id = "provider/model",
+        .provider = "fake",
+        .context_window = 100_000,
+        .max_output = 0,
+    };
+    const core = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .base_prompt = "system",
+        .registry = &made,
+        .jobs = &jobs,
+        .caller = t.host.caller(),
+        .models = (&model)[0..1],
+        .model = 0,
+        .cwd = t.dir.root,
+        .session_id = "s",
+        .limits = .{ .depth = 2 },
+    });
+    defer core.deinit();
+    defer {
+        t.host.sink = null;
+        t.host.core = .{};
+    }
+    t.host.sink = core.notifier();
+    t.host.core = .from(core);
+    try core.start();
+    defer core.stop();
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(link.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
+    }));
+    try log.waitFor(.response, 2);
+
+    // Build tree: 0 -> 1, 0 -> 2, 1 -> 3 (all quiescent).
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(Core.SpawnResult{ .ok = 1 }, core.spawnFrom(arena, "s", "c1", null, null));
+    try testing.expectEqual(Core.SpawnResult{ .ok = 2 }, core.spawnFrom(arena, "s", "c2", null, null));
+    try testing.expectEqual(Core.SpawnResult{ .ok = 3 }, core.spawnFrom(arena, "s/1", "g3", null, null));
+
+    // Check root tool perms + hook ownership job (acceptance 4).
+    try testing.expect(link.requests().send(.{
+        .id = 10,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, "s"),
+            .text = try testing.allocator.dupe(u8, "check-root"),
+        } },
+    }));
+    try log.waitForRunEnds(2);
+    try log.waitForState("s", .quiescent);
+    try t.loadClean(
+        \\assert(hook_job_result and hook_job_result:find('job ', 1, true)
+        \\  and hook_job_result:find('tracks agent 1', 1, true))
+    );
+
+    // Check child 1 tool perms + depth 1 spawn (acceptance 1 & 3, invariant 8).
+    try testing.expect(link.requests().send(.{
+        .id = 11,
+        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/1") },
+    }));
+    try testing.expect(link.requests().send(.{
+        .id = 12,
+        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/3") },
+    }));
+    try testing.expect(link.requests().send(.{
+        .id = 13,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, "s/1"),
+            .text = try testing.allocator.dupe(u8, "check-child"),
+        } },
+    }));
+    try script.waitForStep(5);
+    const child_msgs = script.answered(5).?.messages;
+    try testing.expectEqualStrings("child-ok", child_msgs[child_msgs.len - 1].tool_result.text);
+
+    // Check depth 2 refusal in grandchild 3.
+    try testing.expect(link.requests().send(.{
+        .id = 14,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, "s/3"),
+            .text = try testing.allocator.dupe(u8, "check-depth"),
+        } },
+    }));
+    try script.waitForStep(7);
+    const depth_msgs = script.answered(7).?.messages;
+    try testing.expectEqualStrings("depth-ok", depth_msgs[depth_msgs.len - 1].tool_result.text);
+
+    // Check user ctx (no agent) via ui_attach hook.
+    try t.loadClean("check_user_perms = true");
+    _ = try t.uiOptions();
+    try t.loadClean("assert(user_perms_ok == true)");
+
+    // Check extension action calling ctx.stop({ agent = 1 }) stops running agent 1.
+    try testing.expect(link.requests().send(.{
+        .id = 15,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, "s/1"),
+            .text = try testing.allocator.dupe(u8, "hang"),
+        } },
+    }));
+    try log.waitForState("s/1", .running);
+    try testing.expect(link.requests().send(.{
+        .id = 16,
+        .method = .{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, "s"),
+            .name = try testing.allocator.dupe(u8, "stop_one"),
+        } },
+    }));
+    try log.waitForState("s/1", .quiescent);
+    try t.loadClean("assert(action_stop_result == 'stopped agent 1')");
 }
