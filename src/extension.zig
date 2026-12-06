@@ -13934,7 +13934,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
     try testing.expectEqualStrings("agent 2 finished\n\ndone", out);
 }
 
-test "Lua tool composing ctx.spawn, ctx.send, and ctx.wait matches agent__start (invariant 10)" {
+test "Lua tool composing ctx.spawn, ctx.send, and ctx.wait matches agent__start" {
     const Mode = enum { compose_prompt, compose_split, agent_start };
     const Runner = struct {
         fn run(mode: Mode, arena: Allocator) ![]const u8 {
@@ -14148,7 +14148,8 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         \\        local d, de = ctx.send({ to = bad, text = "hi", interrupt = true })
         \\        assert(d == nil and de:find(want, 1, true), tostring(de))
         \\      end
-        \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed (stopping quiescent 3 earlier kept its finished outcome).
+        \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed.
+        \\      -- Stopping quiescent 3 earlier preserved its finished outcome.
         \\      assert(ctx.wait(3) == "agent 3 finished")
         \\      assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
         \\      assert(ctx.stop({ agent = 3 }) ~= nil)
@@ -14250,7 +14251,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
     try testing.expectEqual(Core.SpawnResult{ .ok = 2 }, core.spawnFrom(arena, "s", "c2", null, null));
     try testing.expectEqual(Core.SpawnResult{ .ok = 3 }, core.spawnFrom(arena, "s/1", "g3", null, null));
 
-    // Check root tool perms + hook ownership job (acceptance 4).
+    // Check root tool permissions and hook ownership job.
     try testing.expect(link.requests().send(.{
         .id = 10,
         .method = .{ .submit = .{
@@ -14265,7 +14266,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         \\  and hook_job_result:find('tracks agent 1', 1, true))
     );
 
-    // Check child 1 tool perms + depth 1 spawn (acceptance 1 & 3, invariant 8).
+    // Check child 1 tool permissions and depth 1 spawn.
     try testing.expect(link.requests().send(.{
         .id = 11,
         .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/1") },

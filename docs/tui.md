@@ -131,7 +131,7 @@ While more than one pane is open, a bar row sits above each pane. The left side 
 - `idle with jobs running`: the agent has no run, but a job that it started still runs, or input waits for it.
 - `idle`: the agent has nothing left to do. The bar shows this state in a muted color.
 
-`tui.pick_agent` shows the same states for each agent. The bar uses the `footer` theme slot, and the focused pane's bar draws in reverse.
+`tui.pick_agent` shows the same states for each agent. The bar uses the `footer` theme slot. The focused pane's bar draws in reverse.
 
 Panes can also live in tabs, each with its own panes, focus, and zoom. While more than one tab is open, a tab bar fills the top row with each tab's number and its focused pane's agent title. A `•` mark appears while an agent in the tab is running. The current tab draws in reverse. The footer and dialogs are shared across tabs.
 

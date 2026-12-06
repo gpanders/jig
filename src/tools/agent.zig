@@ -33,9 +33,8 @@ pub const preamble =
 ;
 
 /// Starts child agents and sends messages between agents. `tool_ctx` carries
-/// the caller's metadata, depth, abort latch, jobs table, and whether the call
-/// runs in the background (`background = true` by default). The result points
-/// into `arena`.
+/// the caller's metadata, depth, abort latch, and jobs table. Returned slices
+/// point into `arena`.
 pub const Spawner = struct {
     ctx: *anyopaque,
     run: *const fn (

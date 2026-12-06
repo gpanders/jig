@@ -26,7 +26,7 @@ jig = {}
 ---@class jig.SendOptions Options passed to `ctx.send`.
 ---@field to integer|integer[] Recipients: agent numbers. The root is 0.
 ---@field text string Non-empty message text.
----@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
+---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).

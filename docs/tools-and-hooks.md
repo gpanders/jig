@@ -146,7 +146,7 @@ Jig registers thirteen built-in tools before `init.lua` runs:
 | `job__status` | Show one background job of the calling agent, or list all of them when `id` is omitted. | — | `job`, `running`, `code`, `signal`, `killed`. |
 | `job__output` | Read a job's new output since the last read, and its result once it ended. | — | `job`, `running`, `output`, `code`, `signal`, `killed`, `omitted`, `denied`, `file`, `file_bytes`, `file_total`. |
 | `job__wait` | Wait until a job ends or `timeout` seconds pass (default 30, max 300), then read it as `job__output` does. | — | Same as `job__output`. |
-| `job__stop` | Stop a running job. Stopping a job that tracks an agent stops that agent and its jobs. | — | `job`, `code`, `signal`, `killed`. |
+| `job__stop` | Stop a running job. Stopping a job that tracks an agent stops that agent and its jobs. | — | `job`, `running`, `killed`. |
 | `cd` | Change the agent's working directory. Later tools, commands, and child agents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
 | `lua` | Run a Lua 5.5 script in a fresh sandboxed VM. Scripts call agent tools via `jig.tools.<name>(args)`. Nested tool calls run synchronously by default, or pass `background = true` to detach a background job. Scripts report live one-line progress with `jig.progress(text)`, encode and decode JSON with `jig.json`, discover unlisted tools with `jig.catalog.search(query, opts?)`, `jig.catalog.describe(name)`, and `jig.catalog.list(prefix?)`, and run concurrent calls with `jig.parallel(f1, f2, ...)`. `print` and `io.write` stream live while the script runs, and only printed text and non-nil return values go to the model. | — | None. |
 | `agent__start` | Start a child agent with a fresh conversation and return at once. The task comes to the child agent as a message from the caller. A job of the caller tracks the child agent. The job ends with the child agent's last reply, which comes back as an event. The `job__*` tools can inspect, wait on, read, or stop the job. The result text is `started agent N; job J tracks it`. | — | `agent`, `number`, `job`. |
@@ -270,7 +270,7 @@ jig.on("turn_start", function(_, event)
   if event.tools.edit and event.tools.write then
     event.prompt.notes = "Keep notes in NOTES.md."
   end
-  event.tools.job = nil
+  event.tools.job__stop = nil
 end)
 ```
 

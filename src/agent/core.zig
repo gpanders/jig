@@ -12650,9 +12650,10 @@ test "an interrupted agent becomes quiescent after its remaining background job 
     defer jobs.deinit();
     var job_gate: std.Io.Event = .unset;
     const Runner = struct {
+        const Self = @This();
         gate: *std.Io.Event,
         fn run(_: tools.job.Jobs.Handle, ctx: *anyopaque) tools.job.Jobs.Outcome {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             self.gate.waitUncancelable(testing.io);
             return .{ .status = .completed, .text = "ok" };
         }

@@ -1,6 +1,6 @@
-//! One agent across its runs. It starts a run for the input that waits,
-//! with the run hooks around it. It becomes quiescent once it has no run,
-//! no child agent that runs and no job that runs.
+//! One agent across its runs. It starts a run for pending input, with the run
+//! hooks around it. It becomes quiescent once it has no active run and no
+//! running background jobs.
 //!
 //! An agent only decides, as a run does. It receives events and returns
 //! commands. It counts the input that waits. The loop holds the input.
@@ -26,7 +26,7 @@ has_jobs: bool = false,
 interrupted: bool = false,
 /// The user interrupted the last run, so events wait for the next prompt.
 waiting_for_user: bool = false,
-/// The core stops. No run starts again.
+/// The agent is stopping. No new run starts until it becomes quiescent.
 stopping: bool = false,
 /// A restart is latched. No new turn or run starts until restart clears or execs.
 pausing: bool = false,
@@ -100,7 +100,7 @@ pub const Command = union(enum) {
     /// them for `take_input`.
     show_prompts,
     notice: Problem,
-    /// It has no run, no child agent that runs and no job that runs.
+    /// The agent has no active run and no running background jobs.
     quiesced,
 };
 
