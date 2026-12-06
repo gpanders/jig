@@ -7026,16 +7026,24 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Quiet = struct {
-        fn run(_: *const tools.Tool, _: tools.Context, out: std.mem.Allocator, _: []const u8) tools.Result {
+        const Self = @This();
+        gate: *std.Io.Event,
+        fn run(tool: *const tools.Tool, ctx: tools.Context, out: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (ctx.background) self.gate.waitUncancelable(ctx.io);
             return tools.plainResult(out, "ok", false);
         }
     };
+    var bg_gate: std.Io.Event = .unset;
+    defer bg_gate.set(testing.io);
+    var quiet: Quiet = .{ .gate = &bg_gate };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{
             .name = "ns__echo",
             .description = "Echoes.",
             .parameters_json = "{\"type\":\"object\"}",
+            .ctx = &quiet,
             .execute = Quiet.run,
             .actions = &.{.{ .name = "stop", .label = "Stop" }},
         },
@@ -7063,6 +7071,8 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
     defer harness.deinit();
 
     try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+    bg_gate.set(testing.io);
     try harness.log.waitFor(.job_end, 1);
     try harness.log.waitFor(.text_delta, 2);
 
@@ -11553,6 +11563,29 @@ test "a message gives one line per recipient, and a follow-up to a quiescent chi
     try messageLines(.immediately);
 }
 
+const UnloadDir = struct {
+    const sid = "20260102T030405-0123abcd";
+    tmp: helpers.TempDir,
+    sessions: std.Io.Dir,
+
+    fn init(options: *Core.Options, unload: Core.Unload) !UnloadDir {
+        var tmp = try helpers.TempDir.init();
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(testing.io, "sessions");
+        const sessions = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+        options.session_id = sid;
+        options.session_dir = sessions;
+        options.unload_quiescent = unload;
+        return .{ .tmp = tmp, .sessions = sessions };
+    }
+
+    fn deinit(self: *UnloadDir) void {
+        self.sessions.close(testing.io);
+        self.tmp.cleanup();
+        self.* = undefined;
+    }
+};
+
 fn messageLines(unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -11564,7 +11597,8 @@ fn messageLines(unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gates: [2]std.Io.Event = @splat(.unset);
@@ -11632,7 +11666,7 @@ fn messageLines(unload: Core.Unload) !void {
     );
     var tracked = false;
     for (harness.log.events.items) |event| switch (event) {
-        .job_start => |job| if (std.mem.eql(u8, job.id, "s/2")) {
+        .job_start => |job| if (std.mem.eql(u8, job.id, UnloadDir.sid ++ "/2")) {
             try testing.expectEqualStrings("m1", job.call);
             tracked = true;
         },
@@ -11657,7 +11691,8 @@ fn messagesJoin(unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
 
     var child_runs: std.Io.Event = .unset;
     var harness: Harness = undefined;
@@ -11732,7 +11767,8 @@ fn messageOwnership(unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gates: [4]std.Io.Event = @splat(.unset);
@@ -11826,7 +11862,8 @@ fn operationPermissions(unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gates: [3]std.Io.Event = @splat(.unset);
@@ -11885,40 +11922,71 @@ fn operationPermissions(unload: Core.Unload) !void {
     try harness.script.waitForCount(12);
     try harness.waitIdle();
 
+    const s0 = UnloadDir.sid;
+    const s1 = UnloadDir.sid ++ "/1";
+    const s3 = UnloadDir.sid ++ "/3";
+    try testing.expectEqual(unload == .immediately, try harness.waitUnloaded(s1, unload == .immediately));
+    try testing.expectEqual(unload == .immediately, try harness.waitUnloaded(s3, unload == .immediately));
+
     const Op = enum { wait, interrupt, stop, send };
     const Row = struct { op: Op, caller: ?[]const u8, target: u32, text: []const u8, is_error: bool };
     const rows = [_]Row{
         .{ .op = .wait, .caller = null, .target = 0, .text = "agent 0 finished\n\nnoted again", .is_error = false },
-        .{ .op = .wait, .caller = "s", .target = 1, .text = "agent 1 finished\n\none done", .is_error = false },
-        .{ .op = .wait, .caller = "s", .target = 3, .text = "agent 3 finished\n\nthree again", .is_error = false },
-        .{ .op = .wait, .caller = "s/1", .target = 3, .text = "agent 3 finished\n\nthree again", .is_error = false },
-        .{ .op = .wait, .caller = "s", .target = 0, .text = "an agent cannot wait on itself", .is_error = true },
-        .{ .op = .wait, .caller = "s/1", .target = 1, .text = "an agent cannot wait on itself", .is_error = true },
-        .{ .op = .wait, .caller = "s/1", .target = 0, .text = notBelow(0, 1), .is_error = true },
-        .{ .op = .wait, .caller = "s/1", .target = 2, .text = notBelow(2, 1), .is_error = true },
-        .{ .op = .wait, .caller = "s/3", .target = 1, .text = notBelow(1, 3), .is_error = true },
+        .{ .op = .wait, .caller = null, .target = 1, .text = "agent 1 finished\n\none done", .is_error = false },
+        .{ .op = .wait, .caller = null, .target = 3, .text = "agent 3 finished\n\nthree again", .is_error = false },
+        .{ .op = .wait, .caller = s0, .target = 1, .text = "agent 1 finished\n\none done", .is_error = false },
+        .{ .op = .wait, .caller = s0, .target = 3, .text = "agent 3 finished\n\nthree again", .is_error = false },
+        .{ .op = .wait, .caller = s1, .target = 3, .text = "agent 3 finished\n\nthree again", .is_error = false },
+        .{ .op = .wait, .caller = s0, .target = 0, .text = "an agent cannot wait on itself", .is_error = true },
+        .{ .op = .wait, .caller = s1, .target = 1, .text = "an agent cannot wait on itself", .is_error = true },
+        .{ .op = .wait, .caller = s1, .target = 0, .text = notBelow(0, 1), .is_error = true },
+        .{ .op = .wait, .caller = s1, .target = 2, .text = notBelow(2, 1), .is_error = true },
+        .{ .op = .wait, .caller = s3, .target = 1, .text = notBelow(1, 3), .is_error = true },
+        .{ .op = .wait, .caller = s3, .target = 0, .text = notBelow(0, 3), .is_error = true },
         .{ .op = .wait, .caller = null, .target = 9, .text = "there is no agent 9", .is_error = true },
         .{ .op = .interrupt, .caller = null, .target = 2, .text = "agent 2 has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = "s", .target = 3, .text = "agent 3 has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = "s/1", .target = 1, .text = "agent 1 has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = "s/1", .target = 3, .text = "agent 3 has no run", .is_error = false },
-        .{ .op = .interrupt, .caller = "s/1", .target = 0, .text = notBelow(0, 1), .is_error = true },
-        .{ .op = .interrupt, .caller = "s/1", .target = 2, .text = notBelow(2, 1), .is_error = true },
-        .{ .op = .stop, .caller = "s/1", .target = 3, .text = "stopped agent 3", .is_error = false },
-        .{ .op = .stop, .caller = "s/1", .target = 1, .text = "stopped agent 1", .is_error = false },
-        .{ .op = .stop, .caller = "s/1", .target = 2, .text = notBelow(2, 1), .is_error = true },
-        .{ .op = .stop, .caller = "s/3", .target = 1, .text = notBelow(1, 3), .is_error = true },
+        .{ .op = .interrupt, .caller = s0, .target = 0, .text = "agent 0 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = s0, .target = 1, .text = "agent 1 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = s0, .target = 3, .text = "agent 3 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = s1, .target = 1, .text = "agent 1 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = s1, .target = 3, .text = "agent 3 has no run", .is_error = false },
+        .{ .op = .interrupt, .caller = s1, .target = 0, .text = notBelow(0, 1), .is_error = true },
+        .{ .op = .interrupt, .caller = s1, .target = 2, .text = notBelow(2, 1), .is_error = true },
+        .{ .op = .stop, .caller = s0, .target = 0, .text = "stopped agent 0", .is_error = false },
+        .{ .op = .stop, .caller = s0, .target = 1, .text = "stopped agent 1", .is_error = false },
+        .{ .op = .stop, .caller = s0, .target = 3, .text = "stopped agent 3", .is_error = false },
+        .{ .op = .stop, .caller = s1, .target = 3, .text = "stopped agent 3", .is_error = false },
+        .{ .op = .stop, .caller = s1, .target = 1, .text = "stopped agent 1", .is_error = false },
+        .{ .op = .stop, .caller = s1, .target = 0, .text = notBelow(0, 1), .is_error = true },
+        .{ .op = .stop, .caller = s1, .target = 2, .text = notBelow(2, 1), .is_error = true },
+        .{ .op = .stop, .caller = s3, .target = 1, .text = notBelow(1, 3), .is_error = true },
         .{ .op = .stop, .caller = null, .target = 0, .text = "stopped agent 0", .is_error = false },
+        .{ .op = .stop, .caller = null, .target = 1, .text = "stopped agent 1", .is_error = false },
+        .{ .op = .stop, .caller = null, .target = 3, .text = "stopped agent 3", .is_error = false },
         .{
             .op = .send,
-            .caller = "s/1",
+            .caller = s0,
+            .target = 0,
+            .text = "not sent to agent 0: agent 0 is this agent",
+            .is_error = true,
+        },
+        .{
+            .op = .send,
+            .caller = s1,
+            .target = 1,
+            .text = "not sent to agent 1: agent 1 is this agent",
+            .is_error = true,
+        },
+        .{
+            .op = .send,
+            .caller = s1,
             .target = 2,
             .text = "not sent to agent 2: " ++ comptime notBelow(2, 1),
             .is_error = true,
         },
         .{
             .op = .send,
-            .caller = "s/1",
+            .caller = s1,
             .target = 0,
             .text = "not sent to agent 0: " ++ comptime notBelow(0, 1),
             .is_error = true,
@@ -11930,7 +11998,7 @@ fn operationPermissions(unload: Core.Unload) !void {
             .wait => harness.core.waitFrom(arena, row.caller, row.target, &abort),
             .interrupt => harness.core.interruptFrom(arena, row.caller, row.target),
             .stop => harness.core.stopFrom(arena, row.caller, row.target),
-            .send => harness.core.sendFrom(arena, row.caller.?, &.{row.target}, "hi", true),
+            .send => harness.core.sendFrom(arena, row.caller, &.{row.target}, "hi", true),
         };
         testing.expectEqualStrings(row.text, result.text) catch |err| {
             std.debug.print("{t} from {?s} on agent {d}\n", .{ row.op, row.caller, row.target });
@@ -12038,7 +12106,9 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
     try harness.script.waitForStep(4);
 
     const results = harness.script.answered(4).?.messages;
-    const interrupted = results[results.len - 1].tool_result;
+    const interrupted = for (results) |msg| {
+        if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, "i")) break msg.tool_result;
+    } else return error.MissingToolResult;
     try testing.expectEqualStrings("interrupted agent 1. These prompts were in its queue:\n\ntyped", interrupted.text);
     try testing.expect(!try failedCall(&harness.log, "i"));
     try harness.log.waitForState("s/1", .quiescent);
@@ -12065,7 +12135,8 @@ fn stopRequest(unload: Core.Unload) !void {
     options.cwd = dir.root;
     options.environ = testing.environ;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
     const bash_call = try std.json.Stringify.valueAlloc(
         arena,
         .{ .command = "read < gate", .cwd = dir.root, .background = true },
@@ -12092,13 +12163,13 @@ fn stopRequest(unload: Core.Unload) !void {
 
     try harness.submit("go");
     try harness.script.waitForStep(3);
-    try harness.log.waitForState("s", .idle);
+    try harness.log.waitForState(UnloadDir.sid, .idle);
     try testing.expectEqual(2, jobs.running());
 
-    const stop: Request.Method = .{ .stop_agent = try testing.allocator.dupe(u8, "s") };
+    const stop: Request.Method = .{ .stop_agent = try testing.allocator.dupe(u8, UnloadDir.sid) };
     try testing.expectEqual(.ok, try harness.roundTrip(stop));
-    try harness.log.waitForState("s/1", .quiescent);
-    try harness.log.waitForState("s", .quiescent);
+    try harness.log.waitForState(UnloadDir.sid ++ "/1", .quiescent);
+    try harness.log.waitForState(UnloadDir.sid, .quiescent);
     try testing.expectEqual(0, jobs.running());
     try testing.expectEqual(4, harness.script.count());
 }
@@ -12166,8 +12237,10 @@ fn grandchildMessage(unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
 
+    var gate: std.Io.Event = .unset;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         // 0: root messages grandchild 2 directly
@@ -12178,25 +12251,31 @@ fn grandchildMessage(unload: Core.Unload) !void {
         },
         // 1: root ends turn waiting on its job for grandchild 2
         .{ .text = &.{"waiting"}, .prompt = "go" },
-        // 2: grandchild 2 answers
-        .{ .text = &.{"grandchild answer"}, .prompt = "direct to g" },
+        // 2: grandchild 2 answers after root finishes step 1
+        .{ .text = &.{"grandchild answer"}, .gate = &gate, .prompt = "direct to g" },
         // 3: root wakes with grandchild 2's reply
         .{ .text = &.{"got grandchild"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
+    defer gate.set(testing.io);
     harness.log.skip = helpers.isActionState;
     kinds.spawner = harness.core.spawner();
 
-    try testing.expectEqual(Core.SpawnResult{ .ok = 1 }, harness.core.spawnFrom(arena, "s", "child", null, null));
+    try testing.expectEqual(
+        Core.SpawnResult{ .ok = 1 },
+        harness.core.spawnFrom(arena, UnloadDir.sid, "child", null, null),
+    );
     try testing.expectEqual(
         Core.SpawnResult{ .ok = 2 },
-        harness.core.spawnFrom(arena, "s/1", "grandchild", null, null),
+        harness.core.spawnFrom(arena, UnloadDir.sid ++ "/1", "grandchild", null, null),
     );
 
     try harness.submit("go");
-    try harness.log.waitForRunEnds(2);
-    try harness.log.waitForState("s", .quiescent);
-    try harness.log.waitForState("s/2", .quiescent);
+    try harness.script.waitForStep(1);
+    gate.set(testing.io);
+    try harness.script.waitForCount(4);
+    try harness.log.waitForState(UnloadDir.sid, .quiescent);
+    try harness.log.waitForState(UnloadDir.sid ++ "/2", .quiescent);
 
     const msg_res = harness.script.answered(1).?.messages;
     try testing.expectEqualStrings("job 1 tracks agent 2", msg_res[msg_res.len - 1].tool_result.text);
@@ -12222,7 +12301,8 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gate: std.Io.Event = .unset;
@@ -12263,13 +12343,17 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
     harness.log.skip = helpers.isActionState;
     kinds.spawner = harness.core.spawner();
 
+    const s0 = UnloadDir.sid;
+    const s1 = UnloadDir.sid ++ "/1";
+    const s2 = UnloadDir.sid ++ "/2";
+    const s3 = UnloadDir.sid ++ "/3";
     try harness.submit("go");
     try harness.script.waitForStep(2);
     gate.set(testing.io);
     for ([_]usize{ 5, 6, 7 }) |step| try harness.script.waitForStep(step);
-    try harness.log.waitForState("s", .idle);
+    try harness.log.waitForState(s0, .idle);
     try harness.send(.{ .submit = .{
-        .agent = try testing.allocator.dupe(u8, "s/2"),
+        .agent = try testing.allocator.dupe(u8, s2),
         .text = try testing.allocator.dupe(u8, "more"),
     } });
     try harness.script.waitForStep(8);
@@ -12278,16 +12362,16 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
         const interrupted = harness.core.interruptFrom(arena, null, 1);
         try testing.expectEqualStrings("interrupted agent 1", interrupted.text);
         try testing.expect(!interrupted.is_error);
-        try harness.log.waitForState("s/1", .idle);
-        try testing.expectEqual(.running, harness.log.lastState("s/3"));
+        try harness.log.waitForState(s1, .idle);
+        try testing.expectEqual(.running, harness.log.lastState(s3));
     }
     const stopped = harness.core.stopFrom(arena, null, 0);
     try testing.expectEqualStrings("stopped agent 0", stopped.text);
-    for ([_][]const u8{ "s/3", "s/1", "s" }) |id| try harness.log.waitForState(id, .quiescent);
-    try testing.expectEqual(.running, harness.log.lastState("s/2"));
+    for ([_][]const u8{ s3, s1, s0 }) |id| try harness.log.waitForState(id, .quiescent);
+    try testing.expectEqual(.running, harness.log.lastState(s2));
 
     _ = harness.core.stopFrom(arena, null, 2);
-    try harness.log.waitForState("s/2", .quiescent);
+    try harness.log.waitForState(s2, .quiescent);
     try testing.expectEqual(9, harness.script.count());
 }
 
@@ -12307,7 +12391,8 @@ fn interruptReturns(unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    options.unload_quiescent = unload;
+    var store = try UnloadDir.init(&options, unload);
+    defer store.deinit();
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -12330,9 +12415,9 @@ fn interruptReturns(unload: Core.Unload) !void {
 
     try harness.submit("go");
     try harness.script.waitForStep(2);
-    try harness.log.waitForState("s", .idle);
+    try harness.log.waitForState(UnloadDir.sid, .idle);
     const typed: Request.Method = .{ .submit = .{
-        .agent = try testing.allocator.dupe(u8, "s/1"),
+        .agent = try testing.allocator.dupe(u8, UnloadDir.sid ++ "/1"),
         .text = try testing.allocator.dupe(u8, "typed"),
     } };
     try testing.expectEqual(.ok, try harness.roundTrip(typed));
@@ -12344,7 +12429,7 @@ fn interruptReturns(unload: Core.Unload) !void {
     const ended = harness.core.waitFrom(arena, null, 1, &given_up);
     try testing.expectEqualStrings("the wait ended before agent 1 was quiescent", ended.text);
     try testing.expect(ended.is_error);
-    try testing.expectEqual(.running, harness.log.lastState("s/1"));
+    try testing.expectEqual(.running, harness.log.lastState(UnloadDir.sid ++ "/1"));
 
     var wait_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer wait_arena.deinit();
@@ -12361,6 +12446,111 @@ fn interruptReturns(unload: Core.Unload) !void {
     try harness.script.waitForCount(4);
     try harness.waitIdle();
     try testing.expectEqual(4, harness.script.count());
+}
+
+test "a prompt queued on a child agent at run end keeps its owner job active until the next run finishes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    var store = try UnloadDir.init(&options, .immediately);
+    defer store.deinit();
+
+    var child_hold: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent__start", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"part one"}, .gate = &child_hold, .prompt = "first" },
+        .{ .text = &.{"part two"}, .prompt = "first" },
+        .{ .text = &.{"owner done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer child_hold.set(testing.io);
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForStep(2);
+    try harness.log.waitForState(UnloadDir.sid, .idle);
+
+    // Queue a prompt on child 1 before step 2 finishes; it must run step 3 without completing job 1 between runs.
+    const follow: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, UnloadDir.sid ++ "/1"),
+        .text = try testing.allocator.dupe(u8, "follow up"),
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(follow));
+    child_hold.set(testing.io);
+    try harness.script.waitForCount(5);
+    try harness.log.waitForState(UnloadDir.sid, .quiescent);
+
+    const woken = harness.script.answered(4).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent__start", .text = "agent 1 finished\n\npart two" } },
+        woken[woken.len - 1],
+    );
+    var ends: usize = 0;
+    for (harness.log.events.items) |event| {
+        if (event == .job_end and std.mem.eql(u8, event.job_end.id, UnloadDir.sid ++ "/1")) ends += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), ends);
+}
+
+test "interrupting a running agent leaves its running bash job alive" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    const bash_call = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("b", "bash", bash_call)}, .finish = .tool_calls, .prompt = "go" },
+        .{ .text = &.{"still running"}, .wait_for_abort = true, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForStep(1);
+    try testing.expectEqual(@as(usize, 1), jobs.running());
+
+    const interrupted = harness.core.interruptFrom(arena, null, 0);
+    try testing.expect(!interrupted.is_error);
+    try testing.expectEqualStrings("interrupted agent 0", interrupted.text);
+    try harness.log.waitForState("s", .idle);
+    try testing.expectEqual(@as(usize, 1), jobs.running());
+
+    const stopped = harness.core.stopFrom(arena, null, 0);
+    try testing.expect(!stopped.is_error);
+    try harness.log.waitForState("s", .quiescent);
+    try testing.expectEqual(@as(usize, 0), jobs.running());
 }
 
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
@@ -13489,6 +13679,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
     options.session_id = sid;
     options.session_dir = sessions_dir;
     {
+        var gates: [2]std.Io.Event = @splat(.unset);
         var harness: Harness = undefined;
         try harness.initOptions(&.{
             .{
@@ -13503,13 +13694,18 @@ test "after a restart, the child agents of the session's files are in the tree, 
                 .prompt = "look",
             },
             .{ .text = &.{"a waits"}, .prompt = "look" },
-            .{ .text = &.{"deep"}, .prompt = "dig" },
-            .{ .text = &.{"a done"}, .prompt = "look" },
+            .{ .text = &.{"deep"}, .gate = &gates[0], .prompt = "dig" },
+            .{ .text = &.{"a done"}, .gate = &gates[1], .prompt = "look" },
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
+        defer for (&gates) |*gate| gate.set(testing.io);
         kinds.spawner = harness.core.spawner();
         try harness.submit("go");
+        try harness.script.waitForStep(3);
+        gates[0].set(testing.io);
+        try harness.script.waitForStep(1);
+        gates[1].set(testing.io);
         try harness.script.waitForCount(7);
         try harness.waitIdle();
     }

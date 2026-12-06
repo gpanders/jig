@@ -20,7 +20,7 @@ The sidebar groups sessions by project (resolving jj workspaces and git worktree
 
 The page shows one pane at first. A pane shows one agent: its transcript, its queue, its background jobs, its usage and its own prompt box. Prompts, actions, Stop, the model and the thinking level in a pane go to that pane's agent. Any pane can show any agent of any session, and several panes can show the same agent. A click in a pane focuses it. The header's title and the sidebar follow the focused pane.
 
-- While a tab has more than one pane, each pane has a header with the agent's name, title, state (`waiting`, `running`, `ended`, `failed`, `idle with jobs running` or `idle`) and run time, and buttons to split it right or down, zoom it and close it.
+- While a tab has more than one pane, each pane has a header with the agent's name, title, state (`waiting`, `running`, `failed`, `idle with jobs running`, or `idle`) and run time, and buttons to split it right or down, zoom it and close it.
 - A split gives each pane an equal share. Splits in the other direction nest.
 - Zoom shows the focused pane over the whole tab, until you zoom again or split.
 - Closing a tab's last pane closes the tab. The last pane of the last tab does not close.

@@ -497,3 +497,37 @@ test "agent__message render names the recipients and shows the text as markdown"
     const one = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, "{\"to\":2,\"text\":\"hi\"}")).?;
     try testing.expectEqualStrings("to 2", one.summary[0].text);
 }
+
+test "agent__interrupt validates agent number, calls spawner.interrupt, and renders target" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Tracker = struct {
+        const Self = @This();
+        target: ?u32 = null,
+        fn interrupt(raw: *anyopaque, _: tools.Context, _: Allocator, agent: u32) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.target = agent;
+            return .{ .text = "interrupted agent 2" };
+        }
+    };
+    var tracker: Tracker = .{};
+    var set: Agents = .{ .spawner = .{ .ctx = &tracker, .run = Started.run, .interrupt = Tracker.interrupt } };
+    const tool = set.interruptTool();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+
+    const ok = tool.execute(&tool, ctx, arena, "{\"agent\":2}");
+    try testing.expect(!ok.is_error);
+    try testing.expectEqual(@as(?u32, 2), tracker.target);
+    try testing.expectEqualStrings("interrupted agent 2", ok.text);
+
+    for ([_][]const u8{ "{}", "{\"agent\":\"x\"}", "{\"agent\":-1}" }) |bad| {
+        const res = tool.execute(&tool, ctx, arena, bad);
+        try testing.expect(res.is_error);
+        try testing.expect(std.mem.startsWith(u8, res.text, "invalid arguments for agent__interrupt"));
+    }
+
+    try testing.expect(std.mem.find(u8, tool.parameters_json, "\"required\":[\"agent\"]") != null);
+}

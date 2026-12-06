@@ -487,3 +487,21 @@ test "httpError marks transient transport errors retryable and permanent errors 
         try std.testing.expect(!diagnostics.retryable);
     }
 }
+
+test "Prompt.parts frames agent messages with their sender number and leaves user prompts bare" {
+    const plain: Prompt = .{ .text = "hello" };
+    const plain_parts = plain.parts();
+    try std.testing.expectEqualStrings("", plain_parts[0]);
+    try std.testing.expectEqualStrings("hello", plain_parts[3]);
+    try std.testing.expectEqualStrings("", plain_parts[4]);
+
+    const from_child: Prompt = .{ .text = "hi", .from = "s/2" };
+    const child_text = try std.mem.concat(std.testing.allocator, u8, &from_child.parts());
+    defer std.testing.allocator.free(child_text);
+    try std.testing.expectEqualStrings("<message from=\"2\">hi</message>", child_text);
+
+    const from_root: Prompt = .{ .text = "check", .from = "s" };
+    const root_text = try std.mem.concat(std.testing.allocator, u8, &from_root.parts());
+    defer std.testing.allocator.free(root_text);
+    try std.testing.expectEqualStrings("<message from=\"0\">check</message>", root_text);
+}

@@ -127,7 +127,6 @@ While more than one pane is open, a bar row sits above each pane. The left side 
 
 - `waiting`: a dialog waits for you.
 - `running`: the agent has a run.
-- `ended`: the agent ended.
 - `failed`: the last run failed.
 - `idle with jobs running`: the agent has no run, but a job that it started still runs, or input waits for it.
 - `idle`: the agent has nothing left to do. The bar shows this state in a muted color.

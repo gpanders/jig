@@ -13994,10 +13994,9 @@ test "Lua tool composing ctx.spawn, ctx.send, and ctx.wait matches agent__start 
                         .finish = .tool_calls,
                         .prompt = "go",
                     },
-                    .{ .calls = &.{tc("c2", "job__wait", "{\"id\":1}")}, .finish = .tool_calls, .prompt = "go" },
+                    .{ .text = &.{"waiting"}, .prompt = "go" },
                     .{ .text = &.{"child answer"}, .prompt = "do it" },
                     .{ .text = &.{"done"}, .prompt = "go" },
-                    .{ .text = &.{"noted"}, .prompt = "child answer" },
                 },
             };
 
@@ -14054,9 +14053,16 @@ test "Lua tool composing ctx.spawn, ctx.send, and ctx.wait matches agent__start 
             // Child run_start hook ran while parent ctx.wait yielded on LuaActor.
             try t.loadClean("assert(child_hooks == 1)");
             const msgs = script.answered(final_step).?.messages;
-            const want_call = if (mode == .agent_start) "c2" else "c1";
+            if (mode == .agent_start) {
+                for (msgs) |msg| {
+                    if (msg == .event and std.mem.eql(u8, msg.event.source, "agent__start")) {
+                        return try arena.dupe(u8, msg.event.text);
+                    }
+                }
+                return error.MissingJobEvent;
+            }
             for (msgs) |msg| {
-                if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, want_call)) {
+                if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, "c1")) {
                     return try arena.dupe(u8, msg.tool_result.text);
                 }
             }
@@ -14073,7 +14079,7 @@ test "Lua tool composing ctx.spawn, ctx.send, and ctx.wait matches agent__start 
     const via_agent = try Runner.run(.agent_start, arena);
     try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_prompt);
     try testing.expectEqualStrings(via_prompt, via_split);
-    try testing.expect(std.mem.find(u8, via_agent, "child answer") != null);
+    try testing.expectEqualStrings(via_prompt, via_agent);
 }
 
 test "Lua ctx permissions table, self-wait refusal, hook ownership job, action stop, and depth limit" {

@@ -327,9 +327,19 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 ### Child agents
 
-The model starts a child agent with the `agent__start` tool. The call returns at once. The child agent runs in the background with an empty conversation. The task comes to the child agent as a message from its starter. The starter gets a job that tracks the child agent. When the child agent becomes quiescent, the job ends with its last reply and wakes the starter. A child agent stays in the tree after its work ends. A later message or prompt runs it again with its history. Several child agents can run at once. `esc` interrupts the focused TUI pane's agent. A child agent's calls and replies appear in its own transcript, not its parent's. The TUI's "Switch agent" command (`ctrl+s>a`) switches the focused pane to another agent so `esc` can interrupt it. Interrupting ends only that agent's run. Its jobs and the child agents it started keep running. Stopping the job that tracks a child agent stops that agent and its jobs. A restart waits for the next safe point while a child agent runs. Switching sessions in the TUI leaves the current core running. An agent can start child agents when its tools include `agent__start` and it is below the depth limit. The `agent__interrupt` tool ends the run of the calling agent or an agent below it, and returns the prompts in its queue.
+The model starts a child agent with the `agent__start` tool. The call returns at once. The child agent runs in the background with an empty conversation. The task comes to the child agent as a message from its starter. The starter gets a job that tracks the child agent. When the child agent becomes quiescent, the job ends with its last reply and wakes the starter. A child agent stays in the tree after its work ends. A later message or prompt runs it again with its history. Several child agents can run at once. `esc` interrupts the focused TUI pane's agent. A child agent's calls and replies appear in its own transcript, not its parent's. The TUI's "Switch agent" command (`ctrl+s>a`) switches the focused pane to another agent so `esc` can interrupt it. Interrupting ends only that agent's run. Its jobs and the child agents it started keep running. Stopping the job that tracks a child agent stops that agent and its jobs. A restart waits for the next safe point while a child agent runs. Switching sessions in the TUI leaves the current core running. An agent can start child agents when its tools include `agent__start` and it is below the depth limit. The `agent__interrupt` tool ends the run of the calling agent or an agent below it. It returns the prompts that were in that agent's queue.
 
-Agents send each other messages with the `agent__message` tool. `to` is an agent number or a list of numbers. The root is 0. The recipient gets the message as a prompt from the sender. A message to a running agent waits for its next request. With `interrupt = true`, the message ends the recipient's current turn, so that the recipient reads it at once. An agent may interrupt only agents below it. A message to a quiescent agent runs it again with its history. A message to an agent below the sender makes the sender the owner of that work. The sender gets a job that ends when the recipient becomes quiescent. The job's result is the recipient's last reply. A message to any other agent makes no job. The result has one line for each recipient.
+Agents send each other messages with the `agent__message` tool. `to` is an agent number or a list of numbers. The root is 0. The recipient gets the message as a prompt from the sender. A message to a running agent waits for its next request. With `interrupt = true`, the message ends the recipient's current turn so the recipient reads it at once. An agent may interrupt only agents below it. A message to a quiescent agent runs it again with its history. A message to an agent below the sender makes the sender the owner of that work. The sender gets a job that ends when the recipient becomes quiescent. The job's result is the recipient's last reply. A message to any other agent makes no job. The result has one line for each recipient.
+
+Every agent primitive is exposed across the model tools, Lua `ctx`, and attached UIs:
+
+| Primitive | Model tool | Lua `ctx` | User / UI |
+| --- | --- | --- | --- |
+| Spawn a child agent | `agent__start` (spawns, then sends the task) | `ctx.spawn(options)` | — |
+| Send a prompt or message | `agent__message` | `ctx.send(options)` | Type a prompt in the agent's pane |
+| Wait until quiescent | `job__wait` on the tracking job | `ctx.wait(agent)` | View the agent's pane |
+| Interrupt a run | `agent__interrupt` or `agent__message` with `interrupt = true` | `ctx.interrupt(options?)` | `interrupt` (`esc`, `ctrl+c`) or `send_now` (`alt+enter`) |
+| Stop an agent and its jobs | `job__stop` on the tracking job | `ctx.stop(options?)` | `stop` action in the command palette |
 
 Define a child agent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
@@ -359,7 +369,7 @@ The `agent__start` tool puts a short text before each task. The text tells the c
 `jig.agents` sets agents by name in `init.lua`. `jig.agents.default` starts as an empty table, so Lua can set fields on it directly or assign a new table. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 
 ```lua
-jig.agents.default = { tools = { "read", "bash", "agent" } }
+jig.agents.default = { tools = { "read", "bash", "agent__start", "agent__message", "agent__interrupt" } }
 jig.agents.reviewer = {
   description = "Review a change for bugs.",
   tools = { "read", "bash" },
