@@ -93,15 +93,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const starts = try arena.alloc(usize, edits.len);
     for (edits, starts, 1..) |edit, *start, number| {
         const old = edit.old.value;
-        start.* = std.mem.find(u8, data, old) orelse
-            return fail(ctx, arena, "edit {d}: old was not found in the file", .{number});
+        start.* = std.mem.find(u8, data, old) orelse {
+            const msg = try formatNotFoundError(arena, number, data, old);
+            return fail(ctx, arena, "{s}", .{msg});
+        };
         if (std.mem.findPos(u8, data, start.* + 1, old) != null) {
-            return fail(
-                ctx,
-                arena,
-                "edit {d}: old occurs more than once in the file; include more of the surrounding text",
-                .{number},
-            );
+            const msg = try formatDuplicateError(arena, number, data, old, start.*);
+            return fail(ctx, arena, "{s}", .{msg});
         }
     }
 
@@ -297,6 +295,114 @@ fn fail(
     return error.InvalidEdit;
 }
 
+const max_reported_lines = 8;
+
+fn formatDuplicateError(
+    arena: std.mem.Allocator,
+    number: usize,
+    data: []const u8,
+    old: []const u8,
+    first_pos: usize,
+) std.mem.Allocator.Error![]const u8 {
+    var count: usize = 0;
+    var lines: [max_reported_lines]usize = undefined;
+    var line_count: usize = 0;
+    var cur_line: usize = 1;
+    var prev_pos: usize = 0;
+    var pos: ?usize = first_pos;
+    while (pos) |at| {
+        count += 1;
+        cur_line += std.mem.countScalar(u8, data[prev_pos..at], '\n');
+        prev_pos = at;
+        if (line_count < max_reported_lines and (line_count == 0 or lines[line_count - 1] != cur_line)) {
+            lines[line_count] = cur_line;
+            line_count += 1;
+        }
+        pos = if (at + 1 < data.len) std.mem.findPos(u8, data, at + 1, old) else null;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "edit {d}: old occurs {d} times in the file (", .{ number, count });
+    try out.appendSlice(arena, if (line_count == 1) "line " else "lines ");
+    for (lines[0..line_count], 0..) |ln, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.print(arena, "{d}", .{ln});
+    }
+    if (count > line_count and line_count == max_reported_lines) {
+        try out.appendSlice(arena, ", ...");
+    }
+    try out.appendSlice(arena, "); include more of the surrounding text");
+    return out.items;
+}
+
+fn trimLine(line: []const u8) []const u8 {
+    return std.mem.trim(u8, line, " \t\r");
+}
+
+fn formatNotFoundError(
+    arena: std.mem.Allocator,
+    number: usize,
+    data: []const u8,
+    old: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    var old_lines: std.ArrayList([]const u8) = .empty;
+    var old_iter = std.mem.splitScalar(u8, old, '\n');
+    var has_nonempty = false;
+    while (old_iter.next()) |line| {
+        const trimmed = trimLine(line);
+        if (trimmed.len > 0) has_nonempty = true;
+        try old_lines.append(arena, trimmed);
+    }
+    if (old_lines.items.len > 0 and old_lines.items[old_lines.items.len - 1].len == 0 and
+        std.mem.endsWith(u8, old, "\n"))
+    {
+        _ = old_lines.pop();
+    }
+
+    if (has_nonempty and old_lines.items.len > 0) {
+        var file_lines: std.ArrayList([]const u8) = .empty;
+        var file_iter = std.mem.splitScalar(u8, data, '\n');
+        while (file_iter.next()) |line| try file_lines.append(arena, line);
+
+        if (file_lines.items.len >= old_lines.items.len) {
+            const limit = file_lines.items.len - old_lines.items.len + 1;
+            for (0..limit) |start_idx| {
+                var matched = true;
+                for (old_lines.items, 0..) |want, offset| {
+                    if (!std.mem.eql(u8, trimLine(file_lines.items[start_idx + offset]), want)) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (matched) {
+                    return arena.print(
+                        "edit {d}: old was not found in the file (matches at line {d} when ignoring " ++
+                            "leading/trailing whitespace)",
+                        .{ number, start_idx + 1 },
+                    );
+                }
+            }
+        }
+
+        const anchor: ?[]const u8 = for (old_lines.items) |trimmed| {
+            if (trimmed.len >= 6) break trimmed;
+        } else null;
+        if (anchor) |needle| {
+            for (file_lines.items, 1..) |raw_line, line_no| {
+                const trimmed = trimLine(raw_line);
+                if (std.mem.find(u8, trimmed, needle) != null) {
+                    const snippet = trimmed[0..@min(trimmed.len, 100)];
+                    return arena.print(
+                        "edit {d}: old was not found in the file (line {d} has similar text: {s})",
+                        .{ number, line_no, snippet },
+                    );
+                }
+            }
+        }
+    }
+    return arena.print("edit {d}: old was not found in the file", .{number});
+}
+
 const testing = std.testing;
 
 test "edit replaces text that occurs once" {
@@ -481,7 +587,7 @@ test "edit rejects old text that is missing or occurs more than once and writes 
 
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "c", "edit 2: old was not found in the file" },
-        .{ "aa", "edit 2: old occurs more than once in the file; include more of the surrounding text" },
+        .{ "aa", "edit 2: old occurs 2 times in the file (line 1); include more of the surrounding text" },
     };
     for (cases) |case| {
         const edits = &.{ .{ .old = "b", .new = "x" }, .{ .old = case[0], .new = "x" } };
@@ -490,6 +596,42 @@ test "edit rejects old text that is missing or occurs more than once and writes 
         try testing.expectEqualStrings(case[1], result.text);
     }
     try testing.expectEqualStrings("aaa b", try dir.read("f.txt"));
+}
+
+test "edit diagnostics report duplicate line numbers, whitespace hints, and similar-line hints" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write(
+        "f.txt",
+        "alpha\n    const count = 1;\n    return count;\nalpha\n    const total = 2;\nalpha\n",
+    );
+
+    const dup = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "alpha", .new = "beta" }} });
+    try testing.expect(dup.is_error);
+    try testing.expectEqualStrings(
+        "edit 1: old occurs 3 times in the file (lines 1, 4, 6); include more of the surrounding text",
+        dup.text,
+    );
+
+    const ws = dir.call("edit", .{
+        .path = path,
+        .edits = &.{.{ .old = "  const count = 1;\n  return count;", .new = "x" }},
+    });
+    try testing.expect(ws.is_error);
+    try testing.expectEqualStrings(
+        "edit 1: old was not found in the file (matches at line 2 when ignoring leading/trailing whitespace)",
+        ws.text,
+    );
+
+    const drift = dir.call("edit", .{
+        .path = path,
+        .edits = &.{.{ .old = "    const count = 1;\n    return wrong;", .new = "x" }},
+    });
+    try testing.expect(drift.is_error);
+    try testing.expectEqualStrings(
+        "edit 1: old was not found in the file (line 2 has similar text: const count = 1;)",
+        drift.text,
+    );
 }
 
 test "edit rejects overlapping edits" {
