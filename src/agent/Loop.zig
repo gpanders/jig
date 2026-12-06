@@ -2481,18 +2481,8 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             defer self.core.gpa.free(id);
             const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
             agent.return_to = reply.to.serial;
-            if (!self.interrupt(agent)) {
-                agent.return_to = null;
-                return self.fail(reply, .not_running);
-            }
+            if (!self.interrupt(agent)) agent.return_to = null;
             self.answer(reply, .interrupt);
-        },
-        .stop_agent => |id| {
-            defer self.core.gpa.free(id);
-            const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
-            agent.return_to = reply.to.serial;
-            self.stopAgent(agent);
-            self.answer(reply, .stop_agent);
         },
         .set_model => |selected| {
             defer self.core.gpa.free(selected.agent);

@@ -966,7 +966,7 @@ test "after a restart that the core refuses, the core's end reads on" {
     }
     try testing.expectEqual(.restart_failed, responses.items[1].outcome.err.code);
     try testing.expectEqual(2, responses.items[2].id);
-    try testing.expectEqual(.not_running, responses.items[2].outcome.err.code);
+    try testing.expectEqual(.interrupt, responses.items[2].outcome.result);
 }
 
 test "after a restart, the core's end reads nothing more until it reads on" {

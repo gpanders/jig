@@ -618,7 +618,6 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 2, .method = .{ .submit = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
         .{ .id = 3, .method = .{ .submit = .{ .agent = "", .text = "", .interrupt = true } } },
         .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
-        .{ .id = 24, .method = .{ .stop_agent = "s/1" } },
         .{ .id = 5, .method = .{ .set_model = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
         .{ .id = 5, .method = .{ .unsubscribe = "" } },

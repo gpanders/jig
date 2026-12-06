@@ -1532,7 +1532,6 @@ pub const Tui = struct {
                     },
                     // The action, the dialog, the run or the agent ended before the request reached the core.
                     .unknown_action,
-                    .not_running,
                     .unknown_model,
                     .unknown_job,
                     .unsupported,
@@ -1577,7 +1576,6 @@ pub const Tui = struct {
                 .unsubscribe,
                 .replay,
                 .interrupt,
-                .stop_agent,
                 .set_model,
                 .set_thinking,
                 .set_title,

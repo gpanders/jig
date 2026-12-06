@@ -3361,7 +3361,6 @@ const Answered = enum {
     busy,
     restart_failed,
     unknown_action,
-    not_running,
     unsupported,
     unreadable,
     invalid,
@@ -4100,10 +4099,18 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try harness.sendFrom(gone.deliveries(), try harness.interruptRoot());
     try harness.sendFrom(gone.deliveries(), .detach);
     try gone.waitFor(.response, 3);
-    var codes: [2]protocol.Response.Error.Code = undefined;
-    for (gone.events.items[0..2], &codes) |event, *code| code.* = event.response.outcome.err.code;
-    try testing.expect(std.mem.findScalar(protocol.Response.Error.Code, &codes, .detached) != null);
-    try testing.expect(std.mem.findScalar(protocol.Response.Error.Code, &codes, .not_running) != null);
+    var detached_seen = false;
+    var interrupt_ok = false;
+    for (gone.events.items[0..2]) |event| switch (event.response.outcome) {
+        .err => |e| if (e.code == .detached) {
+            detached_seen = true;
+        },
+        .result => |r| if (r == .interrupt) {
+            interrupt_ok = true;
+        },
+    };
+    try testing.expect(detached_seen);
+    try testing.expect(interrupt_ok);
     try testing.expect(gone.events.items[2].response.outcome.result == .detach);
 
     gate.open.set(testing.io);
@@ -6627,7 +6634,7 @@ test "restart and stop are busy while a restart waits for its UI" {
     valve.open.set(testing.io);
 
     try restart.called.waitTimeout(testing.io, within);
-    try testing.expectEqual(.not_running, try harness.roundTrip(try harness.interruptRoot()));
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
@@ -6815,7 +6822,7 @@ test "a request from a client that is not attached is answered on its own sink" 
     try harness.sendFrom(other.deliveries(), try harness.interruptRoot());
     try other.waitFor(.response, 1);
 
-    try testing.expectEqual(.not_running, other.events.items[0].response.outcome.err.code);
+    try testing.expectEqual(.interrupt, other.events.items[0].response.outcome.result);
     harness.log.collect();
     try testing.expectEqual(0, harness.log.count(.response));
 }
@@ -12091,7 +12098,7 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
     try harness.log.waitForState("s/1", .quiescent);
 }
 
-test "stop_agent on an idle agent stops its bash job and the child agent whose work it owns" {
+test "stop action on an idle agent stops its bash job and the child agent whose work it owns" {
     try stopRequest(.never);
     try stopRequest(.immediately);
 }
@@ -12143,7 +12150,10 @@ fn stopRequest(unload: Core.Unload) !void {
     try harness.log.waitForState(UnloadDir.sid, .idle);
     try testing.expectEqual(2, jobs.running());
 
-    const stop: Request.Method = .{ .stop_agent = try testing.allocator.dupe(u8, UnloadDir.sid) };
+    const stop: Request.Method = .{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, UnloadDir.sid),
+        .name = try testing.allocator.dupe(u8, "stop"),
+    } };
     try testing.expectEqual(.ok, try harness.roundTrip(stop));
     try harness.log.waitForState(UnloadDir.sid ++ "/1", .quiescent);
     try harness.log.waitForState(UnloadDir.sid, .quiescent);
@@ -12151,7 +12161,7 @@ fn stopRequest(unload: Core.Unload) !void {
     try testing.expectEqual(4, harness.script.count());
 }
 
-test "stop_agent returns queued prompt text only to the sending UI" {
+test "stop action returns queued prompt text only to the sending UI" {
     var harness: Harness = undefined;
     try harness.init(&.{
         .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
@@ -12176,7 +12186,10 @@ test "stop_agent returns queued prompt text only to the sending UI" {
     try harness.log.waitFor(.queued_prompt, 1);
     try other_log.waitFor(.queued_prompt, 1);
 
-    const stop: Request.Method = .{ .stop_agent = try testing.allocator.dupe(u8, "s") };
+    const stop: Request.Method = .{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, "s"),
+        .name = try testing.allocator.dupe(u8, "stop"),
+    } };
     try testing.expectEqual(.ok, try harness.roundTrip(stop));
     try harness.log.waitFor(.prompts_returned, 1);
     try other_log.waitFor(.prompts_returned, 1);
@@ -13229,7 +13242,7 @@ test "an interrupt of an agent without a run fails and leaves its jobs running" 
     try harness.submit("go");
     try harness.log.waitForState("s", .idle);
     try testing.expectEqual(
-        Answered.not_running,
+        Answered.ok,
         try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s") }),
     );
     try testing.expectEqual(1, jobs.runningFor("s"));
