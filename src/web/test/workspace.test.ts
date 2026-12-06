@@ -33,8 +33,8 @@ test("panes on two sessions get their own connections and transcripts", () => {
   workspace.split("row", "b/1");
   assert.deepEqual(opened, ["a", "b"]);
   const [first, second] = workspace.panesOf();
-  first.connection.handle({ method: "user_message", params: { text: "in a", time: 1 }, agent: "a" });
-  second.connection.handle({ method: "user_message", params: { text: "in b", time: 1 }, agent: "b/1" });
+  first.connection.handle({ method: "user_message", params: { text: "in a", from: "", time: 1 }, agent: "a" });
+  second.connection.handle({ method: "user_message", params: { text: "in b", from: "", time: 1 }, agent: "b/1" });
   assert.deepEqual(texts(workspace, 0), ["in a"]);
   assert.deepEqual(texts(workspace, 1), ["in b"]);
 });

@@ -520,7 +520,7 @@ test "every message is one line and reads back as the same message" {
         .{ .job_remove = "s/1" },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .{ .prompt_start = .{ .text = "one", .time = -1 } },
-        .{ .queued_prompt = "queued follow-up" },
+        .{ .queued_prompt = .{ .text = "queued follow-up", .from = "s" } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
         .{ .models = &.{.{ .name = "fake/kimi", .levels = &.{ .low, .high } }} },
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
@@ -709,12 +709,12 @@ test "a message reads back with the agent it is for" {
 
     const reordered = try readDelivery(
         testing.allocator,
-        "{\"params\":\"x\",\"agent\":\"s/3\",\"method\":\"queued_prompt\"}",
+        "{\"params\":{\"text\":\"x\"},\"agent\":\"s/3\",\"method\":\"queued_prompt\"}",
         test_methods,
     );
     defer reordered.deinit(testing.allocator);
     try testing.expectEqualStrings("s/3", reordered.agent.?);
-    try testing.expectEqualStrings("x", reordered.message.queued_prompt);
+    try testing.expectEqualStrings("x", reordered.message.queued_prompt.text);
 
     const plain = try readDelivery(testing.allocator, "{\"method\":\"resync\"}", test_methods);
     defer plain.deinit(testing.allocator);

@@ -8,7 +8,8 @@ type Call = Notifications["tool_call"];
 
 export class User {
   readonly kind = "user";
-  constructor(readonly text: string, readonly time: number) {}
+  /** `from` is the id of the agent that sent the prompt, or empty for the user. */
+  constructor(readonly text: string, readonly time: number, readonly from = "") {}
 }
 
 export class Divider {
@@ -136,7 +137,7 @@ class Builder {
         this.replyTime = message.params.time;
         this.seen(this.replyTime);
         break;
-      case "user_message": this.user(message.params.text, message.params.time); break;
+      case "user_message": this.user(message.params.text, message.params.time, message.params.from); break;
       case "text_delta": this.delta("assistant", message.params); break;
       case "thinking_delta": this.delta("thinking", message.params); break;
       case "stream_discard":
@@ -177,7 +178,7 @@ class Builder {
     this.items.push(item);
   }
 
-  user(text: string, time: number) {
+  user(text: string, time: number, from = "") {
     this.open = null;
     this.release();
     this.run = null;
@@ -187,7 +188,7 @@ class Builder {
       this.items.push(new Divider(clock(time, newDay)));
     }
     this.seen(time);
-    this.items.push(new User(text, time));
+    this.items.push(new User(text, time, from));
   }
 
   delta(kind: Text["kind"], text: string) {
@@ -399,8 +400,8 @@ export class Transcript {
     this.#main.release();
   }
 
-  prompt(text: string, time: number) {
-    this.#main.user(text, time);
+  prompt(text: string, time: number, from = "") {
+    this.#main.user(text, time, from);
   }
 
   /** Opens the call `id` and scrolls it into view within `root`. */

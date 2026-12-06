@@ -984,7 +984,7 @@ fn streamPromptWithin(
     var chat = Http.init(testing.allocator, testing.io, options) catch unreachable;
     defer chat.deinit();
     const client = chat.asProvider();
-    const messages = [_]provider.Message{.{ .user = "hi" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
     return client.stream(
         .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
         recorder.sink(),
@@ -1065,7 +1065,7 @@ test "a model that sets a url is asked there" {
     defer chat.deinit();
     var model = test_model;
     model.url = server.url();
-    const messages = [_]provider.Message{.{ .user = "hi" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
     _ = try chat.asProvider().stream(
         .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
         recorder.sink(),
@@ -1115,7 +1115,7 @@ test "a model of the Anthropic shape is asked with its API version and the token
     defer client.deinit();
     var model = test_model;
     model.shape = .anthropic_messages;
-    const messages = [_]provider.Message{.{ .user = "hi" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
     try testing.expectEqual(
         provider.Finish.stop,
         try client.asProvider().stream(
@@ -1159,7 +1159,7 @@ test "a provider header replaces the header of the shape with the same name" {
     defer client.deinit();
     var model = test_model;
     model.shape = .anthropic_messages;
-    const messages = [_]provider.Message{.{ .user = "hi" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
     _ = try client.asProvider().stream(
         .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
         recorder.sink(),
@@ -1268,7 +1268,7 @@ test "credential header uses provider override, shape default or winning extra h
         defer client.deinit();
         var model = test_model;
         model.shape = case.shape;
-        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
         try testing.expectEqual(
             provider.Finish.stop,
             try client.asProvider().stream(
@@ -1308,7 +1308,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
             .credential_header = custom,
         });
         defer client.deinit();
-        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
         const Runner = struct {
             fn go(
                 p: provider.Provider,
@@ -1350,7 +1350,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
             .pending_token = &pending,
         });
         defer client.deinit();
-        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
         try testing.expectError(
             error.Provider,
             client.asProvider().stream(
@@ -1383,7 +1383,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
             .pending_token = &pending,
         });
         defer client.deinit();
-        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
         const Runner = struct {
             fn go(
                 p: provider.Provider,
@@ -1476,7 +1476,7 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
         defer client.deinit();
         var model = test_model;
         model.shape = case.shape;
-        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
         const result = client.asProvider().stream(
             .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
             recorder.sink(),
@@ -1811,7 +1811,7 @@ test "a generation request reuses the connection without resending after a lost 
     );
     defer chat.deinit();
     const client = chat.asProvider();
-    const messages = [_]provider.Message{.{ .user = "hi" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
     var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -1962,7 +1962,7 @@ test "a thread that the server cannot continue is created again, with the beta h
 
     var first: Recorder = .{ .gpa = testing.allocator };
     defer first.deinit();
-    const prompt = [_]provider.Message{.{ .user = "hello" }};
+    const prompt = [_]provider.Message{.{ .user = .{ .text = "hello" } }};
     try testing.expectEqual(
         provider.Finish.stop,
         try client.asProvider().stream(
@@ -1980,7 +1980,7 @@ test "a thread that the server cannot continue is created again, with the beta h
     const history = [_]provider.Message{
         prompt[0],
         .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } },
-        .{ .user = "next" },
+        .{ .user = .{ .text = "next" } },
     };
     try testing.expectEqual(
         provider.Finish.stop,
@@ -2085,7 +2085,7 @@ test "rejected continuation retries full history once" {
 
         var first: Recorder = .{ .gpa = testing.allocator };
         defer first.deinit();
-        const prompt = [_]provider.Message{.{ .user = "hello" }};
+        const prompt = [_]provider.Message{.{ .user = .{ .text = "hello" } }};
         try testing.expectEqual(
             provider.Finish.stop,
             try client.asProvider().stream(
@@ -2104,7 +2104,7 @@ test "rejected continuation retries full history once" {
         const history = [_]provider.Message{
             prompt[0],
             .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } },
-            .{ .user = "next" },
+            .{ .user = .{ .text = "next" } },
         };
         const result = client.asProvider().stream(
             .{ .system = "", .messages = &history, .tools = .empty, .model = &model },

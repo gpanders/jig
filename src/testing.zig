@@ -157,7 +157,7 @@ pub const Scripted = struct {
         // A test can give more steps between runs.
         if (self.taken.bit_length < self.steps.len) try self.taken.resize(arena, self.steps.len, false);
         const first: []const u8 = for (request.messages) |message| switch (message) {
-            .user => |text| break text,
+            .user => |prompt| break prompt.text,
             else => {},
         } else "";
         for (self.steps, 0..) |step, index| {
@@ -194,7 +194,7 @@ pub const Scripted = struct {
 
     fn copyMessage(arena: std.mem.Allocator, message: provider.Message) error{OutOfMemory}!provider.Message {
         return switch (message) {
-            .user => |text| .{ .user = try arena.dupe(u8, text) },
+            .user => |prompt| .{ .user = try prompt.dupe(arena) },
             .assistant => |assistant| blk: {
                 const calls = try arena.alloc(provider.ToolCall, assistant.tool_calls.len);
                 for (assistant.tool_calls, calls) |call, *copy| copy.* = try call.dupe(arena);

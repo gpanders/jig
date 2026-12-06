@@ -1,5 +1,6 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
+  import { agentNumber } from "../ids.ts";
 
   const pane = usePane();
   const feed = $derived(pane.feed);
@@ -9,8 +10,8 @@
 
 {#if feed.queued.length > 0}
   <div class="queue">
-    {#each feed.queued as text, index (index)}
-      <div class="queued">{text}</div>
+    {#each feed.queued as prompt, index (index)}
+      <div class="queued">{#if prompt.from}{`agent ${agentNumber(prompt.from)}: `}{/if}{prompt.text}</div>
     {/each}
     {#if recall || sendNow}
       <div class="actions">

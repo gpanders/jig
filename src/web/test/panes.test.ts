@@ -41,13 +41,26 @@ test("two panes on two agents get their own transcripts", () => {
   const main = open("s");
   const child = open("s/1");
   attach();
-  connection.handle({ method: "user_message", params: { text: "to main", time: 1 }, agent: "s" });
-  connection.handle({ method: "user_message", params: { text: "to child", time: 2 }, agent: "s/1" });
-  connection.handle({ method: "queued_prompt", params: "queued", agent: "s/1" });
+  connection.handle({ method: "user_message", params: { text: "to main", from: "", time: 1 }, agent: "s" });
+  connection.handle({ method: "user_message", params: { text: "to child", from: "", time: 2 }, agent: "s/1" });
+  connection.handle({ method: "queued_prompt", params: { text: "queued", from: "" }, agent: "s/1" });
   assert.deepEqual(texts(main), ["to main"]);
   assert.deepEqual(texts(child), ["to child"]);
   assert.deepEqual(main.feed.queued, []);
-  assert.deepEqual(child.feed.queued, ["queued"]);
+  assert.deepEqual(child.feed.queued, [{ text: "queued", from: "" }]);
+});
+
+test("a prompt from another agent keeps its sender in the queue and the transcript", () => {
+  const { connection, open, attach } = setup();
+  const child = open("s/1");
+  attach();
+  connection.handle({ method: "user_message", params: { text: "earlier", from: "s", time: 1 }, agent: "s/1" });
+  connection.handle({ method: "queued_prompt", params: { text: "again", from: "s" }, agent: "s/1" });
+  assert.deepEqual(child.feed.queued, [{ text: "again", from: "s" }]);
+  connection.handle({ method: "prompt_start", params: { text: "again", from: "s", time: 2 }, agent: "s/1" });
+  const senders = child.feed.transcript.items.map((item) => (item.kind === "user" ? item.from : item.kind));
+  assert.deepEqual(senders, ["s", "s"]);
+  assert.deepEqual(child.feed.queued, []);
 });
 
 test("a notice shows in the panes of the agents it lists, or in every pane", () => {
@@ -96,7 +109,7 @@ test("the root's messages reach a pane on it under either of its ids", () => {
   const { connection, open, attach } = setup();
   const main = open("s");
   attach();
-  connection.handle({ method: "user_message", params: { text: "hi", time: 1 }, agent: "s/0" });
+  connection.handle({ method: "user_message", params: { text: "hi", from: "", time: 1 }, agent: "s/0" });
   assert.deepEqual(texts(main), ["hi"]);
 });
 

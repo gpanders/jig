@@ -1155,7 +1155,7 @@ test "resuming a saved session with title and usage exits with no allocator leak
     const sid = "20261202T180000-01234567";
     var journal: Journal = undefined;
     try journal.create(testing.io, sdir, sid, tmp.path());
-    _ = try journal.user("hello", 0);
+    _ = try journal.user(.{ .text = "hello" }, 0);
     _ = try journal.assistant("fake/fake", .{ .text = "hi", .tool_calls = &.{} }, &.{}, 0);
     try journal.usage("fake/fake", .{ .input = 10, .output = 5 });
     try journal.selection("fake/fake", .medium);
@@ -1206,7 +1206,7 @@ test "serve resumes automatically when journal ends with a restart record" {
     const sid = "20261202T191000-01234567";
     var journal: Journal = undefined;
     try journal.create(testing.io, sdir, sid, tmp.path());
-    _ = try journal.user("hello", 0);
+    _ = try journal.user(.{ .text = "hello" }, 0);
     _ = try journal.assistant("fake/fake", .{
         .text = "",
         .tool_calls = &.{.{ .id = "c1", .name = "echo", .args_json = "{}" }},
@@ -1526,7 +1526,7 @@ test "a new core goes on with the session file of an earlier core" {
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
     const messages = loaded.history.items(.message);
-    try testing.expectEqualStrings("ping", messages[2].user);
+    try testing.expectEqualStrings("ping", messages[2].user.text);
     try testing.expectEqualStrings("pong", messages[3].assistant.text);
 }
 

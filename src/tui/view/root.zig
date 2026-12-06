@@ -284,7 +284,7 @@ pub const View = struct {
     /// place counts on from.
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
     /// Prompts that wait to run, one dim row each below the transcript.
-    queued: []const []const u8 = &.{},
+    queued: []const protocol.QueuedPrompt = &.{},
     /// Active retry notice shown in warning style below the transcript.
     retry_text: ?[]const u8 = null,
     /// Running-jobs strip or `jobs` mode rows shown above the editor box.
@@ -661,9 +661,14 @@ pub const View = struct {
             });
         }
         for (self.queued[self.queued.len - queued_rows ..], queued_top..) |prompt, row| {
+            const sender = if (prompt.from.len == 0)
+                ""
+            else
+                try ctx.arena.print("agent {s}: ", .{protocol.agentNumber(prompt.from)});
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
+                .{ .text = sender, .style = self.theme.queued },
                 .{
-                    .text = prompt[0 .. std.mem.findScalar(u8, prompt, '\n') orelse prompt.len],
+                    .text = prompt.text[0 .. std.mem.findScalar(u8, prompt.text, '\n') orelse prompt.text.len],
                     .style = self.theme.queued,
                 },
             });
@@ -1641,7 +1646,7 @@ fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]con
     return out;
 }
 
-test "a queued prompt shows its first line behind a mark in the gutter, in the queued style" {
+test "a queued prompt shows its first line and its sending agent behind a mark in the gutter, in the queued style" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1649,7 +1654,7 @@ test "a queued prompt shows its first line behind a mark in the gutter, in the q
     var draw_state: Draw = undefined;
     try draw_state.init(10, 40);
     defer draw_state.deinit();
-    draw_state.view.queued = &.{ "first\nmore", "second" };
+    draw_state.view.queued = &.{ .{ .text = "first\nmore" }, .{ .text = "second", .from = "s/2" } };
 
     try draw_state.redraw();
 
@@ -1658,7 +1663,8 @@ test "a queued prompt shows its first line behind a mark in the gutter, in the q
         line += 1;
     }
     try testing.expect(line + 1 < 10);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(line + 1, arena), "\u{21b3} second "));
+    const second = try draw_state.fixture.row(line + 1, arena);
+    try testing.expect(std.mem.startsWith(u8, second, "\u{21b3} agent 2: second "));
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 1).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line + 1).fg);
 }
@@ -2586,7 +2592,7 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     defer draw_state.deinit();
     draw_state.assistant("hello");
     draw_state.view.job_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
-    draw_state.view.queued = &.{"queued follow up"};
+    draw_state.view.queued = &.{.{ .text = "queued follow up" }};
 
     try draw_state.redraw();
 

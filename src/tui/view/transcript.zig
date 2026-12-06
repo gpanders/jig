@@ -168,7 +168,10 @@ fn keyOf(
 ) Memo.Key {
     var key: Memo.Key = .{ .width = width, .width_method = width_method };
     switch (item.*) {
-        .user => |prompt| key.texts[0] = prompt.text,
+        .user => |prompt| {
+            key.texts[0] = prompt.text;
+            key.texts[1] = prompt.from;
+        },
         .assistant => |reply| key.texts[0] = reply.text.items,
         .thinking => |thinking| {
             key.texts[0] = thinking.text.items;
@@ -434,6 +437,12 @@ const Item = struct {
                     self.transcript.toggleGroup(self.index);
                     return ctx.consumeAndRedraw();
                 }
+                if (self.sentByRow(mouse.row)) {
+                    try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+                    if (mouse.type != .release or mouse.button != .left) return;
+                    self.transcript.opened = self.index;
+                    return ctx.consumeAndRedraw();
+                }
                 const toggles = self.opens();
                 const on_button = toggles and mouse.row == @intFromBool(self.separator);
                 // Not setMouseShape, which asks for a frame on each motion.
@@ -456,6 +465,28 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const self: *const Item = @ptrCast(@alignCast(ptr));
         return self.draw(ctx);
+    }
+
+    /// Whether `row` of the item names the agent that sent its prompt.
+    fn sentByRow(self: *const Item, row: i16) bool {
+        const item_now = self.item();
+        return item_now.* == .user and item_now.user.from.len > 0 and row == @intFromBool(self.separator);
+    }
+
+    /// `body` below a line that names the agent that sent the prompt.
+    fn sentBy(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        from: []const u8,
+        body: vxfw.Widget,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        const label = try arena.print("From agent {s}", .{protocol.agentNumber(from)});
+        const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = self.theme.link }});
+        const line = try arena.create(vxfw.RichText);
+        line.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+        const stacked = try arena.create(Stacked);
+        stacked.* = .{ .top = line.widget(), .bottom = body };
+        return stacked.widget();
     }
 
     /// Whether a click on the item opens or closes it.
@@ -815,7 +846,7 @@ const Item = struct {
         const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
         switch (self.transcript.items.items[self.index]) {
             .user => |prompt| {
-                const body = try markdownWidget(
+                const text = try markdownWidget(
                     arena,
                     prompt.text,
                     null,
@@ -825,6 +856,7 @@ const Item = struct {
                     .keep,
                     self.sources,
                 );
+                const body = if (prompt.from.len == 0) text else try self.sentBy(arena, prompt.from, text);
                 return if (gutters.isBar(self.look.user.glyph))
                     try gutters.gutterBar(arena, self.look.user, body)
                 else
@@ -1012,6 +1044,35 @@ fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
         .cell_size = .{},
     };
 }
+
+
+/// One widget above another.
+const Stacked = struct {
+    top: vxfw.Widget,
+    bottom: vxfw.Widget,
+
+    fn widget(self: *const Stacked) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Stacked = @ptrCast(@alignCast(ptr));
+        const top = try self.top.draw(ctx);
+        const bottom = try self.bottom.draw(ctx);
+        return .{
+            .size = .{
+                .width = @max(top.size.width, bottom.size.width),
+                .height = top.size.height + bottom.size.height,
+            },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+                .{ .origin = .{ .row = 0, .col = 0 }, .surface = top },
+                .{ .origin = .{ .row = top.size.height, .col = 0 }, .surface = bottom },
+            }),
+        };
+    }
+};
 
 test "items after the first start with a blank separator row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

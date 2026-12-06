@@ -242,7 +242,7 @@ const ephemeral = .{ .type = "ephemeral" };
 
 fn hasContent(message: provider.Message, model: *const models.Entry) bool {
     return switch (message) {
-        .user => |text| text.len > 0,
+        .user => |prompt| prompt.text.len > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or blocksOf(
             assistant,
             model,
@@ -259,7 +259,7 @@ fn writeBlocks(
     cache: bool,
 ) std.Io.Writer.Error!void {
     switch (message) {
-        .user => |text| try writeText(json, &.{text}, cache),
+        .user => |prompt| try writeText(json, &prompt.parts(), cache),
         // The format has no role for an event, so it goes as marked user text.
         .event => |event| try writeText(
             json,
@@ -627,7 +627,7 @@ test "tool result images follow text for vision models or become notes otherwise
     const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const calls = [_]provider.ToolCall{.{ .id = "call_1", .name = "read", .args_json = "{}" }};
     const messages = [_]provider.Message{
-        .{ .user = "look" },
+        .{ .user = .{ .text = "look" } },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
     };
@@ -674,7 +674,7 @@ test "request body includes model, cached system prompt, turns and tools" {
         .json = "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"}]",
     };
     const messages = [_]provider.Message{
-        .{ .user = "read them" },
+        .{ .user = .{ .text = "read them" } },
         .{ .assistant = .{ .text = "", .thinking = "hm", .tool_calls = &calls, .state = state } },
         .{ .tool_result = .{ .call_id = "toolu_1", .text = "A" } },
         .{ .tool_result = .{ .call_id = "toolu_2", .text = "B" } },
@@ -737,9 +737,9 @@ test "the body leaves out an empty system prompt, empty text and a reply without
     const arena = arena_state.allocator();
 
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = "", .tool_calls = &.{} } },
-        .{ .user = "b" },
+        .{ .user = .{ .text = "b" } },
         .{ .assistant = .{ .text = "c", .tool_calls = &.{} } },
     };
     const body = try http.bodyOf(
@@ -763,7 +763,7 @@ test "the state of another shape or another model does not go back" {
 
     const thinking = "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"}]";
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{
             .assistant = .{
                 .text = "b",
@@ -771,7 +771,7 @@ test "the state of another shape or another model does not go back" {
                 .state = .{ .shape = .chat_completions, .model = "fake/claude", .json = "[{\"type\":\"reasoning\"}]" },
             },
         },
-        .{ .user = "c" },
+        .{ .user = .{ .text = "c" } },
         .{
             .assistant = .{
                 .text = "d",
@@ -907,7 +907,7 @@ test "thinking streams to sink while signed and redacted blocks persist in state
     var kept = state;
     kept.model = "fake/claude";
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = "391", .tool_calls = &.{}, .state = kept } },
     };
     const body = try http.bodyOf(
@@ -1014,7 +1014,10 @@ test "tool input that is not a JSON object goes as an empty object" {
         .{ .id = "c", .name = "read", .args_json = "" },
         .{ .id = "d", .name = "read", .args_json = "{\"path\":\"x\"} " },
     };
-    const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "", .tool_calls = &calls } } };
+    const messages = [_]provider.Message{
+        .{ .user = .{ .text = "a" } },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+    };
     const body = try http.bodyOf(
         @This(),
         arena,
@@ -1035,7 +1038,7 @@ test "tool ids that the API does not take are made valid the same way in calls a
         .{ .id = "", .name = "read", .args_json = "{}" },
     };
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "functions.read:0", .text = "A" } },
         .{ .tool_result = .{ .call_id = "", .text = "B" } },
@@ -1107,7 +1110,7 @@ test "thread continuation sends only new messages while fixed fields and history
 
     var chain: Chain = .{};
     chain.identify(test_url, &test_headers);
-    const first = [_]provider.Message{.{ .user = "read a" }};
+    const first = [_]provider.Message{.{ .user = .{ .text = "read a" } }};
     const created = try chainedBody(
         arena,
         .{
@@ -1199,7 +1202,7 @@ test "thread continuation sends only new messages while fixed fields and history
     )).?;
     const longer = history ++ [_]provider.Message{
         .{ .assistant = .{ .text = "done", .tool_calls = &.{}, .state = later } },
-        .{ .user = "thanks" },
+        .{ .user = .{ .text = "thanks" } },
     };
     var third: Chain = .{};
     third.identify(test_url, &test_headers);
@@ -1240,7 +1243,7 @@ test "thread continuation sends only new messages while fixed fields and history
         .{ .level = .off },
         .{ .token = "other" },
         .{ .allowed = false },
-        .{ .messages = &.{ .{ .user = "read [redacted]" }, history[1], result } },
+        .{ .messages = &.{ .{ .user = .{ .text = "read [redacted]" } }, history[1], result } },
         .{
             .messages = &.{
                 first[0],
@@ -1315,7 +1318,7 @@ test "a reply is kept in a thread only after it stops cleanly" {
     const arena = arena_state.allocator();
     var threaded = test_model;
     threaded.anthropic = .{ .threads = true };
-    const messages = [_]provider.Message{.{ .user = "a" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "a" } }};
     const cases = [_]struct {
         model: *const models.Entry,
         start: []const u8 = "{\"id\":\"msg_1\"}",

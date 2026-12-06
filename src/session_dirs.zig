@@ -683,7 +683,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
             "20260101T235959-ffffffff",
         }, 1..) |id, second| {
             try journal.create(io, dir, id, project);
-            _ = try journal.user("hi", 0);
+            _ = try journal.user(.{ .text = "hi" }, 0);
             journal.close();
             try setModified(io, dir, id, @intCast(second));
         }
@@ -696,7 +696,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         // A session that was started earlier and used later is the one to go on with.
         const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", null);
         loaded.deinit(testing.allocator);
-        _ = try journal.user("more", 0);
+        _ = try journal.user(.{ .text = "more" }, 0);
         journal.close();
         try testing.expectEqualStrings("20260102T030405-0123abcd", &(try lastUsed(testing.allocator, io, dir)).?);
     }
@@ -709,7 +709,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         journal.close();
         try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
         try journal.create(io, dir, "20260102T000000-00000000", project);
-        _ = try journal.user("hi", 0);
+        _ = try journal.user(.{ .text = "hi" }, 0);
         journal.close();
         try setModified(io, dir, "20260102T000000-00000000", 1);
         try setModified(io, dir, "20260103T000000-00000000", 3);
@@ -751,7 +751,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
             try held.create(io, dir, newer, project);
             defer dir.deleteFile(io, newer ++ Journal.extension) catch {};
             defer held.close();
-            if (has_record) _ = try held.user("hi", 0);
+            if (has_record) _ = try held.user(.{ .text = "hi" }, 0);
             try setModified(io, dir, newer, 2);
             try testing.expectEqualStrings(newer, &(try lastUsed(testing.allocator, io, dir)).?);
         }
@@ -793,9 +793,9 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     // Older alpha session with multi-line prompt and 3 messages (2 user, 1 assistant).
     const a1 = "20260102T010000-00000001";
     try j.create(io, alpha_dir, a1, alpha);
-    _ = try j.user("  first\n\tline   here  ", 0);
+    _ = try j.user(.{ .text = "  first\n\tline   here  " }, 0);
     _ = try j.assistant("fake", .{ .text = "ok", .tool_calls = &.{} }, &.{}, 0);
-    _ = try j.user("second prompt", 0);
+    _ = try j.user(.{ .text = "second prompt" }, 0);
     j.close();
     j.close(); // Idempotent close.
     try setModified(io, alpha_dir, a1, 100);
@@ -811,13 +811,13 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     var held: Journal = undefined;
     try held.create(io, alpha_dir, a2, alpha);
     defer held.close();
-    _ = try held.user("active work", 0);
+    _ = try held.user(.{ .text = "active work" }, 0);
     try setModified(io, alpha_dir, a2, 200);
 
     // Beta session (newest overall).
     const b1 = "20260102T030000-00000004";
     try j.create(io, beta_dir, b1, beta);
-    _ = try j.user("beta task", 0);
+    _ = try j.user(.{ .text = "beta task" }, 0);
     j.close();
     try setModified(io, beta_dir, b1, 300);
 
@@ -876,7 +876,7 @@ test "list reads the latest title record and clears it on an empty title" {
     var j: Journal = undefined;
     const s1 = "20260102T010000-00000001";
     try j.create(io, dir, s1, proj);
-    _ = try j.user("first prompt", 0);
+    _ = try j.user(.{ .text = "first prompt" }, 0);
     try j.setTitle("initial title");
     try j.setTitle("final title");
     j.close();
@@ -884,7 +884,7 @@ test "list reads the latest title record and clears it on an empty title" {
 
     const s2 = "20260102T020000-00000002";
     try j.create(io, dir, s2, proj);
-    _ = try j.user("second prompt", 0);
+    _ = try j.user(.{ .text = "second prompt" }, 0);
     try j.setTitle("temporary");
     try j.setTitle("");
     j.close();
@@ -892,7 +892,7 @@ test "list reads the latest title record and clears it on an empty title" {
 
     const s3 = "20260102T030000-00000003";
     try j.create(io, dir, s3, proj);
-    _ = try j.user("untitled prompt", 0);
+    _ = try j.user(.{ .text = "untitled prompt" }, 0);
     j.close();
     try setModified(io, dir, s3, 100);
 
@@ -926,7 +926,7 @@ test "findSessionCwd locates a saved session across project directories" {
     var j: Journal = undefined;
     const sid = "20260102T040000-abcdef01";
     try j.create(io, dir, sid, proj);
-    _ = try j.user("hello", 0);
+    _ = try j.user(.{ .text = "hello" }, 0);
     j.close();
 
     const found = try findSessionCwd(arena, io, state, sid);
@@ -954,7 +954,7 @@ test "deleteSession removes journal and companion directory, and refuses locked 
     var j: Journal = undefined;
     const sid = "20260102T050000-abcdef02";
     try j.create(io, dir, sid, proj);
-    _ = try j.user("hello", 0);
+    _ = try j.user(.{ .text = "hello" }, 0);
     try dir.createDirPath(io, sid ++ "/output");
     try dir.writeFile(io, .{ .sub_path = sid ++ "/output/call.txt", .data = "out" });
 
@@ -992,7 +992,7 @@ test "search matches multi-word queries across user, assistant, title, and tool_
     var j: Journal = undefined;
     const s1 = "20260102T070000-abcdef11";
     try j.create(io, dir, s1, proj);
-    _ = try j.user("Investigate flaky quartz timer in scheduler", 0);
+    _ = try j.user(.{ .text = "Investigate flaky quartz timer in scheduler" }, 0);
     _ = try j.assistant("fake", .{
         .text = "Found the root cause in backoff retry loop.",
         .tool_calls = &.{},
@@ -1001,7 +1001,7 @@ test "search matches multi-word queries across user, assistant, title, and tool_
 
     const s2 = "20260102T080000-abcdef22";
     try j.create(io, dir, s2, proj);
-    _ = try j.user("Unrelated billing cleanup", 0);
+    _ = try j.user(.{ .text = "Unrelated billing cleanup" }, 0);
     try j.setTitle("Quarterly Quartz Audit");
     j.close();
 

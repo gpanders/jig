@@ -962,7 +962,7 @@ pub const Node = struct {
     /// Events for its model. They go into the history before its next request.
     events: std.ArrayList(PendingEvent) = .empty,
     /// Prompts for its next request.
-    queued: std.ArrayList([]const u8) = .empty,
+    queued: std.ArrayList(provider.Prompt) = .empty,
     /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
     hook_prompts: Core.Prompts = .{},
     /// The ids of the agents that wait for the reply of its run, owned by `core.gpa`.
@@ -1270,7 +1270,7 @@ const Dialogs = struct {
 };
 
 pub fn main(core: *Core, root: *Session) void {
-    var buffer: [Core.max_queued][]const u8 = undefined;
+    var buffer: [Core.max_queued]provider.Prompt = undefined;
     var self: Loop = .{ .core = core };
     var root_agent: Node = .init(&self, root, null);
     root_agent.title = core.gpa.dupe(u8, root.title) catch &.{};
@@ -1356,7 +1356,7 @@ pub fn main(core: *Core, root: *Session) void {
                 }
                 member.hook_prompts = ending.prompts;
                 self.advanceAgent(member, .{ .hooks_ran = .{ .before_end = @intCast(ending.prompts.len) } });
-                for (member.hook_prompts.items()) |prompt| core.gpa.free(prompt);
+                for (member.hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
                 member.hook_prompts.len = 0;
             },
             .run => |answered| {
@@ -1515,7 +1515,7 @@ pub fn main(core: *Core, root: *Session) void {
     root_agent.events.deinit(core.gpa);
     for (root_agent.replies.items) |id| core.gpa.free(id);
     root_agent.replies.deinit(core.gpa);
-    for (root_agent.hook_prompts.items()) |prompt| core.gpa.free(prompt);
+    for (root_agent.hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
     if (root_agent.activity_text) |text| core.gpa.free(text);
     if (root_agent.failure) |text| core.gpa.free(text);
     if (root_agent.stop_reason) |reason| core.gpa.free(reason);
@@ -1739,8 +1739,8 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
         self.core.root.history_lock.lockUncancelable(self.core.io);
         defer self.core.root.history_lock.unlock(self.core.io);
         for (self.core.root.history.items(.message)) |message| {
-            if (message == .user and message.user.len > 0) {
-                preview = session_dirs.formatPreview(gpa, message.user) catch &.{};
+            if (message == .user and message.user.text.len > 0) {
+                preview = session_dirs.formatPreview(gpa, message.user.text) catch &.{};
                 break;
             }
         }
@@ -1979,6 +1979,12 @@ fn refreshCustomActions(self: *Loop) bool {
     return true;
 }
 
+/// Whether the queue of `agent` holds a prompt from the user.
+fn hasUserPrompts(agent: *const Node) bool {
+    for (agent.queued.items) |prompt| if (prompt.from.len == 0) return true;
+    return false;
+}
+
 /// Contextual core and tool actions that `agent` can run now: those of its
 /// running call, then `recall`, `send_now`, and `interrupt` or `compact`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
@@ -1997,8 +2003,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         return buffer[0..count];
     }
     if (agent.queued.items.len > 0) {
-        buffer[count] = actions.recall;
-        count += 1;
+        if (hasUserPrompts(agent)) {
+            buffer[count] = actions.recall;
+            count += 1;
+        }
         if (agent.isActive() and !self.stopping and !agent.machine.interrupted and agent.pending_interrupt != .stop) {
             buffer[count] = actions.send_now;
             count += 1;
@@ -2076,9 +2084,9 @@ fn runAction(self: *Loop, agent: *Node, name: []const u8, args_json: []const u8)
         return self.interrupt(agent) or stopped;
     }
     if (std.mem.eql(u8, name, actions.recall.name)) {
-        if (agent.queued.items.len == 0) return false;
-        self.returnQueued(agent);
-        agent.machine.queued = 0;
+        if (!hasUserPrompts(agent)) return false;
+        self.returnQueued(agent, true);
+        agent.machine.queued = @intCast(agent.queued.items.len);
         self.publish();
         return true;
     }
@@ -2204,10 +2212,7 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
         },
         .prompt => |text| {
             if (self.stopping or self.selectionOf(agent).isNone()) return gpa.free(text);
-            if (!self.enqueue(agent, text)) return gpa.free(text);
-            if (!agent.manual_compact and self.moving != agent) {
-                self.advanceAgent(agent, .{ .prompted = 1 });
-            }
+            if (!self.queuePrompt(agent, .{ .text = text })) return gpa.free(text);
             if (agent.queued.items.len > 0) _ = self.steer(agent);
         },
         .event => |event| {
@@ -2838,7 +2843,8 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
         agent.queued.lockPointers();
         defer agent.queued.unlockPointers();
         for (agent.queued.items) |prompt| {
-            self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+            const copy = prompt.dupe(gpa) catch continue;
+            self.send(.{ .queued_prompt = .{ .text = copy.text, .from = copy.from } });
         }
     }
     {
@@ -3386,22 +3392,30 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     const from = self.numberOf(sender);
     for (targets.items) |target| {
         const text = (if (sending.reply)
-            gpa.print("message from agent {d}, which waits for your reply:\n\n{s}", .{ from, sending.text })
+            gpa.print("{s}\n\nAgent {d} waits for your reply.", .{ sending.text, from })
         else
-            gpa.print("message from agent {d}:\n\n{s}", .{ from, sending.text })) catch continue;
+            gpa.dupe(u8, sending.text)) catch continue;
+        const prompt: provider.Prompt = .{
+            .text = text,
+            .from = gpa.dupe(u8, sender.id) catch {
+                gpa.free(text);
+                continue;
+            },
+        };
         var reply_id: ?[]u8 = null;
         if (sending.reply) {
             reply_id = gpa.dupe(u8, sender.id) catch {
-                gpa.free(text);
+                prompt.deinit(gpa);
                 continue;
             };
             target.replies.ensureUnusedCapacity(gpa, 1) catch {
                 gpa.free(reply_id.?);
-                gpa.free(text);
+                prompt.deinit(gpa);
                 continue;
             };
         }
-        if (!self.wakeFromAgent(target, text)) {
+        if (!self.queuePrompt(target, prompt)) {
+            prompt.deinit(gpa);
             if (reply_id) |id| gpa.free(id);
             continue;
         }
@@ -3507,13 +3521,13 @@ fn wakeHeldAgent(self: *Loop, agent: *Node) void {
 fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: Core.Prompts) !void {
     const gpa = self.core.gpa;
     self.addEvents(agent) catch |err| {
-        for (hook_prompts.items()) |prompt| gpa.free(prompt);
-        for (queued.items()) |prompt| gpa.free(prompt);
+        for (hook_prompts.items()) |prompt| prompt.deinit(gpa);
+        for (queued.items()) |prompt| prompt.deinit(gpa);
         return err;
     };
     if (hook_prompts.len > 0) {
         agent.session.?.addPrompts(hook_prompts.items(), hook_prompts.time) catch |err| {
-            for (queued.items()) |prompt| gpa.free(prompt);
+            for (queued.items()) |prompt| prompt.deinit(gpa);
             return err;
         };
     }
@@ -3635,10 +3649,10 @@ fn freeChild(self: *Loop, agent: *Node) void {
     agent.replies.deinit(gpa);
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
-    for (agent.queued.items) |prompt| gpa.free(prompt);
+    for (agent.queued.items) |prompt| prompt.deinit(gpa);
     agent.queued.deinit(gpa);
     if (agent.stop_reason) |reason| gpa.free(reason);
-    for (agent.hook_prompts.items()) |prompt| gpa.free(prompt);
+    for (agent.hook_prompts.items()) |prompt| prompt.deinit(gpa);
     self.calls.dropAll(gpa, agent);
     if (agent.failure) |text| gpa.free(text);
     actions.freeList(gpa, agent.published);
@@ -3694,7 +3708,7 @@ fn unloadQuiescent(self: *Loop) void {
 
 /// Returns the queued prompts of `agent` and drops its pending events.
 fn dropInput(self: *Loop, agent: *Node) void {
-    self.returnQueued(agent);
+    self.returnQueued(agent, false);
     agent.machine.queued = 0;
     for (agent.events.items) |event| event.deinit(self.core.gpa);
     agent.events.clearRetainingCapacity();
@@ -3824,7 +3838,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         .show_prompts => {
             agent.hook_prompts.time = self.clock();
             for (agent.hook_prompts.items()) |prompt| {
-                const shown = core.gpa.dupe(u8, prompt) catch continue;
+                const shown = core.gpa.dupe(u8, prompt.text) catch continue;
                 self.received(agent, .{ .user_message = .{ .text = shown, .time = agent.hook_prompts.time } });
             }
         },
@@ -3837,14 +3851,14 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
             }
             if (agent.machine.out_of_memory) {
-                for (hook_prompts.items()) |prompt| core.gpa.free(prompt);
+                for (hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
                 return .out_of_memory;
             }
             const queued = self.takeQueued(agent);
             self.takeInput(agent, hook_prompts, queued) catch return .out_of_memory;
         },
         .return_prompts => {
-            self.returnQueued(agent);
+            self.returnQueued(agent, false);
             self.publish();
         },
         .notice => |problem| switch (problem) {
@@ -4026,7 +4040,7 @@ fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Con
     var prompts: Core.Prompts = .{};
     for (returned.items) |prompt| {
         if (prompts.len == prompts.buffer.len) break;
-        prompts.buffer[prompts.len] = core.gpa.dupe(u8, prompt) catch break;
+        prompts.buffer[prompts.len] = .{ .text = core.gpa.dupe(u8, prompt) catch break };
         prompts.len += 1;
     }
     core.events.putUncancelable(core.io, .{ .ending = .{ .agent = agent, .prompts = prompts } }) catch unreachable;
@@ -4166,7 +4180,7 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     agent.streaming.clear(self.core.gpa);
     self.stopActivity(agent);
     if ((aborted and !steered) or oom) {
-        self.returnQueued(agent);
+        self.returnQueued(agent, false);
         agent.machine.waiting_for_user = true;
         return;
     }
@@ -4238,20 +4252,34 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: []const u8, interrupt
         self.core.gpa.free(prompt);
         return self.fail(reply, .no_model);
     }
-    if (!self.enqueue(agent, prompt)) {
+    if (!self.enqueue(agent, .{ .text = prompt })) {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     }
     self.answer(reply, .submit);
+    self.prompted(agent);
+    if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
+}
+
+/// Queues `prompt`, which it then owns, for `agent` and starts a run when
+/// the agent is free. False when the queue is full.
+fn queuePrompt(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
+    if (!self.enqueue(agent, prompt)) return false;
+    self.prompted(agent);
+    return true;
+}
+
+/// Starts a run for a prompt that joined the queue of `agent` when the agent
+/// is free.
+fn prompted(self: *Loop, agent: *Node) void {
     if (!agent.manual_compact and self.moving != agent) {
         self.advanceAgent(agent, .{ .prompted = 1 });
     }
-    if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }
 
 /// Adds `prompt`, which it then owns, to the queue of `agent` and tells
 /// its subscribers. False when the queue is full.
-fn enqueue(self: *Loop, agent: *Node, prompt: []const u8) bool {
+fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
     const gpa = self.core.gpa;
     if (agent.queued.items.len >= Core.max_queued) return false;
     const appended = if (agent.parent == null)
@@ -4259,7 +4287,9 @@ fn enqueue(self: *Loop, agent: *Node, prompt: []const u8) bool {
     else
         agent.queued.append(gpa, prompt);
     appended catch return false;
-    if (gpa.dupe(u8, prompt)) |copy| self.sendTo(agent, .{ .queued_prompt = copy }) else |_| {}
+    if (prompt.dupe(gpa)) |copy| {
+        self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from } });
+    } else |_| {}
     if (agent.isActive()) self.publish();
     return true;
 }
@@ -4278,8 +4308,8 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
         agent.queued.shrinkRetainingCapacity(agent.queued.items.len - count);
     }
     for (taken.items()) |prompt| {
-        const text = self.core.gpa.dupe(u8, prompt) catch "";
-        self.sendTo(agent, .{ .prompt_start = .{ .text = text, .time = taken.time } });
+        const copy = prompt.dupe(self.core.gpa) catch continue;
+        self.sendTo(agent, .{ .prompt_start = .{ .text = copy.text, .from = copy.from, .time = taken.time } });
     }
     self.publish();
     return taken;
@@ -4291,7 +4321,7 @@ fn stop(self: *Loop) void {
     const core = self.core;
     self.stopping = true;
     for (self.tree.all()) |agent| {
-        for (agent.queued.items) |prompt| core.gpa.free(prompt);
+        for (agent.queued.items) |prompt| prompt.deinit(core.gpa);
         agent.queued.clearRetainingCapacity();
         for (agent.events.items) |event| event.deinit(core.gpa);
         agent.events.clearRetainingCapacity();
@@ -4310,35 +4340,47 @@ fn stop(self: *Loop) void {
     }
 }
 
-/// Sends the text of every queued prompt of `agent` back to its subscribers
-/// and clears its queue.
-fn returnQueued(self: *Loop, agent: *Node) void {
+/// Clears the queue of `agent` and sends the text of the user's prompts in
+/// it back to its subscribers. With `keep_messages`, the prompts from other
+/// agents join the queue again.
+fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
     const gpa = self.core.gpa;
     const taken = agent.queued.items;
     if (taken.len == 0) {
         return;
     }
-    defer {
-        for (taken) |prompt| gpa.free(prompt);
-        agent.queued.clearRetainingCapacity();
-    }
-    agent.queued.lockPointers();
-    defer agent.queued.unlockPointers();
     assert(taken.len <= Core.max_queued);
     var parts: [Core.max_queued][]const u8 = undefined;
+    var returned: usize = 0;
     var kept: usize = 0;
-    for (taken) |prompt| {
-        if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) {
-            continue;
+    {
+        agent.queued.lockPointers();
+        defer agent.queued.unlockPointers();
+        for (taken) |prompt| {
+            if (prompt.from.len > 0) continue;
+            if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len == 0) continue;
+            parts[returned] = prompt.text;
+            returned += 1;
         }
-        parts[kept] = prompt;
-        kept += 1;
+        const text = std.mem.join(gpa, "\n\n", parts[0..returned]) catch text: {
+            self.sendNoticeTo(agent, .err, "out of memory; the queued prompts were lost");
+            break :text "";
+        };
+        self.sendTo(agent, .{ .prompts_returned = .{ .count = @intCast(taken.len), .text = text } });
+        for (taken) |prompt| {
+            if (keep_messages and prompt.from.len > 0) {
+                taken[kept] = prompt;
+                kept += 1;
+            } else {
+                prompt.deinit(gpa);
+            }
+        }
     }
-    const text = std.mem.join(gpa, "\n\n", parts[0..kept]) catch text: {
-        self.sendNoticeTo(agent, .err, "out of memory; the queued prompts were lost");
-        break :text "";
-    };
-    self.sendTo(agent, .{ .prompts_returned = .{ .count = @intCast(taken.len), .text = text } });
+    agent.queued.shrinkRetainingCapacity(kept);
+    for (agent.queued.items) |prompt| {
+        const copy = prompt.dupe(gpa) catch continue;
+        self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from } });
+    }
 }
 
 /// Sends the method result for `reply`.

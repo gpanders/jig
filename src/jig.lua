@@ -37,7 +37,7 @@ jig = {}
 ---@field send fun(options: jig.SendOptions): string?, string? Sends a message from this context's agent, like the `message` tool. Returns the result text, or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
----@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core, tool, and extension actions available to this agent: `interrupt` while a run is active or a child agent waits on jobs or replies, `recall` while prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.
+---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core, tool, and extension actions available to this agent: `interrupt` while a run is active or a child agent waits on jobs or replies, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
 ---@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
@@ -83,6 +83,7 @@ jig = {}
 ---@field text string
 ---@field thinking? string Present on `assistant` entries when non-empty.
 ---@field calls? jig.HistoryCall[] Present on `assistant` entries.
+---@field from? string Present on `user` entries that another agent sent: the sender's agent id.
 ---@field call_id? string Present on `tool_result` entries.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
 ---@field source? string Present on `event` entries.

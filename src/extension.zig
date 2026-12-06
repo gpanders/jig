@@ -3164,7 +3164,7 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
                 const text = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
                 c.lua_pop(state, 1);
                 if (std.mem.eql(u8, role, "user")) {
-                    messages_list.appendAssumeCapacity(.{ .user = text });
+                    messages_list.appendAssumeCapacity(.{ .user = .{ .text = text } });
                 } else if (std.mem.eql(u8, role, "assistant")) {
                     messages_list.appendAssumeCapacity(.{ .assistant = .{ .text = text, .tool_calls = &.{} } });
                 } else {
@@ -3178,7 +3178,7 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
     c.lua_pop(state, 1);
 
     if (prompt) |text| {
-        messages_list.append(arena, .{ .user = text }) catch outOfMemory(state);
+        messages_list.append(arena, .{ .user = .{ .text = text } }) catch outOfMemory(state);
     } else if (messages_list.items.len == 0) {
         lua.raise(state, "jig.model.chat: prompt or messages is required", .{});
     }
@@ -3674,7 +3674,11 @@ fn pushHistoryEntry(state: State, arena: Allocator, entry: Journal.Snapshot) voi
     setString(state, "id", id_text);
     setString(state, "kind", @tagName(std.meta.activeTag(entry.body)));
     switch (entry.body) {
-        .user, .summary => |text| setString(state, "text", text),
+        .user => |prompt| {
+            setString(state, "text", prompt.text);
+            if (prompt.from.len > 0) setString(state, "from", prompt.from);
+        },
+        .summary => |text| setString(state, "text", text),
         .event => |ev| {
             setString(state, "source", ev.source);
             setString(state, "text", ev.text);
@@ -11824,11 +11828,11 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
     const calls_bash = [_]provider.ToolCall{.{ .id = "c2", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
     const imgs = [_]Journal.Snapshot.Image{.{ .media_type = "image/png", .bytes = 1234 }};
     const entries = [_]Journal.Snapshot{
-        .{ .id = 1, .body = .{ .user = "first" } },
+        .{ .id = 1, .body = .{ .user = .{ .text = "first" } } },
         .{ .id = 3, .body = .{ .assistant = .{ .text = "reading", .thinking = "hmm", .calls = &calls_read } } },
         .{ .id = 4, .body = .{ .tool_result = .{ .call_id = "c1", .text = "a.png: image/png", .images = &imgs } } },
         .{ .id = 5, .body = .{ .summary = "earlier summary" } },
-        .{ .id = 6, .body = .{ .user = "second" } },
+        .{ .id = 6, .body = .{ .user = .{ .text = "second" } } },
         .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_bash } } },
         .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
         .{ .id = 9, .body = .{ .event = .{ .source = "agent", .text = "done" } } },
@@ -12107,7 +12111,7 @@ test "turn_start event.events appends ephemeral events to one request without en
     // Request 1 gets the 3 events appended at the tail (the 3rd failing hook leaves them intact).
     const first = script.requests.items[0].messages;
     try testing.expectEqual(4, first.len);
-    try testing.expectEqualStrings("go", first[0].user);
+    try testing.expectEqualStrings("go", first[0].user.text);
     try testing.expectEqualStrings("hook", first[1].event.source);
     try testing.expectEqualStrings("first note", first[1].event.text);
     try testing.expectEqualStrings("nudge", first[2].event.source);
@@ -12433,7 +12437,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         var sub_second: ?[]const provider.Message = null;
         for (script.requests.items) |req| {
             if (req.messages.len >= 3 and req.messages[0] == .user and
-                std.mem.find(u8, req.messages[0].user, "sub work") != null)
+                std.mem.find(u8, req.messages[0].user.text, "sub work") != null)
             {
                 sub_second = req.messages;
             }
@@ -13336,7 +13340,7 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
 
     try t.loadClean("assert(busy_compact == false and idle_compact == true)");
     const compact_req = script.requests.items[1];
-    const last_msg = compact_req.messages[compact_req.messages.len - 1].user;
+    const last_msg = compact_req.messages[compact_req.messages.len - 1].user.text;
     try testing.expect(std.mem.find(u8, last_msg, "keep widget names") != null);
 }
 
@@ -13434,7 +13438,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
         t.host.lua_actor.wake();
         try log.waitFor(.compaction, 1);
         const compact_req = script.requests.items[2];
-        const last_msg = compact_req.messages[compact_req.messages.len - 1].user;
+        const last_msg = compact_req.messages[compact_req.messages.len - 1].user.text;
         try testing.expect(std.mem.find(u8, last_msg, "preserve filenames") != null);
     }
 

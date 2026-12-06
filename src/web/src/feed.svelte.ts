@@ -1,11 +1,11 @@
 import { SvelteMap } from "svelte/reactivity";
-import type { Available, Level, Status, UsageReport } from "./protocol.ts";
+import type { Available, Level, QueuedPrompt, Status, UsageReport } from "./protocol.ts";
 import { Transcript } from "./transcript/model.svelte.ts";
 
 /** What one subscribed agent shows: its transcript, queue, status, actions, selection and usage. */
 export class Feed {
   readonly transcript: Transcript;
-  queued = $state<string[]>([]);
+  queued = $state<QueuedPrompt[]>([]);
   status = $state<Status | null>(null);
   running = $state(false);
   available = $state(new SvelteMap<string, Available>());

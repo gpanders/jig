@@ -117,7 +117,7 @@ fn writeGenerationConfig(json: *std.json.Stringify, request: provider.Request) s
 
 fn hasContent(message: provider.Message) bool {
     return switch (message) {
-        .user => |text| text.len > 0,
+        .user => |prompt| prompt.text.len > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0,
         .tool_result, .event, .summary => true,
     };
@@ -125,7 +125,7 @@ fn hasContent(message: provider.Message) bool {
 
 fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) std.Io.Writer.Error!void {
     switch (request.messages[at]) {
-        .user => |text| try json.write(.{ .text = text }),
+        .user => |prompt| try writeText(json, &prompt.parts()),
         // The format has no role for an event, so it goes as marked user text.
         .event => |event| try writeText(json, &http.eventParts(event)),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
@@ -469,7 +469,7 @@ test "the body holds the system prompt, the contents by role, the tools and the 
     };
     const state: provider.State = .{ .shape = .gemini, .model = "fake/gemini", .json = "[\"sigT\",\"sig1\",\"\"]" };
     const messages = [_]provider.Message{
-        .{ .user = "read them" },
+        .{ .user = .{ .text = "read them" } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
         .{ .assistant = .{ .text = "on it", .thinking = "plan", .tool_calls = &calls, .state = state } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "apple" } },
@@ -541,7 +541,7 @@ test "a body without a system prompt, tools, limit or level leaves those fields 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const plain: models.Entry = .{ .name = "p", .id = "p", .provider = "fake", .shape = .gemini, .max_output = 0 };
-    const messages = [_]provider.Message{ .{ .user = "" }, .{ .user = "hi" } };
+    const messages = [_]provider.Message{ .{ .user = .{ .text = "" } }, .{ .user = .{ .text = "hi" } } };
     const body = try http.bodyOf(@This(), arena_state.allocator(), .{
         .system = "",
         .messages = &messages,
@@ -562,7 +562,7 @@ test "calls without a signature get a stand-in on the first, and escaped signatu
     };
     const foreign: provider.State = .{ .shape = .gemini, .model = "fake/other", .json = "[\"\",\"sig\"]" };
     const messages = [_]provider.Message{
-        .{ .user = "go" },
+        .{ .user = .{ .text = "go" } },
         .{ .assistant = .{ .text = "", .tool_calls = &calls, .state = foreign } },
     };
     const body = try http.bodyOf(@This(), arena, .{
@@ -583,7 +583,7 @@ test "calls without a signature get a stand-in on the first, and escaped signatu
         .json = "[\"a\\/b\\\\c\\u003d\",\"\"]",
     };
     const escaped_messages = [_]provider.Message{
-        .{ .user = "go" },
+        .{ .user = .{ .text = "go" } },
         .{ .assistant = .{ .text = "ok", .tool_calls = calls[0..1], .state = escaped } },
     };
     const escaped_body = try http.bodyOf(@This(), arena, .{
@@ -604,7 +604,7 @@ test "tool result images go in the function response, or become a note without v
     const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const calls = [_]provider.ToolCall{.{ .id = "c", .name = "read", .args_json = "{}" }};
     const messages = [_]provider.Message{
-        .{ .user = "look" },
+        .{ .user = .{ .text = "look" } },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "c", .text = "a.png", .images = &images } },
     };
@@ -676,7 +676,7 @@ test "recorded parallel calls reach the sink and the signature of the first goes
     var state = recorder.state.?;
     state.model = "fake/gemini";
     const messages = [_]provider.Message{
-        .{ .user = "read" },
+        .{ .user = .{ .text = "read" } },
         .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } },
     };
     const body = try http.bodyOf(@This(), arena_state.allocator(), .{

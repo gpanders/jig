@@ -471,8 +471,25 @@ pub const SessionInfo = struct {
 /// A user's prompt and the time it was recorded.
 pub const Prompt = struct {
     text: []const u8,
+    /// The id of the agent that sent the prompt, or empty for the user.
+    from: []const u8 = "",
     /// Unix milliseconds.
     time: i64,
+};
+
+/// The number of the agent `id` in its session's tree, in decimal. The
+/// root agent's id is the session id, and its number is 0. Agent N's id is
+/// the session id, then `/N`.
+pub fn agentNumber(id: []const u8) []const u8 {
+    const slash = std.mem.findScalarLast(u8, id, '/') orelse return "0";
+    return id[slash + 1 ..];
+}
+
+/// A prompt in an agent's queue.
+pub const QueuedPrompt = struct {
+    text: []const u8,
+    /// The id of the agent that sent the prompt, or empty for the user.
+    from: []const u8 = "",
 };
 
 /// A message and the agent whose subscription it belongs to. The sink that
@@ -509,7 +526,7 @@ pub const Message = union(enum) {
     user_message: Prompt,
     /// A prompt joined the end of the subscribed agent's queue. Sent when
     /// it does and at the end of a replay, in queue order.
-    queued_prompt: []const u8,
+    queued_prompt: QueuedPrompt,
     /// A reply starts. Comes before its first text, thinking or call.
     /// `time` is when the session recorded the reply, in Unix
     /// milliseconds.
@@ -621,8 +638,8 @@ pub const Message = union(enum) {
     /// `time` is when the session recorded it, in Unix milliseconds.
     prompt_start: Prompt,
     /// An interrupt took the first `count` prompts off the subscribed
-    /// agent's queue. `text`
-    /// joins them in queue order with blank lines. A `count` of 0 after an
+    /// agent's queue. `text` joins the user's prompts among them in queue
+    /// order with blank lines. A `count` of 0 after an
     /// attach returns the prompts of an interrupt while no UI was attached.
     prompts_returned: struct { count: u32, text: []const u8 },
     /// A restart is latched and waiting for a safe point (`reason` non-empty),

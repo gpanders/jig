@@ -3342,7 +3342,7 @@ test "sessionId returns empty until the session file exists on disk" {
     defer journal.close();
 
     try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, true));
-    _ = try journal.user("hello", 0);
+    _ = try journal.user(.{ .text = "hello" }, 0);
     try testing.expectEqualStrings(id, try sessionId(arena, io, &env, session, true));
     try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, false));
 
@@ -3376,13 +3376,13 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     const idle_id = "20260101T000001-00000001";
     var j1: Journal = undefined;
     try j1.create(io, work_dir, idle_id, work);
-    _ = try j1.user("saved prompt", 1000);
+    _ = try j1.user(.{ .text = "saved prompt" }, 1000);
     j1.close();
 
     const old_id = "20260101T000002-00000002";
     var j2: Journal = undefined;
     try j2.create(io, work_dir, old_id, work);
-    _ = try j2.user("older core prompt", 2000);
+    _ = try j2.user(.{ .text = "older core prompt" }, 2000);
     defer j2.close();
 
     // Start a real live unrecorded core on a runtime socket under `runtime_parent`.

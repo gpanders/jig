@@ -3,6 +3,7 @@ const models = @import("models.zig");
 const content = @import("ui/content.zig");
 const compaction = @import("compaction.zig");
 const Latch = @import("Latch.zig");
+const protocol = @import("protocol.zig");
 
 /// Where a registered tool is exposed to the model.
 pub const ToolVisibility = enum {
@@ -153,8 +154,33 @@ pub const Event = struct {
     }
 };
 
+/// A prompt and its sender.
+pub const Prompt = struct {
+    text: []const u8,
+    /// The id of the agent that sent the prompt, or empty for the user.
+    from: []const u8 = "",
+
+    pub fn deinit(self: Prompt, gpa: std.mem.Allocator) void {
+        gpa.free(self.text);
+        gpa.free(self.from);
+    }
+
+    pub fn dupe(self: Prompt, gpa: std.mem.Allocator) std.mem.Allocator.Error!Prompt {
+        const text = try gpa.dupe(u8, self.text);
+        errdefer gpa.free(text);
+        return .{ .text = text, .from = try gpa.dupe(u8, self.from) };
+    }
+
+    /// The parts of the text that a model reads. A prompt from an agent
+    /// is marked with the sender's number.
+    pub fn parts(self: Prompt) [5][]const u8 {
+        if (self.from.len == 0) return .{ "", "", "", self.text, "" };
+        return .{ "<message from=\"", protocol.agentNumber(self.from), "\">", self.text, "</message>" };
+    }
+};
+
 pub const Message = union(enum) {
-    user: []const u8,
+    user: Prompt,
     assistant: Assistant,
     tool_result: ToolResult,
     event: Event,
@@ -163,7 +189,8 @@ pub const Message = union(enum) {
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
-            .user, .summary => |text| gpa.free(text),
+            .user => |prompt| prompt.deinit(gpa),
+            .summary => |text| gpa.free(text),
             .assistant => |assistant| {
                 gpa.free(assistant.text);
                 gpa.free(assistant.thinking);

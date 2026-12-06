@@ -5,7 +5,9 @@ export interface ReplayStart { prepend: boolean }
 
 export interface ReplayEnd { cursor: number | null }
 
-export interface Prompt { text: string; time: number }
+export interface Prompt { text: string; from: string; time: number }
+
+export interface QueuedPrompt { text: string; from: string }
 
 export interface Block { text: string; runs: Array<BlockRun> }
 
@@ -112,7 +114,7 @@ export interface Notifications {
   replay_end: ReplayEnd;
   resync: null;
   user_message: Prompt;
-  queued_prompt: string;
+  queued_prompt: QueuedPrompt;
   reply_start: { time: number };
   text_delta: string;
   thinking_delta: string;

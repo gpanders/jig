@@ -206,7 +206,7 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
         gpa.destroy(self);
     }
     try self.assignId();
-    try self.addPrompt(try gpa.dupe(u8, options.task), self.clock());
+    try self.addPrompt(.{ .text = try gpa.dupe(u8, options.task) }, self.clock());
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
     try create_tw.check(.append_session);
@@ -665,12 +665,12 @@ pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body)
 
 /// Adds a prompt of the user and takes ownership of it. `time` is in Unix
 /// milliseconds.
-pub fn addPrompt(self: *Session, prompt: []const u8, time: i64) !void {
+pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !void {
     {
         self.history_lock.lockUncancelable(self.core.io);
         defer self.history_lock.unlock(self.core.io);
         self.history.ensureUnusedCapacity(self.core.gpa, 1) catch |err| {
-            self.core.gpa.free(prompt);
+            prompt.deinit(self.core.gpa);
             return err;
         };
     }
@@ -681,10 +681,10 @@ pub fn addPrompt(self: *Session, prompt: []const u8, time: i64) !void {
 }
 
 /// Adds prompts of the user in order and takes ownership of them.
-pub fn addPrompts(self: *Session, prompts: []const []const u8, time: i64) !void {
+pub fn addPrompts(self: *Session, prompts: []const provider.Prompt, time: i64) !void {
     for (prompts, 0..) |prompt, index| {
         self.addPrompt(prompt, time) catch |err| {
-            for (prompts[index + 1 ..]) |rest| self.core.gpa.free(rest);
+            for (prompts[index + 1 ..]) |rest| rest.deinit(self.core.gpa);
             return err;
         };
     }
@@ -1869,7 +1869,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const prompt = try self.buildPrompt(arena, self.metadataWith(writer), false);
     const messages = try arena.alloc(Message, at + 1);
     @memcpy(messages[0..at], self.history.items(.message)[0..at]);
-    messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
+    messages[at] = .{ .user = .{ .text = try compaction.request(arena, core.compaction, ctx.instructions) } };
 
     core.setCompacting(self.id, true);
     defer core.setCompacting(self.id, false);

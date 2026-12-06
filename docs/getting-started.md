@@ -93,7 +93,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `alt+enter` | Interrupt the active turn and send the prompt now (or send queued prompts if the editor is empty). |
 | `shift+enter`, `ctrl+j` | Insert a new line. |
 | `esc` | Stop the active run or any running extension action. |
-| `alt+up` | Return queued prompts to the editor without stopping the run. |
+| `alt+up` | Return your queued prompts to the editor without stopping the run. |
 | `ctrl+c` | Stop the run, or clear the editor if idle, or quit if the editor is empty. |
 | `ctrl+shift+p` | Open the command palette. |
 | `ctrl+l` | Open the model picker. |

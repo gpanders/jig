@@ -169,7 +169,8 @@ const message_description =
 const message_guidelines: []const []const u8 = &.{
     "Set `reply` when you need an answer. The last text of the run that takes the message comes back to you as " ++
         "an event, and you wait for it as you wait for a job. End your reply to wait.",
-    "A message from another agent comes as an event that names the sender by number (e.g. message from agent 2).",
+    "A message from another agent comes as a prompt inside a `<message from=\"N\">` tag, where N is the " ++
+        "sender's number.",
 };
 
 const MessageSchema = struct {

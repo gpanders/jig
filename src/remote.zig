@@ -1070,7 +1070,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     try testing.expect(core.send(.{ .id = 2, .method = .{ .submit = .{ .agent = agent, .text = prompt } } }));
     try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
-    try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.len);
+    try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.text.len);
 
     try link.hangUp();
     try testing.expectEqualStrings("", link.core_log.written());

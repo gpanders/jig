@@ -1195,6 +1195,7 @@ pub const Tui = struct {
                         if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
                     }
                     try self.route(mouse);
+                    try self.showSender();
                     try self.maybeLoadEarlier(self.pane);
                     if (self.dirty) self.urgent_frame = true;
                 },
@@ -1216,7 +1217,7 @@ pub const Tui = struct {
                         return false;
                     },
                     .prompt_start => |prompt| {
-                        if (feed.queued.items.len > 0) self.gpa.free(feed.queued.orderedRemove(0));
+                        if (feed.queued.items.len > 0) Feed.freeQueued(self.gpa, feed.queued.orderedRemove(0));
                         feed.transcript.release();
                         feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt.text);
@@ -1228,7 +1229,7 @@ pub const Tui = struct {
                         defer self.gpa.free(returned.text);
                         // The prompts can outnumber the queue after a resync.
                         const count = @min(returned.count, feed.queued.items.len);
-                        for (feed.queued.items[0..count]) |prompt| self.gpa.free(prompt);
+                        for (feed.queued.items[0..count]) |prompt| Feed.freeQueued(self.gpa, prompt);
                         feed.queued.replaceRangeAssumeCapacity(0, count, &.{});
                         try self.promptPane(feed).restore(returned.text);
                     },
@@ -1301,7 +1302,7 @@ pub const Tui = struct {
                         }
                     },
                     .queued_prompt => |prompt| feed.queued.append(self.gpa, prompt) catch |err| {
-                        self.gpa.free(prompt);
+                        Feed.freeQueued(self.gpa, prompt);
                         return err;
                     },
                     .user_message => |prompt| {
@@ -1659,7 +1660,7 @@ pub const Tui = struct {
             .all => feed.transcript.clear(),
             .keep_notices => feed.transcript.clearKeepNotices(),
         }
-        for (feed.queued.items) |prompt| self.gpa.free(prompt);
+        for (feed.queued.items) |prompt| Feed.freeQueued(self.gpa, prompt);
         feed.queued.clearRetainingCapacity();
     }
 
@@ -1845,9 +1846,10 @@ pub const Tui = struct {
         defer waiting.deinit(self.gpa);
         if (feed) |shown| {
             for (shown.queued.items) |prompt| {
-                try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
+                if (prompt.from.len > 0) continue;
+                try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
             }
-            for (shown.queued.items) |prompt| self.gpa.free(prompt);
+            for (shown.queued.items) |prompt| Feed.freeQueued(self.gpa, prompt);
             shown.queued.clearRetainingCapacity();
         }
         for (self.pending.items) |sent| if (sent.prompt) |prompt| {
@@ -1931,6 +1933,17 @@ pub const Tui = struct {
             .tools = self.options.tools,
             .timestamps = self.options.timestamps,
         };
+    }
+
+    /// Shows the sender of the prompt that a click in the focused pane named.
+    fn showSender(self: *Tui) !void {
+        const transcript = &self.pane.feed.transcript;
+        const index = transcript.opened orelse return;
+        transcript.opened = null;
+        if (index >= transcript.items.items.len or transcript.items.items[index] != .user) return;
+        const from = try self.gpa.dupe(u8, transcript.items.items[index].user.from);
+        defer self.gpa.free(from);
+        try self.showAgent(self.pane, from);
     }
 
     /// Switches `pane` to show `agent`, unsubscribing from its previous agent
@@ -5306,6 +5319,28 @@ test "messages for two agents go to their own panes" {
     try testing.expectEqual(@as(usize, 1), child.feed.transcript.items.items.len);
 }
 
+test "a prompt from another agent names its sender, and a click on the name shows the sender" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try tui.showAgent(tui.pane, "s/1");
+    try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("again"), .from = try dupe("s"), .time = 0 } });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.find(u8, try screen.row(0, arena), "From agent 0") != null);
+    try testing.expect(std.mem.find(u8, try screen.row(1, arena), "again") != null);
+
+    try click(tui, 0, 4);
+    try testing.expectEqualStrings("s", tui.agentOf(tui.pane.feed));
+}
+
 test "a prompt from a child agent's pane is submitted to that agent" {
     var harness: Harness = undefined;
     try harness.init();
@@ -7107,7 +7142,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
 
     try tui.pane.editor.insert("first");
     try harness.key(vaxis.Key.enter);
-    try harness.apply(.{ .queued_prompt = try dupe("first") });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("first") } });
     try harness.respond(.ok);
     try harness.startRun();
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("first"), .time = 0 } });
@@ -7116,12 +7151,12 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try harness.key(vaxis.Key.enter);
     try harness.respond(.ok);
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
-    try harness.apply(.{ .queued_prompt = try dupe("second") });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("second") } });
 
     try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.pane.editor.isEmpty());
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("second", tui.pane.feed.queued.items[0]);
+    try testing.expectEqualStrings("second", tui.pane.feed.queued.items[0].text);
     try testing.expectEqualStrings("first", tui.pane.feed.transcript.items.items[0].user.text);
     try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
 
@@ -7334,7 +7369,7 @@ test "core exit returns each agent's prompts to a pane on that agent" {
     const child = tui.pane;
     while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
 
-    try harness.applyFor("s/1", .{ .queued_prompt = try dupe("queued") });
+    try harness.applyFor("s/1", .{ .queued_prompt = .{ .text = try dupe("queued") } });
     try child.editor.insert("sent");
     try harness.key(vaxis.Key.enter);
     try tui.focusPane(root);
@@ -7354,7 +7389,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try harness.startRun();
     try tui.pane.editor.insert("one");
     try harness.key(vaxis.Key.enter);
-    try harness.apply(.{ .queued_prompt = try dupe("one") });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("one") } });
     try harness.respond(.ok);
     try tui.pane.editor.insert("two");
     try harness.key(vaxis.Key.enter);
@@ -7618,14 +7653,14 @@ test "a replay takes the place of the queue" {
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .queued_prompt = try dupe("old") });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("old") } });
 
     try harness.apply(.{ .replay_start = .{} });
     try testing.expectEqual(0, tui.pane.feed.queued.items.len);
-    try harness.apply(.{ .queued_prompt = try dupe("next") });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("next") } });
     try harness.apply(.{ .replay_end = .{} });
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0]);
+    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
 }
 
 test "replay_start replaces pre-replay transcript items without dropping notices" {
@@ -7717,7 +7752,7 @@ test "prepend replay preserves queued prompts and live transcript items" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.{ .queued_prompt = try dupe("waiting") });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("waiting") } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("current"), .time = 50 } });
 
     try harness.apply(.{ .replay_start = .{ .prepend = true } });
@@ -7725,7 +7760,7 @@ test "prepend replay preserves queued prompts and live transcript items" {
     try harness.apply(.{ .replay_end = .{ .cursor = 7 } });
 
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0]);
+    try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0].text);
     try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
     try testing.expectEqualStrings("earlier", tui.pane.feed.transcript.items.items[0].user.text);
     try testing.expectEqualStrings("current", tui.pane.feed.transcript.items.items[1].user.text);
@@ -7863,12 +7898,12 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.apply(.{ .replay_start = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("par") });
-    try harness.apply(.{ .queued_prompt = try dupe("next") });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("next") } });
     try harness.startRun();
     try harness.apply(.{ .replay_end = .{} });
 
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0]);
+    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
     try testing.expect(tui.pane.feed.status.run != null);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("next"), .time = 0 } });

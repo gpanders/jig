@@ -136,7 +136,7 @@ fn writeItems(
     model: *const models.Entry,
 ) Error!void {
     switch (message) {
-        .user => |text| if (text.len > 0) try writeMessage(json, "user", &.{text}, ""),
+        .user => |prompt| if (prompt.text.len > 0) try writeMessage(json, "user", &prompt.parts(), ""),
         // The format has no role for an event, so it goes as a marked user message.
         .event => |event| try writeMessage(json, "user", &http.eventParts(event), ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
@@ -826,7 +826,7 @@ test "tool result images follow text in output for vision models or become notes
     const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const calls = [_]provider.ToolCall{.{ .id = "call_1", .name = "read", .args_json = "{}" }};
     const messages = [_]provider.Message{
-        .{ .user = "look" },
+        .{ .user = .{ .text = "look" } },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
     };
@@ -882,7 +882,7 @@ test "request body includes model, instructions, input items and tools with stor
         .json = "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"enc\"}]",
     };
     const messages = [_]provider.Message{
-        .{ .user = "read them" },
+        .{ .user = .{ .text = "read them" } },
         .{ .assistant = .{ .text = "Reading.", .thinking = "hm", .tool_calls = &calls, .state = state } },
         .{ .tool_result = .{ .call_id = "call_A", .text = "A" } },
         .{ .tool_result = .{ .call_id = "call_B", .text = "B" } },
@@ -949,9 +949,9 @@ test "stored reply still requests encrypted reasoning while omitting empty syste
     stored.responses = .{ .store = true };
     stored.max_output = 0;
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = "", .tool_calls = &.{} } },
-        .{ .user = "b" },
+        .{ .user = .{ .text = "b" } },
     };
     const body = try http.bodyOf(
         @This(),
@@ -976,7 +976,7 @@ test "reasoning of another shape or another model, or of a reply with nothing af
 
     const reasoning = "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"enc\"}]";
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{
             .assistant = .{
                 .text = "b",
@@ -1027,7 +1027,7 @@ test "reasoning goes back between the text and the calls in the order that the r
             "{\"type\":\"reasoning\",\"id\":\"rs_2\"},{\"type\":\"function_call\",\"call_id\":\"call_A\"}]",
     };
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = "t", .tool_calls = &calls, .state = state } },
     };
     const body = try http.bodyOf(
@@ -1084,7 +1084,7 @@ test "reasoning goes back only before an item that is written" {
     for (cases) |case| {
         const state: provider.State = .{ .shape = .openai_responses, .model = "fake/gpt", .json = case.json };
         const messages = [_]provider.Message{
-            .{ .user = "a" },
+            .{ .user = .{ .text = "a" } },
             .{ .assistant = .{ .text = "t", .tool_calls = case.calls, .state = state } },
         };
         const body = try http.bodyOf(
@@ -1177,7 +1177,7 @@ test "reasoning summaries and calls reach sink while encrypted reasoning saves t
     var kept = state;
     kept.model = "fake/gpt";
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = kept } },
     };
     const body = try http.bodyOf(
@@ -1338,7 +1338,7 @@ test "reasoning summaries separate cleanly and multiple reasoning items preserve
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const messages = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = "t", .tool_calls = recorder.calls.items, .state = state } },
     };
     const body = try http.bodyOf(
@@ -1455,7 +1455,7 @@ test "message items keep order, phase and reasoning while edited text flattens" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const replayed = [_]provider.Message{
-        .{ .user = "a" },
+        .{ .user = .{ .text = "a" } },
         .{ .assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state } },
     };
     const body = try http.bodyOf(
@@ -1474,7 +1474,7 @@ test "message items keep order, phase and reasoning while edited text flattens" 
     // Text that a hook changed, also to the same size, goes back whole without the phases.
     for ([_][]const u8{ "Plan. Done!", "Plan.\n\nDone!" }) |text| {
         const edited = [_]provider.Message{
-            .{ .user = "a" },
+            .{ .user = .{ .text = "a" } },
             .{ .assistant = .{ .text = text, .tool_calls = &.{}, .state = state } },
         };
         const changed = try http.bodyOf(
@@ -1820,7 +1820,7 @@ test "stored reply continues by ID while account, model and history match" {
 
     var chain: Chain = .{};
     chain.identify(test_url, &test_headers);
-    const first = [_]provider.Message{.{ .user = "read a" }};
+    const first = [_]provider.Message{.{ .user = .{ .text = "read a" } }};
     const body = try chainedBody(
         arena,
         .{ .system = "be brief", .messages = &first, .tools = .empty, .model = &stored },
@@ -1885,7 +1885,7 @@ test "stored reply continues by ID while account, model and history match" {
     )).?;
     const longer = history ++ [_]provider.Message{
         .{ .assistant = .{ .text = "done", .tool_calls = &.{}, .state = later } },
-        .{ .user = "thanks" },
+        .{ .user = .{ .text = "thanks" } },
     };
     var third: Chain = .{};
     third.identify(test_url, &test_headers);
@@ -1915,7 +1915,7 @@ test "stored reply continues by ID while account, model and history match" {
     const Case = struct { messages: []const provider.Message, url: []const u8 = test_url, token: []const u8 = "Beare" ++
         "r secret", allowed: bool = true };
     const cases = [_]Case{
-        .{ .messages = &.{ .{ .user = "read [redacted]" }, history[1], result } },
+        .{ .messages = &.{ .{ .user = .{ .text = "read [redacted]" } }, history[1], result } },
         .{ .messages = &history, .token = "Bearer other" },
         .{ .messages = &history, .url = "https://other.example/v1/responses" },
         .{
@@ -1988,7 +1988,7 @@ test "a reply is kept for continuation only when the server confirms that it sto
     const arena = arena_state.allocator();
     var stored = test_model;
     stored.responses = .{ .store = true };
-    const messages = [_]provider.Message{.{ .user = "a" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "a" } }};
     const cases = [_]struct { model: *const models.Entry, response: []const u8 }{
         .{
             .model = &stored,

@@ -143,7 +143,12 @@ fn emitRecord(
     sink: anytype,
 ) !void {
     switch (record.*) {
-        .user => |*user| sink.send(.{ .user_message = .{ .text = try gpa.dupe(u8, user.text), .time = user.time } }),
+        .user => |*user| {
+            const text = try gpa.dupe(u8, user.text);
+            errdefer gpa.free(text);
+            const from = try gpa.dupe(u8, user.from orelse "");
+            sink.send(.{ .user_message = .{ .text = text, .from = from, .time = user.time } });
+        },
         .assistant => |*assistant| {
             sink.send(.{ .reply_start = .{ .time = assistant.time } });
             if (assistant.thinking.len > 0) sink.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });

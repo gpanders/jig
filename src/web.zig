@@ -2407,7 +2407,7 @@ test "web: DELETE /sessions removes unlocked sessions and rejects locked, missin
     var j: TestJournal = undefined;
     const sid = "20260102T060000-abcdef03";
     try j.create(io, sdir, sid, proj);
-    _ = try j.user("hello", 0);
+    _ = try j.user(.{ .text = "hello" }, 0);
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     const listener = try addr.listen(io, .{ .reuse_address = true });
@@ -2474,7 +2474,7 @@ test "web: GET /search requires token and returns matching session snippets" {
     var j: TestJournal = undefined;
     const sid = "20260102T090000-abcdef44";
     try j.create(io, sdir, sid, proj);
-    _ = try j.user("debug zebra socket timeout", 0);
+    _ = try j.user(.{ .text = "debug zebra socket timeout" }, 0);
     j.close();
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;

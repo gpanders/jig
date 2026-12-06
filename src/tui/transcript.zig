@@ -144,6 +144,8 @@ pub const Transcript = struct {
     open_kind: ?enum { assistant, thinking } = null,
     /// The data of the images in the items.
     images: images.Images = .{},
+    /// The prompt whose sender a click asked to show.
+    opened: ?usize = null,
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
     generation: u64 = 0,
@@ -982,7 +984,10 @@ pub const Transcript = struct {
 
         pub fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
-                .user => |prompt| gpa.free(prompt.text),
+                .user => |prompt| {
+                    gpa.free(prompt.text);
+                    gpa.free(prompt.from);
+                },
                 .assistant => |reply| gpa.free(reply.text.allocatedSlice()),
                 .thinking => |thinking| gpa.free(thinking.text.allocatedSlice()),
                 .tool => |tool| {

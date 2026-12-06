@@ -2,7 +2,7 @@
 //!
 //! UIs register their own action names on attach. Core actions activate by
 //! state: `interrupt` during a run, `compact` while idle, `recall` while
-//! prompts are queued, and active tool actions as `tool.action`.
+//! the user's prompts are queued, and active tool actions as `tool.action`.
 
 const std = @import("std");
 const owned = @import("../owned.zig");
@@ -149,7 +149,8 @@ pub fn freeUiActions(gpa: Allocator, list: []const UiAction) void {
 }
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
-/// Returns queued prompts to the editor while the current run continues.
+/// Returns the user's queued prompts to the editor while the current run
+/// continues.
 pub const recall: Available = .{
     .name = "recall",
     .label = "Recall queued",

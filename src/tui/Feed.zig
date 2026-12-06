@@ -17,7 +17,7 @@ transcript: transcripts.Transcript,
 /// The transcript's images that the terminal holds.
 uploads: images.Uploads = .{},
 /// Prompts that wait to run, in queue order.
-queued: std.ArrayList([]const u8) = .empty,
+queued: std.ArrayList(protocol.QueuedPrompt) = .empty,
 /// The agent's status, as the core sent it last.
 status: protocol.Status = .{},
 /// The activity that shows. A short activity never shows, and one that
@@ -61,7 +61,7 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     if (self.agent.len > 0) gpa.free(self.agent);
     self.transcript.deinit();
     self.uploads.deinit(gpa);
-    for (self.queued.items) |prompt| gpa.free(prompt);
+    for (self.queued.items) |prompt| freeQueued(gpa, prompt);
     self.queued.deinit(gpa);
     self.status.deinit(gpa);
     if (self.failure) |text| gpa.free(text);
@@ -80,4 +80,9 @@ pub fn discardPrepend(self: *Feed, gpa: std.mem.Allocator) void {
     self.prepend_held.deinit(gpa);
     self.prepend_held = .empty;
     self.prepending = false;
+}
+
+pub fn freeQueued(gpa: std.mem.Allocator, prompt: protocol.QueuedPrompt) void {
+    gpa.free(prompt.text);
+    gpa.free(prompt.from);
 }

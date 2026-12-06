@@ -43,7 +43,12 @@ pub fn overLimit(settings: Settings, model: *const models.Entry, tokens: u64) bo
 /// A guess at the tokens of a message: four bytes each.
 pub fn estimate(message: Message) u64 {
     const bytes: usize = switch (message) {
-        .user, .summary => |text| text.len,
+        .user => |prompt| bytes: {
+            var sum: usize = 0;
+            for (prompt.parts()) |part| sum += part.len;
+            break :bytes sum;
+        },
+        .summary => |text| text.len,
         .assistant => |assistant| bytes: {
             var sum = assistant.text.len + assistant.thinking.len;
             for (assistant.tool_calls) |call| sum += call.name.len + call.args_json.len;
@@ -117,7 +122,7 @@ const filler: [400]u8 = @splat('x');
 fn sized(comptime tag: std.meta.Tag(Message), bytes: usize) Message {
     const text = filler[0..bytes];
     return switch (tag) {
-        .user => .{ .user = text },
+        .user => .{ .user = .{ .text = text } },
         .summary => .{ .summary = text },
         .tool_result => .{ .tool_result = .{ .call_id = "c", .text = text } },
         .assistant => .{ .assistant = .{ .text = text, .tool_calls = &.{} } },

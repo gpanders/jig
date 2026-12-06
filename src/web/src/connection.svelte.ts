@@ -258,7 +258,7 @@ export class Connection {
       case "queued_prompt": feed.queued.push(message.params); break;
       case "prompt_start":
         feed.queued.shift();
-        feed.transcript.prompt(message.params.text, message.params.time);
+        feed.transcript.prompt(message.params.text, message.params.time, message.params.from);
         break;
       case "prompts_returned":
         feed.queued.splice(0, message.params.count);

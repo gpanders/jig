@@ -91,7 +91,14 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.beginArray();
     try json.write(.{ .role = "system", .content = request.system });
     for (request.messages, 0..) |message, index| switch (message) {
-        .user => |text| try json.write(.{ .role = "user", .content = text }),
+        .user => |prompt| {
+            try json.beginObject();
+            try json.objectField("role");
+            try json.write("user");
+            try json.objectField("content");
+            try http.writeString(&json, &prompt.parts());
+            try json.endObject();
+        },
         // The format has no role for an event, so it goes as a marked user message.
         .event => |event| {
             try json.beginObject();
@@ -345,7 +352,7 @@ test "tool result images follow in a user message or become notes without vision
         .{ .id = "call_2", .name = "read", .args_json = "{}" },
     };
     const messages = [_]provider.Message{
-        .{ .user = "look" },
+        .{ .user = .{ .text = "look" } },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
         .{ .tool_result = .{ .call_id = "call_2", .text = "b.txt" } },
@@ -396,11 +403,13 @@ test "the body holds the model, the system prompt, each message and the tools" {
 
     const calls = [_]provider.ToolCall{.{ .id = "call-1", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
     const messages = [_]provider.Message{
-        .{ .user = "list" },
+        .{ .user = .{ .text = "list" } },
         .{ .assistant = .{ .text = "", .thinking = "list them", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "a.txt" } },
         .{ .assistant = .{ .text = "one file", .tool_calls = &.{} } },
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
+        .{ .user = .{ .text = "check it", .from = "s" } },
+        .{ .user = .{ .text = "checked", .from = "s/2" } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
     try writeBody(
@@ -421,13 +430,16 @@ test "the body holds the model, the system prompt, each message and the tools" {
     try testing.expectEqual(@as(i64, 4096), object.get("max_completion_tokens").?.integer);
 
     const sent = object.get("messages").?.array.items;
-    try testing.expectEqual(@as(usize, 6), sent.len);
+    try testing.expectEqual(@as(usize, 8), sent.len);
     // An event goes as a user message that says where it came from.
     try testing.expectEqualStrings("user", sent[5].object.get("role").?.string);
     try testing.expectEqualStrings(
         "<event source=\"bash\">job 1 \"x\" ended</event>",
         sent[5].object.get("content").?.string,
     );
+    try testing.expectEqualStrings("user", sent[6].object.get("role").?.string);
+    try testing.expectEqualStrings("<message from=\"0\">check it</message>", sent[6].object.get("content").?.string);
+    try testing.expectEqualStrings("<message from=\"2\">checked</message>", sent[7].object.get("content").?.string);
     try testing.expectEqualStrings("system", sent[0].object.get("role").?.string);
     try testing.expectEqualStrings("be brief", sent[0].object.get("content").?.string);
     try testing.expectEqualStrings("user", sent[1].object.get("role").?.string);

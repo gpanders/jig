@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { usePane } from "../context.ts";
+  import { agentNumber } from "../ids.ts";
   import { app } from "../state.svelte.ts";
+  import { workspace } from "../stream.ts";
   import Body from "./Body.svelte";
   import type { Item } from "./model.svelte.ts";
   import Reply from "./Reply.svelte";
@@ -8,10 +11,18 @@
   import ToolGroup from "./ToolGroup.svelte";
 
   let { item }: { item: Item } = $props();
+  const pane = usePane();
 </script>
 
 {#if item.kind === "user"}
-  <div class="user"><Stamp time={item.time} />{item.text}</div>
+  <div class="user">
+    <Stamp time={item.time} />
+    {#if item.from}
+      <button class="from" title="Show this agent" onclick={() => workspace.show(pane, item.from)}
+        >From agent {agentNumber(item.from)}</button
+      >
+    {/if}{item.text}
+  </div>
 {:else if item.kind === "assistant"}
   <Reply {item} />
 {:else if item.kind === "thinking"}
@@ -55,6 +66,17 @@
     border-radius: 14px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .from {
+    display: block;
+    border: 0;
+    padding: 0;
+    margin-bottom: 4px;
+    background: none;
+    color: var(--muted);
+    font-size: var(--smaller);
+    text-decoration: underline;
+    cursor: pointer;
   }
   .thinking { color: var(--muted); font-style: italic; white-space: pre-wrap; overflow-wrap: anywhere; }
   .thinking > summary { cursor: pointer; font-style: normal; font-size: var(--small); }
