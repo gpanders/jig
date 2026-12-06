@@ -2610,10 +2610,6 @@ pub const Core = struct {
                     arena.print("not run: agent {d} is still running", .{number}) catch "agent is still running",
                     true,
                 ),
-                .full => tools.plainResult(arena, arena.print(
-                    "not run: jig.limits.agents allows {d} child agent{s} at once",
-                    .{ self.limits.agents orelse 0, if ((self.limits.agents orelse 0) == 1) "" else "s" },
-                ) catch "not run: too many child agents run at once", true),
             };
         }
 
@@ -2818,8 +2814,6 @@ pub const Core = struct {
             /// The loop owns the session and drives its run.
             started,
             out_of_memory,
-            /// As many child agents run as `jig.limits.agents` allows.
-            full,
             already_running,
             stopping,
         };
@@ -12379,44 +12373,6 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
     try testing.expectEqualStrings("agent 2 finished\n\ndeep", middle[middle.len - 1].event.text);
     const back = harness.script.answered(6).?.messages;
     try testing.expectEqualStrings("agent 1 finished\n\na done", back[back.len - 1].event.text);
-}
-
-test "a child agent past jig.limits.agents does not run" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var kinds: tools.agent.Agents = .{};
-    const registry = try agentRegistry(arena, &kinds);
-    var options = testOptions(&.{});
-    options.registry = &registry;
-    options.limits = .{ .agents = 0 };
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{
-            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
-            .finish = .tool_calls,
-        },
-        .{
-            .calls = &.{toolCall("w", "job__wait", "{\"id\":1,\"timeout\":5}")},
-            .finish = .tool_calls,
-        },
-        .{ .text = &.{"done"} },
-    }, options);
-    defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
-
-    try harness.run("go");
-    const messages = harness.request(2).messages;
-    var wait_result: ?[]const u8 = null;
-    for (messages) |msg| switch (msg) {
-        .tool_result => |res| if (std.mem.eql(u8, res.call_id, "w")) {
-            wait_result = res.text;
-        },
-        else => {},
-    };
-    try testing.expect(
-        std.mem.find(u8, wait_result orelse "", "not run: jig.limits.agents allows 0 child agents at once") != null,
-    );
 }
 
 test "consecutive read-only tool calls run concurrently while mutating calls run serially" {

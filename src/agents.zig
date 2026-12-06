@@ -10,8 +10,6 @@ const Io = std.Io;
 
 /// `jig.limits`.
 pub const Limits = struct {
-    /// How many agents below the root run at once. Null means unlimited.
-    agents: ?u32 = 8,
     /// How many levels of agents the root agent can have below it. Null means unlimited.
     depth: ?u32 = 2,
 };

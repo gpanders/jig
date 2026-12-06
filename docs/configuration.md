@@ -369,7 +369,6 @@ jig.agents.reviewer = {
 
 | Field in `jig.limits` | Default | Description |
 | --- | --- | --- |
-| `agents` | `8` | How many child agents run at once, at all depths. An `agent` call past the limit fails without starting a child agent. `nil` removes the limit. |
 | `depth` | `2` | How many levels of child agents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns child agents off; `nil` removes the limit. |
 
 When session saving is active, Jig writes each child agent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Child agents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. The model sees the number in the child agent's reply. A child agent's id is `<session id>/<number>`.

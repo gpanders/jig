@@ -3518,7 +3518,6 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
     const session = spawn.session;
     if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
-    if (core.limits.agents) |limit| if (self.childCount() >= limit) return answerSpawn(core, spawn, .full);
     const child = core.gpa.create(Node) catch return answerSpawn(core, spawn, .out_of_memory);
     const parent = self.agentWith(session.caller.?).?;
     const child_title = core.gpa.dupe(u8, session.title) catch {
