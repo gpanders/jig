@@ -991,6 +991,8 @@ pub const Node = struct {
     machine: Agent = .{},
     /// Its id, as `Session.id` holds it.
     id: []const u8,
+    /// Its number in the tree. The root is 0.
+    number: u32 = 0,
     /// The wire id of the call that started it. Empty for the root.
     call: []const u8 = "",
     /// The name of its definition.
@@ -1039,8 +1041,6 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
-    /// How its last run ended, for the work that tracks it.
-    ended: Agent.Reply = .last_reply,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
@@ -1058,7 +1058,6 @@ pub const Node = struct {
         };
     }
 
-    /// What UIs learn of an agent. Borrows from it.
     /// A node for `session` below `parent`, with no title or cwd yet.
     fn init(loop: *Loop, session: *Session, parent: ?*Node) Node {
         return .{
@@ -1066,6 +1065,7 @@ pub const Node = struct {
             .session = session,
             .machine = .{ .max_retries = loop.core.retry.max_retries },
             .id = session.id,
+            .number = session.number,
             .call = session.call_id,
             .name = if (session.agent) |definition| definition.name else agents.default.name,
             .abort = &session.abort,
@@ -1710,8 +1710,7 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
 fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
     const jid = owned.job_id.load(.acquire);
     if (jid == 0) return;
-    const jobs = self.core.jobs orelse return;
-    const updated = jobs.updateProgress(self.core.gpa, jid, text) orelse return;
+    const updated = self.core.jobs.updateProgress(self.core.gpa, jid, text) orelse return;
     if (updated.call_id.len == 0) return updated.deinit(self.core.gpa);
     if (self.core.registry.hasRenderProgress(updated.tool)) {
         self.dispatchRenderProgress(.{
@@ -1843,10 +1842,9 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
 }
 
 fn describeJobs(self: *Loop, accept: []const []const u8) Allocator.Error![]const protocol.Job {
-    const jobs = self.core.jobs orelse return &.{};
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
-    const raw = try jobs.snapshot(arena_state.allocator());
+    const raw = try self.core.jobs.snapshot(arena_state.allocator());
     const gpa = self.core.gpa;
     const list = try gpa.alloc(protocol.Job, raw.len);
     var made: usize = 0;
@@ -1884,7 +1882,7 @@ fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
     return list;
 }
 
-fn parseJobId(session_id: []const u8, raw: []const u8) ?u32 {
+fn parseTreeNumber(session_id: []const u8, raw: []const u8) ?u32 {
     if (!std.mem.startsWith(u8, raw, session_id)) return null;
     const rest = raw[session_id.len..];
     if (rest.len < 2 or rest[0] != '/') return null;
@@ -2455,9 +2453,8 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .stop_job => |req| {
             defer self.core.gpa.free(req.id);
             if (!self.clients.isAttached(reply.to)) return self.fail(reply, .not_attached);
-            const num = parseJobId(self.core.id, req.id) orelse return self.fail(reply, .invalid);
-            const jobs = self.core.jobs orelse return self.fail(reply, .unknown_job);
-            switch (jobs.stopById(num)) {
+            const num = parseTreeNumber(self.core.id, req.id) orelse return self.fail(reply, .invalid);
+            switch (self.core.jobs.stopById(num)) {
                 .not_found => return self.fail(reply, .unknown_job),
                 .stopped, .not_running => self.answer(reply, .stop_job),
             }
@@ -2517,7 +2514,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
 /// Whether a prompt runs or waits, or a job or a child agent runs. A new core
 /// cannot go on with them.
 fn busy(self: *Loop) bool {
-    const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
+    const jobs_run = self.core.jobs.running() > 0;
     return self.anyRuns() or self.rootAgent().queued.items.len > 0 or jobs_run or self.childCount() > 0;
 }
 
@@ -2525,7 +2522,7 @@ fn busy(self: *Loop) bool {
 /// Queued root prompts and waiting root events are flushed to the journal
 /// right before exec and do not block the safe point.
 fn atSafePoint(self: *const Loop) bool {
-    const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
+    const jobs_run = self.core.jobs.running() > 0;
     return !self.anyRuns() and
         !self.rootAgentConst().manual_compact and
         !jobs_run and
@@ -2574,7 +2571,7 @@ fn forceForRestart(self: *Loop) void {
     const core = self.core;
     const gpa = core.gpa;
     const root = self.rootAgent();
-    const jobs_run = if (core.jobs) |jobs| jobs.running() > 0 else false;
+    const jobs_run = core.jobs.running() > 0;
     if (root.isActive() or root.queued.items.len > 0 or root.events.items.len > 0 or
         self.childCount() > 0 or jobs_run)
     {
@@ -2590,7 +2587,7 @@ fn forceForRestart(self: *Loop) void {
             session.abort.set(core.io);
         }
     }
-    if (core.jobs) |jobs| jobs.stopAll();
+    core.jobs.stopAll();
     {
         self.tree.list.lockPointers();
         defer self.tree.list.unlockPointers();
@@ -2661,7 +2658,7 @@ fn flushPendingForRestart(self: *Loop) void {
 
 fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     if (self.restart_forced) return "forcing restart";
-    const total_jobs = if (self.core.jobs) |jobs| jobs.running() else 0;
+    const total_jobs = self.core.jobs.running();
     const running = @max(total_jobs, self.childCount());
     const root_busy = self.rootAgentConst().isActive() or self.rootAgentConst().manual_compact;
     if (root_busy and running == 0) return "end of turn";
@@ -2984,11 +2981,10 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
 }
 
 fn replayJobOutputs(self: *Loop, agent: *const Node) void {
-    const jobs = self.core.jobs orelse return;
     const gpa = self.core.gpa;
     var tail_arena: std.heap.ArenaAllocator = .init(gpa);
     defer tail_arena.deinit();
-    const tails = jobs.runningOutputs(tail_arena.allocator(), agent.id, tools.max_output_bytes) catch &.{};
+    const tails = self.core.jobs.runningOutputs(tail_arena.allocator(), agent.id, tools.max_output_bytes) catch &.{};
     for (tails) |entry| {
         if (entry.call_id.len == 0) continue;
         const call_id = gpa.dupe(u8, entry.call_id) catch continue;
@@ -3316,14 +3312,14 @@ fn endIfAlone(self: *Loop) void {
 /// Displays an event to the user and delivers it to the target agent.
 fn deliverWake(self: *Loop, given: Core.Wake) void {
     const gpa = self.core.gpa;
-    if (given.job_id != 0) if (self.core.jobs) |jobs| {
+    if (given.job_id != 0) {
         var removed: [16]u32 = undefined;
-        for (jobs.markNotified(given.job_id, &removed)) |id| {
+        for (self.core.jobs.markNotified(given.job_id, &removed)) |id| {
             if (gpa.print("{s}/{d}", .{ self.core.id, id })) |wire_id| {
                 self.send(.{ .job_remove = wire_id });
             } else |_| {}
         }
-    };
+    }
     const pending: PendingEvent = .{ .event = given.event, .body = given.body };
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
@@ -3333,8 +3329,7 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
 }
 
 fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
-    const jobs = self.core.jobs orelse return false;
-    return jobs.runningFor(agent.id) > 0;
+    return self.core.jobs.runningFor(agent.id) > 0;
 }
 
 fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
@@ -3353,16 +3348,15 @@ fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
 }
 
 /// The number of `agent` in its tree. The root is 0.
-fn numberOf(self: *Loop, agent: *const Node) u32 {
-    return self.agentNumber(agent.id) orelse 0;
+fn numberOf(_: *const Loop, agent: *const Node) u32 {
+    return agent.number;
 }
 
 fn agentNumbered(self: *Loop, number: u32) ?*Node {
-    if (number == 0) return self.rootAgent();
-    assert(self.core.id.len <= Journal.id_len);
-    var buffer: [Journal.id_len + 16]u8 = undefined;
-    const id = std.mem.print(&buffer, "{s}/{d}", .{ self.core.id, number }) catch return null;
-    return self.agentWith(id);
+    for (self.tree.all()) |agent| {
+        if (agent.number == number) return agent;
+    }
+    return null;
 }
 
 /// Whether `agent` is below `above` in the tree.
@@ -3827,16 +3821,14 @@ fn freeChild(self: *Loop, agent: *Node) void {
     gpa.destroy(agent);
 }
 
-/// Records how the run of `agent` ended, for the work that tracks it. Stops
-/// the jobs of a stopped agent. A stopped agent takes prompts again unless
-/// the core stops.
-fn quiesced(self: *Loop, agent: *Node, reply: Agent.Reply) void {
+/// Stops the jobs of a stopped agent. A stopped agent takes prompts again
+/// unless the core stops.
+fn quiesced(self: *Loop, agent: *Node) void {
     if (agent.machine.stopping) {
-        if (self.core.jobs) |jobs| jobs.stopFor(agent.id);
+        self.core.jobs.stopFor(agent.id);
         self.dropInput(agent);
         if (!self.stopping) agent.machine.stopping = false;
     }
-    agent.ended = reply;
 }
 
 /// Completes the work that tracks `agent`, which is quiescent.
@@ -3899,10 +3891,10 @@ const WorkOutcome = struct {
 /// The result of the work on `agent`: a header, then its last reply or why
 /// its run ended.
 fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
-    const reply_kind = agent.ended;
+    const oom = agent.machine.out_of_memory;
     const session = agent.session.?;
     const reply = lastText(session);
-    const ending: []const u8 = if (reply_kind == .out_of_memory)
+    const ending: []const u8 = if (oom)
         "the child agent ran out of memory"
     else if (session.restart_interrupted.load(.acquire))
         Session.restart_aborted
@@ -3912,7 +3904,7 @@ fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
         session.problem.items;
     const job_status: tools.Jobs.Status = if (session.abort.isSet())
         .stopped
-    else if (reply_kind == .out_of_memory or session.problem.items.len > 0)
+    else if (oom or session.problem.items.len > 0)
         .failed
     else
         .completed;
@@ -4056,7 +4048,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 if (agent.parent == null) self.sendNotice(.err, "out of memory");
             },
         },
-        .quiesced => |reply| self.quiesced(agent, reply),
+        .quiesced => self.quiesced(agent),
         .run => |run_cmd| {
             if (self.executeRun(agent, run_cmd, commands[index + 1 ..])) |event| return event;
         },
@@ -4718,22 +4710,10 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
 fn agentFile(self: *Loop, id: []const u8) ?std.Io.File {
     const core = self.core;
     const dir = core.session_dir orelse return null;
-    const number = self.agentNumber(id) orelse return null;
+    const number = parseTreeNumber(core.id, id) orelse return null;
     var path_buf: [Journal.id_len + 32]u8 = undefined;
     const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
     return dir.openFile(self.core.io, path, .{ .mode = .read_only }) catch null;
-}
-
-/// The number of the child agent `id` of this tree. Null when `id` names
-/// none.
-fn agentNumber(self: *Loop, id: []const u8) ?u32 {
-    const core = self.core;
-    if (!std.mem.startsWith(u8, id, core.id)) return null;
-    const rest = id[core.id.len..];
-    if (rest.len < 2 or rest[0] != '/') return null;
-    const number = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
-    if (number == 0) return null;
-    return number;
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {

@@ -100,9 +100,8 @@ pub const Command = union(enum) {
     /// them for `take_input`.
     show_prompts,
     notice: Problem,
-    /// It has no run, no child agent that runs and no job that runs. Its
-    /// reply goes to the agent that waits for it.
-    quiesced: Reply,
+    /// It has no run, no child agent that runs and no job that runs.
+    quiesced,
 };
 
 pub const Problem = enum {
@@ -110,16 +109,6 @@ pub const Problem = enum {
     continue_limit,
     interrupted,
     out_of_memory,
-};
-
-/// The reply for the agent that waits for this agent to become quiescent.
-pub const Reply = enum {
-    /// Its last reply.
-    last_reply,
-    /// Its last reply, and that its run ended for lack of memory.
-    out_of_memory,
-    /// Nothing, because the core stops.
-    none,
 };
 
 /// Whether a run or its hooks run.
@@ -172,6 +161,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
         .interrupt => |kind| self.interrupt(kind, out),
         .stop => {
             self.stopping = true;
+            self.out_of_memory = false;
             self.queued = 0;
             self.waiting_for_user = true;
             self.interrupt(.stop, out);
@@ -317,8 +307,7 @@ fn settle(self: *Agent, out: *Commands) void {
 
 fn quiesce(self: *Agent, out: *Commands) void {
     assert(self.state == .idle);
-    const reply: Reply = if (self.stopping) .none else if (self.out_of_memory) .out_of_memory else .last_reply;
-    out.appendAssumeCapacity(.{ .quiesced = reply });
+    out.appendAssumeCapacity(.quiesced);
 }
 
 fn interrupt(self: *Agent, kind: Run.Interrupt, out: *Commands) void {
@@ -352,7 +341,7 @@ fn expectSteps(agent: *Agent, steps: []const Step) !void {
 const started = [_]Command{ .take_input, .{ .run_hooks = .start } };
 const begun_first = [_]Command{ .{ .run = .add_events }, .{ .run = .check_model } };
 const begun = [_]Command{ .take_input, .{ .run = .add_events }, .{ .run = .check_model } };
-const quiesced = [_]Command{.{ .quiesced = .last_reply }};
+const quiesced = [_]Command{.quiesced};
 const unavailable: Event = .{ .run = .{ .model = .unavailable } };
 const run_unavailable = [_]Command{ .{ .run = .{ .notice = .model_unavailable } }, .{ .run = .{ .end = .done } } };
 
@@ -538,7 +527,7 @@ test "out of memory ends the run, and the agent becomes quiescent and says so" {
         },
         .{
             .{ .hooks_ran = .end },
-            &.{ .return_prompts, .{ .quiesced = .out_of_memory } },
+            &.{ .return_prompts, .quiesced },
         },
     });
 }
@@ -558,6 +547,6 @@ test "stop ends the run, and the agent becomes quiescent without a reply" {
                 .{ .run_hooks = .end },
             },
         },
-        .{ .{ .hooks_ran = .end }, &.{.{ .quiesced = .none }} },
+        .{ .{ .hooks_ran = .end }, &quiesced },
     });
 }

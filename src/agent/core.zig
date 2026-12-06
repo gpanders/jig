@@ -58,7 +58,7 @@ pub const Core = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
-    jobs: ?*Jobs,
+    jobs: *Jobs,
     /// Internal job table created when `Options.jobs` is null, so child agent
     /// jobs always work in `Core`.
     owned_jobs: ?*Jobs = null,
@@ -170,14 +170,6 @@ pub const Core = struct {
         stop: ?[]const u8,
         prompt: []const u8,
         event: provider.Event,
-
-        pub fn deinit(self: InterruptCause, gpa: std.mem.Allocator) void {
-            switch (self) {
-                .stop => |reason| if (reason) |text| gpa.free(text),
-                .prompt => |text| gpa.free(text),
-                .event => |ev| ev.deinit(gpa),
-            }
-        }
     };
 
     pub const JobOutput = struct {
@@ -680,7 +672,7 @@ pub const Core = struct {
         self.loop_running.store(true, .release);
         errdefer self.loop_running.store(false, .release);
         self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
-        if (self.jobs) |jobs| jobs.listen(.{
+        self.jobs.listen(.{
             .ctx = self,
             .send = jobEnded,
             .ack_on_deliver = true,
@@ -995,11 +987,7 @@ pub const Core = struct {
         session.title_dirty = true;
     }
 
-    /// Returns a copy of the current title of `agent` (empty string when
-    /// unset), or null if no agent has that id. An empty `agent` names the
-    /// root.
-    /// The working directory of the agent `agent`, from any task. Null
-    /// when it does not run.
+    /// The working directory of `agent`, from any task. Null when it does not run.
     pub fn cwdOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
@@ -1007,6 +995,8 @@ pub const Core = struct {
         return try gpa.dupe(u8, session.place.cwd);
     }
 
+    /// Returns a copy of `agent`'s current title (empty string when unset), or
+    /// null if no agent has that id. An empty `agent` names the root.
     pub fn titleOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
@@ -1294,7 +1284,6 @@ pub const Core = struct {
     const EnteredSnapshot = struct {
         place: *Place,
         depth: u32,
-        agent_id: []const u8,
         metadata: tools.Context.Metadata,
     };
 
@@ -1316,13 +1305,11 @@ pub const Core = struct {
         defer self.status_lock.unlock(self.io);
         const session = self.sessionWith(agent) orelse return null;
         const metadata = try self.snapshotMetadataLocked(arena, session);
-        const agent_id = try arena.dupe(u8, session.agentId());
         const place = session.place;
         self.enter(place);
         return .{
             .place = place,
             .depth = session.depth,
-            .agent_id = agent_id,
             .metadata = metadata,
         };
     }
@@ -1575,17 +1562,13 @@ pub const Core = struct {
         const self: *Core = @ptrCast(@alignCast(ctx));
         var dropped: [16]u32 = undefined;
         const event = self.textEvent(tool, text) catch {
-            if (self.jobs) |jobs| {
-                for (jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
-            }
+            for (self.jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
             _ = self.postEvent(.jobs_changed);
             return;
         };
         const target: ?[]const u8 = if (agent_id.len > 0) self.gpa.dupe(u8, agent_id) catch {
             event.deinit(self.gpa);
-            if (self.jobs) |jobs| {
-                for (jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
-            }
+            for (self.jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
             _ = self.postEvent(.jobs_changed);
             return;
         } else null;
@@ -1707,9 +1690,7 @@ pub const Core = struct {
 
     pub fn stop(self: *Core) void {
         // While the loop runs, so that a report on its way can still reach it.
-        if (self.loop_task != null) {
-            if (self.jobs) |jobs| jobs.listen(null);
-        }
+        if (self.loop_task != null) self.jobs.listen(null);
         // The loop takes the queued requests before `stop`.
         self.inbox.close(self.io);
         if (self.loop_task) |*task| {
@@ -1720,7 +1701,7 @@ pub const Core = struct {
         }
         self.events.close(self.io);
         self.drainEvents();
-        if (self.jobs) |jobs| jobs.shutdown();
+        self.jobs.shutdown();
     }
 
     pub fn deinit(self: *Core) void {
@@ -2127,9 +2108,7 @@ pub const Core = struct {
             }
             break :blk .{};
         };
-        if (work.job_id) |jid| {
-            if (self.jobs) |jobs| jobs.setDisplay(jid, work.seq, block);
-        }
+        if (work.job_id) |jid| self.jobs.setDisplay(jid, work.seq, block);
         const owner = self.gpa.dupe(u8, work.agent) catch {
             block.deinit(self.gpa);
             self.events.putUncancelable(self.io, .{ .progress_rendered = null }) catch unreachable;
@@ -2433,28 +2412,30 @@ pub const Core = struct {
         err: []const u8,
     };
 
-    fn createChildSession(
-        self: *Core,
-        arena: std.mem.Allocator,
+    const ChildSessionOptions = struct {
         caller_id: []const u8,
-        call_id: []const u8,
+        call_id: []const u8 = "",
         depth: u32,
-        quiet: bool,
+        quiet: bool = false,
         title: []const u8,
         parent: tools.Context.Metadata,
         definition: *const agents.Definition,
         place: *Place,
-    ) ChildSession {
+    };
+
+    fn createChildSession(self: *Core, arena: std.mem.Allocator, opts: ChildSessionOptions) ChildSession {
         const out_of_memory = "the child agent ran out of memory";
         if (self.limits.depth) |limit| {
-            if (depth >= limit) return .{ .err = "not run: maximum agent depth reached" };
+            if (opts.depth >= limit) return .{ .err = "not run: maximum agent depth reached" };
         }
-        var above = (parent.agent orelse if (place.agents) |set| set.root() else &agents.default).*;
-        if (parent.model) |name| above.model = name;
-        if (parent.thinking) |text| above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
-        const inherited = agents.inherit(arena, definition.*, above) catch
+        var above = (opts.parent.agent orelse if (opts.place.agents) |set| set.root() else &agents.default).*;
+        if (opts.parent.model) |name| above.model = name;
+        if (opts.parent.thinking) |text| {
+            above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
+        }
+        const inherited = agents.inherit(arena, opts.definition.*, above) catch
             return .{ .err = out_of_memory };
-        const selection = self.selectionFor(&inherited, caller_id) orelse {
+        const selection = self.selectionFor(&inherited, opts.caller_id) orelse {
             const text = if (inherited.model) |model_name|
                 arena.print(
                     "not run: the model {s} of the agent {s} is not available",
@@ -2465,14 +2446,14 @@ pub const Core = struct {
             return .{ .err = text };
         };
         const session = Session.create(self, .{
-            .caller = caller_id,
-            .call_id = call_id,
-            .depth = depth + 1,
-            .quiet = quiet,
-            .title = title,
+            .caller = opts.caller_id,
+            .call_id = opts.call_id,
+            .depth = opts.depth + 1,
+            .quiet = opts.quiet,
+            .title = opts.title,
             .agent = inherited,
             .selection = selection,
-            .place = place,
+            .place = opts.place,
         }) catch return .{ .err = out_of_memory };
         return .{ .ok = session };
     }
@@ -2530,34 +2511,21 @@ pub const Core = struct {
             return .{ .err = text };
         };
 
-        const session = switch (self.createChildSession(
-            arena,
-            caller,
-            "",
-            snap.depth,
-            false,
-            title,
-            snap.metadata,
-            definition,
-            snap.place,
-        )) {
+        const session = switch (self.createChildSession(arena, .{
+            .caller_id = caller,
+            .depth = snap.depth,
+            .title = title,
+            .parent = snap.metadata,
+            .definition = definition,
+            .place = snap.place,
+        })) {
             .ok => |s| s,
             .err => |msg| return .{ .err = msg },
         };
         const number = session.number;
         if (self.registerChild(arena, session)) |err| return .{ .err = err };
         if (prompt) |text| {
-            var abort: Latch = .{};
-            const context: tools.Context = .{
-                .io = self.io,
-                .environ = self.environ,
-                .abort = &abort,
-                .background = true,
-                .jobs = self.jobs,
-                .depth = snap.depth,
-                .metadata = snap.metadata,
-            };
-            const sent = sendMessage(self, context, arena, &.{number}, text, false);
+            const sent = self.sendInternal(arena, caller, "", &.{number}, text, false);
             if (sent.is_error) return .{ .err = sent.text };
         }
         return .{ .ok = number };
@@ -2577,17 +2545,16 @@ pub const Core = struct {
         const place = self.enterPlaceOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
         defer self.leave(place);
-        const session = switch (self.createChildSession(
-            arena,
-            caller_id,
-            tool_ctx.call_id,
-            tool_ctx.depth,
-            tool_ctx.hidden,
-            title,
-            parent,
-            definition,
-            place,
-        )) {
+        const session = switch (self.createChildSession(arena, .{
+            .caller_id = caller_id,
+            .call_id = tool_ctx.call_id,
+            .depth = tool_ctx.depth,
+            .quiet = tool_ctx.hidden,
+            .title = title,
+            .parent = parent,
+            .definition = definition,
+            .place = place,
+        })) {
             .ok => |s| s,
             .err => |msg| return tools.plainResult(arena, msg, true),
         };
@@ -2603,13 +2570,25 @@ pub const Core = struct {
         interrupt: bool,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
+        const sender = tool_ctx.metadata.agent_id orelse self.id;
+        return self.sendInternal(arena, sender, tool_ctx.call_id, to, text, interrupt);
+    }
+
+    fn sendInternal(
+        self: *Core,
+        arena: std.mem.Allocator,
+        sender: ?[]const u8,
+        call_id: []const u8,
+        to: []const u32,
+        text: []const u8,
+        interrupt: bool,
+    ) tools.Result {
         if (to.len == 0) return tools.plainResult(arena, "not sent: no recipients", true);
         if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
-        const sender = tool_ctx.metadata.agent_id orelse self.id;
         var sending: Sending = .{ .sender = sender, .to = to, .text = text, .interrupt = interrupt, .arena = arena };
         if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
-        return self.reportSent(tool_ctx, arena, &sending) catch
+        return self.reportSent(call_id, arena, &sending) catch
             tools.plainResult(arena, "the message ran out of memory", true);
     }
 
@@ -2617,7 +2596,7 @@ pub const Core = struct {
     /// for each recipient. An error when no recipient got the message.
     fn reportSent(
         self: *Core,
-        tool_ctx: tools.Context,
+        call_id: []const u8,
         arena: std.mem.Allocator,
         sending: *const Sending,
     ) !tools.Result {
@@ -2627,7 +2606,7 @@ pub const Core = struct {
             else => {},
         };
         for (sending.lines) |line| switch (line.outcome) {
-            .created => |work| self.startWork(tool_ctx, arena, work, line.number),
+            .created => |work| self.startWork(call_id, arena, work, line.number),
             else => {},
         };
         var out: std.Io.Writer.Allocating = .init(arena);
@@ -2652,16 +2631,11 @@ pub const Core = struct {
         return tools.plainResult(arena, out.written(), !any_sent);
     }
 
-    /// Starts the job that tracks `work` for its owner, or none when jobs
-    /// cannot run here. Caller keeps its own reference to `work`.
-    fn startWork(self: *Core, tool_ctx: tools.Context, arena: std.mem.Allocator, work: *Work, number: u32) void {
-        const jobs = self.jobs orelse {
-            work.setJob(0);
-            return;
-        };
+    /// Starts the job that tracks `work` for its owner. Caller keeps its own reference to `work`.
+    fn startWork(self: *Core, call_id: []const u8, arena: std.mem.Allocator, work: *Work, number: u32) void {
         const label = arena.print("agent {d}", .{number}) catch "agent";
         work.retain();
-        const job_id = jobs.startTask(work.owner, work.task(label, tool_ctx.call_id)) catch {
+        const job_id = self.jobs.startTask(work.owner, work.task(label, call_id)) catch {
             work.setJob(0);
             work.release();
             return;
@@ -2679,38 +2653,7 @@ pub const Core = struct {
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
-        if (to.len == 0) return tools.plainResult(arena, "not sent: no recipients", true);
-        if (!self.loop_running.load(.acquire)) return tools.plainResult(arena, "not sent: jig is not running", true);
-        const agent = caller orelse {
-            var sending: Sending = .{
-                .sender = null,
-                .to = to,
-                .text = text,
-                .interrupt = interrupt,
-                .arena = arena,
-            };
-            if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
-            if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
-            var abort: Latch = .{};
-            const context: tools.Context = .{ .io = self.io, .environ = self.environ, .abort = &abort };
-            return self.reportSent(context, arena, &sending) catch
-                tools.plainResult(arena, "the message ran out of memory", true);
-        };
-        const snap = (self.enterSessionSnapshot(arena, agent) catch
-            return tools.plainResult(arena, "not sent: out of memory", true)) orelse
-            return tools.plainResult(arena, "not sent: the agent does not run any more", true);
-        defer self.leave(snap.place);
-        var abort: Latch = .{};
-        const context: tools.Context = .{
-            .io = self.io,
-            .environ = self.environ,
-            .abort = &abort,
-            .background = true,
-            .jobs = self.jobs,
-            .depth = snap.depth,
-            .metadata = snap.metadata,
-        };
-        return sendMessage(self, context, arena, to, text, interrupt);
+        return self.sendInternal(arena, caller, "", to, text, interrupt);
     }
 
     /// Waits until the agent `number` is quiescent, as `caller` (an agent id,
@@ -2883,12 +2826,8 @@ pub const Core = struct {
             .failed => |reason| return tools.plainResult(arena, reason, true),
         };
 
-        const jobs = self.jobs orelse {
-            work.setJob(0);
-            return startedResult(arena, agent_id, number, null);
-        };
         work.retain();
-        const job_id = jobs.startTask(caller_id, work.task(
+        const job_id = self.jobs.startTask(caller_id, work.task(
             if (tool_ctx.call_summary.len > 0) tool_ctx.call_summary else title,
             tool_ctx.call_id,
         )) catch {

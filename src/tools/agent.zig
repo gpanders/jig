@@ -289,10 +289,15 @@ fn renderMessage(
     const args = std.json.parseFromSliceLeaky(MessageArgs, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return .{ .summary = try tools.content.text(arena, args_json) };
     const to = try recipients(arena, args.to) orelse return .{ .summary = try tools.content.text(arena, args_json) };
-    const numbers = try arena.alloc([]const u8, to.len);
-    for (to, numbers) |number, *text| text.* = try arena.print("{d}", .{number});
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writer.writeAll("to ") catch return error.OutOfMemory;
+    for (to, 0..) |number, index| {
+        if (index > 0) writer.writeAll(", ") catch return error.OutOfMemory;
+        writer.print("{d}", .{number}) catch return error.OutOfMemory;
+    }
     return .{
-        .summary = try tools.content.text(arena, try arena.print("to {s}", .{try std.mem.join(arena, ", ", numbers)})),
+        .summary = try tools.content.text(arena, out.written()),
         .body = try tools.content.markdownBody(arena, args.text),
     };
 }
