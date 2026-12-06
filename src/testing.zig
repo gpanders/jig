@@ -229,11 +229,11 @@ pub fn isActionState(message: protocol.Message) bool {
     return message == .actions;
 }
 
-/// Returns true for session state notifications: status, agent updates,
-/// the queue, and active actions.
+/// Returns true for session state and lifecycle notifications: status, agent updates,
+/// the queue, active actions, and run/turn boundaries.
 pub fn isState(message: protocol.Message) bool {
     return switch (message) {
-        .actions, .status, .agent_update, .queued_prompt => true,
+        .actions, .status, .agent_update, .queued_prompt, .run_start, .turn_end, .run_end => true,
         else => false,
     };
 }

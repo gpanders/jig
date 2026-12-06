@@ -263,13 +263,16 @@ export class Connection {
         break;
       case "usage": feed.usage = message.params; break;
       case "actions": feed.available = new SvelteMap(message.params.map((action) => [action.name, action])); break;
-      case "status": {
-        const ended = feed.running && !message.params.run;
+      case "status":
         feed.setStatus(message.params);
         this.line = null;
-        if (ended) listSessions();
         break;
-      }
+      case "run_start":
+      case "turn_end":
+        break;
+      case "run_end":
+        listSessions();
+        break;
       default: return false;
     }
     return true;

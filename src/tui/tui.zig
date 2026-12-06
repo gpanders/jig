@@ -1410,6 +1410,7 @@ pub const Tui = struct {
                         if (updated_job and !feed.replaying) try self.showChrome();
                     },
                     .reply_start => feed.transcript.apply(update),
+                    .run_start, .turn_end, .run_end => {},
                     .text_delta,
                     .thinking_delta,
                     .stream_discard,

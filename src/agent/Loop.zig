@@ -631,6 +631,9 @@ const Clients = struct {
             .compaction,
             .queued_prompt,
             .prompt_start,
+            .run_start,
+            .turn_end,
+            .run_end,
             .prompts_returned,
             .status,
             .actions,
@@ -1789,8 +1792,8 @@ fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Status.Retry) void {
     self.sendTo(agent, .{ .status = self.status(agent) catch return });
 }
 
-/// Sends the status of `agent` when its activity changed.
-fn showActivity(self: *Loop, agent: *Node) void {
+/// Updates `agent.reported` and returns whether it changed.
+fn syncActivity(self: *Loop, agent: *Node) bool {
     const wanted: ?protocol.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
         .idle => if (agent.compacting) .{
@@ -1800,9 +1803,14 @@ fn showActivity(self: *Loop, agent: *Node) void {
         } else null,
     };
     const next: ?Reported = if (wanted) |activity| .from(activity) else null;
-    if (Reported.same(agent.reported, next)) return;
+    if (Reported.same(agent.reported, next)) return false;
     agent.reported = next;
-    self.sendStatus(agent);
+    return true;
+}
+
+/// Sends the status of `agent` when its activity changed.
+fn showActivity(self: *Loop, agent: *Node) void {
+    if (self.syncActivity(agent)) self.sendStatus(agent);
 }
 
 /// Tells the subscribers of `agent` its status, and every UI the
@@ -1937,13 +1945,6 @@ fn parseTreeNumber(session_id: []const u8, raw: []const u8) ?u32 {
     if (rest.len < 2 or rest[0] != '/') return null;
     const num = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
     return if (num == 0) null else num;
-}
-
-/// Tells the UI that a run of `agent` started now.
-fn showRun(self: *Loop, agent: *Node) void {
-    const now = std.Io.Clock.real.now(self.core.io).toMilliseconds();
-    agent.run_started_ms = now;
-    self.sendStatus(agent);
 }
 
 /// Tracks the active tool call from its messages so actions route
@@ -2271,19 +2272,24 @@ fn stateOf(agent: *const Node) protocol.Status.State {
 
 /// Sends the status and actions of `agent` when its state or quiescence changed.
 fn showState(self: *Loop, agent: *Node) void {
+    self.applyState(agent, false);
+}
+
+fn applyState(self: *Loop, agent: *Node, force_status: bool) void {
     const now = stateOf(agent);
     const now_quiescent = self.isQuiescent(agent);
     const state_changed = now != agent.state;
     const quiescence_changed = now_quiescent != agent.quiescent;
-    if (!state_changed and !quiescence_changed) return;
+    const activity_changed = self.syncActivity(agent);
+    if (!state_changed and !quiescence_changed and !activity_changed and !force_status) return;
     agent.state = now;
     agent.quiescent = now_quiescent;
     if (quiescence_changed and now_quiescent) {
         self.finishWork(agent);
         if (agent.parent != null) self.unload_pending = true;
     }
-    if (state_changed) self.sendStatus(agent);
-    self.publishFor(agent, false);
+    if (state_changed or activity_changed or force_status) self.sendStatus(agent);
+    if (state_changed or quiescence_changed) self.publishFor(agent, false);
 }
 
 fn showStates(self: *Loop) void {
@@ -3979,6 +3985,9 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
     var out: Agent.Commands = .initBuffer(&buffer);
     var next: ?Agent.Event = initial;
     while (next) |event| {
+        if (event == .run and event.run == .turn_ended) {
+            self.sendTo(agent, .{ .turn_end = .{ .time = self.clock() } });
+        }
         const was_busy = agent.machine.busy();
         agent.machine.has_jobs = self.isWaiting(agent);
         out.clearRetainingCapacity();
@@ -3998,9 +4007,12 @@ fn startActivity(self: *Loop, agent: *Node) void {
     agent.failure = null;
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
+    if (agent.run_started_ms == null) {
+        agent.run_started_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
+    }
     self.publish();
-    if (agent.run_started_ms == null) self.showRun(agent);
-    self.showActivity(agent);
+    self.applyState(agent, true);
+    self.sendTo(agent, .{ .run_start = .{ .time = agent.run_started_ms.? } });
 }
 
 fn stopActivity(self: *Loop, agent: *Node) void {
@@ -4008,14 +4020,27 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     if (agent.session) |session| {
         if (session.run_context != null) session.release();
     }
-    self.setActivityText(agent, null);
+    if (agent.activity_text) |old| self.core.gpa.free(old);
+    agent.activity_text = null;
+    for (self.works.items) |owned| {
+        if (!std.mem.eql(u8, owned.agent_id, agent.id)) continue;
+        self.showWorkProgress(owned, "");
+    }
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.run_started_ms = null;
     agent.return_to = null;
+    const reason: protocol.RunEnd.Reason = if (agent.machine.paused_for_restart)
+        .paused
+    else if (agent.machine.waiting_for_user or agent.machine.stopping)
+        .interrupted
+    else if (agent.failure != null or agent.machine.out_of_memory)
+        .failed
+    else
+        .completed;
     self.publish();
-    self.sendStatus(agent);
-    self.showActivity(agent);
+    self.applyState(agent, true);
+    self.sendTo(agent, .{ .run_end = .{ .reason = reason, .time = self.clock() } });
 }
 
 fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Agent.Event {

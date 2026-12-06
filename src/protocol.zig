@@ -464,6 +464,20 @@ pub const SessionInfo = struct {
     }
 };
 
+/// Why an agent's run ended.
+pub const RunEnd = struct {
+    reason: Reason,
+    /// Unix milliseconds.
+    time: i64,
+
+    pub const Reason = enum {
+        completed,
+        interrupted,
+        failed,
+        paused,
+    };
+};
+
 /// A user's prompt and the time it was recorded.
 pub const Prompt = struct {
     text: []const u8,
@@ -630,6 +644,14 @@ pub const Message = union(enum) {
     /// The subscribed agent's status. Sent on `subscribe`, on `resync`, and
     /// when it changes. A run starts before its `prompt_start`.
     status: Status,
+    /// A run started on the subscribed agent. `time` is when the run started,
+    /// in Unix milliseconds. Sent before `prompt_start`.
+    run_start: struct { time: i64 },
+    /// One turn (model request, reply, and tool calls) ended on the subscribed
+    /// agent. `time` is in Unix milliseconds.
+    turn_end: struct { time: i64 },
+    /// A run ended on the subscribed agent.
+    run_end: RunEnd,
     /// The first prompt in the subscribed agent's queue started running.
     /// `time` is when the session recorded it, in Unix milliseconds.
     prompt_start: Prompt,

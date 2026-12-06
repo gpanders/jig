@@ -18301,3 +18301,122 @@ test "message with duplicate recipient numbers sends once" {
     }
     try testing.expectEqual(1, pings);
 }
+
+test "atomic status transitions and run_start, turn_end, run_end lifecycle events" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .calls = &.{toolCall("call-1", "missing", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    });
+    defer harness.deinit();
+    harness.log.skip = null;
+
+    try harness.run("go");
+    try harness.log.waitFor(.run_end, 1);
+    harness.log.collect();
+
+    var statuses: std.ArrayList(protocol.Status) = .empty;
+    var lifecycle: std.ArrayList(Tag) = .empty;
+    var run_start_time: ?i64 = null;
+    var run_end_reason: ?protocol.RunEnd.Reason = null;
+
+    for (harness.log.events.items) |event| switch (event) {
+        .status => |st| try statuses.append(arena, st),
+        .run_start => |rs| {
+            run_start_time = rs.time;
+            try lifecycle.append(arena, .run_start);
+        },
+        .prompt_start => try lifecycle.append(arena, .prompt_start),
+        .turn_end => try lifecycle.append(arena, .turn_end),
+        .run_end => |re| {
+            run_end_reason = re.reason;
+            try lifecycle.append(arena, .run_end);
+        },
+        else => {},
+    };
+
+    try testing.expectEqual(@as(usize, 2), statuses.items.len);
+    try testing.expectEqual(protocol.Status.State.running, statuses.items[0].state);
+    try testing.expect(statuses.items[0].run != null);
+    try testing.expectEqualStrings("Working", statuses.items[0].activity.?.text);
+    try testing.expectEqual(statuses.items[0].run.?.started_ms, run_start_time.?);
+
+    try testing.expectEqual(protocol.Status.State.idle, statuses.items[1].state);
+    try testing.expectEqual(@as(?protocol.Status.Run, null), statuses.items[1].run);
+    try testing.expectEqual(@as(?protocol.Activity, null), statuses.items[1].activity);
+
+    try testing.expectEqualSlices(
+        Tag,
+        &.{ .run_start, .prompt_start, .turn_end, .turn_end, .run_end },
+        lifecycle.items,
+    );
+    try testing.expectEqual(protocol.RunEnd.Reason.completed, run_end_reason.?);
+}
+
+test "run_end reports interrupted, failed, and paused reasons" {
+    // 1. Interrupted
+    {
+        var harness: Harness = undefined;
+        try harness.init(&.{.{ .text = &.{"working"}, .wait_for_abort = true }});
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
+        try harness.log.waitFor(.run_end, 1);
+
+        var reason: ?protocol.RunEnd.Reason = null;
+        for (harness.log.events.items) |event| {
+            if (event == .run_end) reason = event.run_end.reason;
+        }
+        try testing.expectEqual(protocol.RunEnd.Reason.interrupted, reason.?);
+    }
+
+    // 2. Failed (provider error)
+    {
+        var harness: Harness = undefined;
+        try harness.init(&.{.{ .fail = error.Provider }});
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitFor(.run_end, 1);
+
+        var reason: ?protocol.RunEnd.Reason = null;
+        for (harness.log.events.items) |event| {
+            if (event == .run_end) reason = event.run_end.reason;
+        }
+        try testing.expectEqual(protocol.RunEnd.Reason.failed, reason.?);
+    }
+
+    // 3. Paused (latched restart)
+    {
+        var restart: FailingRestart = .{};
+        var options = testOptions(&.{});
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{
+            .{ .calls = &.{toolCall("call-1", "missing", "{}")}, .finish = .tool_calls, .hold = true },
+            .{ .text = &.{"after"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitFor(.tool_call, 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = false } }));
+        harness.script.release();
+        try harness.log.waitFor(.run_end, 1);
+
+        var reason: ?protocol.RunEnd.Reason = null;
+        for (harness.log.events.items) |event| {
+            if (event == .run_end) reason = event.run_end.reason;
+        }
+        try testing.expectEqual(protocol.RunEnd.Reason.paused, reason.?);
+    }
+}

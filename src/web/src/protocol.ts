@@ -71,6 +71,10 @@ export interface Job { id: string; agent: string; call: string; tool: string; su
 
 export type JobStatus = "completed" | "failed" | "stopped" | "exited" | "signal";
 
+export interface RunEnd { reason: RunEndReason; time: number }
+
+export type RunEndReason = "completed" | "interrupted" | "failed" | "paused";
+
 export interface UiAction { name: string }
 
 export interface ReplayRequest { agent?: string; before?: number | null; limit?: number | null }
@@ -141,6 +145,9 @@ export interface Notifications {
   job_remove: string;
   vars: unknown;
   status: Status;
+  run_start: { time: number };
+  turn_end: { time: number };
+  run_end: RunEnd;
   prompt_start: Prompt;
   prompts_returned: { count: number; text: string };
   restart_pending: string;
