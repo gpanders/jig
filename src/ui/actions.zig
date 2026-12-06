@@ -1,8 +1,9 @@
 //! Actions available to UIs and extensions.
 //!
 //! UIs register their own action names on attach. Core actions activate by
-//! state: `interrupt` during a run, `compact` while idle, `recall` while
-//! the user's prompts are queued, and active tool actions as `tool.action`.
+//! state: `interrupt` during a run, `compact` while idle, `stop` while an
+//! agent runs or has jobs, `recall` while the user's prompts are queued, and
+//! active tool actions as `tool.action`.
 
 const std = @import("std");
 const owned = @import("../owned.zig");
@@ -149,6 +150,8 @@ pub fn freeUiActions(gpa: Allocator, list: []const UiAction) void {
 }
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
+/// Ends the run and stops the jobs of the agent.
+pub const stop: Available = .{ .name = "stop", .label = "Stop", .description = "Stop the agent and its jobs" };
 /// Returns the user's queued prompts to the editor while the current run
 /// continues.
 pub const recall: Available = .{

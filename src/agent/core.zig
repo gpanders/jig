@@ -7116,7 +7116,7 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
 
     try harness.submit("go");
     try harness.log.waitFor(.tool_start, 1);
-    try expectActions(&harness, &.{ "waiter.stop", "waiter.background", "interrupt" });
+    try expectActions(&harness, &.{ "waiter.stop", "waiter.background", "interrupt", "stop" });
     const list = try harness.core.actionList(arena, "");
     try testing.expectEqualStrings("waiter.stop", list[0].name);
     try testing.expectEqualStrings("run in background", list[1].label);
@@ -7442,19 +7442,29 @@ test "tool-call compaction summary fails once without altering history" {
     try testing.expectEqualStrings("first", harness.request(2).messages[0].user.text);
 }
 
-test "interrupt runs only during a run while compact runs only while idle" {
+test "interrupt and stop run only during a run while compact runs only while idle" {
     var harness: Harness = undefined;
-    try harness.init(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }});
+    try harness.init(&.{
+        .{ .text = &.{"partial"}, .wait_for_abort = true },
+        .{ .text = &.{"again"}, .wait_for_abort = true },
+    });
     defer harness.deinit();
 
     try expectActions(&harness, &.{"compact"});
+    try testing.expect(!harness.core.trigger("", "stop"));
     try harness.submit("go");
-    try expectActions(&harness, &.{"interrupt"});
+    try expectActions(&harness, &.{ "interrupt", "stop" });
     try testing.expect(!harness.core.trigger("", "compact"));
     try testing.expect(harness.core.trigger("", "interrupt"));
     try harness.log.waitForRunEnds(1);
     try expectActions(&harness, &.{"compact"});
     try testing.expect(!harness.core.trigger("", "interrupt"));
+
+    try harness.submit("go");
+    try expectActions(&harness, &.{ "interrupt", "stop" });
+    try testing.expect(harness.core.trigger("", "stop"));
+    try harness.log.waitForRunEnds(2);
+    try expectActions(&harness, &.{"compact"});
 }
 
 const DialogReplies = struct {
@@ -11779,6 +11789,65 @@ fn operationPermissions(unload: Core.Unload) !void {
 
 fn notBelow(comptime agent: u32, comptime above: u32) []const u8 {
     return std.fmt.comptimePrint("not allowed: agent {d} is not below agent {d}", .{ agent, above });
+}
+
+test "stop_agent on an idle agent stops its bash job and the child agent whose work it owns" {
+    try stopRequest(.never);
+    try stopRequest(.immediately);
+}
+
+fn stopRequest(unload: Core.Unload) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    options.unload_quiescent = unload;
+    const bash_call = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0, 1: the root starts a bash job and agent 1
+        .{ .calls = &.{toolCall("b", "bash", bash_call)}, .finish = .tool_calls, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"first\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 2
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        // 3: agent 1
+        .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
+    }, options);
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForStep(3);
+    try harness.log.waitForState("s", .idle);
+    try testing.expectEqual(2, jobs.running());
+
+    const stop: Request.Method = .{ .stop_agent = try testing.allocator.dupe(u8, "s") };
+    try testing.expectEqual(.ok, try harness.roundTrip(stop));
+    try harness.log.waitForState("s/1", .quiescent);
+    try harness.log.waitForState("s", .quiescent);
+    try testing.expectEqual(0, jobs.running());
+    try testing.expectEqual(4, harness.script.count());
 }
 
 test "stop on an agent stops the agents whose work it owns, and interrupt leaves them running" {

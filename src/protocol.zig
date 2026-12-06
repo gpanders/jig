@@ -331,6 +331,7 @@ pub const Response = struct {
         replay,
         submit,
         interrupt,
+        stop_agent,
         set_model,
         set_thinking,
         set_title,
@@ -391,9 +392,9 @@ pub const Response = struct {
             unknown_action,
             /// To `interrupt`: the agent has no run.
             not_running,
-            /// To `subscribe`, `replay`, `submit`, `run_action`, `set_model`,
-            /// `set_thinking` and `set_title`: no agent of the session has
-            /// this id.
+            /// To `subscribe`, `replay`, `submit`, `interrupt`, `stop_agent`,
+            /// `run_action`, `set_model`, `set_thinking` and `set_title`: no
+            /// agent of the session has this id.
             unknown_agent,
             /// To `stop_job`: no job of this session has this id.
             unknown_job,
@@ -720,6 +721,10 @@ pub const Request = struct {
         /// the session's id. The agents and the jobs that it started keep
         /// running. Its queued prompts come back.
         interrupt: []const u8,
+        /// Stops the agent with this id: ends its run and stops its jobs.
+        /// Stopping a job that tracks another agent's work stops that agent
+        /// too. Its queued prompts come back. The agent becomes quiescent.
+        stop_agent: []const u8,
         /// Selects the model with this name for the agent with this id.
         /// The name is `provider/name`, or the name alone when one provider
         /// has it. The level is the one nearest to the level the user asked

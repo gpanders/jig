@@ -108,6 +108,7 @@ table.insert(event.options.keys, {
 Core actions are available only in specific states:
 
 - `interrupt` (`ctrl+c`, `esc`): available during an active run or while an extension action's function runs. Stops both.
+- `stop` (unbound): available while the agent runs or has running jobs. Ends the run and stops the agent's jobs. Stopping a job that tracks another agent's work stops that agent too. The agent's queued prompts return to the editor.
 - `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the run continues. Messages from other agents stay in the queue.
 - `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active run. Interrupts the current turn without a notice and sends queued prompts immediately in the same run.
 - `compact` (unbound): available while idle with a usable model. Accepts `{ instructions = "..." }` to guide the summary:
@@ -147,7 +148,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `send_now`, `compact`).
+- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `stop`, `recall`, `send_now`, `compact`).
 - `label` is shown in the command palette. `description` is optional.
 - `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches see or can run the action. Omit `ui` to expose the action to every UI.
 - `execute(ctx, args)` runs asynchronously: the editor and other keys stay responsive while it runs. `interrupt` stops it.

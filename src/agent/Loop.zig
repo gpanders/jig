@@ -1992,12 +1992,13 @@ fn hasUserPrompts(agent: *const Node) bool {
 }
 
 /// Contextual core and tool actions that `agent` can run now: those of its
-/// running call, then `recall`, `send_now`, and `interrupt` or `compact`.
+/// running call, then `recall`, `send_now`, `interrupt` or `compact`, and
+/// `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 4);
+    assert(buffer.len >= 5);
     var count: usize = 0;
     if (self.calls.newest(agent)) |call| for (call.actions) |action| {
-        if (count == buffer.len - 4) break;
+        if (count == buffer.len - 5) break;
         buffer[count] = action;
         count += 1;
     };
@@ -2023,6 +2024,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         count += 1;
     } else {
         buffer[count] = actions.compact;
+        count += 1;
+    }
+    if (self.stateOf(agent) != .quiescent) {
+        buffer[count] = actions.stop;
         count += 1;
     }
     return buffer[0..count];
@@ -2089,6 +2094,11 @@ fn runAction(self: *Loop, agent: *Node, name: []const u8, args_json: []const u8)
         if (stopped) if (core.caller) |caller| caller.stop(caller.ctx);
         return self.interrupt(agent) or stopped;
     }
+    if (std.mem.eql(u8, name, actions.stop.name)) {
+        if (self.stateOf(agent) == .quiescent) return false;
+        self.stopAgent(agent);
+        return true;
+    }
     if (std.mem.eql(u8, name, actions.recall.name)) {
         if (!hasUserPrompts(agent)) return false;
         self.returnQueued(agent, true);
@@ -2154,6 +2164,7 @@ fn showState(self: *Loop, agent: *Node) void {
     if (now == .quiescent) self.finishWork(agent);
     if (now == .quiescent and agent.parent != null) self.unload_pending = true;
     self.sendStatus(agent);
+    self.publishFor(agent, false);
 }
 
 fn showStates(self: *Loop) void {
@@ -2444,6 +2455,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
             if (!self.interrupt(agent)) return self.fail(reply, .not_running);
             self.answer(reply, .interrupt);
+        },
+        .stop_agent => |id| {
+            defer self.core.gpa.free(id);
+            const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+            self.stopAgent(agent);
+            self.answer(reply, .stop_agent);
         },
         .set_model => |selected| {
             defer self.core.gpa.free(selected.agent);

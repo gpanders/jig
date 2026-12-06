@@ -1575,6 +1575,7 @@ pub const Tui = struct {
                 .unsubscribe,
                 .replay,
                 .interrupt,
+                .stop_agent,
                 .set_model,
                 .set_thinking,
                 .set_title,

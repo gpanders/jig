@@ -156,6 +156,7 @@ export interface Requests {
   replay: ReplayRequest;
   submit: { agent: string; text: string; interrupt?: boolean };
   interrupt: string;
+  stop_agent: string;
   set_model: { agent: string; model: string };
   set_thinking: { agent: string; level: Level };
   set_title: { agent: string; title: string };
@@ -177,6 +178,7 @@ export interface Results {
   replay: null;
   submit: null;
   interrupt: null;
+  stop_agent: null;
   set_model: null;
   set_thinking: null;
   set_title: null;
