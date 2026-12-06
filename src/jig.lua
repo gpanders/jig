@@ -922,39 +922,59 @@ function jig.fs.path.home() end
 ---@return string
 function jig.fs.path.temp() end
 
----@class jig.ChatMessage One message in a `jig.model.chat` conversation.
+---@class jig.ModelMessage One message in a `jig.models.text` conversation.
 ---@field role "user"|"assistant"
 ---@field text string
 
----@class jig.ChatRequest Input table for `jig.model.chat`.
+---@class jig.ModelTextRequest Input table for `jig.models.text`.
 ---@field model? string `"provider/name"` or unique model name. Omit to use the calling agent's model. Required when no agent calls.
 ---@field system? string Optional system prompt.
 ---@field prompt? string Shorthand for a single user message. Mutually exclusive with `messages`.
----@field messages? jig.ChatMessage[] Non-empty conversation messages. Mutually exclusive with `prompt`.
+---@field messages? jig.ModelMessage[] Non-empty conversation messages. Mutually exclusive with `prompt`.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level (clamped to model support). Defaults to `"off"`.
 ---@field max_output? integer Maximum output tokens for this request.
 ---@field timeout? number Request timeout in seconds. Defaults to `60`.
 
----@class jig.ChatUsage Token counts for one `jig.model.chat` reply.
+---@class jig.ModelUsage Token counts for one `jig.models.text` reply.
 ---@field input integer Uncached prompt tokens.
 ---@field output integer Output tokens, including thinking tokens.
 ---@field cache_read integer Prompt tokens read from cache.
 ---@field cache_write integer Prompt tokens written to cache.
 
----@class jig.ChatReply Result of a `jig.model.chat` call.
+---@class jig.ModelTextReply Result of a `jig.models.text` call.
 ---@field text string Reply text.
 ---@field thinking string Reasoning trace, or `""` when absent.
 ---@field finish "stop"|"length"|"tool_calls"|"filtered"|"other" Why the reply ended.
 ---@field model string Resolved `"provider/name"` used for the request.
----@field usage jig.ChatUsage Token usage of the request.
+---@field usage jig.ModelUsage Token usage of the request.
 
----One-shot model calls routed through Jig's configured providers and credentials.
-jig.model = {}
+---@class jig.ModelCost Prices in USD per million tokens.
+---@field input number
+---@field output number
+---@field cache_read number
+---@field cache_write number
 
----Runs a one-shot chat completion without tools, agent history, or hooks.
----Yields while waiting so other Lua hooks continue running. Usage counts toward
----the calling agent's usage without changing its context window.
+---@class jig.ModelInfo Read-only metadata for one available model.
+---@field name string Short model name.
+---@field provider string Provider name.
+---@field full_name string Full `provider/name`.
+---@field context_window integer Context window size in tokens (0 when unknown).
+---@field max_output integer Maximum output tokens per reply.
+---@field images boolean Whether the model accepts images in tool results.
+---@field thinking string[] Supported thinking levels.
+---@field cost? jig.ModelCost Pricing per million tokens, when known.
+
+---One-shot model calls and model catalog inspection.
+jig.models = {}
+
+---Runs a one-shot text completion without tools, agent history, or hooks.
+---Yields while waiting so other Lua hooks or `jig.parallel` branches keep running.
+---Usage counts toward the calling agent's usage without changing its context window.
 ---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
----@param req jig.ChatRequest
----@return jig.ChatReply?, string?
-function jig.model.chat(req) end
+---@param req jig.ModelTextRequest
+---@return jig.ModelTextReply?, string?
+function jig.models.text(req) end
+
+---Returns read-only metadata for all available models.
+---@return jig.ModelInfo[]
+function jig.models.list() end

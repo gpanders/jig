@@ -5,6 +5,8 @@ const std = @import("std");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
 const LuaActor = @import("LuaActor.zig");
+const models = @import("models.zig");
+const provider = @import("provider.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
 const Latch = @import("Latch.zig");
@@ -57,6 +59,9 @@ const max_date_fmt_bytes = 256;
 /// Allowed Unix timestamp range for `jig.time.date` (0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z).
 const min_date_timestamp: f64 = -62_135_596_800.0;
 const max_date_timestamp: f64 = 253_402_300_799.0;
+/// Default and maximum timeout in seconds for `jig.models.text`.
+const default_model_text_timeout: f64 = 60;
+const max_model_text_timeout: f64 = 24 * 60 * 60;
 
 /// Seconds that `jig.exec` waits for a command when it is given no timeout.
 const default_timeout: f64 = 30;
@@ -1275,6 +1280,195 @@ fn timeDate(state_or_null: ?State) callconv(.c) c_int {
     if (written == 0) lua.raise(state, "jig.time.date: formatted result is too long", .{});
     lua.pushString(state, out[0..written]);
     return 1;
+}
+
+/// Parses and validates a `jig.models.text(req)` input table at `index` into `arena`.
+/// Raises on invalid argument types or values.
+pub fn parseModelTextRequest(state: State, index: c_int, arena: std.mem.Allocator) provider.ChatRequest {
+    const abs = c.lua_absindex(state, index);
+    if (c.lua_type(state, abs) != c.LUA_TTABLE) lua.raise(state, "jig.models.text takes a table", .{});
+
+    var model_name: ?[]const u8 = null;
+    switch (c.lua_getfield(state, abs, "model")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => model_name = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
+        else => lua.raise(state, "jig.models.text: model must be a string", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var system: []const u8 = "";
+    switch (c.lua_getfield(state, abs, "system")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => system = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
+        else => lua.raise(state, "jig.models.text: system must be a string", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var prompt: ?[]const u8 = null;
+    switch (c.lua_getfield(state, abs, "prompt")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => prompt = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
+        else => lua.raise(state, "jig.models.text: prompt must be a string", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var messages_list: std.ArrayList(provider.Message) = .empty;
+    switch (c.lua_getfield(state, abs, "messages")) {
+        c.LUA_TNIL => {},
+        c.LUA_TTABLE => {
+            if (prompt != null) lua.raise(state, "jig.models.text: pass either prompt or messages, not both", .{});
+            const len: usize = @intCast(c.luaL_len(state, -1));
+            if (len == 0) lua.raise(state, "jig.models.text: messages must not be empty", .{});
+            messages_list.ensureTotalCapacity(arena, len) catch outOfMemory(state);
+            for (1..len + 1) |i| {
+                if (c.lua_geti(state, -1, @intCast(i)) != c.LUA_TTABLE) {
+                    lua.raise(state, "jig.models.text: messages[{d}] must be a table", .{i});
+                }
+                if (c.lua_getfield(state, -1, "role") != c.LUA_TSTRING) {
+                    lua.raise(state, "jig.models.text: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
+                }
+                const role = lua.string(state, -1).?;
+                c.lua_pop(state, 1);
+                if (c.lua_getfield(state, -1, "text") != c.LUA_TSTRING) {
+                    lua.raise(state, "jig.models.text: messages[{d}].text must be a string", .{i});
+                }
+                const text = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
+                c.lua_pop(state, 1);
+                if (std.mem.eql(u8, role, "user")) {
+                    messages_list.appendAssumeCapacity(.{ .user = .{ .text = text } });
+                } else if (std.mem.eql(u8, role, "assistant")) {
+                    messages_list.appendAssumeCapacity(.{ .assistant = .{ .text = text, .tool_calls = &.{} } });
+                } else {
+                    lua.raise(state, "jig.models.text: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
+                }
+                c.lua_pop(state, 1);
+            }
+        },
+        else => lua.raise(state, "jig.models.text: messages must be a table", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    if (prompt) |text| {
+        messages_list.append(arena, .{ .user = .{ .text = text } }) catch outOfMemory(state);
+    } else if (messages_list.items.len == 0) {
+        lua.raise(state, "jig.models.text: prompt or messages is required", .{});
+    }
+
+    var thinking: models.Level = .off;
+    switch (c.lua_getfield(state, abs, "thinking")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => thinking = std.meta.stringToEnum(models.Level, lua.string(state, -1).?) orelse
+            lua.raise(state, "jig.models.text: thinking must be one of off, low, medium, high, max", .{}),
+        else => lua.raise(state, "jig.models.text: thinking must be one of off, low, medium, high, max", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var max_output: ?u32 = null;
+    switch (c.lua_getfield(state, abs, "max_output")) {
+        c.LUA_TNIL => {},
+        c.LUA_TNUMBER => {
+            var is_int: c_int = 0;
+            const raw = c.lua_tointegerx(state, -1, &is_int);
+            if (is_int == 0 or raw <= 0 or raw > std.math.maxInt(u32)) {
+                lua.raise(state, "jig.models.text: max_output must be a positive integer", .{});
+            }
+            max_output = @intCast(raw);
+        },
+        else => lua.raise(state, "jig.models.text: max_output must be a positive integer", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var timeout_seconds: f64 = default_model_text_timeout;
+    switch (c.lua_getfield(state, abs, "timeout")) {
+        c.LUA_TNIL => {},
+        c.LUA_TNUMBER => {
+            timeout_seconds = c.lua_tonumberx(state, -1, null);
+            const valid_timeout = std.math.isFinite(timeout_seconds) and
+                timeout_seconds > 0 and timeout_seconds <= max_model_text_timeout;
+            if (!valid_timeout) {
+                lua.raise(state, "jig.models.text: timeout must be a positive finite number", .{});
+            }
+        },
+        else => lua.raise(state, "jig.models.text: timeout must be a positive finite number", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    return .{
+        .model = model_name,
+        .system = system,
+        .messages = messages_list.items,
+        .thinking = thinking,
+        .max_output = max_output,
+        .timeout_ns = @intFromFloat(timeout_seconds * @as(f64, @floatFromInt(std.time.ns_per_s))),
+    };
+}
+
+/// Pushes a `jig.models.text` result as `reply, nil` on success or `nil, err` on failure.
+pub fn pushChatOutcomePair(state: State, outcome: provider.ChatOutcome) void {
+    switch (outcome) {
+        .ok => |reply| {
+            lua.push(state, .{
+                .text = reply.text,
+                .thinking = reply.thinking,
+                .finish = reply.finish,
+                .model = reply.model,
+                .usage = .{
+                    .input = reply.usage.input,
+                    .output = reply.usage.output,
+                    .cache_read = reply.usage.cache_read,
+                    .cache_write = reply.usage.cache_write,
+                },
+            });
+            c.lua_pushnil(state);
+        },
+        .err => |message| {
+            c.lua_pushnil(state);
+            lua.pushString(state, message);
+        },
+        .oom => outOfMemory(state),
+    }
+}
+
+/// Pushes a 1-indexed Lua array of `jig.ModelInfo` tables for `jig.models.list()`.
+pub fn pushModelList(state: State, items: []const models.Info) void {
+    c.lua_createtable(state, @intCast(items.len), 0);
+    for (items, 1..) |info, idx| {
+        c.lua_createtable(state, 0, 8);
+        lua.pushString(state, info.name);
+        c.lua_setfield(state, -2, "name");
+        lua.pushString(state, info.provider);
+        c.lua_setfield(state, -2, "provider");
+        lua.pushString(state, info.full_name);
+        c.lua_setfield(state, -2, "full_name");
+        c.lua_pushinteger(state, info.context_window);
+        c.lua_setfield(state, -2, "context_window");
+        c.lua_pushinteger(state, info.max_output);
+        c.lua_setfield(state, -2, "max_output");
+        c.lua_pushboolean(state, @intFromBool(info.images));
+        c.lua_setfield(state, -2, "images");
+
+        c.lua_createtable(state, 5, 0);
+        var level_idx: c_int = 1;
+        for (std.meta.tags(models.Level)) |level| {
+            if (info.levels.get(level)) {
+                lua.pushString(state, @tagName(level));
+                c.lua_rawseti(state, -2, level_idx);
+                level_idx += 1;
+            }
+        }
+        c.lua_setfield(state, -2, "thinking");
+
+        if (info.cost) |cost| {
+            lua.push(state, .{
+                .input = cost.input,
+                .output = cost.output,
+                .cache_read = cost.cache_read,
+                .cache_write = cost.cache_write,
+            });
+            c.lua_setfield(state, -2, "cost");
+        }
+        c.lua_rawseti(state, -2, @intCast(idx));
+    }
 }
 
 fn pathJoin(state_or_null: ?State) callconv(.c) c_int {

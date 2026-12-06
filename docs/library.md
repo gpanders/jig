@@ -136,8 +136,11 @@ jig.platform.arch  -- "aarch64", "x86_64", ...
 
 ## Model calls
 
+`jig.models` is available in both extensions and the `lua` tool.
+
 ```lua
-local reply, err = jig.model.chat({
+local catalog = jig.models.list()
+local reply, err = jig.models.text({
   model = "anthropic/claude-haiku-4-5", -- optional; defaults to the calling agent's model
   system = "Write a concise title of at most 6 words.",
   prompt = "Fix session title persistence",
@@ -148,15 +151,16 @@ local reply, err = jig.model.chat({
 if reply then print(reply.text) end
 ```
 
-- `jig.model.chat(req)` sends one stateless chat request through Jig's configured providers and credentials, without tools, agent history, or hooks.
+- `jig.models.text(req)` sends one stateless text completion through Jig's configured providers and credentials, without tools, agent history, or hooks.
 - Pass either `prompt` (a single user message) or `messages` (a non-empty list of `{ role = "user"|"assistant", text = "..." }`), not both.
 - `thinking` defaults to `"off"` and clamps to the nearest level the model supports.
 - `max_output` overrides the model's output token limit for this request. `timeout` defaults to 60 seconds.
 - On success, returns `{ text, thinking, finish, model, usage = { input, output, cache_read, cache_write } }`.
-- The calling agent owns the callback invoking `jig.model.chat`. When `model` is omitted, that agent's model answers and its usage totals include the reply without changing its context window.
+- When `model` is omitted, the calling agent's model answers and its usage totals include the reply without changing its context window.
 - A callback without an agent, such as a `ui_attach` hook, must specify `model`. Its usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
-- Yields while waiting so other Lua hooks keep running.
+- In extensions, `jig.models.text` yields while waiting so other Lua hooks keep running. In the `lua` tool, calls run concurrently inside `jig.parallel` and are capped by `jig.lua.model_calls` (default 50).
+- `jig.models.list()` returns read-only metadata for all available models (`name`, `provider`, `full_name`, `context_window`, `max_output`, `images`, `thinking`, and optional `cost`).
 
 ## Timers
 

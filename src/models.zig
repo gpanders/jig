@@ -127,6 +127,18 @@ pub const Entry = struct {
     }
 };
 
+/// Read-only metadata for one available model, returned by `jig.models.list()`.
+pub const Info = struct {
+    name: []const u8,
+    provider: []const u8,
+    full_name: []const u8,
+    context_window: u32,
+    max_output: u32,
+    images: bool,
+    levels: std.EnumArray(Level, bool),
+    cost: ?Cost,
+};
+
 /// Where in `list` the model `name` is. `name` is `provider/name`, or the
 /// name alone when only one provider has a model with that name. Of models
 /// with the same name, one that was given wins over those of catalogs.

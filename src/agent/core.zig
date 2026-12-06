@@ -2227,9 +2227,57 @@ pub const Core = struct {
         context_window: u32,
     };
 
+    /// Returns read-only metadata for all non-pending models configured on this core.
+    /// Safe from any task.
+    pub fn listModels(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const models.Info {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        var list: std.ArrayList(models.Info) = .empty;
+        for (self.models, 0..) |entry, idx| {
+            if (entry.pending) continue;
+            var supported: std.EnumArray(models.Level, bool) = .initFill(false);
+            for (std.meta.tags(models.Level)) |level| {
+                supported.set(level, entry.levels.get(level) != null);
+            }
+            try list.append(arena, .{
+                .name = try arena.dupe(u8, entry.name),
+                .provider = try arena.dupe(u8, entry.provider),
+                .full_name = try arena.dupe(u8, self.full_names[idx]),
+                .context_window = entry.context_window,
+                .max_output = entry.max_output,
+                .images = entry.images,
+                .levels = supported,
+                .cost = entry.cost,
+            });
+        }
+        return list.items;
+    }
+
     /// Capabilities that `Core` exposes to the sandboxed `lua` tool.
     pub fn luaRuntime(self: *Core) tools.lua.Runtime {
-        return .{ .ctx = self, .store = &self.store };
+        return .{
+            .ctx = self,
+            .store = &self.store,
+            .model_text = luaModelText,
+            .model_list = luaModelList,
+        };
+    }
+
+    fn luaModelText(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        req: provider.ChatRequest,
+    ) provider.ChatOutcome {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        return self.chat(arena, req);
+    }
+
+    fn luaModelList(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]const models.Info {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        return self.listModels(arena);
     }
 
     /// Starts the child agents that `agent__spawn` asks for and delivers

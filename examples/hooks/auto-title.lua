@@ -48,7 +48,7 @@ jig.on("run_start", function(ctx)
   local entries, total = ctx.history({ kind = "user", from = 1, to = 1 })
   if not entries or total ~= 1 or not entries[1] then return end
 
-  local reply = jig.model.chat({
+  local reply = jig.models.text({
     model = M.model,
     system = M.system,
     prompt = entries[1].text,

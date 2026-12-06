@@ -69,9 +69,10 @@ pub const max_timers: u32 = 256;
 /// The functions of the `jig.json` table.
 pub const json_functions = lua.json_functions;
 
-/// The functions of the `jig.model` table.
-pub const model_functions = .{
-    .{ "chat", modelChat },
+/// The functions of the `jig.models` table.
+pub const models_functions = .{
+    .{ "text", modelsText },
+    .{ "list", modelsList },
 };
 
 pub const Notice = struct { level: tools.Notify.Level, text: []const u8 };
@@ -318,6 +319,7 @@ pub const Host = struct {
         set_title: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void = null,
         set_activity: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) void = null,
         chat: ?*const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome = null,
+        list_models: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info = null,
         read_history: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -412,6 +414,7 @@ pub const Host = struct {
                 .set_title = setTitle,
                 .set_activity = setCoreActivity,
                 .chat = runChat,
+                .list_models = runListModels,
                 .read_history = readHistory,
                 .list_actions = listActions,
                 .trigger_action = runTriggerAction,
@@ -458,6 +461,10 @@ pub const Host = struct {
 
         fn runChat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
             return coreOf(ctx).chat(arena, req);
+        }
+
+        fn runListModels(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info {
+            return coreOf(ctx).listModels(arena);
         }
 
         fn readHistory(
@@ -718,9 +725,9 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "time");
         Store.pushTable(state, &self.core.store);
         c.lua_setfield(state, -2, "store");
-        c.lua_createtable(state, 0, model_functions.len);
-        registerFunctions(state, self, model_functions);
-        c.lua_setfield(state, -2, "model");
+        c.lua_createtable(state, 0, models_functions.len);
+        registerFunctions(state, self, models_functions);
+        c.lua_setfield(state, -2, "models");
         inline for (library.global_functions) |entry| {
             c.lua_pushlightuserdata(state, self);
             c.lua_pushcclosure(state, entry[1], 1);
@@ -3360,123 +3367,13 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-const default_chat_timeout: f64 = 60;
-const max_chat_timeout: f64 = 24 * 60 * 60;
-
-/// `jig.model.chat(req)`: runs a one-shot chat completion without tools or
+/// `jig.models.text(req)`: runs a one-shot text completion without tools or
 /// agent history. Raises on bad arguments; returns `reply` or `nil, err`.
-fn modelChat(state_or_null: ?State) callconv(.c) c_int {
+fn modelsText(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "jig.model.chat takes a table", .{});
     const arena = host.jobArena();
-
-    var model_name: ?[]const u8 = null;
-    switch (c.lua_getfield(state, 1, "model")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => model_name = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
-        else => lua.raise(state, "jig.model.chat: model must be a string", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    var system: []const u8 = "";
-    switch (c.lua_getfield(state, 1, "system")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => system = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
-        else => lua.raise(state, "jig.model.chat: system must be a string", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    var prompt: ?[]const u8 = null;
-    switch (c.lua_getfield(state, 1, "prompt")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => prompt = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
-        else => lua.raise(state, "jig.model.chat: prompt must be a string", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    var messages_list: std.ArrayList(provider.Message) = .empty;
-    const messages_kind = c.lua_getfield(state, 1, "messages");
-    switch (messages_kind) {
-        c.LUA_TNIL => {},
-        c.LUA_TTABLE => {
-            if (prompt != null) lua.raise(state, "jig.model.chat: pass either prompt or messages, not both", .{});
-            const len: usize = @intCast(c.luaL_len(state, -1));
-            if (len == 0) lua.raise(state, "jig.model.chat: messages must not be empty", .{});
-            messages_list.ensureTotalCapacity(arena, len) catch outOfMemory(state);
-            for (1..len + 1) |i| {
-                const elem_kind = c.lua_geti(state, -1, @intCast(i));
-                if (elem_kind != c.LUA_TTABLE) {
-                    lua.raise(state, "jig.model.chat: messages[{d}] must be a table", .{i});
-                }
-                const role_kind = c.lua_getfield(state, -1, "role");
-                if (role_kind != c.LUA_TSTRING) {
-                    lua.raise(state, "jig.model.chat: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
-                }
-                const role = lua.string(state, -1).?;
-                c.lua_pop(state, 1);
-                const text_kind = c.lua_getfield(state, -1, "text");
-                if (text_kind != c.LUA_TSTRING) {
-                    lua.raise(state, "jig.model.chat: messages[{d}].text must be a string", .{i});
-                }
-                const text = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
-                c.lua_pop(state, 1);
-                if (std.mem.eql(u8, role, "user")) {
-                    messages_list.appendAssumeCapacity(.{ .user = .{ .text = text } });
-                } else if (std.mem.eql(u8, role, "assistant")) {
-                    messages_list.appendAssumeCapacity(.{ .assistant = .{ .text = text, .tool_calls = &.{} } });
-                } else {
-                    lua.raise(state, "jig.model.chat: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
-                }
-                c.lua_pop(state, 1);
-            }
-        },
-        else => lua.raise(state, "jig.model.chat: messages must be a table", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    if (prompt) |text| {
-        messages_list.append(arena, .{ .user = .{ .text = text } }) catch outOfMemory(state);
-    } else if (messages_list.items.len == 0) {
-        lua.raise(state, "jig.model.chat: prompt or messages is required", .{});
-    }
-
-    var thinking: models.Level = .off;
-    switch (c.lua_getfield(state, 1, "thinking")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => thinking = std.meta.stringToEnum(models.Level, lua.string(state, -1).?) orelse
-            lua.raise(state, "jig.model.chat: thinking must be one of off, low, medium, high, max", .{}),
-        else => lua.raise(state, "jig.model.chat: thinking must be one of off, low, medium, high, max", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    var max_output: ?u32 = null;
-    switch (c.lua_getfield(state, 1, "max_output")) {
-        c.LUA_TNIL => {},
-        c.LUA_TNUMBER => {
-            var is_int: c_int = 0;
-            const raw = c.lua_tointegerx(state, -1, &is_int);
-            if (is_int == 0 or raw <= 0 or raw > std.math.maxInt(u32)) {
-                lua.raise(state, "jig.model.chat: max_output must be a positive integer", .{});
-            }
-            max_output = @intCast(raw);
-        },
-        else => lua.raise(state, "jig.model.chat: max_output must be a positive integer", .{}),
-    }
-    c.lua_pop(state, 1);
-
-    var timeout_seconds: f64 = default_chat_timeout;
-    switch (c.lua_getfield(state, 1, "timeout")) {
-        c.LUA_TNIL => {},
-        c.LUA_TNUMBER => {
-            timeout_seconds = c.lua_tonumberx(state, -1, null);
-            if (!std.math.isFinite(timeout_seconds) or timeout_seconds <= 0 or timeout_seconds > max_chat_timeout) {
-                lua.raise(state, "jig.model.chat: timeout must be a positive finite number", .{});
-            }
-        },
-        else => lua.raise(state, "jig.model.chat: timeout must be a positive finite number", .{}),
-    }
-    c.lua_pop(state, 1);
+    var req = library.parseModelTextRequest(state, 1, arena);
 
     const chat_fn = host.core.chat orelse {
         c.lua_pushnil(state);
@@ -3484,22 +3381,16 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
         return 2;
     };
 
+    req.agent = if (host.job()) |work| work.agent else null;
+    req.abort = host.vm.abort;
+    req.cancel = host.vm.cancel;
+
     const run = arena.create(ModelChatRun) catch outOfMemory(state);
     run.* = .{
         .ctx = host.core.ctx,
         .chat = chat_fn,
         .arena = arena,
-        .req = .{
-            .model = model_name,
-            .system = system,
-            .messages = messages_list.items,
-            .thinking = thinking,
-            .max_output = max_output,
-            .timeout_ns = @intFromFloat(timeout_seconds * std.time.ns_per_s),
-            .agent = if (host.job()) |work| work.agent else null,
-            .abort = host.vm.abort,
-            .cancel = host.vm.cancel,
-        },
+        .req = req,
         .wait = .{ .ctx = run, .run = ModelChatRun.run },
     };
     if (host.lua_actor.canWait(state)) {
@@ -3507,6 +3398,19 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
     }
     run.outcome = chat_fn(host.core.ctx, arena, run.req);
     return run.push(state);
+}
+
+/// `jig.models.list()`: returns read-only metadata for available models.
+fn modelsList(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const list_fn = host.core.list_models orelse {
+        c.lua_createtable(state, 0, 0);
+        return 1;
+    };
+    const items = list_fn(host.core.ctx, host.jobArena()) catch outOfMemory(state);
+    library.pushModelList(state, items);
+    return 1;
 }
 
 fn finishedModelChat(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
@@ -3528,29 +3432,8 @@ const ModelChatRun = struct {
     }
 
     fn push(self: *const ModelChatRun, state: State) c_int {
-        switch (self.outcome) {
-            .ok => |reply| {
-                lua.push(state, .{
-                    .text = reply.text,
-                    .thinking = reply.thinking,
-                    .finish = reply.finish,
-                    .model = reply.model,
-                    .usage = .{
-                        .input = reply.usage.input,
-                        .output = reply.usage.output,
-                        .cache_read = reply.usage.cache_read,
-                        .cache_write = reply.usage.cache_write,
-                    },
-                });
-                return 1;
-            },
-            .err => |message| {
-                c.lua_pushnil(state);
-                lua.pushString(state, message);
-                return 2;
-            },
-            .oom => outOfMemory(state),
-        }
+        library.pushChatOutcomePair(state, self.outcome);
+        return 2;
     }
 };
 
@@ -11464,15 +11347,15 @@ test "the type definitions have an entry for every function of jig" {
     inline for (Store.lua_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.store." ++ entry[0] ++ "(") != null);
     }
-    inline for (model_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.model." ++ entry[0] ++ "(") != null);
+    inline for (models_functions) |entry| {
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.models." ++ entry[0] ++ "(") != null);
     }
     try testing.expect(std.mem.find(u8, types, "\njig.fs = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.time = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.store = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.model = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.models = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.platform = ") != null);
@@ -11513,8 +11396,9 @@ test "the type definitions have an entry for every function of jig" {
         \\for _ in pairs(jig.store) do count = count + 1 end
         \\assert(count == {d}, count)
         \\count = 0
-        \\for _ in pairs(jig.model) do count = count + 1 end
+        \\for _ in pairs(jig.models) do count = count + 1 end
         \\assert(count == {d}, count)
+        \\assert(jig.model == nil)
         \\count = 0
         \\for _ in pairs(jig.platform) do count = count + 1 end
         \\assert(count == 2, count)
@@ -11527,17 +11411,17 @@ test "the type definitions have an entry for every function of jig" {
         library.crypto_functions.len,
         library.time_functions.len,
         Store.lua_functions.len,
-        model_functions.len,
+        models_functions.len,
     }));
 }
 
-test "jig.model.chat asks for the agent of the callback that calls it" {
+test "jig.models.text asks for the agent of the callback that calls it" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "ask", execute = function()
-        \\  local reply, e = jig.model.chat({ prompt = "hi" })
+        \\  local reply, e = jig.models.text({ prompt = "hi" })
         \\  return reply and reply.text or e
         \\end }
     );
@@ -11562,25 +11446,26 @@ test "jig.model.chat asks for the agent of the callback that calls it" {
     try testing.expectEqualStrings("s/2", fake.agent[0..fake.agent_len]);
 }
 
-test "jig.model.chat validates args, returns reply or nil+err, and yields for other hooks" {
+test "jig.models.text validates args, returns reply or nil+err, and yields for other hooks" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
 
     // Without a running session, returns nil + error string.
     try t.loadClean(
-        \\local r, err = jig.model.chat({ prompt = "hi" })
+        \\local r, err = jig.models.text({ prompt = "hi" })
         \\assert(r == nil and err == "no session runs", tostring(err))
-        \\assert(not pcall(jig.model.chat, "bad"))
-        \\assert(not pcall(jig.model.chat, {}))
-        \\assert(not pcall(jig.model.chat, { prompt = "a", messages = { { role = "user", text = "b" } } }))
-        \\assert(not pcall(jig.model.chat, { messages = {} }))
-        \\assert(not pcall(jig.model.chat, { messages = { { role = "system", text = "x" } } }))
-        \\assert(not pcall(jig.model.chat, { prompt = "a", thinking = "ultra" }))
-        \\assert(not pcall(jig.model.chat, { prompt = "a", max_output = 0 }))
-        \\assert(not pcall(jig.model.chat, { prompt = "a", timeout = -1 }))
+        \\assert(#jig.models.list() == 0)
+        \\assert(not pcall(jig.models.text, "bad"))
+        \\assert(not pcall(jig.models.text, {}))
+        \\assert(not pcall(jig.models.text, { prompt = "a", messages = { { role = "user", text = "b" } } }))
+        \\assert(not pcall(jig.models.text, { messages = {} }))
+        \\assert(not pcall(jig.models.text, { messages = { { role = "system", text = "x" } } }))
+        \\assert(not pcall(jig.models.text, { prompt = "a", thinking = "ultra" }))
+        \\assert(not pcall(jig.models.text, { prompt = "a", max_output = 0 }))
+        \\assert(not pcall(jig.models.text, { prompt = "a", timeout = -1 }))
         \\jig.tool { name = "ask", execute = function(_, args)
-        \\  local reply, e = jig.model.chat({
+        \\  local reply, e = jig.models.text({
         \\    model = args.model,
         \\    system = "Be brief.",
         \\    messages = { { role = "user", text = args.prompt } },
@@ -12733,7 +12618,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
         3,
     );
 
-    // 2) Existing title is left untouched and does not call jig.model.chat.
+    // 2) Existing title is left untouched and does not call jig.models.text.
     try runCase(
         "User chosen title",
         &.{.{ .text = &.{"done"} }},

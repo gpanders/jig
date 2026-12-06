@@ -5,7 +5,9 @@ const Latch = @import("../Latch.zig");
 const Store = @import("../Store.zig");
 const library = @import("../library.zig");
 const lua = @import("../lua.zig");
+const models = @import("../models.zig");
 const owned = @import("../owned.zig");
+const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
 const content = @import("../ui/content.zig");
@@ -29,6 +31,15 @@ const max_pattern_wildcards: usize = 4;
 pub const Runtime = struct {
     ctx: ?*anyopaque = null,
     store: ?*Store = null,
+    model_text: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        req: provider.ChatRequest,
+    ) provider.ChatOutcome = null,
+    model_list: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+    ) Allocator.Error![]const models.Info = null,
 };
 
 /// Resource limits for one `lua` script execution.
@@ -408,8 +419,45 @@ fn firstLine(script: []const u8) []const u8 {
 
 var tool_call_tag: u8 = 0;
 var sleep_call_tag: u8 = 0;
+var model_call_tag: u8 = 0;
 var batch_call_tag: u8 = 0;
 var parallel_spawn_tag: u8 = 0;
+
+fn dupeChatRequest(arena: Allocator, req: provider.ChatRequest) Allocator.Error!provider.ChatRequest {
+    const messages = try arena.alloc(provider.Message, req.messages.len);
+    for (req.messages, 0..) |msg, idx| {
+        messages[idx] = switch (msg) {
+            .user => |u| .{ .user = .{ .text = try arena.dupe(u8, u.text) } },
+            .assistant => |a| .{ .assistant = .{ .text = try arena.dupe(u8, a.text), .tool_calls = &.{} } },
+            else => unreachable,
+        };
+    }
+    return .{
+        .model = if (req.model) |m| try arena.dupe(u8, m) else null,
+        .system = try arena.dupe(u8, req.system),
+        .messages = messages,
+        .thinking = req.thinking,
+        .max_output = req.max_output,
+        .timeout_ns = req.timeout_ns,
+        .agent = req.agent,
+        .abort = req.abort,
+        .cancel = req.cancel,
+    };
+}
+
+fn dupeChatOutcome(arena: Allocator, outcome: provider.ChatOutcome) Allocator.Error!provider.ChatOutcome {
+    return switch (outcome) {
+        .ok => |reply| .{ .ok = .{
+            .text = try arena.dupe(u8, reply.text),
+            .thinking = try arena.dupe(u8, reply.thinking),
+            .finish = reply.finish,
+            .model = try arena.dupe(u8, reply.model),
+            .usage = reply.usage,
+        } },
+        .err => |msg| .{ .err = try arena.dupe(u8, msg) },
+        .oom => .oom,
+    };
+}
 
 const PoolSubmit = struct {
     token: u32,
@@ -418,6 +466,7 @@ const PoolSubmit = struct {
     const Payload = union(enum) {
         tool: struct { name: []const u8, args_json: []const u8 },
         sleep: f64,
+        model: provider.ChatRequest,
     };
 };
 
@@ -428,17 +477,20 @@ const PoolReply = struct {
     const Payload = union(enum) {
         tool: tools.Result,
         sleep: bool,
+        model: provider.ChatOutcome,
     };
 };
 
 const PoolSlot = struct {
     token: u32 = 0,
-    kind: enum { tool, sleep } = .tool,
+    kind: enum { tool, sleep, model } = .tool,
     call_id: []const u8 = "",
     name: []const u8 = "",
     args_json: []const u8 = "",
     sleep_seconds: f64 = 0,
     sleep_ok: bool = false,
+    model_req: provider.ChatRequest = undefined,
+    model_outcome: provider.ChatOutcome = .{ .err = "" },
     arena: std.heap.ArenaAllocator = undefined,
     result: tools.Result = .{ .text = "" },
     nested: ?tools.NestedCall = null,
@@ -501,6 +553,7 @@ const ToolPool = struct {
                         .args_json = try queue_arena.dupe(u8, call.args_json),
                     } },
                     .sleep => |seconds| .{ .sleep = seconds },
+                    .model => |req| .{ .model = try dupeChatRequest(queue_arena, req) },
                 },
             });
         }
@@ -531,6 +584,7 @@ const ToolPool = struct {
                     .payload = switch (item.payload) {
                         .tool => .{ .tool = tools.plainResult(reply_arena, "interrupted", true) },
                         .sleep => .{ .sleep = false },
+                        .model => .{ .model = .{ .err = "interrupted" } },
                     },
                 });
                 continue;
@@ -606,6 +660,64 @@ const ToolPool = struct {
                     self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
                         @call(.auto, runPoolSlot, task_args);
                 },
+                .model => |raw_req| {
+                    const rt = self.runner.ctx.lua_runtime orelse {
+                        self.queued_head += 1;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .model = .{ .err = "model calls are not available here" } },
+                        });
+                        continue;
+                    };
+                    if (rt.ctx == null or rt.model_text == null) {
+                        self.queued_head += 1;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .model = .{ .err = "model calls are not available here" } },
+                        });
+                        continue;
+                    }
+                    if (self.runner.model_calls_made >= self.runner.limits.model_calls) {
+                        self.queued_head += 1;
+                        const msg = try reply_arena.print(
+                            "model call limit reached ({d} calls per script)",
+                            .{self.runner.limits.model_calls},
+                        );
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .model = .{ .err = msg } },
+                        });
+                        continue;
+                    }
+                    const gpa = self.gpa orelse {
+                        self.queued_head += 1;
+                        const outcome = try self.runner.runModelText(reply_arena, raw_req);
+                        try replies.append(reply_arena, .{ .token = item.token, .payload = .{ .model = outcome } });
+                        break;
+                    };
+                    if (self.active >= max_concurrent_calls) break;
+
+                    const idx = self.findFreeSlot();
+                    self.queued_head += 1;
+                    self.runner.model_calls_made += 1;
+                    var slot_arena: std.heap.ArenaAllocator = .init(gpa);
+                    errdefer slot_arena.deinit();
+                    var req = try dupeChatRequest(slot_arena.allocator(), raw_req);
+                    req.agent = self.runner.ctx.metadata.agent_id;
+                    req.abort = self.runner.ctx.abort;
+                    req.cancel = null;
+                    self.slots[idx] = .{
+                        .token = item.token,
+                        .kind = .model,
+                        .model_req = req,
+                        .arena = slot_arena,
+                    };
+                    self.slot_used[idx] = true;
+                    self.active += 1;
+                    const task_args = .{ self, idx };
+                    self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
+                        @call(.auto, runPoolSlot, task_args);
+                },
             }
         }
     }
@@ -638,6 +750,10 @@ const ToolPool = struct {
                 },
                 .sleep => {
                     try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .sleep = slot.sleep_ok } });
+                },
+                .model => {
+                    const duped = try dupeChatOutcome(reply_arena, slot.model_outcome);
+                    try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .model = duped } });
                 },
             }
         }
@@ -678,6 +794,10 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
                 null,
             );
         },
+        .model => {
+            const rt = pool.runner.ctx.lua_runtime.?;
+            slot.model_outcome = rt.model_text.?(rt.ctx.?, slot.arena.allocator(), slot.model_req);
+        },
     }
     pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
 }
@@ -702,6 +822,7 @@ const Runner = struct {
     offered_tools: []const *const tools.Tool = &.{},
     call_seq: u32 = 0,
     calls_made: u32 = 0,
+    model_calls_made: u32 = 0,
 
     fn install(self: *Runner, vm: *lua.Vm) lua.Error!void {
         try vm.protect(Runner, installProtected, self);
@@ -715,7 +836,7 @@ const Runner = struct {
 
         wrapStringPatterns(state, self);
 
-        lua.c.lua_createtable(state, 0, 9);
+        lua.c.lua_createtable(state, 0, 10);
 
         lua.pushJsonTable(state);
         lua.c.lua_setfield(state, -2, "json");
@@ -731,6 +852,15 @@ const Runner = struct {
 
         Store.pushTable(state, &self.store);
         lua.c.lua_setfield(state, -2, "store");
+
+        lua.c.lua_createtable(state, 0, 2);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaModelsText, 1);
+        lua.c.lua_setfield(state, -2, "text");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaModelsList, 1);
+        lua.c.lua_setfield(state, -2, "list");
+        lua.c.lua_setfield(state, -2, "models");
 
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaProgress, 1);
@@ -759,7 +889,7 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "catalog");
 
         const parallel_src =
-            \\local tool_tag, sleep_tag, spawn_tag, step_pool = ...
+            \\local tool_tag, sleep_tag, model_tag, spawn_tag, step_pool = ...
             \\local select, type, error, tostring, pcall, setmetatable =
             \\  select, type, error, tostring, pcall, setmetatable
             \\local unpack = table.unpack
@@ -839,6 +969,11 @@ const Runner = struct {
             \\        waiting[next_token] = task
             \\        inflight = inflight + 1
             \\        submit[#submit + 1] = { next_token, 1, b }
+            \\      elseif a == model_tag then
+            \\        next_token = next_token + 1
+            \\        waiting[next_token] = task
+            \\        inflight = inflight + 1
+            \\        submit[#submit + 1] = { next_token, 2, b }
             \\      elseif a == spawn_tag then
             \\        local child_group = { parent = task, results = {}, errors = {}, remaining = #b }
             \\        add_group(child_group, b)
@@ -874,12 +1009,75 @@ const Runner = struct {
         }
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
         lua.c.lua_pushlightuserdata(state, &sleep_call_tag);
+        lua.c.lua_pushlightuserdata(state, &model_call_tag);
         lua.c.lua_pushlightuserdata(state, &parallel_spawn_tag);
         lua.c.lua_pushcclosure(state, luaBatchCall, 0);
-        lua.c.lua_callk(state, 4, 1, 0, null);
+        lua.c.lua_callk(state, 5, 1, 0, null);
         lua.c.lua_setfield(state, -2, "parallel");
 
         lua.c.lua_setglobal(state, "jig");
+    }
+
+    fn luaModelsText(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        if (lua.c.lua_isyieldable(state) == 0) {
+            return lua.raise(state, "jig.models.text cannot run inside a C callback such as table.sort", .{});
+        }
+        const self = fromUpvalue(state);
+        _ = self.scratch.reset(.retain_capacity);
+        _ = library.parseModelTextRequest(state, 1, self.scratch.allocator());
+        lua.c.lua_settop(state, 1);
+        lua.c.lua_pushlightuserdata(state, &model_call_tag);
+        lua.c.lua_rotate(state, 1, 1);
+        return lua.c.lua_yieldk(state, 2, 0, afterModelYield);
+    }
+
+    fn afterModelYield(_: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
+        return 2;
+    }
+
+    fn luaModelsList(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const rt = self.ctx.lua_runtime orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const list_fn = rt.model_list orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const items = list_fn(ctx_ptr, self.scratch.allocator()) catch return lua.outOfMemory(state);
+        library.pushModelList(state, items);
+        return 1;
+    }
+
+    fn runModelText(
+        self: *Runner,
+        call_arena: Allocator,
+        raw_req: provider.ChatRequest,
+    ) Allocator.Error!provider.ChatOutcome {
+        const rt = self.ctx.lua_runtime orelse return .{ .err = "model calls are not available here" };
+        const ctx_ptr = rt.ctx orelse return .{ .err = "model calls are not available here" };
+        const text_fn = rt.model_text orelse return .{ .err = "model calls are not available here" };
+        if (self.model_calls_made >= self.limits.model_calls) {
+            const msg = try call_arena.print(
+                "model call limit reached ({d} calls per script)",
+                .{self.limits.model_calls},
+            );
+            return .{ .err = msg };
+        }
+        self.model_calls_made += 1;
+        var req = raw_req;
+        req.agent = self.ctx.metadata.agent_id;
+        req.abort = self.ctx.abort;
+        req.cancel = null;
+        return text_fn(ctx_ptr, call_arena, req);
     }
 
     fn luaTimeSleep(raw: ?lua.State) callconv(.c) c_int {
@@ -1506,6 +1704,16 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
                 lua.c.lua_pushboolean(state, @intFromBool(ok));
                 lua.c.lua_rawseti(state, -2, 3);
             },
+            .model => |outcome| {
+                lua.c.lua_createtable(state, 4, 0);
+                lua.c.lua_pushinteger(state, @intCast(reply.token));
+                lua.c.lua_rawseti(state, -2, 1);
+                lua.c.lua_pushinteger(state, 2);
+                lua.c.lua_rawseti(state, -2, 2);
+                library.pushChatOutcomePair(state, outcome);
+                lua.c.lua_rawseti(state, -3, 4);
+                lua.c.lua_rawseti(state, -2, 3);
+            },
         }
         lua.c.lua_rawseti(state, -2, @intCast(index + 1));
     }
@@ -1575,6 +1783,17 @@ fn readPoolSubmitProtected(vm: *lua.Vm, payload: *ReadPoolSubmit) void {
                 slot.* = .{
                     .token = @intCast(token_val),
                     .payload = .{ .sleep = seconds },
+                };
+            },
+            2 => {
+                if (lua.c.lua_rawgeti(state, -1, 3) != lua.c.LUA_TTABLE) {
+                    lua.raise(state, "invalid batch model request", .{});
+                }
+                const req = library.parseModelTextRequest(state, -1, payload.arena);
+                lua.c.lua_settop(state, -3);
+                slot.* = .{
+                    .token = @intCast(token_val),
+                    .payload = .{ .model = req },
                 };
             },
             else => lua.raise(state, "invalid batch entry kind", .{}),
@@ -1673,6 +1892,33 @@ fn pushToolResult(vm: *lua.Vm, payload: *PushResult) void {
     if (lua.c.lua_checkstack(payload.thread, 3) == 0) lua.raise(state, "not enough stack space", .{});
     pushResultTriple(state, payload.arena, payload.result);
     lua.c.lua_xmove(state, payload.thread, 3);
+}
+
+const ReadModelReq = struct {
+    thread: lua.State,
+    arena: Allocator,
+    req: provider.ChatRequest = undefined,
+};
+
+fn readModelReqProtected(vm: *lua.Vm, payload: *ReadModelReq) void {
+    const state = vm.state;
+    if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
+    lua.c.lua_xmove(payload.thread, state, 1);
+    payload.req = library.parseModelTextRequest(state, -1, payload.arena);
+    lua.c.lua_pop(state, 1);
+}
+
+const PushModelOutcome = struct {
+    thread: lua.State,
+    outcome: provider.ChatOutcome,
+};
+
+fn pushModelOutcomeProtected(vm: *lua.Vm, payload: *PushModelOutcome) void {
+    const state = vm.state;
+    if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
+    if (lua.c.lua_checkstack(payload.thread, 2) == 0) lua.raise(state, "not enough stack space", .{});
+    library.pushChatOutcomePair(state, payload.outcome);
+    lua.c.lua_xmove(state, payload.thread, 2);
 }
 
 const Watchdog = struct {
@@ -1841,6 +2087,10 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
                     lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &sleep_call_tag) and
                     lua.c.lua_type(thread.state, -1) == lua.c.LUA_TNUMBER;
+                const is_model_call = yielded == 2 and
+                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
+                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &model_call_tag) and
+                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TTABLE;
                 const is_batch_call = yielded == 2 and
                     lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
                     lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &batch_call_tag) and
@@ -1872,6 +2122,26 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     }
                     lua.c.lua_pushboolean(thread.state, @intFromBool(ok));
                     resume_args = 1;
+                } else if (is_model_call) {
+                    var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
+                    defer call_scratch.deinit();
+                    const call_alloc = call_scratch.allocator();
+
+                    var read_req: ReadModelReq = .{ .thread = thread.state, .arena = call_alloc };
+                    vm.protect(ReadModelReq, readModelReqProtected, &read_req) catch {
+                        return failProtected(vm, &runner, thread.state);
+                    };
+                    lua.c.lua_settop(thread.state, -2);
+
+                    const outcome = try runner.runModelText(call_alloc, read_req.req);
+                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                        return failScript(vm, &runner, thread.state, reason);
+                    }
+                    var payload: PushModelOutcome = .{ .thread = thread.state, .outcome = outcome };
+                    vm.protect(PushModelOutcome, pushModelOutcomeProtected, &payload) catch {
+                        return failProtected(vm, &runner, thread.state);
+                    };
+                    resume_args = 2;
                 } else if (is_batch_call) {
                     var step_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
                     defer step_scratch.deinit();
@@ -4090,4 +4360,111 @@ test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
     });
     try testing.expect(!third.is_error);
     try testing.expectEqualStrings("18", third.text);
+}
+
+test "lua tool supports jig.models.text and jig.models.list including parallel calls and budget cap" {
+    var dir: tools.TestDir = try .init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const FakeModels = struct {
+        const Self = @This();
+        calls: std.atomic.Value(u32) = .init(0),
+        active: std.atomic.Value(u32) = .init(0),
+        peak_active: std.atomic.Value(u32) = .init(0),
+        barrier: std.Io.Event = .unset,
+
+        fn text(ctx: *anyopaque, a: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            const cur = self.active.fetchAdd(1, .acq_rel) + 1;
+            defer _ = self.active.fetchSub(1, .acq_rel);
+            var prev = self.peak_active.load(.acquire);
+            while (cur > prev) {
+                if (self.peak_active.cmpxchgWeak(prev, cur, .acq_rel, .acquire)) |now| {
+                    prev = now;
+                } else break;
+            }
+            const prompt = switch (req.messages[0]) {
+                .user => |u| u.text,
+                else => "",
+            };
+            if (std.mem.startsWith(u8, prompt, "par:")) {
+                if (cur >= 2) self.barrier.set(testing.io);
+                self.barrier.waitTimeout(testing.io, .{
+                    .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake },
+                }) catch {}; // ziglint-ignore: Z026
+            }
+            const reply_text = a.print("echo:{s}:{s}", .{ req.model orelse "default", prompt }) catch return .oom;
+            return .{ .ok = .{
+                .text = reply_text,
+                .thinking = "",
+                .finish = .stop,
+                .model = a.dupe(u8, req.model orelse "fake/default") catch return .oom,
+                .usage = .{ .input = 5, .output = 3 },
+            } };
+        }
+
+        fn list(_: *anyopaque, a: Allocator) Allocator.Error![]const models.Info {
+            var lvls: std.EnumArray(models.Level, bool) = .initFill(false);
+            lvls.set(.off, true);
+            lvls.set(.high, true);
+            const items = try a.alloc(models.Info, 1);
+            items[0] = .{
+                .name = "fast",
+                .provider = "fake",
+                .full_name = "fake/fast",
+                .context_window = 128_000,
+                .max_output = 8_192,
+                .images = true,
+                .levels = lvls,
+                .cost = .{ .input = 1.0, .output = 2.0 },
+            };
+            return items;
+        }
+    };
+
+    var fake: FakeModels = .{};
+    var ctx = dir.context();
+    ctx.gpa = testing.allocator;
+    ctx.lua.model_calls = 3;
+    ctx.lua.calls = 0; // model calls use model_calls budget, not tool calls budget
+    ctx.lua_runtime = .{
+        .ctx = &fake,
+        .model_text = FakeModels.text,
+        .model_list = FakeModels.list,
+    };
+
+    const out = try execute(ctx, arena, .{
+        .script = .{ .value =
+        \\local ms = jig.models.list()
+        \\assert(#ms == 1 and ms[1].full_name == "fake/fast" and ms[1].images == true)
+        \\assert(ms[1].context_window == 128000 and ms[1].cost.output == 2.0)
+        \\assert(#ms[1].thinking == 2)
+        \\assert(not pcall(jig.models.text, {}))
+        \\local r1, e1 = jig.models.text({ model = "fake/fast", prompt = "one" })
+        \\assert(e1 == nil and r1.text == "echo:fake/fast:one" and r1.usage.output == 3)
+        \\local res, errs = jig.parallel(
+        \\  function()
+        \\    local r, e = jig.models.text({ prompt = "par:a" })
+        \\    assert(e == nil, tostring(e))
+        \\    return r.text
+        \\  end,
+        \\  function()
+        \\    local r, e = jig.models.text({ prompt = "par:b" })
+        \\    assert(e == nil, tostring(e))
+        \\    return r.text
+        \\  end
+        \\)
+        \\assert(errs[1] == nil and errs[2] == nil)
+        \\-- 4th call exceeds model_calls = 3 limit.
+        \\local r4, e4 = jig.models.text({ prompt = "four" })
+        \\assert(r4 == nil and e4:find("model call limit reached", 1, true), tostring(e4))
+        \\return res[1] .. "|" .. res[2]
+        },
+    });
+    try testing.expect(!out.is_error);
+    try testing.expectEqualStrings("echo:default:par:a|echo:default:par:b", out.text);
+    try testing.expectEqual(@as(u32, 3), fake.calls.load(.acquire));
+    try testing.expect(fake.peak_active.load(.acquire) >= 2);
 }
