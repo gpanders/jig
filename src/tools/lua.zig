@@ -193,7 +193,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "`jig.models.text`).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
             "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
-            "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`), `jig.models.list()`.\n" ++
+            "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`; JSON values), `jig.models.list()`.\n" ++
             "Introspection: `jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
             "`jig.history(opts?)`, `jig.usage()`, `jig.limits`.\n" ++
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
@@ -203,7 +203,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "function jig.parallel(...) end\n" ++
             "---@param req {{ model?: string, system?: string, prompt?: string, messages?: table[], " ++
             "thinking?: string, max_output?: integer, timeout?: number }}\n" ++
-            "---@return table? reply, string? err\n" ++
+            "---@return {{ text: string, thinking?: string, finish: string, model: string, usage: table }}? " ++
+            "reply, string? err\n" ++
             "function jig.models.text(req) end\n" ++
             "---@param opts? {{ limit?: integer, prefix?: string }}\n" ++
             "function jig.catalog.search(query, opts) end\n" ++
@@ -3531,7 +3532,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     const many_desc = try describe(arena, many, .{});
     try testing.expect(std.mem.find(u8, many_desc, "- portal (60 tools)") != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal__tool_0") == null);
-    try testing.expect(many_desc.len < 1600);
+    try testing.expect(many_desc.len < 1800);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -3556,8 +3557,8 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    // Keep prompt cost small (< 650 tokens ~= 2600 bytes for the default tool set).
-    try testing.expect(desc.len < 2600);
+    // Keep prompt cost small (< 700 tokens ~= 2800 bytes for the default tool set).
+    try testing.expect(desc.len < 2800);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
