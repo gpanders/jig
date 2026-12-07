@@ -230,7 +230,7 @@ fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Er
 
 fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
-    // The screen is cleared before each frame, so the root needs no buffer; vxfw sizes buffers with u16.
+    // The screen is cleared before each frame, so the root needs no buffer.
     var surface: vxfw.Surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     if (size.height < 5 or size.width < 2) {
         return surface;
@@ -462,9 +462,8 @@ fn paintSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, 
 }
 
 /// Draws `root` and its children into `win`, as `vxfw.Surface.render`
-/// does. That one sorts the children with `std.mem.sort`, which in a safe
-/// build fills a buffer for 512 children on each call, for every surface of
-/// every frame.
+/// does, but fills default colors from `canvas` and skips surfaces and rows
+/// outside the window.
 fn drawSurface(root: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
     if (!surfaceVisible(win)) return;
     paintSurface(root, win, focused, canvas);

@@ -584,7 +584,7 @@ pub const View = struct {
 
     pub fn draw(self: *View, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const size = ctx.max.size();
-        // The screen is cleared before each frame, so the root needs no buffer; vxfw sizes buffers with u16.
+        // The screen is cleared before each frame, so the root needs no buffer.
         var surface: vxfw.Surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
         if (size.height < 4 or size.width < 2) {
             return surface;
