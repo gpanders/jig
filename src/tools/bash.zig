@@ -1571,6 +1571,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
 
     for (&runs, 0..) |*run, index| {
         const interrupt = index >= commands.len;
+        if (run.result.is_error) std.debug.print("run {d} failed: {s}\n", .{ index, run.result.text });
         try testing.expect(!run.result.is_error);
         const elapsed = try expectStatus(
             run.result.text,
