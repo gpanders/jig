@@ -3,8 +3,9 @@ const Io = std.Io;
 const Finding = @import("Finding.zig");
 const imports = @import("imports.zig");
 const comments = @import("comments.zig");
+const words = @import("words.zig");
 
-const checkers = .{ imports, comments };
+const checkers = .{ imports, comments, words };
 
 const Config = config: {
     var names: [checkers.len][]const u8 = undefined;
