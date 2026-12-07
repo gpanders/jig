@@ -6804,9 +6804,9 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
     try harness.tui.timers.start(&harness.tui.events);
     const gpa = testing.allocator;
 
-    // Static running mark disables the spinner timer so only the group reveal timer can fire.
     try harness.setOptions("{\"marks\":{\"running\":\"*\"}}");
-    try harness.startRun();
+    const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .status = .{ .run = .{ .started_ms = now } } });
     try harness.apply(.{
         .tool_call = .{
             .id = try dupe("c1"),
@@ -6829,7 +6829,6 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
             .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
         },
     });
-    const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try harness.apply(.{
         .tool_start = .{
             .call_id = try dupe("c2"),
