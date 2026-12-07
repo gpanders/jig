@@ -171,6 +171,19 @@ pub fn build(b: *std.Build) void {
     }
     run_bench.addPassthruArgs();
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
+
+    const lint_module = b.createModule(.{
+        .root_source_file = b.path("lint/main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const lint_exe = b.addExecutable(.{ .name = "lint", .root_module = lint_module });
+    const run_lint = b.addRunArtifact(lint_exe);
+    run_lint.setCwd(b.path("."));
+    run_lint.addArg("lint/config.zon");
+    b.step("lint", "Check the rules of jig's source layout").dependOn(&run_lint.step);
+    const lint_tests = b.addTest(.{ .root_module = lint_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(lint_tests).step);
 }
 
 fn configureTestRun(
