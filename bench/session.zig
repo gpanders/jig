@@ -38,7 +38,7 @@ pub fn write(gpa: Allocator, io: std.Io, dir: std.Io.Dir, bytes: usize) !void {
 
         if (turn % 40 == 0) {
             const text = try prose(arena, random, 20 + random.uintLessThan(usize, 60));
-            _ = try journal.user(text, time);
+            _ = try journal.user(.{ .text = text }, time);
         }
 
         const call_id = try arena.print("call-{d}", .{turn});
@@ -51,7 +51,8 @@ pub fn write(gpa: Allocator, io: std.Io, dir: std.Io.Dir, bytes: usize) !void {
             .tool_calls = &.{.{ .id = call_id, .name = call.name, .args_json = call.args }},
         }, &.{.{ .view = call.shown }}, time);
         try journal.usage(model, .{ .input = 40_000, .output = 300, .cache_read = 38_000 });
-        _ = try journal.toolResult(call_id, false, call.result, &.{}, call.summary, call.body, time + 1_000);
+        const parts = try content.splitForModel(arena, call.result, &.{}, call.body);
+        _ = try journal.toolResult(call_id, false, call.summary, parts, time + 1_000);
     }
 }
 
@@ -80,8 +81,8 @@ fn toolCall(arena: Allocator, random: std.Random) !Call {
                 .summary = try .init(arena, &.{.{ .text = command }}),
                 .body = try arena.dupe(content.Part, &.{try content.codePart(arena, .{
                     .language = "bash",
-                    .lines = try content.codeLines(arena, command, null),
-                }, command)}),
+                    .text = command,
+                })}),
             },
             .result = output,
             .summary = try .init(arena, &.{.{ .text = "0.81s", .style = .{ .role = .muted } }}),
@@ -93,17 +94,22 @@ fn toolCall(arena: Allocator, random: std.Random) !Call {
         const line_start = (std.mem.findScalarPos(u8, source, start, '\n') orelse 0) + 1;
         const end = std.mem.findScalarPos(u8, source, line_start + 4_000, '\n') orelse source.len;
         const text = source[line_start..end];
+        var numbered: std.ArrayList(u8) = .empty;
+        var source_lines = std.mem.splitScalar(u8, text, '\n');
+        var number: usize = 1;
+        while (source_lines.next()) |line| : (number += 1) try numbered.print(arena, "{d}│ {s}\n", .{ number, line });
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = "src/tui/transcript.zig" }, .{});
         return .{
             .name = "read",
             .args = args,
             .shown = .{ .summary = try .init(arena, &.{.{ .text = "src/tui/transcript.zig" }}) },
-            .result = text,
+            .result = numbered.items,
             .summary = try .init(arena, &.{.{ .text = "120 lines", .style = .{ .role = .muted } }}),
             .body = try arena.dupe(content.Part, &.{try content.codePart(arena, .{
                 .language = "zig",
-                .lines = try content.codeLines(arena, text, 1),
-            }, text)}),
+                .start = 1,
+                .text = text,
+            })}),
         };
     }
     const old = try lines(arena, random, 4);
@@ -113,7 +119,6 @@ fn toolCall(arena: Allocator, random: std.Random) !Call {
         .edits = &.{.{ .old = old, .new = new }},
     }, .{});
     var diff: std.ArrayList(u8) = .empty;
-    try diff.appendSlice(arena, "@@ -10,4 +10,5 @@\n");
     var old_lines = std.mem.splitScalar(u8, old, '\n');
     while (old_lines.next()) |line| try diff.print(arena, "-{s}\n", .{line});
     var new_lines = std.mem.splitScalar(u8, new, '\n');
@@ -124,9 +129,11 @@ fn toolCall(arena: Allocator, random: std.Random) !Call {
         .shown = .{ .summary = try .init(arena, &.{.{ .text = "src/tui/transcript.zig" }}) },
         .result = "edited src/tui/transcript.zig",
         .summary = try .init(arena, &.{.{ .text = "+5 -4", .style = .{ .role = .muted } }}),
-        .body = try arena.dupe(content.Part, &.{
-            try content.diffPart(arena, diff.items, "edited src/tui/transcript.zig"),
-        }),
+        .body = try arena.dupe(content.Part, &.{try content.codePart(arena, .{
+            .language = "zig",
+            .diff = .{ .old_start = 10, .new_start = 10 },
+            .text = diff.items,
+        })}),
     };
 }
 

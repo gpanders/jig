@@ -121,7 +121,7 @@ const Core = struct {
     }
 
     fn deliver(self: *Core, message: protocol.Message) !void {
-        _ = try self.ui.handle(.{ .core = message });
+        _ = try self.ui.handle(.{ .core = .{ .message = message } });
     }
 
     pub fn send(self: *Core, message: protocol.Message) void {

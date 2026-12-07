@@ -252,7 +252,7 @@ pub fn requestEncode(h: *Harness) !Result {
     const messages = try fixture.alloc(provider.Message, message_count);
     for (messages, 0..) |*message, index| {
         message.* = if (index % 2 == 0)
-            .{ .user = text }
+            .{ .user = .{ .text = text } }
         else
             .{ .assistant = .{ .text = text, .tool_calls = &.{} } };
     }
@@ -364,7 +364,7 @@ fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
     while (written < bytes) : (turn += 1) {
         var id_buffer: [16]u8 = undefined;
         const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
-        _ = try file.user("a question about the code", 0);
+        _ = try file.user(.{ .text = "a question about the code" }, 0);
         _ = try file.assistant(model, .{
             .text = "an answer",
             .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{\"path\":\"a\"}" }},
@@ -372,13 +372,11 @@ fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
         _ = try file.toolResult(
             call_id,
             false,
-            text,
-            &.{},
             .{ .text = "a result" },
             &.{.{ .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = text } }} } }},
             0,
         );
-        written += text.len * 2;
+        written += text.len;
     }
 }
 
