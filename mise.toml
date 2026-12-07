@@ -38,7 +38,7 @@ run = "zig fmt --check build.zig bench.zig src bench lint"
 depends = ["test", "lint", "fmt-check"]
 
 [tasks.web]
-run = "bs build && zig-out/bin/jig web"
+run = "bs build run -- web"
 
 [tasks.test-web]
 depends = ["web-deps"]
