@@ -14,6 +14,7 @@ const models = @import("models.zig");
 const provider = @import("provider.zig");
 const trace = @import("trace.zig");
 const tripwire = @import("tripwire.zig");
+const formatPreview = @import("session_dirs.zig").formatPreview;
 const Message = provider.Message;
 
 const Allocator = std.mem.Allocator;
@@ -90,6 +91,18 @@ pub const Header = struct {
     title: ?[]const u8 = null,
     depth: ?u32 = null,
     call: ?[]const u8 = null,
+    /// Set in a file that `trim` wrote. A listing reads it in place of the records.
+    sealed: ?Sealed = null,
+};
+
+/// What a session listing shows for a session file.
+pub const Sealed = struct {
+    /// The last title that the file sets. Null when it sets none or clears it.
+    title: ?[]const u8 = null,
+    /// The first prompt, collapsed to a short single line.
+    preview: ?[]const u8 = null,
+    /// Whether the file holds a prompt or a reply.
+    has_message: bool = false,
 };
 
 pub const User = struct {
@@ -617,6 +630,112 @@ pub fn readIndex(arena: Allocator, text: []const u8) ParseError!Index {
     }
     std.mem.reverse(LineRef, branch.items);
     return .{ .branch = branch.items };
+}
+
+/// Writes the session file `file` to `out` with `Header.sealed` set. Every
+/// record keeps its id and parent. A reply loses its provider state when the
+/// model no longer reads it: the reply is off the active branch, or the last
+/// compaction on the branch summarized it. Drops an incomplete trailing line.
+pub fn trim(
+    gpa: Allocator,
+    io: Io,
+    file: Io.File,
+    out: *Io.Writer,
+) (ParseError || error{ ReadFailed, WriteFailed })!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    var line_scratch: Io.Writer.Allocating = .init(gpa);
+    defer line_scratch.deinit();
+    var buffer: [65536]u8 = undefined;
+
+    const TrimNode = struct { tag: std.meta.Tag(Record), parent: ?u32, kept: u32 = 0 };
+    var nodes: std.ArrayList(TrimNode) = .empty;
+    var header: ?Header = null;
+    var sealed: Sealed = .{};
+    var reader = file.reader(io, &buffer);
+    while (true) {
+        defer _ = scratch_state.reset(.retain_capacity);
+        const line = switch (try readCompleteLine(&reader.interface, &line_scratch)) {
+            .line => |line| line,
+            .eof_clean, .eof_truncated => break,
+        };
+        if (header == null) {
+            header = try deep.dupe(arena, try parseLine(Header, scratch, line));
+            try checkHeader(header.?);
+            continue;
+        }
+
+        const meta = scanPrefixMeta(line) orelse try scanLineMeta(scratch, line);
+        if (meta.id != nodes.items.len) return error.Invalid;
+        if (meta.parent) |parent| if (parent >= meta.id) return error.Invalid;
+        var node: TrimNode = .{ .tag = meta.tag, .parent = meta.parent };
+        switch (meta.tag) {
+            .user => {
+                sealed.has_message = true;
+                if (sealed.preview == null) {
+                    const prompt = try parseLine(struct { text: []const u8 }, scratch, line);
+                    sealed.preview = try formatPreview(arena, prompt.text);
+                }
+            },
+            .assistant => sealed.has_message = true,
+            .title => {
+                const record = try parseLine(struct { title: []const u8 }, scratch, line);
+                sealed.title = if (record.title.len > 0) try arena.dupe(u8, record.title) else null;
+            },
+            .compaction => node.kept = (try parseLine(struct { kept: u32 }, scratch, line)).kept,
+            else => {},
+        }
+        try nodes.append(arena, node);
+    }
+    var head = header orelse return error.Invalid;
+    head.sealed = sealed;
+
+    const keeps_state = try arena.alloc(bool, nodes.items.len);
+    @memset(keeps_state, false);
+    var branch: std.ArrayList(u32) = .empty;
+    var next: ?u32 = if (nodes.items.len > 0) @intCast(nodes.items.len - 1) else null;
+    while (next) |id| : (next = nodes.items[id].parent) try branch.append(arena, id);
+    std.mem.reverse(u32, branch.items);
+    const cut = for (0..branch.items.len) |back| {
+        const position = branch.items.len - 1 - back;
+        const node = nodes.items[branch.items[position]];
+        if (node.tag != .compaction) continue;
+        var start = position;
+        var kept: u32 = 0;
+        while (start > 0 and kept < node.kept) {
+            start -= 1;
+            switch (nodes.items[branch.items[start]].tag) {
+                .user, .assistant, .tool_result, .event, .compaction => kept += 1,
+                else => {},
+            }
+        }
+        break start;
+    } else 0;
+    for (branch.items[cut..]) |id| keeps_state[id] = true;
+
+    std.json.Stringify.value(head, .{ .emit_null_optional_fields = false }, out) catch return error.WriteFailed;
+    try out.writeByte('\n');
+    reader = file.reader(io, &buffer);
+    _ = try readCompleteLine(&reader.interface, &line_scratch);
+    for (nodes.items, keeps_state) |node, keeps| {
+        defer _ = scratch_state.reset(.retain_capacity);
+        const line = switch (try readCompleteLine(&reader.interface, &line_scratch)) {
+            .line => |line| line,
+            .eof_clean, .eof_truncated => return error.Invalid,
+        };
+        if (node.tag != .assistant or keeps or std.mem.find(u8, line, "\"state\":{") == null) {
+            try out.writeAll(line);
+        } else {
+            var reply = try parseLine(Assistant, scratch, line);
+            reply.state = null;
+            std.json.Stringify.value(reply, .{}, out) catch return error.WriteFailed;
+        }
+        try out.writeByte('\n');
+    }
 }
 
 /// Parses one complete journal record line whose record tag is already known.
@@ -2840,6 +2959,70 @@ test "a session file stores each result once and opening it holds at most 1.5 ti
     try testing.expect(counts.bytes <= written.len * 2);
     try testing.expect(written.len < 50 * result.len * 3 / 2);
     try testing.expect(counts.peak <= written.len * 3 / 2);
+}
+
+test "trim clears the provider state of replies that the model no longer reads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state = ",\"state\":{\"shape\":\"anthropic_messages\",\"model\":\"p/m\",\"json\":\"[]\"}";
+    const lines = [_][]const u8{
+        "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}",
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one  more\\nline\"}",
+        "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"m\",\"text\":\"a\"" ++ state ++ "}",
+        "{\"type\":\"assistant\",\"id\":2,\"parent\":0,\"time\":3,\"model\":\"m\",\"text\":\"off\"" ++ state ++ "}",
+        "{\"type\":\"user\",\"id\":3,\"parent\":1,\"time\":4,\"text\":\"two\"}",
+        "{\"type\":\"assistant\",\"id\":4,\"parent\":3,\"time\":5,\"model\":\"m\",\"text\":\"b\"" ++ state ++ "}",
+        "{\"type\":\"user\",\"id\":5,\"parent\":4,\"time\":6,\"text\":\"three\"}",
+        "{\"type\":\"assistant\",\"id\":6,\"parent\":5,\"time\":7,\"model\":\"m\",\"text\":\"c\"" ++ state ++ "}",
+        "{\"type\":\"compaction\",\"id\":7,\"parent\":6,\"time\":8,\"summary\":\"s\",\"kept\":2," ++
+            "\"tokens_before\":9,\"tokens_after\":1,\"model\":\"p/m\"}",
+        "{\"type\":\"title\",\"id\":8,\"parent\":7,\"time\":9,\"title\":\"Old\"}",
+        "{\"type\":\"title\",\"id\":9,\"parent\":8,\"time\":9,\"title\":\"New\"}",
+        "{\"type\":\"assistant\",\"id\":10,\"parent\":9,\"time\":10,\"model\":\"m\",\"text\":\"d\"" ++ state ++ "}",
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    for (lines) |line| {
+        try text.appendSlice(testing.allocator, line);
+        try text.append(testing.allocator, '\n');
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.jsonl", .data = text.items });
+    const file = try tmp.dir.openFile(testing.io, "s.jsonl", .{});
+    defer file.close(testing.io);
+
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try trim(testing.allocator, testing.io, file, &out.writer);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var trimmed = std.mem.splitScalar(u8, out.written(), '\n');
+    const header = try parseLine(Header, arena, trimmed.next().?);
+    try testing.expectEqualStrings(test_id, header.id);
+    const expected: Sealed = .{ .title = "New", .preview = "one more line", .has_message = true };
+    try testing.expectEqualDeep(expected, header.sealed.?);
+    const cleared = [_]u32{ 1, 2, 4 };
+    for (lines[1..]) |line| {
+        const got = trimmed.next().?;
+        const id = (try parseLine(struct { id: u32 }, arena, line)).id;
+        if (std.mem.findScalar(u32, &cleared, id) == null) {
+            try testing.expectEqualStrings(line, got);
+            continue;
+        }
+        const before = try parseLine(Assistant, arena, line);
+        const after = try parseLine(Assistant, arena, got);
+        try testing.expectEqual(null, after.state);
+        try testing.expectEqualDeep(Assistant{
+            .id = before.id,
+            .parent = before.parent,
+            .time = before.time,
+            .model = before.model,
+            .text = before.text,
+        }, after);
+    }
+    try testing.expectEqualStrings("", trimmed.next().?);
+    try testing.expectEqual(null, trimmed.next());
 }
 
 test "opening a session handles records larger than the read buffer" {
