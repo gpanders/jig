@@ -21,7 +21,7 @@ steps:
       apt install -y mise
       mise install
   - name: Check
-    command: mise run lint && mise run test-tsan
+    command: mise run check
   - name: Check (single core)
     command: mise run test-tsan -Dsingle-cpu
 runs_on: standard-3
