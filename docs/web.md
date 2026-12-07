@@ -69,7 +69,7 @@ The client must attach before the core sends it messages. To skip a round trip, 
 
 `POST /open?token=TOKEN` with the body `{"session":"ID"}` starts a core for session `ID` if none runs. Use `{"session":"new","cwd":"DIR"}` to start a new session in directory `DIR` (leading `~` expands to `HOME`; omit `cwd` to inherit `jig web`'s working directory). The body `{}` opens the session of the `--attach` core, or else the newest live session. The response is `{"session":"ID"}`, or `{"session":null}` when there is no session to open.
 
-`POST /unload?token=TOKEN` with the body `{"session":"ID"}` stops the core that `jig web` started for session `ID`, ends any browser streams attached to it, releases its lock and socket, and returns `204 No Content`. It returns `409 Conflict` when another Jig process holds the session, or `404 Not Found` when no core is loaded for `ID`.
+`POST /unload?token=TOKEN` with the body `{"session":"ID"}` stops the live core for session `ID`, ends any browser streams attached to it, releases its lock and socket, and returns `204 No Content`. It returns `404 Not Found` when no live core is running for `ID`.
 
 `GET /dirs?token=TOKEN&path=PREFIX` lists up to 64 subdirectories matching `PREFIX` as a JSON array of absolute paths. A trailing `/` (or `~` or empty `path`) lists the subdirectories inside that directory; otherwise the last component filters by case-insensitive prefix. Hidden directories appear only when the prefix starts with `.`.
 
@@ -78,7 +78,6 @@ The client must attach before the core sends it messages. To skip a round trip, 
 - `id`, `cwd`, `project`, `title` and `preview` (`project` is the main checkout of the session's jj repository or git worktree, or `cwd` outside a repository)
 - `mtime_ms`: the time of the last change, in milliseconds since the epoch
 - `locked`: whether a core holds the session
-- `loaded`: whether `jig web` started and manages the core holding the session
 - `live`: `working`, `idle`, `blocked`, `error`, or `null` without a live core
 - `activity`: the current activity or failure, or `null`
 - `older_core`: whether a core that `jig web` cannot reach holds the session

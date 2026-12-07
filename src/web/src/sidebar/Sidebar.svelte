@@ -519,7 +519,7 @@
                       </svg>
                     </button>
                   {/if}
-                  {#if entry.loaded}
+                  {#if status && !entry.older_core}
                     <button
                       type="button"
                       class="icon-button row-action unload-session"

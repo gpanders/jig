@@ -115,7 +115,7 @@ export async function unloadSessionApi(id: string): Promise<string | null> {
     sidebar.live = next;
   }
   sidebar.list = sidebar.list.map((entry) =>
-    entry.id === id ? { ...entry, loaded: false, locked: false, live: null, activity: null } : entry,
+    entry.id === id ? { ...entry, locked: false, live: null, activity: null } : entry,
   );
   listSessions();
   return null;

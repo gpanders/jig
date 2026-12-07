@@ -440,7 +440,7 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]cons
     return core.currentId(arena) orelse error.Unavailable;
 }
 
-pub const UnloadError = error{ NotFound, NotLoaded, External, OutOfMemory };
+pub const UnloadError = error{ NotFound, NotLoaded, Failed, OutOfMemory };
 
 pub fn unloadSession(
     self: *Cores,
@@ -473,15 +473,81 @@ pub fn unloadSession(
     }
     self.lock.unlock(self.io);
 
-    const core = found orelse {
-        const sock = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
-        if (socketAccepts(self.io, sock)) return error.External;
-        return error.NotLoaded;
+    if (found) |core| {
+        on_disconnect(ctx, sid);
+        _ = core.closeAndDestroy();
+        self.changed.set(self.io);
+        return;
+    }
+
+    const sock = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
+    if (!socketAccepts(self.io, sock)) return error.NotLoaded;
+
+    self.lock.lockUncancelable(self.io);
+    if (self.first) |first| switch (first) {
+        .live => |first_sock| if (std.mem.eql(u8, first_sock, sock)) {
+            self.first = null;
+        },
+        .spawned => {},
     };
+    self.lock.unlock(self.io);
 
     on_disconnect(ctx, sid);
-    _ = core.closeAndDestroy();
+    try stopLiveSocket(self.gpa, self.io, sock);
+    const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
+    while (Io.Clock.awake.now(self.io).toMilliseconds() < deadline_ms) {
+        if (!socketAccepts(self.io, sock)) break;
+        self.io.sleep(.fromMilliseconds(25), .awake) catch break;
+    }
+    if (socketAccepts(self.io, sock)) return error.Failed;
     self.changed.set(self.io);
+}
+
+fn stopLiveSocket(gpa: Allocator, io: Io, socket_path: []const u8) error{ NotLoaded, Failed }!void {
+    const address = runtime.unixAddress(socket_path) catch return error.NotLoaded;
+    const stream = address.connect(io) catch return error.NotLoaded;
+    const file: Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+    defer file.close(io);
+
+    var write_buf: [256]u8 = undefined;
+    var writer = file.writerStreaming(io, &write_buf);
+    wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .attach = .{ .name = "web" } } }) catch
+        return error.Failed;
+    writer.interface.flush() catch return error.Failed;
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &read_buf);
+    var line: Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    while (true) {
+        line.clearRetainingCapacity();
+        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(1024 * 1024)) catch
+            return error.Failed;
+        _ = reader.interface.takeByte() catch return error.Failed;
+        if (responseId(gpa, line.written()) == 1) break;
+    }
+
+    wire.writeRequest(&writer.interface, .{ .id = 2, .method = .stop }) catch return error.Failed;
+    writer.interface.flush() catch return error.Failed;
+    while (true) {
+        line.clearRetainingCapacity();
+        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(64 * 1024)) catch break;
+        _ = reader.interface.takeByte() catch break;
+        if (responseId(gpa, line.written()) == 2) break;
+    }
+}
+
+fn responseId(gpa: Allocator, raw: []const u8) ?u64 {
+    const Envelope = struct { id: ?u64 = null };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const parsed = std.json.parseFromSliceLeaky(
+        Envelope,
+        arena_state.allocator(),
+        raw,
+        .{ .ignore_unknown_fields = true },
+    ) catch return null;
+    return parsed.id;
 }
 
 pub fn settleSession(self: *Cores, sock_path: []const u8, sid: []const u8, was_spawned: bool) Settle {
@@ -548,7 +614,6 @@ pub const SessionJson = struct {
     preview: []const u8,
     title: []const u8,
     locked: bool,
-    loaded: bool,
     live: ?Live.State,
     activity: ?[]const u8,
     older_core: bool,
@@ -595,7 +660,6 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
                 .preview = try arena.dupe(u8, summary.preview),
                 .title = try arena.dupe(u8, summary.title),
                 .locked = summary.locked,
-                .loaded = false,
                 .live = null,
                 .activity = null,
                 .older_core = false,
@@ -628,7 +692,6 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
                 .preview = try arena.dupe(u8, info.preview),
                 .title = try arena.dupe(u8, info.title),
                 .locked = false,
-                .loaded = false,
                 .live = st.state,
                 .activity = activity,
                 .older_core = false,
@@ -646,7 +709,6 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
             gop.value_ptr.* = try projectRoot(arena, self.io, entry.cwd);
         }
         entry.project = gop.value_ptr.*;
-        entry.loaded = self.findSpawned(entry.id) != null;
         entry.older_core = entry.locked and entry.live == null;
         try result.append(arena, entry);
     }

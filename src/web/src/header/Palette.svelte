@@ -82,7 +82,8 @@
       else add("Pin session", () => togglePinSession(sid));
       if (sidebar.archived.has(sid)) add("Unarchive session", () => unarchiveSession(sid));
       else add("Archive session", () => archiveSession(sid));
-      if (sidebar.list.find((entry) => entry.id === sid)?.loaded) {
+      const entry = sidebar.list.find((item) => item.id === sid);
+      if (entry && !entry.older_core && (sidebar.live[sid] || entry.live)) {
         add("Unload session", () => void unloadSession(sid));
       }
     }

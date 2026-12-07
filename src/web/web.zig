@@ -791,8 +791,9 @@ pub const App = struct {
         if (sid.len == 0) return respondText(req, .bad_request, "missing session\n");
         self.cores.unloadSession(arena, sid, &self.bridge, Bridge.endSessionOpaque) catch |err| switch (err) {
             error.NotFound, error.NotLoaded => return respondText(req, .not_found, "session is not loaded\n"),
-            error.External => return respondText(req, .conflict, "session is held by another jig\n"),
-            error.OutOfMemory => return respondText(req, .internal_server_error, "oom\n"),
+            error.Failed, error.OutOfMemory => {
+                return respondText(req, .internal_server_error, "failed to unload session\n");
+            },
         };
         respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
@@ -1574,7 +1575,7 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         if (std.mem.eql(u8, entry.id, sid)) {
             try testing.expectEqualStrings(ws_dir, entry.cwd);
             try testing.expectEqualStrings(repo_dir, entry.project);
-            try testing.expect(entry.loaded);
+            try testing.expect(entry.live != null);
             found_ws = true;
         }
     }
@@ -1658,6 +1659,41 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     try testing.expectEqual(@as(u16, 204), unload_res.status);
     const unload_again = try rawHttp(arena, io, port, "POST", unload_url, host, unload_body);
     try testing.expectEqual(@as(u16, 404), unload_again.status);
+
+    var ext_proc = try std.process.spawn(io, .{
+        .argv = &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer ext_proc.kill(io);
+    const runtime_parent = try runtime.runtimeParent(arena, io, &env);
+    var ext_sid: ?[]const u8 = null;
+    const ext_deadline = Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (Io.Clock.awake.now(io).toMilliseconds() < ext_deadline) {
+        const cores = runtime.liveCores(arena, io, runtime_parent) catch &.{};
+        for (cores) |core| {
+            if (!std.mem.eql(u8, core.id, sid) and Cores.socketAccepts(io, core.socket)) {
+                ext_sid = try arena.dupe(u8, core.id);
+                break;
+            }
+        }
+        if (ext_sid != null) break;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    try testing.expect(ext_sid != null);
+    const unload_ext = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        unload_url,
+        host,
+        try arena.print("{{\"session\":\"{s}\"}}", .{ext_sid.?}),
+    );
+    try testing.expectEqual(@as(u16, 204), unload_ext.status);
+    _ = try ext_proc.wait(io);
 }
 
 test "web: --attach connects by session ID and exits when core stops" {
