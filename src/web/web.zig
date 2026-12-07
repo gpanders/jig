@@ -279,7 +279,15 @@ pub fn command(
                     reportErr("jig web: session {s} not found\n", io, .{sid});
                     return 1;
                 };
-                resume_session = .{ .id = sid, .cwd = found_cwd };
+                const resume_cwd = try session_dirs.resolveResumeCwd(
+                    arena,
+                    io,
+                    sessions_root,
+                    sid,
+                    found_cwd,
+                    null,
+                );
+                resume_session = .{ .id = sid, .cwd = resume_cwd orelse "" };
             }
         },
     };
@@ -1802,6 +1810,50 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     );
     try testing.expectEqual(@as(u16, 204), unload_ext.status);
     _ = try ext_proc.wait(io);
+
+    const unload_ws = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        unload_url,
+        host,
+        try arena.print("{{\"session\":\"{s}\"}}", .{sid}),
+    );
+    try testing.expectEqual(@as(u16, 204), unload_ws.status);
+    try Io.Dir.cwd().deleteTree(io, ws_dir);
+
+    const reopen_deleted = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        open_url,
+        host,
+        try arena.print("{{\"session\":\"{s}\"}}", .{sid}),
+    );
+    try testing.expectEqual(@as(u16, 200), reopen_deleted.status);
+    const sess_moved = try rawHttp(
+        arena,
+        io,
+        port,
+        "GET",
+        try arena.print("/sessions?token={s}&all=1", .{token}),
+        host,
+        "",
+    );
+    try testing.expectEqual(@as(u16, 200), sess_moved.status);
+    const parsed_moved = try std.json.parseFromSlice([]Cores.SessionJson, arena, sess_moved.body, .{});
+    var found_moved = false;
+    for (parsed_moved.value) |entry| {
+        if (std.mem.eql(u8, entry.id, sid)) {
+            try testing.expect(session_dirs.dirExists(io, entry.cwd));
+            try testing.expect(!std.mem.eql(u8, ws_dir, entry.cwd));
+            try testing.expect(entry.live != null);
+            found_moved = true;
+        }
+    }
+    try testing.expect(found_moved);
 }
 
 test "web: --attach connects by session ID and exits when core stops" {

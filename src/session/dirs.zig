@@ -231,6 +231,208 @@ fn readHeader(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) ?Journal.
     return header;
 }
 
+pub fn dirExists(io: Io, path: []const u8) bool {
+    if (path.len == 0) return false;
+    const dir = Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    dir.close(io);
+    return true;
+}
+
+pub fn nearestExistingDir(io: Io, path: []const u8) ?[]const u8 {
+    var cur: []const u8 = path;
+    while (cur.len > 0) {
+        if (dirExists(io, cur)) return cur;
+        const parent = Io.Dir.path.dirname(cur) orelse return null;
+        if (parent.len == cur.len) return null;
+        cur = parent;
+    }
+    return null;
+}
+
+pub fn resolveResumeCwd(
+    arena: Allocator,
+    io: Io,
+    root_path: ?[]const u8,
+    sid: []const u8,
+    saved_cwd: []const u8,
+    fallback_cwd: ?[]const u8,
+) Allocator.Error!?[]const u8 {
+    if (saved_cwd.len > 0 and dirExists(io, saved_cwd)) return saved_cwd;
+    if (root_path) |sessions_root| {
+        if (try lastRecordedCwd(arena, io, sessions_root, sid)) |recorded| {
+            if (dirExists(io, recorded)) return recorded;
+        }
+    }
+    if (fallback_cwd) |fallback| {
+        if (fallback.len > 0 and dirExists(io, fallback)) return fallback;
+    }
+    if (saved_cwd.len > 0) {
+        if (nearestExistingDir(io, saved_cwd)) |ancestor| return ancestor;
+    }
+    return null;
+}
+
+fn lastRecordedCwd(arena: Allocator, io: Io, root_path: []const u8, sid: []const u8) Allocator.Error!?[]const u8 {
+    if (!validSessionId(sid)) return null;
+    const root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch return null;
+    defer root_dir.close(io);
+
+    const plain = try arena.print("{s}" ++ Journal.extension, .{sid});
+    const compressed = try arena.print("{s}" ++ Journal.compressed_extension, .{sid});
+    var entries = root_dir.iterate();
+    while (entries.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const sub = root_dir.openDir(io, entry.name, .{}) catch continue;
+        defer sub.close(io);
+        const filename = for ([_][]const u8{ plain, compressed }) |name| {
+            _ = sub.statFile(io, name, .{}) catch continue;
+            break name;
+        } else continue;
+        return scanLastCwd(arena, io, sub, filename);
+    }
+    return null;
+}
+
+fn scanLastCwd(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocator.Error!?[]const u8 {
+    const file = dir.openFile(io, name, .{ .mode = .read_only }) catch return null;
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var reader: SessionReader = undefined;
+    reader.init(arena, io, file, name, &read_buf) catch return null;
+    defer reader.deinit(arena);
+    var line: Io.Writer.Allocating = .init(arena);
+    var last: ?[]const u8 = null;
+    for (0..200_000) |_| {
+        line.clearRetainingCapacity();
+        const complete = blk: {
+            _ = reader.interface().streamDelimiterLimit(
+                &line.writer,
+                '\n',
+                .limited(max_preview_line),
+            ) catch |err| switch (err) {
+                error.StreamTooLong => break :blk false,
+                error.ReadFailed => break,
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            break :blk true;
+        };
+        if (complete) {
+            _ = reader.interface().takeByte() catch break;
+        } else {
+            _ = reader.interface().discardDelimiterInclusive('\n') catch break;
+            continue;
+        }
+        const kind = kindPrefix(line.written()) orelse continue;
+        if (!std.mem.eql(u8, kind, "cwd")) continue;
+        if (Journal.parseLine(struct { cwd: []const u8 }, arena, line.written())) |parsed| {
+            if (parsed.cwd.len > 0) last = try arena.dupe(u8, parsed.cwd);
+        } else |_| {}
+    }
+    return last;
+}
+
+pub const MoveError = error{ NotFound, WouldBlock, AccessDenied, Unexpected, OutOfMemory };
+
+pub fn moveSession(
+    arena: Allocator,
+    io: Io,
+    root_path: []const u8,
+    sid: []const u8,
+    target_dir: Io.Dir,
+) MoveError!?[]const u8 {
+    if (!validSessionId(sid)) return error.NotFound;
+    var root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.NotFound,
+        error.AccessDenied => return error.AccessDenied,
+        else => return error.Unexpected,
+    };
+    defer root_dir.close(io);
+
+    const target_stat = target_dir.stat(io) catch return error.Unexpected;
+    var name_buf: [Journal.id_len + Journal.compressed_extension.len]u8 = undefined;
+    const compressed = std.mem.print(&name_buf, "{s}" ++ Journal.compressed_extension, .{sid}) catch
+        return error.NotFound;
+    const plain = compressed[0 .. compressed.len - ".gz".len];
+
+    var entries = root_dir.iterate();
+    while (entries.next(io) catch return error.Unexpected) |entry| {
+        if (entry.kind != .directory) continue;
+        var sub = root_dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+        defer sub.close(io);
+
+        const matched_name: ?[]const u8 = for ([_][]const u8{ plain, compressed }) |filename| {
+            _ = sub.statFile(io, filename, .{}) catch continue;
+            break filename;
+        } else null;
+        const filename = matched_name orelse continue;
+
+        const sub_stat = sub.stat(io) catch continue;
+        if (sub_stat.inode == target_stat.inode) return null;
+
+        const locked_file = sub.openFile(io, filename, .{
+            .mode = .read_write,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            error.WouldBlock => return error.WouldBlock,
+            error.AccessDenied => return error.AccessDenied,
+            else => return error.Unexpected,
+        };
+        defer locked_file.close(io);
+
+        var old_cwd: []const u8 = "";
+        if (sub.readFileAlloc(io, "path", arena, .limited(std.fs.max_path_bytes))) |raw| {
+            old_cwd = std.mem.trim(u8, raw, " \t\r\n");
+        } else |_| {}
+        if (old_cwd.len == 0) {
+            if (readHeader(arena, io, sub, filename)) |header| old_cwd = header.cwd;
+        }
+
+        var moved_plain = false;
+        var moved_compressed = false;
+        errdefer {
+            if (moved_compressed) target_dir.rename(compressed, sub, compressed, io) catch {};
+            if (moved_plain) target_dir.rename(plain, sub, plain, io) catch {};
+        }
+
+        if (sub.rename(plain, target_dir, plain, io)) |_| {
+            moved_plain = true;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.AccessDenied => return error.AccessDenied,
+            else => return error.Unexpected,
+        }
+        if (sub.rename(compressed, target_dir, compressed, io)) |_| {
+            moved_compressed = true;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.AccessDenied => return error.AccessDenied,
+            else => return error.Unexpected,
+        }
+        sub.rename(sid, target_dir, sid, io) catch |err| switch (err) {
+            error.FileNotFound => {},
+            error.AccessDenied => return error.AccessDenied,
+            else => return error.Unexpected,
+        };
+
+        if (old_cwd.len > 0 and !dirExists(io, old_cwd)) {
+            pruneEmptyDir(io, root_dir, sub, entry.name);
+        }
+        return old_cwd;
+    }
+    return error.NotFound;
+}
+
+fn pruneEmptyDir(io: Io, root_dir: Io.Dir, sub: Io.Dir, name: []const u8) void {
+    var iter = sub.iterate();
+    while (iter.next(io) catch return) |entry| {
+        if (!std.mem.eql(u8, entry.name, "path")) return;
+    }
+    sub.deleteFile(io, "path") catch return;
+    root_dir.deleteDir(io, name) catch return;
+}
+
 pub const DeleteError = error{ NotFound, Busy, AccessDenied, Unexpected };
 
 /// Permanently removes the saved journal and companion directory for `sid`.
@@ -561,10 +763,15 @@ fn summaryNewer(_: void, a: Summary, b: Summary) bool {
 }
 
 fn scanDir(gpa: Allocator, io: Io, dir: Io.Dir, results: *std.ArrayList(Summary)) !void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_cwd: ?[]const u8 = if (dir.readFile(io, "path", &path_buf)) |raw| blk: {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        break :blk if (trimmed.len > 0) trimmed else null;
+    } else |_| null;
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
         if (sessionId(entry.name) == null or replaced(io, dir, entry.name)) continue;
-        const summary = (try summarizeFile(gpa, io, dir, entry.name)) orelse continue;
+        const summary = (try summarizeFile(gpa, io, dir, entry.name, dir_cwd)) orelse continue;
         results.append(gpa, summary) catch |err| {
             summary.deinit(gpa);
             return err;
@@ -572,7 +779,13 @@ fn scanDir(gpa: Allocator, io: Io, dir: Io.Dir, results: *std.ArrayList(Summary)
     }
 }
 
-fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocator.Error!?Summary {
+fn summarizeFile(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    dir_cwd: ?[]const u8,
+) Allocator.Error!?Summary {
     const stat = dir.statFile(io, name, .{}) catch return null;
     const file = dir.openFile(io, name, .{ .mode = .read_only }) catch return null;
     defer file.close(io);
@@ -664,7 +877,7 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
 
     const id_copy = try gpa.dupe(u8, header.id);
     errdefer gpa.free(id_copy);
-    const cwd_copy = try gpa.dupe(u8, header.cwd);
+    const cwd_copy = try gpa.dupe(u8, dir_cwd orelse header.cwd);
     errdefer gpa.free(cwd_copy);
 
     return .{
@@ -1418,4 +1631,99 @@ test "user prompts with large inline images remain previewable and searchable" {
     const found = try search(arena, io, state, "sapphire diagram", 10);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(sid, found[0].id);
+}
+
+test "resolveResumeCwd prefers last existing recorded cwd, then fallback, then nearest ancestor" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const repo = try Io.Dir.path.join(arena, &.{ base, "repo" });
+    const ws = try Io.Dir.path.join(arena, &.{ repo, ".workspaces", "gone" });
+    const other = try Io.Dir.path.join(arena, &.{ base, "other" });
+    try Io.Dir.cwd().createDirPath(io, ws);
+    try Io.Dir.cwd().createDirPath(io, other);
+
+    const sid_cd = "20260102T120000-abcdef66";
+    const sid_plain = "20260102T120001-abcdef77";
+    const ws_dir = try openDir(io, state, ws);
+    defer ws_dir.close(io);
+    {
+        var j: Journal = undefined;
+        try j.create(io, ws_dir, sid_cd, ws);
+        _ = try j.user(.{ .text = "hello" }, 0);
+        try j.changeDir(repo);
+        j.close();
+    }
+    {
+        var j: Journal = undefined;
+        try j.create(io, ws_dir, sid_plain, ws);
+        _ = try j.user(.{ .text = "world" }, 0);
+        j.close();
+    }
+
+    try testing.expectEqualStrings(ws, (try resolveResumeCwd(arena, io, state, sid_cd, ws, other)).?);
+
+    try Io.Dir.cwd().deleteTree(io, ws);
+    try testing.expectEqualStrings(repo, (try resolveResumeCwd(arena, io, state, sid_cd, ws, other)).?);
+    try testing.expectEqualStrings(other, (try resolveResumeCwd(arena, io, state, sid_plain, ws, other)).?);
+    const ws_parent = try Io.Dir.path.join(arena, &.{ repo, ".workspaces" });
+    try testing.expectEqualStrings(ws_parent, (try resolveResumeCwd(arena, io, state, sid_plain, ws, null)).?);
+}
+
+test "moveSession relocates journal and companion dir out of a deleted directory and cleans up" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const repo = try Io.Dir.path.join(arena, &.{ base, "repo" });
+    const ws = try Io.Dir.path.join(arena, &.{ repo, "ws" });
+    try Io.Dir.cwd().createDirPath(io, ws);
+
+    const sid = "20260102T120002-abcdef88";
+    {
+        const ws_dir = try openDir(io, state, ws);
+        defer ws_dir.close(io);
+        var j: Journal = undefined;
+        try j.create(io, ws_dir, sid, ws);
+        _ = try j.user(.{ .text = "saved prompt" }, 0);
+        j.close();
+        try ws_dir.createDirPath(io, try arena.print("{s}/agents", .{sid}));
+        try ws_dir.writeFile(io, .{ .sub_path = try arena.print("{s}/agents/1.jsonl", .{sid}), .data = "{}\n" });
+    }
+
+    try Io.Dir.cwd().deleteTree(io, ws);
+
+    const repo_dir = try openDir(io, state, repo);
+    defer repo_dir.close(io);
+
+    const moved_from = try moveSession(arena, io, state, sid, repo_dir);
+    try testing.expectEqualStrings(ws, moved_from.?);
+    try testing.expectEqual(@as(?[]const u8, null), try moveSession(arena, io, state, sid, repo_dir));
+
+    _ = try repo_dir.statFile(io, try arena.print("{s}/agents/1.jsonl", .{sid}), .{});
+    const items = try list(testing.allocator, io, state, repo);
+    defer freeSummaries(testing.allocator, items);
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings(sid, items[0].id);
+    try testing.expectEqualStrings(repo, items[0].cwd);
+
+    var state_dir = try Io.Dir.cwd().openDir(io, state, .{ .iterate = true });
+    defer state_dir.close(io);
+    var dir_count: usize = 0;
+    var iter = state_dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (entry.kind == .directory) dir_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), dir_count);
 }

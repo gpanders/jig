@@ -540,6 +540,14 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]cons
     else
         null;
     const found_cwd = saved_cwd orelse return error.NotFound;
+    const resume_cwd = try session_dirs.resolveResumeCwd(
+        arena,
+        self.io,
+        self.sessions_root,
+        sid,
+        found_cwd,
+        null,
+    );
 
     const entries = self.collectSessions(arena, true, "") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -552,7 +560,7 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]cons
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, self.base_args);
     try args.appendSlice(arena, &.{ "--session", sid });
-    const core = self.startCore(args.items, if (found_cwd.len > 0) found_cwd else null) catch |err| switch (err) {
+    const core = self.startCore(args.items, resume_cwd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Unavailable,
     };

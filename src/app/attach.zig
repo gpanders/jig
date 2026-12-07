@@ -343,7 +343,10 @@ pub fn runUi(
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
     const initial_id = if (attach_session) |s| s.id else "";
     var core_args = try flags.coreArgs(arena, exe, args, initial_id, null);
-    var core_cwd: std.process.Child.Cwd = if (attach_session) |s| .{ .path = s.cwd } else .inherit;
+    var core_cwd: std.process.Child.Cwd = if (attach_session) |s|
+        if (s.cwd.len > 0) .{ .path = s.cwd } else .inherit
+    else
+        .inherit;
 
     const sessions_root: ?[]const u8 = session_dirs.root(arena, init.environ_map) catch null;
     const runtime_parent: ?[]const u8 = runtime.runtimeParent(arena, io, init.environ_map) catch null;
@@ -480,10 +483,16 @@ pub fn runUi(
                     rapid = false;
                     continue;
                 };
-                const next_cwd: std.process.Child.Cwd = if (target.cwd.len > 0)
-                    .{ .path = try arena.dupe(u8, target.cwd) }
-                else if (active.cwd.len > 0)
-                    .{ .path = try arena.dupe(u8, active.cwd) }
+                const resolved_cwd = try session_dirs.resolveResumeCwd(
+                    arena,
+                    io,
+                    sessions_root,
+                    target.id,
+                    target.cwd,
+                    active.cwd,
+                );
+                const next_cwd: std.process.Child.Cwd = if (resolved_cwd) |path|
+                    .{ .path = try arena.dupe(u8, path) }
                 else
                     .inherit;
                 const next_args = try flags.coreArgs(arena, exe, args, target.id, null);

@@ -182,7 +182,20 @@ pub fn main(init: std.process.Init) !void {
                 else
                     null;
                 const session_cwd = found_cwd orelse fail("jig attach: session {s} not found", .{sid});
-                attach_session = .{ .id = sid, .cwd = session_cwd };
+                var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const current_cwd: ?[]const u8 = if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |len|
+                    cwd_buf[0..len]
+                else |_|
+                    null;
+                const resolved = try session_dirs.resolveResumeCwd(
+                    arena,
+                    io,
+                    sessions_root,
+                    sid,
+                    session_cwd,
+                    current_cwd,
+                );
+                attach_session = .{ .id = sid, .cwd = resolved orelse "" };
             }
         },
     };
@@ -323,6 +336,7 @@ pub fn main(init: std.process.Init) !void {
             .{err},
         ) else null,
     };
+    var moved_from: ?[]const u8 = null;
     if (parsed.session != .none) {
         const root = sessions_root.?;
         const dir = session_dirs.openDir(
@@ -347,7 +361,19 @@ pub fn main(init: std.process.Init) !void {
         };
         if (wanted) |id| {
             var damage: Journal.Damage = .{};
-            earlier = journal.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
+            var opened = journal.open(gpa, io, dir, id, &damage);
+            if (opened == error.FileNotFound) {
+                const moved = session_dirs.moveSession(arena, io, root, id, dir) catch |err| switch (err) {
+                    error.WouldBlock => fail("session {s} is already in use", .{id}),
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (moved) |from_cwd| {
+                    moved_from = from_cwd;
+                    opened = journal.open(gpa, io, dir, id, &damage);
+                }
+            }
+            earlier = opened catch |err| switch (err) {
                 error.WouldBlock => fail("session {s} is already in use", .{id}),
                 error.Invalid, error.UnsupportedVersion => {
                     const name = try arena.print("{s}{s}", .{ id, Journal.extension });
@@ -418,8 +444,21 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         if (earlier_session.cwd) |path| {
-            root_cwd = try arena.dupe(u8, path);
+            if (session_dirs.dirExists(io, path)) {
+                root_cwd = try arena.dupe(u8, path);
+            } else {
+                journal.changeDir(cwd) catch |err| {
+                    logging.writeFileOnly(.warn, .core, "cannot update session cwd: {t}", .{err});
+                };
+            }
         }
+    }
+    if (moved_from) |from_cwd| {
+        const text = if (from_cwd.len > 0)
+            try arena.print("moved session from {s} to {s}", .{ from_cwd, cwd })
+        else
+            try arena.print("moved session to {s}", .{cwd});
+        try events.append(arena, .{ .kind = .info, .text = text });
     }
     name = parsed.model orelse name;
     level = parsed.level orelse level;
