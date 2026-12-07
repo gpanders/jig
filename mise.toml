@@ -7,15 +7,24 @@ node = "26"
 pnpm = "12"
 
 [tasks]
-build = "bs build"
-test = "bs build test --test-timeout 60s"
-# bs has no ThreadSanitizer.
-test-tsan = "zig build test -Dtsan --test-timeout 120s"
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
 fuzz = "zig build test --fuzz"
 lint-approve = "bs build lint-approve"
 web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
+
+[tasks.build]
+depends = ["web-deps"]
+run = "bs build"
+
+[tasks.test]
+depends = ["web-deps"]
+run = "bs build test --test-timeout 60s"
+
+# bs has no ThreadSanitizer.
+[tasks.test-tsan]
+depends = ["web-deps"]
+run = "zig build test -Dtsan --test-timeout 120s"
 
 [tasks.lint]
 depends = ["web-deps"]
