@@ -174,24 +174,27 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     };
     try json.endArray();
 
-    try json.objectField("tools");
-    try json.beginArray();
-    for (request.tools.keys(), request.tools.values()) |name, tool| {
-        try json.beginObject();
-        try json.objectField("type");
-        try json.write("function");
-        try json.objectField("function");
-        try json.beginObject();
-        try json.objectField("name");
-        try json.write(name);
-        try json.objectField("description");
-        try json.write(tool.description);
-        try json.objectField("parameters");
-        try json.print("{s}", .{tool.parameters_json});
-        try json.endObject();
-        try json.endObject();
+    if (request.tools.count() > 0) {
+        try json.objectField("tools");
+        try json.beginArray();
+        for (request.tools.keys(), request.tools.values()) |name, tool| {
+            try json.beginObject();
+            try json.objectField("type");
+            try json.write("function");
+            try json.objectField("function");
+            try json.beginObject();
+            try json.objectField("name");
+            try json.write(name);
+            try json.objectField("description");
+            try json.write(tool.description);
+            try json.objectField("parameters");
+            try json.print("{s}", .{tool.parameters_json});
+            try json.endObject();
+            try json.endObject();
+        }
+        try json.endArray();
     }
-    try json.endArray();
+
     try json.endObject();
 }
 
@@ -357,6 +360,19 @@ const test_model: models.Entry = .{
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
 };
+
+test "a request without tools has no tools field" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
+    const body = try http.bodyOf(@This(), arena_state.allocator(), .{
+        .system = "",
+        .messages = &messages,
+        .tools = .empty,
+        .model = &test_model,
+    });
+    try testing.expectEqual(null, body.get("tools"));
+}
 
 test "a prompt's images come before its text for vision models or become a note otherwise" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

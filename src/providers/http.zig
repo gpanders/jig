@@ -1026,7 +1026,7 @@ test "a streamed reply reaches the sink and the request carries the token and th
             u8,
             request,
             "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\"," ++
-                "\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}",
+                "\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}]}",
         ),
     );
 }
