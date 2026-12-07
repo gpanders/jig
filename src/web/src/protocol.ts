@@ -111,7 +111,7 @@ export type LiveState = "working" | "idle" | "blocked" | "error";
 
 export interface LiveStatus { state: LiveState; activity: string | null }
 
-export interface Code { language?: string; start?: number | null; diff?: CodeDiff | null; text?: string }
+export interface Code { language?: string; start?: number | null; diff?: CodeDiff | null; text: string }
 
 export interface CodeDiff { old_start: number; new_start: number }
 

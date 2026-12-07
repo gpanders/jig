@@ -56,7 +56,7 @@ pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     return Io.Dir.cwd().openDir(io, resolved, .{ .iterate = true });
 }
 
-/// Reads a session file, and inflates it when it is compressed.
+/// Reads a session file, inflating it when compressed.
 const SessionReader = struct {
     file: Io.File.Reader,
     decompress: std.compress.flate.Decompress,
@@ -309,7 +309,7 @@ fn searchFile(
 
     var read_buf: [8192]u8 = undefined;
     var session_reader: SessionReader = undefined;
-    session_reader.init(arena, io, file, name, &read_buf) catch return null;
+    try session_reader.init(arena, io, file, name, &read_buf);
     defer session_reader.deinit(arena);
     const reader = session_reader.interface();
     var scratch_state: std.heap.ArenaAllocator = .init(arena);
@@ -370,7 +370,10 @@ fn searchFile(
                 const parsed = Journal.parseLine(struct { text: []const u8 }, scratch, raw) catch break :blk "";
                 break :blk parsed.text;
             }
-        } else "";
+        } else if (std.mem.eql(u8, kind, "user"))
+            extractJsonStringField(scratch, raw, "\"text\":") catch ""
+        else
+            "";
         if (text.len == 0) continue;
 
         var first_hit: ?usize = null;
@@ -526,7 +529,7 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
 
     var read_buf: [4096]u8 = undefined;
     var session_reader: SessionReader = undefined;
-    session_reader.init(gpa, io, file, name, &read_buf) catch return null;
+    try session_reader.init(gpa, io, file, name, &read_buf);
     defer session_reader.deinit(gpa);
     const reader = session_reader.interface();
     var line: Io.Writer.Allocating = .init(gpa);
@@ -547,12 +550,15 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
     var preview: []u8 = &.{};
     errdefer gpa.free(preview);
 
-    if (header.sealed) |sealed| {
-        has_message = sealed.has_message;
-        if (sealed.title) |text| title = try gpa.dupe(u8, text);
-        if (sealed.preview) |text| preview = try gpa.dupe(u8, text);
+    const compressed = std.mem.endsWith(u8, name, ".gz");
+    if (compressed) {
+        if (header.sealed) |sealed| {
+            has_message = sealed.has_message;
+            if (sealed.title) |text| title = try gpa.dupe(u8, text);
+            if (sealed.preview) |text| preview = try gpa.dupe(u8, text);
+        }
     }
-    const max_scan_lines: usize = if (header.sealed == null) 100_000 else 0;
+    const max_scan_lines: usize = if (compressed and header.sealed != null) 0 else 100_000;
     for (0..max_scan_lines) |_| {
         line.clearRetainingCapacity();
         const complete = blk: {
@@ -575,12 +581,17 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
         const kind = kindPrefix(line.written()) orelse continue;
         if (std.mem.eql(u8, kind, "user")) {
             has_message = true;
-            if (preview.len == 0 and complete) {
+            if (preview.len == 0) {
                 var msg_arena: std.heap.ArenaAllocator = .init(gpa);
                 defer msg_arena.deinit();
-                if (Journal.parseLine(struct { text: []const u8 }, msg_arena.allocator(), line.written())) |parsed| {
-                    preview = try formatPreview(gpa, parsed.text);
-                } else |_| {}
+                const user_text: ?[]const u8 = if (complete)
+                    if (Journal.parseLine(struct { text: []const u8 }, msg_arena.allocator(), line.written())) |parsed|
+                        parsed.text
+                    else |_|
+                        null
+                else
+                    extractJsonStringField(msg_arena.allocator(), line.written(), "\"text\":") catch null;
+                if (user_text) |t| preview = try formatPreview(gpa, t);
             }
         } else if (std.mem.eql(u8, kind, "assistant")) {
             has_message = true;
@@ -622,6 +633,25 @@ fn kindPrefix(line: []const u8) ?[]const u8 {
     const end = std.mem.findAnyPos(u8, line, start.len, "\"\\") orelse return null;
     if (line[end] != '"') return null;
     return line[start.len..end];
+}
+
+/// Extracts and JSON-unescapes a string field from a possibly truncated JSON
+/// line (such as a `user` record truncated inside its trailing `images` array).
+fn extractJsonStringField(arena: Allocator, raw: []const u8, key: []const u8) ![]const u8 {
+    const pos = std.mem.find(u8, raw, key) orelse return "";
+    const after = raw[pos + key.len ..];
+    if (after.len == 0 or after[0] != '"') return "";
+    var i: usize = 1;
+    while (i < after.len) : (i += 1) {
+        if (after[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (after[i] == '"') {
+            return std.json.parseFromSliceLeaky([]const u8, arena, after[0 .. i + 1], .{}) catch "";
+        }
+    }
+    return "";
 }
 
 fn isLocked(io: Io, dir: Io.Dir, name: []const u8) bool {
@@ -669,18 +699,24 @@ pub fn lastUsed(gpa: Allocator, io: Io, dir: Io.Dir) !?[Journal.id_len]u8 {
     while (try entries.next(io)) |entry| {
         const id = (sessionId(entry.name) orelse continue)[0..Journal.id_len];
         if (replaced(io, dir, entry.name)) continue;
-        const stat = try dir.statFile(io, entry.name, .{});
+        const stat = dir.statFile(io, entry.name, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
         const time = stat.mtime.nanoseconds;
         // Of two sessions with the same time, the one that started later.
         if (best) |previous| {
             if (time < best_time or (time == best_time and std.mem.order(u8, id, &previous) != .gt)) continue;
         }
-        if (stat.size <= Journal.max_header_len and isEmpty(gpa, io, dir, entry.name)) continue;
         if (std.mem.endsWith(u8, entry.name, ".gz")) {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            const header = readHeader(arena.allocator(), io, dir, entry.name) orelse continue;
-            if (header.sealed) |sealed| if (!sealed.has_message) continue;
+            // A corrupt compressed session is kept as a candidate so opening reports the damage.
+            if (readHeader(arena.allocator(), io, dir, entry.name)) |header| {
+                if (header.sealed) |sealed| if (!sealed.has_message) continue;
+            }
+        } else if (stat.size <= Journal.max_header_len and isEmpty(gpa, io, dir, entry.name)) {
+            continue;
         }
         best = id.*;
         best_time = time;
@@ -1153,4 +1189,87 @@ test "a compressed session is listed, searched, found, continued and deleted" {
     try testing.expectError(error.FileNotFound, dir.statFile(io, cold ++ Journal.compressed_extension, .{}));
     try testing.expectError(error.FileNotFound, dir.statFile(io, cold ++ Journal.extension, .{}));
     try testing.expectError(error.NotFound, deleteSession(io, state, cold));
+}
+
+test "resumed compressed sessions ignore stale sealed headers and corrupt gz stays a lastUsed candidate" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    const sid = "20260102T090000-abcdef33";
+    var j: Journal = undefined;
+    try j.create(io, dir, sid, proj);
+    _ = try j.user(.{ .text = "first prompt" }, 0);
+    try j.setTitle("Old title");
+    j.close();
+    try Journal.compressSession(testing.allocator, io, dir, sid);
+
+    // Reopen and update title without re-compressing.
+    const loaded = try j.open(testing.allocator, io, dir, sid, null);
+    defer loaded.deinit(testing.allocator);
+    try j.setTitle("Updated title");
+    j.close();
+
+    const items = try list(testing.allocator, io, state, proj);
+    defer freeSummaries(testing.allocator, items);
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings("Updated title", items[0].title);
+
+    // A corrupt compressed session must not be silently skipped by lastUsed.
+    const bad = "20260102T100000-abcdef44";
+    try dir.writeFile(io, .{ .sub_path = bad ++ Journal.compressed_extension, .data = "\x1f\x8b\x08\x00broken" });
+    try setModified(io, dir, sid, 100);
+    const f = try dir.openFile(io, bad ++ Journal.compressed_extension, .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setTimestamps(io, .{
+        .access_timestamp = .{ .new = Io.Timestamp.fromNanoseconds(200 * std.time.ns_per_s) },
+        .modify_timestamp = .{ .new = Io.Timestamp.fromNanoseconds(200 * std.time.ns_per_s) },
+    });
+    try testing.expectEqualStrings(bad, &(try lastUsed(testing.allocator, io, dir)).?);
+}
+
+test "user prompts with large inline images remain previewable and searchable" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    const big_img = try arena.alloc(u8, max_search_line + 1024);
+    @memset(big_img, 'A');
+    const sid = "20260102T110000-abcdef55";
+    var j: Journal = undefined;
+    try j.create(io, dir, sid, proj);
+    _ = try j.user(.{
+        .text = "Check this sapphire diagram",
+        .images = &.{.{ .media_type = "image/png", .data = big_img }},
+    }, 0);
+    j.close();
+
+    const items = try list(testing.allocator, io, state, proj);
+    defer freeSummaries(testing.allocator, items);
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings("Check this sapphire diagram", items[0].preview);
+
+    const found = try search(arena, io, state, "sapphire diagram", 10);
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqualStrings(sid, found[0].id);
 }

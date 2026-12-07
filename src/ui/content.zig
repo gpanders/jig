@@ -202,7 +202,7 @@ pub const Code = struct {
     start: ?u32 = null,
     /// Set when `text` is a diff. Each line then starts with ' ', '-' or '+'.
     diff: ?Diff = null,
-    text: []const u8 = "",
+    text: []const u8,
 
     pub const Diff = struct {
         old_start: u32,
@@ -259,7 +259,7 @@ pub const Bundle = struct {
         text: []const u8,
         /// Styled spans (`application/vnd.jig.segments+json`).
         segments: Block,
-        /// Structured code lines (`application/vnd.jig.code+json`).
+        /// Structured code (`application/vnd.jig.code+json`).
         code: Code,
         /// Raw JSON value for any other structured MIME type.
         json: []const u8,
@@ -720,6 +720,7 @@ fn modelForm(arena: std.mem.Allocator, part: Part) std.mem.Allocator.Error!Model
 }
 
 fn numberLines(arena: std.mem.Allocator, code_text: []const u8, start: u32) std.mem.Allocator.Error![]const u8 {
+    if (code_text.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
     const body_text = if (std.mem.endsWith(u8, code_text, "\n")) code_text[0 .. code_text.len - 1] else code_text;
     var lines = std.mem.splitScalar(u8, body_text, '\n');
@@ -1235,4 +1236,8 @@ test "splitForModel stores a body part once when the model text holds it" {
         try testing.expectEqualStrings(case[0], model.text);
         try testing.expectEqualDeep(case[1], model.images);
     }
+
+    const empty_code = [_]Part{try codePart(arena, .{ .language = "zig", .start = 1, .text = "" })};
+    const empty_proj = try projectForModel(arena, &empty_code);
+    try testing.expectEqualStrings("", empty_proj.text);
 }

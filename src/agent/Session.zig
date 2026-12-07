@@ -2053,7 +2053,21 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
             var arena_state: std.heap.ArenaAllocator = .init(gpa);
             defer arena_state.deinit();
             const shown: []const tools.content.Part = if (text.len > 0) &fallback_parts else &.{};
-            const parts = tools.content.splitForModel(arena_state.allocator(), text, images, shown) catch shown;
+            const parts = tools.content.splitForModel(arena_state.allocator(), text, images, shown) catch fallback: {
+                if (images.len == 0) break :fallback shown;
+                const fb_alloc = arena_state.allocator();
+                var list: std.ArrayList(tools.content.Part) = .empty;
+                if (text.len > 0) list.append(fb_alloc, fallback_parts[0]) catch break :fallback shown;
+                for (images) |img| {
+                    const entry = fb_alloc.create(tools.content.Bundle.Entry) catch break :fallback shown;
+                    entry.* = .{ .mime = img.media_type, .value = .{ .text = img.data } };
+                    list.append(fb_alloc, .{
+                        .audience = .model_only,
+                        .bundle = .{ .entries = entry[0..1] },
+                    }) catch break :fallback shown;
+                }
+                break :fallback list.items;
+            };
             break :blk journal.toolResult(
                 call_id,
                 result.is_error,

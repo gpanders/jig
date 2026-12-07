@@ -951,8 +951,8 @@ pub const Target = struct {
 
 const helpers = @import("testing.zig");
 
-/// Fails unless each part of the body of `result` is also what the model reads,
-/// so a journal stores it once.
+/// Fails unless every body part of `result` is also read by the model,
+/// so the journal stores it once.
 pub fn expectStoredOnce(arena: Allocator, result: Result) !void {
     const parts = try content.splitForModel(arena, result.text, result.images, result.body);
     for (parts) |part| try testing.expect(part.audience != .ui_only);

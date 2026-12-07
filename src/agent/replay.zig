@@ -6,6 +6,7 @@ const protocol = @import("../protocol.zig");
 const wire = @import("../wire.zig");
 const Journal = @import("../Journal.zig");
 const provider = @import("../provider.zig");
+const content = @import("../ui/content.zig");
 
 const Allocator = std.mem.Allocator;
 const RecordTag = std.meta.Tag(Journal.Record);
@@ -177,11 +178,19 @@ fn emitRecord(
             for (hidden.items) |id| {
                 if (std.mem.eql(u8, id, result.call_id)) return;
             }
+            var ui_parts: std.ArrayList(content.Part) = .empty;
+            defer ui_parts.deinit(gpa);
+            for (result.parts) |part| {
+                if (!part.audience.ui()) continue;
+                var shown = part;
+                shown.audience = .both;
+                try ui_parts.append(gpa, shown);
+            }
             sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                 .call_id = result.call_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
-                .body = result.parts,
+                .body = ui_parts.items,
                 .time = result.time,
             }) });
         },
@@ -282,7 +291,7 @@ test "messages paginates on turn boundaries without orphaning tool results" {
             .time = 4,
             .calls = &.{.{ .id = "c1", .name = "read", .args = "{}" }},
         } },
-        .{ .tool_result = .{ .id = 6, .parent = 5, .call_id = "c1", .is_error = false, .time = 5 } },
+        .{ .tool_result = .{ .id = 6, .parent = 5, .call_id = "c1", .is_error = false, .time = 5, .parts = &.{} } },
         .{ .assistant = .{ .id = 7, .parent = 6, .model = "m", .text = "a2", .time = 6 } },
     };
     const file: Journal.File = .{

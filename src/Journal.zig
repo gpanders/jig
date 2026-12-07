@@ -97,7 +97,7 @@ pub const Header = struct {
     sealed: ?Sealed = null,
 };
 
-/// What a session listing shows for a session file.
+/// Summary metadata cached in a trimmed session header for fast listings.
 pub const Sealed = struct {
     /// The last title that the file sets. Null when it sets none or clears it.
     title: ?[]const u8 = null,
@@ -198,7 +198,7 @@ pub const ToolResult = struct {
     is_error: bool,
     summary: content.Block = .{},
     /// The result's parts. Each part's audience says whether the model, a UI or both read it.
-    parts: content.Body = &.{},
+    parts: content.Body,
 };
 
 pub const Selection = struct {
@@ -698,7 +698,8 @@ pub fn trim(
                 sealed.has_message = true;
                 if (sealed.preview == null) {
                     const prompt = try parseLine(struct { text: []const u8 }, scratch, line);
-                    sealed.preview = try formatPreview(arena, prompt.text);
+                    const formatted = try formatPreview(arena, prompt.text);
+                    if (formatted.len > 0) sealed.preview = formatted;
                 }
             },
             .assistant => sealed.has_message = true,
@@ -720,22 +721,28 @@ pub fn trim(
     var next: ?u32 = if (nodes.items.len > 0) @intCast(nodes.items.len - 1) else null;
     while (next) |id| : (next = nodes.items[id].parent) try branch.append(arena, id);
     std.mem.reverse(u32, branch.items);
-    const cut = for (0..branch.items.len) |back| {
-        const position = branch.items.len - 1 - back;
-        const node = nodes.items[branch.items[position]];
-        if (node.tag != .compaction) continue;
-        var start = position;
-        var kept: u32 = 0;
-        while (start > 0 and kept < node.kept) {
-            start -= 1;
-            switch (nodes.items[branch.items[start]].tag) {
-                .user, .assistant, .tool_result, .event, .compaction => kept += 1,
-                else => {},
-            }
+    var live: std.ArrayList(u32) = .empty;
+    for (branch.items) |id| {
+        const node = nodes.items[id];
+        switch (node.tag) {
+            .user, .assistant, .tool_result, .event => try live.append(arena, id),
+            .compaction => {
+                const kept: usize = @min(node.kept, live.items.len);
+                const dropped = live.items.len - kept;
+                if (dropped == 0) {
+                    try live.insert(arena, 0, id);
+                } else {
+                    if (kept > 0 and dropped > 1) {
+                        @memmove(live.items[1 .. 1 + kept], live.items[dropped .. dropped + kept]);
+                    }
+                    live.items[0] = id;
+                    live.items.len = 1 + kept;
+                }
+            },
+            else => {},
         }
-        break start;
-    } else 0;
-    for (branch.items[cut..]) |id| keeps_state[id] = true;
+    }
+    for (live.items) |id| keeps_state[id] = true;
 
     std.json.Stringify.value(head, .{ .emit_null_optional_fields = false }, out) catch return error.WriteFailed;
     try out.writeByte('\n');
@@ -912,7 +919,7 @@ const HistoryToolResult = struct {
     time: i64 = 0,
     call_id: []const u8,
     is_error: bool = false,
-    parts: content.Body = &.{},
+    parts: content.Body,
 
     fn toToolResult(self: HistoryToolResult) ToolResult {
         return .{
@@ -1914,21 +1921,66 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     defer span.end();
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
-    try inflateSession(gpa, io, dir, name);
-    return self.openPath(gpa, io, dir, name, damage, false);
+    // Retry once if a concurrent compressSession finished between inflate and openPath.
+    for (0..2) |attempt| {
+        try inflateFile(gpa, io, dir, name);
+        const loaded = self.openPath(gpa, io, dir, name, damage, false) catch |err| {
+            if (attempt == 0 and err == error.FileNotFound) continue;
+            return err;
+        };
+        errdefer {
+            loaded.deinit(gpa);
+            self.close();
+        }
+        // Inflate child agents and spilled outputs while holding the root session lock.
+        try inflateCompanionDirs(gpa, io, dir, name[0..id_len]);
+        return loaded;
+    }
+    return error.FileNotFound;
 }
 
-/// Compresses the files of session `id` in `dir` for cold storage: the
-/// session file, the files of its child agents and its long outputs. Trims
-/// each session file first. Leaves the session as it is when its file is in
-/// use. `open` inflates the files again.
+/// Compresses session `id`'s journal, child agent journals, and spilled outputs
+/// for cold storage. Trims each journal first. Leaves the session unchanged
+/// when its journal is in use. `open` inflates the files again.
 pub fn compressSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
-    if (!try compressFile(gpa, io, dir, name, true)) return;
+    const file = dir.openFile(io, name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileNotFound, error.WouldBlock => return,
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const path_stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (path_stat.inode != stat.inode) return;
+
+    // Compress child directories while holding the root session lock.
     var path_buffer: [id_len + "/agents".len]u8 = undefined;
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}), extension, true);
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}), ".txt", false);
+    try compressLockedFile(gpa, io, dir, name, file, stat, true);
+}
+
+fn collectMatchingNames(
+    gpa: Allocator,
+    io: Io,
+    sub: Io.Dir,
+    suffix: []const u8,
+) !std.ArrayList([]u8) {
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var entries = sub.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, suffix)) continue;
+        try names.append(gpa, try gpa.dupe(u8, entry.name));
+    }
+    return names;
 }
 
 fn compressDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, suffix: []const u8, trimmed: bool) !void {
@@ -1937,10 +1989,16 @@ fn compressDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, suffix: []
         else => return err,
     };
     defer sub.close(io);
-    var entries = sub.iterate();
-    while (try entries.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, suffix)) continue;
-        _ = try compressFile(gpa, io, sub, entry.name, trimmed);
+    var names = try collectMatchingNames(gpa, io, sub, suffix);
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    for (names.items) |name| {
+        _ = compressFile(gpa, io, sub, name, trimmed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
     }
 }
 
@@ -1952,6 +2010,25 @@ fn compressFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, trimmed: 
         else => return err,
     };
     defer file.close(io);
+    const stat = try file.stat(io);
+    const path_stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (path_stat.inode != stat.inode) return false;
+    try compressLockedFile(gpa, io, dir, path, file, stat, trimmed);
+    return true;
+}
+
+fn compressLockedFile(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    file: Io.File,
+    stat: Io.File.Stat,
+    trimmed: bool,
+) !void {
     var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
     var atomic = try dir.createFileAtomic(io, gz_path, .{ .permissions = private_file, .replace = true });
@@ -1972,20 +2049,21 @@ fn compressFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, trimmed: 
     }
     try compress.finish();
     try out.interface.flush();
+    try atomic.file.setTimestamps(io, .{
+        .access_timestamp = .init(stat.atime),
+        .modify_timestamp = .{ .new = stat.mtime },
+    });
     try atomic.file.sync(io);
+    // Lock the replacement before publishing so no concurrent inflateFile can see both unlocked.
+    try atomic.file.lock(io, .exclusive);
     try atomic.replace(io);
     try dir.deleteFile(io, path);
-    return true;
 }
 
-/// Inflates the files that `compressSession` wrote for the session file
-/// `name`, the session file last.
-fn inflateSession(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) !void {
-    const id = name[0..id_len];
+fn inflateCompanionDirs(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
     var path_buffer: [id_len + "/agents".len]u8 = undefined;
     try inflateDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}));
     try inflateDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}));
-    try inflateFile(gpa, io, dir, name);
 }
 
 fn inflateDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
@@ -1994,10 +2072,13 @@ fn inflateDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
         else => return err,
     };
     defer sub.close(io);
-    var entries = sub.iterate();
-    while (try entries.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".gz")) continue;
-        try inflateFile(gpa, io, sub, entry.name[0 .. entry.name.len - ".gz".len]);
+    var names = try collectMatchingNames(gpa, io, sub, ".gz");
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    for (names.items) |name| {
+        try inflateFile(gpa, io, sub, name[0 .. name.len - ".gz".len]);
     }
 }
 
@@ -2011,9 +2092,20 @@ fn inflateFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
         else => return err,
     };
     defer gz.close(io);
-    if (dir.statFile(io, path, .{})) |_| {
+    const gz_stat = try gz.stat(io);
+    const gz_path_stat = dir.statFile(io, gz_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (gz_path_stat.inode != gz_stat.inode) return;
+
+    if (dir.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true })) |existing| {
+        defer existing.close(io);
         return dir.deleteFile(io, gz_path);
-    } else |err| if (err != error.FileNotFound) return err;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 
     var atomic = try dir.createFileAtomic(io, path, .{ .permissions = private_file, .replace = true });
     defer atomic.deinit(io);
@@ -2026,7 +2118,13 @@ fn inflateFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
     var decompress: std.compress.flate.Decompress = .init(&in.interface, .gzip, window);
     _ = try decompress.reader.streamRemaining(&out.interface);
     try out.interface.flush();
+    try atomic.file.setTimestamps(io, .{
+        .access_timestamp = .init(gz_stat.atime),
+        .modify_timestamp = .{ .new = gz_stat.mtime },
+    });
     try atomic.file.sync(io);
+    // Lock the replacement before publishing so no concurrent compressFile can see both unlocked.
+    try atomic.file.lock(io, .exclusive);
     try atomic.replace(io);
     try dir.deleteFile(io, gz_path);
 }
@@ -2049,7 +2147,7 @@ fn openPath(
         file.close(io);
         self.storage = .closed;
     }
-    // A session that was compressed while this file waited for its lock has no name.
+    // Reject an unlinked inode if compressSession removed the file between open and flock.
     if ((try dir.statFile(io, path, .{})).inode != (try file.stat(io)).inode) return error.FileNotFound;
     var buffer: [65536]u8 = undefined;
     var reader = file.reader(io, &buffer);
@@ -3293,6 +3391,87 @@ test "a prompt keeps its images through the session file" {
     defer arena_state.deinit();
     const entries = try branchEntries(arena_state.allocator(), text, null, true);
     try testing.expectEqualDeep(@as([]const content.Image, &images), entries[0].message.user.images);
+}
+
+test "legacy tool_result without parts and code without text fail cleanly" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const old_result =
+        "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":1,\"call_id\":\"c1\"," ++
+        "\"is_error\":false,\"text\":\"hello\",\"body\":[{\"bundle\":{\"text/plain\":\"hello\"}}]}";
+    try testing.expectError(error.Invalid, parseLine(ToolResult, arena, old_result));
+    try testing.expectError(error.Invalid, parseLine(HistoryToolResult, arena, old_result));
+
+    const old_code = "{\"language\":\"zig\",\"lines\":[{\"text\":\"const x = 1;\"}]}";
+    try testing.expectError(error.Invalid, parseLine(content.Code, arena, old_code));
+}
+
+test "trim preserves active assistant state across multiple compactions and skips empty preview" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    const s1: provider.State = .{ .shape = .anthropic_messages, .json = "\"s1\"" };
+    const s2: provider.State = .{ .shape = .anthropic_messages, .json = "\"s2\"" };
+    const s3: provider.State = .{ .shape = .anthropic_messages, .json = "\"s3\"" };
+    _ = try journal.user(.{ .text = "   " }, 1);
+    _ = try journal.assistant("fake", .{ .text = "r1", .tool_calls = &.{}, .state = s1 }, &.{}, 2);
+    _ = try journal.user(.{ .text = "real prompt" }, 3);
+    const kept_reply = try journal.assistant("fake", .{ .text = "r2", .tool_calls = &.{}, .state = s2 }, &.{}, 4);
+    _ = try journal.compaction("sum1", 2, 10, 5, "fake/m", null);
+    _ = try journal.user(.{ .text = "u3" }, 6);
+    _ = try journal.assistant("fake", .{ .text = "r3", .tool_calls = &.{}, .state = s3 }, &.{}, 7);
+    // Active history before compaction 2 is [sum1, u2, r2, u3, r3]; keeping 3 preserves [r2, u3, r3].
+    _ = try journal.compaction("sum2", 3, 10, 5, "fake/m", null);
+    journal.close();
+
+    const file = try tmp.dir.openFile(io, test_id ++ extension, .{});
+    defer file.close(io);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try trim(testing.allocator, io, file, &out.writer);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first_nl = std.mem.findScalar(u8, out.written(), '\n').?;
+    const head = try parseLine(Header, arena, out.written()[0..first_nl]);
+    const parsed = try read(arena, out.written());
+    try testing.expectEqualStrings("real prompt", head.sealed.?.preview.?);
+    try testing.expectEqual(null, parsed.path[1].assistant.state);
+    try testing.expectEqualDeep(@as(?provider.State, s2), parsed.path[kept_reply].assistant.state);
+}
+
+test "compressSession and open preserve file mtime" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "keep timestamp" }, 1);
+    journal.close();
+
+    const target_ns: i96 = 1_700_000_000 * std.time.ns_per_s;
+    {
+        const f = try tmp.dir.openFile(io, test_id ++ extension, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setTimestamps(io, .{
+            .access_timestamp = .{ .new = Io.Timestamp.fromNanoseconds(target_ns) },
+            .modify_timestamp = .{ .new = Io.Timestamp.fromNanoseconds(target_ns) },
+        });
+    }
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    const gz_stat = try tmp.dir.statFile(io, test_id ++ compressed_extension, .{});
+    try testing.expectEqual(target_ns, gz_stat.mtime.nanoseconds);
+
+    const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    journal.close();
+    const open_stat = try tmp.dir.statFile(io, test_id ++ extension, .{});
+    try testing.expectEqual(target_ns, open_stat.mtime.nanoseconds);
 }
 
 test "opening a session handles records larger than the read buffer" {
