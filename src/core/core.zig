@@ -377,9 +377,6 @@ pub const Core = struct {
         /// The agents that sessions run. Null runs the built-in agent alone.
         /// Must outlive the core.
         agents: ?*const tools.agent.Agents = null,
-        /// Makes the places of directories other than `cwd`, whose place
-        /// holds `prompt` and `agents`. Null gives every directory the
-        /// place of `cwd`.
         places: ?Place.Builder = null,
         /// The models a UI can select. Must outlive the core.
         models: []const models.Entry,
@@ -1340,7 +1337,6 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .models = listed }) catch unreachable;
     }
 
-    /// Tells the core whether a catalog downloads that the user waits for, from any task.
     pub fn catalogProgress(self: *Core, state: CatalogState) void {
         self.events.putUncancelable(self.io, .{ .catalog = state }) catch unreachable;
     }
@@ -1988,7 +1984,6 @@ pub const Core = struct {
         _ = self.confirms.complete(self.io, reply.id, index);
     }
 
-    /// Tells the loop that the function of an action ended.
     pub fn endedAction(self: *Core) dialogs.Ended {
         return .{ .ctx = self, .run = postActionEnded };
     }
@@ -1998,7 +1993,6 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .action_ended) catch unreachable;
     }
 
-    /// Tells the loop that a handler of a dialog handled its reply.
     pub fn endedDelivery(self: *Core) dialogs.Ended {
         return .{ .ctx = self, .run = postDelivered };
     }
@@ -2194,7 +2188,6 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
     }
 
-    /// Tells `agent`'s subscribers, from any task.
     pub fn postNotice(self: *Core, agent: []const u8, kind: Notice.Kind, text: []const u8) void {
         // A provider detail can hold server text that is not UTF-8, or end inside a code point.
         const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
@@ -2228,7 +2221,6 @@ pub const Core = struct {
         };
     }
 
-    /// Tells the loop that the agent `agent` started or ended a compaction.
     pub fn setCompacting(self: *Core, agent: []const u8, now: bool) void {
         const id = self.gpa.dupe(u8, agent) catch return;
         self.events.put(self.io, .{ .compacting = .{ .agent = id, .now = now } }) catch self.gpa.free(id);
@@ -2481,7 +2473,6 @@ pub const Core = struct {
             self.job_known.set(self.core.io);
         }
 
-        /// The job that tracks the work, once its starter knows it.
         pub fn jobId(self: *Work) u32 {
             self.job_known.waitUncancelable(self.core.io);
             return self.job_id.load(.acquire);
@@ -2812,8 +2803,6 @@ pub const Core = struct {
             tools.plainResult(arena, "the message ran out of memory", true);
     }
 
-    /// Starts the jobs of the work that `sending` created, and gives one line
-    /// for each recipient. An error when no recipient got the message.
     fn reportSent(
         self: *Core,
         call_id: []const u8,
@@ -3135,10 +3124,6 @@ pub const Core = struct {
         _ = self.postEvent(.{ .stop_agent = copy });
     }
 
-    /// The session of the child agent `number` from its file in the session
-    /// directory, without its history. Null when no file holds it, when the
-    /// agent that started it is not known, or when it cannot be read. Tells
-    /// the user in the last case.
     pub fn restoreAgent(self: *Core, number: u32) ?*Session {
         const gpa = self.gpa;
         const dir = self.session_dir orelse return null;
@@ -4511,7 +4496,6 @@ const Valve = struct {
     }
 };
 
-/// A run_end hook that tells when a run ended.
 const RunEnded = struct {
     ended: std.Io.Event = .unset,
 
@@ -4653,7 +4637,6 @@ test "default outbox_bytes fits a base64-encoded max-size read image" {
     try testing.expect(defaults.outbox_bytes > encoded);
 }
 
-/// Tells when the core hung up a connection.
 const Hangup = struct {
     ran: std.Io.Event = .unset,
 
@@ -7057,7 +7040,6 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
 
     try harness.sendFrom(valve.sink(), .{ .restart = .{} });
     harness.core.raise("", "bash", "job 1 ended");
-    // Gives the wake time to start a run while the answer waits.
     const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(200));
     while (harness.script.count() == 0 and std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) {
         try testing.io.sleep(.fromMilliseconds(5), .awake);
@@ -10042,7 +10024,6 @@ test "the reply of a child agent tells the parent which files that it read the c
     );
 }
 
-/// Tells whether the call may run `echo` and `agent__spawn` itself.
 fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     const available = ctx.tools.?;
     const echo = if (available.find("echo") != null) "yes" else "no";
@@ -13632,7 +13613,6 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     try harness.log.waitFor(.tool_output, 1);
     try harness.log.waitForRunEnds(1);
 
-    // A UI attaching mid-job sees the running job in Attached.jobs and its output tail on replay.
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
     const attached = second.events.items[0].response.outcome.result.attach;
@@ -15456,8 +15436,6 @@ const catalog_models = [_]models.Entry{
     },
 };
 
-/// Gives the core `entries`, with their names in `arena`, which must
-/// outlive the core.
 fn replaceWith(arena: std.mem.Allocator, core: *Core, entries: []const models.Entry, fallback: []const u8) !void {
     core.replaceModels(entries, try models.fullNames(arena, entries), fallback);
 }

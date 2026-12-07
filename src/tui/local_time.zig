@@ -20,8 +20,6 @@ pub const Time = struct {
 /// Converts Unix milliseconds to a calendar date and clock time.
 pub const Zone = *const fn (ms: i64) Time;
 
-/// The date and time in the local time zone. UTC where the C library does
-/// not give one.
 pub fn local(ms: i64) Time {
     if (comptime !has_localtime) return utc(ms);
     const seconds: c_long = @intCast(@divFloor(ms, std.time.ms_per_s));

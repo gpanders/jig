@@ -165,7 +165,6 @@ pub const Command = union(enum) {
     record_usage,
     /// Marks each call shown during the stream as not run.
     drop_shown,
-    /// Tells clients to discard partial output from a failed stream before retry.
     discard_stream,
     /// Waits before retrying attempt `1..max_retries`. Answers with `retried`.
     wait_retry: u8,
@@ -174,7 +173,6 @@ pub const Command = union(enum) {
     /// Adds the reply's text to the history and the journal, without its
     /// thinking and calls.
     keep_text,
-    /// Gives each of the reply's calls this result.
     answer_calls: Unrun,
     /// Runs the `tool_call` hooks of the call at this index. Consecutive
     /// concurrency-safe calls run together. Answers with `checked`.
@@ -184,7 +182,6 @@ pub const Command = union(enum) {
     /// Runs the `tool_result` hooks on the results of the calls that ran, and
     /// answers the calls that did not run. Answers with `called`.
     change,
-    /// Gives the calls from this index on "not run: aborted by user".
     skip_calls: u32,
     /// Runs the `turn_end` hooks. Answers with `turn_ended`.
     end_turn,
@@ -213,7 +210,6 @@ pub const Problem = enum {
 
 pub const Outcome = enum { done, paused, out_of_memory };
 
-/// Starts the run. Give `out` room for `max_commands`.
 pub fn begin(self: *Run, out: *Commands) void {
     assert(self.state == .waiting_model);
     self.requestModel(out);

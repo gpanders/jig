@@ -1518,8 +1518,6 @@ pub const Host = struct {
         return copy;
     }
 
-    /// The models that the function `function` makes of the decoded `body`
-    /// of a catalog, from any task. With `error.Invalid`, `reason` tells why.
     pub fn parseCatalog(
         self: *Host,
         arena: Allocator,
@@ -9171,7 +9169,6 @@ test "example extensions load and run their tools and hooks" {
     try testing.expect(std.mem.find(u8, leaked.text, "sk-abc") == null);
     try testing.expect(std.mem.find(u8, leaked.text, "[redacted]") != null);
 
-    // A hook that tells the user how long a run of the root took.
     const sub: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "1", .parent = "s" };
     made.runStart(sub, null, t.host.sink);
     made.runEnd(sub, t.host.sink);
@@ -9257,7 +9254,6 @@ test "Lua tools declare background mode, run in background as coroutines, and re
     try testing.expect(!one.get("running").?.bool);
     try testing.expect(std.mem.find(u8, one.get("output").?.string, "read:1│ world") != null);
 
-    // Another agent sees zero jobs and nil for job 1.
     var other = ctx;
     other.metadata.agent_id = "agent-b";
     const other_res = made.call(other, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
@@ -10337,7 +10333,6 @@ fn pickOption(comptime index: u32) dialogs.Answer {
     return .{ .chosen = &.{&.{.{ .index = index }}} };
 }
 
-/// Gives `reply` to the handler of Lua dialogs and waits until it handled it.
 fn deliver(t: *TestHost, reply: dialogs.Reply) void {
     var ended: Io.Event = .unset;
     const handler = t.host.dialogHandler();

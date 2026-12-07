@@ -89,7 +89,6 @@ pub fn reset(self: *Memo) void {
     self.spare = .empty;
 }
 
-/// Forgets every surface.
 pub fn clear(self: *Memo) void {
     {
         self.entries.lockPointers();
@@ -99,9 +98,6 @@ pub fn clear(self: *Memo) void {
     self.entries.clearRetainingCapacity();
 }
 
-/// Forgets the surfaces that were not drawn since the last sweep. The
-/// part of an item stays while the item is drawn as it was, since the
-/// surface of the item holds it.
 pub fn sweep(self: *Memo) void {
     var at: usize = 0;
     while (at < self.entries.count()) {

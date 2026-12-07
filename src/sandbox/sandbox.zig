@@ -124,7 +124,6 @@ pub const Policy = struct {
             arena,
             "(version 1)\n(allow default)\n(deny file-write*" ++ logged ++ ")\n",
         );
-        // Every process opens these, and a denial of them says nothing.
         try out.appendSlice(
             arena,
             "(deny file-write* (literal \"/dev/dtracehelper\") (literal \"/dev/tty\") (with no-log))\n",
@@ -226,8 +225,6 @@ pub const Sandbox = struct {
     launcher: ?[:0]const u8 = null,
     /// What every command runs under, once `tagged`.
     profile: [:0]const u8 = "",
-    /// Kernel denial watcher for attributing sandbox denials to tool calls.
-    /// It tells calls apart only when `calls` numbers them.
     watch: ?*denials.Watch = null,
     /// Numbers the tool calls that run commands. Null leaves them unnumbered.
     calls: ?*Calls = null,
@@ -371,7 +368,6 @@ pub const Call = struct {
     }
 };
 
-/// The variable that tells a shim the tool call that started its command.
 pub const call_variable = "JIG_CALL";
 
 /// Logs a denial with the tag of the call, which `tagged` defines.

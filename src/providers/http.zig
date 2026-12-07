@@ -433,8 +433,6 @@ fn eventError(
     };
 }
 
-/// Whether an error response says that the request has more context than
-/// the model takes. Each API words it differently.
 fn contextOverflow(status: std.http.Status, body: []const u8) bool {
     if (status != .bad_request and status != .payload_too_large) return false;
     const phrases = [_][]const u8{

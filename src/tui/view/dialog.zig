@@ -235,7 +235,6 @@ pub const Dialogs = struct {
         return &self.open.items[self.open.items.len - 1];
     }
 
-    /// Gives `key` to the dialog on top.
     pub fn handleKey(self: *Dialogs, key: vaxis.Key) !Outcome {
         _ = self.replies.reset(.retain_capacity);
         self.open.lockPointers();
@@ -364,8 +363,6 @@ pub const Dialogs = struct {
         return .{ .source = open.source, .id = open.dialog.id };
     }
 
-    /// Gives the first line of pasted `text` to the dialog `to`, as if it
-    /// was typed, when that dialog is still on top.
     pub fn paste(self: *Dialogs, to: Focus, text: []const u8) !void {
         if (!std.meta.eql(self.focused(), to)) return;
         self.open.lockPointers();

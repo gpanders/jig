@@ -1218,7 +1218,6 @@ test "bash shows the whole lines of its output while it runs, cleaned as its res
     try testing.expectEqualStrings("red\nb\n", shown.text.items);
 }
 
-/// Gives `dir` a directory for long output, which the first file makes.
 fn spillTo(dir: *tools.TestDir) !void {
     dir.call_id = "call/1";
     dir.spill = .{

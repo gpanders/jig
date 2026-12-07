@@ -338,9 +338,6 @@ pub const ClientEnd = struct {
         return false;
     }
 
-    /// Gives each message from `in`, with the agent it is for, to `client` until
-    /// `in` ends or `client` refuses a message. Stops with `Untrusted` at a line that is not a message,
-    /// because the lines after it cannot be trusted either.
     pub fn pump(self: *ClientEnd, in: *Io.Reader, client: protocol.Sink(protocol.Delivery, .blocking)) ReadError!void {
         defer {
             self.lock.lockUncancelable(self.io);

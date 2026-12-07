@@ -1769,7 +1769,6 @@ test "the parse matches every example of the CommonMark spec that needs only wha
         const matches = std.mem.eql(u8, html, example.html);
         const why = missing(example.example);
         if (matches and why != null) {
-            // The list says what does not pass, and nothing else.
             std.debug.print("example {d} passes, but is listed as needing {t}\n", .{ example.example, why.? });
             wrong += 1;
         } else if (!matches and why == null) {

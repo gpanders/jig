@@ -94,7 +94,6 @@ pub const Command = union(enum) {
     take_input,
     /// For the run.
     run: Run.Command,
-    /// Gives the queued prompts back to the user.
     return_prompts,
     /// Shows the prompts of `before_run_end` hooks to the user and keeps
     /// them for `take_input`.

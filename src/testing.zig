@@ -162,7 +162,6 @@ pub const Scripted = struct {
     /// Marks the first step that takes `request` as taken.
     fn take(self: *Scripted, request: provider.Request) error{OutOfMemory}!?usize {
         const arena = self.arena_state.allocator();
-        // A test can give more steps between runs.
         if (self.taken.bit_length < self.steps.len) try self.taken.resize(arena, self.steps.len, false);
         const first: []const u8 = for (request.messages) |message| switch (message) {
             .user => |prompt| break prompt.text,
@@ -251,8 +250,6 @@ pub fn EventLog(comptime T: type) type {
         /// event that names none, or that came through `sink`.
         agents: std.ArrayList(?[]const u8) = .empty,
         arrived: std.Io.Event = .unset,
-        /// Says which events to drop, for a test that ignores when they come.
-        /// A status that starts or ends a run is never dropped.
         skip: ?*const fn (event: T) bool = null,
         /// Whether the last status had a run.
         running: bool = false,
@@ -275,7 +272,6 @@ pub fn EventLog(comptime T: type) type {
             return .{ .ctx = self, .sendFn = sendDelivery };
         }
 
-        /// Forgets the agents of the events collected so far.
         pub fn clearAgents(self: *Self) void {
             for (self.agents.items) |agent| if (agent) |name| std.testing.allocator.free(name);
             self.agents.clearRetainingCapacity();
@@ -307,7 +303,6 @@ pub fn EventLog(comptime T: type) type {
 
         const StateQuery = struct { id: []const u8, state: protocol.Status.State };
 
-        /// Waits until the last update of agent `id` says that it is in `state`.
         pub fn waitForState(self: *Self, id: []const u8, state: protocol.Status.State) error{Timeout}!void {
             return self.waitUntil(StateQuery{ .id = id, .state = state }, 1);
         }

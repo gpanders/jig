@@ -150,10 +150,6 @@ pub fn Tree(comptime Leaf: type) type {
             found.node.* = .{ .split = .{ .axis = axis, .children = children } };
         }
 
-        /// Takes `leaf` out of the tree. A split left with one child gives
-        /// its place to that child. A split that takes the place of a child
-        /// of a split of the same axis gives its children to that split.
-        /// The last leaf stays.
         pub fn remove(self: *Self, gpa: std.mem.Allocator, leaf: Leaf) void {
             const found = self.find(leaf) orelse return;
             const parent = found.parent orelse return;

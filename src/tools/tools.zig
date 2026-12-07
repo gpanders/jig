@@ -48,7 +48,6 @@ pub const Context = struct {
     abort: *Latch,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
-    /// Tells the user something about the call.
     notify: ?Notify = null,
     /// Sets the text of the activity that a UI shows while the run goes on.
     /// Null when the call cannot.

@@ -74,10 +74,6 @@ pub const Connection = struct {
         return self;
     }
 
-    /// Tells the core that the client is gone, sends what waits for it, and
-    /// frees the connection. Sends nothing more to a client that went away or
-    /// stopped reading. Call it once no more requests come, on the task
-    /// that stops the core.
     pub fn close(self: *Connection) void {
         const core = self.core;
         core.disconnect(self.serial);

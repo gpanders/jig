@@ -513,7 +513,6 @@ test "the body holds the model, the system prompt, each message and the tools" {
 
     const sent = object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 8), sent.len);
-    // An event goes as a user message that says where it came from.
     try testing.expectEqualStrings("user", sent[5].object.get("role").?.string);
     try testing.expectEqualStrings(
         "<event source=\"bash\">job 1 \"x\" ended</event>",

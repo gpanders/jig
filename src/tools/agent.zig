@@ -25,7 +25,6 @@ const namespace_description =
     \\on a job with `job__wait`. Stop work you own with `job__stop`.
 ;
 
-/// The text before each task that `agent__spawn` gives.
 pub const preamble =
     \\You are a child agent: another agent gave you this task. Do it with the
     \\tools you have. Your last reply is all that the other agent sees, so end

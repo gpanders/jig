@@ -99,7 +99,6 @@ const Clients = struct {
     budget: Outbox.Budget = .limited,
     /// The UIs whose ui_attach hooks run.
     pending: std.ArrayList(PendingAttach) = .empty,
-    /// Tells an attach from the attaches before it.
     attach_seq: u32 = 0,
     /// The notices that came while no UI was attached, for the next one.
     unseen: std.ArrayList(Notice) = .empty,
@@ -1197,7 +1196,6 @@ const Streaming = struct {
     }
 };
 
-/// A session that a worker gives back, and the agent it belongs to.
 pub const Returned = struct { agent: *Node, session: *Session };
 
 /// A message from the session of `agent`, which a worker holds.
@@ -1660,7 +1658,6 @@ fn removeRestartMark(self: *Loop, serial: u32) bool {
     return false;
 }
 
-/// Gives the client of `serial` its whole state again, after it missed messages.
 fn resync(self: *Loop, serial: u32) void {
     const index = self.clients.uiIndex(serial) orelse return self.resyncSubscriber(serial);
     const ui = self.clients.uis.items[index].peer;
@@ -1852,8 +1849,6 @@ fn showActivity(self: *Loop, agent: *Node) void {
     if (self.syncActivity(agent)) self.sendStatus(agent);
 }
 
-/// Tells the subscribers of `agent` its status, and every UI the
-/// rest of its status.
 fn sendStatus(self: *Loop, agent: *Node) void {
     self.sendTo(agent, .{ .status = self.status(agent) catch return });
     self.send(.{ .agent_update = wire.own(protocol.Agent, self.core.gpa, agent.describe()) catch return });
@@ -2144,9 +2139,6 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
     }
 }
 
-/// Shows the dialog, which the loop owns, and keeps it open until it
-/// is answered or closed, also while no UI is attached. Tells its handler
-/// that it was cancelled when the loop stops.
 fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) void {
     const gpa = self.core.gpa;
     show: {
@@ -2161,8 +2153,6 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
     self.deliver(handler, .{ .id = id, .answer = .cancel });
 }
 
-/// Gives owned `dialog_reply` to `handler`. The loop ends only after each
-/// handler that is not its own handled its reply.
 fn deliver(self: *Loop, handler: Core.DialogHandler, dialog_reply: dialogs.Reply) void {
     const core = self.core;
     defer dialog_reply.deinit(core.gpa);
@@ -2254,7 +2244,6 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     return buffer[0..count];
 }
 
-/// Tells the subscribers of each agent which actions it can run now.
 fn publish(self: *Loop) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
@@ -2300,7 +2289,6 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
     self.sendActions(agent);
 }
 
-/// Tells the subscribers of `agent` its actions.
 fn sendActions(self: *Loop, agent: *const Node) void {
     const copy = actions.copyList(self.core.gpa, agent.published) catch return;
     self.sendTo(agent, .{ .actions = copy });
@@ -2877,7 +2865,6 @@ fn broadcastUis(self: *Loop, message: protocol.Message, except_serial: ?u32) voi
     }
 }
 
-/// Replaces the core, or tells why it cannot.
 fn restart(self: *Loop) void {
     var buffer: [128]u8 = undefined;
     const replace = self.core.restart.?;
@@ -2935,7 +2922,6 @@ fn selectable(self: *Loop, index: usize) bool {
     return self.core.usable(&self.core.models[index]);
 }
 
-/// Takes the place of the models with `entries`, as `Core.replaceModels` says.
 fn replaceModels(
     self: *Loop,
     entries: []const models.Entry,
@@ -3023,7 +3009,6 @@ fn setTitle(self: *Loop, reply: Reply, agent_id: []const u8, title: []const u8) 
     self.answer(reply, .set_title);
 }
 
-/// Copies the working directory of `agent`'s session onto it and tells UIs.
 fn syncCwd(self: *Loop, agent: *Node) void {
     const gpa = self.core.gpa;
     const latest = (self.core.cwdOf(agent.id, gpa) catch return) orelse return;
@@ -3044,8 +3029,6 @@ fn syncTitle(self: *Loop, agent: *Node) void {
     self.send(.{ .agent_update = wire.own(protocol.Agent, gpa, agent.describe()) catch return });
 }
 
-/// Selects `model`, `level` or both for `agent`, tells the UIs and then
-/// answers the request that asked for it.
 fn pick(
     self: *Loop,
     reply: Reply,
@@ -3063,7 +3046,6 @@ fn pick(
     self.answer(reply, .done(method));
 }
 
-/// Tells the UIs of the selection of `agent`.
 fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     if (selected.isNone()) return;
     const gpa = self.core.gpa;
@@ -3755,8 +3737,6 @@ fn refuse(operation: *Core.Operation, reason: []const u8) void {
     operation.is_error = true;
 }
 
-/// Answers `operation` at once when `target` is quiescent. Otherwise gives it
-/// work that completes when `target` becomes quiescent.
 fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *Node) void {
     const arena = operation.arena;
     if (self.isQuiescent(target)) {
@@ -4032,8 +4012,6 @@ fn finishWork(self: *Loop, agent: *Node) void {
     }
 }
 
-/// Reads the history of `agent` again when the core unloaded it. Tells its
-/// subscribers when that fails.
 fn load(self: *Loop, agent: *Node) bool {
     const session = agent.session orelse return true;
     if (session.loaded) return true;
@@ -4047,8 +4025,6 @@ fn load(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-/// Frees the history of each child agent that became quiescent, as the
-/// core's `unload_quiescent` says.
 fn unloadQuiescent(self: *Loop) void {
     if (!self.unload_pending) return;
     self.unload_pending = false;
@@ -4249,8 +4225,6 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 agent.session.?.notify(.warning, reason orelse "interrupted");
             },
             .out_of_memory => {
-                // The root goes on with the next prompt. A child agent ends, and its
-                // reply says why.
                 if (agent.parent == null) self.sendNotice(.err, "out of memory");
             },
         },
@@ -4657,8 +4631,6 @@ fn prompted(self: *Loop, agent: *Node) void {
     }
 }
 
-/// Adds `prompt`, which it then owns, to the queue of `agent` and tells
-/// its subscribers. False when the queue is full.
 fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
     const gpa = self.core.gpa;
     if (agent.queued.items.len >= Core.max_queued) return false;
@@ -4983,7 +4955,6 @@ fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }
 
-/// Tells the subscribers of `agent`.
 fn sendNoticeTo(self: *Loop, agent: *const Node, kind: Notice.Kind, text: []const u8) void {
     const gpa = self.core.gpa;
     const copy = gpa.dupe(u8, text) catch return;

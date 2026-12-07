@@ -1714,7 +1714,6 @@ const Connection = struct {
         self.session = null;
     }
 
-    /// Forgets the session if it is still `sent`.
     fn dropSession(self: *Connection, sent: []const u8) void {
         self.session_lock.lockUncancelable(self.owner.io);
         defer self.session_lock.unlock(self.owner.io);
@@ -1970,7 +1969,6 @@ const FakeServer = struct {
     url_len: usize = 0,
     repeat_cursor: bool = false,
     rotate_session: bool = false,
-    /// Guarded by `lock`. The session `initialize` gives out.
     live_session: u32 = 1,
     /// Guarded by `lock`. Answer 404 to a request with any other session.
     check_session: bool = false,
@@ -2268,7 +2266,6 @@ const FakeServer = struct {
         return buffer[0..text.len];
     }
 
-    /// Forget the live session so requests that carry it get 404.
     fn expireSession(self: *FakeServer) void {
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);

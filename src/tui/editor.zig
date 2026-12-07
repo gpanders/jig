@@ -232,9 +232,6 @@ pub const Editor = struct {
         self.next_paste_id += 1;
     }
 
-    /// Inserts an atomic marker for an image of `media_type`, such as
-    /// `image/png`, with `data` in base64. The marker stays in the text, and
-    /// `images` gives the image.
     pub fn insertImage(self: *Editor, media_type: []const u8, data: []const u8) !void {
         const slash = std.mem.findScalar(u8, media_type, '/') orelse return error.InvalidMediaType;
         const subtype = media_type[slash + 1 ..];

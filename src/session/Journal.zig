@@ -198,7 +198,6 @@ pub const ToolResult = struct {
     call_id: []const u8,
     is_error: bool,
     summary: content.Block = .{},
-    /// The result's parts. Each part's audience says whether the model, a UI or both read it.
     parts: content.Body,
 };
 
@@ -819,10 +818,6 @@ pub fn read(arena: Allocator, text: []const u8) ParseError!File {
     return readLines(true, arena, text, null, null);
 }
 
-/// Reads the conversation entries on the branch ending at `at` (or the latest
-/// record when null). With `context`, applies compaction records so the result
-/// matches what the model sees; otherwise preserves pre-compaction entries and
-/// includes each compaction as a `.summary` entry in place.
 fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { id: u32, message: Message } {
     return switch (record) {
         .user => |r| .{ .id = r.id, .message = .{ .user = .{
@@ -1686,7 +1681,6 @@ pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Err
     self.storage.memory.header_len = self.storage.memory.writer.written().len;
 }
 
-/// Forgets the records of a journal with no file and frees their memory.
 pub fn clear(self: *Journal) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);

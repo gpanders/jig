@@ -134,8 +134,6 @@ pub const Divider = struct {
     new_day: bool,
 };
 
-/// The rule above each item, by index. A prompt gets one when it came more
-/// than `gap_ms` after the latest time above it. A `gap_ms` of 0 gives none.
 pub fn dividers(
     arena: std.mem.Allocator,
     transcript: *const transcripts.Transcript,

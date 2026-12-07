@@ -86,7 +86,6 @@ call_actions_buffer: [4]u8 = undefined,
 /// The agent's protocol id, `<session id>/<number>`, or the session id for
 /// the root. Set when the session is made and never changed.
 id: []const u8,
-/// The agent's number in its session, which its model sees. 0 for the root.
 number: u32 = 0,
 /// The id of the agent whose call started this one. Null for the root.
 caller: ?[]const u8 = null,
@@ -104,8 +103,6 @@ title: []u8 = &.{},
 /// Whether `title` changed since it was last written to `journal`. Guarded by
 /// `core.status_lock`.
 title_dirty: bool = false,
-/// Set when a forced restart interrupts this session so tool results and
-/// interruption records say "interrupted by restart".
 restart_interrupted: std.atomic.Value(bool) = .init(false),
 /// The files whose contents went to the session's model. Only the session's
 /// calls change it, one at a time.
@@ -368,8 +365,6 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
     self.unrecorded = false;
 }
 
-/// Gives the child agent the next free number and records its session in a new
-/// file under that number.
 fn assignId(self: *Session) error{OutOfMemory}!void {
     self.number = self.record();
     self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
@@ -409,7 +404,6 @@ fn record(self: *Session) u32 {
     return id;
 }
 
-/// How many ids `assignId` skips at most before it gives up the file.
 const max_taken_ids = 1000;
 
 /// The file that the session writes to. Null when it writes to none.
@@ -522,7 +516,6 @@ fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }
 
-/// Tells the user. A child agent also keeps an error for its result.
 pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
     self.sendNotice(kind, text);
     if (self.isRoot() or kind != .err) return;
@@ -667,9 +660,6 @@ fn snapshotJournalEntries(
     return self.readUnrecorded(scratch, journal, at, context);
 }
 
-/// Adds an event to the history. Frees `given` when it cannot. A note at the end
-/// of its text tells the model which files that it read changed. `body` is borrowed
-/// for journaling only.
 pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body) !void {
     const gpa = self.core.gpa;
     var event = given;
@@ -1669,7 +1659,6 @@ pub const Batch = struct {
     /// The result of an allowed call that an interrupt kept from running.
     pub const aborted = "not run: aborted by user";
 
-    /// Gives every call that has no result `text`.
     pub fn answer(self: *Batch, text: []const u8) void {
         for (self.results) |*outcome| switch (outcome.state) {
             .unchecked, .allowed, .ran => {
@@ -1809,7 +1798,6 @@ pub fn wireId(self: *const Session, call_id: []const u8) ![]u8 {
     return gpa.print("{s}/{s}", .{ self.id, call_id });
 }
 
-/// Tells clients that a tool call has started along with its actions.
 pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     if (self.hides(stream, call.id)) return;
     const core = self.core;
@@ -1836,7 +1824,6 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     self.send(.{ .tool_start = .{ .call_id = id, .started_ms = started_ms, .actions = offered } });
 }
 
-/// Adds the usage of one request to the session and tells clients.
 fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
     self.context_tokens = usage.total();
     self.reportUsage(model, name, usage, self.context_tokens);
@@ -2089,8 +2076,6 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
     });
 }
 
-/// Tells clients that the calls that a dropped reply showed do not run.
-/// Neither the history nor the journal has them.
 fn dropShown(self: *Session, stream: *const Stream) void {
     if (self.quiet) return;
     const gpa = self.core.gpa;
@@ -2120,7 +2105,6 @@ fn unscopeId(self: *const Session, id: []const u8) []const u8 {
     return id;
 }
 
-/// Records the tool result and tells clients. `text` is sent to the model.
 fn showResult(
     self: *Session,
     stream: *const Stream,

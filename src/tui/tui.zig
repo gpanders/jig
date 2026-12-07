@@ -689,8 +689,6 @@ pub const Tui = struct {
         self.urgent_frame = true;
     }
 
-    /// Gives the terminal back and stops jig until the shell continues it,
-    /// then takes the terminal again and draws all of it.
     fn suspendProcess(self: *Tui) !void {
         if (vaxis.Tty != vaxis.tty.PosixTty or !self.opened) {
             return;
@@ -1117,7 +1115,6 @@ pub const Tui = struct {
 
     const app_name = "jig";
 
-    /// Tells the terminal what jig does, when that changed.
     fn reportStatus(self: *Tui) !void {
         const report = self.nextStatus() orelse return;
         try self.vx.reportProgramStatus(self.tty.writer(), report);
@@ -1183,8 +1180,6 @@ pub const Tui = struct {
         return vxfw.Surface.empty(self.framePacerWidget());
     }
 
-    /// Applies one event. Returns false when the user quits or the core ended;
-    /// `outcome` tells which. A resize needs the terminal from `open`.
     pub fn handle(self: *Tui, incoming: Event) !bool {
         var event = incoming;
         // vaxis sends a bracketed paste as paste_start, one key per character and
@@ -1976,7 +1971,6 @@ pub const Tui = struct {
         } else |_| {}
     }
 
-    /// Forgets the requests without a response. A detached core does not answer them.
     fn clearPending(self: *Tui) void {
         self.restart_id = null;
         self.clearRestartPending();
@@ -2056,10 +2050,6 @@ pub const Tui = struct {
         if (drop_err) |err| return err;
     }
 
-    /// Opens a new pane on the agent with id `agent` and gives it the focus.
-    /// `split` puts it next to the focused pane or in a new tab after the
-    /// current one. The pane shares the feed of any other pane on that agent.
-    /// Refuses a pane that leaves a pane too small, with a notice.
     pub fn openPane(self: *Tui, agent: []const u8, split: Split) !void {
         const opened = try self.workspace.openPane(
             self.gpa,
@@ -2207,7 +2197,6 @@ pub const Tui = struct {
         try self.focusPane(pane);
     }
 
-    /// Gives the focus to `pane` of the current tab.
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
         self.workspace.focusPane(pane);
         self.pane = pane;
@@ -2915,9 +2904,6 @@ pub const Tui = struct {
         }
     }
 
-    /// Gives the wheel to the open call under the pointer, when it is the
-    /// call at `only` or `only` is null. Returns the index of the call
-    /// when it scrolled.
     fn wheelCall(self: *Tui, mouse: vaxis.Mouse, only: ?usize) !?usize {
         if (mouse.row < 0 or mouse.col < 0) return null;
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
@@ -4326,8 +4312,6 @@ pub const Tui = struct {
         );
     }
 
-    /// Sends a request that needs no more than its response, or tells the
-    /// user that the core is busy. Takes ownership of `method`.
     fn tryRequest(self: *Tui, method: protocol.Request.Method) !void {
         if (!self.canRequest() or !self.request(method, null)) {
             (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
@@ -4380,9 +4364,6 @@ pub const Tui = struct {
         try self.setThinking(levels[(at + 1) % levels.len]);
     }
 
-    /// Sets the thinking and tools display from `args`, a JSON object with
-    /// optional `thinking` and `tools` strings. Shows a notice for a value
-    /// that it does not know.
     fn setView(self: *Tui, args: []const u8) !void {
         const Args = struct { thinking: ?[]const u8 = null, tools: ?[]const u8 = null };
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -5357,7 +5338,6 @@ const Harness = struct {
         try self.apply(.{ .status = .{} });
     }
 
-    /// Tells the TUI that the actions `names` of the core can run now.
     fn allow(self: *Harness, names: []const []const u8) !void {
         const list = try testing.allocator.alloc(protocol.Available, names.len);
         for (names, list) |name, *action| action.* = .{ .name = try dupe(name), .label = try dupe(name) };
