@@ -50,19 +50,21 @@ fn writeImages(
         try json.objectField("text");
         try http.writeString(json, &.{ "The images of the result of ", result.call_id, ":" });
         try json.endObject();
-        for (result.images) |image| {
-            try json.beginObject();
-            try json.objectField("type");
-            try json.write("image_url");
-            try json.objectField("image_url");
-            try json.beginObject();
-            try json.objectField("url");
-            try http.writeDataUrl(json, image);
-            try json.endObject();
-            try json.endObject();
-        }
+        for (result.images) |image| try writeImage(json, image);
     }
     try json.endArray();
+    try json.endObject();
+}
+
+fn writeImage(json: *std.json.Stringify, image: tools.Image) std.Io.Writer.Error!void {
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("image_url");
+    try json.objectField("image_url");
+    try json.beginObject();
+    try json.objectField("url");
+    try http.writeDataUrl(json, image);
+    try json.endObject();
     try json.endObject();
 }
 
@@ -96,7 +98,21 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
             try json.objectField("role");
             try json.write("user");
             try json.objectField("content");
-            try http.writeString(&json, &prompt.parts());
+            if (prompt.sendsImages(request.model)) {
+                try json.beginArray();
+                for (prompt.images) |image| try writeImage(&json, image);
+                if (prompt.text.len > 0) {
+                    try json.beginObject();
+                    try json.objectField("type");
+                    try json.write("text");
+                    try json.objectField("text");
+                    try http.writeString(&json, &prompt.parts(request.model));
+                    try json.endObject();
+                }
+                try json.endArray();
+            } else {
+                try http.writeString(&json, &prompt.parts(request.model));
+            }
             try json.endObject();
         },
         // The format has no role for an event, so it goes as a marked user message.
@@ -341,6 +357,37 @@ const test_model: models.Entry = .{
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
 };
+
+test "a prompt's images come before its text for vision models or become a note otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "what is [image 1]?", .images = &images } }};
+    var seeing = test_model;
+    seeing.images = true;
+    const seen = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = .empty,
+        .model = &seeing,
+    });
+    const blind = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = .empty,
+        .model = &test_model,
+    });
+    try http.expectJson(
+        "[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBO\"}}," ++
+            "{\"type\":\"text\",\"text\":\"what is [image 1]?\"}]",
+        seen.get("messages").?.array.items[1].object.get("content").?,
+    );
+    try testing.expectEqualStrings(
+        "what is [image 1]?\n" ++ provider.image_left_out,
+        blind.get("messages").?.array.items[1].object.get("content").?.string,
+    );
+}
 
 test "tool result images follow in a user message or become notes without vision" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

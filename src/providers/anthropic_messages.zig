@@ -242,7 +242,7 @@ const ephemeral = .{ .type = "ephemeral" };
 
 fn hasContent(message: provider.Message, model: *const models.Entry) bool {
     return switch (message) {
-        .user => |prompt| prompt.text.len > 0,
+        .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or blocksOf(
             assistant,
             model,
@@ -259,7 +259,15 @@ fn writeBlocks(
     cache: bool,
 ) std.Io.Writer.Error!void {
     switch (message) {
-        .user => |prompt| try writeText(json, &prompt.parts(), cache),
+        .user => |prompt| {
+            const sends = prompt.sendsImages(model);
+            if (sends) for (prompt.images, 0..) |image, index| try writeImage(
+                json,
+                image,
+                cache and prompt.text.len == 0 and index == prompt.images.len - 1,
+            );
+            if (prompt.text.len > 0 or !sends) try writeText(json, &prompt.parts(model), cache);
+        },
         // The format has no role for an event, so it goes as marked user text.
         .event => |event| try writeText(
             json,
@@ -336,6 +344,16 @@ fn writeText(json: *std.json.Stringify, parts: []const []const u8, cache: bool) 
     try json.write("text");
     try json.objectField("text");
     try http.writeString(json, parts);
+    try cacheControl(json, cache);
+    try json.endObject();
+}
+
+fn writeImage(json: *std.json.Stringify, image: tools.Image, cache: bool) std.Io.Writer.Error!void {
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("image");
+    try json.objectField("source");
+    try json.write(.{ .type = "base64", .media_type = image.media_type, .data = image.data });
     try cacheControl(json, cache);
     try json.endObject();
 }
@@ -619,6 +637,44 @@ const test_model: models.Entry = .{
 };
 
 const expectJson = http.expectJson;
+
+test "a prompt's images come before its text for vision models or become a note otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const messages = [_]provider.Message{
+        .{ .user = .{ .text = "what is [image 1]?", .images = &images } },
+        .{ .user = .{ .text = "", .images = &images } },
+    };
+    var seeing = test_model;
+    seeing.images = true;
+    const blind = test_model;
+
+    const seen = try http.bodyOf(
+        @This(),
+        arena,
+        .{ .system = "", .messages = &messages, .tools = .empty, .model = &seeing },
+    );
+    try expectJson(
+        "[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBO\"}}," ++
+            "{\"type\":\"text\",\"text\":\"what is [image 1]?\"}," ++
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBO\"}," ++
+            "\"cache_control\":{\"type\":\"ephemeral\"}}]",
+        seen.get("messages").?.array.items[0].object.get("content").?,
+    );
+    const unseen = try http.bodyOf(
+        @This(),
+        arena,
+        .{ .system = "", .messages = &messages, .tools = .empty, .model = &blind },
+    );
+    try expectJson(
+        "[{\"type\":\"text\",\"text\":\"what is [image 1]?\\n" ++ provider.image_left_out ++ "\"}," ++
+            "{\"type\":\"text\",\"text\":\"" ++ provider.image_left_out ++ "\"," ++
+            "\"cache_control\":{\"type\":\"ephemeral\"}}]",
+        unseen.get("messages").?.array.items[0].object.get("content").?,
+    );
+}
 
 test "tool result images follow text for vision models or become notes otherwise" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

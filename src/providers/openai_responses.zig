@@ -136,7 +136,26 @@ fn writeItems(
     model: *const models.Entry,
 ) Error!void {
     switch (message) {
-        .user => |prompt| if (prompt.text.len > 0) try writeMessage(json, "user", &prompt.parts(), ""),
+        .user => |prompt| if (prompt.sendsImages(model)) {
+            try json.beginObject();
+            try json.objectField("role");
+            try json.write("user");
+            try json.objectField("content");
+            try json.beginArray();
+            for (prompt.images) |image| try writeImage(json, image);
+            if (prompt.text.len > 0) {
+                try json.beginObject();
+                try json.objectField("type");
+                try json.write("input_text");
+                try json.objectField("text");
+                try http.writeString(json, &prompt.parts(model));
+                try json.endObject();
+            }
+            try json.endArray();
+            try json.endObject();
+        } else if (prompt.text.len > 0 or prompt.images.len > 0) {
+            try writeMessage(json, "user", &prompt.parts(model), "");
+        },
         // The format has no role for an event, so it goes as a marked user message.
         .event => |event| try writeMessage(json, "user", &http.eventParts(event), ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
@@ -150,14 +169,7 @@ fn writeItems(
             if (provider.sendsImages(result, model)) {
                 try json.beginArray();
                 try json.write(.{ .type = "input_text", .text = result.text });
-                for (result.images) |image| {
-                    try json.beginObject();
-                    try json.objectField("type");
-                    try json.write("input_image");
-                    try json.objectField("image_url");
-                    try http.writeDataUrl(json, image);
-                    try json.endObject();
-                }
+                for (result.images) |image| try writeImage(json, image);
                 try json.endArray();
             } else {
                 try http.writeString(json, &provider.textParts(result));
@@ -415,6 +427,15 @@ fn writeCall(json: *std.json.Stringify, call: provider.ToolCall) std.Io.Writer.E
 }
 
 /// Writes a message whose content is the parts joined, with its phase unless empty.
+fn writeImage(json: *std.json.Stringify, image: tools.Image) std.Io.Writer.Error!void {
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("input_image");
+    try json.objectField("image_url");
+    try http.writeDataUrl(json, image);
+    try json.endObject();
+}
+
 fn writeMessage(
     json: *std.json.Stringify,
     role: []const u8,
@@ -818,6 +839,37 @@ pub const Parser = struct {
 const testing = std.testing;
 const Recorder = http.Recorder;
 const expectJson = http.expectJson;
+
+test "a prompt's images come before its text for vision models or become a note otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "what is [image 1]?", .images = &images } }};
+    var seeing = test_model;
+    seeing.images = true;
+    const seen = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = .empty,
+        .model = &seeing,
+    });
+    const blind = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = .empty,
+        .model = &test_model,
+    });
+    try expectJson(
+        "[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBO\"}," ++
+            "{\"type\":\"input_text\",\"text\":\"what is [image 1]?\"}]",
+        seen.get("input").?.array.items[0].object.get("content").?,
+    );
+    try testing.expectEqualStrings(
+        "what is [image 1]?\n" ++ provider.image_left_out,
+        blind.get("input").?.array.items[0].object.get("content").?.string,
+    );
+}
 
 test "tool result images follow text in output for vision models or become notes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

@@ -45,7 +45,7 @@ pub fn estimate(message: Message) u64 {
     const bytes: usize = switch (message) {
         .user => |prompt| bytes: {
             var sum: usize = 0;
-            for (prompt.parts()) |part| sum += part.len;
+            for (prompt.parts(null)) |part| sum += part.len;
             break :bytes sum;
         },
         .summary => |text| text.len,

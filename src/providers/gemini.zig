@@ -117,7 +117,7 @@ fn writeGenerationConfig(json: *std.json.Stringify, request: provider.Request) s
 
 fn hasContent(message: provider.Message) bool {
     return switch (message) {
-        .user => |prompt| prompt.text.len > 0,
+        .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0,
         .tool_result, .event, .summary => true,
     };
@@ -125,7 +125,13 @@ fn hasContent(message: provider.Message) bool {
 
 fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) std.Io.Writer.Error!void {
     switch (request.messages[at]) {
-        .user => |prompt| try writeText(json, &prompt.parts()),
+        .user => |prompt| {
+            const sends = prompt.sendsImages(request.model);
+            if (sends) for (prompt.images) |image| try json.write(.{
+                .inlineData = .{ .mimeType = image.media_type, .data = image.data },
+            });
+            if (prompt.text.len > 0 or !sends) try writeText(json, &prompt.parts(request.model));
+        },
         // The format has no role for an event, so it goes as marked user text.
         .event => |event| try writeText(json, &http.eventParts(event)),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
@@ -595,6 +601,36 @@ test "calls without a signature get a stand-in on the first, and escaped signatu
     const escaped_parts = escaped_body.get("contents").?.array.items[1].object.get("parts").?.array.items;
     try testing.expectEqualStrings("a/b\\c=", escaped_parts[0].object.get("thoughtSignature").?.string);
     try testing.expectEqualStrings(skip_signature, escaped_parts[1].object.get("thoughtSignature").?.string);
+}
+
+test "a prompt's images come before its text for vision models or become a note otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const messages = [_]provider.Message{.{ .user = .{ .text = "what is [image 1]?", .images = &images } }};
+    var seeing = test_model;
+    seeing.images = true;
+    const seen = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = .empty,
+        .model = &seeing,
+    });
+    const blind = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = .empty,
+        .model = &test_model,
+    });
+    try http.expectJson(
+        "[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBO\"}},{\"text\":\"what is [image 1]?\"}]",
+        seen.get("contents").?.array.items[0].object.get("parts").?,
+    );
+    try http.expectJson(
+        "[{\"text\":\"what is [image 1]?\\n" ++ provider.image_left_out ++ "\"}]",
+        blind.get("contents").?.array.items[0].object.get("parts").?,
+    );
 }
 
 test "tool result images go in the function response, or become a note without vision" {

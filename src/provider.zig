@@ -159,23 +159,44 @@ pub const Prompt = struct {
     text: []const u8,
     /// The id of the agent that sent the prompt, or empty for the user.
     from: []const u8 = "",
+    images: []const content.Image = &.{},
 
     pub fn deinit(self: Prompt, gpa: std.mem.Allocator) void {
         gpa.free(self.text);
         gpa.free(self.from);
+        for (self.images) |image| {
+            gpa.free(image.media_type);
+            gpa.free(image.data);
+        }
+        gpa.free(self.images);
     }
 
     pub fn dupe(self: Prompt, gpa: std.mem.Allocator) std.mem.Allocator.Error!Prompt {
         const text = try gpa.dupe(u8, self.text);
         errdefer gpa.free(text);
-        return .{ .text = text, .from = try gpa.dupe(u8, self.from) };
+        const from = try gpa.dupe(u8, self.from);
+        errdefer gpa.free(from);
+        return .{ .text = text, .from = from, .images = try dupeImages(gpa, self.images) };
     }
 
-    /// The parts of the text that a model reads. A prompt from an agent
-    /// is marked with the sender's number.
-    pub fn parts(self: Prompt) [5][]const u8 {
-        if (self.from.len == 0) return .{ "", "", "", self.text, "" };
-        return .{ "<message from=\"", protocol.agentNumber(self.from), "\">", self.text, "</message>" };
+    /// The parts of the text that `model` reads. A prompt from an agent is
+    /// marked with the sender's number. A note stands for images that the
+    /// model does not get. A null model gets no note.
+    pub fn parts(self: Prompt, model: ?*const models.Entry) [6][]const u8 {
+        const sees = if (model) |entry| entry.images else true;
+        const note: []const u8 = if (self.images.len == 0 or sees)
+            ""
+        else if (self.text.len > 0)
+            "\n" ++ image_left_out
+        else
+            image_left_out;
+        if (self.from.len == 0) return .{ "", "", "", self.text, note, "" };
+        return .{ "<message from=\"", protocol.agentNumber(self.from), "\">", self.text, note, "</message>" };
+    }
+
+    /// Whether `model` gets the images of the prompt.
+    pub fn sendsImages(self: Prompt, model: *const models.Entry) bool {
+        return self.images.len > 0 and model.images;
     }
 };
 
@@ -490,18 +511,19 @@ test "httpError marks transient transport errors retryable and permanent errors 
 
 test "Prompt.parts frames agent messages with their sender number and leaves user prompts bare" {
     const plain: Prompt = .{ .text = "hello" };
-    const plain_parts = plain.parts();
+    const plain_parts = plain.parts(null);
     try std.testing.expectEqualStrings("", plain_parts[0]);
     try std.testing.expectEqualStrings("hello", plain_parts[3]);
     try std.testing.expectEqualStrings("", plain_parts[4]);
+    try std.testing.expectEqualStrings("", plain_parts[5]);
 
     const from_child: Prompt = .{ .text = "hi", .from = "s/2" };
-    const child_text = try std.mem.concat(std.testing.allocator, u8, &from_child.parts());
+    const child_text = try std.mem.concat(std.testing.allocator, u8, &from_child.parts(null));
     defer std.testing.allocator.free(child_text);
     try std.testing.expectEqualStrings("<message from=\"2\">hi</message>", child_text);
 
     const from_root: Prompt = .{ .text = "check", .from = "s" };
-    const root_text = try std.mem.concat(std.testing.allocator, u8, &from_root.parts());
+    const root_text = try std.mem.concat(std.testing.allocator, u8, &from_root.parts(null));
     defer std.testing.allocator.free(root_text);
     try std.testing.expectEqualStrings("<message from=\"0\">check</message>", root_text);
 }

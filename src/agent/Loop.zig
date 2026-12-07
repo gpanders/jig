@@ -3670,7 +3670,7 @@ fn promptsText(arena: Allocator, prompts: []const provider.Prompt, done: []const
     try out.writer.print("{s} agent {d}. These prompts were in its queue:", .{ done, number });
     for (prompts) |prompt| {
         try out.writer.writeAll("\n\n");
-        for (prompt.parts()) |part| try out.writer.writeAll(part);
+        for (prompt.parts(null)) |part| try out.writer.writeAll(part);
     }
     return out.written();
 }
