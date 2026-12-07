@@ -21,11 +21,11 @@
       <button class="from" title="Show this agent" onclick={() => workspace.show(pane, item.from)}
         >From agent {agentNumber(item.from)}</button
       >
-    {/if}{item.text}{#each item.images as image, index (index)}<img
-      class="prompt-image"
-      src={`data:${image.media_type};base64,${image.data}`}
-      alt=""
-    />{/each}
+    {/if}
+    <span class="user-text">{item.text}</span>
+    {#each item.images as image, index (index)}
+      <img class="prompt-image" src={`data:${image.media_type};base64,${image.data}`} alt="" />
+    {/each}
   </div>
 {:else if item.kind === "assistant"}
   <Reply {item} />
@@ -68,8 +68,10 @@
     background: var(--soft);
     padding: 8px 13px;
     border-radius: 14px;
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .user-text {
+    white-space: pre-wrap;
   }
   .prompt-image {
     max-width: 100%;
