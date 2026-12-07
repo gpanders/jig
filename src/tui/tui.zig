@@ -2331,8 +2331,7 @@ pub const Tui = struct {
             pane.view.borders = .{ &.{}, &.{} };
             pane.view.queued_hint = "";
             pane.view.job_rows = &.{};
-            pane.view.job_rows_collapsible = false;
-            pane.view.job_rows_toggled = false;
+            pane.view.job_click = null;
             pane.view.retry_text = null;
             pane.bar = &.{};
         }
@@ -2673,7 +2672,7 @@ pub const Tui = struct {
         var fastest = faster;
         const view = &pane.view;
         for (view.borders) |row| fastest = fastestIn(row, fastest);
-        for (view.job_rows) |row| fastest = fastestIn(row, fastest);
+        for (view.job_rows) |row| fastest = fastestIn(row.segments, fastest);
         const items = pane.feed.transcript.items.items;
         if (view.look.background.interval_ms) |bg_ms| {
             for (items) |item| switch (item) {
@@ -2862,7 +2861,25 @@ pub const Tui = struct {
         self.ctx.consume_event = false;
         self.ctx.redraw = false;
         self.next_shape = .default;
+        var prev_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
+        if (mouse.type == .motion) {
+            for (self.workspace.panes.items) |pane| {
+                if (pane.view.job_hover) |hover| prev_hover = .{ .pane = pane, .hover = hover };
+                pane.view.job_hover = null;
+            }
+        }
         defer {
+            if (mouse.type == .motion) {
+                var next_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
+                for (self.workspace.panes.items) |pane| {
+                    if (pane.view.job_hover) |hover| next_hover = .{ .pane = pane, .hover = hover };
+                }
+                const hover_changed = if (prev_hover) |prev|
+                    if (next_hover) |next| prev.pane != next.pane or !prev.hover.eql(next.hover) else true
+                else
+                    next_hover != null;
+                if (hover_changed) self.dirty = true;
+            }
             if (self.ctx.redraw) self.dirty = true;
             for (self.workspace.panes.items) |pane| {
                 if (self.shows(pane)) pane.view.afterMouse();
@@ -2888,13 +2905,28 @@ pub const Tui = struct {
             }
         }
         try self.runCommands();
-        var toggled = false;
-        for (self.workspace.panes.items) |pane| if (pane.view.job_rows_toggled) {
-            pane.view.job_rows_toggled = false;
-            pane.jobs_expanded = !pane.jobs_expanded;
-            toggled = true;
+        var chrome_changed = false;
+        for (self.workspace.panes.items) |pane| if (pane.view.job_click) |job_click| {
+            pane.view.job_click = null;
+            switch (job_click) {
+                .toggle => {
+                    pane.jobs_expanded = !pane.jobs_expanded;
+                    chrome_changed = true;
+                },
+                .open => |id| {
+                    const owned_id = try self.gpa.dupe(u8, id);
+                    defer self.gpa.free(owned_id);
+                    try self.openJob(pane, owned_id);
+                    chrome_changed = true;
+                },
+                .stop => |id| {
+                    const owned_id = try self.gpa.dupe(u8, id);
+                    defer self.gpa.free(owned_id);
+                    try self.stopJob(owned_id);
+                },
+            }
         };
-        if (toggled) {
+        if (chrome_changed) {
             try self.showChrome();
             try self.animate();
         }
@@ -2998,8 +3030,8 @@ pub const Tui = struct {
         for (self.workspace.panes.items) |pane| {
             pane.jobs_expanded = false;
             pane.view.job_rows = &.{};
-            pane.view.job_rows_collapsible = false;
-            pane.view.job_rows_toggled = false;
+            pane.view.job_click = null;
+            pane.view.job_hover = null;
         }
     }
 
@@ -3173,14 +3205,72 @@ pub const Tui = struct {
         return list.items;
     }
 
+    fn formatJobModeHint(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        openable: bool,
+        stoppable: bool,
+    ) std.mem.Allocator.Error![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        if (openable) {
+            if (self.keymap.keyForActionInMode("jobs", "tui.job_open")) |key| {
+                out.writer.print("{s} Open", .{key}) catch return error.OutOfMemory;
+            }
+        }
+        if (stoppable) {
+            if (self.keymap.keyForActionInMode("jobs", "tui.job_stop")) |key| {
+                out.writer.writeAll(if (out.written().len == 0) "" else " \u{b7} ") catch return error.OutOfMemory;
+                out.writer.print("{s} Stop", .{key}) catch return error.OutOfMemory;
+            }
+        }
+        return out.written();
+    }
+
+    fn makeJobRow(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        pane: *const Pane,
+        job: *const protocol.Job,
+        now_ms: i64,
+        in_jobs_mode: bool,
+        selected: bool,
+        indent: bool,
+        hint: []const u8,
+        changes_at: *?i64,
+    ) std.mem.Allocator.Error!View.JobRow {
+        const openable = pane.feed.transcript.hasCall(job.call);
+        const stoppable = job.status == null;
+        const row_hint = if (in_jobs_mode and selected)
+            try self.formatJobModeHint(arena, openable, stoppable)
+        else
+            hint;
+        return .{
+            .segments = try formatJobRow(
+                arena,
+                &pane.view.theme,
+                job,
+                now_ms,
+                in_jobs_mode,
+                selected,
+                indent,
+                row_hint,
+                changes_at,
+            ),
+            .kind = .{ .job = .{
+                .id = try arena.dupe(u8, job.id),
+                .openable = openable,
+                .stoppable = stoppable,
+            } },
+        };
+    }
+
     fn buildJobRows(
         self: *Tui,
         arena: std.mem.Allocator,
         pane: *Pane,
         now_ms: i64,
         changes_at: *?i64,
-    ) std.mem.Allocator.Error![]const chrome.Row {
-        pane.view.job_rows_collapsible = false;
+    ) std.mem.Allocator.Error![]const View.JobRow {
         const in_jobs_mode = pane == self.pane and self.hasActiveMode("jobs");
         if (!in_jobs_mode and self.options.jobs.max_rows == 0) {
             pane.jobs_expanded = false;
@@ -3201,12 +3291,12 @@ pub const Tui = struct {
                 if (self.jobs_selected >= limit) window_start = self.jobs_selected - limit + 1;
                 window_len = @min(ordered.len - window_start, limit);
             }
-            const rows = try arena.alloc(chrome.Row, window_len);
+            const rows = try arena.alloc(View.JobRow, window_len);
             for (ordered[window_start .. window_start + window_len], 0..) |job_idx, row_i| {
                 const selected = window_start + row_i == self.jobs_selected;
-                rows[row_i] = try formatJobRow(
+                rows[row_i] = try self.makeJobRow(
                     arena,
-                    &pane.view.theme,
+                    pane,
                     &self.jobs.items[job_idx],
                     now_ms,
                     true,
@@ -3226,11 +3316,11 @@ pub const Tui = struct {
 
         if (ordered.len <= self.options.jobs.max_rows) {
             pane.jobs_expanded = false;
-            const rows = try arena.alloc(chrome.Row, ordered.len);
+            const rows = try arena.alloc(View.JobRow, ordered.len);
             for (ordered, 0..) |job_idx, row_i| {
-                rows[row_i] = try formatJobRow(
+                rows[row_i] = try self.makeJobRow(
                     arena,
-                    &pane.view.theme,
+                    pane,
                     &self.jobs.items[job_idx],
                     now_ms,
                     false,
@@ -3244,17 +3334,19 @@ pub const Tui = struct {
         }
 
         std.debug.assert(ordered.len >= 2);
-        pane.view.job_rows_collapsible = true;
-        const summary = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded, jobs_hint);
+        const summary: View.JobRow = .{
+            .segments = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded, jobs_hint),
+            .kind = .toggle,
+        };
         if (!pane.jobs_expanded) {
-            return try arena.dupe(chrome.Row, &.{summary});
+            return try arena.dupe(View.JobRow, &.{summary});
         }
-        const rows = try arena.alloc(chrome.Row, 1 + ordered.len);
+        const rows = try arena.alloc(View.JobRow, 1 + ordered.len);
         rows[0] = summary;
         for (ordered, 0..) |job_idx, row_i| {
-            rows[row_i + 1] = try formatJobRow(
+            rows[row_i + 1] = try self.makeJobRow(
                 arena,
-                &pane.view.theme,
+                pane,
                 &self.jobs.items[job_idx],
                 now_ms,
                 false,
@@ -3469,16 +3561,29 @@ pub const Tui = struct {
         return &self.jobs.items[idx];
     }
 
+    fn findJobById(self: *const Tui, id: []const u8) ?*const protocol.Job {
+        for (self.jobs.items) |*job| {
+            if (std.mem.eql(u8, job.id, id)) return job;
+        }
+        return null;
+    }
+
     fn jobOpen(self: *Tui) !void {
         const job = self.selectedJob() orelse return;
-        const idx = self.pane.feed.transcript.openCall(job.call) orelse {
+        try self.openJob(self.pane, job.id);
+    }
+
+    fn openJob(self: *Tui, pane: *Pane, id: []const u8) !void {
+        const job = self.findJobById(id) orelse return;
+        const idx = pane.feed.transcript.openCall(job.call) orelse {
             try self.notify("Job call is not in this transcript");
             return;
         };
+        if (pane != self.pane) try self.focusPane(pane);
         self.popModeNamed("jobs");
         self.screen.last = null;
-        self.pane.view.last = null;
-        self.pane.view.focusItem(idx);
+        pane.view.last = null;
+        pane.view.focusItem(idx);
         if (!self.hasActiveMode("transcript")) {
             if (Keymap.findMode(self.options.modes, "transcript")) |mode| {
                 _ = self.keymap.pushMode(.{
@@ -3492,6 +3597,11 @@ pub const Tui = struct {
 
     fn jobStop(self: *Tui) !void {
         const job = self.selectedJob() orelse return;
+        try self.stopJob(job.id);
+    }
+
+    fn stopJob(self: *Tui, id: []const u8) !void {
+        const job = self.findJobById(id) orelse return;
         if (job.status != null) {
             try self.notify("Job already ended");
             return;
@@ -7085,8 +7195,11 @@ test "action hints show inline on running tools, queued prompts, and background 
     try testing.expectEqual(@as(usize, 1), harness.tui.pane.view.job_rows.len);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const right = try row_view.plain(arena_state.allocator(), harness.tui.pane.view.job_rows[0][1]);
+    const right = try row_view.plain(arena_state.allocator(), harness.tui.pane.view.job_rows[0].segments[1]);
     try testing.expect(std.mem.startsWith(u8, right, "ctrl+s>b Jobs \u{b7} "));
+    try testing.expect(harness.tui.pane.view.job_rows[0].kind == .job);
+    try testing.expect(harness.tui.pane.view.job_rows[0].kind.job.openable);
+    try testing.expect(harness.tui.pane.view.job_rows[0].kind.job.stoppable);
 }
 
 test "a footer that shows the time since the run started counts up each second" {
@@ -10292,9 +10405,11 @@ test "each pane's jobs strip lists the jobs that its agent started" {
     try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s", "s/7", "c1", "bash", "root work", old_ms) });
     try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s/1", "s/8", "c2", "bash", "child work", old_ms) });
     try testing.expectEqual(1, root.view.job_rows.len);
-    try testing.expect(std.mem.find(u8, try row_view.plain(arena, root.view.job_rows[0][0]), "root work") != null);
+    const root_text = try row_view.plain(arena, root.view.job_rows[0].segments[0]);
+    try testing.expect(std.mem.find(u8, root_text, "root work") != null);
     try testing.expectEqual(1, child.view.job_rows.len);
-    try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.job_rows[0][0]), "child work") != null);
+    const child_text = try row_view.plain(arena, child.view.job_rows[0].segments[0]);
+    try testing.expect(std.mem.find(u8, child_text, "child work") != null);
     try testing.expectEqual(1, (try tui.feedStatus(arena, root.feed)).jobs);
     try testing.expectEqual(1, (try tui.feedStatus(arena, child.feed)).jobs);
 }
@@ -10357,10 +10472,10 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     tui.jobs.items[0].started_ms = now_ms - 500;
     try tui.showChrome();
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
-    try testing.expect(!tui.pane.view.job_rows_collapsible);
-    try testing.expect(std.mem.find(u8, try row_view.plain(arena, tui.pane.view.job_rows[0][0]), "#1") != null);
+    try testing.expect(tui.pane.view.job_rows[0].kind == .job);
+    const row0 = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
+    try testing.expect(std.mem.find(u8, row0, "#1") != null);
 
-    // Adding more revealed jobs collapses to one summary row with an expander by default.
     for ([_]struct { []const u8, []const u8 }{
         .{ "s1/2", "c2" },
         .{ "s1/3", "c3" },
@@ -10370,13 +10485,12 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
         try harness.apply(.{ .job_start = job });
     }
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
-    try testing.expect(tui.pane.view.job_rows_collapsible);
+    try testing.expect(tui.pane.view.job_rows[0].kind == .toggle);
     try testing.expectEqualStrings(
         " 4 background jobs running \u{25b8}",
-        try row_view.plain(arena, tui.pane.view.job_rows[0][0]),
+        try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
-    // Hovering and clicking the summary row sets pointer shape and expands to show all running jobs.
     try tui.draw(screen.win);
     var summary_y: ?u16 = null;
     for (0..24) |idx| {
@@ -10393,15 +10507,15 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 5), tui.pane.view.job_rows.len);
-    try testing.expect(tui.pane.view.job_rows_collapsible);
+    try testing.expect(tui.pane.view.job_rows[0].kind == .toggle);
     try testing.expectEqualStrings(
         " 4 background jobs running \u{25be}",
-        try row_view.plain(arena, tui.pane.view.job_rows[0][0]),
+        try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
-    try testing.expect(std.mem.startsWith(u8, try row_view.plain(arena, tui.pane.view.job_rows[1][0]), "  "));
-    try testing.expect(std.mem.find(u8, try row_view.plain(arena, tui.pane.view.job_rows[4][0]), "#4") != null);
+    try testing.expect(std.mem.startsWith(u8, try row_view.plain(arena, tui.pane.view.job_rows[1].segments[0]), "  "));
+    const row4 = try row_view.plain(arena, tui.pane.view.job_rows[4].segments[0]);
+    try testing.expect(std.mem.find(u8, row4, "#4") != null);
 
-    // Clicking an expanded child job row does not collapse the strip.
     try tui.draw(screen.win);
     const expanded_y = y0 - 4;
     const child_y = expanded_y + 1;
@@ -10409,16 +10523,14 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = child_y, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 5), tui.pane.view.job_rows.len);
 
-    // Clicking the trailing space of the expanded header row collapses back to one row.
     _ = try tui.handle(.{ .mouse = .{ .col = 60, .row = expanded_y, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 60, .row = expanded_y, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
         " 4 background jobs running \u{25b8}",
-        try row_view.plain(arena, tui.pane.view.job_rows[0][0]),
+        try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
-    // Expand again, then end jobs down to 1: drops back to single job row and resets expanded state.
     try tui.draw(screen.win);
     _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .release } });
@@ -10432,21 +10544,20 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
         } });
     }
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
-    try testing.expect(!tui.pane.view.job_rows_collapsible);
-    try testing.expect(std.mem.find(u8, try row_view.plain(arena, tui.pane.view.job_rows[0][0]), "#1") != null);
+    try testing.expect(tui.pane.view.job_rows[0].kind == .job);
+    const back0 = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
+    try testing.expect(std.mem.find(u8, back0, "#1") != null);
 
-    // Starting another job starts collapsed again.
     try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/5", "c5", "bash", "work", now_ms - 500) });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
         " 2 background jobs running \u{25b8}",
-        try row_view.plain(arena, tui.pane.view.job_rows[0][0]),
+        try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
-    // Raising jobs.max_rows shows up to that many jobs directly without collapsing.
     try harness.setOptions("{\"jobs\": {\"max_rows\": 3}}");
     try testing.expectEqual(@as(usize, 2), tui.pane.view.job_rows.len);
-    try testing.expect(!tui.pane.view.job_rows_collapsible);
+    try testing.expect(tui.pane.view.job_rows[0].kind == .job);
 
     // Setting jobs.max_rows = 0 disables the automatic strip.
     try harness.setOptions("{\"jobs\": {\"max_rows\": 0}}");
@@ -10500,16 +10611,15 @@ test "tool_progress updates foreground tool row and background job strip and cle
         .text = try testing.allocator.dupe(u8, "waiting on build"),
     } });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
-    const default_row = try row_view.plain(arena, tui.pane.view.job_rows[0][0]);
+    const default_row = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, default_row, "poll CI \u{b7} waiting on build") != null);
 
-    // Custom display from renderprogress replaces the summary + progress text while running.
     try harness.apply(.{ .tool_progress = .{
         .call_id = try testing.allocator.dupe(u8, "c-bg"),
         .text = try testing.allocator.dupe(u8, "2/5"),
         .display = .{ .text = try testing.allocator.dupe(u8, "[##---] 2/5") },
     } });
-    const custom_row = try row_view.plain(arena, tui.pane.view.job_rows[0][0]);
+    const custom_row = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, custom_row, "[##---] 2/5") != null);
     try testing.expect(std.mem.find(u8, custom_row, "poll CI") == null);
 
@@ -10596,7 +10706,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     tui.pane.feed.available = null;
     tui.resetConnection();
 
-    const job_text = try row_view.plain(arena, saved_job_rows[0][0]);
+    const job_text = try row_view.plain(arena, saved_job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, job_text, "bash") != null);
     try testing.expectEqualStrings("Ping extension", tui.screen.key_hints[0].label);
     const footer_text = try row_view.plain(arena, tui.screen.footer_rows[0][0]);
@@ -10661,10 +10771,13 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expectEqual(@as(u8, 1), tui.keymap.mode_depth);
     try testing.expect(tui.hasActiveMode("jobs"));
     try testing.expectEqual(@as(usize, 2), tui.pane.view.job_rows.len);
-    const first_left = try row_view.plain(arena, tui.pane.view.job_rows[0][0]);
-    const second_right = try row_view.plain(arena, tui.pane.view.job_rows[1][1]);
+    const first_left = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
+    const first_right = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[1]);
+    const second_right = try row_view.plain(arena, tui.pane.view.job_rows[1].segments[1]);
     try testing.expect(std.mem.find(u8, first_left, "#1") != null);
+    try testing.expect(std.mem.startsWith(u8, first_right, "enter Open \u{b7} x Stop \u{b7} "));
     try testing.expect(std.mem.find(u8, second_right, "exit 1") != null);
+    try testing.expect(std.mem.find(u8, second_right, "Stop") == null);
 
     // Pressing x on running job 1 sends stop_job.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }));
@@ -10692,10 +10805,70 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expect(!call.job_running);
     try testing.expectEqual(@as(?protocol.Job.Status, .stopped), call.job_status);
 
-    // Removing both jobs empties the list cleanly.
     try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/1") });
     try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/2") });
     try testing.expectEqual(@as(usize, 0), tui.jobs.items.len);
+}
+
+test "job row stop and open buttons work via mouse outside jobs mode" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    var screen: Fixture = undefined;
+    try screen.init(24, 80);
+    defer screen.deinit();
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try content.Block.init(testing.allocator, &.{.{ .text = "sleep 10" }}),
+    } });
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms - 500) });
+    try tui.draw(screen.win);
+
+    var job_y: ?u16 = null;
+    for (0..24) |idx| {
+        const y: u16 = @intCast(idx);
+        const line = try screen.row(y, arena);
+        if (std.mem.find(u8, line, "#1") != null) {
+            try testing.expect(std.mem.find(u8, line, "\u{2197}") != null);
+            try testing.expect(std.mem.find(u8, line, "\u{25a0}") != null);
+            job_y = y;
+            break;
+        }
+    }
+    const y0: i16 = @intCast(job_y orelse return error.TestUnexpectedResult);
+
+    _ = try tui.handle(.{ .mouse = .{ .col = 77, .row = y0, .button = .none, .mods = .{}, .type = .motion } });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+    try testing.expectEqual(@as(?View.JobHover, .{ .row = 0, .action = .stop }), tui.pane.view.job_hover);
+    try tui.draw(screen.win);
+    const hovered_line = try screen.row(@intCast(y0), arena);
+    try testing.expect(std.mem.find(u8, hovered_line, "\u{00b7}\u{00b7}\u{00b7}") != null);
+    try testing.expect(screen.win.readCell(2, @intCast(y0)).?.style.bold);
+
+    _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .none, .mods = .{}, .type = .motion } });
+    try testing.expectEqual(@as(?View.JobHover, null), tui.pane.view.job_hover);
+    try tui.draw(screen.win);
+    const unhovered_line = try screen.row(@intCast(y0), arena);
+    try testing.expect(std.mem.find(u8, unhovered_line, "\u{00b7}\u{00b7}\u{00b7}") == null);
+    try testing.expect(!screen.win.readCell(2, @intCast(y0)).?.style.bold);
+
+    _ = try tui.handle(.{ .mouse = .{ .col = 77, .row = y0, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 77, .row = y0, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqualStrings("s1/1", harness.sent.requests.last().?.method.stop_job.id);
+
+    _ = try tui.handle(.{ .mouse = .{ .col = 74, .row = y0, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 74, .row = y0, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expect(tui.hasActiveMode("transcript"));
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
 }
 
 test "Tui.init, submit, and runCoreAction clean up without double free on tripwire errors" {

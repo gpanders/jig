@@ -659,13 +659,21 @@ pub fn matchScope(self: *const Keymap, key: vaxis.Key, mode: ?[]const u8, dialog
 }
 
 pub fn keyForAction(self: *const Keymap, action_name: []const u8) ?[]const u8 {
+    return self.keyForActionInMode(null, action_name);
+}
+
+pub fn keyForActionInMode(self: *const Keymap, mode_name: ?[]const u8, action_name: []const u8) ?[]const u8 {
     var index = self.bindings.items.len;
     while (index > 0) {
         index -= 1;
         const binding = self.bindings.items[index];
-        if (binding.mode != null) continue;
+        if (!sameMode(binding.mode, mode_name)) continue;
         const name = binding.action orelse continue;
-        if (std.mem.eql(u8, name, action_name)) return binding.key_text;
+        if (!std.mem.eql(u8, name, action_name)) continue;
+        if (mode_name != null) {
+            if (std.mem.findScalar(u8, binding.key_text, '/')) |slash| return binding.key_text[slash + 1 ..];
+        }
+        return binding.key_text;
     }
     return null;
 }
@@ -830,6 +838,8 @@ test "apply validates modes, keys, and UI actions and reports problems" {
     try testing.expectEqualStrings("no_such_action", problems.items[3].unknown_action);
     try testing.expectEqualStrings("ctrl+s>q", km.keyForAction("tui.quit").?);
     try testing.expectEqual(@as(?[]const u8, null), km.keyForAction("tui.focus_next"));
+    try testing.expectEqual(@as(?[]const u8, null), km.keyForActionInMode("nav", "tui.quit"));
+    try testing.expectEqualStrings("j", km.keyForActionInMode("nav", "tui.focus_next").?);
 }
 
 test "mode stack pushes, reconciles, pops by name, and formats" {

@@ -286,18 +286,47 @@ pub const View = struct {
     queued: []const protocol.QueuedPrompt = &.{},
     queued_hint: []const u8 = "",
     retry_text: ?[]const u8 = null,
-    /// Running-jobs strip or `jobs` mode rows shown above the editor box.
-    job_rows: []const []const row_view.Segment = &.{},
-    /// True when `job_rows[0]` is a clickable summary header that toggles expansion.
-    job_rows_collapsible: bool = false,
-    /// Set by clicking `job_rows[0]` when `job_rows_collapsible` is true; consumed by the TUI.
-    job_rows_toggled: bool = false,
+    job_rows: []const JobRow = &.{},
+    job_click: ?JobClick = null,
+    job_hover: ?JobHover = null,
     /// A dialog or the next-key popup covers the pane.
     overlaid: bool = false,
     /// The row above the jobs rows, where the next-key popup ends.
     hints_bottom: u16 = 0,
     /// The segments of the top and the bottom border of the prompt.
     borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
+
+    pub const JobAction = enum { open, stop };
+
+    pub const JobRow = struct {
+        segments: []const row_view.Segment,
+        kind: Kind = .none,
+
+        pub const Kind = union(enum) {
+            none,
+            toggle,
+            job: struct {
+                id: []const u8,
+                openable: bool = false,
+                stoppable: bool = false,
+            },
+        };
+    };
+
+    pub const JobClick = union(enum) {
+        toggle,
+        open: []const u8,
+        stop: []const u8,
+    };
+
+    pub const JobHover = struct {
+        row: u16,
+        action: JobAction,
+
+        pub fn eql(self: JobHover, other: JobHover) bool {
+            return self.row == other.row and self.action == other.action;
+        }
+    };
 
     pub const PillRect = struct {
         row: u16,
@@ -659,6 +688,7 @@ pub const View = struct {
                 .surface = drawn,
             });
         }
+        const content_w: u16 = if (size.width > 4) size.width - 2 else size.width;
         for (self.queued[self.queued.len - queued_rows ..], queued_top.., 0..) |prompt, row, idx| {
             const sender = if (prompt.from.len == 0)
                 ""
@@ -677,7 +707,7 @@ pub const View = struct {
                 const row_segments = try ctx.arena.dupe(row_view.Segment, &.{ left, right });
                 try children.append(ctx.arena, .{
                     .origin = .{ .row = @intCast(row), .col = 0 },
-                    .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, row_segments, .{}),
+                    .surface = try row_view.row(ctx, self.widget(), &self.theme, content_w, row_segments, .{}),
                 });
             } else {
                 const segments = try ctx.arena.dupe(vaxis.Segment, &.{
@@ -693,26 +723,55 @@ pub const View = struct {
                 );
                 try children.append(ctx.arena, .{
                     .origin = .{ .row = @intCast(row), .col = 0 },
-                    .surface = try marked.draw(rowContext(ctx, size.width, 1)),
+                    .surface = try marked.draw(rowContext(ctx, content_w, 1)),
                 });
             }
         }
-        for (self.job_rows[0..jobs_rows], jobs_top.., 0..) |segments, row, idx| {
-            const owner = if (idx == 0 and self.job_rows_collapsible)
+        for (self.job_rows[0..jobs_rows], jobs_top.., 0..) |job_row, row, idx| {
+            const owner = if (job_row.kind == .toggle)
                 self.jobsToggleWidget()
             else
                 self.widget();
+            const open_btn = job_row.kind == .job and job_row.kind.job.openable;
+            const stop_btn = job_row.kind == .job and job_row.kind.job.stoppable;
+            const btn_count: u16 = @as(u16, @intFromBool(open_btn)) + @as(u16, @intFromBool(stop_btn));
+            const actions_w: u16 = if (btn_count > 0 and content_w > btn_count * 3 + 8)
+                btn_count * 3
+            else
+                0;
+            const row_w = content_w - actions_w;
+            var row_surface = try row_view.row(
+                ctx,
+                owner,
+                &self.theme,
+                row_w,
+                job_row.segments,
+                .{ .now_ms = self.builder.now_ms },
+            );
+            const row_hovered = if (self.job_hover) |hover| hover.row == idx else false;
+            if (row_hovered) try self.highlightJobRow(ctx.arena, owner, &row_surface);
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(row), .col = 0 },
-                .surface = try row_view.row(
-                    ctx,
-                    owner,
-                    &self.theme,
-                    size.width,
-                    segments,
-                    .{ .now_ms = self.builder.now_ms },
-                ),
+                .surface = row_surface,
             });
+            if (actions_w > 0) {
+                var col = row_w;
+                if (open_btn) {
+                    col += 1;
+                    try children.append(ctx.arena, .{
+                        .origin = .{ .row = @intCast(row), .col = @intCast(col) },
+                        .surface = try self.drawJobButton(ctx, @intCast(idx), .open),
+                    });
+                    col += 2;
+                }
+                if (stop_btn) {
+                    col += 1;
+                    try children.append(ctx.arena, .{
+                        .origin = .{ .row = @intCast(row), .col = @intCast(col) },
+                        .surface = try self.drawJobButton(ctx, @intCast(idx), .stop),
+                    });
+                }
+            }
         }
         try children.append(ctx.arena, .{
             .origin = .{ .row = top_row, .col = 0 },
@@ -752,9 +811,113 @@ pub const View = struct {
         if (mouse.button != .left) return ctx.consumeEvent();
         if (mouse.type == .press) return ctx.consumeEvent();
         if (mouse.type == .release) {
-            self.job_rows_toggled = true;
+            self.job_click = .toggle;
             ctx.consumeAndRedraw();
         }
+    }
+
+    const JobButton = struct {
+        view: *View,
+        row: u16,
+        action: JobAction,
+
+        fn widget(self: *JobButton) vxfw.Widget {
+            return .{
+                .userdata = self,
+                .eventHandler = handleEvent,
+                .drawFn = drawNothingButton,
+            };
+        }
+
+        fn drawNothingButton(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *JobButton = @ptrCast(@alignCast(ptr));
+            return vxfw.Surface.empty(self.widget());
+        }
+
+        fn handleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+            const self: *JobButton = @ptrCast(@alignCast(ptr));
+            if (event != .mouse) return;
+            const mouse = event.mouse;
+            try transcript_view.setShape(ctx, .pointer);
+            const hover: JobHover = .{ .row = self.row, .action = self.action };
+            const changed = if (self.view.job_hover) |prev| !prev.eql(hover) else true;
+            if (changed) {
+                self.view.job_hover = hover;
+                ctx.redraw = true;
+            }
+            if (mouse.button != .left) return ctx.consumeEvent();
+            if (mouse.type == .press) return ctx.consumeEvent();
+            if (mouse.type == .release) {
+                if (self.row < self.view.job_rows.len) switch (self.view.job_rows[self.row].kind) {
+                    .job => |job| {
+                        self.view.job_click = switch (self.action) {
+                            .open => .{ .open = job.id },
+                            .stop => .{ .stop = job.id },
+                        };
+                    },
+                    else => {},
+                };
+                ctx.consumeAndRedraw();
+            }
+        }
+    };
+
+    fn highlightJobRow(
+        self: *const View,
+        arena: std.mem.Allocator,
+        owner: vxfw.Widget,
+        surface: *vxfw.Surface,
+    ) std.mem.Allocator.Error!void {
+        for (surface.children) |child| {
+            for (child.surface.buffer) |*cell| {
+                cell.style.bold = true;
+                cell.style.dim = false;
+            }
+        }
+        if (surface.children.len < 2) return;
+        const left = surface.children[0];
+        const right = surface.children[surface.children.len - 1];
+        const left_end: usize = @intCast(@max(left.origin.col, 0) + left.surface.size.width);
+        const right_start: usize = @intCast(@max(right.origin.col, 0));
+        if (right_start <= left_end + 2) return;
+        const gap_start = left_end + 1;
+        const gap_end = right_start - 1;
+        const bg = try vxfw.Surface.init(arena, owner, surface.size);
+        @memset(bg.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{} });
+        for (bg.buffer[gap_start..gap_end]) |*cell| {
+            cell.* = .{ .char = .{ .grapheme = "\u{00b7}", .width = 1 }, .style = self.theme.decoration };
+        }
+        surface.buffer = bg.buffer;
+    }
+
+    fn drawJobButton(
+        self: *View,
+        ctx: vxfw.DrawContext,
+        row_index: u16,
+        action: JobAction,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const btn = try ctx.arena.create(JobButton);
+        btn.* = .{ .view = self, .row = row_index, .action = action };
+        const hovered = if (self.job_hover) |hover|
+            hover.row == row_index and hover.action == action
+        else
+            false;
+        const style = if (hovered) switch (action) {
+            .open => self.theme.focus,
+            .stop => blk: {
+                var err_style = self.theme.role(.err);
+                err_style.bold = true;
+                break :blk err_style;
+            },
+        } else self.theme.role(.hint);
+        const glyph: []const u8 = switch (action) {
+            .open => "\u{2197}",
+            .stop => "\u{25a0}",
+        };
+        var surface = try vxfw.Surface.init(ctx.arena, btn.widget(), .{ .width = 2, .height = 1 });
+        surface.buffer[0] = .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{} };
+        surface.buffer[1] = .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = style };
+        return surface;
     }
 
     fn pillWidget(self: *View) vxfw.Widget {
@@ -2610,7 +2773,8 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     try draw_state.init(14, 40);
     defer draw_state.deinit();
     draw_state.assistant("hello");
-    draw_state.view.job_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
+    const raw_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
+    draw_state.view.job_rows = try arena.dupe(View.JobRow, &.{.{ .segments = raw_rows[0] }});
     draw_state.view.queued = &.{.{ .text = "queued follow up" }};
 
     try draw_state.redraw();

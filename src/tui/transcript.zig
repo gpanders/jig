@@ -982,6 +982,19 @@ pub const Transcript = struct {
         return target;
     }
 
+    pub fn hasCall(self: *const Transcript, call_id: []const u8) bool {
+        if (call_id.len == 0) return false;
+        var index = self.items.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.items.items[index]) {
+                .tool => |tool| if (std.mem.eql(u8, tool.id, call_id)) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn findToolResult(self: *Transcript, call_id: []const u8) ?*ToolResult {
         var index = self.items.items.len;
         while (index > 0) {
