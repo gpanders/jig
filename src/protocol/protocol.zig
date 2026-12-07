@@ -84,6 +84,7 @@ pub const UsageReport = struct {
     request: Usage,
     /// By model, also those of the agents below it.
     session: Used,
+    /// The cost of `session` at the current prices.
     cost: meter.Spent = .{},
     /// In USD, by model. A model without a price is not in it.
     costs: std.json.ArrayHashMap(f64) = .{},
@@ -156,6 +157,7 @@ pub const Status = struct {
     }
 };
 
+/// How much the model reasons before it answers.
 pub const Level = enum { off, low, medium, high, max };
 
 pub const default_level: Level = .medium;
@@ -215,6 +217,7 @@ pub const Session = struct {
         /// The levels that it supports, in order. Empty for a model
         /// without reasoning.
         levels: []const Level = &.{},
+        /// Its prices. Null when they are unknown.
         cost: ?meter.Cost = null,
     };
 
@@ -236,10 +239,16 @@ pub const Agent = struct {
     name: []const u8,
     /// Its title, for the user.
     title: []const u8,
+    /// Its working directory.
     cwd: []const u8,
+    /// Its status, with no retry.
     status: Status = .{},
+    /// Its model as `provider/name`. Empty when no model can be used.
     model: []const u8 = "",
+    /// Its reasoning level. Null when its model does not reason.
     level: ?Level = null,
+    /// The tool calls of its current run, or of its last run when it is idle.
+    /// A call that another call makes is not counted.
     calls: u32 = 0,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
@@ -247,6 +256,7 @@ pub const Agent = struct {
     }
 };
 
+/// A background job managed by the core (a backgrounded tool call or child agent).
 pub const Job = struct {
     /// `<session id>/<number>`, where the number is the job's number. Job
     /// numbers and agent numbers are independent.

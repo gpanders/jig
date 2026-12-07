@@ -1,9 +1,14 @@
 const std = @import("std");
 
+/// The tokens one reply was billed for, or the sum over several replies.
 pub const Usage = struct {
+    /// Prompt tokens that were not read from a cache.
     input: u64 = 0,
+    /// Includes reasoning tokens.
     output: u64 = 0,
+    /// Prompt tokens read from a cache.
     cache_read: u64 = 0,
+    /// Prompt tokens written to a cache.
     cache_write: u64 = 0,
 
     pub fn total(self: Usage) u64 {
@@ -18,6 +23,7 @@ pub const Usage = struct {
     }
 };
 
+/// Prices in USD per million tokens.
 pub const Cost = struct {
     input: f64 = 0,
     output: f64 = 0,
@@ -25,6 +31,7 @@ pub const Cost = struct {
     cache_write: f64 = 0,
 };
 
+/// Cumulative session token usage keyed by `provider/name`.
 pub const Used = std.json.ArrayHashMap(Usage);
 
 pub fn addUsed(gpa: std.mem.Allocator, used: *Used, name: []const u8, usage: Usage) error{OutOfMemory}!void {
@@ -53,8 +60,10 @@ pub fn totalOf(used: Used) Usage {
     return total;
 }
 
+/// What the use of some models costs.
 pub const Spent = struct {
     usd: f64 = 0,
+    /// The models without a price, whose use `usd` leaves out.
     unpriced: u32 = 0,
 };
 
