@@ -592,11 +592,16 @@ pub const App = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const target = req.head.target;
+        // req.head.target aliases handleConnection's read_buf, which readBody overwrites.
+        const target = arena.dupe(u8, req.head.target) catch {
+            respondText(req, .internal_server_error, "oom\n");
+            return false;
+        };
         const qmark = std.mem.findScalar(u8, target, '?');
         const path = if (qmark) |idx| target[0..idx] else target;
         const query_raw = if (qmark) |idx| target[idx + 1 ..] else "";
         const method = req.head.method;
+        const keep_alive = req.head.keep_alive;
 
         const is_static = method == .GET and !api_get_paths.has(path);
 
@@ -611,15 +616,15 @@ pub const App = struct {
                 return false;
             }
             self.handleGet(arena, req, path, query_raw);
-            return req.head.keep_alive;
+            return keep_alive;
         }
         if (method == .POST) {
             self.handlePost(arena, req, path, query_raw);
-            return req.head.keep_alive and !self.stop_requested.load(.acquire);
+            return keep_alive and !self.stop_requested.load(.acquire);
         }
         if (method == .DELETE) {
             self.handleDelete(arena, req, path, query_raw);
-            return req.head.keep_alive;
+            return keep_alive;
         }
         respondText(req, .method_not_allowed, "method not allowed\n");
         return false;
@@ -729,8 +734,10 @@ pub const App = struct {
         const compact = compactJson(arena, body) catch {
             return respondText(req, .bad_request, "invalid JSON\n");
         };
-        if (!self.bridge.send(client_id, compact)) {
-            return respondText(req, .conflict, "unknown client\n");
+        switch (self.bridge.send(client_id, compact)) {
+            .ok => {},
+            .unknown_client => return respondText(req, .conflict, "unknown client\n"),
+            .write_failed => return respondText(req, .bad_gateway, "core write failed\n"),
         }
         respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
@@ -912,21 +919,21 @@ pub const App = struct {
             .{ .id = @as(u32, 1), .method = "attach", .params = params },
             .{},
         ) catch return error.Unavailable;
-        if (!self.bridge.send(client_token, attach_json)) return error.Unavailable;
+        if (self.bridge.send(client_token, attach_json) != .ok) return error.Unavailable;
 
         const sub_json = std.json.Stringify.valueAlloc(
             arena,
             .{ .id = @as(u32, 2), .method = "subscribe", .params = sid },
             .{},
         ) catch return error.Unavailable;
-        if (!self.bridge.send(client_token, sub_json)) return error.Unavailable;
+        if (self.bridge.send(client_token, sub_json) != .ok) return error.Unavailable;
 
         const rep_json = std.json.Stringify.valueAlloc(
             arena,
             .{ .id = @as(u32, 3), .method = "replay", .params = .{ .agent = sid, .limit = limit } },
             .{ .emit_null_optional_fields = false },
         ) catch return error.Unavailable;
-        if (!self.bridge.send(client_token, rep_json)) return error.Unavailable;
+        if (self.bridge.send(client_token, rep_json) != .ok) return error.Unavailable;
     }
 
     fn connectEventsClient(
@@ -1574,6 +1581,20 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     const status_data = try readSseEventData(arena, &sse_reader.interface, "message");
     try testing.expect(std.mem.find(u8, status_data, "\"id\":7") != null);
     try testing.expect(std.mem.find(u8, status_data, sid) != null);
+
+    // Body larger than handleConnection's 8 KiB read_buf must not clobber query_raw.
+    const padding = try arena.alloc(u8, 16 * 1024);
+    @memset(padding, 'x');
+    const large_rpc = try arena.print(
+        "{{\"id\":8,\"method\":\"submit\",\"params\":{{\"agent\":\"{s}\",\"text\":\"{s}\"}}}}",
+        .{ sid, padding },
+    );
+    const large_res = try rawHttp(arena, io, port, "POST", rpc_url, host, large_rpc);
+    try testing.expectEqual(@as(u16, 204), large_res.status);
+    while (true) {
+        const msg = try readSseEventData(arena, &sse_reader.interface, "message");
+        if (std.mem.find(u8, msg, "\"id\":8") != null) break;
+    }
 
     const orig_pid = proc.id.?;
     const rel = try rawHttp(arena, io, port, "POST", try arena.print("/reload?token={s}", .{token}), host, "");

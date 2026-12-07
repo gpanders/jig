@@ -323,15 +323,21 @@ pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
     return client;
 }
 
-pub fn send(self: *Bridge, client_token: []const u8, json_line: []const u8) bool {
+pub const SendResult = enum {
+    ok,
+    unknown_client,
+    write_failed,
+};
+
+pub fn send(self: *Bridge, client_token: []const u8, json_line: []const u8) SendResult {
     self.lock.lockUncancelable(self.io);
     const client = self.clients.get(client_token);
     if (client) |c| c.retain();
     self.lock.unlock(self.io);
 
-    const found = client orelse return false;
+    const found = client orelse return .unknown_client;
     defer found.release();
-    return found.writeLine(json_line);
+    return if (found.writeLine(json_line)) .ok else .write_failed;
 }
 
 pub fn disconnect(self: *Bridge, client: *Client) void {
