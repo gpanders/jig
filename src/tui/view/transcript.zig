@@ -28,6 +28,14 @@ const helpers = @import("../../testing.zig");
 const wire = @import("../../wire.zig");
 const ui_content = @import("../../ui/content.zig");
 
+/// Asks for the mouse `shape` without asking for a frame. The TUI draws a
+/// frame only when the shape changes, so motion over one widget draws none.
+pub fn setShape(ctx: *vxfw.EventContext, shape: vaxis.Mouse.Shape) std.mem.Allocator.Error!void {
+    const redraw = ctx.redraw;
+    try ctx.addCmd(.{ .set_mouse_shape = shape });
+    ctx.redraw = redraw;
+}
+
 /// One focusable row in the transcript: either an item or the coalesced group
 /// summary row above a group's first call.
 pub const Focus = struct {
@@ -432,21 +440,20 @@ const Item = struct {
             .mouse => |mouse| {
                 if (self.place.group != null) {
                     if (mouse.row != @intFromBool(self.separator)) return;
-                    try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+                    try setShape(ctx, .pointer);
                     if (mouse.type != .release or mouse.button != .left) return;
                     self.transcript.toggleGroup(self.index);
                     return ctx.consumeAndRedraw();
                 }
                 if (self.sentByRow(mouse.row)) {
-                    try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+                    try setShape(ctx, .pointer);
                     if (mouse.type != .release or mouse.button != .left) return;
                     self.transcript.opened = self.index;
                     return ctx.consumeAndRedraw();
                 }
                 const toggles = self.opens();
                 const on_button = toggles and mouse.row == @intFromBool(self.separator);
-                // Not setMouseShape, which asks for a frame on each motion.
-                try ctx.addCmd(.{ .set_mouse_shape = if (on_button) .pointer else .text });
+                try setShape(ctx, if (on_button) .pointer else .text);
                 // The transcript keeps the release of a drag from the item, so
                 // a release here ends a click.
                 if (!on_button or mouse.type != .release or mouse.button != .left) {

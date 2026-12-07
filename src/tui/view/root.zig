@@ -37,7 +37,7 @@ const Prompt = struct {
     }
 
     fn typeErasedEventHandler(_: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        if (event == .mouse) try ctx.addCmd(.{ .set_mouse_shape = .text });
+        if (event == .mouse) try transcript_view.setShape(ctx, .text);
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -735,8 +735,7 @@ pub const View = struct {
         const self: *View = @ptrCast(@alignCast(ptr));
         if (event != .mouse) return;
         const mouse = event.mouse;
-        // Not setMouseShape, which asks for a frame on each motion.
-        try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+        try transcript_view.setShape(ctx, .pointer);
         if (mouse.button != .left) return ctx.consumeEvent();
         if (mouse.type == .press) return ctx.consumeEvent();
         if (mouse.type == .release) {
@@ -762,8 +761,7 @@ pub const View = struct {
         const self: *View = @ptrCast(@alignCast(ptr));
         if (event != .mouse) return;
         const mouse = event.mouse;
-        // Not setMouseShape, which asks for a frame on each motion.
-        try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+        try transcript_view.setShape(ctx, .pointer);
         if (mouse.button != .left) return ctx.consumeEvent();
         if (mouse.type == .press) return ctx.consumeEvent();
         if (mouse.type == .release) {
