@@ -3484,6 +3484,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
 test {
     _ = @import("Latch.zig");
     _ = @import("pending.zig");
+    _ = @import("peer.zig");
     _ = @import("log.zig");
     _ = @import("library.zig");
     _ = @import("tui/spinner.zig");

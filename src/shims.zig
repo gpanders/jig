@@ -12,6 +12,7 @@ const sandbox = @import("sandbox.zig");
 const denials = @import("denials.zig");
 const wire = @import("wire.zig");
 const Latch = @import("Latch.zig");
+const peer = @import("peer.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -277,6 +278,10 @@ pub const Socket = struct {
                 error.Canceled => return,
                 else => continue,
             };
+            if (!peer.sameUser(stream.socket.handle)) {
+                stream.close(self.io);
+                continue;
+            }
             self.answering.concurrent(self.io, answer, .{ self, stream }) catch {
                 stream.close(self.io);
             };
@@ -1550,12 +1555,13 @@ test "stop ends the checks that wait" {
         }
     };
     var waiter: Waiter = .{};
-    const address = try net.IpAddress.parseIp4("127.0.0.1", 0);
-    const server = try address.listen(io, .{});
-    const set = try Socket.serve(testing.allocator, io, server, .{ .ctx = &waiter, .decide = Waiter.decide }, null);
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const decider: Decider = .{ .ctx = &waiter, .decide = Waiter.decide };
+    const set = try Socket.listen(testing.allocator, io, tmp.path(), decider, null);
     defer set.destroy();
 
-    const stream = try server.socket.address.connect(io, .{ .mode = .stream });
+    const stream = try (try unixAddress(try Io.Dir.path.join(arena, &.{ tmp.path(), socket_name }))).connect(io);
     defer stream.close(io);
     var buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &buffer);
