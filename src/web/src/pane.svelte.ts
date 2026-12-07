@@ -1,14 +1,15 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
+import type { Image } from "./protocol.ts";
 
 export interface Attachment {
   id: number;
   name: string;
   previewUrl: string;
-  path: string;
+  image: Image | null;
   error: string;
-  uploading: boolean;
+  encoding: boolean;
   done: Promise<void>;
 }
 
@@ -55,22 +56,22 @@ export class Pane {
     for (const item of this.attachments) URL.revokeObjectURL(item.previewUrl);
   }
 
-  /** Adds an image, which `upload` sends while the user writes. */
-  attach(file: File, upload: (file: File) => Promise<string>) {
+  /** Adds an image, which `encode` prepares while the user writes. */
+  attach(file: File, encode: (file: File) => Promise<Image>) {
     this.attachments.push({
       id: nextAttachment++,
       name: file.name || "image.png",
       previewUrl: URL.createObjectURL(file),
-      path: "",
+      image: null,
       error: "",
-      uploading: true,
+      encoding: true,
       done: Promise.resolve(),
     });
     const shown = this.attachments[this.attachments.length - 1];
-    shown.done = upload(file).then(
-      (path) => void (shown.path = path),
-      (error: Error) => void (shown.error = error.message || "upload failed"),
-    ).finally(() => (shown.uploading = false));
+    shown.done = encode(file).then(
+      (image) => void (shown.image = image),
+      (error: Error) => void (shown.error = error.message || "image failed"),
+    ).finally(() => (shown.encoding = false));
   }
 
   removeAttachment(id: number) {
@@ -91,18 +92,17 @@ export class Pane {
       if (this.agent !== agent || this.connection !== connection) return;
       const failed = this.attachments.find((item) => item.error);
       if (failed) {
-        this.feed.transcript.note("err", `image upload failed: ${failed.error}`);
+        this.feed.transcript.note("err", `image failed: ${failed.error}`);
         return;
       }
       const request = connection.request;
       const text = this.prompt;
-      const paths = this.attachments.map((item) => item.path).filter(Boolean);
-      if (!text.trim() && paths.length === 0) {
+      const images = this.attachments.flatMap((item) => (item.image ? [item.image] : []));
+      if (!text.trim() && images.length === 0) {
         if (interrupt && this.feed.queued.length > 0) request("run_action", { agent, name: "send_now" });
         return;
       }
-      const combined = paths.length === 0 ? text : text.trim() ? `${paths.join("\n")}\n\n${text}` : paths.join("\n");
-      request("submit", interrupt ? { agent, text: combined, interrupt } : { agent, text: combined });
+      request("submit", { agent, text, ...(images.length > 0 && { images }), ...(interrupt && { interrupt }) });
       this.prompt = "";
       for (const item of this.attachments) URL.revokeObjectURL(item.previewUrl);
       this.attachments = [];

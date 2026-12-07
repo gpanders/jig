@@ -38,7 +38,7 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
-- Paste, drag-and-drop, or attach images from the composer. Each image goes to `/upload`. Its path goes before the prompt so that the agent can read it.
+- Paste, drag-and-drop, or attach images from the composer. The images go to the model with the prompt and show in the transcript.
 - Each browser tab is a separate UI client, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each browser tab reconnects and attaches to the new core.
 - Reload from Settings or the command palette restarts the active core and reloads `jig web`, then refreshes the page.

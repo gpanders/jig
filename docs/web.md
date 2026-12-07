@@ -47,7 +47,6 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `GET /search` | Searches saved session transcripts by text. |
 | `GET /status` | Gets the state of each live core. |
 | `GET /dirs` | Lists local subdirectories matching a path prefix. |
-| `POST /upload` | Saves an image for a prompt. |
 | `POST /reload` | Restarts `jig web` in place with the same port and token. |
 
 ### Events
@@ -86,6 +85,3 @@ The client must attach before the core sends it messages. To skip a round trip, 
 
 `GET /search?token=TOKEN&q=QUERY` searches saved session transcripts for all whitespace-separated case-insensitive terms in `QUERY` (across user prompts, assistant replies, titles, events, and tool results). It returns up to 50 matches sorted newest first as `[{"id":"ID","snippet":"..."}]`.
 
-### Uploads
-
-`POST /upload?token=TOKEN` saves the body, an image of up to 5 MB, to a private temporary directory. The response is `{"path":"PATH","bytes":N}`. Put `PATH` in a prompt so that the agent can read the image.

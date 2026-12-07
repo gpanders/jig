@@ -1,4 +1,4 @@
-import { token } from "../state.svelte.ts";
+import type { Image } from "../protocol.ts";
 
 const DIRECT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -52,16 +52,16 @@ async function prepare(file: File): Promise<Blob> {
   }
 }
 
-/** Uploads an image, and returns the path where the core can read it. */
-export async function upload(file: File): Promise<string> {
+/** The image in `file`, in base64, ready for a prompt. */
+export async function encode(file: File): Promise<Image> {
   const payload = await prepare(file);
-  const response = await fetch(`/upload?token=${encodeURIComponent(token)}`, {
-    method: "POST",
-    headers: { "Content-Type": payload.type || file.type || "application/octet-stream" },
-    body: payload,
-  });
-  if (!response.ok) throw new Error((await response.text()).trim() || `upload failed (${response.status})`);
-  const path: string = (await response.json()).path || "";
-  if (!path) throw new Error("upload returned no path");
-  return path;
+  const mediaType = (payload.type || file.type).toLowerCase();
+  if (!DIRECT_IMAGE_TYPES.has(mediaType)) throw new Error("unsupported image type");
+  if (payload.size > MAX_IMAGE_BYTES) throw new Error("image exceeds 5 MB");
+  const bytes = new Uint8Array(await payload.arrayBuffer());
+  let binary = "";
+  for (let start = 0; start < bytes.length; start += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
+  }
+  return { media_type: mediaType, data: btoa(binary) };
 }

@@ -1,5 +1,5 @@
 import { tick, untrack } from "svelte";
-import type { Available, Block, Compaction, Job, Notifications, Part } from "../protocol.ts";
+import type { Available, Block, Compaction, Image, Job, Notifications, Part } from "../protocol.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
@@ -9,7 +9,7 @@ type Call = Notifications["tool_call"];
 export class User {
   readonly kind = "user";
   /** `from` is the id of the agent that sent the prompt, or empty for the user. */
-  constructor(readonly text: string, readonly time: number, readonly from = "") {}
+  constructor(readonly text: string, readonly time: number, readonly from = "", readonly images: Image[] = []) {}
 }
 
 export class Divider {
@@ -137,7 +137,11 @@ class Builder {
         this.replyTime = message.params.time;
         this.seen(this.replyTime);
         break;
-      case "user_message": this.user(message.params.text, message.params.time, message.params.from); break;
+      case "user_message": {
+        const { text, time, from, images } = message.params;
+        this.user(text, time, from, images);
+        break;
+      }
       case "text_delta": this.delta("assistant", message.params); break;
       case "thinking_delta": this.delta("thinking", message.params); break;
       case "stream_discard":
@@ -178,7 +182,7 @@ class Builder {
     this.items.push(item);
   }
 
-  user(text: string, time: number, from = "") {
+  user(text: string, time: number, from = "", images: Image[] = []) {
     this.open = null;
     this.release();
     this.run = null;
@@ -188,7 +192,7 @@ class Builder {
       this.items.push(new Divider(clock(time, newDay)));
     }
     this.seen(time);
-    this.items.push(new User(text, time, from));
+    this.items.push(new User(text, time, from, images));
   }
 
   delta(kind: Text["kind"], text: string) {
@@ -400,8 +404,8 @@ export class Transcript {
     this.#main.release();
   }
 
-  prompt(text: string, time: number, from = "") {
-    this.#main.user(text, time, from);
+  prompt(text: string, time: number, from = "", images: Image[] = []) {
+    this.#main.user(text, time, from, images);
   }
 
   /** Opens the call `id` and scrolls it into view within `root`. */

@@ -22,6 +22,9 @@
         >From agent {agentNumber(item.from)}</button
       >
     {/if}{item.text}
+    {#each item.images as image, index (index)}
+      <img class="prompt-image" src={`data:${image.media_type};base64,${image.data}`} alt="" />
+    {/each}
   </div>
 {:else if item.kind === "assistant"}
   <Reply {item} />
@@ -66,6 +69,13 @@
     border-radius: 14px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .prompt-image {
+    max-width: 100%;
+    max-height: 40vh;
+    display: block;
+    margin-top: 8px;
+    border-radius: 6px;
   }
   .from {
     display: block;

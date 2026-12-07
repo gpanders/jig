@@ -4,7 +4,7 @@
   import { levels } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import Picker from "./Picker.svelte";
-  import { imageFiles, upload } from "./upload.ts";
+  import { encode, imageFiles } from "./image.ts";
 
   const pane = usePane();
   const feed = $derived(pane.feed);
@@ -47,7 +47,7 @@
   });
 
   function attach(given: File[]) {
-    for (const file of given) pane.attach(file, upload);
+    for (const file of given) pane.attach(file, encode);
   }
 
   function keydown(event: KeyboardEvent) {
@@ -115,9 +115,9 @@
 {#if pane.attachments.length > 0}
   <div class="attachments">
     {#each pane.attachments as item (item.id)}
-      <div class="attachment" class:uploading={item.uploading} class:failed={item.error}>
+      <div class="attachment" class:encoding={item.encoding} class:failed={item.error}>
         {#if item.previewUrl}<img src={item.previewUrl} alt={item.name} />{/if}
-        <span class="label">{item.error || (item.uploading ? `Uploading ${item.name}…` : item.name)}</span>
+        <span class="label">{item.error || (item.encoding ? `Reading ${item.name}…` : item.name)}</span>
         <button class="remove" type="button" title="Remove image" aria-label={`Remove ${item.name}`} onclick={() => pane.removeAttachment(item.id)}>×</button>
       </div>
     {/each}
@@ -212,7 +212,7 @@
     border: 1px solid var(--line); background: var(--soft); border-radius: 8px;
     padding: 4px 26px 4px 4px; max-width: 220px; font-size: var(--smaller);
   }
-  .attachment.uploading { opacity: .65; }
+  .attachment.encoding { opacity: .65; }
   .attachment.failed { border-color: var(--error); color: var(--error); }
   .attachment img { width: 40px; height: 40px; object-fit: cover; border-radius: 5px; display: block; flex-shrink: 0; }
   .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }

@@ -124,6 +124,23 @@ test("a submit from a pane names its agent", async () => {
   assert.equal(child.prompt, "");
 });
 
+test("a prompt sends its images and shows them in the transcript", async () => {
+  const { connection, sent, open, attach } = setup();
+  const pane = open("s");
+  attach();
+  const image = { media_type: "image/png", data: "aGk=" };
+  pane.attach(new File(["x"], "shot.png", { type: "image/png" }), async () => image);
+  pane.prompt = "see";
+  await pane.submit(false);
+  assert.deepEqual(sent.at(-1), { method: "submit", params: { agent: "s", text: "see", images: [image] } });
+  assert.deepEqual(pane.attachments, []);
+
+  connection.handle({ method: "prompt_start", params: { text: "see", from: "", images: [image], time: 1 }, agent: "s" });
+  const shown = pane.feed.transcript.items.at(-1);
+  assert.equal(shown?.kind, "user");
+  assert.deepEqual(shown?.kind === "user" && shown.images, [image]);
+});
+
 test("panes on one agent share one subscription", () => {
   const { sent, open, attach } = setup();
   open("s");

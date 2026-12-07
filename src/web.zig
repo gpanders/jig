@@ -5,7 +5,6 @@ const std = @import("std");
 
 const Bridge = @import("web/Bridge.zig");
 const Cores = @import("web/Cores.zig");
-const upload = @import("web/upload.zig");
 const web_ui = @import("web_ui");
 const session_dirs = @import("session_dirs.zig");
 const shims = @import("shims.zig");
@@ -15,7 +14,9 @@ const Io = std.Io;
 const http = std.http;
 
 const heartbeat_ms: u64 = 15_000;
-const max_rpc_body_bytes: usize = 4 * 1024 * 1024;
+const max_rpc_body_bytes: usize = 16 << 20;
+const private_dir: Io.File.Permissions = .fromMode(0o700);
+const private_file: Io.File.Permissions = .fromMode(0o600);
 const max_sse_batch_events: usize = 256;
 const max_sse_batch_bytes: usize = 256 * 1024;
 
@@ -373,11 +374,11 @@ pub fn loadToken(
         }
         const generated = try randomToken(arena, io);
         if (Io.Dir.path.dirname(path)) |parent| {
-            _ = try Io.Dir.cwd().createDirPathStatus(io, parent, upload.private_dir);
+            _ = try Io.Dir.cwd().createDirPathStatus(io, parent, private_dir);
         }
         const file = Io.Dir.cwd().createFile(io, path, .{
             .exclusive = true,
-            .permissions = upload.private_file,
+            .permissions = private_file,
         }) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096));
@@ -708,10 +709,6 @@ pub const App = struct {
             self.requestReload();
             return;
         }
-        if (std.mem.eql(u8, path, "/upload")) {
-            self.handleUpload(arena, req);
-            return;
-        }
         if (!std.mem.eql(u8, path, "/rpc") and !std.mem.eql(u8, path, "/open")) {
             return respondText(req, .not_found, "not found\n");
         }
@@ -802,31 +799,6 @@ pub const App = struct {
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         try jw.write(matches);
         return out.written();
-    }
-
-    fn handleUpload(self: *App, arena: Allocator, req: *http.Server.Request) void {
-        if (req.head.content_length) |len| {
-            if (len == 0) return respondText(req, .bad_request, "empty upload\n");
-            if (len > upload.max_upload_bytes) return respondText(req, .payload_too_large, "upload too large\n");
-        }
-        const data = readBody(arena, req, upload.max_upload_bytes) catch |err| switch (err) {
-            error.TooLarge => return respondText(req, .payload_too_large, "upload too large\n"),
-            else => return respondText(req, .bad_request, "invalid upload\n"),
-        };
-        const saved = upload.save(arena, self.io, self.env, data) catch |err| switch (err) {
-            error.Empty => return respondText(req, .bad_request, "empty upload\n"),
-            error.TooLarge => return respondText(req, .payload_too_large, "image exceeds 5 MB limit\n"),
-            error.UnsupportedType => return respondText(req, .unsupported_media_type, "unsupported image type\n"),
-            error.IoFailed, error.OutOfMemory => {
-                return respondText(req, .internal_server_error, "failed to save image\n");
-            },
-        };
-        var out: Io.Writer.Allocating = .init(arena);
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        jw.write(.{ .path = saved.path, .bytes = saved.bytes }) catch {
-            return respondText(req, .internal_server_error, "encode failed\n");
-        };
-        respondJson(req, .ok, out.written());
     }
 
     fn handleEvents(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
@@ -1361,7 +1333,6 @@ fn reportParseError(io: Io, err: ParseError, bad_arg: []const u8) void {
 }
 
 comptime {
-    _ = upload;
     _ = Cores;
     _ = Bridge;
 }
@@ -1465,7 +1436,7 @@ test "web: embedded assets include every file of the UI build" {
     try testing.expect(embedded_assets.get("/vendor/../web.zig") == null);
 }
 
-test "web: built jig web serves default mode, auth checks, uploads, SSE, and in-place reload" {
+test "web: built jig web serves default mode, auth checks, SSE, and in-place reload" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1534,17 +1505,6 @@ test "web: built jig web serves default mode, auth checks, uploads, SSE, and in-
     const open_empty = try rawHttp(arena, io, port, "POST", open_url, host, "{}");
     try testing.expectEqual(@as(u16, 200), open_empty.status);
     try testing.expect(std.mem.find(u8, open_empty.body, "\"session\":null") != null);
-
-    const upload_url = try arena.print("/upload?token={s}", .{token});
-    const bad_up = try rawHttp(arena, io, port, "POST", upload_url, host, "nope");
-    try testing.expectEqual(@as(u16, 415), bad_up.status);
-    const sample_png =
-        "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01" ++
-        "\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01" ++
-        "\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
-    const good_up = try rawHttp(arena, io, port, "POST", upload_url, host, sample_png);
-    try testing.expectEqual(@as(u16, 200), good_up.status);
-    try testing.expect(std.mem.find(u8, good_up.body, ".png") != null);
 
     try tmp.dir.createDirPath(io, "repo/.jj/repo");
     try tmp.dir.createDirPath(io, "repo/.workspaces/w1/.jj");
