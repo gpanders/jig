@@ -17,7 +17,7 @@ web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = 
 
 [tasks.lint]
 depends = ["web-deps"]
-run = ["zig fmt --check build.zig bench.zig src bench", "ziglint", "pnpm --dir src/web run check"]
+run = ["ziglint", "pnpm --dir src/web run check"]
 
 [tasks.web-deps]
 dir = "src/web"
@@ -31,8 +31,11 @@ depends = ["web-deps"]
 dir = "src/web"
 run = "pnpm exec vite"
 
+[tasks.fmt-check]
+run = "zig fmt --check build.zig bench.zig src bench"
+
 [tasks.check]
-depends = ["test", "lint"]
+depends = ["test", "lint", "fmt-check"]
 
 [tasks.web]
 run = "bs build && zig-out/bin/jig web"
