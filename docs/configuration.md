@@ -305,7 +305,7 @@ Jig searches these directories in order. The first match for a given name wins.
 | 3 | `$XDG_CONFIG_HOME/jig/skills` | `$XDG_CONFIG_HOME/jig/agents` |
 | 4 | `~/.agents/skills` | `~/.agents/agents` |
 
-Default data and configuration directories are `~/.local/share` and `~/.config`. Entries in `jig.resources.skills` may be absolute paths, paths starting with `~/`, or paths relative to the working directory. Prepend a directory to give it higher priority:
+Default data and configuration directories are `~/.local/share` and `~/.config`. Entries in `jig.resources.skills` may be absolute paths, paths starting with `~/`, or paths relative to the working directory. Prepend a directory so that it has higher priority:
 
 ```lua
 table.insert(jig.resources.skills, 1, "~/work/skills")
@@ -355,8 +355,8 @@ Read the diff and the affected files. List bugs with file names and line numbers
 ```
 
 - `name` defaults to the filename without `.md`.
-- `description` tells the model when to use the child agent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
-- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent__spawn` gives the parent agent's tools without `agent__spawn`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
+- `description` states when the model should use the child agent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
+- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent__spawn` selects the parent agent's tools without `agent__spawn`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
 - `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent__spawn` call fails.
 - The Markdown body replaces Jig's base prompt for that child agent.
 
@@ -364,7 +364,7 @@ All fields except `name` and `description` are optional. An agent that leaves on
 
 Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent__spawn` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with. A model picked while the session runs replaces them. A switch to a session in another directory uses that directory's `default` when the session has no saved model and level.
 
-The `agent__spawn` tool puts a short text before each task. The text tells the child agent that another agent started it and that the other agent sees only its last reply.
+The `agent__spawn` tool puts a short text before each task. The text states that another agent started the child agent and that the other agent receives only its last reply.
 
 `jig.agents` sets agents by name in `init.lua`. `jig.agents.default` starts as an empty table, so Lua can set fields on it directly or assign a new table. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 

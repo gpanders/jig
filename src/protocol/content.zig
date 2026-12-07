@@ -428,7 +428,7 @@ pub const Bundle = struct {
     }
 };
 
-/// Who sees a part. In JSON, `["model"]` or `["ui"]` lists the readers.
+/// The readers of a part. In JSON, `["model"]` or `["ui"]` lists them.
 /// A part for both leaves the field out.
 pub const Audience = enum {
     both,
@@ -556,10 +556,6 @@ pub fn toPlain(arena: std.mem.Allocator, entry: Bundle.Entry) std.mem.Allocator.
     };
 }
 
-/// Copies the parts of `body` that a UI sees into `gpa` with one entry for
-/// each part: the first entry whose MIME type `accept` lists, in the order of
-/// `accept`. A part with no such entry gets `text/plain`, made from its first
-/// entry when it has none. An image keeps its `text/plain` caption.
 pub fn negotiateBody(
     gpa: std.mem.Allocator,
     body: Body,
@@ -613,9 +609,6 @@ pub const ModelView = struct {
     images: []const Image,
 };
 
-/// Joins the model forms of the parts in `parts` that a model sees. A code
-/// part with a first line number gives each line as `N│ line` and a newline.
-/// An image part gives its image. Any other part gives its plain text.
 pub fn projectForModel(arena: std.mem.Allocator, parts: Body) std.mem.Allocator.Error!ModelView {
     var text_out: std.ArrayList(u8) = .empty;
     var images: std.ArrayList(Image) = .empty;
@@ -631,9 +624,6 @@ pub fn projectForModel(arena: std.mem.Allocator, parts: Body) std.mem.Allocator.
     return .{ .text = try text_out.toOwnedSlice(arena), .images = try images.toOwnedSlice(arena) };
 }
 
-/// Builds parts from a tool result so that `projectForModel` gives back
-/// `model_text` and `images` exactly and a UI sees `body`. A body part whose
-/// model form appears in `model_text` is stored once for both readers.
 pub fn splitForModel(
     arena: std.mem.Allocator,
     model_text: []const u8,
@@ -682,8 +672,6 @@ pub fn splitForModel(
     return fallback.toOwnedSlice(arena);
 }
 
-/// The plain text of the parts in `body`, one line break between two parts.
-/// Images give no text.
 pub fn bodyText(arena: std.mem.Allocator, body: Body) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (body) |part| {
@@ -900,8 +888,6 @@ pub fn imageType(bytes: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Builds an image `Part` carrying `<media_type>` (base64 data) and, when
-/// `caption` says more than the media type, `text/plain` with the caption.
 pub fn imagePart(
     arena: std.mem.Allocator,
     media_type: []const u8,

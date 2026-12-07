@@ -56,8 +56,8 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 
 - `hello` comes first. Its data is `{"client":"CLIENT"}`. Send `CLIENT` with each request to `/rpc`.
 - Each message without an event name holds one protocol message from the core: a notification or the response to a request.
-- `reload` tells the page that `jig web` is restarting. Reload the page when `/status` answers again.
-- `end` tells the page that the core stopped.
+- `reload` means that `jig web` is restarting. Reload the page when `/status` answers again.
+- `end` means that the core stopped.
 
 The client must attach before the core sends it messages. To skip a round trip, add `attach=PARAMS`, where `PARAMS` is the JSON params of the `attach` request. `jig web` then sends `attach` with ID 1, `subscribe` for the session with ID 2, and `replay` with ID 3. Add `limit=N` to limit the first page of the replay to `N` records. The responses come on the stream.
 

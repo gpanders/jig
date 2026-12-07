@@ -34,7 +34,7 @@ pub const Question = struct {
     selected: []const u32 = &.{},
 };
 
-/// Questions that the user sees together and answers at once.
+/// Questions shown to the user together and answered at once.
 pub const Dialog = struct {
     /// Monotonic dialog ID, never reused.
     id: u32,

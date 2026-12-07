@@ -586,7 +586,7 @@ pub const Message = union(enum) {
         /// script makes. Null for a call that the agent's model makes.
         parent: ?[]const u8 = null,
         /// A namespaced tool's name has the form `namespace/tool`, as
-        /// `toolName` gives it. Tool action names and job tools follow
+        /// `toolName` returns it. Tool action names and job tools follow
         /// the same rule.
         name: []const u8,
         /// One short line after the name of the tool.
@@ -725,7 +725,7 @@ pub const Request = struct {
     method: Method,
 
     pub const Method = union(enum) {
-        /// Tells the core that a UI is present. An attached UI can answer
+        /// Registers a UI with the core. An attached UI can answer
         /// dialogs, run actions, and restart or stop the core. Like any
         /// client, it gets messages only while it subscribes.
         /// `version` is the sender's protocol version. `name` names the UI.
@@ -841,8 +841,6 @@ pub fn isToolName(shown: []const u8, name: []const u8) bool {
         std.mem.eql(u8, shown[at + 1 ..], name[at + 2 ..]);
 }
 
-/// Gives each tool name in `message` its protocol name. Leaves a name as
-/// it is when it runs out of memory.
 pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
     switch (message.*) {
         .tool_call => |*call| showToolName(gpa, &call.name),
