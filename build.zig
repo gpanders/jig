@@ -185,6 +185,16 @@ pub fn build(b: *std.Build) void {
     const lint_tests = b.addTest(.{ .root_module = lint_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(lint_tests).step);
 
+    const timing_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/test_timing.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+        .filters = test_filters,
+    });
+    test_step.dependOn(&b.addRunArtifact(timing_tests).step);
+
     const driver_options = b.addOptions();
     driver_options.addOptionPathUntracked("jig_exe", jig);
     const driver_module = b.createModule(.{

@@ -50,6 +50,7 @@ Run `mise run lint` before you commit. It runs ziglint, the checks in `lint/` an
 - Use `testing.builtJig` in any test that spawns the installed `jig` executable so `build.zig` does not block test compilation on installing `jig`.
 - Use `testing.TempDir` (`src/testing.zig`) instead of `std.testing.tmpDir` in tests that spawn `jig` or bind Unix sockets, so paths stay under macOS's 104-byte `sun_path` limit in nested workspaces.
 - On Linux, `zig build test -Dsingle-cpu` runs the tests on one CPU. One CPU changes the order in which tasks run and exposes races that more CPUs hide.
+- A test binary run without `--listen`, as `-Dsingle-cpu` runs it, prints the 10 slowest tests and the total. `JIG_TEST_SLOW_S=N` lists each test that takes more than N seconds. `JIG_TEST_BUDGET_S=N` fails the run when the total is more than N seconds.
 - Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
 - Gate async work on synchronization primitives rather than asserting racy completion counts. When testing values copied across lifetime boundaries, free the caller's buffers before use and assert exact values.
 - Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.

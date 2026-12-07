@@ -1,4 +1,4 @@
-//! Test runner supporting optional process-level sharding via `JIG_TEST_SHARD=<i>/<n>`.
+//! Test runner supporting optional process-level sharding via `JIG_TEST_SHARD=<i>/<n>`, test times and a time budget.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -7,6 +7,7 @@ const testing = std.testing;
 const panic = std.debug.panic;
 const assert = std.debug.assert;
 const fuzz_abi = std.Build.abi.fuzz;
+const timing = @import("test_timing.zig");
 
 pub const std_options: std.Options = .{
     .logFn = log,
@@ -286,6 +287,9 @@ fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
     const have_tty = Io.File.stderr().isTty(runner_threaded_io) catch unreachable;
 
     var leaks: usize = 0;
+    var report: timing.Report = .{};
+    const slow = timing.seconds(init.environ.getPosix("JIG_TEST_SLOW_S"));
+    const budget = timing.seconds(init.environ.getPosix("JIG_TEST_BUDGET_S"));
     for (0..count) |local| {
         const test_fn = test_fns[shard.realIndex(local)];
         testing.allocator_instance = .init(std.heap.page_allocator, .{
@@ -307,7 +311,15 @@ fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
         if (!have_tty) {
             std.debug.print("{d}/{d} {s}...", .{ local + 1, count, test_fn.name });
         }
-        if (test_fn.func()) |_| {
+        const started: Io.Timestamp = .now(runner_threaded_io, .awake);
+        const result = test_fn.func();
+        const duration = started.untilNow(runner_threaded_io, .awake);
+        report.add(test_fn.name, duration);
+        defer if (slow) |limit| if (duration.nanoseconds > limit.nanoseconds) {
+            std.debug.print("{d}/{d} {s} took {f}\n", .{ local + 1, count, test_fn.name, duration });
+        };
+
+        if (result) |_| {
             ok_count += 1;
             test_node.end();
             if (!have_tty) std.debug.print("OK\n", .{});
@@ -336,6 +348,12 @@ fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
         }
     }
     root_node.end();
+    var buffer: [4096]u8 = undefined;
+    const stderr = std.debug.lockStderr(&buffer);
+    const writer = &stderr.file_writer.interface;
+    const over_budget = report.write(writer, budget) catch |err| panic("unable to write the test times: {t}", .{err});
+    writer.flush() catch |err| panic("unable to write the test times: {t}", .{err});
+    std.debug.unlockStderr();
     if (ok_count == count) {
         std.debug.print("All {d} tests passed.\n", .{ok_count});
     } else {
@@ -347,7 +365,7 @@ fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
     if (leaks != 0) {
         std.debug.print("{d} tests leaked memory.\n", .{leaks});
     }
-    if (leaks != 0 or log_err_count != 0 or fail_count != 0) {
+    if (leaks != 0 or log_err_count != 0 or fail_count != 0 or over_budget) {
         std.process.exit(1);
     }
 }

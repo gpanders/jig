@@ -22,6 +22,9 @@ steps:
       mise install
   - name: Test (TSan, single core)
     command: mise run test-tsan -Dsingle-cpu
+    environment:
+      JIG_TEST_BUDGET_S: 300
+      JIG_TEST_SLOW_S: 10
 runs_on: standard-3
 treadle:
   cloudflare:
