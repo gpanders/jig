@@ -29,6 +29,12 @@ rm -rf /tmp/check
 - `screen [COLSxROWS]` attaches the TUI to the core in a pseudo-terminal,
   waits until the screen stops changing, and prints it as text. The
   default size is 80x24.
+- `trace JSON` sends one request like `send`, records the core with
+  Instruments until the agents settle, and prints the count and duration
+  of each span. It needs macOS and a driver built with `-Dtrace`:
+  `zig build driver -Dtrace -- /tmp/check trace JSON`. The recording is
+  in `DIR/trace.trace`. Use `scripts/profile.py` on it for samples and
+  callers.
 - Always run `stop`, also after a failure.
 
 The fake model answers the last paragraph of the last user message:

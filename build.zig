@@ -197,6 +197,8 @@ pub fn build(b: *std.Build) void {
 
     const driver_options = b.addOptions();
     driver_options.addOptionPathUntracked("jig_exe", jig);
+    driver_options.addOptionPath("profile_script", b.path("scripts/profile.py"));
+    driver_options.addOption(bool, "trace", trace);
     const driver_module = b.createModule(.{
         .root_source_file = b.path("test/driver/main.zig"),
         .target = target,

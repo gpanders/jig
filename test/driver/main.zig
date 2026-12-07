@@ -6,7 +6,8 @@ const Value = std.json.Value;
 const vaxis = @import("vaxis");
 const paths = Io.Dir.path;
 
-const usage = "usage: driver JIG DIR start | send JSON | settle [SECONDS] | state | screen [COLSxROWS] | stop";
+const usage = "usage: driver JIG DIR start | send JSON | settle [SECONDS] | state | " ++
+    "screen [COLSxROWS] | trace JSON | stop";
 const wait_step: Io.Duration = .fromMilliseconds(20);
 const start_timeout: Io.Duration = .fromSeconds(10);
 const screen_quiet: Io.Duration = .fromMilliseconds(300);
@@ -14,7 +15,7 @@ const default_size: vaxis.Winsize = .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
-const Command = enum { start, send, settle, state, screen, stop };
+const Command = enum { start, send, settle, state, screen, trace, stop };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -55,6 +56,10 @@ pub fn main(init: std.process.Init) !void {
             if (rest.len > 1) fatal(usage, .{});
             const size = if (rest.len == 1) parseSize(rest[0]) orelse fatal(usage, .{}) else default_size;
             break :blk screen(arena, io, dir, jig, size) catch |err| fatal("screen: {t}", .{err});
+        },
+        .trace => blk: {
+            if (rest.len != 1) fatal(usage, .{});
+            break :blk trace(arena, io, dir, rest[0]) catch |err| fatal("trace: {t}", .{err});
         },
         .stop => blk: {
             if (rest.len != 0) fatal(usage, .{});
@@ -241,6 +246,50 @@ fn screen(arena: Allocator, io: Io, dir: []const u8, jig: []const u8, size: vaxi
     return out.written();
 }
 
+fn trace(arena: Allocator, io: Io, dir: []const u8, request: []const u8) ![]const u8 {
+    if (!driver_options.trace) return error.NotTraced;
+    const session = try sessionOf(arena, io, dir);
+    const cwd = Io.Dir.cwd();
+    const pid_path = try paths.join(arena, &.{ dir, "tmp", "jig", session, "pid" });
+    const pid = std.mem.trim(u8, try cwd.readFileAlloc(io, pid_path, arena, .limited(64)), " \n");
+    const output = try paths.join(arena, &.{ try cwd.realPathFileAlloc(io, dir, arena), "trace.trace" });
+    try cwd.deleteTree(io, output);
+
+    var recorder = try std.process.spawn(io, .{
+        .argv = &.{
+            "xcrun",    "xctrace", "record",   "--template", "Time Profiler",
+            "--attach", pid,       "--output", output,       "--no-prompt",
+        },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var recording = true;
+    defer if (recording) recorder.kill(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = recorder.stdout.?.reader(io, &buffer);
+    while (true) {
+        const line = try reader.interface.takeDelimiter('\n') orelse return error.RecordingFailed;
+        if (std.mem.find(u8, line, "Ctrl-C") != null) break;
+    }
+
+    const line = try send(arena, io, dir, request);
+    const reply = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
+    const failed = reply.object.get("error");
+    if (failed == null) try settle(arena, io, dir, .fromSeconds(10));
+    try std.posix.kill(recorder.id.?, std.posix.SIG.INT);
+    _ = reader.interface.discardRemaining() catch 0;
+    recording = false;
+    if (!(try recorder.wait(io)).success()) return error.RecordingFailed;
+    if (failed) |err| return replyError(err);
+
+    const spans = try std.process.run(arena, io, .{
+        .argv = &.{ "python3", driver_options.profile_script, "spans", output },
+    });
+    if (!spans.term.success()) return error.ProfileFailed;
+    return std.mem.trimEnd(u8, spans.stdout, "\n");
+}
+
 fn parseSize(text: []const u8) ?vaxis.Winsize {
     const x = std.mem.findScalar(u8, text, 'x') orelse return null;
     const cols = std.fmt.parseInt(u16, text[0..x], 10) catch return null;
@@ -416,6 +465,13 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     try testing.expectEqualStrings(session, agents[0].object.get("agent").?.object.get("id").?.string);
     try testing.expect(std.mem.find(u8, transcript, "\"text\":\"ping\"") != null);
     try testing.expect(std.mem.find(u8, transcript, "\"pong\"") != null);
+
+    if (driver_options.trace) {
+        const spans = try trace(arena, io, dir, submit);
+        try testing.expect(std.mem.find(u8, spans, "wire.read") != null);
+    } else {
+        try testing.expectError(error.NotTraced, trace(arena, io, dir, submit));
+    }
 
     const shown = try screen(arena, io, dir, driver_options.jig_exe, parseSize("60x20").?);
     try testing.expect(std.mem.find(u8, shown, "ping") != null);
