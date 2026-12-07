@@ -108,7 +108,7 @@
         .{ .path = "tui/view/text.zig", .lines = 30 },
         .{ .path = "tui/view/theme.zig", .lines = 26 },
         .{ .path = "tui/view/tool.zig", .lines = 69 },
-        .{ .path = "tui/view/transcript.zig", .lines = 104 },
+        .{ .path = "tui/view/transcript.zig", .lines = 103 },
         .{ .path = "web/Bridge.zig", .lines = 5 },
         .{ .path = "web/Cores.zig", .lines = 14 },
         .{ .path = "web/protocol_ts.zig", .lines = 21 },

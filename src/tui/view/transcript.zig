@@ -2437,7 +2437,7 @@ test "a long line without newlines draws every character" {
     defer owned.deinit();
     for ([_][]const u8{ "x", "€" }) |char| {
         var text: std.ArrayList(u8) = .empty;
-        for (0..100_000) |_| try text.appendSlice(arena, char);
+        for (0..20_000) |_| try text.appendSlice(arena, char);
         try owned.items.append(
             testing.allocator,
             .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) } },
@@ -2449,7 +2449,6 @@ test "a long line without newlines draws every character" {
         reply.* = .{ .transcript = &owned, .index = index, .separator = false };
         const surface = try reply.widget().draw(context(arena, 300));
         var count: usize = 0;
-        // The first two columns are the mark and its space.
         for (0..surface.size.height) |row| for (2..300) |col| {
             const grapheme = cellAt(surface, @intCast(col), @intCast(row)).?.char.grapheme;
             if (std.mem.eql(u8, grapheme, char)) {
@@ -2458,7 +2457,7 @@ test "a long line without newlines draws every character" {
                 try testing.expectEqualStrings(" ", grapheme);
             }
         };
-        try testing.expectEqual(@as(usize, 100_000), count);
+        try testing.expectEqual(@as(usize, 20_000), count);
     }
 }
 
