@@ -133,6 +133,8 @@ While more than one pane is open, a bar row sits above each pane. The left side 
 
 `tui.pick_agent` shows the same states for each agent. The bar uses the `footer` theme slot. The focused pane's bar draws in reverse.
 
+The row of a call that started a child agent shows that agent's state and the number of calls that its model made in its current or last run, such as `idle · 3 calls`. While the agent runs, its current activity shows in place of `running`. In `transcript` mode, `o` opens a pane on the agent of the focused call.
+
 Panes can also live in tabs, each with its own panes, focus, and zoom. While more than one tab is open, a tab bar fills the top row with each tab's number and its focused pane's agent title. A `•` mark appears while an agent in the tab is running. The current tab draws in reverse. The footer and dialogs are shared across tabs.
 
 ## Themes

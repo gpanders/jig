@@ -1305,6 +1305,7 @@ pub const Tui = struct {
                             }
                             self.toBottom(feed);
                         }
+                        try self.syncAgentLines(feed);
                         const few = feed.transcript.items.items.len < replay_min_items;
                         if (feed.replay_cursor != null and few) {
                             try self.loadEarlier(feed);
@@ -1342,6 +1343,7 @@ pub const Tui = struct {
                             agent.deinit(self.gpa);
                             return err;
                         };
+                        try self.showAgentLine(agent);
                     },
                     .agent_update => |agent| {
                         var replaced = false;
@@ -1357,6 +1359,7 @@ pub const Tui = struct {
                                 return err;
                             };
                         }
+                        try self.showAgentLine(agent);
                     },
                     .job_start => |job| try self.onJobStart(job),
                     .job_end => |ended| self.onJobEnd(ended),
@@ -3055,6 +3058,39 @@ pub const Tui = struct {
         _ = self.keymap.popModeNamed(name);
     }
 
+    fn syncAgentLines(self: *Tui, feed: *Feed) !void {
+        const parent = self.agentOf(feed);
+        for (self.agents.items) |agent| {
+            if (std.mem.eql(u8, agent.parent, parent)) try self.showAgentLine(agent);
+        }
+    }
+
+    fn showAgentLine(self: *Tui, agent: protocol.Agent) !void {
+        if (agent.call.len == 0) return;
+        const feed = self.feedOf(agent.parent) orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const state = if (agent.status.blocked != null)
+            "waiting"
+        else if (agent.status.state == .running)
+            if (agent.status.activity) |activity| activity.text else "running"
+        else if (agent.status.failure != null)
+            "failed"
+        else
+            stateLabel(.idle, self.hasRunningJobs(agent.id));
+        const calls = switch (agent.calls) {
+            0 => "",
+            1 => " \u{b7} 1 call",
+            else => try arena.print(" \u{b7} {d} calls", .{agent.calls}),
+        };
+        const generation = feed.transcript.generation;
+        try feed.transcript.setAgentLine(agent.call, try arena.print("{s}{s}", .{ state, calls }));
+        if (feed.transcript.generation == generation) return;
+        self.screen.last = null;
+        self.forgetFrames(feed);
+    }
+
     fn syncTranscriptJobs(self: *Tui, feed: *Feed) void {
         self.jobs.lockPointers();
         defer self.jobs.unlockPointers();
@@ -3775,8 +3811,27 @@ pub const Tui = struct {
         try self.openPane(parsed.id orelse self.agentOf(self.pane.feed), parsed.split);
     }
 
-    /// Switches the focused pane to `args.id`, or opens the agent picker when
-    /// `id` is omitted. Returns false when there are no other agents to pick.
+    fn openAgentAction(self: *Tui, args: []const u8) !bool {
+        const Args = struct { split: Split = .vertical };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const json = if (args.len == 0) "{}" else args;
+        const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            try self.notify("open_agent takes { split = \"vertical\", \"horizontal\" or \"tab\" }");
+            return true;
+        };
+        const call = self.pane.view.focusedCall(&self.pane.feed.transcript) orelse return false;
+        const parent = self.agentOf(self.pane.feed);
+        for (self.agents.items) |agent| {
+            if (!std.mem.eql(u8, agent.call, call) or !std.mem.eql(u8, agent.parent, parent)) continue;
+            try self.openPane(agent.id, parsed.split);
+            return true;
+        }
+        return false;
+    }
+
     fn pickAgentAction(self: *Tui, args: []const u8) !bool {
         const Args = struct { id: ?[]const u8 = null };
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -4527,6 +4582,7 @@ pub const Tui = struct {
             .toggle_focused => {
                 if (!self.pane.view.toggleFocused(&self.pane.feed.transcript)) return .passed;
             },
+            .open_agent => if (!try self.openAgentAction(args)) return .passed,
             .copy_focused => {
                 const how = copyOf(self.gpa, args) catch {
                     try self.notify("copy_focused: as must be \"source\" or \"rendered\"");
@@ -5383,6 +5439,92 @@ test "a prompt from another agent names its sender, and a click on the name show
 
     try click(tui, 0, 4);
     try testing.expectEqualStrings("s", tui.agentOf(tui.pane.feed));
+}
+
+fn startAgentCall(harness: *Harness, status: protocol.Status, calls: u32) !void {
+    const gpa = testing.allocator;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("agent"),
+        .summary = try .init(gpa, &.{.{ .text = "look" }}),
+    } });
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("s/1"),
+        .parent = try dupe("s"),
+        .call = try dupe("c1"),
+        .name = try dupe("default"),
+        .title = try dupe("look"),
+        .cwd = try dupe("/tmp"),
+        .status = status,
+        .calls = calls,
+    } });
+}
+
+fn screenHas(screen: *Fixture, arena: std.mem.Allocator, wanted: []const u8) !bool {
+    for (0..screen.win.height) |row| {
+        if (std.mem.find(u8, try screen.row(@intCast(row), arena), wanted) != null) return true;
+    }
+    return false;
+}
+
+test "an agent call row shows its agent's state, activity and calls as they change" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(12, 60);
+    defer screen.deinit();
+
+    try startAgentCall(&harness, .{
+        .state = .running,
+        .run = .{ .started_ms = 1 },
+        .activity = .{ .text = try dupe("Reading src") },
+    }, 1);
+    try tui.draw(screen.win);
+    try testing.expect(try screenHas(&screen, arena, "Reading src \u{b7} 1 call"));
+
+    try harness.apply(.{ .agent_update = .{
+        .id = try dupe("s/1"),
+        .parent = try dupe("s"),
+        .call = try dupe("c1"),
+        .name = try dupe("default"),
+        .title = try dupe("look"),
+        .cwd = try dupe("/tmp"),
+        .calls = 3,
+    } });
+    try tui.draw(screen.win);
+    try testing.expect(try screenHas(&screen, arena, "idle \u{b7} 3 calls"));
+    try testing.expect(!try screenHas(&screen, arena, "Reading src"));
+}
+
+test "o in transcript mode opens a pane on the agent of the focused agent call" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(12, 60);
+    defer screen.deinit();
+
+    try startAgentCall(&harness, .{}, 2);
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("c1"),
+        .is_error = false,
+        .summary = try .init(testing.allocator, &.{}),
+        .time = 0,
+    } });
+    try tui.draw(screen.win);
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('t');
+    try harness.key('o');
+    try testing.expectEqual(2, tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
 }
 
 test "a prompt from a child agent's pane is submitted to that agent" {

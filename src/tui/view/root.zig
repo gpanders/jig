@@ -1131,7 +1131,15 @@ pub const View = struct {
         }
     }
 
-    /// Extracts text from the focused transcript item (or group) in `how` mode.
+    pub fn focusedCall(self: *const View, transcript: *const transcripts.Transcript) ?[]const u8 {
+        const focused = self.focus orelse return null;
+        if (focused.group or focused.index >= transcript.items.items.len) return null;
+        return switch (transcript.items.items[focused.index]) {
+            .tool => |tool| tool.id,
+            else => null,
+        };
+    }
+
     pub fn focusedText(
         self: *View,
         transcript: *transcripts.Transcript,

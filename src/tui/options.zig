@@ -153,6 +153,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "transcript/enter", .action = "tui.toggle_focused" },
     .{ .key = "transcript/space", .action = "tui.toggle_focused" },
     .{ .key = "transcript/y", .action = "tui.copy_focused" },
+    .{ .key = "transcript/o", .action = "tui.open_agent" },
     .{ .key = "transcript/ctrl+d", .action = "tui.scroll_focused_down", .args = "{\"lines\":5}" },
     .{ .key = "transcript/ctrl+u", .action = "tui.scroll_focused_up", .args = "{\"lines\":5}" },
     .{ .key = "transcript/pagedown", .action = "tui.page_down" },

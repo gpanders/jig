@@ -721,6 +721,7 @@ const Header = struct {
                     .style = theme.role(.muted),
                 });
             }
+            try appendAgentLine(arena, &summary_segments, tool, theme);
             if (tool.started_ms) |started_ms| {
                 if (summary_segments.items.len > 0) {
                     try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
@@ -746,6 +747,7 @@ const Header = struct {
                     });
                 }
             }
+            try appendAgentLine(arena, &summary_segments, tool, theme);
         }
         if (tool.job_running) {
             if (tool.progress_display.text.len > 0) {
@@ -891,7 +893,17 @@ const Header = struct {
     }
 };
 
-/// Returns the first line of the block.
+fn appendAgentLine(
+    arena: std.mem.Allocator,
+    segments: *std.ArrayList(vaxis.Segment),
+    tool: *const transcripts.ToolResult,
+    theme: *const Theme,
+) std.mem.Allocator.Error!void {
+    if (tool.agent_line.len == 0) return;
+    if (segments.items.len > 0) try segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+    try segments.append(arena, .{ .text = tool.agent_line, .style = theme.role(.muted) });
+}
+
 fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
     const end = std.mem.findScalar(u8, block.text, '\n') orelse return block;
     var runs: std.ArrayList(Block.Run) = .empty;

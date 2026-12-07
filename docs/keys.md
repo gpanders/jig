@@ -90,6 +90,7 @@ table.insert(event.options.keys, {
 - `tui.focus_next` (`transcript/j`, `transcript/down`), `tui.focus_prev` (`transcript/k`, `transcript/up`), `tui.focus_first` (`transcript/g`), `tui.focus_last` (`transcript/G`): move the transcript focus cursor across messages, thinking blocks, coalesced groups, and tool calls.
 - `tui.toggle_focused` (`transcript/enter`, `transcript/space`): expand or collapse the focused tool call, thinking block, or coalesced group.
 - `tui.copy_focused` (`transcript/y`): quote the focused item into the prompt. Accepts `{ as = "source" | "rendered" }` like `tui.copy_to_prompt`.
+- `tui.open_agent` (`transcript/o`): open a pane on the child agent that the focused call started. Accepts `{ split = "vertical" | "horizontal" | "tab" }` like `tui.open_pane`. The default is `"vertical"`.
 - `tui.scroll_focused_down` (`transcript/ctrl+d`), `tui.scroll_focused_up` (`transcript/ctrl+u`): scroll the body of a focused open tool call. Accepts `{ lines = N }` (default `1`; default bindings use `5`).
 - `tui.job_next` (`jobs/j`, `jobs/down`), `tui.job_prev` (`jobs/k`, `jobs/up`): move selection across the running and ended background jobs of the focused pane's agent in `jobs` mode.
 - `tui.job_open` (`jobs/enter`): open the selected job's tool call row in `transcript` mode.

@@ -53,21 +53,14 @@ pub const ToolResult = struct {
     /// The rows of the open body above the rows it shows. The largest
     /// value follows the end of the body as it grows.
     scroll: u32 = 0,
-    /// Whether the open body shows all its rows, past the limit of the UI.
     full: bool = false,
-    /// The end of the output of the running call, from the start of a line.
     output: std.ArrayList(u8) = .empty,
-    /// Live one-line progress text reported while running (foreground or background).
     progress: []const u8 = "",
-    /// Styled spans from `render_progress`, or empty for default rendering.
     progress_display: ui_content.Block = .{},
-    /// True while a background job started by this call is still running.
+    agent_line: []const u8 = "",
     job_running: bool = false,
-    /// Terminal status of the background job started by this call, once ended.
     job_status: ?protocol.Job.Status = null,
-    /// Exit code or signal of the background job when `job_status` is `.exited`/`.signal`.
     job_code: ?u32 = null,
-    /// True when `expanded.text` should render as formatted Markdown.
     markdown: bool = false,
     /// Counts the changes of `output` and of the highlighting.
     revision: u32 = 0,
@@ -863,7 +856,18 @@ pub const Transcript = struct {
         tool.progress_display = .{};
     }
 
-    /// Updates live progress on a running background job's call row.
+    pub fn setAgentLine(self: *Transcript, call_id: []const u8, text: []const u8) !void {
+        self.items.lockPointers();
+        defer self.items.unlockPointers();
+        const tool = self.findToolResult(call_id) orelse return;
+        if (std.mem.eql(u8, tool.agent_line, text)) return;
+        const copy = try self.gpa.dupe(u8, text);
+        if (tool.agent_line.len > 0) self.gpa.free(tool.agent_line);
+        tool.agent_line = copy;
+        tool.revision +%= 1;
+        self.generation +%= 1;
+    }
+
     pub fn setJobProgress(self: *Transcript, call_id: []const u8, text: []const u8, display: ui_content.Block) void {
         if (call_id.len == 0) return;
         self.items.lockPointers();
@@ -1045,6 +1049,7 @@ pub const Transcript = struct {
                     if (tool.progress.len > 0) gpa.free(tool.progress);
                     tool.progress_display.deinit(gpa);
                     if (tool.tokens.len > 0) gpa.free(tool.tokens);
+                    if (tool.agent_line.len > 0) gpa.free(tool.agent_line);
                     gpa.free(tool.pictures);
                     gpa.free(tool.output.allocatedSlice());
                 },
