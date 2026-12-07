@@ -1730,7 +1730,9 @@ pub const Core = struct {
             }) catch return .{ .path = &.{}, .bytes = null };
 
         const st = dir.statFile(self.io, rel, .{}) catch return .{ .path = &.{}, .bytes = null };
-        const full = dir.realPathFileAlloc(self.io, rel, gpa) catch return .{ .path = &.{}, .bytes = st.size };
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = dir.realPathFile(self.io, rel, &path_buf) catch return .{ .path = &.{}, .bytes = st.size };
+        const full = gpa.dupe(u8, path_buf[0..len]) catch return .{ .path = &.{}, .bytes = st.size };
         return .{ .path = full, .bytes = st.size };
     }
 
@@ -18555,4 +18557,22 @@ test "run_end reports interrupted, failed, and paused reasons" {
         }
         try testing.expectEqual(protocol.RunEnd.Reason.paused, reason.?);
     }
+}
+
+test "journalInfo returns a path that frees cleanly under the caller allocator" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.jsonl", .data = "{}\n" });
+
+    var options = testOptions(&.{});
+    options.session_dir = tmp.dir;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    const info = harness.core.journalInfo(harness.core.id, testing.allocator);
+    defer testing.allocator.free(info.path);
+    try testing.expect(info.path.len > 0);
+    try testing.expect(std.mem.endsWith(u8, info.path, Journal.extension));
+    try testing.expectEqual(@as(?u64, 3), info.bytes);
 }
