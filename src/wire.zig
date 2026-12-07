@@ -664,6 +664,7 @@ test "every request is one line and reads back as the same request" {
         },
         .{ .id = 21, .method = .{ .change_dir = .{ .agent = "s", .path = "../work dir" } } },
         .{ .id = 22, .method = .status },
+        .{ .id = 24, .method = .{ .session_info = "20260102T030405-0123abcd" } },
         .{ .id = 23, .method = .{ .stop_job = .{ .id = "s/1" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };

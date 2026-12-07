@@ -336,9 +336,8 @@ pub const Response = struct {
         /// The core restarts now (`pending = false`) or latched the restart
         /// for the next safe point (`pending = true`, with `reason`).
         restart: RestartResult,
-        /// The core's session identity, preview, and current run/dialog status.
         status: SessionInfo,
-        /// The core ends after it.
+        session_info: SessionDetails,
         stop,
 
         /// The result of a method that returns nothing.
@@ -445,17 +444,43 @@ pub const RestartResult = struct {
     reason: []const u8 = "",
 };
 
-/// Lightweight summary of a live core's session and activity, returned by `status`.
 pub const SessionInfo = struct {
     id: []const u8 = "",
     cwd: []const u8 = "",
     title: []const u8 = "",
     preview: []const u8 = "",
-    /// The status of the first agent that runs, the root first. The
-    /// root's when none runs.
     status: Status = .{},
 
     pub fn deinit(self: SessionInfo, gpa: std.mem.Allocator) void {
+        owned.deinit(gpa, self);
+    }
+};
+
+pub const SessionDetails = struct {
+    id: []const u8 = "",
+    agent: []const u8 = "",
+    agent_name: []const u8 = "",
+    title: []const u8 = "",
+    cwd: []const u8 = "",
+    journal_path: []const u8 = "",
+    journal_bytes: ?u64 = null,
+    socket_path: []const u8 = "",
+    pid: u32 = 0,
+    model: []const u8 = "",
+    level: ?Level = null,
+    clients: u32 = 0,
+    agents: u32 = 0,
+    active_agents: u32 = 0,
+    running_jobs: u32 = 0,
+    total_jobs: u32 = 0,
+    user_messages: u32 = 0,
+    assistant_messages: u32 = 0,
+    tool_calls: u32 = 0,
+    tool_results: u32 = 0,
+    compactions: u32 = 0,
+    usage: ?UsageReport = null,
+
+    pub fn deinit(self: SessionDetails, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
 };
@@ -775,11 +800,8 @@ pub const Request = struct {
         /// and execs at the next safe point, or interrupts live work when
         /// `force` is true.
         restart: RestartRequest,
-        /// Queries the core's session id, cwd, preview, and status without
-        /// attaching or subscribing.
         status,
-        /// Interrupts the session and ends the core for every client. Any
-        /// attached UI may send it.
+        session_info: []const u8,
         stop,
     };
 

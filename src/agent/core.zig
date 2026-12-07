@@ -87,11 +87,9 @@ pub const Core = struct {
     sessions: std.ArrayList(*Session) = .empty,
     /// The root session.
     root: Session = undefined,
-    /// The root agent's id, owned by `gpa`. A session file has this name
-    /// when the session is recorded.
     id: []const u8,
-    /// Where the files of child agents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
+    socket_path: []u8 = &.{},
     spill: ?tools.Context.Spill,
     /// The id that the next child agent gets, unless a file holds it.
     next_agent: std.atomic.Value(u32) = .init(1),
@@ -1714,6 +1712,39 @@ pub const Core = struct {
         self.jobs.shutdown();
     }
 
+    pub fn setSocketPath(self: *Core, path: []const u8) std.mem.Allocator.Error!void {
+        const copy = if (path.len > 0) try self.gpa.dupe(u8, path) else &.{};
+        self.status_lock.lockUncancelable(self.io);
+        const old = self.socket_path;
+        self.socket_path = @constCast(copy);
+        self.status_lock.unlock(self.io);
+        if (old.len > 0) self.gpa.free(old);
+    }
+
+    pub fn socketPath(self: *Core, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        if (self.socket_path.len == 0) return &.{};
+        return gpa.dupe(u8, self.socket_path);
+    }
+
+    pub fn journalInfo(self: *Core, agent: []const u8, gpa: std.mem.Allocator) struct { path: []u8, bytes: ?u64 } {
+        const dir = self.session_dir orelse return .{ .path = &.{}, .bytes = null };
+        var rel_buf: [Journal.id_len + "/agents/".len + 20 + Journal.extension.len]u8 = undefined;
+        const rel = if (agent.len == 0 or std.mem.eql(u8, agent, self.id))
+            std.mem.print(&rel_buf, "{s}" ++ Journal.extension, .{self.id}) catch
+                return .{ .path = &.{}, .bytes = null }
+        else
+            std.mem.print(&rel_buf, "{s}/agents/{s}" ++ Journal.extension, .{
+                self.id,
+                protocol.agentNumber(agent),
+            }) catch return .{ .path = &.{}, .bytes = null };
+
+        const st = dir.statFile(self.io, rel, .{}) catch return .{ .path = &.{}, .bytes = null };
+        const full = dir.realPathFileAlloc(self.io, rel, gpa) catch return .{ .path = &.{}, .bytes = st.size };
+        return .{ .path = full, .bytes = st.size };
+    }
+
     pub fn deinit(self: *Core) void {
         self.stop();
         while (self.inbox.take(self.io)) |incoming| incoming.deinit(self.gpa);
@@ -1724,6 +1755,7 @@ pub const Core = struct {
         self.root.deinit();
         self.store.deinit();
         self.gpa.free(self.id);
+        if (self.socket_path.len > 0) self.gpa.free(self.socket_path);
         for (self.enterable.items) |dir| self.gpa.free(dir);
         self.enterable.deinit(self.gpa);
         std.debug.assert(self.places.items.len == 0);

@@ -2246,9 +2246,10 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     } else null;
     // Before the core stops, so that no check or UI reaches a core that is gone.
     defer if (socket) |listening| listening.destroy();
-    if (socket != null) if (options.host) |host| if (options.runtime) |runtime| {
+    if (socket != null) if (options.runtime) |runtime| {
         const path = try std.Io.Dir.path.join(init.arena.allocator(), &.{ runtime.root, shims.socket_name });
-        try host.setPath("socket", path);
+        try core.setSocketPath(path);
+        if (options.host) |host| try host.setPath("socket", path);
     };
 
     if (!options.stdio) {

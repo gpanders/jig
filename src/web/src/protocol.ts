@@ -105,6 +105,8 @@ export interface RestartResult { pending: boolean; reason: string }
 
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; status: Status }
 
+export interface SessionDetails { id: string; agent: string; agent_name: string; title: string; cwd: string; journal_path: string; journal_bytes: number | null; socket_path: string; pid: number; model: string; level: Level | null; clients: number; agents: number; active_agents: number; running_jobs: number; total_jobs: number; user_messages: number; assistant_messages: number; tool_calls: number; tool_results: number; compactions: number; usage: UsageReport | null }
+
 export interface SessionEntry { id: string; cwd: string; project: string; mtime_ms: number; preview: string; title: string; locked: boolean; loaded: boolean; live: LiveState | null; activity: string | null; older_core: boolean }
 
 export type LiveState = "working" | "idle" | "blocked" | "error";
@@ -175,6 +177,7 @@ export interface Requests {
   sandbox_run: SandboxRun;
   restart: RestartRequest;
   status: null;
+  session_info: string;
   stop: null;
 }
 
@@ -196,5 +199,6 @@ export interface Results {
   sandbox_run: Checked;
   restart: RestartResult;
   status: SessionInfo;
+  session_info: SessionDetails;
   stop: null;
 }

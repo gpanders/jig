@@ -1911,6 +1911,85 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
     };
 }
 
+fn sessionDetails(self: *Loop, agent: *const Node) protocol.SessionDetails {
+    const gpa = self.core.gpa;
+    const described = agent.describe();
+    const id = gpa.dupe(u8, self.core.id) catch return .{};
+    const agent_id = gpa.dupe(u8, described.id) catch {
+        gpa.free(id);
+        return .{};
+    };
+    const agent_name: []const u8 = if (described.name.len > 0) gpa.dupe(u8, described.name) catch &.{} else &.{};
+    const title: []const u8 = if (described.title.len > 0) gpa.dupe(u8, described.title) catch &.{} else &.{};
+    const cwd: []const u8 = if (described.cwd.len > 0) gpa.dupe(u8, described.cwd) catch &.{} else &.{};
+    const model: []const u8 = if (described.model.len > 0) gpa.dupe(u8, described.model) catch &.{} else &.{};
+    const journal_info = self.core.journalInfo(agent.id, gpa);
+    const socket_path = self.core.socketPath(gpa) catch &.{};
+
+    var user_messages: u32 = 0;
+    var assistant_messages: u32 = 0;
+    var tool_calls: u32 = 0;
+    var tool_results: u32 = 0;
+    var compactions: u32 = 0;
+    if (agent.session) |session| {
+        session.history_lock.lockUncancelable(self.core.io);
+        defer session.history_lock.unlock(self.core.io);
+        for (session.history.items(.message)) |message| switch (message) {
+            .user => user_messages += 1,
+            .assistant => |assistant| {
+                assistant_messages += 1;
+                tool_calls += @intCast(assistant.tool_calls.len);
+            },
+            .tool_result => tool_results += 1,
+            .summary => compactions += 1,
+            .event => {},
+        };
+    }
+
+    var active_agents: u32 = 0;
+    for (self.tree.all()) |node| {
+        if (node.run_started_ms != null or node.blocked != null) active_agents += 1;
+    }
+
+    var running_jobs: u32 = 0;
+    var total_jobs: u32 = 0;
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        if (self.core.jobs.snapshot(arena_state.allocator())) |jobs| {
+            total_jobs = @intCast(jobs.len);
+            for (jobs) |job| {
+                if (job.status == null) running_jobs += 1;
+            }
+        } else |_| {}
+    }
+
+    return .{
+        .id = id,
+        .agent = agent_id,
+        .agent_name = agent_name,
+        .title = title,
+        .cwd = cwd,
+        .journal_path = journal_info.path,
+        .journal_bytes = journal_info.bytes,
+        .socket_path = socket_path,
+        .pid = @intCast(std.c.getpid()),
+        .model = model,
+        .level = described.level,
+        .clients = @intCast(self.clients.uis.items.len),
+        .agents = @intCast(self.tree.all().len),
+        .active_agents = active_agents,
+        .running_jobs = running_jobs,
+        .total_jobs = total_jobs,
+        .user_messages = user_messages,
+        .assistant_messages = assistant_messages,
+        .tool_calls = tool_calls,
+        .tool_results = tool_results,
+        .compactions = compactions,
+        .usage = self.core.usageReport(agent.id),
+    };
+}
+
 fn status(self: *Loop, agent: *const Node) error{OutOfMemory}!protocol.Status {
     const gpa = self.core.gpa;
     var now = try wire.own(protocol.Status, gpa, agent.statusView());
@@ -2524,6 +2603,11 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.handleReplay(reply, req);
         },
         .status => self.answer(reply, .{ .status = self.sessionInfo() }),
+        .session_info => |id| {
+            defer self.core.gpa.free(id);
+            const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+            self.answer(reply, .{ .session_info = self.sessionDetails(agent) });
+        },
         .stop => {
             self.answer(reply, .stop);
             self.clients.removeUi(self.core.gpa, reply.to.serial);

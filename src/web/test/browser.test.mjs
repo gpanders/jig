@@ -384,3 +384,20 @@ test("unloading a loaded session stops its core and allows deleting it", { skip 
   await evaluate(`document.querySelector(".confirm-yes").click()`);
   await until(`!document.querySelector(${JSON.stringify(`.session[data-session="${id}"]`)})`);
 });
+
+test("session info button opens a dialog with session details", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "ping")`);
+  await until(`paneText(0).includes("pong") && location.hash.length > 1`);
+  const id = await evaluate(`decodeURIComponent(location.hash.slice(1))`);
+
+  await until(`document.querySelector('header button[aria-label="Session info"]')`);
+  await evaluate(`document.querySelector('header button[aria-label="Session info"]').click()`);
+  await until(`document.querySelector('dialog.session-info[open] .fields')`);
+  const text = await evaluate(`document.querySelector('dialog.session-info[open]').textContent`);
+  assert.ok(text.includes(id));
+  assert.ok(text.includes("fake/fake"));
+  assert.ok(text.includes("1 prompts"));
+  await evaluate(`document.querySelector('dialog.session-info button[aria-label="Close session info"]').click()`);
+  await until(`!document.querySelector('dialog.session-info[open]')`);
+});

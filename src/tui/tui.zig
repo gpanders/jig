@@ -1566,6 +1566,10 @@ pub const Tui = struct {
                 .submit => sent.prompt.?.deinit(self.gpa),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |info| info.deinit(self.gpa),
+                .session_info => |details| {
+                    defer details.deinit(self.gpa);
+                    try self.openSessionInfo(details);
+                },
                 .restart => |r| {
                     defer self.gpa.free(r.reason);
                     if (!r.pending) {
@@ -3712,6 +3716,18 @@ pub const Tui = struct {
                     try self.notify(busy);
                 }
             },
+            .session_info => {
+                const copy_id = if (answered.reply.answer.first()) |choice| choice.index == 0 else false;
+                self.dialogs.pop();
+                if (copy_id) {
+                    if (self.session) |session| {
+                        if (self.opened) {
+                            try self.vx.copyToSystemClipboard(self.tty.writer(), session.id, self.gpa);
+                        }
+                        try self.notify("copied session ID");
+                    }
+                }
+            },
             .agent_picker => {
                 self.dialogs.pop();
                 defer self.clearAgentChoices();
@@ -4025,6 +4041,102 @@ pub const Tui = struct {
                 .input = .{ .value = title, .placeholder = "Leave empty to clear" },
             }},
         }} }, .rename_session);
+    }
+
+    fn openSessionInfo(self: *Tui, details: protocol.SessionDetails) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+
+        try w.print("Session:   {s}\n", .{details.id});
+        if (details.agent.len > 0 and !std.mem.eql(u8, details.agent, details.id)) {
+            if (details.agent_name.len > 0) {
+                try w.print("Agent:     {s} ({s})\n", .{ details.agent, details.agent_name });
+            } else {
+                try w.print("Agent:     {s}\n", .{details.agent});
+            }
+        }
+        if (details.title.len > 0) try w.print("Title:     {s}\n", .{details.title});
+        if (details.cwd.len > 0) try w.print("Directory: {s}\n", .{details.cwd});
+        if (details.journal_path.len > 0) {
+            if (details.journal_bytes) |bytes| {
+                var size_buf: [32]u8 = undefined;
+                try w.print("Journal:   {s} ({s})\n", .{ details.journal_path, formatBytes(&size_buf, bytes) });
+            } else {
+                try w.print("Journal:   {s}\n", .{details.journal_path});
+            }
+        } else {
+            try w.writeAll("Journal:   unrecorded\n");
+        }
+        if (details.socket_path.len > 0) try w.print("Socket:    {s}\n", .{details.socket_path});
+        try w.print("Core:      pid {d} · {d} UI{s}\n", .{
+            details.pid,
+            details.clients,
+            if (details.clients == 1) "" else "s",
+        });
+        if (details.model.len > 0) {
+            if (details.level) |level| {
+                try w.print("Model:     {s} · {t}\n", .{ details.model, level });
+            } else {
+                try w.print("Model:     {s}\n", .{details.model});
+            }
+        }
+        if (details.usage) |report| {
+            if (report.context_window > 0) {
+                const pct = @as(f64, @floatFromInt(report.context_tokens)) * 100.0 /
+                    @as(f64, @floatFromInt(report.context_window));
+                try w.print("Context:   {d} / {d} ({d:.1}%)\n", .{
+                    report.context_tokens,
+                    report.context_window,
+                    pct,
+                });
+            }
+            const total = models.totalOf(report.session);
+            try w.print("Tokens:    in {d} · out {d} · cache r {d} / w {d}\n", .{
+                total.input,
+                total.output,
+                total.cache_read,
+                total.cache_write,
+            });
+            if (report.cost.usd > 0) {
+                try w.print("Cost:      ${d:.4}{s}\n", .{
+                    report.cost.usd,
+                    if (report.cost.unpriced > 0) "+" else "",
+                });
+            }
+        }
+        try w.print("Messages:  {d} prompts · {d} replies · {d} tool calls · {d} compactions\n", .{
+            details.user_messages,
+            details.assistant_messages,
+            details.tool_calls,
+            details.compactions,
+        });
+        try w.print("Activity:  {d} agents ({d} active) · {d} jobs ({d} running)", .{
+            details.agents,
+            details.active_agents,
+            details.total_jobs,
+            details.running_jobs,
+        });
+
+        self.dialogs.close(.session_info, 0);
+        try self.showDialog(.{ .id = 0, .questions = &.{.{
+            .header = "Session info",
+            .text = .{ .text = out.written() },
+            .options = &.{
+                .{ .label = "Copy session ID" },
+                .{ .label = "Close" },
+            },
+        }} }, .session_info);
+    }
+
+    fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
+        if (bytes < 1024) return std.mem.print(buf, "{d} B", .{bytes}) catch "";
+        if (bytes < 1024 * 1024) {
+            return std.mem.print(buf, "{d:.1} KiB", .{@as(f64, @floatFromInt(bytes)) / 1024.0}) catch "";
+        }
+        return std.mem.print(buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0)}) catch "";
     }
 
     /// Opens a picker for the active model's supported thinking levels.
@@ -4478,6 +4590,18 @@ pub const Tui = struct {
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
             .rename_session => try self.openRenameInput(),
+            .session_info => {
+                if (self.session == null) return .handled;
+                if (!self.canRequest()) {
+                    try self.notify(busy);
+                    return .handled;
+                }
+                const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
+                if (!self.request(.{ .session_info = agent }, null)) {
+                    self.gpa.free(agent);
+                    try self.notify(busy);
+                }
+            },
             .open_pane => try self.openPaneAction(args),
             .pick_agent => if (!try self.pickAgentAction(args)) return .passed,
             .close_pane => if (self.workspace.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
@@ -10591,6 +10715,44 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try tui.openAgentPicker();
     const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
+}
+
+test "tui.session_info requests session details and shows them in a dialog" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp/work") } });
+
+    try testing.expectEqual(.handled, try tui.runUiAction("session_info", ""));
+    const req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
+    try testing.expect(req.method == .session_info);
+    try testing.expectEqualStrings("s1", req.method.session_info);
+
+    try harness.apply(.{ .response = .{
+        .id = req.id,
+        .outcome = .{ .result = .{ .session_info = .{
+            .id = try dupe("s1"),
+            .agent = try dupe("s1"),
+            .title = try dupe("Demo"),
+            .cwd = try dupe("/tmp/work"),
+            .journal_path = try dupe("/tmp/s1.jsonl"),
+            .journal_bytes = 2048,
+            .pid = 42,
+            .model = try dupe("fake/fake"),
+            .clients = 1,
+            .agents = 1,
+            .user_messages = 3,
+            .assistant_messages = 3,
+            .tool_calls = 5,
+        } } },
+    } });
+    const top = tui.dialogs.top() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(dialog_view.Source.session_info, top.source);
+    const text = top.dialog.questions[0].text.text;
+    try testing.expect(std.mem.find(u8, text, "s1") != null);
+    try testing.expect(std.mem.find(u8, text, "/tmp/s1.jsonl (2.0 KiB)") != null);
+    try testing.expect(std.mem.find(u8, text, "3 prompts") != null);
 }
 
 test {

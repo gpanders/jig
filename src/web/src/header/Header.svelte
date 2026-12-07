@@ -87,6 +87,20 @@
       </svg>
     </button>
   {/if}
+  {#if connection?.session}
+    <button
+      class="icon-button"
+      title="Session info"
+      aria-label="Session info"
+      onclick={() => (app.sessionInfoOpen = true)}
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 11v5" />
+        <circle cx="12" cy="8" r="0.6" fill="currentColor" />
+      </svg>
+    </button>
+  {/if}
   <button class="icon-button" title="Commands (Ctrl+K)" aria-label="Commands" onclick={() => (app.paletteOpen = true)}>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 7 5 5-5 5M12 17h7" /></svg>
   </button>

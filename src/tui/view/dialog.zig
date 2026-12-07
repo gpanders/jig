@@ -33,6 +33,7 @@ pub const Source = enum {
     session_picker,
     compact_input,
     rename_session,
+    session_info,
     agent_picker,
 };
 

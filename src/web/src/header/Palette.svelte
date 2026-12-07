@@ -48,6 +48,7 @@
     if (!app.paletteOpen) return dialog.close();
     app.settingsOpen = false;
     app.dirPickerOpen = false;
+    app.sessionInfoOpen = false;
     listSessions();
     dialog.showModal();
     showList(commands, "Type a command");
@@ -75,6 +76,7 @@
     const known = connection.known(agent);
     if (connection.session) {
       const sid = connection.session.id;
+      add("Session info", () => (app.sessionInfoOpen = true));
       if (known) add(agent === connection.root ? "Rename session" : "Rename agent", () => (app.renaming = true));
       if (sidebar.pinnedSessions.has(sid)) add("Unpin session", () => togglePinSession(sid));
       else add("Pin session", () => togglePinSession(sid));
@@ -210,7 +212,9 @@
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <dialog
   bind:this={dialog}
-  onclose={() => (app.paletteOpen = false)}
+  onclose={() => {
+    if (!dialog.open) app.paletteOpen = false;
+  }}
   onclick={(event) => event.target === dialog && (app.paletteOpen = false)}
 >
   {#if app.paletteOpen}

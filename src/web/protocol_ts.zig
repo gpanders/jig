@@ -194,6 +194,7 @@ fn omitsDefaults(comptime T: type) bool {
 }
 
 fn contains(comptime T: type, comptime types: []const type) bool {
+    @setEvalBranchQuota(10_000);
     for (types) |known| {
         if (known == T) return true;
     }

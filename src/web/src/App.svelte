@@ -4,6 +4,7 @@
   import DirPicker from "./header/DirPicker.svelte";
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
+  import SessionInfo from "./header/SessionInfo.svelte";
   import Settings from "./header/Settings.svelte";
   import { rootId } from "./ids.ts";
   import Sidebar from "./sidebar/Sidebar.svelte";
@@ -81,6 +82,7 @@
   <Settings />
   <Palette />
   <DirPicker />
+  <SessionInfo />
   <TabBar />
   <div class="tabs">
     {#each workspace.layout.tabs as tab, index (tab)}

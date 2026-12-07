@@ -32,7 +32,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 - While the panes show more than one session, each question dialog names its session.
 - On a narrow screen, a tab shows only its focused pane, with no pane header and no split or zoom commands.
 
-The command palette lists the core's actions and the page's commands, such as a new session, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS) or the `>_` icon. Type to filter the list. Press Enter to run the selected command.
+The command palette lists the core's actions and the page's commands, such as a new session, session info, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS) or the `>_` icon. Type to filter the list. Press Enter to run the selected command. Click the `i` icon in the header (or run `Session info` from the command palette) to view and copy the session ID, directory, journal file, socket path, process ID, message counts, and token/cost usage.
 
 The settings menu (the gear icon) sets the theme, the reply font, light or dark, and how tool calls, thinking and timestamps show. The browser keeps the theme, the font and the light or dark choice.
 

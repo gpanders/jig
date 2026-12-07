@@ -134,6 +134,7 @@ pub const UiAction = enum {
     new_session,
     resume_session,
     rename_session,
+    session_info,
     open_pane,
     pick_agent,
     close_pane,
@@ -229,6 +230,7 @@ pub const tui_actions = [_]TuiActionSpec{
     .{ .action = .new_session, .label = "New session", .description = "Start a fresh conversation" },
     .{ .action = .resume_session, .label = "Resume session", .description = "Switch to a saved session" },
     .{ .action = .rename_session, .label = "Rename", .description = "Set or clear the title of the focused agent" },
+    .{ .action = .session_info, .label = "Session info", .description = "Show session ID, paths, counts, and usage" },
     .{ .action = .open_pane, .label = "Open pane", .description = "Split the focused pane" },
     .{
         .action = .pick_agent,

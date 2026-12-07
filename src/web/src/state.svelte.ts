@@ -65,6 +65,7 @@ export const app = $state({
   settingsOpen: false,
   paletteOpen: false,
   dirPickerOpen: false,
+  sessionInfoOpen: false,
   renaming: false,
 });
 
