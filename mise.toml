@@ -10,7 +10,7 @@ pnpm = "12"
 build = "bs build"
 test = "bs build test"
 # bs has no ThreadSanitizer.
-test-tsan = { run = "zig build test -Dtsan", env = { TSAN_OPTIONS = "suppressions={{config_root}}/.tsan-suppressions" } }
+test-tsan = "zig build test -Dtsan"
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
 web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
