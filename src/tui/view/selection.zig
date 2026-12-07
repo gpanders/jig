@@ -462,7 +462,7 @@ fn blank(grapheme: []const u8) bool {
 const testing = std.testing;
 const Fixture = @import("testing.zig").Fixture;
 const view_text = @import("text.zig");
-const content = @import("../../ui/content.zig");
+const content = @import("../../protocol/content.zig");
 const view_markdown = @import("markdown.zig");
 
 /// Draws `widget` into a screen of `rows` by `cols` and keeps the frame.

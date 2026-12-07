@@ -7,8 +7,8 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const editors = @import("../editor.zig");
-const dialogs = @import("../../ui/dialog.zig");
-const content = @import("../../ui/content.zig");
+const dialogs = @import("../../protocol/dialog.zig");
+const content = @import("../../protocol/content.zig");
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
 const view_text = @import("text.zig");

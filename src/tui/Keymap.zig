@@ -8,8 +8,8 @@ const vaxis = @import("vaxis");
 const keys = @import("keys.zig");
 const tui_options = @import("options.zig");
 const Screen = @import("view/Screen.zig");
-const protocol = @import("../protocol.zig");
-const actions = @import("../ui/actions.zig");
+const protocol = @import("../protocol/protocol.zig");
+const actions = @import("../protocol/actions.zig");
 
 /// Active key bindings, oldest first. Binding strings are borrowed from the caller's arena or static defaults.
 bindings: std.ArrayList(Bound) = .empty,

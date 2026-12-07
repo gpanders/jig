@@ -3,8 +3,8 @@
 
 const std = @import("std");
 
-const protocol = @import("../protocol.zig");
-const content = @import("../ui/content.zig");
+const protocol = @import("../protocol/protocol.zig");
+const content = @import("../protocol/content.zig");
 const Cores = @import("Cores.zig");
 
 const Writer = std.Io.Writer;

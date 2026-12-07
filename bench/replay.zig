@@ -6,7 +6,7 @@ const vaxis = @import("vaxis");
 const harness = @import("harness.zig");
 const session = @import("session.zig");
 const Journal = @import("../src/Journal.zig");
-const protocol = @import("../src/protocol.zig");
+const protocol = @import("../src/protocol/protocol.zig");
 const replay = @import("../src/agent/replay.zig");
 const Tui = @import("../src/tui/tui.zig").Tui;
 

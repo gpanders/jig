@@ -5,7 +5,7 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-const content = @import("../../ui/content.zig");
+const content = @import("../../protocol/content.zig");
 const ui_spinner = @import("../spinner.zig");
 const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");

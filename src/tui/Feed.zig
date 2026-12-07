@@ -5,9 +5,9 @@ const Feed = @This();
 
 const std = @import("std");
 const owned = @import("../base/owned.zig");
-const protocol = @import("../protocol.zig");
-const actions = @import("../ui/actions.zig");
-const ui_status = @import("../ui/status.zig");
+const protocol = @import("../protocol/protocol.zig");
+const actions = @import("../protocol/actions.zig");
+const ui_status = @import("../protocol/status.zig");
 const images = @import("images.zig");
 const transcripts = @import("transcript.zig");
 const syntax = @import("syntax.zig");

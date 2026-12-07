@@ -2,12 +2,12 @@
 //! and responses and messages from the core.
 
 const std = @import("std");
-const owned = @import("base/owned.zig");
+const owned = @import("../base/owned.zig");
 
-const models = @import("models.zig");
-const dialogs = @import("ui/dialog.zig");
-const actions = @import("ui/actions.zig");
-pub const ui_content = @import("ui/content.zig");
+const models = @import("../models.zig");
+const dialogs = @import("dialog.zig");
+const actions = @import("actions.zig");
+pub const ui_content = @import("content.zig");
 
 /// Picked by the client. The response to a request carries the same id.
 pub const RequestId = u32;

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const protocol = @import("protocol.zig");
+const protocol = @import("protocol/protocol.zig");
 const provider = @import("provider.zig");
 const models = @import("models.zig");
 const Latch = @import("base/Latch.zig");

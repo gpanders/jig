@@ -10,7 +10,7 @@ const Memo = @import("Memo.zig");
 const editors = @import("../editor.zig");
 const row_view = @import("row.zig");
 const dialog_view = @import("dialog.zig");
-const protocol = @import("../../protocol.zig");
+const protocol = @import("../../protocol/protocol.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
 const view_text = @import("text.zig");
@@ -1243,8 +1243,8 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 
 const Fixture = @import("testing.zig").Fixture;
 const Screen = @import("Screen.zig");
-const content = @import("../../ui/content.zig");
-const dialogs_ui = @import("../../ui/dialog.zig");
+const content = @import("../../protocol/content.zig");
+const dialogs_ui = @import("../../protocol/dialog.zig");
 
 const fake_footer: row_view.Segment = &.{.{ .text = "fake · /tmp" }};
 

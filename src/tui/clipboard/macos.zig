@@ -5,7 +5,7 @@
 //! once vaxis handles mode 5522 paste events natively over the terminal.
 
 const std = @import("std");
-const ui_content = @import("../../ui/content.zig");
+const ui_content = @import("../../protocol/content.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;

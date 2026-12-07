@@ -7,8 +7,8 @@
 //! Readers ignore unknown fields for forward compatibility.
 
 const std = @import("std");
-const owned = @import("base/owned.zig");
-const trace = @import("base/trace.zig");
+const owned = @import("../base/owned.zig");
+const trace = @import("../base/trace.zig");
 
 const protocol = @import("protocol.zig");
 const Request = protocol.Request;

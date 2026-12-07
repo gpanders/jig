@@ -2,11 +2,11 @@
 
 const std = @import("std");
 
-const protocol = @import("../protocol.zig");
-const wire = @import("../wire.zig");
+const protocol = @import("../protocol/protocol.zig");
+const wire = @import("../protocol/wire.zig");
 const Journal = @import("../Journal.zig");
 const provider = @import("../provider.zig");
-const content = @import("../ui/content.zig");
+const content = @import("../protocol/content.zig");
 
 const Allocator = std.mem.Allocator;
 const RecordTag = std.meta.Tag(Journal.Record);

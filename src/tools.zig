@@ -14,7 +14,7 @@ pub const lua = @import("tools/lua.zig");
 pub const agent = @import("tools/agent.zig");
 pub const schema = @import("tools/schema.zig");
 pub const diff = @import("tools/diff.zig");
-pub const content = @import("ui/content.zig");
+pub const content = @import("protocol/content.zig");
 const provider = @import("provider.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
@@ -410,8 +410,7 @@ pub const Definition = provider.ToolDefinition;
 
 pub const Set = provider.ToolSet;
 
-/// Interactive action offered by a running tool. The core prefixes the tool name.
-pub const Action = @import("ui/actions.zig").Available;
+pub const Action = @import("protocol/actions.zig").Available;
 
 /// Semantic hints describing a tool's effects, following MCP tool annotations.
 /// Null fields are unspecified.

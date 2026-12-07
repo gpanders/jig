@@ -8,7 +8,7 @@
 const std = @import("std");
 const deep = @import("base/owned.zig");
 
-const content = @import("ui/content.zig");
+const content = @import("protocol/content.zig");
 const CountingAllocator = @import("base/CountingAllocator.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");

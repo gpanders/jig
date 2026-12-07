@@ -2,7 +2,7 @@
 //! `content.Block` values for the TUI.
 
 const std = @import("std");
-const content = @import("../../ui/content.zig");
+const content = @import("../../protocol/content.zig");
 const syntax = @import("../syntax.zig");
 const helpers = @import("../../testing.zig");
 

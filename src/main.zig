@@ -4,8 +4,8 @@ const vaxis = @import("vaxis");
 const Core = @import("agent/core.zig").Core;
 const Place = @import("agent/Place.zig");
 const Connection = @import("agent/connection.zig").Connection;
-const ui_options = @import("ui/options.zig");
-const ui_status = @import("ui/status.zig");
+const ui_options = @import("protocol/options.zig");
+const ui_status = @import("protocol/status.zig");
 const Child = @import("child.zig").Child;
 const noSigpipe = @import("child.zig").noSigpipe;
 const Message = @import("provider.zig").Message;
@@ -16,7 +16,7 @@ const config = @import("config.zig");
 const catalog = @import("catalog.zig");
 const extension = @import("extension.zig");
 const models = @import("models.zig");
-const protocol = @import("protocol.zig");
+const protocol = @import("protocol/protocol.zig");
 const Registry = @import("registry.zig").Registry;
 const mcp = @import("mcp.zig");
 const oauth = @import("oauth.zig");
@@ -3102,7 +3102,7 @@ fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, dr
     });
 }
 
-const content = @import("ui/content.zig");
+const content = @import("protocol/content.zig");
 const tui_chrome = @import("tui/chrome.zig");
 const tui_options = @import("tui/options.zig");
 const tui_row = @import("tui/view/row.zig");
@@ -3483,13 +3483,13 @@ test {
     _ = @import("base/log.zig");
     _ = @import("library.zig");
     _ = @import("tui/spinner.zig");
-    _ = @import("ui/status.zig");
+    _ = @import("protocol/status.zig");
     _ = @import("tui/keys.zig");
     _ = @import("tui/layout.zig");
-    _ = @import("ui/actions.zig");
-    _ = @import("ui/Vars.zig");
-    _ = @import("ui/dialog.zig");
-    _ = @import("ui/options.zig");
+    _ = @import("protocol/actions.zig");
+    _ = @import("agent/Vars.zig");
+    _ = @import("protocol/dialog.zig");
+    _ = @import("protocol/options.zig");
     _ = @import("agent/core.zig");
     _ = @import("agent/Outbox.zig");
     _ = @import("agent/Loop.zig");
@@ -3501,14 +3501,14 @@ test {
     _ = @import("config.zig");
     _ = @import("auth.zig");
     _ = @import("catalog.zig");
-    _ = @import("ui/content.zig");
+    _ = @import("protocol/content.zig");
     _ = @import("tui/editor.zig");
     _ = @import("tui/clipboard.zig");
     _ = @import("extension.zig");
     _ = @import("lua.zig");
     _ = @import("LuaActor.zig");
     _ = @import("models.zig");
-    _ = @import("protocol.zig");
+    _ = @import("protocol/protocol.zig");
     _ = @import("provider.zig");
     _ = @import("registry.zig");
     _ = @import("mcp.zig");
@@ -3559,7 +3559,7 @@ test {
     _ = @import("tui/view/transcript.zig");
     _ = @import("tui/view/Memo.zig");
     _ = @import("Store.zig");
-    _ = @import("wire.zig");
+    _ = @import("protocol/wire.zig");
 }
 
 const testing = std.testing;

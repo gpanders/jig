@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ui_content = @import("../ui/content.zig");
+const ui_content = @import("../protocol/content.zig");
 const jig_testing = @import("../testing.zig");
 
 const Io = std.Io;

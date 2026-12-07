@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const vaxis = @import("vaxis");
-const ui_content = @import("../ui/content.zig");
+const ui_content = @import("../protocol/content.zig");
 
 /// Maximum number of visible prompt rows.
 pub const max_rows = 8;

@@ -8,7 +8,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const transcripts = @import("../transcript.zig");
-const protocol = @import("../../protocol.zig");
+const protocol = @import("../../protocol/protocol.zig");
 const Memo = @import("Memo.zig");
 const trace = @import("../../base/trace.zig");
 const view_tool = @import("tool.zig");
@@ -26,8 +26,8 @@ const local_time = @import("../local_time.zig");
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 const helpers = @import("../../testing.zig");
-const wire = @import("../../wire.zig");
-const ui_content = @import("../../ui/content.zig");
+const wire = @import("../../protocol/wire.zig");
+const ui_content = @import("../../protocol/content.zig");
 const tui_images = @import("../images.zig");
 
 /// Asks for the mouse `shape` without asking for a frame. The TUI draws a

@@ -4,7 +4,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 
-const Role = @import("../../ui/content.zig").Role;
+const Role = @import("../../protocol/content.zig").Role;
 const syntax = @import("../syntax.zig");
 
 pub const Theme = struct {

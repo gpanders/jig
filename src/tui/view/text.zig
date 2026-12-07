@@ -6,7 +6,7 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-const content = @import("../../ui/content.zig");
+const content = @import("../../protocol/content.zig");
 const Block = content.Block;
 const syntax = @import("../syntax.zig");
 const Theme = @import("theme.zig").Theme;

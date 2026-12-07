@@ -13,7 +13,7 @@
 
 const std = @import("std");
 
-const protocol = @import("../protocol.zig");
+const protocol = @import("../protocol/protocol.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

@@ -11,11 +11,11 @@ const extension = @import("../src/extension.zig");
 const markdown = @import("../src/tui/markdown.zig");
 const models = @import("../src/models.zig");
 const prompt = @import("../src/prompt.zig");
-const protocol = @import("../src/protocol.zig");
+const protocol = @import("../src/protocol/protocol.zig");
 const provider = @import("../src/provider.zig");
 const registry = @import("../src/registry.zig");
 const tools = @import("../src/tools.zig");
-const wire = @import("../src/wire.zig");
+const wire = @import("../src/protocol/wire.zig");
 
 const Harness = harness.Harness;
 const Result = harness.Result;

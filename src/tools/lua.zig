@@ -12,8 +12,8 @@ const owned = @import("../base/owned.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
-const content = @import("../ui/content.zig");
-const ui_status = @import("../ui/status.zig");
+const content = @import("../protocol/content.zig");
+const ui_status = @import("../protocol/status.zig");
 
 const Allocator = std.mem.Allocator;
 

@@ -4,8 +4,8 @@
 
 const std = @import("std");
 
-const protocol = @import("protocol.zig");
-const wire = @import("wire.zig");
+const protocol = @import("protocol/protocol.zig");
+const wire = @import("protocol/wire.zig");
 const logging = @import("base/log.zig");
 const Hangup = @import("agent/connection.zig").Hangup;
 const Core = @import("agent/core.zig").Core;

@@ -3,7 +3,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 
-const content = @import("../ui/content.zig");
+const content = @import("../protocol/content.zig");
 const syntax = @import("syntax.zig");
 const gutters = @import("view/gutter.zig");
 const themes = @import("view/theme.zig");

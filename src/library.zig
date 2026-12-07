@@ -10,7 +10,7 @@ const models = @import("models.zig");
 const provider = @import("provider.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
-const ui_status = @import("ui/status.zig");
+const ui_status = @import("protocol/status.zig");
 const Latch = @import("base/Latch.zig");
 
 const c = lua.c;

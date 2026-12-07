@@ -4,7 +4,7 @@
 const std = @import("std");
 
 const builtin = @import("builtin");
-const protocol = @import("protocol.zig");
+const protocol = @import("protocol/protocol.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const remote = @import("remote.zig");

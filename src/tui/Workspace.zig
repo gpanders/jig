@@ -5,7 +5,7 @@ const Workspace = @This();
 
 const std = @import("std");
 const testing = std.testing;
-const protocol = @import("../protocol.zig");
+const protocol = @import("../protocol/protocol.zig");
 const tripwire = @import("../base/tripwire.zig");
 const Feed = @import("Feed.zig");
 const Pane = @import("Pane.zig");

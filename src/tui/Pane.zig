@@ -7,7 +7,7 @@ const editors = @import("editor.zig");
 const Feed = @import("Feed.zig");
 const View = @import("view/root.zig").View;
 const row_view = @import("view/row.zig");
-const ui_content = @import("../ui/content.zig");
+const ui_content = @import("../protocol/content.zig");
 
 /// The feed that the pane shows. Panes on the same agent share it.
 feed: *Feed,
