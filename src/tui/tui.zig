@@ -1007,17 +1007,59 @@ pub const Tui = struct {
         }
     }
 
-    fn collectActionHints(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Screen.KeyHint {
-        var out: std.ArrayList(Screen.KeyHint) = .empty;
-        for (self.pane.feed.hints) |action| {
-            if (!self.isActionHint(action)) continue;
+    fn formatQueuedHints(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        feed: *const Feed,
+    ) std.mem.Allocator.Error![]const u8 {
+        if (feed.queued.items.len == 0) return "";
+        var out: std.Io.Writer.Allocating = .init(arena);
+        for (feed.hints) |action| {
+            if (action.source != .core) continue;
+            const is_queued = std.mem.eql(u8, action.name, actions.recall.name) or
+                std.mem.eql(u8, action.name, actions.send_now.name);
+            if (!is_queued) continue;
             const key = self.keyForAction(action.name) orelse continue;
-            try out.append(arena, .{
-                .key = try arena.dupe(u8, key),
-                .label = try arena.dupe(u8, action.label),
-            });
+            out.writer.writeAll(if (out.written().len == 0) "" else " \u{b7} ") catch return error.OutOfMemory;
+            out.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
         }
-        return out.items;
+        return out.written();
+    }
+
+    fn syncToolActionHints(self: *Tui, feed: *Feed) !void {
+        var active_id: ?[]const u8 = null;
+        var active_actions: []const protocol.Action = &.{};
+        var idx = feed.transcript.items.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const item = &feed.transcript.items.items[idx];
+            if (item.* != .tool) continue;
+            const tool = &item.tool;
+            if (tool.state == .running and tool.actions.len > 0) {
+                active_id = tool.id;
+                active_actions = tool.actions;
+                break;
+            }
+        }
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var out: std.Io.Writer.Allocating = .init(arena);
+        if (active_id != null) {
+            for (active_actions) |tool_action| {
+                const advertised = for (feed.hints) |hint| {
+                    if (hint.source == .core and std.mem.eql(u8, hint.name, tool_action.name)) break hint;
+                } else continue;
+                const key = self.keyForAction(advertised.name) orelse continue;
+                out.writer.writeAll(if (out.written().len == 0) "" else " \u{b7} ") catch return error.OutOfMemory;
+                out.writer.print("{s} {s}", .{ key, advertised.label }) catch return error.OutOfMemory;
+            }
+        }
+        const generation = feed.transcript.generation;
+        try feed.transcript.setActionHint(active_id, out.written());
+        if (feed.transcript.generation == generation) return;
+        self.screen.last = null;
+        self.forgetFrames(feed);
     }
 
     fn armTimer(self: *Tui, wait_ms: i64, comptime on_tick: fn (*Tui, *vxfw.EventContext) anyerror!void) !void {
@@ -1471,6 +1513,11 @@ pub const Tui = struct {
                     .selection,
                     .models,
                     .usage,
+                    .tool_start,
+                    .tool_result,
+                    .queued_prompt,
+                    .prompts_returned,
+                    .prompt_start,
                     .actions,
                     .status,
                     .vars,
@@ -2293,6 +2340,7 @@ pub const Tui = struct {
         self.screen.footer_rows = &.{};
         for (self.workspace.panes.items) |pane| {
             pane.view.borders = .{ &.{}, &.{} };
+            pane.view.queued_hint = "";
             pane.view.job_rows = &.{};
             pane.view.job_rows_collapsible = false;
             pane.view.job_rows_toggled = false;
@@ -2325,6 +2373,8 @@ pub const Tui = struct {
                 try chrome.expandRow(arena, editor.top, shown),
                 try chrome.expandRow(arena, editor.bottom, shown),
             };
+            try self.syncToolActionHints(pane.feed);
+            pane.view.queued_hint = try self.formatQueuedHints(arena, pane.feed);
             pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
             pane.bar = try self.paneBar(arena, pane.feed, status.now_ms, &changes_at);
             pane.view.retry_text = if (self.restart_pending) |reason|
@@ -2334,22 +2384,14 @@ pub const Tui = struct {
             else
                 null;
         }
-        if (self.dialogs.isEmpty()) {
-            if (self.keymap.hints_visible) {
-                self.screen.key_hints_prefix = if (self.keymap.pending_keys_len > 0)
-                    status.keys
-                else if (self.keymap.mode_depth > 0)
-                    status.mode
-                else
-                    "keys";
-                self.screen.key_hints = try self.keymap.collectHints(arena, self.hintContext());
-            } else if (self.options.key_hints > 0) {
-                const action_hints = try self.collectActionHints(arena);
-                if (action_hints.len > 0) {
-                    self.screen.key_hints_prefix = "actions";
-                    self.screen.key_hints = action_hints;
-                }
-            }
+        if (self.keymap.hints_visible and self.dialogs.isEmpty()) {
+            self.screen.key_hints_prefix = if (self.keymap.pending_keys_len > 0)
+                status.keys
+            else if (self.keymap.mode_depth > 0)
+                status.mode
+            else
+                "keys";
+            self.screen.key_hints = try self.keymap.collectHints(arena, self.hintContext());
         }
         if (changes_at) |at| try self.armTimer(at - status.now_ms, onClockTick);
         try self.animate();
@@ -3184,11 +3226,17 @@ pub const Tui = struct {
                     true,
                     selected,
                     false,
+                    "",
                     changes_at,
                 );
             }
             return rows;
         }
+
+        const jobs_hint: []const u8 = if (self.keymap.keyForMode("jobs")) |key|
+            try arena.print("{s} Jobs", .{key})
+        else
+            "";
 
         if (ordered.len <= self.options.jobs.max_rows) {
             pane.jobs_expanded = false;
@@ -3202,6 +3250,7 @@ pub const Tui = struct {
                     false,
                     false,
                     false,
+                    if (row_i == 0) jobs_hint else "",
                     changes_at,
                 );
             }
@@ -3210,7 +3259,7 @@ pub const Tui = struct {
 
         std.debug.assert(ordered.len >= 2);
         pane.view.job_rows_collapsible = true;
-        const summary = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded);
+        const summary = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded, jobs_hint);
         if (!pane.jobs_expanded) {
             return try arena.dupe(chrome.Row, &.{summary});
         }
@@ -3225,6 +3274,7 @@ pub const Tui = struct {
                 false,
                 false,
                 true,
+                "",
                 changes_at,
             );
         }
@@ -3236,6 +3286,7 @@ pub const Tui = struct {
         theme: *const view_theme.Theme,
         count: usize,
         expanded: bool,
+        hint: []const u8,
     ) std.mem.Allocator.Error!chrome.Row {
         std.debug.assert(count >= 2);
         const left = try arena.dupe(row_view.Span, &.{
@@ -3253,7 +3304,9 @@ pub const Tui = struct {
                 .resolved = theme.decoration,
             },
         });
-        return try arena.dupe(row_view.Segment, &.{left});
+        if (hint.len == 0) return try arena.dupe(row_view.Segment, &.{left});
+        const right = try arena.dupe(row_view.Span, &.{.{ .text = hint, .style = .{ .role = .hint } }});
+        return try arena.dupe(row_view.Segment, &.{ left, right });
     }
 
     fn formatJobRow(
@@ -3264,6 +3317,7 @@ pub const Tui = struct {
         in_jobs_mode: bool,
         selected: bool,
         indent: bool,
+        hint: []const u8,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!chrome.Row {
         var left: std.ArrayList(row_view.Span) = .empty;
@@ -3345,8 +3399,13 @@ pub const Tui = struct {
             if (jobStatusIsError(status, job.code)) .err else .muted
         else
             .muted;
-        const right = try arena.dupe(row_view.Span, &.{.{ .text = right_text, .style = .{ .role = right_role } }});
-        return try arena.dupe(row_view.Segment, &.{ left.items, right });
+        var right_spans: std.ArrayList(row_view.Span) = .empty;
+        if (hint.len > 0) {
+            try right_spans.append(arena, .{ .text = hint, .style = .{ .role = .hint } });
+            try right_spans.append(arena, .{ .text = " \u{b7} ", .style = .{ .role = .muted } });
+        }
+        try right_spans.append(arena, .{ .text = right_text, .style = .{ .role = right_role } });
+        return try arena.dupe(row_view.Segment, &.{ left.items, right_spans.items });
     }
 
     fn shortJobSuffix(id: []const u8) []const u8 {
@@ -6974,38 +7033,80 @@ fn expectFooter(tui: *const Tui, want: []const []const u8) !void {
     for (want, shown.items) |text, got| try testing.expectEqualStrings(text, got);
 }
 
-test "action hints show in the key-hints popup after their delay and skip interrupt alone" {
+test "action hints show inline on running tools, queued prompts, and background jobs without popping up key_hints" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.events);
     harness.tui.pane.feed.hints_timing = .{ .delay_ms = 20 };
 
-    try harness.allow(&.{"interrupt"});
-    try expectActionPopup(&harness, "", &.{});
-    try harness.allow(&.{ "bash.stop", "interrupt" });
-    try expectActionPopup(&harness, "actions", &.{"bash.stop"});
-    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
-    try expectActionPopup(&harness, "actions", &.{"bash.stop"});
-    try harness.allow(&.{ "bash.stop", "interrupt" });
-    try expectActionPopup(&harness, "actions", &.{"bash.stop"});
-    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
-    try harness.applyUntilTick();
-    try expectActionPopup(&harness, "actions", &.{ "bash.stop", "bash.background" });
-    try harness.setOptions("{\"key_hints\":0}");
-    try expectActionPopup(&harness, "", &.{});
-    try harness.setOptions("{\"key_hints\":500}");
-    try expectActionPopup(&harness, "actions", &.{ "bash.stop", "bash.background" });
-    try harness.allow(&.{"interrupt"});
-    try expectActionPopup(&harness, "", &.{});
-}
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
+    } });
+    const tool_actions = try testing.allocator.alloc(protocol.Action, 2);
+    tool_actions[0] = .{ .name = try dupe("bash.stop"), .label = try dupe("Stop") };
+    tool_actions[1] = .{ .name = try dupe("bash.background"), .label = try dupe("Run in background") };
+    try harness.apply(.{ .tool_start = .{
+        .call_id = try dupe("c1"),
+        .started_ms = 1000,
+        .actions = tool_actions,
+    } });
 
-fn expectActionPopup(harness: *Harness, prefix: []const u8, labels: []const []const u8) !void {
-    try testing.expectEqualStrings(prefix, harness.tui.screen.key_hints_prefix);
-    try testing.expectEqual(labels.len, harness.tui.screen.key_hints.len);
-    for (labels, harness.tui.screen.key_hints) |label, hint| {
-        try testing.expectEqualStrings(label, hint.label);
-    }
+    try harness.allow(&.{"interrupt"});
+    try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
+    try testing.expectEqualStrings("", harness.tui.pane.feed.transcript.items.items[0].tool.action_hint);
+
+    try harness.allow(&.{ "bash.stop", "interrupt" });
+    try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
+    try testing.expectEqualStrings(
+        "alt+x bash.stop",
+        harness.tui.pane.feed.transcript.items.items[0].tool.action_hint,
+    );
+
+    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
+    try testing.expectEqualStrings(
+        "alt+x bash.stop",
+        harness.tui.pane.feed.transcript.items.items[0].tool.action_hint,
+    );
+    try harness.applyUntilTick();
+    try testing.expectEqualStrings(
+        "alt+x bash.stop \u{b7} alt+b bash.background",
+        harness.tui.pane.feed.transcript.items.items[0].tool.action_hint,
+    );
+
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("next task") } });
+    try harness.allow(&.{ "recall", "send_now", "interrupt" });
+    try harness.applyUntilTick();
+    try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
+    try testing.expectEqualStrings(
+        "alt+up recall \u{b7} alt+enter send_now",
+        harness.tui.pane.view.queued_hint,
+    );
+
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("c1"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "ok" }}),
+        .is_error = false,
+        .time = 2000,
+        .elapsed_ms = 1000,
+    } });
+    try testing.expectEqualStrings("", harness.tui.pane.feed.transcript.items.items[0].tool.action_hint);
+
+    try harness.apply(.{ .job_start = .{
+        .id = try dupe("s/1"),
+        .agent = try dupe(harness.tui.agentOf(harness.tui.pane.feed)),
+        .call = try dupe("c1"),
+        .tool = try dupe("bash"),
+        .summary = try dupe("sleep 10"),
+        .started_ms = 1000,
+    } });
+    try testing.expectEqual(@as(usize, 1), harness.tui.pane.view.job_rows.len);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const right = try row_view.plain(arena_state.allocator(), harness.tui.pane.view.job_rows[0][1]);
+    try testing.expect(std.mem.startsWith(u8, right, "ctrl+s>b Jobs \u{b7} "));
 }
 
 test "a footer that shows the time since the run started counts up each second" {

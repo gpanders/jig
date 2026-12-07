@@ -58,6 +58,7 @@ pub const ToolResult = struct {
     progress: []const u8 = "",
     progress_display: ui_content.Block = .{},
     agent_line: []const u8 = "",
+    action_hint: []const u8 = "",
     job_running: bool = false,
     job_status: ?protocol.Job.Status = null,
     job_code: ?u32 = null,
@@ -305,6 +306,10 @@ pub const Transcript = struct {
                     const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
                     freeActions(self.gpa, tool.actions);
                     tool.actions = &.{};
+                    if (tool.action_hint.len > 0) {
+                        self.gpa.free(tool.action_hint);
+                        tool.action_hint = "";
+                    }
                     if (!tool.job_running) {
                         tool.output.clearAndFree(self.gpa);
                         self.clearToolProgress(tool);
@@ -869,6 +874,23 @@ pub const Transcript = struct {
         self.generation +%= 1;
     }
 
+    pub fn setActionHint(self: *Transcript, call_id: ?[]const u8, text: []const u8) !void {
+        self.items.lockPointers();
+        defer self.items.unlockPointers();
+        for (self.items.items) |*item| {
+            if (item.* != .tool) continue;
+            const tool = &item.tool;
+            const target = if (call_id) |id| std.mem.eql(u8, tool.id, id) else false;
+            const wanted = if (target) text else "";
+            if (std.mem.eql(u8, tool.action_hint, wanted)) continue;
+            const copy: []const u8 = if (wanted.len > 0) try self.gpa.dupe(u8, wanted) else "";
+            if (tool.action_hint.len > 0) self.gpa.free(tool.action_hint);
+            tool.action_hint = copy;
+            tool.revision +%= 1;
+            self.generation +%= 1;
+        }
+    }
+
     pub fn setJobProgress(self: *Transcript, call_id: []const u8, text: []const u8, display: ui_content.Block) void {
         if (call_id.len == 0) return;
         self.items.lockPointers();
@@ -1052,6 +1074,7 @@ pub const Transcript = struct {
                     tool.progress_display.deinit(gpa);
                     if (tool.tokens.len > 0) gpa.free(tool.tokens);
                     if (tool.agent_line.len > 0) gpa.free(tool.agent_line);
+                    if (tool.action_hint.len > 0) gpa.free(tool.action_hint);
                     gpa.free(tool.pictures);
                     gpa.free(tool.output.allocatedSlice());
                 },

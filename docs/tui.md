@@ -42,7 +42,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
 | `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
 | `jobs.max_rows` | `1` | Running background job rows shown directly above a pane's editor before they collapse into one expandable summary row. A pane shows the jobs that its agent started. Set to `0` to hide the automatic strip. |
-| `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys, and enables the contextual action hints popup (`0` turns popups off). |
+| `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. `marks.running` and `marks.background` animate a spinner when `spinner` is set.
 

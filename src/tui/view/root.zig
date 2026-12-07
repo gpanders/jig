@@ -283,9 +283,8 @@ pub const View = struct {
     /// The last press of the left button, which a quick press at the same
     /// place counts on from.
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
-    /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const protocol.QueuedPrompt = &.{},
-    /// Active retry notice shown in warning style below the transcript.
+    queued_hint: []const u8 = "",
     retry_text: ?[]const u8 = null,
     /// Running-jobs strip or `jobs` mode rows shown above the editor box.
     job_rows: []const []const row_view.Segment = &.{},
@@ -660,29 +659,43 @@ pub const View = struct {
                 .surface = drawn,
             });
         }
-        for (self.queued[self.queued.len - queued_rows ..], queued_top..) |prompt, row| {
+        for (self.queued[self.queued.len - queued_rows ..], queued_top.., 0..) |prompt, row, idx| {
             const sender = if (prompt.from.len == 0)
                 ""
             else
                 try ctx.arena.print("agent {s}: ", .{protocol.agentNumber(prompt.from)});
-            const segments = try ctx.arena.dupe(vaxis.Segment, &.{
-                .{ .text = sender, .style = self.theme.queued },
-                .{
-                    .text = prompt.text[0 .. std.mem.findScalar(u8, prompt.text, '\n') orelse prompt.text.len],
-                    .style = self.theme.queued,
-                },
-            });
-            const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
-            text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-            const marked = try gutters.gutter(
-                ctx.arena,
-                .{ .glyph = "\u{21b3}", .style = self.theme.queued },
-                text.widget(),
-            );
-            try children.append(ctx.arena, .{
-                .origin = .{ .row = @intCast(row), .col = 0 },
-                .surface = try marked.draw(rowContext(ctx, size.width, 1)),
-            });
+            const first_line = prompt.text[0 .. std.mem.findScalar(u8, prompt.text, '\n') orelse prompt.text.len];
+            if (idx == 0 and self.queued_hint.len > 0) {
+                const left = try ctx.arena.dupe(row_view.Span, &.{
+                    .{ .text = "  \u{21b3} ", .resolved = self.theme.queued },
+                    .{ .text = sender, .resolved = self.theme.queued },
+                    .{ .text = first_line, .resolved = self.theme.queued },
+                });
+                const right = try ctx.arena.dupe(row_view.Span, &.{
+                    .{ .text = self.queued_hint, .style = .{ .role = .hint } },
+                });
+                const row_segments = try ctx.arena.dupe(row_view.Segment, &.{ left, right });
+                try children.append(ctx.arena, .{
+                    .origin = .{ .row = @intCast(row), .col = 0 },
+                    .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, row_segments, .{}),
+                });
+            } else {
+                const segments = try ctx.arena.dupe(vaxis.Segment, &.{
+                    .{ .text = sender, .style = self.theme.queued },
+                    .{ .text = first_line, .style = self.theme.queued },
+                });
+                const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
+                text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+                const marked = try gutters.gutter(
+                    ctx.arena,
+                    .{ .glyph = "\u{21b3}", .style = self.theme.queued },
+                    text.widget(),
+                );
+                try children.append(ctx.arena, .{
+                    .origin = .{ .row = @intCast(row), .col = 0 },
+                    .surface = try marked.draw(rowContext(ctx, size.width, 1)),
+                });
+            }
         }
         for (self.job_rows[0..jobs_rows], jobs_top.., 0..) |segments, row, idx| {
             const owner = if (idx == 0 and self.job_rows_collapsible)

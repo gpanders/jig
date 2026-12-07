@@ -722,6 +722,15 @@ const Header = struct {
                 });
             }
             try appendAgentLine(arena, &summary_segments, tool, theme);
+            if (tool.action_hint.len > 0) {
+                if (summary_segments.items.len > 0) {
+                    try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                }
+                try summary_segments.append(arena, .{
+                    .text = tool.action_hint,
+                    .style = theme.role(.hint),
+                });
+            }
             if (tool.started_ms) |started_ms| {
                 if (summary_segments.items.len > 0) {
                     try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });

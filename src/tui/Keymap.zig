@@ -658,7 +658,6 @@ pub fn matchScope(self: *const Keymap, key: vaxis.Key, mode: ?[]const u8, dialog
     };
 }
 
-/// Returns the canonical key spelling for the newest global binding of `action_name`.
 pub fn keyForAction(self: *const Keymap, action_name: []const u8) ?[]const u8 {
     var index = self.bindings.items.len;
     while (index > 0) {
@@ -667,6 +666,31 @@ pub fn keyForAction(self: *const Keymap, action_name: []const u8) ?[]const u8 {
         if (binding.mode != null) continue;
         const name = binding.action orelse continue;
         if (std.mem.eql(u8, name, action_name)) return binding.key_text;
+    }
+    return null;
+}
+
+pub fn keyForMode(self: *const Keymap, mode_name: []const u8) ?[]const u8 {
+    const Args = struct { name: ?[]const u8 = null };
+    var index = self.bindings.items.len;
+    while (index > 0) {
+        index -= 1;
+        const binding = self.bindings.items[index];
+        if (binding.mode != null) continue;
+        const action = binding.action orelse continue;
+        if (!std.mem.eql(u8, action, "tui.enter_mode")) continue;
+        if (binding.args.len == 0) continue;
+        var buf: [256]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const parsed = std.json.parseFromSliceLeaky(
+            Args,
+            fba.allocator(),
+            binding.args,
+            .{ .ignore_unknown_fields = true },
+        ) catch continue;
+        if (parsed.name) |name| {
+            if (std.mem.eql(u8, name, mode_name)) return binding.key_text;
+        }
     }
     return null;
 }
