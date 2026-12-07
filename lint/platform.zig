@@ -1,0 +1,153 @@
+const std = @import("std");
+const Io = std.Io;
+const Ast = std.zig.Ast;
+const Allocator = std.mem.Allocator;
+const Finding = @import("Finding.zig");
+const Source = @import("Source.zig");
+
+pub const name = "platform";
+
+pub const Count = struct {
+    path: []const u8,
+    uses: u32,
+};
+
+pub const Config = struct {
+    root: []const u8,
+    namespaces: []const []const u8,
+    baseline: []const Count = &.{},
+};
+
+pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
+    for (try Source.all(arena, io, config.root)) |source| {
+        try checkFile(arena, config, source.path, source.ast, findings);
+    }
+}
+
+fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findings: *std.ArrayList(Finding)) !void {
+    const tags = ast.tokens.items(.tag);
+    var aliases: std.ArrayList([]const u8) = .empty;
+    for (tags, 0..) |tag, index| {
+        if (tag != .keyword_const or index + 3 >= tags.len) continue;
+        if (tags[index + 1] != .identifier or tags[index + 2] != .equal) continue;
+        if (!isNamespace(config, ast, @intCast(index + 3))) continue;
+        var end = index + 6;
+        while (end + 1 < tags.len and tags[end] == .period and tags[end + 1] == .identifier) end += 2;
+        if (end < tags.len and tags[end] == .semicolon) try aliases.append(arena, ast.tokenSlice(@intCast(index + 1)));
+    }
+
+    var uses: u32 = 0;
+    var first: ?Ast.TokenIndex = null;
+    for (tags, 0..) |tag, index| {
+        const token: Ast.TokenIndex = @intCast(index);
+        const used = isNamespace(config, ast, token) or
+            (tag == .identifier and index + 1 < tags.len and tags[index + 1] == .period and
+                (index == 0 or tags[index - 1] != .period) and isAlias(aliases.items, ast.tokenSlice(token)));
+        if (!used) continue;
+        uses += 1;
+        if (first == null) first = token;
+    }
+
+    const allowed = for (config.baseline) |entry| {
+        if (std.mem.eql(u8, entry.path, path)) break entry.uses;
+    } else 0;
+    if (uses == allowed) return;
+
+    const fix = if (uses > allowed)
+        "use a cross-platform std API, or move the call behind a platform interface (AGENTS.md design goal 2)"
+    else
+        "lower it in lint/config.zon";
+    try findings.append(arena, .{
+        .code = "J008",
+        .path = try arena.print("{s}/{s}", .{ config.root, path }),
+        .line = if (first) |token| ast.tokenLocation(0, token).line + 1 else 1,
+        .message = try arena.print("{d} uses of std.posix or std.c, the baseline allows {d}: {s}", .{
+            uses,
+            allowed,
+            fix,
+        }),
+    });
+}
+
+fn isNamespace(config: Config, ast: Ast, token: Ast.TokenIndex) bool {
+    const tags = ast.tokens.items(.tag);
+    if (token + 2 >= tags.len or tags[token] != .identifier or tags[token + 1] != .period) return false;
+    if (token > 0 and tags[token - 1] == .period) return false;
+    if (!std.mem.eql(u8, ast.tokenSlice(token), "std")) return false;
+    const field = ast.tokenSlice(token + 2);
+    for (config.namespaces) |namespace| {
+        if (std.mem.eql(u8, namespace, field)) return true;
+    }
+
+    return false;
+}
+
+fn isAlias(aliases: []const []const u8, identifier: []const u8) bool {
+    for (aliases) |alias| {
+        if (std.mem.eql(u8, alias, identifier)) return true;
+    }
+
+    return false;
+}
+
+const testing = std.testing;
+
+const test_config: Config = .{
+    .root = "src",
+    .namespaces = &.{ "posix", "c" },
+    .baseline = &.{.{ .path = "net/http.zig", .uses = 5 }},
+};
+
+fn found(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const []const u8 {
+    var findings: std.ArrayList(Finding) = .empty;
+    try checkFile(arena, test_config, path, try Ast.parse(arena, source, .{}), &findings);
+    const lines = try arena.alloc([]const u8, findings.items.len);
+    for (findings.items, lines) |finding, *line| line.* = try arena.print("{f}", .{finding});
+    return lines;
+}
+
+const sample =
+    \\const std = @import("std");
+    \\const posix = std.posix;
+    \\const fs = std.fs;
+    \\fn f() void {
+    \\    _ = posix.getpid();
+    \\    _ = std.c.getpid();
+    \\    _ = fs.path.sep;
+    \\    const system = std.posix.system;
+    \\    _ = system.getpid();
+    \\    const c: u8 = 'a';
+    \\    _ = c;
+    \\}
+    \\
+;
+
+test "uses of std.posix and std.c and their aliases count against the baseline" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(0, (try found(arena, "net/http.zig", sample)).len);
+
+    const lines = try found(arena, "tui/tui.zig", sample);
+    try testing.expectEqual(1, lines.len);
+    try testing.expectEqualStrings(
+        "J008: src/tui/tui.zig:2: 5 uses of std.posix or std.c, the baseline allows 0: " ++
+            "use a cross-platform std API, or move the call behind a platform interface (AGENTS.md design goal 2)",
+        lines[0],
+    );
+}
+
+test "a file below its baseline is reported so the baseline only goes down" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const lines = try found(arena_state.allocator(), "net/http.zig",
+        \\const std = @import("std");
+        \\const c = std.c;
+        \\
+    );
+    try testing.expectEqual(1, lines.len);
+    try testing.expectEqualStrings(
+        "J008: src/net/http.zig:2: 1 uses of std.posix or std.c, the baseline allows 5: lower it in lint/config.zon",
+        lines[0],
+    );
+}
