@@ -4,7 +4,7 @@ const std = @import("std");
 
 const content = @import("content.zig");
 const models = @import("../models.zig");
-const provider = @import("../provider.zig");
+const provider = @import("../providers/provider.zig");
 
 pub const Hint = struct {
     name: []const u8,

@@ -3,8 +3,8 @@
 //! `<server>__<tool>`.
 
 const std = @import("std");
-const auth = @import("auth.zig");
-const config = @import("config.zig");
+const auth = @import("providers/auth.zig");
+const config = @import("providers/config.zig");
 const http_client = @import("net/http.zig");
 const oauth = @import("net/oauth.zig");
 const owned = @import("base/owned.zig");

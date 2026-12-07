@@ -1,7 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
-const provider = @import("../provider.zig");
+const provider = @import("../providers/provider.zig");
 const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const Registry = @import("../registry.zig").Registry;

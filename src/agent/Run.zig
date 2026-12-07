@@ -9,7 +9,7 @@
 
 const std = @import("std");
 
-const provider = @import("../provider.zig");
+const provider = @import("../providers/provider.zig");
 
 const assert = std.debug.assert;
 

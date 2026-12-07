@@ -1,7 +1,7 @@
 //! A scripted provider for offline UI and loop work.
 
 const std = @import("std");
-const provider = @import("../provider.zig");
+const provider = @import("provider.zig");
 const Latch = @import("../base/Latch.zig");
 const agent_tool = @import("../tools/agent.zig");
 

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const models = @import("../models.zig");
-const provider = @import("../provider.zig");
+const provider = @import("provider.zig");
 const tools = @import("../tools.zig");
 const http = @import("http.zig");
 const chaining = @import("chain.zig");

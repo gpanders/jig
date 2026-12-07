@@ -2,10 +2,10 @@
 //! discovery, RFC 7591 Dynamic Client Registration, and token refresh.
 
 const std = @import("std");
-const config = @import("../config.zig");
+const config = @import("../providers/config.zig");
 const http_client = @import("http.zig");
 const owned = @import("../base/owned.zig");
-const provider = @import("../provider.zig");
+const provider = @import("../providers/provider.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

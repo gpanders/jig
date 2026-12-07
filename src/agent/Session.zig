@@ -8,7 +8,7 @@ const logging = @import("../base/log.zig");
 
 const log = logging.Scoped(.session);
 
-const provider = @import("../provider.zig");
+const provider = @import("../providers/provider.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const models = @import("../models.zig");

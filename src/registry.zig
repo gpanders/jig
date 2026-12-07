@@ -2,7 +2,7 @@
 //! during startup.
 
 const std = @import("std");
-const provider = @import("provider.zig");
+const provider = @import("providers/provider.zig");
 const system_prompt = @import("prompt/prompt.zig");
 const tools = @import("tools.zig");
 

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const models = @import("models.zig");
-const provider = @import("provider.zig");
+const provider = @import("providers/provider.zig");
 
 const Message = provider.Message;
 

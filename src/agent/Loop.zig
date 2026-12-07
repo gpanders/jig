@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-const provider = @import("../provider.zig");
+const provider = @import("../providers/provider.zig");
 const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
 const models = @import("../models.zig");

@@ -1,11 +1,11 @@
 //! Streams replies over HTTP and server-sent events, in the API shape of each model.
 
 const std = @import("std");
-const auth = @import("../auth.zig");
+const auth = @import("auth.zig");
 const http_client = @import("../net/http.zig");
 const logging = @import("../base/log.zig");
 const models = @import("../models.zig");
-const provider = @import("../provider.zig");
+const provider = @import("provider.zig");
 const Latch = @import("../base/Latch.zig");
 const chat_completions = @import("chat_completions.zig");
 const anthropic_messages = @import("anthropic_messages.zig");

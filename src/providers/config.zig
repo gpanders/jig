@@ -1,8 +1,8 @@
 //! The providers, the models and the defaults of jig.
 
 const std = @import("std");
-const models = @import("models.zig");
-const trace = @import("base/trace.zig");
+const models = @import("../models.zig");
+const trace = @import("../base/trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
