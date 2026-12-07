@@ -73,7 +73,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 
 ## Docs
 
-Ensure docs (`docs/*.md`), Lua type definitions (`src/jig.lua`), and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content as well as violations of writing style rules.
+Ensure docs (`docs/*.md`), Lua type definitions (`src/lua/jig.lua`), and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content as well as violations of writing style rules.
 
 ## Zig
 

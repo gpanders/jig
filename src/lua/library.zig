@@ -2,16 +2,16 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const Journal = @import("session/Journal.zig");
+const Journal = @import("../session/Journal.zig");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
 const LuaActor = @import("LuaActor.zig");
-const models = @import("models.zig");
-const provider = @import("providers/provider.zig");
-const sandbox = @import("sandbox/sandbox.zig");
-const tools = @import("tools/tools.zig");
-const ui_status = @import("protocol/status.zig");
-const Latch = @import("base/Latch.zig");
+const models = @import("../models.zig");
+const provider = @import("../providers/provider.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const tools = @import("../tools/tools.zig");
+const ui_status = @import("../protocol/status.zig");
+const Latch = @import("../base/Latch.zig");
 
 const c = lua.c;
 const State = lua.State;

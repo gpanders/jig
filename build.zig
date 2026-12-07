@@ -97,8 +97,7 @@ pub fn build(b: *std.Build) void {
     } else {
         b.installArtifact(exe);
     }
-    // For the Lua language server, which reads init.lua with these definitions.
-    b.installFile("src/jig.lua", "share/jig/types/jig.lua");
+    b.installFile("src/lua/jig.lua", "share/jig/types/jig.lua");
     b.installFile("src/tui/options.lua", "share/jig/types/tui.lua");
     // The docs that jig names in its system prompt and that `jig docs` searches.
     b.installDirectory(

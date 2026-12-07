@@ -3,31 +3,31 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const auth = @import("providers/auth.zig");
-const Core = @import("core/core.zig").Core;
-const compaction = @import("core/compaction.zig");
-const agents = @import("prompt/agents.zig");
-const config = @import("providers/config.zig");
+const auth = @import("../providers/auth.zig");
+const Core = @import("../core/core.zig").Core;
+const compaction = @import("../core/compaction.zig");
+const agents = @import("../prompt/agents.zig");
+const config = @import("../providers/config.zig");
 const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
-const trace = @import("base/trace.zig");
-const mcp = @import("tools/mcp.zig");
-const models = @import("models.zig");
-const protocol = @import("protocol/protocol.zig");
-const provider = @import("providers/provider.zig");
-const registry = @import("tools/registry.zig");
-const system_prompt = @import("prompt/prompt.zig");
-const sandbox = @import("sandbox/sandbox.zig");
-const shims = @import("sandbox/shims.zig");
-const Store = @import("session/Store.zig");
-const tools = @import("tools/tools.zig");
-const ui_status = @import("protocol/status.zig");
-const dialogs = @import("protocol/dialog.zig");
-const actions = @import("protocol/actions.zig");
-const Vars = @import("core/Vars.zig");
-const Latch = @import("base/Latch.zig");
-const Ended = @import("protocol/Ended.zig");
-const Journal = @import("session/Journal.zig");
+const trace = @import("../base/trace.zig");
+const mcp = @import("../tools/mcp.zig");
+const models = @import("../models.zig");
+const protocol = @import("../protocol/protocol.zig");
+const provider = @import("../providers/provider.zig");
+const registry = @import("../tools/registry.zig");
+const system_prompt = @import("../prompt/prompt.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const shims = @import("../sandbox/shims.zig");
+const Store = @import("../session/Store.zig");
+const tools = @import("../tools/tools.zig");
+const ui_status = @import("../protocol/status.zig");
+const dialogs = @import("../protocol/dialog.zig");
+const actions = @import("../protocol/actions.zig");
+const Vars = @import("../core/Vars.zig");
+const Latch = @import("../base/Latch.zig");
+const Ended = @import("../protocol/Ended.zig");
+const Journal = @import("../session/Journal.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -6383,7 +6383,7 @@ fn varNewIndex(state_or_null: ?State) callconv(.c) c_int {
 }
 
 const testing = std.testing;
-const helpers = @import("testing.zig");
+const helpers = @import("../testing.zig");
 
 /// A host with a registry builder. Do not move it after `init`.
 pub const TestHost = struct {
@@ -7807,7 +7807,7 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
 }
 
 test "turn_start does not parse or encode untouched tool schemas" {
-    const CountingAllocator = @import("base/CountingAllocator.zig");
+    const CountingAllocator = @import("../base/CountingAllocator.zig");
 
     var t: TestHost = undefined;
     try t.init(.{});

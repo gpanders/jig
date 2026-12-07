@@ -263,14 +263,13 @@ test "every name of the Lua API in the docs is in its types" {
     const arena = arena_state.allocator();
     const io = testing.io;
     var names: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ "src/jig.lua", "src/tui/options.lua" }) |path| {
+    for ([_][]const u8{ "src/lua/jig.lua", "src/tui/options.lua" }) |path| {
         try names.appendSlice(
             arena,
             try declared(arena, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))),
         );
     }
     try testing.expect(names.items.len > 20);
-    // Dynamic or user-defined namespaces whose keys cannot be listed statically.
     const open = [_][]const u8{
         "jig.agents.",
         "jig.paths.",
@@ -278,7 +277,6 @@ test "every name of the Lua API in the docs is in its types" {
         "jig.tools.",
         "jig.var.",
     };
-    // Globals exposed only inside the `lua` tool's sandbox VM, not in `init.lua`.
     const lua_sandbox = [_][]const u8{
         "jig.agent",
         "jig.catalog",

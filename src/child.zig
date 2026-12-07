@@ -12,7 +12,7 @@ const Journal = @import("session/Journal.zig");
 const logging = @import("base/log.zig");
 const session_dirs = @import("session/dirs.zig");
 const tools = @import("tools/tools.zig");
-const extension = @import("extension.zig");
+const extension = @import("lua/extension.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
 

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Journal = @import("Journal.zig");
-const lua = @import("../lua.zig");
+const lua = @import("../lua/lua.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
