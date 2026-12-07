@@ -213,8 +213,7 @@ const Clients = struct {
         try self.connections.append(gpa, serial);
     }
 
-    /// Drops every reference to the connection `serial`.
-    fn forget(self: *Clients, gpa: Allocator, serial: u32) void {
+    fn drop(self: *Clients, gpa: Allocator, serial: u32) void {
         if (std.mem.findScalar(u32, self.connections.items, serial)) |index| _ = self.connections.swapRemove(index);
         self.removeUi(gpa, serial);
         if (self.pendingIndex(serial)) |index| self.pending.orderedRemove(index).deinit(gpa);
@@ -1498,7 +1497,7 @@ pub fn main(core: *Core, root: *Session) void {
                 // Requests that the connection sent before it closed wait in
                 // another queue.
                 while (core.inbox.take(core.io)) |incoming| self.handle(incoming);
-                self.forget(closed.serial);
+                self.drop(closed.serial);
                 closed.forgotten.set(core.io);
             },
             .wake => |given| self.deliverWake(given),
@@ -1626,9 +1625,8 @@ fn shouldContinue(self: *Loop) bool {
     return false;
 }
 
-/// Drops every reference to the connection `serial`.
-fn forget(self: *Loop, serial: u32) void {
-    self.clients.forget(self.core.gpa, serial);
+fn drop(self: *Loop, serial: u32) void {
+    self.clients.drop(self.core.gpa, serial);
     for (self.tree.all()) |agent| {
         if (agent.return_to == serial) agent.return_to = null;
     }

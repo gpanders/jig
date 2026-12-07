@@ -2010,29 +2010,29 @@ pub const Host = struct {
                 "the dialog of a hook failed";
             self.showLine(.err, text);
         } else self.showLine(.err, message);
-        var forget: DialogForget = .{ .host = self, .id = reply.id };
-        self.vm.protect(DialogForget, DialogForget.body, &forget) catch |err| switch (err) {
+        var finish: DialogFinish = .{ .host = self, .id = reply.id };
+        self.vm.protect(DialogFinish, DialogFinish.body, &finish) catch |err| switch (err) {
             // Table deletion does not allocate; only a finalizer can fail.
             error.Lua => _ = self.vm.takeError(),
         };
     }
 
     fn removeDialog(self: *Host, id: u32) void {
-        var forget: DialogForget = .{ .host = self, .id = id };
+        var finish: DialogFinish = .{ .host = self, .id = id };
         var work: Job = undefined;
         work.init(self, .task, null);
         defer work.deinit();
-        self.runBody(&work, DialogForget, DialogForget.body, &forget) catch |err| switch (err) {
+        self.runBody(&work, DialogFinish, DialogFinish.body, &finish) catch |err| switch (err) {
             // Table deletion does not allocate; only a finalizer can fail.
             error.Lua => {},
         };
     }
 
-    const DialogForget = struct {
+    const DialogFinish = struct {
         host: *Host,
         id: u32,
 
-        fn body(vm: *lua.Vm, self: *DialogForget) void {
+        fn body(vm: *lua.Vm, self: *DialogFinish) void {
             self.host.finishDialog(vm.state, self.id, null, false);
         }
     };

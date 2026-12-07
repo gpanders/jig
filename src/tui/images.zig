@@ -107,8 +107,7 @@ pub const Uploads = struct {
         self.* = undefined;
     }
 
-    /// Marks every image as missing from the terminal.
-    pub fn forget(self: *Uploads) void {
+    pub fn markMissing(self: *Uploads) void {
         self.sent.unsetAll();
     }
 
@@ -230,7 +229,7 @@ test "each placed image goes to the terminal once, and again after the store emp
     );
 
     out.clearRetainingCapacity();
-    uploads.forget();
+    uploads.markMissing();
     try uploads.send(testing.allocator, &out.writer, &images, &cells);
     try testing.expectEqualStrings("\x1b_Ga=t,f=100,q=2,i=1,m=0;" ++ test_png ++ "\x1b\\", out.written());
 }

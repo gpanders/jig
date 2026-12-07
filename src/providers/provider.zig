@@ -184,8 +184,8 @@ pub const Prompt = struct {
     /// marked with the sender's number. A note stands for images that the
     /// model does not get. A null model gets no note.
     pub fn parts(self: Prompt, model: ?*const models.Entry) [6][]const u8 {
-        const sees = if (model) |entry| entry.images else true;
-        const note: []const u8 = if (self.images.len == 0 or sees)
+        const image_input = if (model) |entry| entry.images else true;
+        const note: []const u8 = if (self.images.len == 0 or image_input)
             ""
         else if (self.text.len > 0)
             "\n" ++ image_left_out

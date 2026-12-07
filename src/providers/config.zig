@@ -842,10 +842,10 @@ test "only models that accept images see them" {
     };
     try testing.expect(built.models.len > seeing.len);
     for (built.models) |model| {
-        const sees = for (seeing) |name| {
+        const image_input = for (seeing) |name| {
             if (std.mem.eql(u8, name, model.name)) break true;
         } else false;
-        testing.expectEqual(sees, model.images) catch |err| {
+        testing.expectEqual(image_input, model.images) catch |err| {
             std.debug.print("{s}/{s}\n", .{ model.provider, model.name });
             return err;
         };

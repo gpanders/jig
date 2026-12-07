@@ -331,13 +331,13 @@ pub const Commands = struct {
         timeout: Io.Duration,
     ) Allocator.Error!Commands {
         var count: usize = 0;
-        for (sources) |source| if (source.command != null and wantsProvider(providers, source.provider)) {
+        for (sources) |source| if (source.command != null and includesProvider(providers, source.provider)) {
             count += 1;
         };
         const entries = try gpa.alloc(Pending, count);
         var index: usize = 0;
         for (sources) |source| if (source.command) |argv| {
-            if (!wantsProvider(providers, source.provider)) continue;
+            if (!includesProvider(providers, source.provider)) continue;
             entries[index] = .{
                 .provider = source.provider,
                 .argv = argv,
@@ -354,7 +354,7 @@ pub const Commands = struct {
         };
     }
 
-    fn wantsProvider(providers: ?[]const config.Provider, name: []const u8) bool {
+    fn includesProvider(providers: ?[]const config.Provider, name: []const u8) bool {
         const list = providers orelse return true;
         for (list) |provider| {
             if (std.mem.eql(u8, provider.name, name)) return true;

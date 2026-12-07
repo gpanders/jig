@@ -195,8 +195,7 @@ pub fn toBottom(self: *Workspace, feed: *const Feed) void {
     }
 }
 
-/// Drops the last frames that point into the items of `feed`.
-pub fn forgetFrames(self: *Workspace, feed: *const Feed) void {
+pub fn dropFrames(self: *Workspace, feed: *const Feed) void {
     for (self.panes.items) |pane| {
         if (pane.feed == feed) pane.view.last = null;
     }

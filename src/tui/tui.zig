@@ -681,7 +681,7 @@ pub const Tui = struct {
         if (self.signal_resize) {
             try self.tty_loop.installResizeHandler();
         }
-        for (self.workspace.feeds.items) |feed| feed.uploads.forget();
+        for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -711,7 +711,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
-        for (self.workspace.feeds.items) |feed| feed.uploads.forget();
+        for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
         // The shell, not jig, got the signals of a resize while jig was stopped.
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
@@ -1059,7 +1059,7 @@ pub const Tui = struct {
         try feed.transcript.setActionHint(active_id, out.written());
         if (feed.transcript.generation == generation) return;
         self.screen.last = null;
-        self.forgetFrames(feed);
+        self.dropFrames(feed);
     }
 
     fn armTimer(self: *Tui, wait_ms: i64, comptime on_tick: fn (*Tui, *vxfw.EventContext) anyerror!void) !void {
@@ -1451,7 +1451,7 @@ pub const Tui = struct {
                     },
                     .tool_call => |call| {
                         self.screen.last = null;
-                        self.forgetFrames(feed);
+                        self.dropFrames(feed);
                         const id = call.id.ptr;
                         feed.transcript.apply(update);
                         if (!feed.prepending) {
@@ -1471,7 +1471,7 @@ pub const Tui = struct {
                     },
                     .tool_progress => |prog| {
                         self.screen.last = null;
-                        self.forgetFrames(feed);
+                        self.dropFrames(feed);
                         const updated_job = self.onToolProgress(prog);
                         feed.transcript.apply(update);
                         if (updated_job and !feed.replaying) try self.showChrome();
@@ -1488,7 +1488,7 @@ pub const Tui = struct {
                     .compaction,
                     => {
                         self.screen.last = null;
-                        self.forgetFrames(feed);
+                        self.dropFrames(feed);
                         feed.transcript.apply(update);
                         if (!feed.replaying and tag != .stream_discard and tag != .tool_start) {
                             self.noteOutput(feed);
@@ -2244,8 +2244,8 @@ pub const Tui = struct {
     }
 
     /// Drops the last frames that point into the items of `feed`.
-    fn forgetFrames(self: *Tui, feed: *const Feed) void {
-        self.workspace.forgetFrames(feed);
+    fn dropFrames(self: *Tui, feed: *const Feed) void {
+        self.workspace.dropFrames(feed);
     }
 
     /// The id of the agent of `feed`. A feed without an agent follows the root.
@@ -3148,7 +3148,7 @@ pub const Tui = struct {
         try feed.transcript.setAgentLine(agent.call, try arena.print("{s}{s}", .{ state, calls }));
         if (feed.transcript.generation == generation) return;
         self.screen.last = null;
-        self.forgetFrames(feed);
+        self.dropFrames(feed);
     }
 
     fn syncTranscriptJobs(self: *Tui, feed: *Feed) void {
