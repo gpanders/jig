@@ -57,7 +57,6 @@ pub fn widget(
     header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms, .children = options.children };
     var body: std.ArrayList(vxfw.Widget) = .empty;
     if (tool.open) {
-        const most = std.math.maxInt(u16) / Region.columns;
         const call = try arena.create(OpenCall);
         call.* = .{ .header = header, .region = .{
             .body = .{
@@ -66,7 +65,7 @@ pub fn widget(
                 .languages = options.languages,
                 .sources = options.sources,
             },
-            .rows = if (options.rows == 0) 0 else @min(options.rows, most),
+            .rows = if (options.rows == 0) 0 else @min(options.rows, Region.max_box_height),
             .scroll = tool.scroll,
             .full = tool.full or options.whole or options.rows == 0,
             .scope = options.scope,
@@ -475,7 +474,7 @@ const Region = struct {
         const height: u32 = @as(u32, above) + result.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
         self.max = 0;
-        const cap: u16 = if (self.rows == 0) std.math.maxInt(u16) / columns else self.rows;
+        const cap: u16 = if (self.rows == 0) max_box_height else self.rows;
         const header = above > 0 and result.size.height > 0 and above <= cap / 2;
         const shown = if (header) result else try stack(ctx.arena, inner, call, result);
         const limit = if (header) cap - above else cap;
