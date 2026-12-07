@@ -4,16 +4,16 @@
 const std = @import("std");
 
 const builtin = @import("builtin");
-const protocol = @import("protocol/protocol.zig");
-const sandbox = @import("sandbox/sandbox.zig");
-const shims = @import("sandbox/shims.zig");
-const runtime = @import("runtime/runtime.zig");
+const protocol = @import("../protocol/protocol.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const shims = @import("../sandbox/shims.zig");
+const runtime = @import("../runtime/runtime.zig");
 const remote = @import("remote.zig");
-const Journal = @import("session/Journal.zig");
-const logging = @import("base/log.zig");
-const session_dirs = @import("session/dirs.zig");
-const tools = @import("tools/tools.zig");
-const extension = @import("lua/extension.zig");
+const Journal = @import("../session/Journal.zig");
+const logging = @import("../base/log.zig");
+const session_dirs = @import("../session/dirs.zig");
+const tools = @import("../tools/tools.zig");
+const extension = @import("../lua/extension.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
 
@@ -447,7 +447,7 @@ const Tail = struct {
 };
 
 const testing = std.testing;
-const helpers = @import("testing.zig");
+const helpers = @import("../testing.zig");
 const Messages = helpers.EventLog(Message);
 
 /// The root agent's id, from the last attach response in `messages`.

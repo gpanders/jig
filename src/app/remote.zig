@@ -4,12 +4,12 @@
 
 const std = @import("std");
 
-const protocol = @import("protocol/protocol.zig");
-const wire = @import("protocol/wire.zig");
-const logging = @import("base/log.zig");
-const Hangup = @import("core/connection.zig").Hangup;
-const Core = @import("core/core.zig").Core;
-const runtime = @import("runtime/runtime.zig");
+const protocol = @import("../protocol/protocol.zig");
+const wire = @import("../protocol/wire.zig");
+const logging = @import("../base/log.zig");
+const Hangup = @import("../core/connection.zig").Hangup;
+const Core = @import("../core/core.zig").Core;
+const runtime = @import("../runtime/runtime.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
 
@@ -425,9 +425,9 @@ fn nextLine(
 }
 
 const testing = std.testing;
-const helpers = @import("testing.zig");
-const models = @import("providers/models.zig");
-const Connection = @import("core/connection.zig").Connection;
+const helpers = @import("../testing.zig");
+const models = @import("../providers/models.zig");
+const Connection = @import("../core/connection.zig").Connection;
 
 const Requests = helpers.EventLog(Request);
 const Messages = helpers.EventLog(Message);
@@ -1080,7 +1080,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
 }
 
 test "a TUI behind pipes shows the prompt and the reply of the core" {
-    const tuis = @import("tui/tui.zig");
+    const tuis = @import("../tui/tui.zig");
     const vaxis = @import("vaxis");
     const io = testing.io;
 
