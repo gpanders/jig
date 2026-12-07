@@ -1084,7 +1084,6 @@ fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
     };
 }
 
-
 /// One widget above another.
 const Stacked = struct {
     top: vxfw.Widget,

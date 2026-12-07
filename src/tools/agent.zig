@@ -447,7 +447,6 @@ const Sent = struct {
         self.interrupt = interrupt;
         return .{ .text = "sent" };
     }
-
 };
 
 fn sendMessage(sent: *Sent, args_json: []const u8) tools.Result {

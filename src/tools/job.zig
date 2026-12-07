@@ -1920,22 +1920,21 @@ test "tools that define their own background parameter keep it untouched" {
     try builder.register(.{
         .name = "render_img",
         .description = "Draws an image.",
-        .parameters_json =
-            "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\",\"description\":\"fill\"}}}",
+        .parameters_json = "{\"type\":\"object\",\"properties\":" ++
+            "{\"background\":{\"type\":\"string\",\"description\":\"fill\"}}}",
         .execute = Echo.run,
     });
     try builder.register(.{
         .name = "cutout",
         .description = "Removes background.",
-        .parameters_json =
-            "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"boolean\",\"description\":\"keep\"}}}",
+        .parameters_json = "{\"type\":\"object\",\"properties\":" ++
+            "{\"background\":{\"type\":\"boolean\",\"description\":\"keep\"}}}",
         .execute = Echo.run,
     });
     try builder.register(.{
         .name = "always_with_bg",
         .description = "Always runs in background with own background arg.",
-        .parameters_json =
-            "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\"}}}",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\"}}}",
         .background = .always,
         .execute = Echo.run,
     });

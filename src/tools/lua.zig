@@ -454,9 +454,9 @@ fn isLuaIdentifier(text: []const u8) bool {
     if (text.len == 0 or !(std.ascii.isAlphabetic(text[0]) or text[0] == '_')) return false;
     for (text[1..]) |byte| if (!(std.ascii.isAlphanumeric(byte) or byte == '_')) return false;
     const keywords = [_][]const u8{
-        "and",      "break",  "do",   "else",  "elseif", "end",    "false",  "for",
-        "function", "global", "goto", "if",    "in",     "local",  "nil",    "not",
-        "or",       "repeat", "return", "then", "true",  "until",  "while",
+        "and",      "break",  "do",     "else", "elseif", "end",   "false", "for",
+        "function", "global", "goto",   "if",   "in",     "local", "nil",   "not",
+        "or",       "repeat", "return", "then", "true",   "until", "while",
     };
     for (keywords) |keyword| if (std.mem.eql(u8, text, keyword)) return false;
     return true;

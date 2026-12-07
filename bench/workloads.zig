@@ -403,9 +403,7 @@ pub fn turnStartOneHook50(h: *Harness) !Result {
 }
 
 pub fn turnStartFiveHooks50(h: *Harness) !Result {
-    return turnStartBench(
-        h,
-        50,
+    return turnStartBench(h, 50,
         \\jig.on('turn_start', function(_, _) end)
         \\jig.on('turn_start', function(_, _) end)
         \\jig.on('turn_start', function(_, event) event.tools.tool_0.description = 'Edited.' end)

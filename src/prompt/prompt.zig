@@ -445,24 +445,23 @@ test "the built-in tools have their guidelines and namespace descriptions" {
             },
         );
     }
-    try testing.expectEqualStrings(
-        "<section name=\"jig\">\n# tools\n\n" ++
-            "Tools with a `background` argument accept `background=true` to run as a background job and return a " ++
-            "job number at once.\n\n" ++
-            "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have " ++
-            "independent work to do, want to run several slow calls at once, or expect a command to exceed its " ++
-            "timeout.\n" ++
-            "- Skip `background=true` for quick calls or when the next step needs the result immediately.\n" ++
-            "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. " ++
-            "Do not poll `job__status` in a loop.\n\n" ++
-            "## bash\n\n" ++
-            "- Use bash for commands. Commands run in cwd (default: session working directory).\n" ++
-            "- Bash commands are killed when their timeout expires (default: 120 seconds). Background commands " ++
-            "have no timeout.\n" ++
-            "- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output " ++
-            "in context.\n" ++
-            "- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
-            "`JIG_THINKING`.\n" ++
+    try testing.expectEqualStrings("<section name=\"jig\">\n# tools\n\n" ++
+        "Tools with a `background` argument accept `background=true` to run as a background job and return a " ++
+        "job number at once.\n\n" ++
+        "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have " ++
+        "independent work to do, want to run several slow calls at once, or expect a command to exceed its " ++
+        "timeout.\n" ++
+        "- Skip `background=true` for quick calls or when the next step needs the result immediately.\n" ++
+        "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. " ++
+        "Do not poll `job__status` in a loop.\n\n" ++
+        "## bash\n\n" ++
+        "- Use bash for commands. Commands run in cwd (default: session working directory).\n" ++
+        "- Bash commands are killed when their timeout expires (default: 120 seconds). Background commands " ++
+        "have no timeout.\n" ++
+        "- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output " ++
+        "in context.\n" ++
+        "- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
+        "`JIG_THINKING`.\n" ++
         \\
         \\## cd
         \\

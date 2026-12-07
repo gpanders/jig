@@ -1193,12 +1193,7 @@ extern "c" fn localtime_r(time: *const c_long, result: *Tm) ?*Tm;
 extern "c" fn strftime(buf: [*]u8, maxsize: usize, fmt: [*:0]const u8, tm: *const Tm) usize;
 
 fn isValidDateSpecifier(ch: u8) bool {
-    return switch (ch) {
-        'a', 'A', 'b', 'B', 'c', 'C', 'd', 'D', 'e', 'F', 'g', 'G', 'h', 'H', 'I', 'j', 'm', 'M', 'n',
-        'p', 'r', 'R', 'S', 't', 'T', 'u', 'U', 'V', 'w', 'W', 'x', 'X', 'y', 'Y', 'z', 'Z', '%',
-        => true,
-        else => false,
-    };
+    return std.mem.findScalar(u8, "aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%", ch) != null;
 }
 
 fn timeDate(state_or_null: ?State) callconv(.c) c_int {
