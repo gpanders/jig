@@ -46,6 +46,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - Check J003 (`lint/imports.zig`) fails when a file in `src/` imports a module that its module may not import. Each module lists the modules and files it may import. `edges` lists the files that have an exception. Tests follow the same rules.
 - Check J004 (`lint/comments.zig`) counts the comment lines of each file in `src/`, doc comments included, against its baseline in `lint/comments.zon`. Doc comments in `protocol/` do not count. A file fails when it has more lines than its baseline, and also when it has fewer, so that the baseline only goes down. Lines in the `approved` list do not count.
 - Check J005 (`lint/words.zig`) fails on human verbs such as `tells`, `gives` and `forget` (D-8, D-9, D-14, D-17) in identifiers and comments in `src/`, and in the prose of `docs/`. Code blocks and code spans in Markdown are not checked. `phrases` lists standard terms that hold such a word, and `allowed` lists a word that one file may use.
+- Check J006 (`lint/catches.zig`) fails on `catch |err| switch (err) { else => {} }`, which drops every error (D-3). Propagate the error, or use `catch {}` with a `// ziglint-ignore: Z026` directive.
 
 ## Testing
 

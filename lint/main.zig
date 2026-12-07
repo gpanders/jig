@@ -4,8 +4,9 @@ const Finding = @import("Finding.zig");
 const imports = @import("imports.zig");
 const comments = @import("comments.zig");
 const words = @import("words.zig");
+const catches = @import("catches.zig");
 
-const checkers = .{ imports, comments, words };
+const checkers = .{ imports, comments, words, catches };
 
 const Config = config: {
     var names: [checkers.len][]const u8 = undefined;

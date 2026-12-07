@@ -65,4 +65,7 @@
             .{ .path = "docs/changing-jig.md", .word = "tell" },
         },
     },
+    .catches = .{
+        .root = "src",
+    },
 }
