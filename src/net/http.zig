@@ -864,6 +864,83 @@ fn portOf(uri: Uri) ?u16 {
         null;
 }
 
+pub const Diagnostics = struct {
+    buffer: [1024]u8 = undefined,
+    len: usize = 0,
+    retryable: bool = false,
+    retry_after_ms: ?u64 = null,
+
+    pub fn message(self: *const Diagnostics) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    pub fn print(self: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
+        var writer: Writer = .fixed(&self.buffer);
+        // ziglint-ignore: Z026
+        writer.print(fmt, args) catch {};
+        self.len = writer.end;
+    }
+
+    pub fn failWith(
+        self: *Diagnostics,
+        comptime err: anytype,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) @TypeOf(err) {
+        self.print(fmt, args);
+        return err;
+    }
+
+    pub fn fail(self: *Diagnostics, comptime fmt: []const u8, args: anytype) error{Provider} {
+        return self.failWith(error.Provider, fmt, args);
+    }
+
+    pub fn failRetryable(self: *Diagnostics, comptime fmt: []const u8, args: anytype) error{Provider} {
+        self.retryable = true;
+        return self.fail(fmt, args);
+    }
+
+    pub fn httpError(self: *Diagnostics, err: anyerror) error{ Aborted, Http, OutOfMemory } {
+        return switch (err) {
+            error.Canceled => error.Aborted,
+            error.OutOfMemory => error.OutOfMemory,
+            else => {
+                self.retryable = isRetryableTransport(err);
+                self.print("{s}", .{@errorName(err)});
+                return error.Http;
+            },
+        };
+    }
+
+    fn isRetryableTransport(err: anyerror) bool {
+        return switch (err) {
+            error.HttpConnectionClosing,
+            error.HttpRequestTruncated,
+            error.HttpChunkTruncated,
+            error.HttpBodyTruncated,
+            error.TlsConnectionTruncated,
+            error.EndOfStream,
+            error.ConnectionResetByPeer,
+            error.BrokenPipe,
+            error.SocketUnconnected,
+            error.AddressUnavailable,
+            error.ConnectionRefused,
+            error.ConnectionTimedOut,
+            error.Timeout,
+            error.NameServerFailure,
+            error.TemporaryNameServerFailure,
+            error.NetworkDown,
+            error.NetworkUnreachable,
+            error.HostUnreachable,
+            error.ReadFailed,
+            error.WriteFailed,
+            error.Unexpected,
+            => true,
+            else => false,
+        };
+    }
+};
+
 const testing = std.testing;
 
 fn listenLoopback(io: Io) !Io.net.Server {

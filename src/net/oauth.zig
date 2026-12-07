@@ -4,7 +4,6 @@
 const std = @import("std");
 const http_client = @import("http.zig");
 const owned = @import("../base/owned.zig");
-const provider = @import("../providers/provider.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -16,7 +15,7 @@ const max_token_bytes = 256 * 1024;
 const callback_read_timeout: Io.Duration = .fromSeconds(5);
 const max_concurrent_callbacks: u32 = 16;
 
-pub const Diagnostics = provider.Diagnostics;
+pub const Diagnostics = http_client.Diagnostics;
 
 fn fail(diagnostics: *Diagnostics, comptime fmt: []const u8, args: anytype) error{OAuth} {
     return diagnostics.failWith(error.OAuth, fmt, args);

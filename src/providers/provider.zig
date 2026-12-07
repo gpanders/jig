@@ -2,6 +2,7 @@ const std = @import("std");
 const models = @import("../models.zig");
 const content = @import("../protocol/content.zig");
 const Latch = @import("../base/Latch.zig");
+const http = @import("../net/http.zig");
 const protocol = @import("../protocol/protocol.zig");
 
 /// Where a registered tool is exposed to the model.
@@ -340,91 +341,7 @@ pub const StreamSink = struct {
 /// larger than the model takes.
 pub const StreamError = error{ Aborted, Http, Provider, ContextOverflow, OutOfMemory };
 
-/// Explains why a stream failed or ended early. Text beyond the buffer is cut off.
-pub const Diagnostics = struct {
-    buffer: [1024]u8 = undefined,
-    len: usize = 0,
-    /// Whether the failure looks transient and safe to retry.
-    retryable: bool = false,
-    /// Server-requested delay before retrying, when given by `Retry-After`.
-    retry_after_ms: ?u64 = null,
-
-    pub fn message(self: *const Diagnostics) []const u8 {
-        return self.buffer[0..self.len];
-    }
-
-    /// Replaces the message.
-    pub fn print(self: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
-        var writer: std.Io.Writer = .fixed(&self.buffer);
-        // ziglint-ignore: Z026
-        writer.print(fmt, args) catch {};
-        self.len = writer.end;
-    }
-
-    /// Replaces the message and returns `err`.
-    pub fn failWith(
-        self: *Diagnostics,
-        comptime err: anytype,
-        comptime fmt: []const u8,
-        args: anytype,
-    ) @TypeOf(err) {
-        self.print(fmt, args);
-        return err;
-    }
-
-    /// Replaces the message and returns `error.Provider`.
-    pub fn fail(self: *Diagnostics, comptime fmt: []const u8, args: anytype) StreamError {
-        return self.failWith(error.Provider, fmt, args);
-    }
-
-    /// Marks the failure as retryable, replaces the message, and returns `error.Provider`.
-    pub fn failRetryable(self: *Diagnostics, comptime fmt: []const u8, args: anytype) StreamError {
-        self.retryable = true;
-        return self.fail(fmt, args);
-    }
-
-    /// Maps a transport error to a `StreamError`. Errors other than cancel or
-    /// OOM become `error.Http` with the error name as the message.
-    pub fn httpError(self: *Diagnostics, err: anyerror) StreamError {
-        return switch (err) {
-            error.Canceled => error.Aborted,
-            error.OutOfMemory => error.OutOfMemory,
-            else => {
-                self.retryable = isRetryableTransport(err);
-                self.print("{s}", .{@errorName(err)});
-                return error.Http;
-            },
-        };
-    }
-
-    fn isRetryableTransport(err: anyerror) bool {
-        return switch (err) {
-            error.HttpConnectionClosing,
-            error.HttpRequestTruncated,
-            error.HttpChunkTruncated,
-            error.HttpBodyTruncated,
-            error.TlsConnectionTruncated,
-            error.EndOfStream,
-            error.ConnectionResetByPeer,
-            error.BrokenPipe,
-            error.SocketUnconnected,
-            error.AddressUnavailable,
-            error.ConnectionRefused,
-            error.ConnectionTimedOut,
-            error.Timeout,
-            error.NameServerFailure,
-            error.TemporaryNameServerFailure,
-            error.NetworkDown,
-            error.NetworkUnreachable,
-            error.HostUnreachable,
-            error.ReadFailed,
-            error.WriteFailed,
-            error.Unexpected,
-            => true,
-            else => false,
-        };
-    }
-};
+pub const Diagnostics = http.Diagnostics;
 
 pub const Provider = struct {
     ctx: *anyopaque,
