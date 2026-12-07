@@ -4,6 +4,7 @@
 const Feed = @This();
 
 const std = @import("std");
+const owned = @import("../owned.zig");
 const protocol = @import("../protocol.zig");
 const actions = @import("../ui/actions.zig");
 const ui_status = @import("../ui/status.zig");
@@ -81,6 +82,5 @@ pub fn discardPrepend(self: *Feed, gpa: std.mem.Allocator) void {
 }
 
 pub fn freeQueued(gpa: std.mem.Allocator, prompt: protocol.QueuedPrompt) void {
-    gpa.free(prompt.text);
-    gpa.free(prompt.from);
+    owned.deinit(gpa, prompt);
 }

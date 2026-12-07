@@ -1,6 +1,7 @@
 //! Transcript model owned by the UI thread.
 
 const std = @import("std");
+const owned = @import("../owned.zig");
 const protocol = @import("../protocol.zig");
 const ui_content = @import("../ui/content.zig");
 const syntax = @import("syntax.zig");
@@ -987,10 +988,7 @@ pub const Transcript = struct {
 
         pub fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
-                .user => |prompt| {
-                    gpa.free(prompt.text);
-                    gpa.free(prompt.from);
-                },
+                .user => |prompt| owned.deinit(gpa, prompt),
                 .assistant => |reply| gpa.free(reply.text.allocatedSlice()),
                 .thinking => |thinking| gpa.free(thinking.text.allocatedSlice()),
                 .tool => |tool| {

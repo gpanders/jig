@@ -1218,8 +1218,7 @@ pub const Tui = struct {
                         if (feed.queued.items.len > 0) Feed.freeQueued(self.gpa, feed.queued.orderedRemove(0));
                         feed.transcript.release();
                         feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                            self.gpa.free(prompt.text);
-                            self.gpa.free(prompt.from);
+                            owned.deinit(self.gpa, prompt);
                             return err;
                         };
                         self.toBottom(feed);
@@ -1307,8 +1306,7 @@ pub const Tui = struct {
                     .user_message => |prompt| {
                         feed.transcript.release();
                         feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                            self.gpa.free(prompt.text);
-                            self.gpa.free(prompt.from);
+                            owned.deinit(self.gpa, prompt);
                             return err;
                         };
                     },
@@ -5179,6 +5177,15 @@ fn dupe(text: []const u8) ![]const u8 {
     return testing.allocator.dupe(u8, text);
 }
 
+fn dupeImages() ![]const content.Image {
+    const list = try testing.allocator.alloc(content.Image, 1);
+    errdefer testing.allocator.free(list);
+    const media_type = try dupe("image/png");
+    errdefer testing.allocator.free(media_type);
+    list[0] = .{ .media_type = media_type, .data = try dupe("aGk=") };
+    return list;
+}
+
 fn ctrl(codepoint: u21) Event {
     return .{ .key_press = .{ .codepoint = codepoint, .mods = .{ .ctrl = true } } };
 }
@@ -5347,6 +5354,20 @@ test "a prompt from a child agent's pane is submitted to that agent" {
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"hi"});
     try testing.expectEqualStrings("s/1", lastMethod(&harness).submit.agent);
+}
+
+test "the prompts in the transcript and the queue keep their images" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.apply(.{ .user_message = .{ .text = try dupe("old"), .images = try dupeImages(), .time = 0 } });
+    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("new"), .images = try dupeImages() } });
+    try testing.expectEqual(1, tui.pane.feed.queued.items[0].images.len);
+    try harness.apply(.{ .prompt_start = .{ .text = try dupe("new"), .images = try dupeImages(), .time = 0 } });
+    const items = tui.pane.feed.transcript.items.items;
+    try testing.expectEqualStrings("aGk=", items[items.len - 1].user.images[0].data);
 }
 
 test "a draft stays in its pane when the focus moves" {

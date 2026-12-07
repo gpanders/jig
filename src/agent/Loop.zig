@@ -2536,11 +2536,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .submit => |prompt| {
             defer self.core.gpa.free(prompt.agent);
+            const queued: provider.Prompt = .{ .text = prompt.text, .images = prompt.images };
             const agent = self.agentWith(prompt.agent) orelse {
-                self.core.gpa.free(prompt.text);
+                queued.deinit(self.core.gpa);
                 return self.fail(reply, .unknown_agent);
             };
-            self.submit(reply, agent, prompt.text, prompt.interrupt);
+            self.submit(reply, agent, queued, prompt.interrupt);
         },
         .interrupt => |id| {
             defer self.core.gpa.free(id);
@@ -2962,7 +2963,7 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
         defer agent.queued.unlockPointers();
         for (agent.queued.items) |prompt| {
             const copy = prompt.dupe(gpa) catch continue;
-            self.send(.{ .queued_prompt = .{ .text = copy.text, .from = copy.from } });
+            self.send(.{ .queued_prompt = .{ .text = copy.text, .from = copy.from, .images = copy.images } });
         }
     }
     {
@@ -4487,17 +4488,17 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
     return true;
 }
 
-fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: []const u8, interrupt_now: bool) void {
+fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, interrupt_now: bool) void {
     if (self.stopping or agent.machine.stopping) {
-        self.core.gpa.free(prompt);
+        prompt.deinit(self.core.gpa);
         return self.fail(reply, .refused);
     }
     if (self.selectionOf(agent).isNone()) {
-        self.core.gpa.free(prompt);
+        prompt.deinit(self.core.gpa);
         return self.fail(reply, .no_model);
     }
-    if (!self.enqueue(agent, .{ .text = prompt })) {
-        self.core.gpa.free(prompt);
+    if (!self.enqueue(agent, prompt)) {
+        prompt.deinit(self.core.gpa);
         return self.fail(reply, .refused);
     }
     self.answer(reply, .submit);
@@ -4532,7 +4533,7 @@ fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
         agent.queued.append(gpa, prompt);
     appended catch return false;
     if (prompt.dupe(gpa)) |copy| {
-        self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from } });
+        self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from, .images = copy.images } });
     } else |_| {}
     if (agent.isActive()) self.publish();
     return true;
@@ -4553,7 +4554,12 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
     }
     for (taken.items()) |prompt| {
         const copy = prompt.dupe(self.core.gpa) catch continue;
-        self.sendTo(agent, .{ .prompt_start = .{ .text = copy.text, .from = copy.from, .time = taken.time } });
+        self.sendTo(agent, .{ .prompt_start = .{
+            .text = copy.text,
+            .from = copy.from,
+            .images = copy.images,
+            .time = taken.time,
+        } });
     }
     self.publish();
     return taken;
@@ -4625,7 +4631,7 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
     agent.queued.shrinkRetainingCapacity(kept);
     for (agent.queued.items) |prompt| {
         const copy = prompt.dupe(gpa) catch continue;
-        self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from } });
+        self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from, .images = copy.images } });
     }
 }
 

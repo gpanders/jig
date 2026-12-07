@@ -42,11 +42,20 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     switch (request.method) {
         .submit => |prompt| {
             try json.objectField("params");
-            if (prompt.interrupt) {
-                try json.write(prompt);
-            } else {
-                try json.write(.{ .agent = prompt.agent, .text = prompt.text });
+            try json.beginObject();
+            try json.objectField("agent");
+            try json.write(prompt.agent);
+            try json.objectField("text");
+            try json.write(prompt.text);
+            if (prompt.images.len > 0) {
+                try json.objectField("images");
+                try json.write(prompt.images);
             }
+            if (prompt.interrupt) {
+                try json.objectField("interrupt");
+                try json.write(true);
+            }
+            try json.endObject();
         },
         inline else => |payload| if (@TypeOf(payload) != void) {
             try json.objectField("params");
@@ -520,10 +529,12 @@ test "every message is one line and reads back as the same message" {
         .{ .job_remove = "s/1" },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .{ .prompt_start = .{ .text = "one", .time = -1 } },
+        .{ .prompt_start = .{ .text = "", .images = &.{.{ .media_type = "image/jpeg", .data = "eA==" }}, .time = 0 } },
         .{ .run_start = .{ .time = 1_700_000_000_000 } },
         .{ .turn_end = .{ .time = 1_700_000_001_000 } },
         .{ .run_end = .{ .reason = .completed, .time = 1_700_000_002_000 } },
         .{ .queued_prompt = .{ .text = "queued follow-up", .from = "s" } },
+        .{ .queued_prompt = .{ .text = "x", .images = &.{.{ .media_type = "image/png", .data = "aGk=" }} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
         .{ .models = &.{.{ .name = "fake/kimi", .levels = &.{ .low, .high } }} },
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
@@ -620,6 +631,11 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .submit = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
         .{ .id = 3, .method = .{ .submit = .{ .agent = "", .text = "", .interrupt = true } } },
+        .{ .id = 3, .method = .{ .submit = .{
+            .agent = "s",
+            .text = "see",
+            .images = &.{.{ .media_type = "image/png", .data = "aGk=" }},
+        } } },
         .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
         .{ .id = 5, .method = .{ .set_model = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },

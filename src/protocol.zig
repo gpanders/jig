@@ -483,6 +483,7 @@ pub const Prompt = struct {
     text: []const u8,
     /// The id of the agent that sent the prompt, or empty for the user.
     from: []const u8 = "",
+    images: []const ui_content.Image = &.{},
     /// Unix milliseconds.
     time: i64,
 };
@@ -500,6 +501,7 @@ pub const QueuedPrompt = struct {
     text: []const u8,
     /// The id of the agent that sent the prompt, or empty for the user.
     from: []const u8 = "",
+    images: []const ui_content.Image = &.{},
 };
 
 /// A message and the agent whose subscription it belongs to. The sink that
@@ -733,7 +735,14 @@ pub const Request = struct {
         /// without a run starts one with its history. When `interrupt` is
         /// true and the agent is busy, interrupts the current turn without a
         /// notice and sends the prompt immediately in the same run.
-        submit: struct { agent: []const u8, text: []const u8, interrupt: bool = false },
+        /// `images` go to the model with the text when the model reads
+        /// images. Otherwise the model gets a note in their place.
+        submit: struct {
+            agent: []const u8,
+            text: []const u8,
+            images: []const ui_content.Image = &.{},
+            interrupt: bool = false,
+        },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents and the jobs that it started keep
         /// running. Its queued prompts come back. Idempotent when not running.

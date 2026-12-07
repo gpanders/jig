@@ -5,6 +5,7 @@ const std = @import("std");
 const protocol = @import("../protocol.zig");
 const wire = @import("../wire.zig");
 const Journal = @import("../Journal.zig");
+const provider = @import("../provider.zig");
 
 const Allocator = std.mem.Allocator;
 const RecordTag = std.meta.Tag(Journal.Record);
@@ -147,7 +148,9 @@ fn emitRecord(
             const text = try gpa.dupe(u8, user.text);
             errdefer gpa.free(text);
             const from = try gpa.dupe(u8, user.from orelse "");
-            sink.send(.{ .user_message = .{ .text = text, .from = from, .time = user.time } });
+            errdefer gpa.free(from);
+            const images = try provider.dupeImages(gpa, user.images);
+            sink.send(.{ .user_message = .{ .text = text, .from = from, .images = images, .time = user.time } });
         },
         .assistant => |*assistant| {
             sink.send(.{ .reply_start = .{ .time = assistant.time } });

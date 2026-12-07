@@ -4060,6 +4060,47 @@ test "a submitted prompt queues, starts, and streams text while active" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
+test "a submitted prompt keeps its images for the model, the queue, and the replay" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+    var replayed: EventLog = .{};
+    defer replayed.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"seen"} }}, options);
+    defer harness.deinit();
+
+    const gpa = testing.allocator;
+    const images = try gpa.alloc(ui_content.Image, 1);
+    images[0] = .{ .media_type = try gpa.dupe(u8, "image/png"), .data = try gpa.dupe(u8, "aGk=") };
+    var method = try harness.rootPrompt("look");
+    method.submit.images = images;
+    harness.log.collect();
+    const ends = harness.log.runEnds();
+    try harness.send(method);
+    try harness.log.waitForRunEnds(ends + 1);
+
+    const sent = harness.request(0).messages[0].user;
+    try testing.expectEqual(1, sent.images.len);
+    try testing.expectEqualStrings("aGk=", sent.images[0].data);
+    for (harness.log.events.items) |event| switch (event) {
+        .queued_prompt => |prompt| try testing.expectEqualStrings("image/png", prompt.images[0].media_type),
+        .prompt_start => |prompt| try testing.expectEqualStrings("aGk=", prompt.images[0].data),
+        else => {},
+    };
+
+    try harness.subscribeFrom(replayed.deliveries());
+    try replayed.waitFor(.replay_end, 1);
+    const shown = for (replayed.events.items) |event| switch (event) {
+        .user_message => |prompt| break prompt,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("aGk=", shown.images[0].data);
+}
+
 test "a replay starts with the status and the actions and ends with the queue" {
     var second: EventLog = .{};
     defer second.deinit();

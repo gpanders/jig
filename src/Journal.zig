@@ -115,6 +115,24 @@ pub const User = struct {
     text: []const u8,
     /// The sender's agent id. Null for the user.
     from: ?[]const u8 = null,
+    images: []const content.Image = &.{},
+
+    pub fn jsonStringify(self: User, json: *std.json.Stringify) Io.Writer.Error!void {
+        try json.beginObject();
+        inline for (.{ "type", "id", "parent", "time", "text" }) |name| {
+            try json.objectField(name);
+            try json.write(@field(self, name));
+        }
+        if (self.from) |from| {
+            try json.objectField("from");
+            try json.write(from);
+        }
+        if (self.images.len > 0) {
+            try json.objectField("images");
+            try json.write(self.images);
+        }
+        try json.endObject();
+    }
 };
 
 pub const Assistant = struct {
@@ -803,7 +821,11 @@ pub fn read(arena: Allocator, text: []const u8) ParseError!File {
 /// includes each compaction as a `.summary` entry in place.
 fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { id: u32, message: Message } {
     return switch (record) {
-        .user => |r| .{ .id = r.id, .message = .{ .user = .{ .text = r.text, .from = r.from orelse "" } } },
+        .user => |r| .{ .id = r.id, .message = .{ .user = .{
+            .text = r.text,
+            .from = r.from orelse "",
+            .images = r.images,
+        } } },
         .assistant => |r| blk: {
             const calls = try arena.alloc(provider.ToolCall, r.calls.len);
             for (calls, r.calls) |*call, stored| call.* = .{
@@ -1253,7 +1275,11 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                const prompt: provider.Prompt = .{ .text = record.text, .from = record.from orelse "" };
+                const prompt: provider.Prompt = .{
+                    .text = record.text,
+                    .from = record.from orelse "",
+                    .images = record.images,
+                };
                 try appendOwned(gpa, &history, record.id, .{ .user = prompt });
                 resume_run = false;
                 trailing_assistant = null;
@@ -2155,15 +2181,13 @@ pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content
 
 /// `time` is in Unix milliseconds.
 pub fn user(self: *Journal, prompt: provider.Prompt, time: i64) Error!u32 {
-    const record = .{ .type = "user", .id = self.next_id, .parent = self.leaf, .time = time, .text = prompt.text };
-    if (prompt.from.len == 0) return self.appendRecord(record);
-    return self.appendRecord(.{
-        .type = record.type,
-        .id = record.id,
-        .parent = record.parent,
-        .time = record.time,
-        .text = record.text,
-        .from = prompt.from,
+    return self.appendRecord(User{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = time,
+        .text = prompt.text,
+        .from = if (prompt.from.len > 0) prompt.from else null,
+        .images = prompt.images,
     });
 }
 
@@ -3241,6 +3265,34 @@ test "opening a damaged compressed session fails and leaves its file as it is" {
     var count: usize = 0;
     while (try entries.next(io)) |_| count += 1;
     try testing.expectEqual(1, count);
+}
+
+test "a prompt keeps its images through the session file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const images = [_]content.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "what is [image 1]?", .images = &images }, 1);
+    _ = try journal.user(.{ .text = "plain" }, 2);
+    journal.close();
+
+    const text = try readSession(tmp.dir, testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "\"text\":\"plain\"}\n") != null);
+    const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    journal.close();
+    try expectHistory(&.{
+        .{ .user = .{ .text = "what is [image 1]?", .images = &images } },
+        .{ .user = .{ .text = "plain" } },
+    }, loaded.history.items(.message));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const entries = try branchEntries(arena_state.allocator(), text, null, true);
+    try testing.expectEqualDeep(@as([]const content.Image, &images), entries[0].message.user.images);
 }
 
 test "opening a session handles records larger than the read buffer" {

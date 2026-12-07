@@ -5,9 +5,11 @@ export interface ReplayStart { prepend: boolean }
 
 export interface ReplayEnd { cursor: number | null }
 
-export interface Prompt { text: string; from: string; time: number }
+export interface Prompt { text: string; from: string; images: Array<Image>; time: number }
 
-export interface QueuedPrompt { text: string; from: string }
+export interface Image { media_type: string; data: string }
+
+export interface QueuedPrompt { text: string; from: string; images: Array<Image> }
 
 export interface Block { text: string; runs: Array<BlockRun> }
 
@@ -161,7 +163,7 @@ export interface Requests {
   subscribe: string;
   unsubscribe: string;
   replay: ReplayRequest;
-  submit: { agent: string; text: string; interrupt?: boolean };
+  submit: { agent: string; text: string; images?: Array<Image>; interrupt?: boolean };
   interrupt: string;
   set_model: { agent: string; model: string };
   set_thinking: { agent: string; level: Level };
