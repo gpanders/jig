@@ -25,7 +25,7 @@ const entries = [_]Entry{
     .{ .name = "journal.open 1 MB", .run = workloads.journalOpen1 },
     .{ .name = "journal.open 8 MB", .run = workloads.journalOpen8 },
     .{ .name = "journal.open 32 MB", .run = workloads.journalOpen32 },
-    .{ .name = "journal.read 8 MB", .run = workloads.journalRead8 },
+    .{ .name = "journal.index 8 MB", .run = workloads.journalIndex8 },
     .{ .name = "wire.encode 100 kB", .run = workloads.wireEncode },
     .{ .name = "wire.decode 100 kB", .run = workloads.wireDecode },
     .{ .name = "markdown.parse 2000 lines", .run = workloads.markdownParse },

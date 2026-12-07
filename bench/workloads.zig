@@ -21,21 +21,13 @@ const Harness = harness.Harness;
 const Result = harness.Result;
 const Allocator = std.mem.Allocator;
 
-/// A session id of the shape jig writes.
 const session_id = "20260102T030405-0123abcd";
 const model = "bench";
-/// Where the fixtures are written. The build directory is not in the source.
 const fixture_dir = "zig-out/bench";
-/// The longest file that `Journal.read` accepts here.
-const file_limit = 1 << 30;
 
-/// A tool result of this many bytes is like the ones jig writes.
 const result_bytes = 100 * 1024;
-/// How many lines the markdown fixture holds.
 const markdown_lines = 2000;
-/// The system prompt of the request fixture, in bytes.
 const system_bytes = 8 * 1024;
-/// How many tools the request fixture offers.
 const tool_count = 10;
 /// How many messages the request fixture holds.
 const message_count = 30;
@@ -74,37 +66,25 @@ fn openRun(ctx: *Open) !void {
     defer loaded.deinit(ctx.h.allocator());
 }
 
-pub fn journalRead8(h: *Harness) !Result {
-    return journalRead(h, 8 << 20);
+pub fn journalIndex8(h: *Harness) !Result {
+    return journalIndex(h, 8 << 20);
 }
 
-const Read = struct {
-    h: *Harness,
-    text: []const u8,
-};
-
-/// Reads a session file into its records, as the replay does for the second
-/// time at startup.
-fn journalRead(h: *Harness, bytes: usize) !Result {
+fn journalIndex(h: *Harness, bytes: usize) !Result {
     const dir = try openFixtureDir(h);
     defer removeFixtureDir(h, dir);
     try writeSession(h, dir, bytes);
-    const text = try dir.readFileAlloc(
-        h.io,
-        session_id ++ Journal.extension,
-        h.setup,
-        .limited(file_limit),
-    );
-    defer h.setup.free(text);
-    var ctx: Read = .{ .h = h, .text = text };
-    return h.measure(&ctx, readRun);
+    var ctx: Open = .{ .h = h, .dir = dir };
+    return h.measure(&ctx, indexRun);
 }
 
-fn readRun(ctx: *Read) !void {
+fn indexRun(ctx: *Open) !void {
+    const file = try ctx.dir.openFile(ctx.h.io, session_id ++ Journal.extension, .{});
+    defer file.close(ctx.h.io);
     var arena_state: std.heap.ArenaAllocator = .init(ctx.h.allocator());
     defer arena_state.deinit();
-    const file = try Journal.read(arena_state.allocator(), ctx.text);
-    std.mem.doNotOptimizeAway(file.path.len);
+    const index = try Journal.readFileIndex(ctx.h.allocator(), arena_state.allocator(), ctx.h.io, file);
+    std.mem.doNotOptimizeAway(index.branch.len);
 }
 
 pub fn wireEncode(h: *Harness) !Result {
