@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const provider = @import("../provider.zig");
-const Latch = @import("../Latch.zig");
+const Latch = @import("../base/Latch.zig");
 const agent_tool = @import("../tools/agent.zig");
 
 /// The picture that the `image` script writes.

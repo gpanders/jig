@@ -376,7 +376,7 @@ fn levelText(comptime level: std.log.Level) []const u8 {
 }
 
 const testing = std.testing;
-const helpers = @import("testing.zig");
+const helpers = @import("../testing.zig");
 
 test "Level.parse accepts level names case-insensitively and rejects unknown values" {
     try testing.expectEqual(Level.off, Level.parse("off").?);

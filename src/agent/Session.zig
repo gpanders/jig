@@ -3,14 +3,14 @@
 //! of notices.
 
 const std = @import("std");
-const deep = @import("../owned.zig");
-const logging = @import("../log.zig");
+const deep = @import("../base/owned.zig");
+const logging = @import("../base/log.zig");
 
 const log = logging.Scoped(.session);
 
 const provider = @import("../provider.zig");
-const trace = @import("../trace.zig");
-const tripwire = @import("../tripwire.zig");
+const trace = @import("../base/trace.zig");
+const tripwire = @import("../base/tripwire.zig");
 const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const protocol = @import("../protocol.zig");
@@ -28,7 +28,7 @@ const ToolCall = provider.ToolCall;
 const Core = @import("core.zig").Core;
 const Place = @import("Place.zig");
 const Run = @import("Run.zig");
-const Latch = @import("../Latch.zig");
+const Latch = @import("../base/Latch.zig");
 const dialogs = @import("../ui/dialog.zig");
 const Registry = @import("../registry.zig").Registry;
 const HookCall = @import("../registry.zig").Call;

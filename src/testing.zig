@@ -6,7 +6,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
 const models = @import("models.zig");
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 
 const test_options = @import("test_options");
 
@@ -575,5 +575,5 @@ test "TempDir creates a short canonical directory with isolated runtime env and 
 }
 
 test {
-    _ = @import("tripwire.zig");
+    _ = @import("base/tripwire.zig");
 }

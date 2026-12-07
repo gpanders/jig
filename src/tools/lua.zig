@@ -3,12 +3,12 @@
 const std = @import("std");
 const agents = @import("../agents.zig");
 const Journal = @import("../Journal.zig");
-const Latch = @import("../Latch.zig");
+const Latch = @import("../base/Latch.zig");
 const Store = @import("../Store.zig");
 const library = @import("../library.zig");
 const lua = @import("../lua.zig");
 const models = @import("../models.zig");
-const owned = @import("../owned.zig");
+const owned = @import("../base/owned.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
@@ -4528,7 +4528,7 @@ test "lua tool jig.progress reports live progress, clears on nil, and ignores ne
 }
 
 test "lua tool rejects non-finite or negative timeouts, guards backtracking patterns, and bounds host scratch" {
-    const CountingAllocator = @import("../CountingAllocator.zig");
+    const CountingAllocator = @import("../base/CountingAllocator.zig");
 
     var dir = try tools.TestDir.init();
     defer dir.deinit();

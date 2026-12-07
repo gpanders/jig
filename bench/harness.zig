@@ -10,7 +10,7 @@
 
 const std = @import("std");
 
-const CountingAllocator = @import("../src/CountingAllocator.zig");
+const CountingAllocator = @import("../src/base/CountingAllocator.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

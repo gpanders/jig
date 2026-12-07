@@ -7,7 +7,7 @@ const protocol = @import("../protocol.zig");
 const session_dirs = @import("../session_dirs.zig");
 const session_list = @import("../session_list.zig");
 const shims = @import("../shims.zig");
-const tripwire = @import("../tripwire.zig");
+const tripwire = @import("../base/tripwire.zig");
 const wire = @import("../wire.zig");
 
 const Allocator = std.mem.Allocator;

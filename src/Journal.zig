@@ -6,14 +6,14 @@
 //! the last record back to the root.
 
 const std = @import("std");
-const deep = @import("owned.zig");
+const deep = @import("base/owned.zig");
 
 const content = @import("ui/content.zig");
-const CountingAllocator = @import("CountingAllocator.zig");
+const CountingAllocator = @import("base/CountingAllocator.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
-const trace = @import("trace.zig");
-const tripwire = @import("tripwire.zig");
+const trace = @import("base/trace.zig");
+const tripwire = @import("base/tripwire.zig");
 const formatPreview = @import("session_dirs.zig").formatPreview;
 const Message = provider.Message;
 

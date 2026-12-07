@@ -1,7 +1,7 @@
 //! Transcript model owned by the UI thread.
 
 const std = @import("std");
-const owned = @import("../owned.zig");
+const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol.zig");
 const ui_content = @import("../ui/content.zig");
 const syntax = @import("syntax.zig");

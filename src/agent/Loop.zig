@@ -3,8 +3,8 @@
 const std = @import("std");
 
 const provider = @import("../provider.zig");
-const deep = @import("../owned.zig");
-const trace = @import("../trace.zig");
+const deep = @import("../base/owned.zig");
+const trace = @import("../base/trace.zig");
 const models = @import("../models.zig");
 const protocol = @import("../protocol.zig");
 const agents = @import("../agents.zig");
@@ -14,7 +14,7 @@ const dialogs = @import("../ui/dialog.zig");
 const Journal = @import("../Journal.zig");
 const session_dirs = @import("../session_dirs.zig");
 const tools = @import("../tools.zig");
-const Latch = @import("../Latch.zig");
+const Latch = @import("../base/Latch.zig");
 const DirectoryChange = @import("../registry.zig").DirectoryChange;
 const wire = @import("../wire.zig");
 const replay_records = @import("replay.zig");

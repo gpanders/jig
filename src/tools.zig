@@ -2,7 +2,7 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 
 pub const read = @import("tools/read.zig");
 pub const write = @import("tools/write.zig");

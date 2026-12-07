@@ -2,7 +2,7 @@
 //! and sends one reply (or cancellation) back to the core.
 
 const std = @import("std");
-const owned = @import("../owned.zig");
+const owned = @import("../base/owned.zig");
 
 const content = @import("content.zig");
 pub const Ended = @import("Ended.zig");

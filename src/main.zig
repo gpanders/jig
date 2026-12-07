@@ -38,10 +38,10 @@ const agents = @import("agents.zig");
 const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
 const shims = @import("shims.zig");
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 const denials = @import("denials.zig");
-const logging = @import("log.zig");
-const trace = @import("trace.zig");
+const logging = @import("base/log.zig");
+const trace = @import("base/trace.zig");
 const tui = @import("tui/tui.zig");
 const web = @import("web.zig");
 
@@ -3477,10 +3477,10 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
 }
 
 test {
-    _ = @import("Latch.zig");
-    _ = @import("pending.zig");
+    _ = @import("base/Latch.zig");
+    _ = @import("base/pending.zig");
     _ = @import("peer.zig");
-    _ = @import("log.zig");
+    _ = @import("base/log.zig");
     _ = @import("library.zig");
     _ = @import("tui/spinner.zig");
     _ = @import("ui/status.zig");
@@ -3531,7 +3531,7 @@ test {
     _ = @import("tui/view/picture.zig");
     _ = @import("tui/transcript.zig");
     _ = @import("tui/local_time.zig");
-    _ = @import("trace.zig");
+    _ = @import("base/trace.zig");
     _ = @import("tui/markdown.zig");
     _ = @import("tui/source.zig");
     _ = @import("tui/syntax.zig");

@@ -2,7 +2,7 @@
 //! and responses and messages from the core.
 
 const std = @import("std");
-const owned = @import("owned.zig");
+const owned = @import("base/owned.zig");
 
 const models = @import("models.zig");
 const dialogs = @import("ui/dialog.zig");

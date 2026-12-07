@@ -6,7 +6,7 @@
 //! active tool actions as `tool.action`.
 
 const std = @import("std");
-const owned = @import("../owned.zig");
+const owned = @import("../base/owned.zig");
 
 pub const Ended = @import("Ended.zig");
 

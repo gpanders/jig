@@ -11,7 +11,7 @@ const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
 const denials = @import("denials.zig");
 const wire = @import("wire.zig");
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 const peer = @import("peer.zig");
 
 const Allocator = std.mem.Allocator;

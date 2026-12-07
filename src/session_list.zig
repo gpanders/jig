@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const owned = @import("owned.zig");
+const owned = @import("base/owned.zig");
 const protocol = @import("protocol.zig");
 const session_dirs = @import("session_dirs.zig");
 const shims = @import("shims.zig");

@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 const oauth = @import("oauth.zig");
 const config = @import("config.zig");
 

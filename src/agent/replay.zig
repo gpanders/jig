@@ -271,7 +271,7 @@ fn computeStart(comptime T: type, path: []const T, end: usize, limit: ?u32) usiz
 }
 
 const testing = std.testing;
-const CountingAllocator = @import("../CountingAllocator.zig");
+const CountingAllocator = @import("../base/CountingAllocator.zig");
 
 test "messages paginates on turn boundaries without orphaning tool results" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -4,7 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ts = @import("treesitter_c");
 const helpers = @import("../testing.zig");
-const tripwire = @import("../tripwire.zig");
+const tripwire = @import("../base/tripwire.zig");
 const markdown = @import("markdown.zig");
 const md_source = @import("source.zig");
 

@@ -49,7 +49,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
 - Gate async work on synchronization primitives rather than asserting racy completion counts. When testing values copied across lifetime boundaries, free the caller's buffers before use and assert exact values.
 - Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.
-- Use `src/tripwire.zig` (`tripwire.Module`) to inject errors into multi-resource `errdefer` setup paths (fds, processes, maps, `io.concurrent` tasks). Always pair `defer tw.reset();` with `try tw.end(.reset);` in tests so armed points never leak across tests.
+- Use `src/base/tripwire.zig` (`tripwire.Module`) to inject errors into multi-resource `errdefer` setup paths (fds, processes, maps, `io.concurrent` tasks). Always pair `defer tw.reset();` with `try tw.end(.reset);` in tests so armed points never leak across tests.
 
 ## Benchmarks
 
@@ -57,7 +57,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - A benchmark is a release build unless you pass `-Doptimize` or `--release`. It prints the CPU time of one iteration and what one iteration allocated. The task uses `zig build` because `bs` builds a debug-mode binary.
 - `zig build bench -- --write-session STATE CWD MB` writes a synthetic session of about MB megabytes for the project in CWD. Run jig on it with `XDG_STATE_HOME=STATE`.
 - `node bench/web.mjs JIG STATE CWD SESSION` times the web UI's replay of a session in headless Chromium.
-- Tests that bound memory use `CountingAllocator` (`src/CountingAllocator.zig`), as the tests named "holds at most" do.
+- Tests that bound memory use `CountingAllocator` (`src/base/CountingAllocator.zig`), as the tests named "holds at most" do.
 
 ## Concurrency
 
@@ -68,7 +68,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - When passing a pointer to a local stack variable to another task, use a `defer` in the same scope to either join that task (`await`/`cancel`) or acquire and release the mutex the task holds while accessing it. Allocate on the heap with explicit ownership when the task can outlive the scope.
 - Build cross-task snapshots and deep copies via an exhaustive `switch` on `std.meta.FieldEnum(T)` instead of copying and patching fields, so new fields require explicit lifetime handling.
 - Keep arena-backed caches self-contained: copy borrowed slices into the arena and clear exposed pointers whenever the arena resets.
-- Use `Pending` (`src/pending.zig`) for ID-keyed cross-task request/reply tables instead of hand-rolling a mutex, map, and event waiter.
+- Use `Pending` (`src/base/pending.zig`) for ID-keyed cross-task request/reply tables instead of hand-rolling a mutex, map, and event waiter.
 - Prefer `std.Io.Event` over sleep-polling, and wake waiters on EOF or early exit. When a wrapper shell starts a background child whose pipe you read, close that descriptor in the wrapper (`exec >&-`) so an early child exit delivers EOF immediately.
 
 ## Docs

@@ -6,7 +6,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Allocator = std.mem.Allocator;
 
-const CountingAllocator = @import("../../CountingAllocator.zig");
+const CountingAllocator = @import("../../base/CountingAllocator.zig");
 const helpers = @import("../../testing.zig");
 const markdown = @import("../markdown.zig");
 const source = @import("../source.zig");

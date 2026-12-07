@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const lua = @import("lua.zig");
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 
 const assert = std.debug.assert;
 const mem = std.mem;

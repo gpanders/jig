@@ -10,7 +10,7 @@ const agents = @import("agents.zig");
 const config = @import("config.zig");
 const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
-const trace = @import("trace.zig");
+const trace = @import("base/trace.zig");
 const mcp = @import("mcp.zig");
 const models = @import("models.zig");
 const protocol = @import("protocol.zig");
@@ -25,7 +25,7 @@ const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
 const Vars = @import("ui/Vars.zig");
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 const Ended = @import("ui/Ended.zig");
 const Journal = @import("Journal.zig");
 
@@ -7807,7 +7807,7 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
 }
 
 test "turn_start does not parse or encode untouched tool schemas" {
-    const CountingAllocator = @import("CountingAllocator.zig");
+    const CountingAllocator = @import("base/CountingAllocator.zig");
 
     var t: TestHost = undefined;
     try t.init(.{});

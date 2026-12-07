@@ -5,7 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const source = @import("source.zig");
-const trace = @import("../trace.zig");
+const trace = @import("../base/trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Builder = source.Builder;

@@ -7,7 +7,7 @@ const bash = @import("bash.zig");
 const content = @import("../ui/content.zig");
 const protocol = @import("../protocol.zig");
 const sandbox = @import("../sandbox.zig");
-const Latch = @import("../Latch.zig");
+const Latch = @import("../base/Latch.zig");
 const schema = @import("schema.zig");
 const tools = @import("../tools.zig");
 

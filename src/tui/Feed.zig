@@ -4,7 +4,7 @@
 const Feed = @This();
 
 const std = @import("std");
-const owned = @import("../owned.zig");
+const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol.zig");
 const actions = @import("../ui/actions.zig");
 const ui_status = @import("../ui/status.zig");

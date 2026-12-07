@@ -6,7 +6,7 @@ const std = @import("std");
 
 const protocol = @import("protocol.zig");
 const wire = @import("wire.zig");
-const logging = @import("log.zig");
+const logging = @import("base/log.zig");
 const Hangup = @import("agent/connection.zig").Hangup;
 const Core = @import("agent/core.zig").Core;
 const shims = @import("shims.zig");

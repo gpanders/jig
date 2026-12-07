@@ -2,9 +2,9 @@
 //! environment filtering.
 
 const std = @import("std");
-const owned = @import("owned.zig");
+const owned = @import("base/owned.zig");
 const denials = @import("denials.zig");
-const Latch = @import("Latch.zig");
+const Latch = @import("base/Latch.zig");
 const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;

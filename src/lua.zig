@@ -1,8 +1,8 @@
 //! Memory-bounded Lua VM wrapper and Lua/JSON conversion helpers.
 
 const std = @import("std");
-const Latch = @import("Latch.zig");
-const trace = @import("trace.zig");
+const Latch = @import("base/Latch.zig");
+const trace = @import("base/trace.zig");
 
 pub const c = @import("lua_c");
 

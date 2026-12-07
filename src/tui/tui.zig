@@ -5,9 +5,9 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const protocol = @import("../protocol.zig");
-const owned = @import("../owned.zig");
-const trace = @import("../trace.zig");
-const tripwire = @import("../tripwire.zig");
+const owned = @import("../base/owned.zig");
+const trace = @import("../base/trace.zig");
+const tripwire = @import("../base/tripwire.zig");
 const actions = @import("../ui/actions.zig");
 const content = @import("../ui/content.zig");
 const ui_spinner = @import("spinner.zig");
