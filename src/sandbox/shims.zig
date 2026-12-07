@@ -12,43 +12,11 @@ const sandbox = @import("sandbox.zig");
 const denials = @import("denials.zig");
 const wire = @import("../protocol/wire.zig");
 const Latch = @import("../base/Latch.zig");
-const peer = @import("../peer.zig");
+const runtime = @import("../runtime/runtime.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
-
-pub const socket_name = "sock";
-const pid_name = "pid";
-
-/// A Unix socket address for `path`, checking the platform's `sun_path` limit
-/// so macOS returns `error.NameTooLong` instead of panicking in `std.Io`.
-pub fn unixAddress(path: []const u8) net.UnixAddress.InitError!net.UnixAddress {
-    const max = if (builtin.os.tag.isDarwin()) 104 else net.UnixAddress.max_len;
-    if (path.len >= max) return error.NameTooLong;
-    return net.UnixAddress.init(path);
-}
-
-/// Maximum request line length (including newline) read from a shim.
-pub const max_line = 1024 * 1024;
-
-pub const Check = protocol.SandboxRun;
-pub const Checked = protocol.Checked;
-
-/// Set when the waiting shim disconnects or is no longer listening.
-pub const Abandoned = Latch;
-
-/// Policy decision callback for a command run. Callable from any task once per
-/// run; allocates the result in `arena`.
-pub const Decider = struct {
-    ctx: *anyopaque,
-    decide: *const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-        check: Check,
-        abandoned: *const Abandoned,
-    ) Allocator.Error!Checked,
-};
 
 /// Evaluates function-valued entries in `jig.sandbox.commands`.
 pub const Judge = struct {
@@ -60,143 +28,35 @@ pub const Judge = struct {
         ctx: *anyopaque,
         arena: Allocator,
         function: u32,
-        check: Check,
+        check: runtime.Check,
         agent: []const u8,
-        abandoned: *const Abandoned,
+        abandoned: *const runtime.Abandoned,
     ) Allocator.Error!?sandbox.Decision,
 };
-
-/// Prompts the user to approve or deny a command run.
-pub const Asker = struct {
-    ctx: *anyopaque,
-    /// Asks for the agent `agent`, or for none when it is empty. Returns
-    /// true if allowed. Returns false if unanswered or if a latch in `ends`
-    /// is set before a response arrives.
-    ask: *const fn (ctx: *anyopaque, agent: []const u8, question: []const u8, ends: []const *const Latch) bool,
-};
-
-/// Private runtime directory, with a pinned copy of the launcher binary
-/// when commands run in a sandbox.
-pub const Runtime = struct {
-    root: []const u8,
-    launcher: ?[:0]const u8 = null,
-
-    /// Makes the runtime directory for session `id` and writes the `pid` file.
-    /// Pins `program` as the launcher when set.
-    pub fn create(
-        gpa: Allocator,
-        arena: Allocator,
-        io: Io,
-        env: *const std.process.Environ.Map,
-        id: []const u8,
-        program: ?[]const u8,
-    ) !Runtime {
-        if (!isSafeName(id)) return error.InvalidName;
-        const parent = try runtimeParent(arena, io, env);
-        try ensurePrivateParent(io, parent);
-        removeStale(gpa, io, parent);
-        const root = try Io.Dir.path.join(arena, &.{ parent, id });
-        const sock = try Io.Dir.path.join(arena, &.{ root, socket_name });
-        if (socketAccepts(io, sock)) return error.AddressInUse;
-        try Io.Dir.cwd().deleteTree(io, root);
-        try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
-        errdefer removeRoot(io, root);
-        try writePid(io, root, std.c.getpid());
-        const path = program orelse return .{ .root = root };
-        const launcher = try arena.printSentinel("{s}/{s}", .{ root, sandbox.launcher_name }, 0);
-        try clone(gpa, io, path, launcher);
-        return .{ .root = root, .launcher = launcher };
-    }
-};
-
-/// Atomically writes `pid` to `<root>/pid` with mode 0600.
-pub fn writePid(io: Io, root: []const u8, pid: std.c.pid_t) !void {
-    var data_buf: [32]u8 = undefined;
-    const data = try std.mem.print(&data_buf, "{d}", .{pid});
-    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const final = try std.mem.print(&final_buf, "{s}/{s}", .{ root, pid_name });
-    var file = try Io.Dir.cwd().createFileAtomic(io, final, .{ .permissions = .fromMode(0o600), .replace = true });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, data);
-    try file.replace(io);
-}
-
-/// Reads the positive process ID from `<root>/pid`, or returns null if missing or invalid.
-pub fn readPid(io: Io, root: []const u8) ?u32 {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.mem.print(&path_buf, "{s}/{s}", .{ root, pid_name }) catch return null;
-    var data_buf: [32]u8 = undefined;
-    const raw = Io.Dir.cwd().readFile(io, path, &data_buf) catch return null;
-    const text = std.mem.trim(u8, raw, " \t\r\n");
-    const pid = std.fmt.parseInt(u32, text, 10) catch return null;
-    return if (pid == 0) null else pid;
-}
-
-/// Returns whether a listening server accepts a connection on Unix socket `path`.
-fn socketAccepts(io: Io, path: []const u8) bool {
-    const address = unixAddress(path) catch return false;
-    const stream = address.connect(io) catch return false;
-    stream.close(io);
-    return true;
-}
-
-pub fn isSafeName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    return std.mem.findScalar(u8, name, '/') == null;
-}
-
-pub fn ensurePrivateParent(io: Io, parent: []const u8) !void {
-    _ = try Io.Dir.cwd().createDirPathStatus(io, parent, .fromMode(0o700));
-    try verifyPrivateDir(io, parent);
-}
-
-pub fn verifyPrivateDir(io: Io, path: []const u8) !void {
-    var dir = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
-    defer dir.close(io);
-    const uid, const mode = if (builtin.os.tag == .linux) blk: {
-        var st: std.os.linux.Statx = undefined;
-        if (std.c.statx(dir.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &st) != 0) {
-            return error.Unexpected;
-        }
-        break :blk .{ st.uid, st.mode };
-    } else blk: {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(dir.handle, &st) != 0) return error.Unexpected;
-        break :blk .{ st.uid, st.mode };
-    };
-    if (uid != std.c.getuid()) return error.AccessDenied;
-    if ((mode & 0o077) != 0) try dir.setPermissions(io, .fromMode(0o700));
-}
-
-pub fn removeRoot(io: Io, root: []const u8) void {
-    // ziglint-ignore: Z026
-    Io.Dir.cwd().deleteTree(io, root) catch {};
-}
 
 /// The shims of one core and the policy that answers them.
 pub const Shims = struct {
     gpa: Allocator,
     /// The directory of the shims.
     bin: []const u8,
-    decider: Decider,
+    decider: runtime.Decider,
 
     /// Copies the pinned program for each shim in `bin`. The caller owns
     /// the runtime directory.
     pub fn create(
         gpa: Allocator,
         io: Io,
-        runtime: Runtime,
+        staged: runtime.Runtime,
         bin: []const u8,
         names: []const []const u8,
-        decider: Decider,
+        decider: runtime.Decider,
     ) !*Shims {
         try Io.Dir.cwd().createDir(io, bin, .fromMode(0o700));
-        errdefer removeRoot(io, bin);
+        errdefer runtime.removeRoot(io, bin);
         for (names) |name| {
             const shim = try Io.Dir.path.join(gpa, &.{ bin, name });
             defer gpa.free(shim);
-            try clone(gpa, io, runtime.launcher.?, shim);
+            try runtime.clone(gpa, io, staged.launcher.?, shim);
         }
         const self = try gpa.create(Shims);
         self.* = .{ .gpa = gpa, .bin = bin, .decider = decider };
@@ -207,179 +67,6 @@ pub const Shims = struct {
         self.gpa.destroy(self);
     }
 };
-
-/// Serves a client of the UI protocol on the core's socket.
-pub const Ui = struct {
-    ctx: *anyopaque,
-    /// Serves the client until it ends. `first` is the line that it sent
-    /// first. Does not close `stream`.
-    serve: *const fn (
-        ctx: *anyopaque,
-        first: []const u8,
-        stream: net.Stream,
-        reader: *net.Stream.Reader,
-    ) Io.Cancelable!void,
-};
-
-/// The core's socket, `sock` in the runtime directory. A client whose
-/// first request is `sandbox_run` is a shim. Any other client is a UI.
-pub const Socket = struct {
-    gpa: Allocator,
-    io: Io,
-    server: net.Server,
-    /// Answers the shims. Null when no command has rules.
-    decider: ?Decider,
-    ui: ?Ui,
-    accepting: ?Io.Future(void) = null,
-    answering: Io.Group = .init,
-    stopped: bool = false,
-
-    /// Listens in the runtime directory `root` until `stop`.
-    pub fn listen(gpa: Allocator, io: Io, root: []const u8, decider: ?Decider, ui: ?Ui) !*Socket {
-        const path = try Io.Dir.path.join(gpa, &.{ root, socket_name });
-        defer gpa.free(path);
-        const address = try unixAddress(path);
-        var server = try address.listen(io, .{});
-        errdefer {
-            server.deinit(io);
-            // ziglint-ignore: Z026
-            Io.Dir.cwd().deleteFile(io, path) catch {};
-        }
-        return serve(gpa, io, server, decider, ui);
-    }
-
-    fn serve(gpa: Allocator, io: Io, server: net.Server, decider: ?Decider, ui: ?Ui) !*Socket {
-        const self = try gpa.create(Socket);
-        errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .server = server, .decider = decider, .ui = ui };
-        self.accepting = try io.concurrent(accept, .{self});
-        return self;
-    }
-
-    /// Stops listening, cancels in-flight checks and ends the UI clients.
-    /// `decider` and `ui` must remain valid until `stop` returns. Leaves
-    /// the socket file on disk. Idempotent.
-    pub fn stop(self: *Socket) void {
-        if (self.stopped) return;
-        self.stopped = true;
-        if (self.accepting) |*task| task.cancel(self.io);
-        self.server.deinit(self.io);
-        self.answering.cancel(self.io);
-    }
-
-    pub fn destroy(self: *Socket) void {
-        self.stop();
-        self.gpa.destroy(self);
-    }
-
-    fn accept(self: *Socket) void {
-        while (true) {
-            const stream = self.server.accept(self.io) catch |err| switch (err) {
-                error.Canceled => return,
-                else => continue,
-            };
-            if (!peer.sameUser(stream.socket.handle)) {
-                stream.close(self.io);
-                continue;
-            }
-            self.answering.concurrent(self.io, answer, .{ self, stream }) catch {
-                stream.close(self.io);
-            };
-        }
-    }
-
-    fn answer(self: *Socket, stream: net.Stream) Io.Cancelable!void {
-        defer stream.close(self.io);
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var in_buffer: [4096]u8 = undefined;
-        var reader = stream.reader(self.io, &in_buffer);
-        const line = readLine(arena, &reader.interface) catch return;
-        const request = wire.readRequest(arena, line) catch return;
-        if (request.method != .sandbox_run) if (self.ui) |ui| return ui.serve(ui.ctx, line, stream, &reader);
-        var abandoned: Abandoned = .{};
-        const outcome: protocol.Response.Outcome = switch (request.method) {
-            .sandbox_run => |check| outcome: {
-                const decider = self.decider orelse break :outcome .{
-                    .err = .{ .code = .unsupported, .message = "no command of the core has rules" },
-                };
-                // Watch the socket so a confirmation dialog unblocks if the shim dies.
-                var watching = self.io.concurrent(
-                    watch,
-                    .{ self.io, &reader, &abandoned },
-                ) catch break :outcome .{ .err = .{ .code = .busy } };
-                defer watching.cancel(self.io);
-                break :outcome if (decider.decide(decider.ctx, arena, check, &abandoned)) |checked|
-                    .{ .result = .{ .sandbox_run = checked } }
-                else |_|
-                    .{ .err = .{ .code = .busy } };
-            },
-            else => .{ .err = .{ .code = .unsupported, .message = "the socket of the core offers sandbox_run only" } },
-        };
-        if (abandoned.isSet()) return;
-        var out_buffer: [4096]u8 = undefined;
-        var writer = stream.writer(self.io, &out_buffer);
-        wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .outcome = outcome } }) catch return;
-        writer.interface.flush() catch return;
-    }
-
-    /// Sets `abandoned` if the shim closes its socket or sends unexpected bytes.
-    fn watch(io: Io, reader: *net.Stream.Reader, abandoned: *Abandoned) void {
-        _ = reader.interface.peekByte() catch |err| switch (err) {
-            error.EndOfStream => {},
-            error.ReadFailed => if (reader.err) |failure| if (failure == error.Canceled) return,
-        };
-        abandoned.set(io);
-    }
-};
-
-fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected, OutOfMemory }![]const u8 {
-    var line: Io.Writer.Allocating = .init(arena);
-    _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_line)) catch |err| return switch (err) {
-        error.StreamTooLong => error.TooLarge,
-        error.ReadFailed => error.Disconnected,
-        error.WriteFailed => error.OutOfMemory,
-    };
-    _ = reader.takeByte() catch return error.Disconnected;
-    return line.written();
-}
-
-extern "c" fn confstr(name: c_int, buffer: [*]u8, len: usize) usize;
-const darwin_user_temp_dir = 65537;
-
-/// Shared parent directory for all runtime directories (in `arena`):
-/// `$TMPDIR/jig` on macOS (or `jig-<uid>` under `/tmp`), and
-/// `$XDG_RUNTIME_DIR/jig` or `/tmp/jig-<uid>` on Linux.
-pub fn runtimeParent(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
-    if (builtin.os.tag.isDarwin()) {
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const temp = if (env.get("TMPDIR")) |dir| if (dir.len > 0) dir else null else null;
-        const base = temp orelse base: {
-            const len = confstr(darwin_user_temp_dir, &buffer, buffer.len);
-            if (len == 0 or len > buffer.len) return error.NoTempDir;
-            break :base buffer[0 .. len - 1];
-        };
-        var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, base, &real_buffer)];
-        if (std.mem.eql(u8, real, "/tmp") or std.mem.eql(u8, real, "/private/tmp")) {
-            return arena.print("{s}/jig-{d}", .{ real, std.c.getuid() });
-        }
-        return arena.print("{s}/jig", .{real});
-    }
-    if (env.get("XDG_RUNTIME_DIR")) |dir| if (dir.len > 0) {
-        const trimmed = std.mem.trimEnd(u8, dir, "/");
-        return arena.print("{s}/jig", .{trimmed});
-    };
-    return arena.print("/tmp/jig-{d}", .{std.c.getuid()});
-}
-
-/// Private runtime directory for session `id` (in `arena`).
-pub fn rootPath(arena: Allocator, io: Io, env: *const std.process.Environ.Map, id: []const u8) ![]const u8 {
-    if (!isSafeName(id)) return error.InvalidName;
-    const parent = try runtimeParent(arena, io, env);
-    return Io.Dir.path.join(arena, &.{ parent, id });
-}
 
 /// Evaluates per-command sandbox policies against base rules.
 pub const Policies = struct {
@@ -394,15 +81,12 @@ pub const Policies = struct {
     base_policy: *sandbox.Policy,
     /// Evaluates function-valued command entries. Null denies them.
     judge: ?Judge = null,
-    /// Prompts for `ask` command entries. Null denies them.
-    asker: ?Asker = null,
+    asker: ?runtime.Asker = null,
     /// Ends a command's prompt when its bash call ends. Null leaves the
     /// prompt open until the command ends.
     calls: ?*sandbox.Calls = null,
 
-    /// Where the relative patterns of `request` start: the place of its
-    /// call, or the directory where it runs when no running call matches.
-    fn placesOf(self: *Policies, request: Check) sandbox.Places {
+    fn placesOf(self: *Policies, request: runtime.Check) sandbox.Places {
         if (self.placesOfCall(request.call)) |places| return places;
         var places = self.places;
         if (request.cwd.len > 0) places.cwd = request.cwd;
@@ -415,11 +99,16 @@ pub const Policies = struct {
         return limits.places;
     }
 
-    pub fn decider(self: *Policies) Decider {
+    pub fn decider(self: *Policies) runtime.Decider {
         return .{ .ctx = self, .decide = decide };
     }
 
-    fn decide(ctx: *anyopaque, arena: Allocator, request: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
+    fn decide(
+        ctx: *anyopaque,
+        arena: Allocator,
+        request: runtime.Check,
+        abandoned: *const runtime.Abandoned,
+    ) Allocator.Error!runtime.Checked {
         const self: *Policies = @ptrCast(@alignCast(ctx));
         return self.answer(arena, request, abandoned);
     }
@@ -429,9 +118,9 @@ pub const Policies = struct {
     pub fn answer(
         self: *Policies,
         arena: Allocator,
-        request: Check,
-        abandoned: *const Abandoned,
-    ) Allocator.Error!Checked {
+        request: runtime.Check,
+        abandoned: *const runtime.Abandoned,
+    ) Allocator.Error!runtime.Checked {
         const command = for (self.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
         } else return denied(arena, "the sandbox has no entry for {s}", .{request.command});
@@ -485,8 +174,8 @@ pub const Policies = struct {
         arena: Allocator,
         name: []const u8,
         rules: sandbox.Spec,
-        request: Check,
-    ) Allocator.Error!Checked {
+        request: runtime.Check,
+    ) Allocator.Error!runtime.Checked {
         const call = request.call;
         const path = try find(arena, self.io, self.env.get("PATH") orelse "", name, self.bin) orelse
             return denied(arena, "{s}: command not found", .{name});
@@ -540,12 +229,11 @@ fn denied(
     arena: Allocator,
     comptime format: []const u8, // ziglint-ignore: Z023
     args: anytype,
-) Allocator.Error!Checked {
+) Allocator.Error!runtime.Checked {
     return .{ .verdict = .deny, .reason = try arena.print(format, args) };
 }
 
-/// The command and its arguments as a shell would read them.
-fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
+fn commandLine(arena: Allocator, request: runtime.Check) Allocator.Error![]const u8 {
     var line: std.ArrayList(u8) = .empty;
     try line.appendSlice(arena, request.command);
     for (request.args) |arg| {
@@ -564,111 +252,6 @@ fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
         try line.append(arena, '\'');
     }
     return line.items;
-}
-
-const remove_batch_max = 256;
-
-/// Removes runtime directories left behind by dead core or UI processes.
-pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
-    removeMatching(gpa, io, parent, .stale);
-}
-
-/// Removes session runtime directories owned by this process (left across `execve`).
-pub fn removeOwned(gpa: Allocator, io: Io, parent: []const u8) void {
-    const self_pid = std.math.cast(u32, std.c.getpid()) orelse return;
-    removeMatching(gpa, io, parent, .{ .owned = self_pid });
-}
-
-fn removeMatching(gpa: Allocator, io: Io, parent: []const u8, filter: union(enum) { stale, owned: u32 }) void {
-    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (names.items) |name| gpa.free(name);
-        names.deinit(gpa);
-    }
-    var entries = dir.iterate();
-    while (names.items.len < remove_batch_max) {
-        const entry = (entries.next(io) catch null) orelse break;
-        if (entry.kind != .directory and entry.kind != .unknown) continue;
-        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
-        const remove = switch (filter) {
-            .stale => !isLiveRuntimeDir(io, sub),
-            .owned => |pid| !std.mem.startsWith(u8, entry.name, "ui-") and readPid(io, sub) == pid,
-        };
-        if (!remove) continue;
-        const copy = gpa.dupe(u8, entry.name) catch return;
-        names.append(gpa, copy) catch {
-            gpa.free(copy);
-            return;
-        };
-    }
-    // ziglint-ignore: Z026
-    for (names.items) |name| dir.deleteTree(io, name) catch {};
-}
-
-fn isLiveRuntimeDir(io: Io, dir_path: []const u8) bool {
-    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock = std.mem.print(&sock_buf, "{s}/{s}", .{ dir_path, socket_name }) catch return true;
-    if (Io.Dir.cwd().access(io, sock, .{})) |_| {
-        return socketAccepts(io, sock);
-    } else |_| {}
-    const pid_u32 = readPid(io, dir_path) orelse return false;
-    const pid = std.math.cast(std.c.pid_t, pid_u32) orelse return false;
-    return alive(pid);
-}
-
-/// A live core discovered under the runtime parent directory.
-pub const LiveCore = struct {
-    id: []const u8,
-    socket: []const u8,
-};
-
-/// Lists all live cores under `parent` whose socket accepts connections.
-pub fn liveCores(arena: Allocator, io: Io, parent: []const u8) Allocator.Error![]LiveCore {
-    var list: std.ArrayList(LiveCore) = .empty;
-    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return list.items;
-    defer dir.close(io);
-    var entries = dir.iterate();
-    while (entries.next(io) catch null) |entry| {
-        if (entry.kind != .directory and entry.kind != .unknown) continue;
-        const sock = try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name });
-        if (!socketAccepts(io, sock)) continue;
-        try list.append(arena, .{
-            .id = try arena.dupe(u8, entry.name),
-            .socket = sock,
-        });
-    }
-    return list.items;
-}
-
-/// Returns the socket path for live session `id` under `parent`, or null if no
-/// core is listening on it.
-pub fn liveSocket(arena: Allocator, io: Io, parent: []const u8, id: []const u8) Allocator.Error!?[]const u8 {
-    if (!isSafeName(id)) return null;
-    const sock = try Io.Dir.path.join(arena, &.{ parent, id, socket_name });
-    if (!socketAccepts(io, sock)) return null;
-    return sock;
-}
-
-fn alive(pid: std.posix.pid_t) bool {
-    std.posix.kill(pid, @fromBackingInt(0)) catch |err| return err == error.PermissionDenied;
-    return true;
-}
-
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
-
-/// Copies `from` to `to`, using copy-on-write (`clonefile`) on macOS when available.
-fn clone(gpa: Allocator, io: Io, from: []const u8, to: []const u8) !void {
-    if (builtin.os.tag.isDarwin()) {
-        const source = try gpa.dupeSentinel(u8, from, 0);
-        defer gpa.free(source);
-        const target = try gpa.dupeSentinel(u8, to, 0);
-        defer gpa.free(target);
-        if (clonefile(source, target, 0) == 0) return;
-    }
-    try Io.Dir.cwd().copyFile(from, Io.Dir.cwd(), to, io, .{});
 }
 
 /// Finds the first executable `name` in `PATH` (`path`), skipping `skip`.
@@ -730,7 +313,7 @@ pub fn isShim(io: Io, image: []const u8) bool {
     if (!std.mem.eql(u8, Io.Dir.path.basename(bin), "bin")) return false;
     const root = Io.Dir.path.dirname(bin) orelse return false;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const socket = std.mem.print(&buffer, "{s}/{s}", .{ root, socket_name }) catch return false;
+    const socket = std.mem.print(&buffer, "{s}/{s}", .{ root, runtime.socket_name }) catch return false;
     Io.Dir.cwd().access(io, socket, .{}) catch return false;
     return true;
 }
@@ -773,7 +356,7 @@ fn runOrFail(
         }
     }
 
-    const socket = try Io.Dir.path.join(arena, &.{ Io.Dir.path.dirname(bin).?, socket_name });
+    const socket = try Io.Dir.path.join(arena, &.{ Io.Dir.path.dirname(bin).?, runtime.socket_name });
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
     const call = std.fmt.parseInt(u64, env.get(sandbox.call_variable) orelse "0", 10) catch 0;
@@ -822,10 +405,8 @@ fn runOrFail(
     }
 }
 
-/// Queries the core socket at `socket` for `check`, returning the outcome in
-/// `arena`.
-fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.Response.Outcome {
-    const stream = try (try unixAddress(socket)).connect(io);
+fn query(arena: Allocator, io: Io, socket: []const u8, check: runtime.Check) !protocol.Response.Outcome {
+    const stream = try (try runtime.unixAddress(socket)).connect(io);
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
@@ -841,22 +422,17 @@ fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.R
     _ = reader.interface.streamDelimiterLimit(
         &answer.writer,
         '\n',
-        .limited(max_line),
+        .limited(runtime.max_line),
     ) catch |err| return switch (err) {
         error.WriteFailed => error.OutOfMemory,
         else => error.NoAnswer,
     };
     _ = reader.interface.takeByte() catch return error.NoAnswer;
     const line = answer.written();
-    return switch (try wire.readMessage(arena, line, .{ .of = checkOf })) {
+    return switch (try wire.readMessage(arena, line, .{ .of = runtime.checkOf })) {
         .response => |response| response.outcome,
         else => error.NoAnswer,
     };
-}
-
-/// A shim sends one request: `sandbox_run`.
-fn checkOf(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.Request.Method) {
-    return .sandbox_run;
 }
 
 fn putAll(env: *std.process.Environ.Map, pairs: []const []const u8) !void {
@@ -935,7 +511,7 @@ test "shim ask entries run only on approval and respect abandonment" {
     const Fakes = struct {
         yes: bool = true,
         questions: std.ArrayList([]const u8) = .empty,
-        abandon: ?*Abandoned = null,
+        abandon: ?*runtime.Abandoned = null,
 
         const Self = @This();
 
@@ -970,9 +546,9 @@ test "shim ask entries run only on approval and respect abandonment" {
         .base_policy = &base_policy,
     };
 
-    var live: Abandoned = .{};
+    var live: runtime.Abandoned = .{};
     const running = &live;
-    const push: Check = .{ .command = "tool", .args = &.{ "push", "a b", "it's" }, .cwd = "/work" };
+    const push: runtime.Check = .{ .command = "tool", .args = &.{ "push", "a b", "it's" }, .cwd = "/work" };
     try testing.expectEqualStrings(
         "no one can allow tool push 'a b' 'it'\\''s'",
         (try policies.answer(arena, push, running)).reason,
@@ -992,14 +568,14 @@ test "shim ask entries run only on approval and respect abandonment" {
 
     // A run that no one waits for asks no one.
     fakes.yes = true;
-    var gone: Abandoned = .{};
+    var gone: runtime.Abandoned = .{};
     gone.set(testing.io);
     try testing.expectEqualStrings(
         "tool ended before the user allowed it",
         (try policies.answer(arena, .{ .command = "tool" }, &gone)).reason,
     );
     try testing.expectEqual(@as(usize, 2), fakes.questions.items.len);
-    var ending: Abandoned = .{};
+    var ending: runtime.Abandoned = .{};
     fakes.abandon = &ending;
     try testing.expectEqualStrings(
         "tool ended before the user allowed it",
@@ -1063,7 +639,7 @@ test "an ask prompt ends with its bash call while other entries outlive the call
         .asker = .{ .ctx = &fakes, .ask = Fakes.ask },
         .calls = &calls,
     };
-    var live: Abandoned = .{};
+    var live: runtime.Abandoned = .{};
 
     const call = try calls.start(testing.io, null, "s/2");
     try testing.expectEqual(.allow, (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).verdict);
@@ -1123,7 +699,7 @@ test "a check takes the rules of its call's place, or of the directory it runs i
         .base_policy = &base_policy,
         .calls = &calls,
     };
-    var live: Abandoned = .{};
+    var live: runtime.Abandoned = .{};
 
     const call = try calls.start(testing.io, &other_limits, "s");
     const in_other = try policies.answer(arena, .{ .command = "tool", .call = call, .cwd = elsewhere }, &live);
@@ -1160,9 +736,9 @@ test "shim function entries decide each run dynamically" {
             _: *anyopaque,
             _: Allocator,
             function: u32,
-            check: Check,
+            check: runtime.Check,
             _: []const u8,
-            _: *const Abandoned,
+            _: *const runtime.Abandoned,
         ) Allocator.Error!?sandbox.Decision {
             std.debug.assert(function == 7);
             if (check.args.len > 0 and std.mem.eql(u8, check.args[0], "push")) return .{ .ask = .{} };
@@ -1187,7 +763,7 @@ test "shim function entries decide each run dynamically" {
         .asker = .{ .ctx = &fakes, .ask = Fakes.ask },
     };
 
-    var live: Abandoned = .{};
+    var live: runtime.Abandoned = .{};
     try testing.expectEqualStrings(
         "nothing can decide for gate",
         (try policies.answer(arena, .{ .command = "gate" }, &live)).reason,
@@ -1203,374 +779,6 @@ test "shim function entries decide each run dynamically" {
     );
 }
 
-/// A core's socket in a test directory, with a decider that records the
-/// checks and allows each with `env`.
-const TestCore = struct {
-    tmp: helpers.TempDir,
-    socket_set: *Socket,
-    socket: []const u8,
-    ui: ?Ui = null,
-    env: []const []const u8 = &.{},
-    args: std.atomic.Value(usize) = .init(0),
-    calls: std.atomic.Value(usize) = .init(0),
-    /// Whether a check waits until it is abandoned.
-    wait: bool = false,
-    abandoned: Io.Event = .unset,
-
-    fn init(self: *TestCore, arena: Allocator, ui: ?Ui) !void {
-        self.* = .{ .tmp = try helpers.TempDir.init(), .socket_set = undefined, .socket = undefined, .ui = ui };
-        errdefer self.tmp.cleanup();
-        const root = try arena.dupe(u8, self.tmp.path());
-        self.socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
-        self.socket_set = try Socket.listen(
-            testing.allocator,
-            testing.io,
-            root,
-            .{ .ctx = self, .decide = decide },
-            self.ui,
-        );
-    }
-
-    fn deinit(self: *TestCore) void {
-        self.socket_set.destroy();
-        self.tmp.cleanup();
-        self.* = undefined;
-    }
-
-    fn decide(ctx: *anyopaque, _: Allocator, check: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
-        const self: *TestCore = @ptrCast(@alignCast(ctx));
-        var total: usize = 0;
-        for (check.args) |arg| total += arg.len;
-        self.args.store(total, .release);
-        _ = self.calls.fetchAdd(1, .acq_rel);
-        if (self.wait) {
-            while (!abandoned.isSet()) Io.sleep(
-                testing.io,
-                .fromMilliseconds(1),
-                .awake,
-            ) catch return .{ .verdict = .deny };
-            self.abandoned.set(testing.io);
-        }
-        return .{ .verdict = .allow, .path = "/bin/true", .env = self.env };
-    }
-};
-
-/// Sends `line` to the socket and returns the line that answers it, or null
-/// when the core closes the connection without an answer.
-fn sendRaw(arena: Allocator, socket: []const u8, line: []const u8) !?[]const u8 {
-    const io = testing.io;
-    const stream = try (try unixAddress(socket)).connect(io);
-    defer stream.close(io);
-    var out_buffer: [4096]u8 = undefined;
-    var writer = stream.writer(io, &out_buffer);
-    // ziglint-ignore: Z026
-    writer.interface.writeAll(line) catch {};
-    // ziglint-ignore: Z026
-    writer.interface.flush() catch {};
-    var in_buffer: [4096]u8 = undefined;
-    var reader = stream.reader(io, &in_buffer);
-    var answer: Io.Writer.Allocating = .init(arena);
-    _ = reader.interface.streamDelimiterLimit(&answer.writer, '\n', .limited(4 << 20)) catch return null;
-    _ = reader.interface.takeByte() catch return null;
-    return answer.written();
-}
-
-fn checkLine(arena: Allocator, arg_len: usize) ![]const u8 {
-    const arg = try arena.alloc(u8, arg_len);
-    @memset(arg, 'a');
-    var line: Io.Writer.Allocating = .init(arena);
-    try wire.writeRequest(
-        &line.writer,
-        .{ .id = 1, .method = .{ .sandbox_run = .{ .command = "tool", .args = &.{arg} } } },
-    );
-    return line.written();
-}
-
-test "the socket of the core answers a line of up to 1 MiB and closes on a longer one" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var core: TestCore = undefined;
-    try core.init(arena, null);
-    defer core.deinit();
-
-    const large = (try sendRaw(arena, core.socket, try checkLine(arena, 200 * 1024))).?;
-    try testing.expectEqual(
-        .allow,
-        (try wire.readMessage(arena, large, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict,
-    );
-    try testing.expectEqual(200 * 1024, core.args.load(.acquire));
-
-    try testing.expectEqual(null, try sendRaw(arena, core.socket, try checkLine(arena, max_line)));
-    try testing.expectEqual(1, core.calls.load(.acquire));
-}
-
-test "the socket gives a client that is not a shim to the UI with its first line" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const Echo = struct {
-        /// Answers with the first line and the next one.
-        fn serve(_: *anyopaque, first: []const u8, stream: net.Stream, reader: *net.Stream.Reader) Io.Cancelable!void {
-            var line: [64]u8 = undefined;
-            const next = reader.interface.takeDelimiterInclusive('\n') catch return;
-            const text = std.mem.print(&line, "{s} {s}", .{ first, next }) catch return;
-            var out_buffer: [64]u8 = undefined;
-            var writer = stream.writer(testing.io, &out_buffer);
-            writer.interface.writeAll(text) catch return;
-            writer.interface.flush() catch return;
-        }
-    };
-    var core: TestCore = undefined;
-    try core.init(arena, .{ .ctx = undefined, .serve = Echo.serve });
-    defer core.deinit();
-
-    const detach = "{\"id\":1,\"method\":\"detach\"}";
-    try testing.expectEqualStrings(
-        detach ++ " {\"id\":2,\"method\":\"stop\"}",
-        (try sendRaw(arena, core.socket, detach ++ "\n{\"id\":2,\"method\":\"stop\"}\n")).?,
-    );
-    const checked = (try sendRaw(arena, core.socket, try checkLine(arena, 1))).?;
-    try testing.expectEqual(
-        .allow,
-        (try wire.readMessage(arena, checked, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict,
-    );
-}
-
-test "a check on a socket without command rules is unsupported" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const root = tmp.path();
-    const set = try Socket.listen(testing.allocator, io, root, null, null);
-    defer set.destroy();
-
-    const socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
-    const answer = (try sendRaw(arena, socket, try checkLine(arena, 1))).?;
-    const outcome = (try wire.readMessage(arena, answer, .{ .of = checkOf })).response.outcome;
-    try testing.expectEqual(.unsupported, outcome.err.code);
-}
-
-test "a live core's socket is found directly by its session id and requires a listening socket" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const parent = tmp.path();
-
-    const live_id = "20260101T000001-00000001";
-    const live_dir = try Io.Dir.path.join(arena, &.{ parent, live_id });
-    try Io.Dir.cwd().createDirPath(io, live_dir);
-    try writePid(io, live_dir, std.c.getpid());
-    const sock = try Socket.listen(testing.allocator, io, live_dir, null, null);
-    defer sock.destroy();
-
-    // A directory whose socket is dead (even with a live PID) is not live.
-    const stale_id = "20260101T000002-00000002";
-    const stale_dir = try Io.Dir.path.join(arena, &.{ parent, stale_id });
-    try Io.Dir.cwd().createDirPath(io, stale_dir);
-    try writePid(io, stale_dir, std.c.getpid());
-    const stale_sock = try Socket.listen(testing.allocator, io, stale_dir, null, null);
-    stale_sock.destroy();
-
-    try testing.expectEqualStrings(
-        try Io.Dir.path.join(arena, &.{ live_dir, "sock" }),
-        (try liveSocket(arena, io, parent, live_id)).?,
-    );
-    try testing.expectEqual(null, try liveSocket(arena, io, parent, stale_id));
-    try testing.expectEqual(null, try liveSocket(arena, io, parent, "other"));
-    try testing.expectEqual(null, try liveSocket(arena, io, parent, "../escape"));
-    try testing.expectEqual(@as(?u32, @intCast(std.c.getpid())), readPid(io, live_dir));
-
-    // Stale directory with a refused socket is removed, while live and live-pid log dirs stay.
-    const ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-live" });
-    try Io.Dir.cwd().createDirPath(io, ui_dir);
-    try writePid(io, ui_dir, std.c.getpid());
-    const dead_ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-dead" });
-    try Io.Dir.cwd().createDirPath(io, dead_ui_dir);
-    try writePid(io, dead_ui_dir, 2147483646);
-
-    removeStale(testing.allocator, io, parent);
-    try Io.Dir.cwd().access(io, live_dir, .{});
-    try Io.Dir.cwd().access(io, ui_dir, .{});
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, stale_dir, .{}));
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dead_ui_dir, .{}));
-}
-
-test "runtimeParent uses jig under per-user dirs and jig-<uid> under /tmp" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-
-    var env: std.process.Environ.Map = .init(arena);
-    if (builtin.os.tag.isDarwin()) {
-        try env.put("TMPDIR", tmp.path());
-        try testing.expectEqualStrings(
-            try Io.Dir.path.join(arena, &.{ tmp.path(), "jig" }),
-            try runtimeParent(arena, io, &env),
-        );
-        try env.put("TMPDIR", "/tmp");
-        try testing.expectEqualStrings(
-            try arena.print("/private/tmp/jig-{d}", .{std.c.getuid()}),
-            try runtimeParent(arena, io, &env),
-        );
-    } else {
-        try env.put("XDG_RUNTIME_DIR", tmp.path());
-        try testing.expectEqualStrings(
-            try Io.Dir.path.join(arena, &.{ tmp.path(), "jig" }),
-            try runtimeParent(arena, io, &env),
-        );
-        try testing.expect(env.swapRemove("XDG_RUNTIME_DIR"));
-        try testing.expectEqualStrings(
-            try arena.print("/tmp/jig-{d}", .{std.c.getuid()}),
-            try runtimeParent(arena, io, &env),
-        );
-    }
-}
-
-test "removeOwned removes session dirs owned by this PID and keeps ui dirs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const parent = tmp.path();
-
-    const owned = try Io.Dir.path.join(arena, &.{ parent, "sess-owned" });
-    const other = try Io.Dir.path.join(arena, &.{ parent, "sess-other" });
-    const ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-self" });
-    for ([_][]const u8{ owned, other, ui_dir }) |dir| try Io.Dir.cwd().createDirPath(io, dir);
-    try writePid(io, owned, std.c.getpid());
-    try writePid(io, other, 2147483646);
-    try writePid(io, ui_dir, std.c.getpid());
-
-    removeOwned(testing.allocator, io, parent);
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, owned, .{}));
-    try Io.Dir.cwd().access(io, other, .{});
-    try Io.Dir.cwd().access(io, ui_dir, .{});
-}
-
-test "Runtime.create refuses to clobber a session directory with a listening socket" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const env = try tmp.env(arena);
-
-    const rt = try Runtime.create(testing.allocator, arena, io, &env, "sess-busy", null);
-    defer removeRoot(io, rt.root);
-    const sock = try Socket.listen(testing.allocator, io, rt.root, null, null);
-    defer sock.destroy();
-
-    try testing.expectError(
-        error.AddressInUse,
-        Runtime.create(testing.allocator, arena, io, &env, "sess-busy", null),
-    );
-}
-
-test "a line from a shim is at most 1 MiB with its newline" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const text = try arena.alloc(u8, max_line + 1);
-    @memset(text, 'a');
-    for ([_]struct { usize, bool }{ .{ 200 * 1024, true }, .{ max_line - 1, true }, .{ max_line, false } }) |case| {
-        text[case[0]] = '\n';
-        var reader: Io.Reader = .fixed(text[0 .. case[0] + 1]);
-        if (case[1]) {
-            try testing.expectEqual(case[0], (try readLine(arena, &reader)).len);
-        } else {
-            try testing.expectError(error.TooLarge, readLine(arena, &reader));
-        }
-        text[case[0]] = 'a';
-    }
-    for ([_][]const u8{ "", "{\"id\":1" }) |cut| {
-        var reader: Io.Reader = .fixed(cut);
-        try testing.expectError(error.Disconnected, readLine(arena, &reader));
-    }
-}
-
-test "a check whose shim ends or sends more is abandoned" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var core: TestCore = undefined;
-    try core.init(arena, null);
-    defer core.deinit();
-    core.wait = true;
-
-    for ([_]bool{ true, false }, 1..) |ends, round| {
-        core.abandoned.reset();
-        const stream = try (try unixAddress(core.socket)).connect(testing.io);
-        defer stream.close(testing.io);
-        var buffer: [4096]u8 = undefined;
-        var writer = stream.writer(testing.io, &buffer);
-        try writer.interface.writeAll(try checkLine(arena, 1));
-        try writer.interface.flush();
-        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-        while (core.calls.load(.acquire) < round) {
-            if (!Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
-            try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-        }
-        if (ends) {
-            try stream.shutdown(testing.io, .send);
-        } else {
-            try writer.interface.writeAll("x");
-            try writer.interface.flush();
-        }
-        try core.abandoned.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    }
-}
-
-test "stop ends the checks that wait" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    const Waiter = struct {
-        entered: Io.Event = .unset,
-
-        const Self = @This();
-
-        /// Waits as a dialog does, until a cancel ends the wait.
-        fn decide(ctx: *anyopaque, _: Allocator, _: Check, _: *const Abandoned) Allocator.Error!Checked {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.entered.set(testing.io);
-            while (true) {
-                Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {
-                    return .{ .verdict = .deny };
-                };
-            }
-        }
-    };
-    var waiter: Waiter = .{};
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const decider: Decider = .{ .ctx = &waiter, .decide = Waiter.decide };
-    const set = try Socket.listen(testing.allocator, io, tmp.path(), decider, null);
-    defer set.destroy();
-
-    const stream = try (try unixAddress(try Io.Dir.path.join(arena, &.{ tmp.path(), socket_name }))).connect(io);
-    defer stream.close(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = stream.writer(io, &buffer);
-    try writer.interface.writeAll(try checkLine(arena, 1));
-    try writer.interface.flush();
-    try waiter.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    set.stop();
-}
-
 test "a shim reports a missing answer" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1578,8 +786,8 @@ test "a shim reports a missing answer" {
     const io = testing.io;
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const socket = try Io.Dir.path.join(arena, &.{ tmp.path(), socket_name });
-    var server = try (try unixAddress(socket)).listen(io, .{});
+    const socket = try Io.Dir.path.join(arena, &.{ tmp.path(), runtime.socket_name });
+    var server = try (try runtime.unixAddress(socket)).listen(io, .{});
     defer server.deinit(io);
 
     const Answer = struct {
@@ -1600,13 +808,4 @@ test "a shim reports a missing answer" {
     // ziglint-ignore: Z026
     answering.cancel(io) catch {};
     try testing.expectError(error.NoAnswer, asked);
-}
-
-test "unixAddress rejects paths that exceed the platform sun_path limit" {
-    const too_long: [105]u8 = @splat('a');
-    if (builtin.os.tag.isDarwin()) {
-        try testing.expectError(error.NameTooLong, unixAddress(&too_long));
-    }
-    const over_max: [net.UnixAddress.max_len]u8 = @splat('a');
-    try testing.expectError(error.NameTooLong, unixAddress(&over_max));
 }

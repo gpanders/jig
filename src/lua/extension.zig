@@ -19,6 +19,7 @@ const registry = @import("../tools/registry.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const shims = @import("../sandbox/shims.zig");
+const runtime = @import("../runtime/runtime.zig");
 const Store = @import("../session/Store.zig");
 const lua_store = @import("store.zig");
 const tools = @import("../tools/tools.zig");
@@ -2202,9 +2203,9 @@ pub const Host = struct {
         ctx: *anyopaque,
         arena: Allocator,
         function: u32,
-        check: shims.Check,
+        check: runtime.Check,
         agent: []const u8,
-        abandoned: *const shims.Abandoned,
+        abandoned: *const runtime.Abandoned,
     ) Allocator.Error!?sandbox.Decision {
         const self: *Host = @ptrCast(@alignCast(ctx));
         if (abandoned.isSet()) return null;
@@ -3905,7 +3906,7 @@ const SandboxRun = struct {
     host: *Host,
     arena: Allocator,
     function: u32,
-    check: shims.Check,
+    check: runtime.Check,
     /// The agent whose call runs the command. Empty for none.
     agent: []const u8,
     decision: sandbox.Decision = undefined,
@@ -8754,7 +8755,7 @@ test "a function of the sandbox decides each run from its arguments and director
     const arena = t.dir.arena();
     const decide = struct {
         fn decide(j: shims.Judge, a: Allocator, f: u32, args: []const []const u8, cwd: []const u8) !sandbox.Decision {
-            var live: shims.Abandoned = .{};
+            var live: runtime.Abandoned = .{};
             return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, "", &live)).?;
         }
     }.decide;
@@ -8780,8 +8781,7 @@ test "a function of the sandbox decides each run from its arguments and director
     try testing.expectEqual(before + 3, t.host.notices.items.len);
     try testing.expect(std.mem.find(u8, t.lastNotice(), "must be") != null);
 
-    // A run that no one waits for gets no decision.
-    var gone: shims.Abandoned = .{};
+    var gone: runtime.Abandoned = .{};
     gone.set(testing.io);
     try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, "", &gone));
 }
@@ -8810,7 +8810,7 @@ test "a function of the sandbox gets the context of the agent whose call runs th
     );
     const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
     const judge = t.host.judge();
-    var live: shims.Abandoned = .{};
+    var live: runtime.Abandoned = .{};
     const decision = try judge.decide(
         judge.ctx,
         t.dir.arena(),
@@ -8832,7 +8832,7 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
         var function: u32 = 0;
         fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const judge = host.judge();
-            var live: shims.Abandoned = .{};
+            var live: runtime.Abandoned = .{};
             const decision = (judge.decide(
                 judge.ctx,
                 arena,
@@ -11350,7 +11350,7 @@ test "sandbox command function receives command and call, yields on wait, and st
 
     const function = (try t.host.readSettings(arena, .{})).sandbox.?.commands[0].decision.function;
     const judge = t.host.judge();
-    var live: shims.Abandoned = .{};
+    var live: runtime.Abandoned = .{};
 
     const with_call = (try judge.decide(
         judge.ctx,
@@ -11389,7 +11389,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         judge.ctx,
         wait_arena.allocator(),
         function,
-        shims.Check{ .command = "jj", .args = &.{"wait"}, .cwd = "/w", .call = 7 },
+        runtime.Check{ .command = "jj", .args = &.{"wait"}, .cwd = "/w", .call = 7 },
         "",
         &live,
     });
@@ -11400,12 +11400,12 @@ test "sandbox command function receives command and call, yields on wait, and st
 
     var sleep_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer sleep_arena.deinit();
-    var abandoned: shims.Abandoned = .{};
+    var abandoned: runtime.Abandoned = .{};
     var sleeping = try testing.io.concurrent(Host.judgeRun, .{
         judge.ctx,
         sleep_arena.allocator(),
         function,
-        shims.Check{ .command = "jj", .args = &.{"sleep"}, .cwd = "/w", .call = 9 },
+        runtime.Check{ .command = "jj", .args = &.{"sleep"}, .cwd = "/w", .call = 9 },
         "",
         &abandoned,
     });
@@ -11480,7 +11480,7 @@ test "sandbox command function can return a dialog with or without rules and clo
             mode: []const u8,
             answer: dialogs.Answer,
         ) !sandbox.Decision {
-            var live: shims.Abandoned = .{};
+            var live: runtime.Abandoned = .{};
             var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer call_arena.deinit();
             const before = f.openedCount();
@@ -11488,7 +11488,7 @@ test "sandbox command function can return a dialog with or without rules and clo
                 j.ctx,
                 call_arena.allocator(),
                 fn_id,
-                shims.Check{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+                runtime.Check{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
                 "",
                 &live,
             });
@@ -11520,7 +11520,7 @@ test "sandbox command function can return a dialog with or without rules and clo
     try testing.expectEqualStrings("denied by user", canceled.deny);
 
     {
-        var abandoned: shims.Abandoned = .{};
+        var abandoned: runtime.Abandoned = .{};
         var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer call_arena.deinit();
         const before = fake.openedCount();
@@ -11528,7 +11528,7 @@ test "sandbox command function can return a dialog with or without rules and clo
             judge.ctx,
             call_arena.allocator(),
             function,
-            shims.Check{ .command = "jj", .args = &.{"plain"}, .cwd = "/w" },
+            runtime.Check{ .command = "jj", .args = &.{"plain"}, .cwd = "/w" },
             "",
             &abandoned,
         });
@@ -11545,7 +11545,7 @@ test "sandbox command function can return a dialog with or without rules and clo
     }
 
     for ([_][]const u8{ "bad_rules", "bad_field" }) |mode| {
-        var live: shims.Abandoned = .{};
+        var live: runtime.Abandoned = .{};
         const notices_before = t.host.notices.items.len;
         const opened_before = fake.openedCount();
         const decision = (try judge.decide(

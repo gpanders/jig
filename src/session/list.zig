@@ -6,7 +6,7 @@ const std = @import("std");
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const session_dirs = @import("dirs.zig");
-const shims = @import("../sandbox/shims.zig");
+const runtime = @import("../runtime/runtime.zig");
 const wire = @import("../protocol/wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -124,7 +124,7 @@ pub fn list(
     }
 
     if (runtime_parent) |parent| {
-        const cores = try shims.liveCores(arena, io, parent);
+        const cores = try runtime.liveCores(arena, io, parent);
         for (cores) |core| {
             if (hasKnown(known, core.id)) {
                 // Record the socket path if the known entry did not already carry one.
@@ -241,7 +241,7 @@ const probe_timeout_ms: c_int = 250;
 /// Connects to `socket_path`, sends a single `status` request, and returns the
 /// parsed `SessionInfo`. Returns null if the core is unreachable or slow.
 pub fn probeSocket(gpa: Allocator, io: Io, socket_path: []const u8) ?protocol.SessionInfo {
-    const address = shims.unixAddress(socket_path) catch return null;
+    const address = runtime.unixAddress(socket_path) catch return null;
     const stream = address.connect(io) catch return null;
     const file: Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
     defer file.close(io);

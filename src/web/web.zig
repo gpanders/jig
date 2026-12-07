@@ -7,7 +7,7 @@ const Bridge = @import("Bridge.zig");
 const Cores = @import("Cores.zig");
 const web_ui = @import("web_ui");
 const session_dirs = @import("../session/dirs.zig");
-const shims = @import("../sandbox/shims.zig");
+const runtime = @import("../runtime/runtime.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -246,7 +246,7 @@ pub fn command(
         return 0;
     }
 
-    const runtime_parent = shims.runtimeParent(arena, io, env) catch |err| {
+    const runtime_parent = runtime.runtimeParent(arena, io, env) catch |err| {
         reportErr("cannot locate runtime directory: {t}\n", io, .{err});
         return 1;
     };
@@ -266,7 +266,7 @@ pub fn command(
             live_sock = path;
         },
         .session => |sid| {
-            if (try shims.liveSocket(arena, io, runtime_parent, sid)) |path| {
+            if (try runtime.liveSocket(arena, io, runtime_parent, sid)) |path| {
                 if (Cores.socketAccepts(io, path)) live_sock = path;
             }
             if (live_sock == null) {
@@ -1690,11 +1690,11 @@ test "web: --attach connects by session ID and exits when core stops" {
     });
     defer core_proc.kill(io);
 
-    const runtime_parent = try shims.runtimeParent(arena, io, &env);
+    const runtime_parent = try runtime.runtimeParent(arena, io, &env);
     var live_id: ?[]const u8 = null;
     const wait_deadline = Io.Clock.awake.now(io).toMilliseconds() + 10_000;
     while (Io.Clock.awake.now(io).toMilliseconds() < wait_deadline) {
-        const live = shims.liveCores(arena, io, runtime_parent) catch &.{};
+        const live = runtime.liveCores(arena, io, runtime_parent) catch &.{};
         if (live.len > 0 and Cores.socketAccepts(io, live[0].socket)) {
             live_id = live[0].id;
             break;
@@ -1798,7 +1798,7 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
-    const unix_addr = try shims.unixAddress(sock_path);
+    const unix_addr = try runtime.unixAddress(sock_path);
     var unix_server = try unix_addr.listen(io, .{});
     defer unix_server.deinit(io);
 
@@ -1993,7 +1993,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
-    const unix_addr = try shims.unixAddress(sock_path);
+    const unix_addr = try runtime.unixAddress(sock_path);
     var unix_server = try unix_addr.listen(io, .{});
     defer unix_server.deinit(io);
 
@@ -2147,7 +2147,7 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
     const sess_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), sid });
     try Io.Dir.cwd().createDirPath(io, sess_dir);
     const sock_path = try Io.Dir.path.join(arena, &.{ sess_dir, "sock" });
-    const unix_addr = try shims.unixAddress(sock_path);
+    const unix_addr = try runtime.unixAddress(sock_path);
     var unix_server = try unix_addr.listen(io, .{});
     defer unix_server.deinit(io);
 
@@ -2547,7 +2547,7 @@ test "web: connectEventsClient returns Unavailable while stopping without openin
     const sid = "20261204T000000-00000001";
     try tmp.dir.createDirPath(io, sid);
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), sid, "sock" });
-    const unix_addr = try shims.unixAddress(sock_path);
+    const unix_addr = try runtime.unixAddress(sock_path);
     var unix_server = try unix_addr.listen(io, .{});
     defer unix_server.deinit(io);
 

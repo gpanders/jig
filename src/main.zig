@@ -39,6 +39,7 @@ const agents = @import("prompt/agents.zig");
 const system_prompt = @import("prompt/prompt.zig");
 const docs = @import("prompt/docs.zig");
 const shims = @import("sandbox/shims.zig");
+const runtime = @import("runtime/runtime.zig");
 const Latch = @import("base/Latch.zig");
 const denials = @import("sandbox/denials.zig");
 const logging = @import("base/log.zig");
@@ -1114,10 +1115,8 @@ pub fn main(init: std.process.Init) !void {
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
-    // Any session runtime directory owned by this PID is from a core that a
-    // restart replaced via `execve`.
-    if (shims.runtimeParent(arena, io, init.environ_map)) |parent| {
-        shims.removeOwned(gpa, io, parent);
+    if (runtime.runtimeParent(arena, io, init.environ_map)) |parent| {
+        runtime.removeOwned(gpa, io, parent);
     } else |_| {}
 
     const docs_dir = try docs.dir(arena, io, exe);
@@ -1319,13 +1318,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const sandboxed = sandbox.supported and settings.sandbox != null;
-    const runtime: ?shims.Runtime = shims.Runtime.create(
+    const runtime_dir: ?runtime.Runtime = runtime.Runtime.create(
         gpa,
         arena,
         io,
         init.environ_map,
         session_id,
-        if (sandboxed) exe else null,
+        if (sandboxed) .{ .program = exe, .name = sandbox.launcher_name } else null,
     ) catch |err| runtime: {
         if (sandboxed) fail("cannot pin the sandbox launcher: {t}", .{err});
         try problems.append(arena, .{
@@ -1334,12 +1333,12 @@ pub fn main(init: std.process.Init) !void {
         });
         break :runtime null;
     };
-    defer if (runtime) |staged| shims.removeRoot(io, staged.root);
+    defer if (runtime_dir) |staged| runtime.removeRoot(io, staged.root);
     var shim_set: ?*shims.Shims = null;
     defer if (shim_set) |set| set.destroy();
     var limits = try sandboxFor(gpa, arena, io, .{
         .cwd = cwd,
-        .runtime = runtime,
+        .runtime = runtime_dir,
         .environ = init.environ_map,
         .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
         .judge = if (host) |found| found.judge() else null,
@@ -1452,7 +1451,7 @@ pub fn main(init: std.process.Init) !void {
         .registry = &registry,
         .host = host,
         .shim_set = shim_set,
-        .runtime = runtime,
+        .runtime = runtime_dir,
         .stdio = flags.stdio,
         .problems = problems.items,
         .events = events.items,
@@ -1506,7 +1505,7 @@ fn findAgents(
 
 const SandboxInputs = struct {
     cwd: []const u8,
-    runtime: ?shims.Runtime,
+    runtime: ?runtime.Runtime,
     environ: *const std.process.Environ.Map,
     /// What `init.lua` asked for. None means no sandbox.
     specs: []const sandbox.Spec,
@@ -2101,8 +2100,7 @@ const CoreSetup = struct {
     host: ?*extension.Host,
     /// The shims of the commands with command rules, when there are any.
     shim_set: ?*shims.Shims = null,
-    /// The core's runtime directory, where it listens for UIs and shims.
-    runtime: ?shims.Runtime = null,
+    runtime: ?runtime.Runtime = null,
     /// The core has a client on standard input and output, so it ends once
     /// no client is connected. Without one it runs until a stop.
     stdio: bool = false,
@@ -2237,17 +2235,17 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     // Stop auth commands first so any waiter in `Catalogs.run` wakes before `refresh.cancel`.
     defer if (options.auth_commands) |commands| commands.stop();
     var socket_ui: remote.SocketUi = .{ .core = core };
-    const socket: ?*shims.Socket = if (options.runtime) |runtime| socket: {
+    const socket: ?*runtime.Socket = if (options.runtime) |runtime_dir| socket: {
         const decider = if (options.shim_set) |set| set.decider else null;
-        break :socket shims.Socket.listen(init.gpa, io, runtime.root, decider, socket_ui.ui()) catch |err| {
+        break :socket runtime.Socket.listen(init.gpa, io, runtime_dir.root, decider, socket_ui.ui()) catch |err| {
             core.sendNotice(.err, try init.arena.allocator().print("other UIs cannot connect: {t}", .{err}));
             break :socket null;
         };
     } else null;
     // Before the core stops, so that no check or UI reaches a core that is gone.
     defer if (socket) |listening| listening.destroy();
-    if (socket != null) if (options.runtime) |runtime| {
-        const path = try std.Io.Dir.path.join(init.arena.allocator(), &.{ runtime.root, shims.socket_name });
+    if (socket != null) if (options.runtime) |runtime_dir| {
+        const path = try std.Io.Dir.path.join(init.arena.allocator(), &.{ runtime_dir.root, runtime.socket_name });
         try core.setSocketPath(path);
         if (options.host) |host| try host.setPath("socket", path);
     };
@@ -2363,10 +2361,10 @@ const SessionSlot = struct {
         self.lock.unlock(self.io);
         if (claim_parent) |parent| {
             const sid = message.response.outcome.result.attach.session.id;
-            if (shims.isSafeName(sid)) {
+            if (runtime.isSafeName(sid)) {
                 var buf: [std.fs.max_path_bytes]u8 = undefined;
                 if (std.mem.print(&buf, "{s}/{s}", .{ parent, sid })) |dir| {
-                    if (shims.readPid(self.io, dir)) |pid| self.child.claim(pid);
+                    if (runtime.readPid(self.io, dir)) |pid| self.child.claim(pid);
                 } else |_| {}
             }
         }
@@ -2612,7 +2610,7 @@ fn runUi(
 
     // A TUI that started again keeps the log of the TUI before it.
     const own_log = if (flags.log_file == null) logPath(gpa, arena, io, init.environ_map, adopted == null) else null;
-    defer if (own_log) |path| shims.removeRoot(io, std.Io.Dir.path.dirname(path).?);
+    defer if (own_log) |path| runtime.removeRoot(io, std.Io.Dir.path.dirname(path).?);
     const args = if (own_log) |path| try std.mem.concat(
         arena,
         []const u8,
@@ -2626,7 +2624,7 @@ fn runUi(
     var core_cwd: std.process.Child.Cwd = if (attach_session) |s| .{ .path = s.cwd } else .inherit;
 
     const sessions_root: ?[]const u8 = session_dirs.root(arena, init.environ_map) catch null;
-    const runtime_parent: ?[]const u8 = shims.runtimeParent(arena, io, init.environ_map) catch null;
+    const runtime_parent: ?[]const u8 = runtime.runtimeParent(arena, io, init.environ_map) catch null;
 
     const ui = try tui.Tui.init(gpa, io);
     defer ui.deinit();
@@ -2751,7 +2749,7 @@ fn runUi(
                     continue;
                 }
                 const live_sock: ?[]const u8 = target.socket orelse if (runtime_parent) |parent|
-                    try shims.liveSocket(arena, io, parent, target.id)
+                    try runtime.liveSocket(arena, io, parent, target.id)
                 else
                     null;
                 if (live_sock) |path| if (connectUnixSocket(io, path)) |conn| {
@@ -2855,12 +2853,12 @@ fn logPath(
     env: *const std.process.Environ.Map,
     fresh: bool,
 ) ?[]const u8 {
-    const parent = shims.runtimeParent(arena, io, env) catch return null;
+    const parent = runtime.runtimeParent(arena, io, env) catch return null;
     const pid = std.c.getpid();
     const root = arena.print("{s}/ui-{d}", .{ parent, pid }) catch return null;
-    shims.ensurePrivateParent(io, parent) catch return null;
+    runtime.ensurePrivateParent(io, parent) catch return null;
     if (fresh) {
-        shims.removeStale(gpa, io, parent);
+        runtime.removeStale(gpa, io, parent);
     }
     const cwd = std.Io.Dir.cwd();
     if (fresh) {
@@ -2870,9 +2868,9 @@ fn logPath(
         if (fresh or err != error.PathAlreadyExists) {
             return null;
         }
-        shims.verifyPrivateDir(io, root) catch return null;
+        runtime.verifyPrivateDir(io, root) catch return null;
     };
-    shims.writePid(io, root, pid) catch return null;
+    runtime.writePid(io, root, pid) catch return null;
     return std.Io.Dir.path.join(arena, &.{ root, "core.log" }) catch null;
 }
 
@@ -2900,7 +2898,7 @@ pub const Attach = struct {
         const file: std.Io.File = switch (self.address) {
             .fd => |fd| .{ .handle = fd, .flags = .{ .nonblocking = false } },
             .unix => |path| blk: {
-                const address = try shims.unixAddress(path);
+                const address = try runtime.unixAddress(path);
                 const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(listen_timeout_ms));
                 while (true) {
                     const stream = address.connect(io) catch |err| switch (err) {
@@ -2934,8 +2932,8 @@ fn liveCore(
     session: Flags.Session,
 ) std.mem.Allocator.Error!?Adopted {
     if (session != .id) return null;
-    const parent = shims.runtimeParent(arena, io, env) catch return null;
-    const path = try shims.liveSocket(arena, io, parent, session.id) orelse return null;
+    const parent = runtime.runtimeParent(arena, io, env) catch return null;
+    const path = try runtime.liveSocket(arena, io, parent, session.id) orelse return null;
     const connection = connectUnixSocket(io, path) orelse return null;
     return .{ .connection = connection, .socket = path };
 }
@@ -3417,8 +3415,8 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     const live_id = "20260101T000003-00000003";
     const live_dir = try std.Io.Dir.path.join(arena, &.{ runtime_parent, live_id });
     try std.Io.Dir.cwd().createDirPath(io, live_dir);
-    try shims.writePid(io, live_dir, std.c.getpid());
-    const sock_path = try std.Io.Dir.path.join(arena, &.{ live_dir, shims.socket_name });
+    try runtime.writePid(io, live_dir, std.c.getpid());
+    const sock_path = try std.Io.Dir.path.join(arena, &.{ live_dir, runtime.socket_name });
 
     var builder: Registry.Builder = try .init(arena);
     const registry = builder.registry();
@@ -3436,7 +3434,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     try core.start();
 
     var socket_ui: remote.SocketUi = .{ .core = core };
-    var sock = try shims.Socket.listen(testing.allocator, io, live_dir, null, socket_ui.ui());
+    var sock = try runtime.Socket.listen(testing.allocator, io, live_dir, null, socket_ui.ui());
     defer sock.destroy();
 
     // Include one known live session in `other` to verify cwd filtering.
@@ -3481,7 +3479,8 @@ test {
     _ = @import("base/Latch.zig");
     _ = @import("base/paths.zig");
     _ = @import("base/pending.zig");
-    _ = @import("peer.zig");
+    _ = @import("runtime/peer.zig");
+    _ = @import("runtime/runtime.zig");
     _ = @import("base/log.zig");
     _ = @import("lua/library.zig");
     _ = @import("tui/spinner.zig");
@@ -4677,8 +4676,11 @@ test "sandbox seals launcher and checks command rules even without shims" {
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("TMPDIR", temp.root);
     try environ.put("PATH", "");
-    const runtime = try shims.Runtime.create(testing.allocator, arena, io, &environ, "test-session", program);
-    defer shims.removeRoot(io, runtime.root);
+    const runtime_dir = try runtime.Runtime.create(testing.allocator, arena, io, &environ, "test-session", .{
+        .program = program,
+        .name = sandbox.launcher_name,
+    });
+    defer runtime.removeRoot(io, runtime_dir.root);
 
     const cases = [_]struct { []const sandbox.Command, bool }{
         .{ &.{}, false },
@@ -4693,13 +4695,13 @@ test "sandbox seals launcher and checks command rules even without shims" {
             testing.allocator,
             arena,
             io,
-            .{ .cwd = temp.root, .runtime = runtime, .environ = &environ, .specs = &.{spec} },
+            .{ .cwd = temp.root, .runtime = runtime_dir, .environ = &environ, .specs = &.{spec} },
             &problems,
             &shim_set,
         )).?;
         defer if (limits.watch) |watch| watch.stop();
-        try testing.expectEqualStrings(runtime.launcher.?, limits.launcher.?);
-        try testing.expect(!limits.policy.allows(.write, runtime.launcher.?));
+        try testing.expectEqualStrings(runtime_dir.launcher.?, limits.launcher.?);
+        try testing.expect(!limits.policy.allows(.write, runtime_dir.launcher.?));
         // Where the socket cannot be bound, the attempt shows as a notice.
         const unbound = for (problems.items) |problem| {
             if (std.mem.find(u8, problem.text, "cannot make their shims") != null) break true;
@@ -4858,16 +4860,19 @@ test "each place limits write and bash to its own directory when the rules allow
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("TMPDIR", temp.root);
     try environ.put("PATH", "/bin:/usr/bin");
-    const runtime: ?shims.Runtime = if (sandbox.supported)
-        try shims.Runtime.create(testing.allocator, arena, io, &environ, "test-session", try helpers.builtJig(arena))
+    const runtime_dir: ?runtime.Runtime = if (sandbox.supported)
+        try runtime.Runtime.create(testing.allocator, arena, io, &environ, "test-session", .{
+            .program = try helpers.builtJig(arena),
+            .name = sandbox.launcher_name,
+        })
     else
         null;
-    defer if (runtime) |staged| shims.removeRoot(io, staged.root);
+    defer if (runtime_dir) |staged| runtime.removeRoot(io, staged.root);
     var problems: std.ArrayList(Core.Problem) = .empty;
     var shim_set: ?*shims.Shims = null;
     var limits = (try sandboxFor(testing.allocator, arena, io, .{
         .cwd = dir_a,
-        .runtime = runtime,
+        .runtime = runtime_dir,
         .environ = &environ,
         .specs = &.{.{ .write = .{ .allow = &.{"."} } }},
     }, &problems, &shim_set)).?;

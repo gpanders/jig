@@ -4,7 +4,7 @@
 const std = @import("std");
 
 const Cores = @import("Cores.zig");
-const shims = @import("../sandbox/shims.zig");
+const runtime = @import("../runtime/runtime.zig");
 const tripwire = @import("../base/tripwire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -256,7 +256,7 @@ const connect_tw = tripwire.Module(enum {
 pub fn connect(self: *Bridge, arena: Allocator, sid: []const u8, target: Cores.Target) !*Client {
     if (self.stopping.load(.acquire)) return error.Stopping;
     const sock_path = try target.socketPath(arena, self.io, self.runtime_parent);
-    const addr = try shims.unixAddress(sock_path);
+    const addr = try runtime.unixAddress(sock_path);
     const stream = try addr.connect(self.io);
 
     const client = initClient: {
@@ -495,7 +495,7 @@ test "connect fails cleanly when the bridge is stopping" {
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
-    const addr = try shims.unixAddress(sock_path);
+    const addr = try runtime.unixAddress(sock_path);
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
 
@@ -516,7 +516,7 @@ test "connect cleans up across all tripwire failure points" {
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
-    const addr = try shims.unixAddress(sock_path);
+    const addr = try runtime.unixAddress(sock_path);
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
 

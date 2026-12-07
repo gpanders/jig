@@ -9,7 +9,7 @@ const wire = @import("protocol/wire.zig");
 const logging = @import("base/log.zig");
 const Hangup = @import("core/connection.zig").Hangup;
 const Core = @import("core/core.zig").Core;
-const shims = @import("sandbox/shims.zig");
+const runtime = @import("runtime/runtime.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
 
@@ -257,7 +257,7 @@ pub const CoreEnd = struct {
 pub const SocketUi = struct {
     core: *Core,
 
-    pub fn ui(self: *SocketUi) shims.Ui {
+    pub fn ui(self: *SocketUi) runtime.Ui {
         return .{ .ctx = self, .serve = serve };
     }
 
@@ -909,10 +909,10 @@ test "a second client reaches the core through its socket and gets the transcrip
     defer tmp.cleanup();
     const dir = tmp.path();
     var socket_ui: SocketUi = .{ .core = link.core };
-    const socket = try shims.Socket.listen(testing.allocator, io, dir, null, socket_ui.ui());
+    const socket = try runtime.Socket.listen(testing.allocator, io, dir, null, socket_ui.ui());
     defer socket.destroy();
-    const path = try Io.Dir.path.join(arena, &.{ dir, shims.socket_name });
-    const stream = try (try shims.unixAddress(path)).connect(io);
+    const path = try Io.Dir.path.join(arena, &.{ dir, runtime.socket_name });
+    const stream = try (try runtime.unixAddress(path)).connect(io);
     defer stream.close(io);
     var in_buffer: [4096]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);

@@ -6,7 +6,7 @@ const std = @import("std");
 const protocol = @import("../protocol/protocol.zig");
 const session_dirs = @import("../session/dirs.zig");
 const session_list = @import("../session/list.zig");
-const shims = @import("../sandbox/shims.zig");
+const runtime = @import("../runtime/runtime.zig");
 const tripwire = @import("../base/tripwire.zig");
 const wire = @import("../protocol/wire.zig");
 
@@ -563,7 +563,7 @@ pub fn listSessionsJson(self: *Cores, arena: Allocator, show_all: bool, cwd: []c
 }
 
 pub fn liveStatusJson(self: *Cores, arena: Allocator) ![]const u8 {
-    const live_cores = try shims.liveCores(arena, self.io, self.runtime_parent);
+    const live_cores = try runtime.liveCores(arena, self.io, self.runtime_parent);
     var out: Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     try jw.beginObject();
@@ -604,7 +604,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
     }
 
     const now_ms = Io.Clock.real.now(self.io).toMilliseconds();
-    const live_cores = try shims.liveCores(arena, self.io, self.runtime_parent);
+    const live_cores = try runtime.liveCores(arena, self.io, self.runtime_parent);
     for (live_cores) |core| {
         const info = session_list.probeSocket(self.gpa, self.io, core.socket) orelse continue;
         defer info.deinit(self.gpa);
@@ -676,7 +676,7 @@ fn liveStateAndActivity(status: protocol.Status) Live {
 }
 
 pub fn socketAccepts(io: Io, path: []const u8) bool {
-    const addr = shims.unixAddress(path) catch return false;
+    const addr = runtime.unixAddress(path) catch return false;
     const stream = addr.connect(io) catch return false;
     stream.close(io);
     return true;
@@ -908,7 +908,7 @@ test "SpawnedCore.socketPath preserves previous id on dupe failure" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "s1");
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
-    const addr = try shims.unixAddress(sock_path);
+    const addr = try runtime.unixAddress(sock_path);
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
 
@@ -942,7 +942,7 @@ test "Cores.startCore cleans up spawned core when started.append fails" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "s1");
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
-    const addr = try shims.unixAddress(sock_path);
+    const addr = try runtime.unixAddress(sock_path);
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
 
