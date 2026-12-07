@@ -38,10 +38,22 @@
       {/if}
     </span>
     <span class="elapsed">{formatElapsed(clock.now - job.started_ms)}</span>
-    {#if openable(job.call, clock.now)}
-      <button onclick={() => pane.feed.transcript.showTool(job.call, pane.element ?? document)}>Open</button>
-    {/if}
-    <button onclick={() => connection.request("stop_job", { id: job.id })}>Stop</button>
+    <span class="job-actions">
+      {#if openable(job.call, clock.now)}
+        <button type="button" onclick={() => pane.feed.transcript.showTool(job.call, pane.element ?? document)}>Open</button>
+      {/if}
+      <button
+        type="button"
+        class="icon-button row-action stop"
+        title="Stop"
+        aria-label="Stop"
+        onclick={() => connection.request("stop_job", { id: job.id })}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" />
+        </svg>
+      </button>
+    </span>
   </div>
 {/snippet}
 
@@ -80,5 +92,9 @@
     color: var(--muted); font: var(--smaller) var(--mono);
   }
   .elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
-  button { font-size: var(--smaller); padding: 0 7px; }
+  .job-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
+  .row-action { padding: 3px; }
+  .row-action svg { width: 14px; height: 14px; }
+  .row-action.stop:hover { color: var(--error); }
 </style>

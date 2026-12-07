@@ -317,3 +317,19 @@ test("quiescent child agents collapse behind a toggle and open from their spawn 
   await evaluate(`document.querySelector(".tool .open-agent").click()`);
   await until(`paneText(0).includes("slow") && document.querySelector(".session.agent.current")`);
 });
+
+test("tool call and job stop/background actions use right-aligned icon buttons", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ sleep 30")`);
+  await until(
+    `document.querySelector('.tool .actions button[aria-label="Run in background"] svg') && document.querySelector('.tool .actions button[aria-label="Stop"] svg')`,
+  );
+
+  // Move the running command into the background using the icon button.
+  await evaluate(`document.querySelector('.tool .actions button[aria-label="Run in background"]').click()`);
+  await until(`document.querySelector('.jobs .job-actions button[aria-label="Stop"] svg')`);
+
+  // Stop the background job using its icon button.
+  await evaluate(`document.querySelector('.jobs .job-actions button[aria-label="Stop"]').click()`);
+  await until(`!document.querySelector('.jobs .job')`);
+});

@@ -52,6 +52,12 @@
       workspace.show(pane, spawned.id);
     }
   }
+
+  function actionIcon(name: string): "stop" | "background" | null {
+    if (name === "stop" || name.endsWith(".stop")) return "stop";
+    if (name === "background" || name.endsWith(".background")) return "background";
+    return null;
+  }
 </script>
 
 <details class="tool" bind:open={tool.open} data-call={tool.call.id}>
@@ -70,24 +76,46 @@
     {/if}
     {#if elapsed}<span class="muted elapsed">{label || tool.summary ? `· ${elapsed}` : elapsed}</span>{/if}
     {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
-    {#if spawned}
-      <button
-        type="button"
-        class="open-agent"
-        title="Open child agent (Alt-click to split)"
-        onclick={openSpawned}
-      >Open</button>
-    {/if}
-    {#each tool.actions as action (action.name)}
-      <button
-        title={action.description || action.name}
-        onclick={(event) => {
-          event.preventDefault();
-          pane.run(action.name);
-        }}>{action.label}</button
-      >
-    {/each}
-    <Stamp time={tool.time} />
+    <span class="actions">
+      {#if spawned}
+        <button
+          type="button"
+          class="open-agent"
+          title="Open child agent (Alt-click to split)"
+          onclick={openSpawned}
+        >Open</button>
+      {/if}
+      {#each tool.actions as action (action.name)}
+        {@const icon = actionIcon(action.name)}
+        <button
+          type="button"
+          class:icon-button={icon !== null}
+          class:row-action={icon !== null}
+          class:stop={icon === "stop"}
+          title={action.description || action.label || action.name}
+          aria-label={action.label || action.name}
+          onclick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            pane.run(action.name);
+          }}
+        >
+          {#if icon === "stop"}
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" />
+            </svg>
+          {:else if icon === "background"}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="11" height="11" rx="2" />
+              <path d="M14 10h5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-5" />
+            </svg>
+          {:else}
+            {action.label}
+          {/if}
+        </button>
+      {/each}
+      <Stamp time={tool.time} />
+    </span>
   </summary>
   {#if tool.open}
     <div class="body">
@@ -120,7 +148,7 @@
     cursor: pointer;
     display: flex;
     gap: 8px;
-    align-items: baseline;
+    align-items: center;
     list-style: none;
   }
   summary::-webkit-details-marker { display: none; }
@@ -134,7 +162,18 @@
   }
   .muted { font-size: var(--smaller); white-space: nowrap; }
   .elapsed { font-variant-numeric: tabular-nums; }
-  summary button { font-size: var(--smaller); padding: 0 7px; }
+  .actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .actions :global(time) { margin-left: 4px; padding-left: 0; }
+  summary button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
+  .row-action { padding: 3px; }
+  .row-action svg { width: 14px; height: 14px; }
+  .row-action.stop:hover { color: var(--error); }
   .body {
     padding: 0 0 6px;
     display: flex;
