@@ -8,7 +8,7 @@ const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
 const Block = content.Block;
-const syntax = @import("../syntax.zig");
+const syntax = @import("../text/syntax.zig");
 const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
 const selections = @import("selection.zig");

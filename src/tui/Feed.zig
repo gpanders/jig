@@ -10,7 +10,7 @@ const actions = @import("../protocol/actions.zig");
 const ui_status = @import("../protocol/status.zig");
 const images = @import("images.zig");
 const transcripts = @import("transcript.zig");
-const syntax = @import("syntax.zig");
+const syntax = @import("text/syntax.zig");
 
 /// The id of the agent. Empty for the feed that follows the session's root. Owned.
 agent: []const u8 = "",

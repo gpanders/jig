@@ -4,7 +4,7 @@ const std = @import("std");
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const ui_content = @import("../protocol/content.zig");
-const syntax = @import("syntax.zig");
+const syntax = @import("text/syntax.zig");
 const body_view = @import("view/body.zig");
 const images = @import("images.zig");
 

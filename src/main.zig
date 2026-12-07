@@ -668,9 +668,9 @@ test {
     _ = @import("tui/transcript.zig");
     _ = @import("tui/local_time.zig");
     _ = @import("base/trace.zig");
-    _ = @import("tui/markdown.zig");
-    _ = @import("tui/source.zig");
-    _ = @import("tui/syntax.zig");
+    _ = @import("tui/text/markdown.zig");
+    _ = @import("tui/text/source.zig");
+    _ = @import("tui/text/syntax.zig");
     _ = @import("tui/options.zig");
     _ = @import("prompt/prompt.zig");
     _ = @import("prompt/docs.zig");

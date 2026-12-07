@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const content = @import("../../protocol/content.zig");
-const syntax = @import("../syntax.zig");
+const syntax = @import("../text/syntax.zig");
 const helpers = @import("../../testing.zig");
 
 const Allocator = std.mem.Allocator;

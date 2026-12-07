@@ -11,7 +11,7 @@ const Feed = @import("Feed.zig");
 const Pane = @import("Pane.zig");
 const layout = @import("layout.zig");
 const images = @import("images.zig");
-const syntax = @import("syntax.zig");
+const syntax = @import("text/syntax.zig");
 const transcripts = @import("transcript.zig");
 const tui_options = @import("options.zig");
 

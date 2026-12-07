@@ -8,9 +8,9 @@ const Allocator = std.mem.Allocator;
 
 const CountingAllocator = @import("../../base/CountingAllocator.zig");
 const helpers = @import("../../testing.zig");
-const markdown = @import("../markdown.zig");
-const source = @import("../source.zig");
-const syntax = @import("../syntax.zig");
+const markdown = @import("../text/markdown.zig");
+const source = @import("../text/source.zig");
+const syntax = @import("../text/syntax.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
 const Theme = @import("theme.zig").Theme;

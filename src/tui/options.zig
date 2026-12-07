@@ -4,7 +4,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const content = @import("../protocol/content.zig");
-const syntax = @import("syntax.zig");
+const syntax = @import("text/syntax.zig");
 const gutters = @import("view/gutter.zig");
 const themes = @import("view/theme.zig");
 const transcripts = @import("transcript.zig");

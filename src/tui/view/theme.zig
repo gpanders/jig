@@ -5,7 +5,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const Role = @import("../../protocol/content.zig").Role;
-const syntax = @import("../syntax.zig");
+const syntax = @import("../text/syntax.zig");
 
 pub const Theme = struct {
     /// The style of each role that content can have.

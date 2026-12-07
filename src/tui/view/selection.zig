@@ -6,7 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 
-const source_map = @import("../source.zig");
+const source_map = @import("../text/source.zig");
 const themes = @import("theme.zig");
 
 const vxfw = vaxis.vxfw;
