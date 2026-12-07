@@ -44,6 +44,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - `mise run lint` runs ziglint, the checker in `lint/` (`zig build lint`) and the web UI check. `mise run check` also runs `zig fmt --check`.
 - Each check is a file in `lint/` that exports `name`, `Config` and `check`. `lint/main.zig` lists the checks, runs each one and prints the findings. `lint/config.zon` has one section for each check, named by its `name`.
 - Check J003 (`lint/imports.zig`) fails when a file in `src/` imports a module that its module may not import. Each module lists the modules and files it may import. `edges` lists the files that have an exception. Tests follow the same rules.
+- Check J004 (`lint/comments.zig`) counts the comment lines of each file in `src/`, doc comments included, against its baseline in `lint/comments.zon`. Doc comments in `protocol/` do not count. A file fails when it has more lines than its baseline, and also when it has fewer, so that the baseline only goes down. Lines in the `approved` list do not count.
 
 ## Testing
 

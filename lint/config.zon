@@ -32,4 +32,9 @@
             .{ .from = "prompt/prompt.zig", .to = "tools/tools.zig" },
         },
     },
+    .comments = .{
+        .root = "src",
+        .doc_exempt = .{"protocol/"},
+        .data = "lint/comments.zon",
+    },
 }
