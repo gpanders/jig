@@ -40,7 +40,19 @@
     <span class="elapsed">{formatElapsed(clock.now - job.started_ms)}</span>
     <span class="job-actions">
       {#if openable(job.call, clock.now)}
-        <button type="button" onclick={() => pane.feed.transcript.showTool(job.call, pane.element ?? document)}>Open</button>
+        <button
+          type="button"
+          class="icon-button row-action open-job"
+          title="Open in transcript"
+          aria-label="Open"
+          onclick={() => pane.feed.transcript.showTool(job.call, pane.element ?? document)}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 4h6v6" />
+            <path d="M10 14 20 4" />
+            <path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
+          </svg>
+        </button>
       {/if}
       <button
         type="button"
@@ -93,7 +105,6 @@
   }
   .elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
   .job-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-  button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
   .row-action { padding: 3px; }
   .row-action svg { width: 14px; height: 14px; }
   .row-action.stop:hover { color: var(--error); }

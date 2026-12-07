@@ -28,11 +28,22 @@
         <button class="close" title="Close tab" aria-label={`Close tab ${index + 1}`} onclick={() => workspace.closeTab(index)}>×</button>
       </div>
     {/each}
+    <button
+      type="button"
+      class="icon-button new-tab"
+      title="New tab"
+      aria-label="New tab"
+      onclick={() => workspace.newTab()}
+    >
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <path d="M10 4.5v11M4.5 10h11" />
+      </svg>
+    </button>
   </div>
 {/if}
 
 <style>
-  .tabs { display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: var(--smaller); overflow-x: auto; }
+  .tabs { display: flex; align-items: center; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: var(--smaller); overflow-x: auto; }
   .tab { display: flex; align-items: center; border-bottom: 2px solid transparent; color: var(--muted); }
   .tab.current { border-bottom-color: var(--accent); color: var(--fg); }
   .tab button { border: 0; border-radius: 4px; padding: 4px 6px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -40,4 +51,6 @@
   .label { max-width: 20ch; overflow: hidden; text-overflow: ellipsis; }
   .running { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
   .close { padding: 2px 6px; color: var(--muted); }
+  .new-tab { padding: 3px; flex-shrink: 0; }
+  .new-tab svg { width: 15px; height: 15px; }
 </style>

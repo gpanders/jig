@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { rootId } from "../ids.ts";
   import { sidebar } from "../sidebar/store.svelte.ts";
-  import { app } from "../state.svelte.ts";
+  import { app, small } from "../state.svelte.ts";
   import { showSidebar, view, workspace } from "../stream.ts";
 
   const connection = $derived(workspace.focused?.connection);
@@ -68,6 +68,25 @@
     >
   {/if}
   <span class="grow"></span>
+  {#if workspace.focused}
+    {#if !small.current}
+      <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row")}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
+        </svg>
+      </button>
+      <button class="icon-button" title="Split down" aria-label="Split down" onclick={() => workspace.split("column")}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 12h18" />
+        </svg>
+      </button>
+    {/if}
+    <button class="icon-button" title="New tab" aria-label="New tab" onclick={() => workspace.newTab()}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 8.5v7M8.5 12h7" />
+      </svg>
+    </button>
+  {/if}
   <button class="icon-button" title="Commands (Ctrl+K)" aria-label="Commands" onclick={() => (app.paletteOpen = true)}>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 7 5 5-5 5M12 17h7" /></svg>
   </button>

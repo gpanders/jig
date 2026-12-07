@@ -80,10 +80,17 @@
       {#if spawned}
         <button
           type="button"
-          class="open-agent"
+          class="icon-button row-action open-agent"
           title="Open child agent (Alt-click to split)"
+          aria-label="Open child agent"
           onclick={openSpawned}
-        >Open</button>
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 4h6v6" />
+            <path d="M10 14 20 4" />
+            <path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
+          </svg>
+        </button>
       {/if}
       {#each tool.actions as action (action.name)}
         {@const icon = actionIcon(action.name)}

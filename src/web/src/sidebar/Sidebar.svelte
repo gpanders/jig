@@ -2,6 +2,7 @@
   import { rootId } from "../ids.ts";
   import { agentState, liveOf, liveTitles, stateLabel } from "../live.ts";
   import type { LiveState, SessionEntry } from "../protocol.ts";
+  import { small } from "../state.svelte.ts";
   import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents, type AgentRow } from "./agents.ts";
   import {
     act,
@@ -452,6 +453,22 @@
                   <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
                 </button>
                 <div class="session-actions">
+                  {#if !small.current && !entry.older_core}
+                    <button
+                      type="button"
+                      class="icon-button row-action split-session"
+                      title="Open in split"
+                      aria-label="Open in split"
+                      onclick={() => {
+                        act().open(entry.id, { inSplit: true });
+                        picked();
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
+                      </svg>
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="icon-button row-action"

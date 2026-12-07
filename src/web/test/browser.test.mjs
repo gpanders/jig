@@ -305,10 +305,12 @@ test("quiescent child agents collapse behind a toggle and open from their spawn 
   await evaluate(`document.querySelector(".finished-toggle").click()`);
   await until(`document.querySelector(".session.agent")`);
 
-  // Collapsing hides it again; clicking Open on the spawn tool call still opens the child in a split or pane.
+  // Collapsing hides it again; clicking the open icon on the spawn tool call still opens the child in a split or pane.
   await evaluate(`document.querySelector(".finished-toggle").click()`);
   await until(`!document.querySelector(".session.agent")`);
 
+  await until(`document.querySelector(".tool .actions .open-agent.icon-button svg")`);
+  assert.equal(await evaluate(`document.querySelector(".tool .open-agent").textContent.trim()`), "");
   await evaluate(`altClick(document.querySelector(".tool .open-agent"))`);
   await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("slow")`);
   await evaluate(`press(1, "Close pane")`);
@@ -318,7 +320,7 @@ test("quiescent child agents collapse behind a toggle and open from their spawn 
   await until(`paneText(0).includes("slow") && document.querySelector(".session.agent.current")`);
 });
 
-test("tool call and job stop/background actions use right-aligned icon buttons", { skip }, async () => {
+test("tool call and job actions use right-aligned icon buttons", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ sleep 30")`);
   await until(
@@ -327,9 +329,38 @@ test("tool call and job stop/background actions use right-aligned icon buttons",
 
   // Move the running command into the background using the icon button.
   await evaluate(`document.querySelector('.tool .actions button[aria-label="Run in background"]').click()`);
-  await until(`document.querySelector('.jobs .job-actions button[aria-label="Stop"] svg')`);
+  await until(
+    `document.querySelector('.jobs .job-actions button[aria-label="Open"] svg') && document.querySelector('.jobs .job-actions button[aria-label="Stop"] svg')`,
+  );
+  assert.equal(await evaluate(`document.querySelector('.jobs .job-actions button[aria-label="Open"]').textContent.trim()`), "");
 
   // Stop the background job using its icon button.
   await evaluate(`document.querySelector('.jobs .job-actions button[aria-label="Stop"]').click()`);
   await until(`!document.querySelector('.jobs .job')`);
+});
+
+test("header and tab bar buttons open splits and tabs", { skip }, async () => {
+  await load();
+  await until(`document.querySelector('header button[aria-label="Split right"]')`);
+  await evaluate(`document.querySelector('header button[aria-label="Split right"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+
+  await evaluate(`document.querySelector('header button[aria-label="Split down"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 3`);
+
+  await evaluate(`document.querySelector('header button[aria-label="New tab"]').click()`);
+  await until(`document.querySelectorAll('[role="tab"]').length === 2 && document.querySelector('[role="tablist"] button[aria-label="New tab"]')`);
+
+  await evaluate(`document.querySelector('[role="tablist"] button[aria-label="New tab"]').click()`);
+  await until(`document.querySelectorAll('[role="tab"]').length === 3`);
+
+  // Clean up extra tabs and panes so later tests start from a single pane.
+  await evaluate(`document.querySelector('button[aria-label="Close tab 3"]').click()`);
+  await until(`document.querySelectorAll('[role="tab"]').length === 2`);
+  await evaluate(`document.querySelector('button[aria-label="Close tab 2"]').click()`);
+  await until(`!document.querySelector('[role="tablist"]')`);
+  await evaluate(`press(2, "Close pane")`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await evaluate(`press(1, "Close pane")`);
+  await until(`document.querySelectorAll(".pane").length === 1`);
 });
