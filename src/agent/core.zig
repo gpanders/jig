@@ -3495,6 +3495,35 @@ test "an agent's status holds the first error of its run until its next run" {
     try testing.expectEqual(null, lastStatus(&harness.log).?.failure);
 }
 
+test "an agent counts the calls of its current or last run" {
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .calls = &.{ toolCall("c1", "read", "{}"), toolCall("c2", "read", "{}") }, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+        .{ .calls = &.{toolCall("c3", "read", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    });
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+
+    try harness.run("a");
+    try testing.expectEqual(2, lastCalls(&harness.log, harness.core.id));
+    try harness.run("b");
+    try testing.expectEqual(1, lastCalls(&harness.log, harness.core.id));
+}
+
+fn lastCalls(log: *EventLog, id: []const u8) ?u32 {
+    log.collect();
+    var last: ?u32 = null;
+    for (log.events.items) |event| switch (event) {
+        .agent_update => |agent| if (std.mem.eql(u8, agent.id, id)) {
+            last = agent.calls;
+        },
+        else => {},
+    };
+    return last;
+}
+
 fn lastStatus(log: *EventLog) ?protocol.Status {
     log.collect();
     var last: ?protocol.Status = null;
@@ -14543,7 +14572,16 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
     try testing.expect(listed[2].status.run != null);
     for (listed) |*agent| agent.status = .{};
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work", .model = "fake/model" },
+        .{
+            .id = "s",
+            .parent = "",
+            .call = "",
+            .name = "default",
+            .title = "",
+            .cwd = "/work",
+            .model = "fake/model",
+            .calls = 1,
+        },
         .{
             .id = "s/1",
             .parent = "s",
@@ -14552,6 +14590,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
             .title = "look around",
             .cwd = "/work",
             .model = "fake/model",
+            .calls = 1,
         },
         .{
             .id = "s/2",

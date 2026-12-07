@@ -236,21 +236,17 @@ pub const Agent = struct {
     name: []const u8,
     /// Its title, for the user.
     title: []const u8,
-    /// Its working directory.
     cwd: []const u8,
-    /// Its status, with no retry.
     status: Status = .{},
-    /// Its model as `provider/name`. Empty when no model can be used.
     model: []const u8 = "",
-    /// Its reasoning level. Null when its model does not reason.
     level: ?Level = null,
+    calls: u32 = 0,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
 };
 
-/// A background job managed by the core (a backgrounded tool call or child agent).
 pub const Job = struct {
     /// `<session id>/<number>`, where the number is the job's number. Job
     /// numbers and agent numbers are independent.

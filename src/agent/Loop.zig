@@ -1061,20 +1061,13 @@ pub const Node = struct {
     events: std.ArrayList(PendingEvent) = .empty,
     /// Prompts for its next request.
     queued: std.ArrayList(provider.Prompt) = .empty,
-    /// Client serial that requested interrupt, stop, or recall, so returned
-    /// prompt text goes only to that UI.
     return_to: ?u32 = null,
-    /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
     hook_prompts: Core.Prompts = .{},
-    /// When its run started, in Unix milliseconds. Null while idle.
     run_started_ms: ?i64 = null,
-    /// A worker writes its summary (activity display).
+    calls: u32 = 0,
     compacting: bool = false,
-    /// A worker runs a manual compaction outside the `Agent` machine.
     manual_compact: bool = false,
-    /// The text of its run's activity, as a tool set it. Null for "Working".
     activity_text: ?[]const u8 = null,
-    /// Its retry state. Null when not retrying.
     retry: ?protocol.Status.Retry = null,
     /// Why its open dialogs block it, as its last status reported.
     blocked: ?protocol.Status.Reason = null,
@@ -1145,6 +1138,7 @@ pub const Node = struct {
             .title = self.title,
             .cwd = self.cwd,
             .status = self.statusView(),
+            .calls = self.calls,
         };
         const core = self.loop.core;
         const selected = core.selectionWith(self.id) orelse return agent;
@@ -2017,10 +2011,10 @@ fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
     self.sendStatus(agent);
 }
 
-/// Handles `message` from the session of `agent`, which a worker holds.
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.keep(agent, message);
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call, agent);
+    if (message == .tool_call and message.tool_call.parent == null) self.countCall(agent);
     self.observe(agent, message);
     if (message == .notice) {
         var notice = message.notice;
@@ -2039,7 +2033,11 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.clients.send(self.core.gpa, agent.id, message);
 }
 
-/// Sends the usage of each agent above `agent`, which counts `agent`'s.
+fn countCall(self: *Loop, agent: *Node) void {
+    agent.calls += 1;
+    self.send(.{ .agent_update = wire.own(protocol.Agent, self.core.gpa, agent.describe()) catch return });
+}
+
 fn sendUsageAbove(self: *Loop, agent: *const Node) void {
     var each = agent.parent;
     while (each) |above| : (each = above.parent) {
@@ -4061,6 +4059,7 @@ fn startActivity(self: *Loop, agent: *Node) void {
     agent.retry = null;
     if (agent.run_started_ms == null) {
         agent.run_started_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
+        agent.calls = 0;
     }
     self.publish();
     self.applyState(agent, true);
