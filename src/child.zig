@@ -1464,7 +1464,7 @@ test "a child whose reader cannot start is stopped before start fails" {
     try testing.expect(took < 2000);
 }
 
-test "a new core goes on with the session file of an earlier core" {
+test "a core compresses its session file when it ends and a new core goes on with it" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1521,9 +1521,11 @@ test "a new core goes on with the session file of an earlier core" {
 
     const dir = try session_dirs.openDir(io, try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" }), state);
     defer dir.close(io);
-    const text = try dir.readFileAlloc(io, try arena.print("{s}.jsonl", .{id}), arena, .limited(1 << 20));
-    const loaded = try Journal.parse(testing.allocator, text);
+    try testing.expectError(error.FileNotFound, dir.statFile(io, try arena.print("{s}.jsonl", .{id}), .{}));
+    var journal: Journal = undefined;
+    const loaded = try journal.open(testing.allocator, io, dir, id, null);
     defer loaded.deinit(testing.allocator);
+    journal.close();
     try testing.expectEqual(4, loaded.history.len);
     const messages = loaded.history.items(.message);
     try testing.expectEqualStrings("ping", messages[2].user.text);

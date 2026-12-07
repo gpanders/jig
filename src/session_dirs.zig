@@ -56,6 +56,49 @@ pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     return Io.Dir.cwd().openDir(io, resolved, .{ .iterate = true });
 }
 
+/// Reads a session file, and inflates it when it is compressed.
+const SessionReader = struct {
+    file: Io.File.Reader,
+    decompress: std.compress.flate.Decompress,
+    window: []u8,
+
+    fn init(self: *SessionReader, gpa: Allocator, io: Io, file: Io.File, name: []const u8, buffer: []u8) !void {
+        self.file = file.reader(io, buffer);
+        self.window = &.{};
+        if (!std.mem.endsWith(u8, name, ".gz")) return;
+        self.window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+        self.decompress = .init(&self.file.interface, .gzip, self.window);
+    }
+
+    fn deinit(self: *SessionReader, gpa: Allocator) void {
+        gpa.free(self.window);
+        self.* = undefined;
+    }
+
+    fn interface(self: *SessionReader) *Io.Reader {
+        return if (self.window.len > 0) &self.decompress.reader else &self.file.interface;
+    }
+};
+
+/// The id of the session file `name`, or null when `name` is not a session file.
+fn sessionId(name: []const u8) ?[]const u8 {
+    if (name.len == Journal.id_len + Journal.extension.len and std.mem.endsWith(u8, name, Journal.extension) or
+        name.len == Journal.id_len + Journal.compressed_extension.len and
+            std.mem.endsWith(u8, name, Journal.compressed_extension))
+    {
+        return name[0..Journal.id_len];
+    }
+    return null;
+}
+
+/// Whether `name` is a compressed session file that a plain file of the same
+/// session replaces.
+fn replaced(io: Io, dir: Io.Dir, name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, ".gz")) return false;
+    _ = dir.statFile(io, name[0 .. name.len - ".gz".len], .{}) catch return false;
+    return true;
+}
+
 /// Metadata for one saved session returned by `list`.
 pub const Summary = struct {
     id: []const u8,
@@ -102,27 +145,40 @@ pub fn findSessionCwd(arena: Allocator, io: Io, root_path: []const u8, id: []con
     };
     defer root_dir.close(io);
 
-    const filename = try arena.print("{s}" ++ Journal.extension, .{id});
+    const plain = try arena.print("{s}" ++ Journal.extension, .{id});
+    const compressed = try arena.print("{s}" ++ Journal.compressed_extension, .{id});
     var entries = root_dir.iterate();
     while (try entries.next(io)) |entry| {
         if (entry.kind != .directory) continue;
         const sub = root_dir.openDir(io, entry.name, .{}) catch continue;
         defer sub.close(io);
-        _ = sub.statFile(io, filename, .{}) catch continue;
+        const filename = for ([_][]const u8{ plain, compressed }) |name| {
+            _ = sub.statFile(io, name, .{}) catch continue;
+            break name;
+        } else continue;
         if (sub.readFileAlloc(io, "path", arena, .limited(std.fs.max_path_bytes))) |raw| {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             if (trimmed.len > 0) return trimmed;
         } else |_| {}
-        const file = sub.openFile(io, filename, .{}) catch continue;
-        defer file.close(io);
-        var buf: [4096]u8 = undefined;
-        var reader = file.readerStreaming(io, &buf);
-        var line: Io.Writer.Allocating = .init(arena);
-        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_preview_line)) catch continue;
-        const header = Journal.parseLine(struct { cwd: []const u8 }, arena, line.written()) catch continue;
+        const header = readHeader(arena, io, sub, filename) orelse continue;
         if (header.cwd.len > 0) return header.cwd;
     }
     return null;
+}
+
+/// The header of the session file `name` in `dir`, or null when it cannot be read.
+fn readHeader(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) ?Journal.Header {
+    const file = dir.openFile(io, name, .{}) catch return null;
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader: SessionReader = undefined;
+    reader.init(arena, io, file, name, &buffer) catch return null;
+    defer reader.deinit(arena);
+    var line: Io.Writer.Allocating = .init(arena);
+    _ = reader.interface().streamDelimiterLimit(&line.writer, '\n', .limited(max_preview_line)) catch return null;
+    const header = Journal.parseLine(Journal.Header, arena, line.written()) catch return null;
+    Journal.checkHeader(header) catch return null;
+    return header;
 }
 
 pub const DeleteError = error{ NotFound, Busy, AccessDenied, Unexpected };
@@ -139,8 +195,10 @@ pub fn deleteSession(io: Io, root_path: []const u8, sid: []const u8) DeleteError
     };
     defer root_dir.close(io);
 
-    var name_buf: [Journal.id_len + Journal.extension.len]u8 = undefined;
-    const filename = std.mem.print(&name_buf, "{s}" ++ Journal.extension, .{sid}) catch return error.NotFound;
+    var name_buf: [Journal.id_len + Journal.compressed_extension.len]u8 = undefined;
+    const compressed = std.mem.print(&name_buf, "{s}" ++ Journal.compressed_extension, .{sid}) catch
+        return error.NotFound;
+    const plain = compressed[0 .. compressed.len - ".gz".len];
 
     var entries = root_dir.iterate();
     while (entries.next(io) catch return error.Unexpected) |entry| {
@@ -148,19 +206,21 @@ pub fn deleteSession(io: Io, root_path: []const u8, sid: []const u8) DeleteError
         var sub = root_dir.openDir(io, entry.name, .{}) catch continue;
         defer sub.close(io);
 
-        const file = sub.openFile(io, filename, .{
-            .mode = .read_write,
-            .lock = .exclusive,
-            .lock_nonblocking = true,
-        }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => continue,
-            error.WouldBlock => return error.Busy,
-            error.AccessDenied => return error.AccessDenied,
-            else => return error.Unexpected,
-        };
+        const file = for ([_][]const u8{ plain, compressed }) |filename| {
+            break sub.openFile(io, filename, .{
+                .mode = .read_write,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+            }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                error.WouldBlock => return error.Busy,
+                error.AccessDenied => return error.AccessDenied,
+                else => return error.Unexpected,
+            };
+        } else continue;
         defer file.close(io);
 
-        sub.deleteFile(io, filename) catch |err| switch (err) {
+        for ([_][]const u8{ plain, compressed }) |filename| sub.deleteFile(io, filename) catch |err| switch (err) {
             error.FileNotFound => {},
             error.AccessDenied => return error.AccessDenied,
             else => return error.Unexpected,
@@ -220,9 +280,10 @@ pub fn search(
         defer sub.close(io);
         var entries = sub.iterate();
         while (try entries.next(io)) |entry| {
-            if (!isJournalName(entry.name)) continue;
+            const session = sessionId(entry.name) orelse continue;
+            if (replaced(io, sub, entry.name)) continue;
             if (try searchFile(arena, io, sub, entry.name, terms)) |snippet| {
-                const id = try arena.dupe(u8, entry.name[0..Journal.id_len]);
+                const id = try arena.dupe(u8, session);
                 try results.append(arena, .{ .id = id, .snippet = snippet });
             }
         }
@@ -247,7 +308,10 @@ fn searchFile(
     defer file.close(io);
 
     var read_buf: [8192]u8 = undefined;
-    var reader = file.reader(io, &read_buf);
+    var session_reader: SessionReader = undefined;
+    session_reader.init(arena, io, file, name, &read_buf) catch return null;
+    defer session_reader.deinit(arena);
+    const reader = session_reader.interface();
     var scratch_state: std.heap.ArenaAllocator = .init(arena);
     defer scratch_state.deinit();
     var line: Io.Writer.Allocating = .init(arena);
@@ -263,16 +327,16 @@ fn searchFile(
         line.clearRetainingCapacity();
         var complete = true;
         const limit: Io.Limit = .limited(max_search_line);
-        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', limit) catch |err| switch (err) {
+        _ = reader.streamDelimiterLimit(&line.writer, '\n', limit) catch |err| switch (err) {
             error.StreamTooLong => {
                 complete = false;
-                _ = reader.interface.discardDelimiterInclusive('\n') catch break;
+                _ = reader.discardDelimiterInclusive('\n') catch break;
             },
             error.WriteFailed => return error.OutOfMemory,
             else => break,
         };
         var eof = false;
-        if (complete) _ = reader.interface.takeByte() catch {
+        if (complete) _ = reader.takeByte() catch {
             eof = true;
         };
         const raw = line.written();
@@ -446,7 +510,7 @@ fn summaryNewer(_: void, a: Summary, b: Summary) bool {
 fn scanDir(gpa: Allocator, io: Io, dir: Io.Dir, results: *std.ArrayList(Summary)) !void {
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
-        if (!isJournalName(entry.name)) continue;
+        if (sessionId(entry.name) == null or replaced(io, dir, entry.name)) continue;
         const summary = (try summarizeFile(gpa, io, dir, entry.name)) orelse continue;
         results.append(gpa, summary) catch |err| {
             summary.deinit(gpa);
@@ -461,12 +525,15 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
     defer file.close(io);
 
     var read_buf: [4096]u8 = undefined;
-    var reader = file.reader(io, &read_buf);
+    var session_reader: SessionReader = undefined;
+    session_reader.init(gpa, io, file, name, &read_buf) catch return null;
+    defer session_reader.deinit(gpa);
+    const reader = session_reader.interface();
     var line: Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
 
-    _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(Journal.max_header_len)) catch return null;
-    _ = reader.interface.takeByte() catch return null;
+    _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_preview_line)) catch return null;
+    _ = reader.takeByte() catch return null;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const header_line = try arena_state.allocator().dupe(u8, line.written());
@@ -480,11 +547,16 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
     var preview: []u8 = &.{};
     errdefer gpa.free(preview);
 
-    const max_scan_lines = 100_000;
+    if (header.sealed) |sealed| {
+        has_message = sealed.has_message;
+        if (sealed.title) |text| title = try gpa.dupe(u8, text);
+        if (sealed.preview) |text| preview = try gpa.dupe(u8, text);
+    }
+    const max_scan_lines: usize = if (header.sealed == null) 100_000 else 0;
     for (0..max_scan_lines) |_| {
         line.clearRetainingCapacity();
         const complete = blk: {
-            _ = reader.interface.streamDelimiterLimit(
+            _ = reader.streamDelimiterLimit(
                 &line.writer,
                 '\n',
                 .limited(max_preview_line),
@@ -496,9 +568,9 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
             break :blk true;
         };
         if (complete) {
-            _ = reader.interface.takeByte() catch break;
+            _ = reader.takeByte() catch break;
         } else {
-            _ = reader.interface.discardDelimiterInclusive('\n') catch break;
+            _ = reader.discardDelimiterInclusive('\n') catch break;
         }
         const kind = kindPrefix(line.written()) orelse continue;
         if (std.mem.eql(u8, kind, "user")) {
@@ -595,8 +667,8 @@ pub fn lastUsed(gpa: Allocator, io: Io, dir: Io.Dir) !?[Journal.id_len]u8 {
     var best_time: i96 = undefined;
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
-        if (!isJournalName(entry.name)) continue;
-        const id = entry.name[0..Journal.id_len];
+        const id = (sessionId(entry.name) orelse continue)[0..Journal.id_len];
+        if (replaced(io, dir, entry.name)) continue;
         const stat = try dir.statFile(io, entry.name, .{});
         const time = stat.mtime.nanoseconds;
         // Of two sessions with the same time, the one that started later.
@@ -604,6 +676,12 @@ pub fn lastUsed(gpa: Allocator, io: Io, dir: Io.Dir) !?[Journal.id_len]u8 {
             if (time < best_time or (time == best_time and std.mem.order(u8, id, &previous) != .gt)) continue;
         }
         if (stat.size <= Journal.max_header_len and isEmpty(gpa, io, dir, entry.name)) continue;
+        if (std.mem.endsWith(u8, entry.name, ".gz")) {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const header = readHeader(arena.allocator(), io, dir, entry.name) orelse continue;
+            if (header.sealed) |sealed| if (!sealed.has_message) continue;
+        }
         best = id.*;
         best_time = time;
     }
@@ -627,10 +705,6 @@ fn isEmpty(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) bool {
     const header = Journal.parseLine(Journal.Header, arena.allocator(), text[0 .. text.len - 1]) catch return false;
     Journal.checkHeader(header) catch return false;
     return true;
-}
-
-fn isJournalName(name: []const u8) bool {
-    return name.len == Journal.id_len + Journal.extension.len and std.mem.endsWith(u8, name, Journal.extension);
 }
 
 const testing = std.testing;
@@ -1022,4 +1096,61 @@ test "search matches multi-word queries across user, assistant, title, and tool_
 
     const none = try search(arena, io, state, "nonexistent-needle", 10);
     try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "a compressed session is listed, searched, found, continued and deleted" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    var j: Journal = undefined;
+    const old = "20260102T070000-abcdef11";
+    try j.create(io, dir, old, proj);
+    _ = try j.user(.{ .text = "an older prompt" }, 0);
+    j.close();
+    try setModified(io, dir, old, 100);
+    const cold = "20260102T080000-abcdef22";
+    try j.create(io, dir, cold, proj);
+    _ = try j.user(.{ .text = "Investigate the quartz   timer" }, 0);
+    try j.setTitle("Quartz audit");
+    j.close();
+    try Journal.compressSession(testing.allocator, io, dir, cold);
+
+    const items = try list(testing.allocator, io, state, null);
+    defer freeSummaries(testing.allocator, items);
+    try testing.expectEqual(2, items.len);
+    try testing.expectEqualStrings(cold, items[0].id);
+    try testing.expectEqualStrings(proj, items[0].cwd);
+    try testing.expectEqualStrings("Quartz audit", items[0].title);
+    try testing.expectEqualStrings("Investigate the quartz timer", items[0].preview);
+    try testing.expect(!items[0].locked);
+
+    const found = try search(arena, io, state, "quartz timer", 10);
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqualStrings(cold, found[0].id);
+    try testing.expectEqualStrings(proj, (try findSessionCwd(arena, io, state, cold)).?);
+    try testing.expectEqualStrings(cold, &(try lastUsed(testing.allocator, io, dir)).?);
+
+    try j.create(io, dir, cold, proj);
+    _ = try j.user(.{ .text = "a newer copy" }, 0);
+    j.close();
+    const both = try list(testing.allocator, io, state, proj);
+    defer freeSummaries(testing.allocator, both);
+    try testing.expectEqual(2, both.len);
+    try testing.expectEqualStrings("a newer copy", both[0].preview);
+
+    try deleteSession(io, state, cold);
+    try testing.expectError(error.FileNotFound, dir.statFile(io, cold ++ Journal.compressed_extension, .{}));
+    try testing.expectError(error.FileNotFound, dir.statFile(io, cold ++ Journal.extension, .{}));
+    try testing.expectError(error.NotFound, deleteSession(io, state, cold));
 }

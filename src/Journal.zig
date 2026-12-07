@@ -61,6 +61,8 @@ pub const version = 1;
 pub const id_len = "20260102T030405-0123abcd".len;
 
 pub const extension = ".jsonl";
+/// The extension of a session file that `compressSession` wrote.
+pub const compressed_extension = extension ++ ".gz";
 
 /// The text of the result that a call gets when the core stopped before the
 /// call had one. The call may have run.
@@ -1886,7 +1888,121 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     defer span.end();
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
+    try inflateSession(gpa, io, dir, name);
     return self.openPath(gpa, io, dir, name, damage, false);
+}
+
+/// Compresses the files of session `id` in `dir` for cold storage: the
+/// session file, the files of its child agents and its long outputs. Trims
+/// each session file first. Leaves the session as it is when its file is in
+/// use. `open` inflates the files again.
+pub fn compressSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const name = try fileName(&name_buffer, id);
+    if (!try compressFile(gpa, io, dir, name, true)) return;
+    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}), extension, true);
+    try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}), ".txt", false);
+}
+
+fn compressDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, suffix: []const u8, trimmed: bool) !void {
+    var sub = dir.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer sub.close(io);
+    var entries = sub.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, suffix)) continue;
+        _ = try compressFile(gpa, io, sub, entry.name, trimmed);
+    }
+}
+
+/// Replaces `path` with `path` and ".gz". Returns false when another
+/// process holds the file.
+fn compressFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, trimmed: bool) !bool {
+    const file = dir.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileNotFound, error.WouldBlock => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
+    var atomic = try dir.createFileAtomic(io, gz_path, .{ .permissions = private_file, .replace = true });
+    defer atomic.deinit(io);
+    var write_buffer: [65536]u8 = undefined;
+    var out = atomic.file.writer(io, &write_buffer);
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    const compress = try gpa.create(std.compress.flate.Compress);
+    defer gpa.destroy(compress);
+    compress.* = try .init(&out.interface, window, .gzip, .default);
+    if (trimmed) {
+        try trim(gpa, io, file, &compress.writer);
+    } else {
+        var read_buffer: [65536]u8 = undefined;
+        var reader = file.reader(io, &read_buffer);
+        _ = try reader.interface.streamRemaining(&compress.writer);
+    }
+    try compress.finish();
+    try out.interface.flush();
+    try atomic.file.sync(io);
+    try atomic.replace(io);
+    try dir.deleteFile(io, path);
+    return true;
+}
+
+/// Inflates the files that `compressSession` wrote for the session file
+/// `name`, the session file last.
+fn inflateSession(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) !void {
+    const id = name[0..id_len];
+    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    try inflateDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}));
+    try inflateDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}));
+    try inflateFile(gpa, io, dir, name);
+}
+
+fn inflateDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
+    var sub = dir.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer sub.close(io);
+    var entries = sub.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".gz")) continue;
+        try inflateFile(gpa, io, sub, entry.name[0 .. entry.name.len - ".gz".len]);
+    }
+}
+
+/// Replaces `path` and ".gz" with `path`. When both exist, `path` is newer
+/// and the compressed file goes.
+fn inflateFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
+    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
+    const gz = dir.openFile(io, gz_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer gz.close(io);
+    if (dir.statFile(io, path, .{})) |_| {
+        return dir.deleteFile(io, gz_path);
+    } else |err| if (err != error.FileNotFound) return err;
+
+    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = private_file, .replace = true });
+    defer atomic.deinit(io);
+    var write_buffer: [65536]u8 = undefined;
+    var out = atomic.file.writer(io, &write_buffer);
+    var read_buffer: [65536]u8 = undefined;
+    var in = gz.reader(io, &read_buffer);
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    var decompress: std.compress.flate.Decompress = .init(&in.interface, .gzip, window);
+    _ = try decompress.reader.streamRemaining(&out.interface);
+    try out.interface.flush();
+    try atomic.file.sync(io);
+    try atomic.replace(io);
+    try dir.deleteFile(io, gz_path);
 }
 
 const open_path_tw = tripwire.Module(enum {
@@ -1907,6 +2023,8 @@ fn openPath(
         file.close(io);
         self.storage = .closed;
     }
+    // A session that was compressed while this file waited for its lock has no name.
+    if ((try dir.statFile(io, path, .{})).inode != (try file.stat(io)).inode) return error.FileNotFound;
     var buffer: [65536]u8 = undefined;
     var reader = file.reader(io, &buffer);
     const linear = parseLinearReader(gpa, &reader.interface, damage, load_meta) catch |err| switch (err) {
@@ -3023,6 +3141,106 @@ test "trim clears the provider state of replies that the model no longer reads" 
     }
     try testing.expectEqualStrings("", trimmed.next().?);
     try testing.expectEqual(null, trimmed.next());
+}
+
+test "a compressed session opens with its history, child agents and outputs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "question" }, 1);
+    _ = try journal.assistant("fake", .{ .text = "answer", .tool_calls = &.{} }, &.{}, 2);
+    journal.close();
+    var agent: Journal = undefined;
+    try agent.createAgent(io, tmp.dir, test_id, 1, "/work", .{ .parent = test_id });
+    _ = try agent.user(.{ .text = "task" }, 3);
+    agent.close();
+    try tmp.dir.createDirPath(io, test_id ++ "/output");
+    try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ "/output/c1.txt", .data = "long output\n" });
+    const agent_text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/1.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(agent_text);
+
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    for ([_][]const u8{ test_id ++ ".jsonl", test_id ++ "/agents/1.jsonl", test_id ++ "/output/c1.txt" }) |path| {
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, path, .{}));
+        var gz_buffer: [64]u8 = undefined;
+        _ = try tmp.dir.statFile(io, try std.mem.print(&gz_buffer, "{s}.gz", .{path}), .{});
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+    try expectHistory(&.{
+        .{ .user = .{ .text = "question" } },
+        .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } },
+    }, loaded.history.items(.message));
+    const output = try tmp.dir.readFileAlloc(io, test_id ++ "/output/c1.txt", testing.allocator, .unlimited);
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings("long output\n", output);
+    const agent_after = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/1.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(agent_after);
+    const records_before = agent_text[std.mem.findScalar(u8, agent_text, '\n').?..];
+    try testing.expectEqualStrings(records_before, agent_after[std.mem.findScalar(u8, agent_after, '\n').?..]);
+    const compressed = [_][]const u8{
+        test_id ++ ".jsonl.gz",
+        test_id ++ "/agents/1.jsonl.gz",
+        test_id ++ "/output/c1.txt.gz",
+    };
+    for (compressed) |path| {
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, path, .{}));
+    }
+}
+
+test "compressing a session leaves a file in use as it is" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    defer journal.close();
+    _ = try journal.user(.{ .text = "question" }, 1);
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    _ = try tmp.dir.statFile(io, test_id ++ ".jsonl", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ ".jsonl.gz", .{}));
+}
+
+test "a session with a plain and a compressed file opens the plain file and removes the other" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "old" }, 1);
+    journal.close();
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "new" }, 1);
+    journal.close();
+
+    const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    journal.close();
+    try expectHistory(&.{.{ .user = .{ .text = "new" } }}, loaded.history.items(.message));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ ".jsonl.gz", .{}));
+}
+
+test "opening a damaged compressed session fails and leaves its file as it is" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ compressed_extension, .data = "\x1f\x8b\x08\x00not deflate" });
+    var journal: Journal = undefined;
+    try testing.expect(std.meta.isError(journal.open(testing.allocator, io, tmp.dir, test_id, null)));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ extension, .{}));
+    const kept = try tmp.dir.readFileAlloc(io, test_id ++ compressed_extension, testing.allocator, .unlimited);
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("\x1f\x8b\x08\x00not deflate", kept);
+    var entries = tmp.dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |_| count += 1;
+    try testing.expectEqual(1, count);
 }
 
 test "opening a session handles records larger than the read buffer" {

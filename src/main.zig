@@ -1453,6 +1453,9 @@ pub fn main(init: std.process.Init) !void {
         .spill = spill,
         .agents = &agent_kinds,
     });
+    if (session_dir) |dir| Journal.compressSession(gpa, io, dir, session_id) catch |err| {
+        logging.writeFileOnly(.err, .core, "cannot compress the session: {t}", .{err});
+    };
 }
 
 /// Where the calls of session `id` in `dir` keep long output.
@@ -2981,6 +2984,9 @@ fn savedSessionCwd(
         if (session_dirs.openDirExisting(io, root, cwd)) |dir| {
             defer dir.close(io);
             if (dir.statFile(io, name, .{})) |_| return cwd else |_| {}
+            var compressed_buf: [Journal.id_len + Journal.compressed_extension.len]u8 = undefined;
+            const compressed = std.mem.print(&compressed_buf, "{s}.gz", .{name}) catch return null;
+            if (dir.statFile(io, compressed, .{})) |_| return cwd else |_| {}
         } else |_| {}
     }
     return session_dirs.findSessionCwd(arena, io, root, id) catch null;

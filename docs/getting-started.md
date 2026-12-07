@@ -51,7 +51,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 
 ## Sessions and restarts
 
-Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one core writes to a session file at a time. When the TUI closes a saved session, Jig prints the `jig attach <id>` command to resume it.
+Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one core writes to a session file at a time. When a core ends, Jig compresses the session's files with gzip. Jig decompresses them when the session resumes. When the TUI closes a saved session, Jig prints the `jig attach <id>` command to resume it.
 
 Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. Switching happens in the TUI by opening or attaching to another core process, so an active run never stops when you switch away. When you switch back to one of the last eight sessions, the TUI shows its tabs and panes again. The TUI keeps connections to opened cores alive until you quit.
 
