@@ -3324,7 +3324,7 @@ test "a session with a plain and a compressed file opens the plain file and remo
 }
 
 test "opening a damaged compressed session fails and leaves its file as it is" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = testing.io;
     try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ compressed_extension, .data = "\x1f\x8b\x08\x00not deflate" });
