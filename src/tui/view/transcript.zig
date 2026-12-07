@@ -391,6 +391,48 @@ fn formatCompaction(arena: std.mem.Allocator, done: protocol.Compaction) std.mem
     );
 }
 
+const HeaderHit = struct {
+    transcript: *transcripts.Transcript,
+    index: usize,
+    action: Action,
+
+    const Action = enum { toggle_group, open_sender, toggle_item };
+
+    fn widget(self: *const HeaderHit) vxfw.Widget {
+        return .{
+            .userdata = @constCast(self),
+            .drawFn = typeErasedDrawFn,
+            .eventHandler = typeErasedEventHandler,
+        };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const HeaderHit = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.widget());
+    }
+
+    fn typeErasedEventHandler(
+        ptr: *anyopaque,
+        ctx: *vxfw.EventContext,
+        event: vxfw.Event,
+    ) anyerror!void {
+        const self: *HeaderHit = @ptrCast(@alignCast(ptr));
+        if (self.index >= self.transcript.items.items.len) return;
+        const mouse = switch (event) {
+            .mouse => |mouse| mouse,
+            else => return,
+        };
+        try setShape(ctx, .pointer);
+        if (mouse.type != .release or mouse.button != .left) return;
+        switch (self.action) {
+            .toggle_group => self.transcript.toggleGroup(self.index),
+            .open_sender => self.transcript.opened = self.index,
+            .toggle_item => self.transcript.toggleItem(self.index),
+        }
+        ctx.consumeAndRedraw();
+    }
+};
+
 /// One item, with the blank row that separates it from the item above. It holds
 /// its place in the transcript, not a copy, so a click can change the item.
 const Item = struct {
@@ -425,8 +467,19 @@ const Item = struct {
         return .{
             .userdata = @constCast(self),
             .drawFn = typeErasedDrawFn,
+            .captureHandler = typeErasedCaptureHandler,
             .eventHandler = typeErasedEventHandler,
         };
+    }
+
+    fn typeErasedCaptureHandler(
+        ptr: *anyopaque,
+        ctx: *vxfw.EventContext,
+        event: vxfw.Event,
+    ) anyerror!void {
+        const self: *Item = @ptrCast(@alignCast(ptr));
+        if (self.index >= self.transcript.items.items.len) return;
+        if (event == .mouse) try setShape(ctx, .text);
     }
 
     fn typeErasedEventHandler(
@@ -436,34 +489,7 @@ const Item = struct {
     ) anyerror!void {
         const self: *Item = @ptrCast(@alignCast(ptr));
         if (self.index >= self.transcript.items.items.len) return;
-        switch (event) {
-            .mouse => |mouse| {
-                if (self.place.group != null) {
-                    if (mouse.row != @intFromBool(self.separator)) return;
-                    try setShape(ctx, .pointer);
-                    if (mouse.type != .release or mouse.button != .left) return;
-                    self.transcript.toggleGroup(self.index);
-                    return ctx.consumeAndRedraw();
-                }
-                if (self.sentByRow(mouse.row)) {
-                    try setShape(ctx, .pointer);
-                    if (mouse.type != .release or mouse.button != .left) return;
-                    self.transcript.opened = self.index;
-                    return ctx.consumeAndRedraw();
-                }
-                const toggles = self.opens();
-                const on_button = toggles and mouse.row == @intFromBool(self.separator);
-                try setShape(ctx, if (on_button) .pointer else .text);
-                // The transcript keeps the release of a drag from the item, so
-                // a release here ends a click.
-                if (!on_button or mouse.type != .release or mouse.button != .left) {
-                    return;
-                }
-                self.transcript.toggleItem(self.index);
-                ctx.consumeAndRedraw();
-            },
-            else => {},
-        }
+        if (event == .mouse and ctx.phase == .at_target) try setShape(ctx, .text);
     }
 
     fn typeErasedDrawFn(
@@ -474,10 +500,38 @@ const Item = struct {
         return self.draw(ctx);
     }
 
-    /// Whether `row` of the item names the agent that sent its prompt.
-    fn sentByRow(self: *const Item, row: i16) bool {
+    fn headerAction(self: *const Item) ?HeaderHit.Action {
         const item_now = self.item();
-        return item_now.* == .user and item_now.user.prompt.from.len > 0 and row == @intFromBool(self.separator);
+        if (item_now.* == .user and item_now.user.prompt.from.len > 0) return .open_sender;
+        if (self.opens()) return .toggle_item;
+        return null;
+    }
+
+    fn headerHit(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        row_surface: vxfw.Surface,
+        top: u16,
+        action: HeaderHit.Action,
+    ) std.mem.Allocator.Error!?vxfw.SubSurface {
+        const start_col: u16 = (@as(u16, self.visualDepth()) + 1) * gutters.width;
+        const end_col = rowEndCol(row_surface, 0);
+        if (end_col <= start_col) return null;
+        const hit = try arena.create(HeaderHit);
+        hit.* = .{
+            .transcript = self.transcript,
+            .index = self.index,
+            .action = action,
+        };
+        return .{
+            .origin = .{ .row = top, .col = start_col },
+            .surface = .{
+                .size = .{ .width = end_col - start_col, .height = 1 },
+                .widget = hit.widget(),
+                .buffer = &.{},
+                .children = &.{},
+            },
+        };
     }
 
     /// `body` below a line that names the agent that sent the prompt.
@@ -535,14 +589,17 @@ const Item = struct {
             below = try call.draw(ctx);
         }
         const top: u16 = @intFromBool(self.separator);
-        const children = try arena.alloc(vxfw.SubSurface, 2);
-        children[0] = .{ .origin = .{ .row = top, .col = 0 }, .surface = row };
-        children[1] = .{ .origin = .{ .row = top + row.size.height, .col = 0 }, .surface = below };
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(arena, 3);
+        if (try self.headerHit(arena, row, top, .toggle_group)) |hit| {
+            children.appendAssumeCapacity(hit);
+        }
+        children.appendAssumeCapacity(.{ .origin = .{ .row = top, .col = 0 }, .surface = row });
+        children.appendAssumeCapacity(.{ .origin = .{ .row = top + row.size.height, .col = 0 }, .surface = below });
         return .{
             .size = .{ .width = @max(width, below.size.width), .height = top + row.size.height + below.size.height },
             .widget = self.widget(),
             .buffer = &.{},
-            .children = children,
+            .children = children.items,
         };
     }
 
@@ -833,13 +890,18 @@ const Item = struct {
         ));
         // A hidden item adds no separator row.
         const top: u16 = @intFromBool(self.separator and surface.size.height > 0);
-        const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
-        children[0] = .{ .origin = .{ .row = top, .col = 0 }, .surface = surface };
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
+        if (self.headerAction()) |action| {
+            if (try self.headerHit(ctx.arena, surface, top, action)) |hit| {
+                children.appendAssumeCapacity(hit);
+            }
+        }
+        children.appendAssumeCapacity(.{ .origin = .{ .row = top, .col = 0 }, .surface = surface });
         return .{
             .size = .{ .width = width, .height = surface.size.height + top },
             .widget = self.widget(),
             .buffer = &.{},
-            .children = children,
+            .children = children.items,
         };
     }
 
@@ -1167,6 +1229,32 @@ const Item = struct {
     }
 };
 
+fn rowEndCol(surface: vxfw.Surface, row: u16) u16 {
+    if (row >= surface.size.height) return 0;
+    var end: u16 = 0;
+    if (surface.buffer.len > 0) {
+        var col: u16 = 0;
+        while (col < surface.size.width) : (col += 1) {
+            const cell = surface.readCell(col, row);
+            if (cell.char.grapheme.len > 0 and !std.mem.eql(u8, cell.char.grapheme, " ")) {
+                const width: u16 = @max(cell.char.width, 1);
+                end = @max(end, @min(col +| width, surface.size.width));
+            }
+        }
+    }
+    for (surface.children) |child| {
+        const rel_row = @as(i32, row) - child.origin.row;
+        if (rel_row < 0 or rel_row >= child.surface.size.height) continue;
+        const child_end = rowEndCol(child.surface, @intCast(rel_row));
+        if (child_end == 0) continue;
+        const mapped = @as(i32, child.origin.col) + child_end;
+        if (mapped > 0) {
+            end = @max(end, @min(@as(u16, @intCast(mapped)), surface.size.width));
+        }
+    }
+    return end;
+}
+
 /// `child` right of `depth` empty gutters.
 fn nest(arena: std.mem.Allocator, child: vxfw.Widget, depth: u8) std.mem.Allocator.Error!vxfw.Widget {
     var nested = child;
@@ -1239,6 +1327,27 @@ const Stacked = struct {
         };
     }
 };
+
+test "rowEndCol finds the exclusive end column of non-blank cells across child surfaces" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .state = .ok,
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
+        .summary = try .init(testing.allocator, &.{.{ .text = "0.01s" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
+    } });
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try item.widget().draw(context(arena, 40));
+    try testing.expectEqual(@as(u16, 21), rowEndCol(surface, 0));
+}
 
 test "items after the first start with a blank separator row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

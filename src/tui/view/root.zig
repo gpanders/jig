@@ -1632,23 +1632,36 @@ test "a click on a group's row opens the group, and a click on a call opens only
     };
     defer ctx.cmds.deinit(testing.allocator);
     try draw_state.redraw();
-    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
-    try hits.items[hits.items.len - 1].widget.handleEvent(
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 4 }, &hits);
+    const group_hit = hits.items[hits.items.len - 1];
+    try group_hit.widget.handleEvent(
         &ctx,
-        .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } },
+        .{ .mouse = .{
+            .row = @intCast(group_hit.local.row),
+            .col = @intCast(group_hit.local.col),
+            .button = .left,
+            .mods = .{},
+            .type = .release,
+        } },
     );
     try testing.expect(items[0].tool.group_open);
     try testing.expect(!items[0].tool.open);
 
     hits.clearRetainingCapacity();
     try draw_state.redraw();
-    try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 4 }, &hits);
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 6 }, &hits);
     try testing.expect(hits.items.len > 0);
     const target = hits.items[hits.items.len - 1];
     ctx.redraw = false;
     try target.widget.handleEvent(
         &ctx,
-        .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } },
+        .{ .mouse = .{
+            .row = @intCast(target.local.row),
+            .col = @intCast(target.local.col),
+            .button = .left,
+            .mods = .{},
+            .type = .release,
+        } },
     );
 
     try testing.expect(ctx.redraw);
@@ -1658,11 +1671,23 @@ test "a click on a group's row opens the group, and a click on a call opens only
     // A press or a right button must not toggle.
     try target.widget.handleEvent(
         &ctx,
-        .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } },
+        .{ .mouse = .{
+            .row = @intCast(target.local.row),
+            .col = @intCast(target.local.col),
+            .button = .left,
+            .mods = .{},
+            .type = .press,
+        } },
     );
     try target.widget.handleEvent(
         &ctx,
-        .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .release } },
+        .{ .mouse = .{
+            .row = @intCast(target.local.row),
+            .col = @intCast(target.local.col),
+            .button = .right,
+            .mods = .{},
+            .type = .release,
+        } },
     );
     try testing.expect(items[0].tool.open);
 }

@@ -5712,6 +5712,13 @@ test "a prompt from another agent names its sender, and a click on the name show
     try testing.expect(std.mem.find(u8, try screen.row(0, arena), "From agent 0") != null);
     try testing.expect(std.mem.find(u8, try screen.row(1, arena), "again") != null);
 
+    _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 30, .button = .none, .mods = .{}, .type = .motion } });
+    try testing.expect(tui.mouse_shape != .pointer);
+    try click(tui, 0, 30);
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
+
+    _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 4, .button = .none, .mods = .{}, .type = .motion } });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
     try click(tui, 0, 4);
     try testing.expectEqualStrings("s", tui.agentOf(tui.pane.feed));
 }
@@ -8975,7 +8982,12 @@ test "clicking tool call header toggles it while clicks or drags in output do no
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    try click(tui, 0, 2);
+    try click(tui, 0, 0);
+    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
+    try click(tui, 0, 30);
+    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
+
+    try click(tui, 0, 4);
     try testing.expect(tui.dirty);
     try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
@@ -9001,7 +9013,10 @@ test "clicking tool call header toggles it while clicks or drags in output do no
     try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
 
-    try click(tui, 0, 2);
+    try click(tui, 0, 30);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
+
+    try click(tui, 0, 13);
     try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
 }
 
@@ -9195,8 +9210,9 @@ test "pointer shape switches between hand, text cursor and arrow by target" {
     try tui.draw(screen.win);
 
     const cases = [_]struct { i16, i16, vaxis.Mouse.Shape }{
-        .{ 0, 2, .pointer },
+        .{ 0, 4, .pointer },
         .{ 1, 4, .text },
+        .{ 0, 13, .pointer },
         // The bottom border, then the prompt.
         .{ 11, 4, .default },
         .{ 10, 4, .text },
@@ -9217,6 +9233,103 @@ test "pointer shape switches between hand, text cursor and arrow by target" {
         try tui.handle(.{ .mouse = .{ .row = 10, .col = 6, .button = .none, .mods = .{}, .type = .motion } }),
     );
     try testing.expect(!tui.dirty);
+}
+
+test "clickable transcript items only show pointer and toggle over text or expander" {
+    const gpa = testing.allocator;
+
+    {
+        const tui = try Tui.init(gpa, testing.io);
+        defer tui.deinit();
+        try appendTool(tui);
+        var screen: Fixture = undefined;
+        try screen.init(12, 40);
+        defer screen.deinit();
+        try tui.draw(screen.win);
+
+        for ([_]i16{ 0, 30 }) |col| {
+            _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = col, .button = .none, .mods = .{}, .type = .motion } });
+            try testing.expect(tui.mouse_shape != .pointer);
+            try click(tui, 0, col);
+            try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
+        }
+
+        _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 13, .button = .none, .mods = .{}, .type = .motion } });
+        try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+        try click(tui, 0, 13);
+        try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
+    }
+
+    {
+        const tui = try Tui.init(gpa, testing.io);
+        defer tui.deinit();
+        try appendCall(tui, "a", "read", "a.zig");
+        try appendCall(tui, "b", "bash", "ls");
+        var screen: Fixture = undefined;
+        try screen.init(12, 40);
+        defer screen.deinit();
+        try tui.draw(screen.win);
+
+        for ([_]i16{ 0, 30 }) |col| {
+            _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = col, .button = .none, .mods = .{}, .type = .motion } });
+            try testing.expect(tui.mouse_shape != .pointer);
+            try click(tui, 0, col);
+            try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.group_open);
+        }
+
+        _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 4, .button = .none, .mods = .{}, .type = .motion } });
+        try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+        try click(tui, 0, 4);
+        try testing.expect(tui.pane.feed.transcript.items.items[0].tool.group_open);
+    }
+
+    {
+        const tui = try Tui.init(gpa, testing.io);
+        defer tui.deinit();
+        tui.pane.feed.transcript.setThinking(.collapsed);
+        tui.pane.feed.transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "deep thought") });
+        var screen: Fixture = undefined;
+        try screen.init(12, 40);
+        defer screen.deinit();
+        try tui.draw(screen.win);
+
+        for ([_]i16{ 0, 30 }) |col| {
+            _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = col, .button = .none, .mods = .{}, .type = .motion } });
+            try testing.expect(tui.mouse_shape != .pointer);
+            try click(tui, 0, col);
+            try testing.expect(!tui.pane.feed.transcript.items.items[0].thinking.open);
+        }
+
+        _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 4, .button = .none, .mods = .{}, .type = .motion } });
+        try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+        try click(tui, 0, 4);
+        try testing.expect(tui.pane.feed.transcript.items.items[0].thinking.open);
+    }
+
+    {
+        const tui = try Tui.init(gpa, testing.io);
+        defer tui.deinit();
+        tui.pane.feed.transcript.apply(.{ .event = .{
+            .source = try gpa.dupe(u8, "read"),
+            .text = try gpa.dupe(u8, "done\n\ndetails"),
+        } });
+        var screen: Fixture = undefined;
+        try screen.init(12, 40);
+        defer screen.deinit();
+        try tui.draw(screen.win);
+
+        for ([_]i16{ 0, 30 }) |col| {
+            _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = col, .button = .none, .mods = .{}, .type = .motion } });
+            try testing.expect(tui.mouse_shape != .pointer);
+            try click(tui, 0, col);
+            try testing.expect(!tui.pane.feed.transcript.items.items[0].event.open);
+        }
+
+        _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 4, .button = .none, .mods = .{}, .type = .motion } });
+        try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+        try click(tui, 0, 4);
+        try testing.expect(tui.pane.feed.transcript.items.items[0].event.open);
+    }
 }
 
 test "a drag of the scrollbar's thumb scrolls the transcript and stops it following" {
