@@ -1,7 +1,6 @@
 const std = @import("std");
 const models = @import("../models.zig");
 const content = @import("../protocol/content.zig");
-const compaction = @import("../core/compaction.zig");
 const Latch = @import("../base/Latch.zig");
 const protocol = @import("../protocol/protocol.zig");
 
@@ -233,10 +232,10 @@ pub const Message = union(enum) {
     }
 };
 
-/// The parts of the text that a model reads for a summary, which every API
-/// shape sends as a user message.
+pub const summary_intro = "The conversation before this point was compacted. This is its summary:\n\n";
+
 pub fn summaryParts(text: []const u8) [4][]const u8 {
-    return .{ compaction.summary_intro, "<summary>\n", text, "\n</summary>" };
+    return .{ summary_intro, "<summary>\n", text, "\n</summary>" };
 }
 
 pub const Request = struct {

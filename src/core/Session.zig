@@ -1985,7 +1985,7 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(messages);
     const after = if (summarized.text) |text|
         before -| compaction.estimateAll(messages[0..summarized.at]) +
-            compaction.estimate(.{ .summary = text }) + compaction.summary_intro.len / 4
+            compaction.estimate(.{ .summary = text }) + provider.summary_intro.len / 4
     else
         before;
     if (summarized.usage) |usage| {

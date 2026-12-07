@@ -115,9 +115,6 @@ pub fn request(arena: std.mem.Allocator, settings: Settings, extra: []const u8) 
     return arena.print("{s}\n\nAlso: {s}", .{ prompt, extra });
 }
 
-/// Prefix inserted before a compaction summary in conversation history.
-pub const summary_intro = "The conversation before this point was compacted. This is its summary:\n\n";
-
 const testing = std.testing;
 
 const filler: [400]u8 = @splat('x');
