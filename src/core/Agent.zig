@@ -128,7 +128,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             self.queued += count;
             self.waiting_for_user = false;
             self.out_of_memory = false;
-            if (!self.busy()) self.start(out);
+            if (!self.busy() and !self.pausing and self.queued > 0) self.start(out);
         },
         .event_added => {
             self.events += 1;
@@ -549,4 +549,14 @@ test "stop ends the run, and the agent becomes quiescent without a reply" {
         },
         .{ .{ .hooks_ran = .end }, &quiesced },
     });
+}
+
+test "a prompt sent while paused for restart stays queued instead of starting" {
+    var agent: Agent = .{};
+    try expectSteps(&agent, &.{
+        .{ .pause_for_restart, &.{} },
+        .{ .{ .prompted = 1 }, &.{} },
+    });
+    try testing.expectEqual(Agent.State.idle, agent.state);
+    try testing.expectEqual(@as(u32, 1), agent.queued);
 }

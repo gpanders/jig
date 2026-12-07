@@ -2911,9 +2911,12 @@ fn clearRestartState(self: *Loop) void {
     const root = self.rootAgent();
     root.machine.pausing = false;
     root.machine.paused_for_restart = false;
-    self.core.status_lock.lockUncancelable(self.core.io);
-    defer self.core.status_lock.unlock(self.core.io);
-    for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
+    {
+        self.core.status_lock.lockUncancelable(self.core.io);
+        defer self.core.status_lock.unlock(self.core.io);
+        for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
+    }
+    if (root.queued.items.len > 0) self.advanceAgent(root, .{ .prompted = 0 });
 }
 
 fn selection(self: *Loop) Core.Selection {
@@ -4669,7 +4672,7 @@ fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
     if (prompt.dupe(gpa)) |copy| {
         self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from, .images = copy.images } });
     } else |_| {}
-    if (agent.isActive()) self.publish();
+    if (agent.isActive() or agent.machine.pausing) self.publish();
     return true;
 }
 

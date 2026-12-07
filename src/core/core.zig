@@ -6886,6 +6886,60 @@ test "restart while a child agent runs latches until the child finishes and logs
     try testing.expect(try journalResumeRun(harness.core.root.journal.?));
 }
 
+test "prompts submitted while a restart waits on a background job stay queued and flush on restart" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, "20261202T190005-01234567", tmp.path());
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.session_id = "20261202T190005-01234567";
+    options.session_dir = tmp.dir;
+    options.registry = &registry;
+    options.restart = restart.hook();
+    options.journal = journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+    }, options);
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    const prompts_before = harness.log.count(.prompt_start);
+    const queued_before = harness.log.count(.queued_prompt);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+    try harness.log.waitFor(.restart_pending, 1);
+
+    try harness.submit("after restart");
+    try harness.log.waitFor(.queued_prompt, queued_before + 1);
+    _ = try harness.roundTrip(.status);
+    try testing.expectEqual(prompts_before, harness.log.count(.prompt_start));
+
+    harness.script.release();
+    try restart.called.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
+    try testing.expect(restart.asked);
+    try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+    try harness.log.waitFor(.prompt_start, prompts_before + 1);
+}
+
 test "forced restart interrupts an active reply with interrupted by restart and logs resume in journal" {
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
