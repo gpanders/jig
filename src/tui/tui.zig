@@ -959,13 +959,11 @@ pub const Tui = struct {
         return outcome.changed;
     }
 
-    /// Shows the actions of the core as hints when their timing allows.
-    /// Returns whether the hints changed.
     fn showHints(self: *Tui, feed: *Feed, arrival: enum { fresh, waited }) !bool {
         const latest: []const protocol.Available = if (feed.available) |message| message.actions else &.{};
-        const wanted: ui_status.Debounce.Wanted = if (!hasHints(latest))
+        const wanted: ui_status.Debounce.Wanted = if (!self.hasHints(latest))
             .none
-        else if (sameHints(latest, feed.hints))
+        else if (self.sameHints(latest, feed.hints))
             .shown
         else if (arrival == .fresh) .new else .pending;
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
@@ -984,24 +982,42 @@ pub const Tui = struct {
         return true;
     }
 
-    fn hasHints(list: []const protocol.Available) bool {
-        for (list) |action| if (action.source == .core) return true;
+    fn isActionHint(self: *const Tui, action: protocol.Available) bool {
+        if (action.source != .core) return false;
+        if (std.mem.eql(u8, action.name, actions.interrupt.name)) return false;
+        return self.keyForAction(action.name) != null;
+    }
+
+    fn hasHints(self: *const Tui, list: []const protocol.Available) bool {
+        for (list) |action| if (self.isActionHint(action)) return true;
         return false;
     }
 
-    /// Whether two lists show the same hints.
-    fn sameHints(a: []const protocol.Available, b: []const protocol.Available) bool {
+    fn sameHints(self: *const Tui, a: []const protocol.Available, b: []const protocol.Available) bool {
         var left: usize = 0;
         var right: usize = 0;
         while (true) {
-            while (left < a.len and a[left].source != .core) left += 1;
-            while (right < b.len and b[right].source != .core) right += 1;
+            while (left < a.len and !self.isActionHint(a[left])) left += 1;
+            while (right < b.len and !self.isActionHint(b[right])) right += 1;
             if (left == a.len or right == b.len) return left == a.len and right == b.len;
             if (!std.mem.eql(u8, a[left].name, b[right].name)) return false;
             if (!std.mem.eql(u8, a[left].label, b[right].label)) return false;
             left += 1;
             right += 1;
         }
+    }
+
+    fn collectActionHints(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Screen.KeyHint {
+        var out: std.ArrayList(Screen.KeyHint) = .empty;
+        for (self.pane.feed.hints) |action| {
+            if (!self.isActionHint(action)) continue;
+            const key = self.keyForAction(action.name) orelse continue;
+            try out.append(arena, .{
+                .key = try arena.dupe(u8, key),
+                .label = try arena.dupe(u8, action.label),
+            });
+        }
+        return out.items;
     }
 
     fn armTimer(self: *Tui, wait_ms: i64, comptime on_tick: fn (*Tui, *vxfw.EventContext) anyerror!void) !void {
@@ -2318,17 +2334,22 @@ pub const Tui = struct {
             else
                 null;
         }
-        if (self.keymap.hints_visible and self.dialogs.isEmpty()) {
-            self.screen.key_hints_prefix = if (self.keymap.pending_keys_len > 0)
-                status.keys
-            else if (self.keymap.mode_depth > 0)
-                status.mode
-            else
-                "keys";
-            self.screen.key_hints = try self.keymap.collectHints(arena, self.hintContext());
-        } else {
-            self.screen.key_hints_prefix = "";
-            self.screen.key_hints = &.{};
+        if (self.dialogs.isEmpty()) {
+            if (self.keymap.hints_visible) {
+                self.screen.key_hints_prefix = if (self.keymap.pending_keys_len > 0)
+                    status.keys
+                else if (self.keymap.mode_depth > 0)
+                    status.mode
+                else
+                    "keys";
+                self.screen.key_hints = try self.keymap.collectHints(arena, self.hintContext());
+            } else if (self.options.key_hints > 0) {
+                const action_hints = try self.collectActionHints(arena);
+                if (action_hints.len > 0) {
+                    self.screen.key_hints_prefix = "actions";
+                    self.screen.key_hints = action_hints;
+                }
+            }
         }
         if (changes_at) |at| try self.armTimer(at - status.now_ms, onClockTick);
         try self.animate();
@@ -2569,13 +2590,6 @@ pub const Tui = struct {
                 status.context = .{ .tokens = report.context_tokens, .window = report.context_window };
             }
         }
-        var hints: std.ArrayList(ui_status.Hint) = .empty;
-        for (feed.hints) |action| {
-            if (action.source != .core) continue;
-            const key = self.keyForAction(action.name);
-            try hints.append(arena, .{ .name = action.name, .label = action.label, .key = key });
-        }
-        status.actions = hints.items;
         status.activity = feed.activity.current();
         status.jobs = self.runningJobsCount(self.agentOf(feed));
         return status;
@@ -6960,7 +6974,7 @@ fn expectFooter(tui: *const Tui, want: []const []const u8) !void {
     for (want, shown.items) |text, got| try testing.expectEqualStrings(text, got);
 }
 
-test "action hints change once the new hints last their delay" {
+test "action hints show in the key-hints popup after their delay and skip interrupt alone" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -6968,24 +6982,30 @@ test "action hints change once the new hints last their delay" {
     harness.tui.pane.feed.hints_timing = .{ .delay_ms = 20 };
 
     try harness.allow(&.{"interrupt"});
-    try expectHints(&harness, &.{"interrupt"});
+    try expectActionPopup(&harness, "", &.{});
     try harness.allow(&.{ "bash.stop", "interrupt" });
-    try expectHints(&harness, &.{"interrupt"});
-    try harness.allow(&.{"interrupt"});
-    try expectHints(&harness, &.{"interrupt"});
+    try expectActionPopup(&harness, "actions", &.{"bash.stop"});
+    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
+    try expectActionPopup(&harness, "actions", &.{"bash.stop"});
     try harness.allow(&.{ "bash.stop", "interrupt" });
+    try expectActionPopup(&harness, "actions", &.{"bash.stop"});
+    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
     try harness.applyUntilTick();
-    try expectHints(&harness, &.{ "bash.stop", "interrupt" });
-    try harness.allow(&.{});
-    try expectHints(&harness, &.{});
+    try expectActionPopup(&harness, "actions", &.{ "bash.stop", "bash.background" });
+    try harness.setOptions("{\"key_hints\":0}");
+    try expectActionPopup(&harness, "", &.{});
+    try harness.setOptions("{\"key_hints\":500}");
+    try expectActionPopup(&harness, "actions", &.{ "bash.stop", "bash.background" });
+    try harness.allow(&.{"interrupt"});
+    try expectActionPopup(&harness, "", &.{});
 }
 
-fn expectHints(harness: *Harness, names: []const []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const status = try harness.tui.feedStatus(arena_state.allocator(), harness.tui.pane.feed);
-    try testing.expectEqual(names.len, status.actions.len);
-    for (names, status.actions) |name, hint| try testing.expectEqualStrings(name, hint.name);
+fn expectActionPopup(harness: *Harness, prefix: []const u8, labels: []const []const u8) !void {
+    try testing.expectEqualStrings(prefix, harness.tui.screen.key_hints_prefix);
+    try testing.expectEqual(labels.len, harness.tui.screen.key_hints.len);
+    for (labels, harness.tui.screen.key_hints) |label, hint| {
+        try testing.expectEqualStrings(label, hint.label);
+    }
 }
 
 test "a footer that shows the time since the run started counts up each second" {
@@ -7362,13 +7382,13 @@ test "default chrome shows only activity and spinner, and options expand session
         \\   "($usage.context.percent%/$usage.context.window)"],
         \\  "$model"
         \\]],
-        \\ "editor":{"top":["( $spinner $activity.text )","( $hints )"]}}
+        \\ "editor":{"top":["( $spinner $activity.text )"]}}
     );
     try expectChrome(
         arena,
         harness.tui,
         &.{ &.{"~/src"}, &.{ "↑12k ↓1.2k R8.3k $0.014 4.3%/1M", "fake/model" } },
-        &.{ "  Working ", " esc interrupt " },
+        &.{"  Working "},
     );
 }
 

@@ -42,7 +42,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
 | `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
 | `jobs.max_rows` | `1` | Running background job rows shown directly above a pane's editor before they collapse into one expandable summary row. A pane shows the jobs that its agent started. Set to `0` to hide the automatic strip. |
-| `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
+| `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys, and enables the contextual action hints popup (`0` turns popups off). |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. `marks.running` and `marks.background` animate a spinner when `spinner` is set.
 
@@ -83,7 +83,6 @@ The table lists the template variables. In an editor border, agent variables com
 | `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |
 | `$run.started` | When the run started, in Unix milliseconds, or empty when idle. Use `${run.started\|elapsed}` to show how long the run takes. |
 | `$spinner` | Default activity spinner while active, or empty when idle. |
-| `$hints` | Keyed action hints joined by ` · `. |
 | `$keys` | Pending key prefix typed so far (such as `ctrl+s`), or empty when none. |
 | `$mode` | Active mode stack separated by spaces with the top mode last (such as `transcript`), or empty when none. |
 | `$jobs` | Number of running background jobs started by the agent, or empty when zero. |

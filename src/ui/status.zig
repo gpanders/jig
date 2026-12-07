@@ -6,37 +6,23 @@ const content = @import("content.zig");
 const models = @import("../models.zig");
 const provider = @import("../provider.zig");
 
-/// Currently available core or tool action.
 pub const Hint = struct {
-    /// Such as `interrupt` or `bash.background`.
     name: []const u8,
     label: []const u8,
     description: []const u8 = "",
-    /// Null when no key is bound to the action.
     key: ?[]const u8 = null,
 };
 
-/// The state of a session, as a UI shows it.
 pub const Status = struct {
-    /// `provider/name`.
     model: []const u8,
-    /// Null for a model without reasoning.
     level: ?models.Level = null,
     cwd: []const u8,
-    /// Title of the root agent, or empty when unset.
     title: []const u8 = "",
-    /// The home directory of the user. Null when it is unknown.
     home: ?[]const u8 = null,
-    /// The tokens of the session.
     usage: provider.Usage = .{},
     cost: models.Spent = .{},
-    /// Per-model usage for this session.
     models: []const ModelUse = &.{},
-    /// Null while the size of the conversation or of the model is unknown.
     context: ?Context = null,
-    /// The actions of the core that can run now, in the order to show them.
-    actions: []const Hint = &.{},
-    /// Active core task, or null when idle.
     activity: ?Activity = null,
     /// When the state was taken, in Unix milliseconds.
     now_ms: i64 = 0,

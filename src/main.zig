@@ -4,7 +4,6 @@ const vaxis = @import("vaxis");
 const Core = @import("agent/core.zig").Core;
 const Place = @import("agent/Place.zig");
 const Connection = @import("agent/connection.zig").Connection;
-const actions = @import("ui/actions.zig");
 const ui_options = @import("ui/options.zig");
 const ui_status = @import("ui/status.zig");
 const Child = @import("child.zig").Child;
@@ -3117,11 +3116,6 @@ test "the default TUI options round-trip through ui_attach and expand to the def
     const options = try tuiOptions(&t, try attachTui(&t));
     var acting = sample_status;
     acting.activity = .{ .text = "Working", .progress = 45 };
-    acting.actions = &.{
-        .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
-        .{ .name = "bash.background", .label = "run in background" },
-        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
-    };
     const statuses = [_]ui_status.Status{
         sample_status,
         acting,

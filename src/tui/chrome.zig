@@ -346,9 +346,6 @@ fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Erro
         const started = status.run_started_ms orelse return .empty;
         return .{ .text = try arena.print("{d}", .{started}) };
     }
-    if (std.mem.eql(u8, name, "hints")) {
-        return resolveHints(arena, status.actions);
-    }
     if (std.mem.eql(u8, name, "keys")) {
         return if (status.keys.len > 0) .{ .text = status.keys } else .empty;
     }
@@ -408,16 +405,6 @@ fn applyFilter(arena: Allocator, filter: []const u8, value: VarValue, status: St
         return .{ .text = out.written() };
     }
     return .empty;
-}
-
-fn resolveHints(arena: Allocator, actions: []const ui_status.Hint) Allocator.Error!VarValue {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    for (actions) |action| {
-        const key = action.key orelse continue;
-        out.writer.writeAll(if (out.written().len == 0) "" else " \u{b7} ") catch return error.OutOfMemory;
-        out.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
-    }
-    return if (out.written().len > 0) .{ .text = out.written() } else .empty;
 }
 
 fn resolveUsageVar(arena: Allocator, field: []const u8, status: Status) Allocator.Error!VarValue {
@@ -516,7 +503,6 @@ test "the default footer is empty and default borders show only activity and spi
     const arena = arena_state.allocator();
 
     var status = sample;
-    status.actions = &.{.{ .name = "interrupt", .label = "interrupt", .key = "esc" }};
     status.mode = "transcript";
     status.keys = "ctrl+s";
 
@@ -539,12 +525,10 @@ test "templates expand cwd, usage, context fullness, model and level" {
         full_footer,
         .{ .model = "fake/model", .cwd = "/work" },
     );
-    var acting = sample;
-    acting.actions = &.{.{ .name = "interrupt", .label = "interrupt", .key = "esc" }};
     try expectTemplateRows(
         &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } },
         full_footer,
-        acting,
+        sample,
     );
     try expectTemplateRows(
         &.{ &.{"/work"}, &.{ "", "fake/model • high" } },
@@ -612,33 +596,17 @@ fn expectEditor(top: []const []const u8, bottom: []const []const u8, status: Sta
     }
 }
 
-test "templates expand hints, mode, and keys" {
-    const hints_row: tui_options.Row = .{ .segments = &.{
-        &.{.{ .span = .{ .text = "( $hints )", .style = .{ .role = .hint } } }},
-    } };
+test "templates expand mode and keys" {
     const status_row: tui_options.Row = .{ .segments = &.{
         &.{.{ .span = .{ .text = "( $mode )", .style = .{ .role = .accent, .bold = true } } }},
         &.{.{ .span = .{ .text = "( $keys )", .style = .{ .role = .hint } } }},
     } };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    try expectTemplateRows(&.{&.{""}}, &.{hints_row}, sample);
     try expectTemplateRows(&.{&.{ "", "" }}, &.{status_row}, sample);
 
     var status = sample;
-    status.actions = &.{
-        .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
-        .{ .name = "bash.background", .label = "run in background" },
-        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
-    };
     status.mode = "transcript";
     status.keys = "ctrl+s";
-
-    const hints = try expandRow(arena, hints_row, status);
-    try testing.expectEqualStrings(" alt+x stop · esc interrupt ", try row_view.plain(arena, hints[0]));
-    for (hints[0]) |span| try testing.expectEqual(content.Role.hint, span.style.role);
 
     try expectTemplateRows(&.{&.{ " transcript ", " ctrl+s " }}, &.{status_row}, status);
 }
