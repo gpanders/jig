@@ -4,6 +4,8 @@ const std = @import("std");
 const context = @import("context.zig");
 const FileCache = @import("FileCache.zig");
 const skills = @import("skills.zig");
+const content = @import("../protocol/content.zig");
+const provider = @import("../providers/provider.zig");
 const tools = @import("../tools/tools.zig");
 
 const Allocator = std.mem.Allocator;
@@ -91,9 +93,11 @@ const background_intro_without_job: []const []const u8 = background_intro_base +
     "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes.",
 };
 
-/// Returns `sections` with `jig`'s `tools` subsection replaced by bulleted
-/// guidelines and capped namespace instructions from `offered`.
-pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set) Allocator.Error![]const Section {
+pub fn withTools(
+    arena: Allocator,
+    sections: []const Section,
+    offered: provider.ToolSet,
+) Allocator.Error![]const Section {
     var guides: std.ArrayList(Section) = .empty;
     var guide_names: std.array_hash_map.String(void) = .empty;
     var namespaces: std.array_hash_map.String([]const u8) = .empty;
@@ -154,7 +158,7 @@ pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set
 
 fn truncateNamespaceText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (text.len <= max_namespace_bytes) return text;
-    var cut = tools.content.cut(text, max_namespace_bytes);
+    var cut = content.cut(text, max_namespace_bytes);
     const min_line_cut = cut -| 256;
     if (std.mem.findScalarLast(u8, text[min_line_cut..cut], '\n')) |rel| {
         if (min_line_cut + rel > 0) cut = min_line_cut + rel;
@@ -278,7 +282,7 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var offered: tools.Set = .empty;
+    var offered: provider.ToolSet = .empty;
     try offered.put(
         arena,
         "second",
@@ -307,8 +311,7 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\- two
         \\</section>
     , try render(arena, try withTools(arena, &.{jig}, offered)));
-    // If a hook removed `jig`, recreate it with only the tools subsection.
-    var only_first: tools.Set = .empty;
+    var only_first: provider.ToolSet = .empty;
     try only_first.put(arena, "quiet", .{ .description = "", .parameters_json = "{}" });
     try only_first.put(arena, "first", .{ .description = "", .parameters_json = "{}", .prompt = &.{"Use it first."} });
     try testing.expectEqualStrings(
@@ -321,8 +324,7 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\</section>
     , try render(arena, try withTools(arena, &.{}, only_first)));
 
-    // Namespace instructions appear once per namespace under # tools and cap at max_namespace_bytes.
-    var namespaced: tools.Set = .empty;
+    var namespaced: provider.ToolSet = .empty;
     try namespaced.put(arena, "docs__search", .{
         .description = "Search docs.",
         .parameters_json = "{}",
@@ -429,7 +431,7 @@ test "the built-in tools have their guidelines and namespace descriptions" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var offered: tools.Set = .empty;
+    var offered: provider.ToolSet = .empty;
     for (tools.builtin) |tool| {
         try offered.put(
             arena,
@@ -511,12 +513,12 @@ test "withTools gates background guidance on offered tools and job availability"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var no_bg: tools.Set = .empty;
+    var no_bg: provider.ToolSet = .empty;
     try no_bg.put(arena, "ping", .{ .description = "", .parameters_json = "{}", .prompt = &.{"Ping."} });
     const rendered_none = try render(arena, try withTools(arena, &.{}, no_bg));
     try testing.expect(std.mem.find(u8, rendered_none, "background=true") == null);
 
-    var bg_no_job: tools.Set = .empty;
+    var bg_no_job: provider.ToolSet = .empty;
     try bg_no_job.put(arena, "slow", .{
         .description = "",
         .parameters_json = "{}",

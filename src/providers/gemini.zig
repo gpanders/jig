@@ -5,6 +5,7 @@ const std = @import("std");
 const models = @import("../models.zig");
 const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
+const Image = @import("../protocol/content.zig").Image;
 const http = @import("http.zig");
 
 const Allocator = std.mem.Allocator;
@@ -77,7 +78,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.endObject();
 }
 
-fn writeTools(json: *std.json.Stringify, set: tools.Set) std.Io.Writer.Error!void {
+fn writeTools(json: *std.json.Stringify, set: provider.ToolSet) std.Io.Writer.Error!void {
     try json.objectField("tools");
     try json.beginArray();
     try json.beginObject();
@@ -607,7 +608,7 @@ test "a prompt's images come before its text for vision models or become a note 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const messages = [_]provider.Message{.{ .user = .{ .text = "what is [image 1]?", .images = &images } }};
     var seeing = test_model;
     seeing.images = true;
@@ -632,7 +633,7 @@ test "a prompt's images come before its text for vision models or become a note 
         blind.get("contents").?.array.items[0].object.get("parts").?,
     );
 
-    const multi = [_]tools.Image{
+    const multi = [_]Image{
         .{ .media_type = "image/png", .data = "iVBO" },
         .{ .media_type = "image/jpeg", .data = "/9j/" },
     };
@@ -654,7 +655,7 @@ test "tool result images go in the function response, or become a note without v
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const calls = [_]provider.ToolCall{.{ .id = "c", .name = "read", .args_json = "{}" }};
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "look" } },

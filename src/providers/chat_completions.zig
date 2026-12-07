@@ -4,6 +4,7 @@ const std = @import("std");
 const models = @import("../models.zig");
 const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
+const Image = @import("../protocol/content.zig").Image;
 const http = @import("http.zig");
 
 const Allocator = std.mem.Allocator;
@@ -56,7 +57,7 @@ fn writeImages(
     try json.endObject();
 }
 
-fn writeImage(json: *std.json.Stringify, image: tools.Image) std.Io.Writer.Error!void {
+fn writeImage(json: *std.json.Stringify, image: Image) std.Io.Writer.Error!void {
     try json.beginObject();
     try json.objectField("type");
     try json.write("image_url");
@@ -378,7 +379,7 @@ test "a prompt's images come before its text for vision models or become a note 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const messages = [_]provider.Message{.{ .user = .{ .text = "what is [image 1]?", .images = &images } }};
     var seeing = test_model;
     seeing.images = true;
@@ -404,7 +405,7 @@ test "a prompt's images come before its text for vision models or become a note 
         blind.get("messages").?.array.items[1].object.get("content").?.string,
     );
 
-    const multi = [_]tools.Image{
+    const multi = [_]Image{
         .{ .media_type = "image/png", .data = "iVBO" },
         .{ .media_type = "image/jpeg", .data = "/9j/" },
     };
@@ -426,7 +427,7 @@ test "tool result images follow in a user message or become notes without vision
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const calls = [_]provider.ToolCall{
         .{ .id = "call_1", .name = "read", .args_json = "{}" },
         .{ .id = "call_2", .name = "read", .args_json = "{}" },

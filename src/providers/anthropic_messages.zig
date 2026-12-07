@@ -4,6 +4,7 @@ const std = @import("std");
 const models = @import("../models.zig");
 const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
+const Image = @import("../protocol/content.zig").Image;
 const http = @import("http.zig");
 const chaining = @import("chain.zig");
 
@@ -349,7 +350,7 @@ fn writeText(json: *std.json.Stringify, parts: []const []const u8, cache: bool) 
     try json.endObject();
 }
 
-fn writeImage(json: *std.json.Stringify, image: tools.Image, cache: bool) std.Io.Writer.Error!void {
+fn writeImage(json: *std.json.Stringify, image: Image, cache: bool) std.Io.Writer.Error!void {
     try json.beginObject();
     try json.objectField("type");
     try json.write("image");
@@ -643,7 +644,7 @@ test "a prompt's images come before its text for vision models or become a note 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "what is [image 1]?", .images = &images } },
         .{ .user = .{ .text = "", .images = &images } },
@@ -681,7 +682,7 @@ test "tool result images follow text for vision models or become notes otherwise
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
     const calls = [_]provider.ToolCall{.{ .id = "call_1", .name = "read", .args_json = "{}" }};
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "look" } },
@@ -1288,7 +1289,7 @@ test "thread continuation sends only new messages while fixed fields and history
     const Case = struct {
         messages: ?[]const provider.Message = null,
         system: []const u8 = "be brief",
-        tools: ?tools.Set = null,
+        tools: ?provider.ToolSet = null,
         level: models.Level = .high,
         token: []const u8 = "secret",
         allowed: bool = true,
