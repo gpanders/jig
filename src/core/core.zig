@@ -18608,3 +18608,102 @@ test "journalInfo returns a path that frees cleanly under the caller allocator" 
     try testing.expect(std.mem.endsWith(u8, info.path, Journal.extension));
     try testing.expectEqual(@as(?u64, 3), info.bytes);
 }
+
+const RandomRequests = struct {
+    smith: *testing.Smith,
+    agent: []const u8,
+
+    fn method(self: RandomRequests) !Request.Method {
+        return self.value(Request.Method);
+    }
+
+    fn value(self: RandomRequests, comptime T: type) !T {
+        if (T == []const u8) return self.string();
+        return switch (@typeInfo(T)) {
+            .void => {},
+            .bool, .int, .float, .@"enum" => self.smith.value(T),
+            .optional => |optional| if (self.smith.value(bool)) try self.value(optional.child) else null,
+            .pointer => |pointer| {
+                const items = try testing.allocator.alloc(pointer.child, self.smith.index(3));
+                for (items) |*item| item.* = try self.value(pointer.child);
+                return items;
+            },
+            .@"struct" => |container| {
+                var out: T = undefined;
+                inline for (container.field_names, container.field_types) |name, Field| {
+                    @field(out, name) = try self.value(Field);
+                }
+
+                return out;
+            },
+            .@"union" => |container| {
+                const choice = self.smith.index(container.field_names.len);
+                inline for (container.field_names, container.field_types, 0..) |name, Field, index| {
+                    if (index == choice) return @unionInit(T, name, try self.value(Field));
+                }
+
+                unreachable;
+            },
+            else => @compileError("no random value for " ++ @typeName(T)),
+        };
+    }
+
+    fn string(self: RandomRequests) ![]const u8 {
+        const known = [_][]const u8{ "", "x", "/", "..", "{}", "provider/model", "high" };
+        const choice = self.smith.index(known.len + 4);
+        if (choice < known.len) return testing.allocator.dupe(u8, known[choice]);
+        if (choice == known.len) return testing.allocator.dupe(u8, self.agent);
+        if (choice == known.len + 1) return testing.allocator.print("{s}/1", .{self.agent});
+        var buffer: [16]u8 = undefined;
+        return testing.allocator.dupe(u8, buffer[0..self.smith.slice(&buffer)]);
+    }
+};
+
+fn answerRandomRequests(_: void, smith: *testing.Smith) anyerror!void {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+
+    const random: RandomRequests = .{ .smith = smith, .agent = harness.core.id };
+    const first = harness.next_id;
+    var sent: usize = 0;
+    var closed = false;
+    while (sent < 6 and !smith.eos()) : (sent += 1) {
+        harness.send(try random.method()) catch |err| switch (err) {
+            error.Closed => {
+                closed = true;
+                break;
+            },
+            else => return err,
+        };
+    }
+
+    if (!closed) {
+        if (harness.send(.status)) |_| {
+            sent += 1;
+        } else |err| switch (err) {
+            error.Closed => {},
+            else => return err,
+        }
+    }
+
+    try harness.log.waitFor(.response, sent);
+    harness.log.collect();
+    var answers: [7]usize = @splat(0);
+    for (harness.log.events.items) |event| switch (event) {
+        .response => |response| if (response.id >= first) {
+            try testing.expect(response.id < first + sent);
+            answers[response.id - first] += 1;
+        },
+        else => {},
+    };
+    for (answers[0..sent]) |count| try testing.expectEqual(1, count);
+}
+
+test "each random request gets exactly one response" {
+    try testing.fuzz({}, answerRandomRequests, .{ .corpus = &.{
+        "\x00\x01",
+        "\x05\x00\x00\x00\x01\x02",
+        "\xff\xff\xff\xff\xff\xff\xff\xff",
+    } });
+}
