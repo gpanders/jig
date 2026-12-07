@@ -1,0 +1,28 @@
+engine: cloudflare
+when:
+  - event:
+      - push
+      - pull_request
+    branch: "**"
+  - event: manual
+dependencies:
+  - extrepo
+  - ca-certificates
+  - libatomic1
+  - python3-minimal
+  # Gives ThreadSanitizer reports function names and lines.
+  - llvm
+cache: true
+steps:
+  - name: Install
+    command: |
+      extrepo enable mise
+      apt update
+      apt install -y mise
+      mise install
+  - name: Test (TSan, single core)
+    command: mise run test-tsan -Dsingle-cpu
+runs_on: standard-3
+treadle:
+  cloudflare:
+    timeout: 25m

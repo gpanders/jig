@@ -10,8 +10,6 @@ dependencies:
   - ca-certificates
   - libatomic1
   - python3-minimal
-  # Gives ThreadSanitizer reports function names and lines.
-  - llvm
 cache: true
 steps:
   - name: Install
@@ -22,8 +20,6 @@ steps:
       mise install
   - name: Check
     command: mise run check
-  - name: Check (single core)
-    command: mise run test-tsan -Dsingle-cpu
 runs_on: standard-3
 treadle:
   cloudflare:
