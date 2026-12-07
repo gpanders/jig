@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
-const http_client = @import("http.zig");
+const http_client = @import("net/http.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

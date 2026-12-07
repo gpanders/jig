@@ -272,10 +272,6 @@ const lua_sources = [_][]const u8{
     "lvm.c",     "lzio.c",
 };
 
-// Workaround for Zig stdlib gaps: std.crypto.Certificate lacks P-521 verification.
-// Remove mbedTLS once Zig adds P-521 (ziglang/zig#36185). A pluggable TLS
-// transport on std.http.Client would let jig remove src/http.zig, while still
-// keeping mbedTLS until Zig adds P-521.
 const MbedtlsBuild = struct {
     library: *std.Build.Step.Compile,
     headers: *std.Build.Module,

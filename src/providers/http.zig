@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const auth = @import("../auth.zig");
-const http_client = @import("../http.zig");
+const http_client = @import("../net/http.zig");
 const logging = @import("../base/log.zig");
 const models = @import("../models.zig");
 const provider = @import("../provider.zig");
@@ -11,7 +11,7 @@ const chat_completions = @import("chat_completions.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
 const openai_responses = @import("openai_responses.zig");
 const gemini = @import("gemini.zig");
-const sse = @import("sse.zig");
+const sse = @import("../net/sse.zig");
 const chaining = @import("chain.zig");
 const trace = @import("../base/trace.zig");
 

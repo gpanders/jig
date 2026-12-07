@@ -12,8 +12,8 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const config = @import("config.zig");
-const logging = @import("base/log.zig");
+const config = @import("../config.zig");
+const logging = @import("../base/log.zig");
 const tls = @import("tls.zig");
 
 const log = logging.Scoped(.http);

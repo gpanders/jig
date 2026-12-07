@@ -4,7 +4,7 @@
  * Workaround for Zig stdlib gaps: std.crypto.Certificate lacks P-521
  * (secp521r1) verification. Remove mbedTLS once Zig adds P-521
  * (ziglang/zig#36185). A pluggable TLS transport on std.http.Client would let
- * jig remove src/http.zig, while still keeping mbedTLS until Zig adds P-521.
+ * jig remove src/net/http.zig, while still keeping mbedTLS until Zig adds P-521.
  */
 
 #define MBEDTLS_THREADING_C

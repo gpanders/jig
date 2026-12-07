@@ -5,7 +5,7 @@
 const std = @import("std");
 
 const Latch = @import("base/Latch.zig");
-const oauth = @import("oauth.zig");
+const oauth = @import("net/oauth.zig");
 const config = @import("config.zig");
 
 const Allocator = std.mem.Allocator;
