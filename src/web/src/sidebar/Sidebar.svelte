@@ -1,7 +1,8 @@
 <script lang="ts">
   import { rootId } from "../ids.ts";
   import { agentState, liveOf, liveTitles, stateLabel } from "../live.ts";
-  import type { Agent, LiveState, SessionEntry } from "../protocol.ts";
+  import type { LiveState, SessionEntry } from "../protocol.ts";
+  import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents, type AgentRow } from "./agents.ts";
   import {
     act,
     archiveSession,
@@ -85,24 +86,17 @@
   );
 
   const nested = $derived(sidebar.agents.some((agent) => agent.parent));
+  const agentGroups = $derived(
+    partitionAgents(sidebar.agents, sidebar.current, sidebar.viewing, sidebar.busyAgents),
+  );
+  let finishedOpen = $state(false);
+  let finishedExpanded = $state(false);
+  const finishedPage = $derived(visibleFinishedAgents(agentGroups.finished, finishedExpanded));
 
-  // The current session's child agents, depth first.
-  const agentRows = $derived.by(() => {
-    const children = new Map<string, Agent[]>();
-    for (const agent of sidebar.agents) {
-      if (!agent.parent) continue;
-      const parent = rootId(agent.parent);
-      children.set(parent, [...(children.get(parent) ?? []), agent]);
-    }
-    const rows: { agent: Agent; depth: number }[] = [];
-    const add = (parent: string, depth: number) => {
-      for (const agent of children.get(parent) ?? []) {
-        rows.push({ agent, depth });
-        add(rootId(agent.id), depth + 1);
-      }
-    };
-    add(sidebar.current, 1);
-    return rows;
+  $effect(() => {
+    void sidebar.current;
+    finishedOpen = false;
+    finishedExpanded = false;
   });
 
   const filterWords = $derived(sidebar.filter.trim().toLowerCase().split(/\s+/).filter(Boolean));
@@ -251,6 +245,31 @@
 </script>
 
 <svelte:document onclick={outside} />
+
+{#snippet agentButton(row: AgentRow)}
+  {@const live = liveOf(row.agent.status)}
+  {@const hasJobs = sidebar.busyAgents.has(rootId(row.agent.id))}
+  <button
+    type="button"
+    class="session agent"
+    class:current={row.agent.id === sidebar.viewing}
+    style:padding-left="{8 + 16 * row.depth}px"
+    title={row.agent.id}
+    onclick={(event) => {
+      if (inSplit(event)) act().split(row.agent.id);
+      else act().view(row.agent.id);
+      picked();
+    }}
+  >
+    <span class="live {live.state}" class:jobs={row.agent.status.state === "idle" && hasJobs} title={stateLabel(agentState(row.agent.status, hasJobs))}></span>
+    <span class="text">
+      <span class="name">{row.agent.title || row.agent.name}</span>
+      {#if live.activity}
+        <span class="activity" class:error={live.state === "error"}>{live.activity}</span>
+      {/if}
+    </span>
+  </button>
+{/snippet}
 
 <aside bind:this={aside}>
   <div class="brand">
@@ -490,30 +509,42 @@
               </div>
             {/if}
             {#if current && nested && sidebar.agentsOpen}
-              {#each agentRows as row (row.agent.id)}
-                {@const live = liveOf(row.agent.status)}
-                {@const hasJobs = sidebar.busyAgents.has(rootId(row.agent.id))}
+              {#each agentGroups.active as row (row.agent.id)}
+                {@render agentButton(row)}
+              {/each}
+              {#if agentGroups.finished.length > 0}
                 <button
                   type="button"
-                  class="session agent"
-                  class:current={row.agent.id === sidebar.viewing}
-                  style:padding-left="{8 + 16 * row.depth}px"
-                  title={row.agent.id}
-                  onclick={(event) => {
-                    if (inSplit(event)) act().split(row.agent.id);
-                    else act().view(row.agent.id);
-                    picked();
-                  }}
+                  class="finished-toggle"
+                  aria-expanded={finishedOpen}
+                  onclick={() => (finishedOpen = !finishedOpen)}
                 >
-                  <span class="live {live.state}" class:jobs={row.agent.status.state === "idle" && hasJobs} title={stateLabel(agentState(row.agent.status, hasJobs))}></span>
-                  <span class="text">
-                    <span class="name">{row.agent.title || row.agent.name}</span>
-                    {#if live.activity}
-                      <span class="activity" class:error={live.state === "error"}>{live.activity}</span>
-                    {/if}
-                  </span>
+                  <span class="twisty" class:open={finishedOpen}>›</span>
+                  <span>{agentGroups.finished.length} finished</span>
                 </button>
-              {/each}
+                {#if finishedOpen}
+                  {#each finishedPage.shown as row (row.agent.id)}
+                    {@render agentButton(row)}
+                  {/each}
+                  {#if finishedPage.hidden > 0}
+                    <button
+                      type="button"
+                      class="more agent-more"
+                      onclick={() => (finishedExpanded = true)}
+                    >
+                      Show {finishedPage.hidden} more
+                    </button>
+                  {:else if finishedExpanded && agentGroups.finished.length > MAX_FINISHED_AGENTS}
+                    <button
+                      type="button"
+                      class="more agent-more"
+                      onclick={() => (finishedExpanded = false)}
+                    >
+                      Show less
+                    </button>
+                  {/if}
+                {/if}
+              {/if}
             {/if}
           {/each}
           {#if page.hidden > 0}
@@ -664,9 +695,14 @@
   .session.agent { color: var(--muted); }
   .session.agent.current { color: var(--fg); }
   .session.agent .live:not(.working, .blocked, .error, .jobs) { background: var(--faint); }
+  .finished-toggle {
+    display: flex; align-items: center; gap: 4px; width: 100%; text-align: left;
+    border: 0; border-radius: 6px; padding: 4px 8px 4px 20px; color: var(--muted); font-size: var(--tiny);
+  }
   .more {
     display: block; width: 100%; text-align: left; border: 0; border-radius: 6px;
     padding: 4px 8px 4px 22px; color: var(--muted); font-size: var(--tiny);
   }
+  .more.agent-more { padding-left: 38px; }
   .empty { padding: 12px 8px; color: var(--muted); font-size: var(--smaller); }
 </style>

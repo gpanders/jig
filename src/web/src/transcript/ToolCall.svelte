@@ -1,6 +1,8 @@
 <script lang="ts">
   import Block from "../Block.svelte";
   import { usePane } from "../context.ts";
+  import { narrow } from "../sidebar/store.svelte.ts";
+  import { workspace } from "../stream.ts";
   import { formatElapsed, formatElapsedTenths, ticker } from "../time.svelte.ts";
   import Body from "./Body.svelte";
   import { jobOf, stateOf } from "./model.svelte.ts";
@@ -32,6 +34,24 @@
 
   const output = $derived(job?.status && job.result.length > 0 ? job.result : tool.body);
   const calls = $derived(tool.children.length);
+  const spawned = $derived.by(() => {
+    for (const agent of pane.connection.agents.values()) {
+      if (agent.call === tool.call.id) return agent;
+    }
+    return null;
+  });
+
+  function openSpawned(event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!spawned) return;
+    if (event.altKey && !narrow.matches) {
+      workspace.focus(pane.id);
+      workspace.split("row", spawned.id);
+    } else {
+      workspace.show(pane, spawned.id);
+    }
+  }
 </script>
 
 <details class="tool" bind:open={tool.open} data-call={tool.call.id}>
@@ -50,6 +70,14 @@
     {/if}
     {#if elapsed}<span class="muted elapsed">{label || tool.summary ? `· ${elapsed}` : elapsed}</span>{/if}
     {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
+    {#if spawned}
+      <button
+        type="button"
+        class="open-agent"
+        title="Open child agent (Alt-click to split)"
+        onclick={openSpawned}
+      >Open</button>
+    {/if}
     {#each tool.actions as action (action.name)}
       <button
         title={action.description || action.name}

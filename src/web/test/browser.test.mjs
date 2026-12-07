@@ -286,3 +286,34 @@ test("the command palette lists Stop while an agent has jobs and hides it when q
   await until(`![...document.querySelectorAll('dialog[open] [role="option"] > span:first-child')].some((el) => el.textContent === "Stop")`);
   await closePalette();
 });
+
+test("quiescent child agents collapse behind a toggle and open from their spawn tool call", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector(".session.agent") && document.querySelector(".tool .open-agent")`);
+
+  // Stop the running child so it becomes quiescent.
+  await evaluate(`document.querySelector('button[aria-label="Commands"]').click()`);
+  await until(`[...document.querySelectorAll('dialog[open] [role="option"] > span:first-child')].some((el) => el.textContent === "Stop")`);
+  await evaluate(`[...document.querySelectorAll('dialog[open] [role="option"]')].find((el) => el.querySelector("span")?.textContent === "Stop").click()`);
+  await until(`!document.querySelector('dialog[open]')`);
+
+  // Once quiescent, the child folds into the finished toggle rather than cluttering the sidebar.
+  await until(`!document.querySelector(".session.agent") && document.querySelector(".finished-toggle")?.textContent?.includes("1 finished")`);
+
+  // Expanding the finished toggle reveals the child agent row.
+  await evaluate(`document.querySelector(".finished-toggle").click()`);
+  await until(`document.querySelector(".session.agent")`);
+
+  // Collapsing hides it again; clicking Open on the spawn tool call still opens the child in a split or pane.
+  await evaluate(`document.querySelector(".finished-toggle").click()`);
+  await until(`!document.querySelector(".session.agent")`);
+
+  await evaluate(`altClick(document.querySelector(".tool .open-agent"))`);
+  await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("slow")`);
+  await evaluate(`press(1, "Close pane")`);
+  await until(`document.querySelectorAll(".pane").length === 1`);
+
+  await evaluate(`document.querySelector(".tool .open-agent").click()`);
+  await until(`paneText(0).includes("slow") && document.querySelector(".session.agent.current")`);
+});
