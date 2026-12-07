@@ -1434,7 +1434,6 @@ comptime {
 
 const testing = std.testing;
 const helpers = @import("../testing.zig");
-const TestJournal = @import("../session/Journal.zig");
 
 test "web: parseArgs handles attach targets, token-file, core args, and errors" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2621,10 +2620,8 @@ test "web: DELETE /sessions removes unlocked sessions and rejects locked, missin
     const sdir = try session_dirs.openDir(io, sessions_root, proj);
     defer sdir.close(io);
 
-    var j: TestJournal = undefined;
     const sid = "20260102T060000-abcdef03";
-    try j.create(io, sdir, sid, proj);
-    _ = try j.user(.{ .text = "hello" }, 0);
+    const held = try writeSession(arena, io, sdir, sid, proj, "hello");
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     const listener = try addr.listen(io, .{ .reuse_address = true });
@@ -2664,7 +2661,7 @@ test "web: DELETE /sessions removes unlocked sessions and rejects locked, missin
     const locked = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
     try testing.expectEqual(@as(u16, 409), locked.status);
 
-    j.close();
+    held.close(io);
 
     const deleted = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
     try testing.expectEqual(@as(u16, 204), deleted.status);
@@ -2688,11 +2685,8 @@ test "web: GET /search requires token and returns matching session snippets" {
     const sdir = try session_dirs.openDir(io, sessions_root, proj);
     defer sdir.close(io);
 
-    var j: TestJournal = undefined;
     const sid = "20260102T090000-abcdef44";
-    try j.create(io, sdir, sid, proj);
-    _ = try j.user(.{ .text = "debug zebra socket timeout" }, 0);
-    j.close();
+    (try writeSession(arena, io, sdir, sid, proj, "debug zebra socket timeout")).close(io);
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     const listener = try addr.listen(io, .{ .reuse_address = true });
@@ -2809,6 +2803,21 @@ const RawHttpResponse = struct {
     headers: []const u8 = "",
     body: []const u8,
 };
+
+fn writeSession(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8, text: []const u8) !Io.File {
+    const file = try dir.createFile(io, try arena.print("{s}.jsonl", .{id}), .{
+        .exclusive = true,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    errdefer file.close(io);
+    try file.writeStreamingAll(io, try arena.print(
+        "{{\"type\":\"session\",\"version\":1,\"id\":\"{s}\",\"cwd\":{f},\"time\":0}}\n" ++
+            "{{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":0,\"text\":{f}}}\n",
+        .{ id, std.json.fmt(cwd, .{}), std.json.fmt(text, .{}) },
+    ));
+    return file;
+}
 
 fn rawHttp(
     arena: Allocator,
