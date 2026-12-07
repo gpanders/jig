@@ -1,5 +1,6 @@
 [tools]
 zig = "0.17"
+"github:antithesishq/bombadil" = "0.8.1"
 zls = "0.17"
 node = "26"
 pnpm = "12"
@@ -91,3 +92,7 @@ run = [
 depends = ["site-data"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler deploy"]
+
+[tasks.fuzz-tui]
+depends = ["build"]
+run = "test/bombadil/fuzz.sh"
