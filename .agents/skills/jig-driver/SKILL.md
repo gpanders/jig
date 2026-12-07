@@ -1,0 +1,46 @@
+---
+name: jig-driver
+description: Run a jig core on the fake model and check a change in it. Use after a change to the core, the protocol or an agent tool, to show the change works in a running core and not only in unit tests.
+---
+
+# jig driver
+
+The driver starts a jig core on the fake model in a directory of its own.
+The core gets its own home, temporary and working directories, so it does
+not read your config or sessions.
+
+```sh
+zig build driver -- /tmp/check start
+zig build driver -- /tmp/check send '{"method":"submit","params":{"agent":"SESSION","text":"ping"}}'
+zig build driver -- /tmp/check settle
+zig build driver -- /tmp/check state
+zig build driver -- /tmp/check stop
+rm -rf /tmp/check
+```
+
+- `start` prints the session id. The root agent's id is the session id.
+- `send` takes one protocol request without an `id`. See the `Method`
+  union in `src/protocol/protocol.zig` for the requests.
+- `settle` fails with `Timeout` when an agent is still running after the
+  deadline, for example when a dialog waits for an answer.
+- `state` prints `{"agents":[{"agent":...,"messages":[...]}]}`. Each
+  message is a protocol message from a replay of that agent.
+- Always run `stop`, also after a failure.
+
+The fake model answers the last paragraph of the last user message:
+
+| Prompt | Reply |
+| --- | --- |
+| `ping` | `pong` |
+| `$ COMMAND` | runs COMMAND with the bash tool |
+| `tools` | calls write, read, edit and bash on `fake.txt` |
+| `agent` | starts a child agent that runs `slow` |
+| `slow` | prints a dot each second for 60 seconds, unless it is interrupted |
+| `sleep` | runs `sleep 60` with the bash tool |
+| `image` | writes `fake.png` and reads it with the read tool |
+| `message IDS TEXT` | sends TEXT to the agents in IDS |
+| `wait JOB` | waits for the job JOB |
+| anything else | the prompt itself |
+
+In your report, include the commands you ran and the `state` output, or
+the part of it that shows the change.

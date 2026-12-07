@@ -34,7 +34,7 @@ dir = "src/web"
 run = "pnpm exec vite"
 
 [tasks.fmt-check]
-run = "zig fmt --check build.zig bench.zig src bench lint"
+run = "zig fmt --check build.zig bench.zig src bench lint test"
 
 [tasks.check]
 depends = ["test", "lint", "fmt-check"]

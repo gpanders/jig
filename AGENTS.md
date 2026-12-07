@@ -54,6 +54,7 @@ Run `mise run lint` before you commit. It runs ziglint, the checks in `lint/` an
 - Gate async work on synchronization primitives rather than asserting racy completion counts. When testing values copied across lifetime boundaries, free the caller's buffers before use and assert exact values.
 - Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.
 - Use `src/base/tripwire.zig` (`tripwire.Module`) to inject errors into multi-resource `errdefer` setup paths (fds, processes, maps, `io.concurrent` tasks). Always pair `defer tw.reset();` with `try tw.end(.reset);` in tests so armed points never leak across tests.
+- To check a change in a running core, use the `jig-driver` skill (`zig build driver`).
 - A fuzz test calls `std.testing.fuzz`. Without `--fuzz`, it runs only its corpus and an empty input, so `mise run test` runs it as a unit test. `mise run fuzz` searches for failing inputs until you stop it and opens a web UI. For a bounded run, use `zig build test --fuzz=100K`. A failing input is saved to `.zig-cache/f/crash`.
 
 ## Benchmarks

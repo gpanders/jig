@@ -185,6 +185,23 @@ pub fn build(b: *std.Build) void {
     const lint_tests = b.addTest(.{ .root_module = lint_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(lint_tests).step);
 
+    const driver_options = b.addOptions();
+    driver_options.addOptionPathUntracked("jig_exe", jig);
+    const driver_module = b.createModule(.{
+        .root_source_file = b.path("test/driver/main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "driver_options", .module = driver_options.createModule() }},
+    });
+    const run_driver = b.addRunArtifact(b.addExecutable(.{ .name = "driver", .root_module = driver_module }));
+    run_driver.step.dependOn(b.getInstallStep());
+    run_driver.addFileArg(jig);
+    run_driver.addPassthruArgs();
+    b.step("driver", "Run a jig core on the fake model and send it requests").dependOn(&run_driver.step);
+    const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver_module, .filters = test_filters }));
+    driver_tests.step.dependOn(b.getInstallStep());
+    test_step.dependOn(&driver_tests.step);
+
     const approve_module = b.createModule(.{
         .root_source_file = b.path("lint/approve.zig"),
         .target = b.graph.host,
