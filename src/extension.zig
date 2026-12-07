@@ -19,7 +19,7 @@ const registry = @import("registry.zig");
 const system_prompt = @import("prompt.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
-const Store = @import("Store.zig");
+const Store = @import("session/Store.zig");
 const tools = @import("tools.zig");
 const ui_status = @import("protocol/status.zig");
 const dialogs = @import("protocol/dialog.zig");
@@ -27,7 +27,7 @@ const actions = @import("protocol/actions.zig");
 const Vars = @import("agent/Vars.zig");
 const Latch = @import("base/Latch.zig");
 const Ended = @import("protocol/Ended.zig");
-const Journal = @import("Journal.zig");
+const Journal = @import("session/Journal.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

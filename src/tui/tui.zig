@@ -37,7 +37,7 @@ const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const dialog_view = @import("view/dialog.zig");
 const Dialogs = dialog_view.Dialogs;
 const dialogs_ui = @import("../protocol/dialog.zig");
-const session_list = @import("../session_list.zig");
+const session_list = @import("../session/list.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,

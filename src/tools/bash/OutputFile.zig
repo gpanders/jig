@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const tools = @import("../../tools.zig");
-const Journal = @import("../../Journal.zig");
+const Journal = @import("../../session/Journal.zig");
 
 const OutputFile = @This();
 

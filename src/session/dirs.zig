@@ -4,7 +4,7 @@
 const std = @import("std");
 
 const Journal = @import("Journal.zig");
-const content = @import("protocol/content.zig");
+const content = @import("../protocol/content.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

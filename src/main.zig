@@ -26,9 +26,9 @@ const http_provider = @import("providers/http.zig");
 const fake_provider = @import("providers/fake.zig");
 const allow_fake = builtin.is_test or builtin.mode == .debug;
 const remote = @import("remote.zig");
-const Journal = @import("Journal.zig");
-const session_dirs = @import("session_dirs.zig");
-const session_list = @import("session_list.zig");
+const Journal = @import("session/Journal.zig");
+const session_dirs = @import("session/dirs.zig");
+const session_list = @import("session/list.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
@@ -3517,9 +3517,9 @@ test {
     _ = @import("net/tls.zig");
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
-    _ = @import("Journal.zig");
-    _ = @import("session_dirs.zig");
-    _ = @import("session_list.zig");
+    _ = @import("session/Journal.zig");
+    _ = @import("session/dirs.zig");
+    _ = @import("session/list.zig");
     _ = @import("web.zig");
     _ = @import("web/Bridge.zig");
     _ = @import("web/protocol_ts.zig");
@@ -3558,7 +3558,7 @@ test {
     _ = @import("tui/view/tool.zig");
     _ = @import("tui/view/transcript.zig");
     _ = @import("tui/view/Memo.zig");
-    _ = @import("Store.zig");
+    _ = @import("session/Store.zig");
     _ = @import("protocol/wire.zig");
 }
 

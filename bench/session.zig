@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const Journal = @import("../src/Journal.zig");
+const Journal = @import("../src/session/Journal.zig");
 const content = @import("../src/protocol/content.zig");
 
 const Allocator = std.mem.Allocator;

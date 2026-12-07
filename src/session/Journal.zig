@@ -6,15 +6,15 @@
 //! the last record back to the root.
 
 const std = @import("std");
-const deep = @import("base/owned.zig");
+const deep = @import("../base/owned.zig");
 
-const content = @import("protocol/content.zig");
-const CountingAllocator = @import("base/CountingAllocator.zig");
-const models = @import("models.zig");
-const provider = @import("provider.zig");
-const trace = @import("base/trace.zig");
-const tripwire = @import("base/tripwire.zig");
-const formatPreview = @import("session_dirs.zig").formatPreview;
+const content = @import("../protocol/content.zig");
+const CountingAllocator = @import("../base/CountingAllocator.zig");
+const models = @import("../models.zig");
+const provider = @import("../provider.zig");
+const trace = @import("../base/trace.zig");
+const tripwire = @import("../base/tripwire.zig");
+const formatPreview = @import("dirs.zig").formatPreview;
 const Message = provider.Message;
 
 const Allocator = std.mem.Allocator;
@@ -2596,8 +2596,8 @@ fn plainParts(comptime text: []const u8) [1]content.Part {
     return .{.{ .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = text } }} } }};
 }
 
-const helpers = @import("testing.zig");
-const session_dirs = @import("session_dirs.zig");
+const helpers = @import("../testing.zig");
+const session_dirs = @import("dirs.zig");
 
 const test_entries = [_]models.Entry{
     .{

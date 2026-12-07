@@ -14,7 +14,7 @@ const bench_harness = @import("bench/harness.zig");
 const workloads = @import("bench/workloads.zig");
 const replay = @import("bench/replay.zig");
 const session = @import("bench/session.zig");
-const session_dirs = @import("src/session_dirs.zig");
+const session_dirs = @import("src/session/dirs.zig");
 
 const Entry = struct {
     name: []const u8,

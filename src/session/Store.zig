@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Journal = @import("Journal.zig");
-const lua = @import("lua.zig");
+const lua = @import("../lua.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -479,7 +479,7 @@ fn luaClear(state_or_null: ?lua.State) callconv(.c) c_int {
 }
 
 const testing = std.testing;
-const TempDir = @import("testing.zig").TempDir;
+const TempDir = @import("../testing.zig").TempDir;
 
 test "Store enforces byte quota, sorts keys, and persists atomically across reload" {
     var tmp: TempDir = try .init();

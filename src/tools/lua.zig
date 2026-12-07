@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const agents = @import("../agents.zig");
-const Journal = @import("../Journal.zig");
+const Journal = @import("../session/Journal.zig");
 const Latch = @import("../base/Latch.zig");
-const Store = @import("../Store.zig");
+const Store = @import("../session/Store.zig");
 const library = @import("../library.zig");
 const lua = @import("../lua.zig");
 const models = @import("../models.zig");

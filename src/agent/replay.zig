@@ -4,7 +4,7 @@ const std = @import("std");
 
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
-const Journal = @import("../Journal.zig");
+const Journal = @import("../session/Journal.zig");
 const provider = @import("../provider.zig");
 const content = @import("../protocol/content.zig");
 

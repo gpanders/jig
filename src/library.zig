@@ -2,7 +2,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const Journal = @import("Journal.zig");
+const Journal = @import("session/Journal.zig");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
 const LuaActor = @import("LuaActor.zig");

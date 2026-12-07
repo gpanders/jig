@@ -3,11 +3,11 @@
 
 const std = @import("std");
 
-const owned = @import("base/owned.zig");
-const protocol = @import("protocol/protocol.zig");
-const session_dirs = @import("session_dirs.zig");
-const shims = @import("shims.zig");
-const wire = @import("protocol/wire.zig");
+const owned = @import("../base/owned.zig");
+const protocol = @import("../protocol/protocol.zig");
+const session_dirs = @import("dirs.zig");
+const shims = @import("../shims.zig");
+const wire = @import("../protocol/wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
