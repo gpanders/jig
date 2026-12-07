@@ -189,9 +189,12 @@ pub fn build(b: *std.Build) void {
     driver_options.addOptionPathUntracked("jig_exe", jig);
     const driver_module = b.createModule(.{
         .root_source_file = b.path("test/driver/main.zig"),
-        .target = b.graph.host,
+        .target = target,
         .optimize = .Debug,
-        .imports = &.{.{ .name = "driver_options", .module = driver_options.createModule() }},
+        .imports = &.{
+            .{ .name = "driver_options", .module = driver_options.createModule() },
+            .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+        },
     });
     const run_driver = b.addRunArtifact(b.addExecutable(.{ .name = "driver", .root_module = driver_module }));
     run_driver.step.dependOn(b.getInstallStep());

@@ -14,6 +14,7 @@ zig build driver -- /tmp/check start
 zig build driver -- /tmp/check send '{"method":"submit","params":{"agent":"SESSION","text":"ping"}}'
 zig build driver -- /tmp/check settle
 zig build driver -- /tmp/check state
+zig build driver -- /tmp/check screen 100x30
 zig build driver -- /tmp/check stop
 rm -rf /tmp/check
 ```
@@ -25,6 +26,9 @@ rm -rf /tmp/check
   deadline, for example when a dialog waits for an answer.
 - `state` prints `{"agents":[{"agent":...,"messages":[...]}]}`. Each
   message is a protocol message from a replay of that agent.
+- `screen [COLSxROWS]` attaches the TUI to the core in a pseudo-terminal,
+  waits until the screen stops changing, and prints it as text. The
+  default size is 80x24.
 - Always run `stop`, also after a failure.
 
 The fake model answers the last paragraph of the last user message:
@@ -42,5 +46,5 @@ The fake model answers the last paragraph of the last user message:
 | `wait JOB` | waits for the job JOB |
 | anything else | the prompt itself |
 
-In your report, include the commands you ran and the `state` output, or
-the part of it that shows the change.
+In your report, include the commands you ran and the `state` or `screen`
+output, or the part of it that shows the change.

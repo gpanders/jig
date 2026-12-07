@@ -3,13 +3,18 @@ const driver_options = @import("driver_options");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
+const vaxis = @import("vaxis");
 const paths = Io.Dir.path;
 
-const usage = "usage: driver JIG DIR start | send JSON | settle [SECONDS] | state | stop";
+const usage = "usage: driver JIG DIR start | send JSON | settle [SECONDS] | state | screen [COLSxROWS] | stop";
 const wait_step: Io.Duration = .fromMilliseconds(20);
 const start_timeout: Io.Duration = .fromSeconds(10);
+const screen_quiet: Io.Duration = .fromMilliseconds(300);
+const default_size: vaxis.Winsize = .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_pixel = 0 };
 
-const Command = enum { start, send, settle, state, stop };
+pub const std_options: std.Options = .{ .log_level = .err };
+
+const Command = enum { start, send, settle, state, screen, stop };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -46,6 +51,11 @@ pub fn main(init: std.process.Init) !void {
             if (rest.len != 0) fatal(usage, .{});
             break :blk state(arena, io, dir) catch |err| fatal("state: {t}", .{err});
         },
+        .screen => blk: {
+            if (rest.len > 1) fatal(usage, .{});
+            const size = if (rest.len == 1) parseSize(rest[0]) orelse fatal(usage, .{}) else default_size;
+            break :blk screen(arena, io, dir, jig, size) catch |err| fatal("screen: {t}", .{err});
+        },
         .stop => blk: {
             if (rest.len != 0) fatal(usage, .{});
             stop(arena, io, dir) catch |err| fatal("stop: {t}", .{err});
@@ -69,18 +79,7 @@ fn start(arena: Allocator, io: Io, dir: []const u8, jig: []const u8) !void {
 
     const root = try cwd.realPathFileAlloc(io, dir, arena);
     const exe = try cwd.realPathFileAlloc(io, jig, arena);
-    var env: std.process.Environ.Map = .init(arena);
-    const home = try paths.join(arena, &.{ root, "home" });
-    const tmp = try paths.join(arena, &.{ root, "tmp" });
-    try env.put("HOME", home);
-    try env.put("XDG_CONFIG_HOME", try paths.join(arena, &.{ home, ".config" }));
-    try env.put("XDG_STATE_HOME", try paths.join(arena, &.{ home, ".local", "state" }));
-    try env.put("XDG_DATA_HOME", try paths.join(arena, &.{ home, ".local", "share" }));
-    try env.put("XDG_CACHE_HOME", try paths.join(arena, &.{ home, ".cache" }));
-    try env.put("XDG_RUNTIME_DIR", tmp);
-    try env.put("TMPDIR", tmp);
-    try env.put("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-    try env.put("EDITOR", "true");
+    const env = try environment(arena, root);
 
     const log = try cwd.createFile(io, try paths.join(arena, &.{ root, "log" }), .{});
     defer log.close(io);
@@ -103,6 +102,23 @@ fn start(arena: Allocator, io: Io, dir: []const u8, jig: []const u8) !void {
         if (began.untilNow(io, .awake).nanoseconds > start_timeout.nanoseconds) return error.Timeout;
         try io.sleep(wait_step, .awake);
     }
+}
+
+fn environment(arena: Allocator, root: []const u8) !std.process.Environ.Map {
+    var env: std.process.Environ.Map = .init(arena);
+    const home = try paths.join(arena, &.{ root, "home" });
+    const tmp = try paths.join(arena, &.{ root, "tmp" });
+    try env.put("HOME", home);
+    try env.put("XDG_CONFIG_HOME", try paths.join(arena, &.{ home, ".config" }));
+    try env.put("XDG_STATE_HOME", try paths.join(arena, &.{ home, ".local", "state" }));
+    try env.put("XDG_DATA_HOME", try paths.join(arena, &.{ home, ".local", "share" }));
+    try env.put("XDG_CACHE_HOME", try paths.join(arena, &.{ home, ".cache" }));
+    try env.put("XDG_RUNTIME_DIR", tmp);
+    try env.put("TMPDIR", tmp);
+    try env.put("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    try env.put("EDITOR", "true");
+    try env.put("TERM", "xterm-256color");
+    return env;
 }
 
 fn send(arena: Allocator, io: Io, dir: []const u8, request: []const u8) ![]const u8 {
@@ -161,6 +177,76 @@ fn state(arena: Allocator, io: Io, dir: []const u8) ![]const u8 {
     }
     try writer.writeAll("]}");
     return out.written();
+}
+
+fn screen(arena: Allocator, io: Io, dir: []const u8, jig: []const u8, size: vaxis.Winsize) ![]const u8 {
+    const cwd = Io.Dir.cwd();
+    const socket = try cwd.realPathFileAlloc(io, try socketPath(arena, io, dir), arena);
+    const root = try cwd.realPathFileAlloc(io, dir, arena);
+    const exe = try cwd.realPathFileAlloc(io, jig, arena);
+    const env = try environment(arena, root);
+    const address = try arena.print("unix://{s}", .{socket});
+    var write_buffer: [4096]u8 = undefined;
+    var terminal: vaxis.widgets.Terminal = try .init(io, std.heap.smp_allocator, &.{ exe, "attach", address }, &env, .{
+        .scrollback_size = 0,
+        .winsize = size,
+        .initial_working_directory = try paths.join(arena, &.{ root, "work" }),
+    }, &write_buffer);
+    defer terminal.deinit();
+    try terminal.spawn();
+
+    const began = Io.Clock.awake.now(io);
+    var changed: ?Io.Timestamp = null;
+    while (true) {
+        while (try terminal.tryEvent()) |event| switch (event) {
+            .exited => return error.Exited,
+            .redraw => {
+                try terminal.back_mutex.lock(io);
+                terminal.dirty = false;
+                terminal.back_mutex.unlock(io);
+                changed = Io.Clock.awake.now(io);
+            },
+            else => {},
+        };
+        if (changed) |at| {
+            if (at.untilNow(io, .awake).nanoseconds > screen_quiet.nanoseconds) break;
+        }
+        if (began.untilNow(io, .awake).nanoseconds > start_timeout.nanoseconds) return error.Timeout;
+        try io.sleep(wait_step, .awake);
+    }
+
+    try terminal.back_mutex.lock(io);
+    defer terminal.back_mutex.unlock(io);
+    const shown = terminal.back_screen;
+    var out: Io.Writer.Allocating = .init(arena);
+    var blank_rows: usize = 0;
+    for (0..shown.height) |row| {
+        var line: Io.Writer.Allocating = .init(arena);
+        var col: usize = 0;
+        while (col < shown.width) {
+            const cell = shown.buf[row * shown.width + col];
+            try line.writer.writeAll(if (cell.char.items.len == 0) " " else cell.char.items);
+            col += @max(cell.width, 1);
+        }
+        const text = std.mem.trimEnd(u8, line.written(), " ");
+        if (text.len == 0) {
+            blank_rows += 1;
+            continue;
+        }
+        try out.writer.splatByteAll('\n', blank_rows);
+        blank_rows = 0;
+        if (out.written().len > 0) try out.writer.writeByte('\n');
+        try out.writer.writeAll(text);
+    }
+    return out.written();
+}
+
+fn parseSize(text: []const u8) ?vaxis.Winsize {
+    const x = std.mem.findScalar(u8, text, 'x') orelse return null;
+    const cols = std.fmt.parseInt(u16, text[0..x], 10) catch return null;
+    const rows = std.fmt.parseInt(u16, text[x + 1 ..], 10) catch return null;
+    if (cols == 0 or rows == 0) return null;
+    return .{ .cols = cols, .rows = rows, .x_pixel = 0, .y_pixel = 0 };
 }
 
 fn stop(arena: Allocator, io: Io, dir: []const u8) !void {
@@ -295,6 +381,7 @@ fn fatal(comptime format: []const u8, args: anytype) noreturn {
 const testing = std.testing;
 
 test "a driven core answers requests, runs a prompt, shows its transcript and stops" {
+    testing.log_level = .err;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -329,6 +416,10 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     try testing.expectEqualStrings(session, agents[0].object.get("agent").?.object.get("id").?.string);
     try testing.expect(std.mem.find(u8, transcript, "\"text\":\"ping\"") != null);
     try testing.expect(std.mem.find(u8, transcript, "\"pong\"") != null);
+
+    const shown = try screen(arena, io, dir, driver_options.jig_exe, parseSize("60x20").?);
+    try testing.expect(std.mem.find(u8, shown, "ping") != null);
+    try testing.expect(std.mem.find(u8, shown, "pong") != null);
 
     try stop(arena, io, dir);
     stopped = true;
