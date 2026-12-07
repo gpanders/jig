@@ -5454,14 +5454,23 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
     try sub.waitFor(.tool_result, 1);
     try harness.log.waitForRunEnds(2);
 
+    var first: usize = 0;
+    for (sub.events.items, 0..) |event, index| if (event == .replay_start) {
+        first = index;
+    };
     var calls: usize = 0;
-    for (sub.events.items) |event| if (event == .tool_call) {
-        try testing.expectEqualStrings("note", event.tool_call.name);
-        try testing.expectEqual(null, event.tool_call.parent);
-        calls += 1;
+    var starts: usize = 0;
+    for (sub.events.items[first..]) |event| switch (event) {
+        .tool_call => |call| {
+            try testing.expectEqualStrings("note", call.name);
+            try testing.expectEqual(null, call.parent);
+            calls += 1;
+        },
+        .tool_start => starts += 1,
+        else => {},
     };
     try testing.expectEqual(1, calls);
-    try testing.expectEqual(1, sub.count(.tool_start));
+    try testing.expectEqual(1, starts);
     for (harness.log.events.items) |event| switch (event) {
         .tool_call => |call| try testing.expectEqualStrings("agent/spawn", call.name),
         .tool_output => return error.TestUnexpectedResult,
