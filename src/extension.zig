@@ -2612,7 +2612,7 @@ const ResultShow = struct {
         const who = "renderresult";
         self.shown = .{
             .summary = returnedContent(state, self.arena, -2, who, .muted) orelse &.{},
-            .body = returnedBody(state, self.arena, -1, who, if (self.text.len > 0) self.text else null),
+            .body = returnedBody(state, self.arena, -1, who),
         };
     }
 };
@@ -2624,7 +2624,6 @@ fn returnedBody(
     arena: Allocator,
     index: c_int,
     comptime who: []const u8, // ziglint-ignore: Z023
-    plain_fallback: ?[]const u8,
 ) tools.content.Body {
     const abs = c.lua_absindex(state, index);
     switch (c.lua_type(state, abs)) {
@@ -2645,38 +2644,13 @@ fn returnedBody(
                     error.OutOfMemory => outOfMemory(state),
                     else => lua.raise(state, who ++ " returned an invalid body part list", .{}),
                 };
-                return ensurePlainFallback(arena, parsed) catch outOfMemory(state);
+                return parsed;
             }
             const spans = readTextSegment(state, arena, abs, who);
-            return tools.content.segmentsBody(arena, spans, plain_fallback) catch outOfMemory(state);
+            return tools.content.segmentsBody(arena, spans) catch outOfMemory(state);
         },
         else => lua.raise(state, who ++ " must return text, body parts, or nil", .{}),
     }
-}
-
-fn ensurePlainFallback(arena: Allocator, body: tools.content.Body) Allocator.Error!tools.content.Body {
-    const out = try arena.alloc(tools.content.Part, body.len);
-    for (body, out) |part, *dst| {
-        dst.* = part;
-        if (part.bundle.plain() != null) continue;
-        for (part.bundle.entries) |entry| {
-            if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
-            switch (entry.value) {
-                .text => |text| {
-                    const entries = try arena.alloc(tools.content.Bundle.Entry, part.bundle.entries.len + 1);
-                    @memcpy(entries[0..part.bundle.entries.len], part.bundle.entries);
-                    entries[part.bundle.entries.len] = .{
-                        .mime = tools.content.mime_plain,
-                        .value = .{ .text = text },
-                    };
-                    dst.bundle = .{ .entries = entries };
-                    break;
-                },
-                else => {},
-            }
-        }
-    }
-    return out;
 }
 
 fn isPartList(state: State, abs: c_int) bool {
@@ -4026,7 +4000,7 @@ const CallShow = struct {
         const summary = returnedContent(state, self.arena, -2, who, .normal) orelse return;
         self.shown = .{
             .summary = summary,
-            .body = returnedBody(state, self.arena, -1, who, null),
+            .body = returnedBody(state, self.arena, -1, who),
         };
     }
 };
@@ -6789,8 +6763,8 @@ test "jig.tool extends inherits renderers and plain replacement does not" {
     try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
     try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
     // The view shows the lines of the file, from the data of the read.
-    try testing.expectEqualStrings("hello", replaced.body[0].bundle.code().?.lines[0].text);
-    try testing.expectEqual(@as(?u32, 1), replaced.body[0].bundle.code().?.lines[0].number);
+    try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, replaced.body[0].bundle.code().?.text, "\n"));
+    try testing.expectEqual(@as(?u32, 1), replaced.body[0].bundle.code().?.start);
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
@@ -6843,8 +6817,8 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
     try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
-    try testing.expectEqualStrings("hello", result.body[0].bundle.code().?.lines[0].text);
-    try testing.expectEqual(@as(?u32, 1), result.body[0].bundle.code().?.lines[0].number);
+    try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, result.body[0].bundle.code().?.text, "\n"));
+    try testing.expectEqual(@as(?u32, 1), result.body[0].bundle.code().?.start);
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
     try testing.expectEqualStrings("look a.txt", try tools.content.plain(arena, call.summary));
@@ -7264,7 +7238,6 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
     try testing.expectEqual(@as(usize, 1), js.body.len);
     try testing.expectEqualStrings("text/javascript", js.body[0].bundle.entries[0].mime);
     try testing.expectEqualStrings("let x = 1", js.body[0].bundle.entries[0].value.text);
-    try testing.expectEqualStrings("let x = 1", js.body[0].bundle.plain().?);
     try testing.expectEqual(null, try made.renderCall(arena, .{}, "quiet", "{}"));
 
     const result = t.call("fetch", "{}");
@@ -9170,7 +9143,7 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
     const described_code = described.body[0].bundle.code().?;
     try testing.expectEqualStrings("bash", described_code.language);
-    try testing.expectEqualStrings("ls", described_code.lines[0].text);
+    try testing.expectEqualStrings("ls", described_code.text);
     try testing.expectEqualStrings(
         "ls",
         try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary),

@@ -534,27 +534,27 @@ const Clients = struct {
         const accept = self.acceptOf(peer.serial);
         switch (out) {
             .tool_call => |*call| {
-                const filtered = tools.content.filterBody(gpa, call.body, accept) catch return out;
+                const filtered = tools.content.negotiateBody(gpa, call.body, accept) catch return out;
                 tools.content.deinitBody(gpa, call.body);
                 call.body = filtered;
             },
             .tool_result => |*result| {
-                const filtered = tools.content.filterBody(gpa, result.body, accept) catch return out;
+                const filtered = tools.content.negotiateBody(gpa, result.body, accept) catch return out;
                 tools.content.deinitBody(gpa, result.body);
                 result.body = filtered;
             },
             .job_start => |*job| {
-                const filtered = tools.content.filterBody(gpa, job.result, accept) catch return out;
+                const filtered = tools.content.negotiateBody(gpa, job.result, accept) catch return out;
                 tools.content.deinitBody(gpa, job.result);
                 job.result = filtered;
             },
             .job_end => |*ended| {
-                const filtered = tools.content.filterBody(gpa, ended.result, accept) catch return out;
+                const filtered = tools.content.negotiateBody(gpa, ended.result, accept) catch return out;
                 tools.content.deinitBody(gpa, ended.result);
                 ended.result = filtered;
             },
             .event => |*event| {
-                const filtered = tools.content.filterBody(gpa, event.body, accept) catch return out;
+                const filtered = tools.content.negotiateBody(gpa, event.body, accept) catch return out;
                 tools.content.deinitBody(gpa, event.body);
                 event.body = filtered;
             },
@@ -599,7 +599,7 @@ const Clients = struct {
             .job_end => |*v| &v.result,
             else => return copy,
         };
-        const filtered = try tools.content.filterBody(gpa, body_ptr.*, accept);
+        const filtered = try tools.content.negotiateBody(gpa, body_ptr.*, accept);
         tools.content.deinitBody(gpa, body_ptr.*);
         body_ptr.* = filtered;
         return copy;
@@ -1912,7 +1912,7 @@ fn describeJobs(self: *Loop, accept: []const []const u8) Allocator.Error![]const
     for (raw) |entry| {
         var job = try self.core.protocolJob(gpa, entry);
         errdefer job.deinit(gpa);
-        const filtered = try tools.content.filterBody(gpa, job.result, accept);
+        const filtered = try tools.content.negotiateBody(gpa, job.result, accept);
         tools.content.deinitBody(gpa, job.result);
         job.result = filtered;
         list[made] = job;

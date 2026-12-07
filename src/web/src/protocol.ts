@@ -107,11 +107,9 @@ export type LiveState = "working" | "idle" | "blocked" | "error";
 
 export interface LiveStatus { state: LiveState; activity: string | null }
 
-export interface Code { language: string; lines: Array<CodeLine> }
+export interface Code { language?: string; start?: number | null; diff?: CodeDiff | null; text?: string }
 
-export interface CodeLine { number?: number | null; text?: string; change?: CodeLineChange | null }
-
-export type CodeLineChange = "added" | "removed";
+export interface CodeDiff { old_start: number; new_start: number }
 
 export interface Notifications {
   replay_start: ReplayStart;

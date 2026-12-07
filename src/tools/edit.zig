@@ -438,13 +438,7 @@ fn diffText(arena: std.mem.Allocator, result: tools.Result) ![]const u8 {
         if (idx > 0) try out.appendSlice(arena, "\n\n");
         if (part.title) |title| try out.appendSlice(arena, title);
         const code = part.bundle.code() orelse continue;
-        for (code.lines) |line| {
-            const sign: u8 = if (line.change) |ch| switch (ch) {
-                .added => '+',
-                .removed => '-',
-            } else ' ';
-            try out.print(arena, "\n{c}{s}", .{ sign, line.text });
-        }
+        try out.print(arena, "\n{s}", .{code.text});
     }
     return out.items;
 }
@@ -475,11 +469,7 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
     );
     const code = result.body[0].bundle.code().?;
     try testing.expectEqualStrings("txt", code.language);
-    try testing.expectEqual(@as(?u32, 10), code.lines[3].number);
-    try testing.expectEqual(tools.content.Code.Line.Change.removed, code.lines[3].change.?);
-    try testing.expectEqual(@as(?u32, 10), code.lines[4].number);
-    try testing.expectEqual(tools.content.Code.Line.Change.added, code.lines[4].change.?);
-    try testing.expectEqualStrings(result.text, result.body[0].bundle.plain().?);
+    try testing.expectEqualDeep(tools.content.Code.Diff{ .old_start = 7, .new_start = 7 }, code.diff.?);
 }
 
 test "nearby edits share a hunk while distant edits get separate hunks" {
@@ -673,8 +663,8 @@ pub fn renderCall(
     return tools.content.text(arena, ctx.path(args.path.value));
 }
 
-/// Renders added/removed counts for the summary and unified diff hunks as
-/// `text/x-diff` for the body.
+/// Renders added/removed counts for the summary and each unified diff hunk
+/// as code for the body.
 pub fn renderResult(
     arena: std.mem.Allocator,
     text: []const u8,
@@ -682,36 +672,22 @@ pub fn renderResult(
 ) std.mem.Allocator.Error!tools.RenderedResult {
     const language = try tools.content.languageHint(arena, data.path);
     var parts: std.ArrayList(tools.content.Part) = .empty;
-    for (data.hunks, 0..) |hunk, index| {
+    for (data.hunks) |hunk| {
         const header = try arena.print(
             "@@ -{d},{d} +{d},{d} @@",
             .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines },
         );
-        var code_lines: std.ArrayList(tools.content.Code.Line) = .empty;
-        var old_number = hunk.old_start;
-        var new_number = hunk.new_start;
+        var hunk_text: std.ArrayList(u8) = .empty;
         for (hunk.lines) |raw_line| {
             if (raw_line.len == 0) continue;
-            const kind = raw_line[0];
-            const line_text = std.mem.trimEnd(u8, raw_line[1..], "\r");
-            const change: ?tools.content.Code.Line.Change, const number: usize = switch (kind) {
-                '-' => .{ .removed, old_number },
-                '+' => .{ .added, new_number },
-                else => .{ null, new_number },
-            };
-            old_number += @intFromBool(kind != '+');
-            new_number += @intFromBool(kind != '-');
-            try code_lines.append(arena, .{
-                .number = @intCast(number),
-                .text = line_text,
-                .change = change,
-            });
+            if (hunk_text.items.len > 0) try hunk_text.append(arena, '\n');
+            try hunk_text.appendSlice(arena, std.mem.trimEnd(u8, raw_line, "\r"));
         }
-        var part = try tools.content.codePart(
-            arena,
-            .{ .language = language, .lines = code_lines.items },
-            if (index == 0) text else "",
-        );
+        var part = try tools.content.codePart(arena, .{
+            .language = language,
+            .diff = .{ .old_start = @intCast(hunk.old_start), .new_start = @intCast(hunk.new_start) },
+            .text = hunk_text.items,
+        });
         part.title = header;
         try parts.append(arena, part);
     }

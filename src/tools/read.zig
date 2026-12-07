@@ -390,8 +390,8 @@ test "read cuts a line longer than the output cap at a character boundary" {
     try testing.expect(std.unicode.utf8ValidateSlice(result.text[0 .. result.text.len - note.len]));
     // The open view puts the note in a separate muted part after the code part.
     try testing.expectEqual(@as(usize, 2), result.body.len);
-    try testing.expectStringEndsWith(result.body[0].bundle.code().?.lines[0].text, "\u{e9}");
-    try testing.expectEqualStrings(std.mem.trim(u8, note, "\n"), result.body[1].bundle.plain().?);
+    try testing.expectStringEndsWith(std.mem.trimEnd(u8, result.body[0].bundle.code().?.text, "\n"), "\u{e9}");
+    try testing.expectEqualStrings(std.mem.trim(u8, note, "\n"), result.body[1].bundle.segments().?.text);
 }
 
 test "read cuts a last line without a line to continue from" {
@@ -550,11 +550,8 @@ test "read shows line numbers aligned and muted once expanded" {
     try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11]\n", result.text);
     try testing.expectEqual(@as(usize, 2), result.body.len);
     const code = result.body[0].bundle.code().?;
-    try testing.expectEqual(@as(usize, 2), code.lines.len);
-    try testing.expectEqual(@as(?u32, 9), code.lines[0].number);
-    try testing.expectEqualStrings("i", code.lines[0].text);
-    try testing.expectEqual(@as(?u32, 10), code.lines[1].number);
-    try testing.expectEqualStrings("j", code.lines[1].text);
+    try testing.expectEqual(@as(?u32, 9), code.start);
+    try testing.expectEqualStrings("i\nj\n", code.text);
     const note_seg = result.body[1].bundle.segments().?;
     try testing.expectEqualStrings("[continue with offset=11]", note_seg.text);
     try testing.expectEqual(tools.content.Role.muted, note_seg.runs[0].style.role);
@@ -604,10 +601,9 @@ pub fn renderResult(
     var parts: std.ArrayList(tools.content.Part) = .empty;
     if (lines_read.len > 0) {
         const language = if (data.path) |p| try tools.content.languageHint(arena, p) else "";
-        const code_lines = try tools.content.codeLines(arena, lines_read, @intCast(first));
         try parts.append(
             arena,
-            try tools.content.codePart(arena, .{ .language = language, .lines = code_lines }, lines_read),
+            try tools.content.codePart(arena, .{ .language = language, .start = @intCast(first), .text = lines_read }),
         );
     }
     // Every line of the file starts with its number, so a line that starts with `[` is the note.
@@ -616,7 +612,7 @@ pub fn renderResult(
     if (std.mem.startsWith(u8, text[note_start..], "[")) {
         const note = std.mem.trimEnd(u8, text[note_start..], "\n");
         const muted = try tools.content.role(arena, note, .muted);
-        if (try tools.content.segmentsPart(arena, muted, note)) |part| try parts.append(arena, part);
+        if (try tools.content.segmentsPart(arena, muted)) |part| try parts.append(arena, part);
     }
     return .{
         .summary = try tools.content.role(
@@ -636,8 +632,8 @@ test "read emits language hints for extensioned files and extensionless basename
     const lua_res = dir.call("read", .{ .path = lua_path });
     const lua_code = lua_res.body[0].bundle.code() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("lua", lua_code.language);
-    try testing.expectEqual(@as(?u32, 1), lua_code.lines[0].number);
-    try testing.expectEqualStrings("local x = 1", lua_code.lines[0].text);
+    try testing.expectEqual(@as(?u32, 1), lua_code.start);
+    try testing.expectEqualStrings("local x = 1\nreturn x\n", lua_code.text);
 
     const make_path = try dir.write("Makefile", "all:\n\techo hi\n");
     const make_res = dir.call("read", .{ .path = make_path });

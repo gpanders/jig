@@ -114,7 +114,7 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 
 `renderresult(ctx, result)` receives `{ text, details }` and returns `summary, body` for the result. A plain string `summary` uses the `muted` role.
 
-Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)). `body` may also be a list of MIME-bundled parts `{ { title = ..., bundle = { ["text/javascript"] = ... } } }`. Standard code MIME types (such as `text/javascript`, `application/json`, `text/x-python`, `text/x-lua`, `text/x-shellscript`, and `text/x-zig`) are highlighted by UIs that accept them, and Jig adds a `text/plain` fallback when omitted.
+Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)). `body` may also be a list of MIME-bundled parts `{ { title = ..., bundle = { ["text/javascript"] = ... } } }`. Standard code MIME types (such as `text/javascript`, `application/json`, `text/x-python`, `text/x-lua`, `text/x-shellscript`, and `text/x-zig`) are highlighted by UIs that accept them. A UI that does not accept the type gets the text as `text/plain`.
 
 ```lua
 rendercall = function(_, args)

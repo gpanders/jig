@@ -2270,7 +2270,7 @@ test "job output and wait forward the underlying tool's rich MIME body" {
 
     const DiffTool = struct {
         fn exec(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
-            const part = tools.content.diffPart(a, "-old\n+new\n", "-old\n+new\n") catch
+            const part = tools.content.diffPart(a, "-old\n+new\n") catch
                 return tools.plainResult(a, "-old\n+new\n", false);
             return .{
                 .text = "-old\n+new\n",

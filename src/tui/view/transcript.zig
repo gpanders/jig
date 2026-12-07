@@ -2298,11 +2298,7 @@ test "a call highlights its body the first time it shows open" {
     defer owned.deinit();
     owned.languages = &languages;
     const source = "local x = 1";
-    const body = [_]ui_content.Part{try ui_content.codePart(
-        arena,
-        .{ .language = "lua", .lines = try ui_content.codeLines(arena, source, null) },
-        source,
-    )};
+    const body = [_]ui_content.Part{try ui_content.codePart(arena, .{ .language = "lua", .text = source })};
     owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
         .id = "call",
         .name = "lua",

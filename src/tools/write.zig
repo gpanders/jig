@@ -138,11 +138,8 @@ test "write displays written content when open or error on failure" {
     const call = (try dir.registry.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
     const code = call.body[0].bundle.code().?;
-    try testing.expectEqual(@as(usize, 2), code.lines.len);
-    try testing.expectEqual(@as(?u32, 1), code.lines[0].number);
-    try testing.expectEqualStrings("hi", code.lines[0].text);
-    try testing.expectEqual(@as(?u32, 2), code.lines[1].number);
-    try testing.expectEqualStrings("there", code.lines[1].text);
+    try testing.expectEqual(@as(?u32, 1), code.start);
+    try testing.expectEqualStrings("hi\nthere\n", code.text);
 
     const wrote = dir.call("write", .{ .path = path, .content = "hi\nthere\n" });
     try testing.expectEqual(@as(usize, 0), wrote.body.len);
@@ -156,7 +153,7 @@ test "write displays written content when open or error on failure" {
     const more_seg = capped[capped.len - 1].bundle.segments().?;
     try testing.expectEqualStrings("5 more lines", more_seg.text);
     try testing.expectEqual(tools.content.Role.muted, more_seg.runs[0].style.role);
-    try testing.expectEqual(tools.max_output_lines, capped[0].bundle.code().?.lines.len);
+    try testing.expectEqual(tools.max_output_lines, std.mem.countScalar(u8, capped[0].bundle.code().?.text, '\n'));
 
     // A single line longer than max_output_bytes still shows a UTF-8 prefix rather than zero lines.
     const wide = try arena.alloc(u8, tools.max_output_bytes + 100);
@@ -164,8 +161,8 @@ test "write displays written content when open or error on failure" {
     const wide_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "wide.txt", .content = wide }, .{});
     const wide_view = (try dir.registry.renderCall(arena, .{}, "write", wide_args)).?.body;
     try testing.expectEqual(@as(usize, 2), wide_view.len);
-    try testing.expectEqual(tools.max_output_bytes, wide_view[0].bundle.code().?.lines[0].text.len);
-    try testing.expectEqualStrings("1 more line", wide_view[1].bundle.plain().?);
+    try testing.expectEqual(tools.max_output_bytes, wide_view[0].bundle.code().?.text.len);
+    try testing.expectEqualStrings("1 more line", wide_view[1].bundle.segments().?.text);
 }
 
 /// Renders the target path in the summary and line-numbered content when open
@@ -189,10 +186,9 @@ pub fn renderCall(
     var parts: std.ArrayList(tools.content.Part) = .empty;
     if (end > 0) {
         const language = try tools.content.languageHint(arena, args.path.value);
-        const code_lines = try tools.content.codeLines(arena, text[0..end], 1);
         try parts.append(
             arena,
-            try tools.content.codePart(arena, .{ .language = language, .lines = code_lines }, text[0..end]),
+            try tools.content.codePart(arena, .{ .language = language, .start = 1, .text = text[0..end] }),
         );
     }
     const rest = text[end..];
@@ -200,7 +196,7 @@ pub fn renderCall(
         const more = std.mem.countScalar(u8, rest, '\n') + @intFromBool(rest[rest.len - 1] != '\n');
         const note = try arena.print("{d} more line{s}", .{ more, if (more == 1) "" else "s" });
         const muted = try tools.content.role(arena, note, .muted);
-        if (try tools.content.segmentsPart(arena, muted, note)) |part| try parts.append(arena, part);
+        if (try tools.content.segmentsPart(arena, muted)) |part| try parts.append(arena, part);
     }
     return .{ .summary = try tools.content.text(arena, ctx.path(args.path.value)), .body = parts.items };
 }
@@ -228,9 +224,6 @@ test "write renderCall emits a numbered code part with the file's language hint"
     try testing.expectEqual(@as(usize, 1), shown.body.len);
     const code = shown.body[0].bundle.code() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("zig", code.language);
-    try testing.expectEqual(@as(usize, 2), code.lines.len);
-    try testing.expectEqual(@as(?u32, 1), code.lines[0].number);
-    try testing.expectEqualStrings("const a = 1;", code.lines[0].text);
-    try testing.expectEqual(@as(?u32, 2), code.lines[1].number);
-    try testing.expectEqualStrings("const b = 2;", code.lines[1].text);
+    try testing.expectEqual(@as(?u32, 1), code.start);
+    try testing.expectEqualStrings("const a = 1;\nconst b = 2;\n", code.text);
 }

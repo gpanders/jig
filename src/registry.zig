@@ -610,14 +610,8 @@ pub const Registry = struct {
     }
 
     fn textBundle(arena: Allocator, mime: []const u8, text: []const u8) Allocator.Error!tools.content.Bundle {
-        if (std.mem.eql(u8, mime, tools.content.mime_plain)) {
-            return .{ .entries = try arena.dupe(tools.content.Bundle.Entry, &.{
-                .{ .mime = tools.content.mime_plain, .value = .{ .text = text } },
-            }) };
-        }
         return .{ .entries = try arena.dupe(tools.content.Bundle.Entry, &.{
             .{ .mime = mime, .value = .{ .text = text } },
-            .{ .mime = tools.content.mime_plain, .value = .{ .text = text } },
         }) };
     }
 
@@ -767,10 +761,10 @@ test "renderCall renders contentMediaType string arguments as MIME parts and res
     try testing.expectEqual(@as(usize, 2), shown.body.len);
     try testing.expectEqualStrings("code", shown.body[0].title.?);
     try testing.expectEqualStrings("text/javascript", shown.body[0].bundle.entries[0].mime);
+    try testing.expectEqual(1, shown.body[0].bundle.entries.len);
     try testing.expectEqualStrings("const x = 1;", shown.body[0].bundle.entries[0].value.text);
-    try testing.expectEqualStrings("const x = 1;", shown.body[0].bundle.plain().?);
     try testing.expectEqualStrings("application/json", shown.body[1].bundle.entries[0].mime);
-    try testing.expectEqualStrings("{\"timeout\":5}", shown.body[1].bundle.plain().?);
+    try testing.expectEqualStrings("{\"timeout\":5}", shown.body[1].bundle.entries[0].value.text);
     try testing.expectEqualStrings("{\"timeout\":5}", shown.summary[0].text);
 
     const code_only = (try registry.renderCall(
@@ -810,7 +804,7 @@ test "renderCall renders contentMediaType string arguments as MIME parts and res
     )).?;
     try testing.expectEqual(@as(usize, 1), mcp_shown.body.len);
     try testing.expectEqualStrings("text/x-python", mcp_shown.body[0].bundle.entries[0].mime);
-    try testing.expectEqualStrings("print(1)", mcp_shown.body[0].bundle.plain().?);
+    try testing.expectEqualStrings("print(1)", mcp_shown.body[0].bundle.entries[0].value.text);
 }
 
 fn countingRead(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {

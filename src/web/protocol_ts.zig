@@ -27,7 +27,7 @@ const custom = .{
 
 /// Types whose custom JSON encoding only leaves out fields that hold their
 /// default value. Their fields with defaults are optional anyway.
-const omit_defaults = .{ content.Style, content.Block.Run, content.Code.Line, content.Part };
+const omit_defaults = .{ content.Style, content.Block.Run, content.Code, content.Part };
 
 /// Every container type that the core sends to a UI.
 const incoming = reachable(.{ protocol.Message, protocol.Response.Result }) ++ proxied;

@@ -160,9 +160,8 @@ pub fn resultData(_: Allocator, _: Output) Allocator.Error!Data {
 
 pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
     const first = firstLine(args.script.value);
-    const lines = try content.codeLines(arena, args.script.value, null);
     const body = try arena.alloc(content.Part, 1);
-    body[0] = try content.codePart(arena, .{ .language = "lua", .lines = lines }, args.script.value);
+    body[0] = try content.codePart(arena, .{ .language = "lua", .text = args.script.value });
     return .{
         .summary = try content.text(arena, first),
         .body = body,
@@ -3832,13 +3831,11 @@ test "lua renderCall emits a lua code part with the script lines" {
     const rendered = try renderCall(arena, .{ .cwd = "/tmp" }, .{ .script = .{ .value = script } });
     try testing.expectEqual(@as(usize, 1), rendered.body.len);
     const bundle = rendered.body[0].bundle;
-    try testing.expectEqualStrings(script, bundle.plain().?);
+    try testing.expectEqual(1, bundle.entries.len);
     const code = bundle.code() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("lua", code.language);
-    try testing.expectEqual(@as(usize, 2), code.lines.len);
-    try testing.expectEqual(null, code.lines[0].number);
-    try testing.expectEqualStrings("local x = \"hi\"", code.lines[0].text);
-    try testing.expectEqualStrings("return x", code.lines[1].text);
+    try testing.expectEqual(null, code.start);
+    try testing.expectEqualStrings(script, code.text);
 }
 
 test "lua tool exposes jig.json encode, decode, array, and null within the VM memory limit" {

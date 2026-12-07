@@ -106,8 +106,7 @@ fn renderBundle(
             if (std.mem.eql(u8, entry.mime, content.mime_plain)) continue;
             if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
             if (syntax.resolve(entry.mime)) |lang| {
-                const lines = try content.codeLines(arena, entry.value.text, null);
-                return renderCode(arena, languages, out, .{ .language = lang, .lines = lines });
+                return renderCode(arena, languages, out, .{ .language = lang, .text = entry.value.text });
             }
         }
     }
@@ -115,12 +114,9 @@ fn renderBundle(
         if (plain_text.len > 0) try out.append(arena, .{ .text = plain_text }, null);
         return;
     }
-    for (bundle.entries) |entry| {
-        if (entry.value != .text) continue;
-        if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
-        if (entry.value.text.len > 0) try out.append(arena, .{ .text = entry.value.text }, null);
-        return;
-    }
+    if (bundle.entries.len == 0) return;
+    const text = try content.toPlain(arena, bundle.entries[0]);
+    if (text.len > 0) try out.append(arena, .{ .text = text }, null);
 }
 
 fn appendBlock(arena: Allocator, out: *Out, block: Block) Allocator.Error!void {
@@ -135,11 +131,12 @@ fn renderCode(
     out: *Out,
     code: content.Code,
 ) Allocator.Error!void {
-    if (code.lines.len == 0) return;
+    const lines = try codeLines(arena, code);
+    if (lines.len == 0) return;
     var max_number: u32 = 0;
     var has_numbers = false;
     var has_changes = false;
-    for (code.lines) |line| {
+    for (lines) |line| {
         if (line.number) |n| {
             has_numbers = true;
             max_number = @max(max_number, n);
@@ -147,14 +144,14 @@ fn renderCode(
         if (line.change != null) has_changes = true;
     }
     const width = if (has_numbers) std.fmt.count("{d}", .{max_number}) else 0;
-    if (has_changes) return renderCodeDiff(arena, languages, out, code, has_numbers, width);
+    if (has_changes) return renderCodeDiff(arena, languages, out, code.language, lines, has_numbers, width);
 
     const bash_prompt = !has_numbers and std.mem.eql(u8, code.language, "bash");
-    const ranges = try highlightLines(arena, languages, code.language, code.lines, null);
+    const ranges = try highlightLines(arena, languages, code.language, lines, null);
     var range_idx: usize = 0;
     var line_start: usize = 0;
 
-    for (code.lines, 0..) |line, idx| {
+    for (lines, 0..) |line, idx| {
         if (idx > 0) {
             try out.append(arena, .{ .text = "\n" }, null);
             line_start += 1;
@@ -177,12 +174,52 @@ fn renderCode(
     }
 }
 
+/// One line of a `content.Code`, with its number and its change in a diff.
+const Line = struct {
+    number: ?u32 = null,
+    text: []const u8,
+    change: ?Change = null,
+
+    const Change = enum { added, removed };
+};
+
+/// Splits `code.text` into lines. A final newline ends the last line.
+fn codeLines(arena: Allocator, code: content.Code) Allocator.Error![]const Line {
+    if (code.text.len == 0) return &.{};
+    const trimmed = std.mem.cutSuffix(u8, code.text, "\n") orelse code.text;
+    var lines: std.ArrayList(Line) = .empty;
+    var it = std.mem.splitScalar(u8, trimmed, '\n');
+    if (code.diff) |diff| {
+        var old_number = diff.old_start;
+        var new_number = diff.new_start;
+        while (it.next()) |raw| {
+            const kind: u8 = if (raw.len > 0) raw[0] else ' ';
+            const change: ?Line.Change, const number: u32 = switch (kind) {
+                '-' => .{ .removed, old_number },
+                '+' => .{ .added, new_number },
+                else => .{ null, new_number },
+            };
+            old_number +|= @intFromBool(kind != '+');
+            new_number +|= @intFromBool(kind != '-');
+            const text = if (raw.len > 0) raw[1..] else raw;
+            try lines.append(arena, .{ .number = number, .text = text, .change = change });
+        }
+        return lines.items;
+    }
+    var number = code.start;
+    while (it.next()) |text| {
+        try lines.append(arena, .{ .number = number, .text = text });
+        if (number) |n| number = n +| 1;
+    }
+    return lines.items;
+}
+
 fn highlightLines(
     arena: Allocator,
     languages: ?*syntax.Languages,
     language: []const u8,
-    lines: []const content.Code.Line,
-    skip: ?content.Code.Line.Change,
+    lines: []const Line,
+    skip: ?Line.Change,
 ) Allocator.Error![]const syntax.Range {
     const langs = languages orelse return &.{};
     if (language.len == 0) return &.{};
@@ -220,11 +257,11 @@ fn renderCodeDiff(
     arena: Allocator,
     languages: ?*syntax.Languages,
     out: *Out,
-    code: content.Code,
+    language: []const u8,
+    lines: []const Line,
     has_numbers: bool,
     width: usize,
 ) Allocator.Error!void {
-    const lines = code.lines;
     const raw = try arena.alloc([]const u8, lines.len);
     for (lines, raw) |line, *dst| {
         const sign: u8 = if (line.change) |ch| switch (ch) {
@@ -234,8 +271,8 @@ fn renderCodeDiff(
         dst.* = try arena.print("{c}{s}", .{ sign, line.text });
     }
     const partners = try partnersOf(arena, raw);
-    const old_ranges = try highlightLines(arena, languages, code.language, lines, .added);
-    const new_ranges = try highlightLines(arena, languages, code.language, lines, .removed);
+    const old_ranges = try highlightLines(arena, languages, language, lines, .added);
+    const new_ranges = try highlightLines(arena, languages, language, lines, .removed);
     const highlighted = old_ranges.len > 0 or new_ranges.len > 0;
 
     var old_pos: usize = 0;
@@ -582,12 +619,8 @@ test "body.render formats code lines with right-aligned muted prefixes and trail
     const arena = arena_state.allocator();
 
     const parts = [_]content.Part{
-        try content.codePart(arena, .{ .lines = try content.codeLines(arena, "i\nj\nk\n", 9) }, "i\nj\nk\n"),
-        (try content.segmentsPart(
-            arena,
-            try content.role(arena, "[continue with offset=12]", .muted),
-            "[continue with offset=12]",
-        )).?,
+        try content.codePart(arena, .{ .start = 9, .text = "i\nj\nk\n" }),
+        (try content.segmentsPart(arena, try content.role(arena, "[continue with offset=12]", .muted))).?,
     };
     const rendered = try render(testing.allocator, null, &parts);
     defer rendered.deinit(testing.allocator);
@@ -622,11 +655,7 @@ test "body.render highlights lua code parts and keeps line-number prefixes uncol
 
     const source = "local x = \"hi\" -- note\nreturn x";
     const parts = [_]content.Part{
-        try content.codePart(
-            arena,
-            .{ .language = "lua", .lines = try content.codeLines(arena, source, 1) },
-            source,
-        ),
+        try content.codePart(arena, .{ .language = "lua", .start = 1, .text = source }),
     };
     const rendered = try render(testing.allocator, &languages, &parts);
     defer rendered.deinit(testing.allocator);
@@ -658,15 +687,12 @@ test "body.render highlights lua diff lines and multi-line strings across contex
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const lines = [_]content.Code.Line{
-        .{ .number = 1, .text = "local s = [[hello" },
-        .{ .number = 2, .text = "old line]]", .change = .removed },
-        .{ .number = 2, .text = "new line]]", .change = .added },
-        .{ .number = 3, .text = "local x = 1", .change = .removed },
-        .{ .number = 3, .text = "local y = 2", .change = .added },
-    };
     const parts = [_]content.Part{
-        try content.codePart(arena, .{ .language = "lua", .lines = &lines }, "edited"),
+        try content.codePart(arena, .{
+            .language = "lua",
+            .diff = .{ .old_start = 1, .new_start = 1 },
+            .text = " local s = [[hello\n-old line]]\n+new line]]\n-local x = 1\n+local y = 2",
+        }),
     };
     const rendered = try render(testing.allocator, &languages, &parts);
     defer rendered.deinit(testing.allocator);
@@ -704,11 +730,7 @@ test "body.render prefixes unnumbered bash code part with $ and highlights bash 
     const arena = arena_state.allocator();
 
     const parts = [_]content.Part{
-        try content.codePart(
-            arena,
-            .{ .language = "bash", .lines = try content.codeLines(arena, "if true; then echo \"hi\"; fi", null) },
-            "if true; then echo \"hi\"; fi",
-        ),
+        try content.codePart(arena, .{ .language = "bash", .text = "if true; then echo \"hi\"; fi" }),
     };
     const rendered = try render(testing.allocator, &languages, &parts);
     defer rendered.deinit(testing.allocator);
@@ -736,11 +758,7 @@ test "body.render highlights markdown read preserving text and coloring headings
     const arena = arena_state.allocator();
 
     const parts = [_]content.Part{
-        try content.codePart(
-            arena,
-            .{ .language = "md", .lines = try content.codeLines(arena, "# Hello\n\nUse `zig`.", 1) },
-            "# Hello\n\nUse `zig`.",
-        ),
+        try content.codePart(arena, .{ .language = "md", .start = 1, .text = "# Hello\n\nUse `zig`." }),
     };
     const rendered = try render(testing.allocator, &languages, &parts);
     defer rendered.deinit(testing.allocator);
@@ -767,7 +785,7 @@ test "body.render formats text/x-diff with aligned numbers, signs, and intra-lin
         \\-hello world
         \\+hello there
     ;
-    const parts = [_]content.Part{try content.diffPart(arena, diff, "edited")};
+    const parts = [_]content.Part{try content.diffPart(arena, diff)};
     const rendered = try render(testing.allocator, null, &parts);
     defer rendered.deinit(testing.allocator);
     const block = rendered.block;
@@ -790,7 +808,7 @@ test "body.render keeps UTF-8 boundaries valid in intra-line diff emphasis" {
 
     const bolds = struct {
         fn of(a: Allocator, diff: []const u8) ![]const []const u8 {
-            const parts = [_]content.Part{try content.diffPart(a, diff, "edited")};
+            const parts = [_]content.Part{try content.diffPart(a, diff)};
             const rendered = try render(testing.allocator, null, &parts);
             defer rendered.deinit(testing.allocator);
             const block = rendered.block;

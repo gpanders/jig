@@ -13742,7 +13742,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         }
 
         fn exec(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-            const part = tools.content.diffPart(arena, "-old\n+new\n", "diff text") catch
+            const part = tools.content.diffPart(arena, "-old\n+new\n") catch
                 return tools.plainResult(arena, "diff text", false);
             return .{
                 .text = "diff text",
@@ -17870,13 +17870,13 @@ test "attach accept lists filter tool bodies per connection on live messages and
         }
     }.find;
 
-    // Live UI A: gets code for text read, image + placeholder for shot, image + plain for png read.
+    // Live UI A: gets code for text read, the image alone for shot, image + caption for png read.
     const a_txt = checkEvents(log_a.events.items, "c-txt").?;
     try testing.expect(a_txt.body[0].bundle.code() != null);
-    try testing.expectEqualStrings("hello", a_txt.body[0].bundle.code().?.lines[0].text);
+    try testing.expectStringStartsWith(a_txt.body[0].bundle.code().?.text, "hello\n");
     const a_shot = checkEvents(log_a.events.items, "c-shot").?;
     try testing.expectEqual(@as(usize, 1), a_shot.body.len);
-    try testing.expectEqualStrings("[image: png]", a_shot.body[0].bundle.plain().?);
+    try testing.expectEqual(1, a_shot.body[0].bundle.entries.len);
     try testing.expectEqualStrings("AAAA", a_shot.body[0].bundle.get("image/png").?.text);
     const a_png = checkEvents(log_a.events.items, "c-png").?;
     try testing.expect(a_png.body[0].bundle.plain() != null);

@@ -1572,8 +1572,7 @@ test "bash call renders command as bash code part and keeps cwd note muted outsi
         try testing.expectEqual(@as(usize, 2), call.body.len);
         const code = call.body[0].bundle.code().?;
         try testing.expectEqualStrings("bash", code.language);
-        try testing.expectEqual(@as(usize, 1), code.lines.len);
-        try testing.expectEqualStrings("ls", code.lines[0].text);
+        try testing.expectEqualStrings("ls", code.text);
         const note = call.body[1].bundle.segments().?;
         try testing.expectEqualStrings("in sub", note.text);
         try testing.expectEqual(content.Role.muted, note.runs[0].style.role);

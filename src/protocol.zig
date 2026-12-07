@@ -699,8 +699,9 @@ pub const Request = struct {
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
         /// default keys, bound as `name:action`. `accept` lists MIME types
         /// the UI understands in tool bodies, in preference order. Each part
-        /// keeps the first matching entry, or `text/plain` if none matches
-        /// (images also keep `text/plain` alt text).
+        /// keeps the first matching entry. A part with no matching entry
+        /// gets `text/plain`, made from its other entries when it has none.
+        /// An image keeps its `text/plain` caption.
         /// The request owns its strings and slices.
         attach: struct {
             version: u32 = version,

@@ -195,33 +195,38 @@ pub const mime_code = "application/vnd.jig.code+json";
 pub const mime_diff = "text/x-diff";
 pub const mime_markdown = "text/markdown";
 
-/// Structured code lines for `application/vnd.jig.code+json`.
+/// Code for `application/vnd.jig.code+json`.
 pub const Code = struct {
     language: []const u8 = "",
-    lines: []const Line = &.{},
+    /// The number of the first line. Null shows no line numbers.
+    start: ?u32 = null,
+    /// Set when `text` is a diff. Each line then starts with ' ', '-' or '+'.
+    diff: ?Diff = null,
+    text: []const u8 = "",
 
-    pub const Line = struct {
-        number: ?u32 = null,
-        text: []const u8 = "",
-        change: ?Change = null,
-
-        pub const Change = enum { added, removed };
-
-        pub fn jsonStringify(self: Line, json: *std.json.Stringify) std.Io.Writer.Error!void {
-            try json.beginObject();
-            if (self.number) |number| {
-                try json.objectField("number");
-                try json.write(number);
-            }
-            try json.objectField("text");
-            try json.write(self.text);
-            if (self.change) |change| {
-                try json.objectField("change");
-                try json.write(change);
-            }
-            try json.endObject();
-        }
+    pub const Diff = struct {
+        old_start: u32,
+        new_start: u32,
     };
+
+    pub fn jsonStringify(self: Code, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        if (self.language.len > 0) {
+            try json.objectField("language");
+            try json.write(self.language);
+        }
+        if (self.start) |start| {
+            try json.objectField("start");
+            try json.write(start);
+        }
+        if (self.diff) |diff| {
+            try json.objectField("diff");
+            try json.write(diff);
+        }
+        try json.objectField("text");
+        try json.write(self.text);
+        try json.endObject();
+    }
 
     pub fn dupe(self: Code, gpa: std.mem.Allocator) std.mem.Allocator.Error!Code {
         return deep.dupe(gpa, self);
@@ -477,49 +482,65 @@ fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?*const 
     return null;
 }
 
-/// Copies `body` into `gpa`, selecting the single highest-priority MIME entry
-/// per part according to `accept` (or `text/plain` if nothing in `accept`
-/// matches). Image parts keep `text/plain` alongside the image as alt text.
-/// Parts with no matching entry are omitted.
-pub fn filterBody(
+/// The plain text form of `entry`.
+pub fn toPlain(arena: std.mem.Allocator, entry: Bundle.Entry) std.mem.Allocator.Error![]const u8 {
+    if (std.mem.startsWith(u8, entry.mime, "image/")) return imagePlaceholder(arena, entry.mime);
+    return switch (entry.value) {
+        .text => |value| value,
+        .segments => |block| block.text,
+        .code => |code| code.text,
+        .json => |raw| raw,
+    };
+}
+
+/// Copies `body` into `gpa` with one entry for each part: the first entry
+/// whose MIME type `accept` lists, in the order of `accept`. A part with no
+/// such entry gets `text/plain`, made from its first entry when it has none.
+/// An image keeps its `text/plain` caption.
+pub fn negotiateBody(
     gpa: std.mem.Allocator,
     body: Body,
     accept: []const []const u8,
 ) std.mem.Allocator.Error!Body {
-    var parts: std.ArrayList(Part) = .empty;
-    errdefer {
-        for (parts.items) |part| part.deinit(gpa);
-        parts.deinit(gpa);
-    }
-    for (body) |*part| {
-        const chosen = bestEntry(part.bundle.entries, accept);
-        const plain_val: ?Bundle.Value = if (chosen == null or std.mem.startsWith(u8, chosen.?.mime, "image/"))
-            part.bundle.get(mime_plain)
-        else
-            null;
-        const count: usize = @as(usize, @intFromBool(chosen != null)) + @as(usize, @intFromBool(plain_val != null));
-        if (count == 0) continue;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-        const owned_entries = try gpa.alloc(Bundle.Entry, count);
-        var built: usize = 0;
-        errdefer {
-            for (owned_entries[0..built]) |entry| entry.deinit(gpa);
-            gpa.free(owned_entries);
-        }
-        if (chosen) |c| {
-            owned_entries[built] = try c.dupe(gpa);
-            built += 1;
-        }
-        if (plain_val) |v| {
-            const plain_entry: Bundle.Entry = .{ .mime = mime_plain, .value = v };
-            owned_entries[built] = try plain_entry.dupe(gpa);
-            built += 1;
-        }
-        const title = if (part.title) |t| try gpa.dupe(u8, t) else null;
-        errdefer if (title) |t| gpa.free(t);
-        try parts.append(gpa, .{ .title = title, .bundle = .{ .entries = owned_entries } });
+    const parts = try gpa.alloc(Part, body.len);
+    var built: usize = 0;
+    errdefer {
+        for (parts[0..built]) |part| part.deinit(gpa);
+        gpa.free(parts);
     }
-    return parts.toOwnedSlice(gpa);
+    for (body) |part| {
+        if (part.bundle.entries.len == 0) continue;
+        const chosen = bestEntry(part.bundle.entries, accept);
+        const plain_entry: ?Bundle.Entry = if (chosen) |entry| plain: {
+            if (!std.mem.startsWith(u8, entry.mime, "image/")) break :plain null;
+            const caption = part.bundle.get(mime_plain) orelse break :plain null;
+            break :plain .{ .mime = mime_plain, .value = caption };
+        } else plain: {
+            const first = for (part.bundle.entries) |entry| {
+                if (std.mem.eql(u8, entry.mime, mime_plain)) break entry;
+            } else part.bundle.entries[0];
+            break :plain .{ .mime = mime_plain, .value = .{ .text = try toPlain(arena, first) } };
+        };
+        var entries: [2]Bundle.Entry = undefined;
+        var count: usize = 0;
+        if (chosen) |entry| {
+            entries[count] = entry.*;
+            count += 1;
+        }
+        if (plain_entry) |entry| {
+            entries[count] = entry;
+            count += 1;
+        }
+        const negotiated: Part = .{ .title = part.title, .bundle = .{ .entries = entries[0..count] } };
+        parts[built] = try negotiated.dupe(gpa);
+        built += 1;
+    }
+    if (built < parts.len) return gpa.realloc(parts, built);
+    return parts;
 }
 
 /// Normalizes UTF-8 and line endings (CR / CRLF -> LF) into `gpa`.
@@ -560,69 +581,25 @@ pub fn plainPart(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.
     };
 }
 
-/// Builds a `Part` carrying `application/vnd.jig.segments+json` (when styled)
-/// and `text/plain`. If all spans have the default style, keeps `text/plain` only.
-pub fn segmentsPart(
-    arena: std.mem.Allocator,
-    items: Content,
-    plain_override: ?[]const u8,
-) std.mem.Allocator.Error!?Part {
+/// Builds a `Part` carrying `application/vnd.jig.segments+json`, or
+/// `text/plain` when no span has a style. Null when `items` is empty.
+pub fn segmentsPart(arena: std.mem.Allocator, items: Content) std.mem.Allocator.Error!?Part {
     const block: Block = try .init(arena, items);
-    const fallback = if (plain_override) |p| try normalizeText(arena, p) else block.text;
-    if (block.runs.len == 0 and fallback.len == 0) return null;
-    var styled = false;
-    for (block.runs) |run| {
-        if (!std.meta.eql(run.style, .{})) {
-            styled = true;
-            break;
-        }
-    }
-    if (!styled and std.mem.eql(u8, fallback, block.text)) {
-        return .{
-            .bundle = .{
-                .entries = try arena.dupe(Bundle.Entry, &.{
-                    .{ .mime = mime_plain, .value = .{ .text = fallback } },
-                }),
-            },
-        };
-    }
-    return .{
-        .bundle = .{
-            .entries = try arena.dupe(Bundle.Entry, &.{
-                .{ .mime = mime_plain, .value = .{ .text = fallback } },
-                .{ .mime = mime_segments, .value = .{ .segments = block } },
-            }),
-        },
-    };
+    if (block.runs.len == 0) return null;
+    const styled = for (block.runs) |run| {
+        if (!std.meta.eql(run.style, .{})) break true;
+    } else false;
+    const entry: Bundle.Entry = if (styled)
+        .{ .mime = mime_segments, .value = .{ .segments = block } }
+    else
+        .{ .mime = mime_plain, .value = .{ .text = block.text } };
+    return .{ .bundle = .{ .entries = try arena.dupe(Bundle.Entry, &.{entry}) } };
 }
 
 /// Builds a single-part body from `Content`, or empty body if empty.
-pub fn segmentsBody(
-    arena: std.mem.Allocator,
-    items: Content,
-    plain_override: ?[]const u8,
-) std.mem.Allocator.Error!Body {
-    const part = (try segmentsPart(arena, items, plain_override)) orelse return &.{};
+pub fn segmentsBody(arena: std.mem.Allocator, items: Content) std.mem.Allocator.Error!Body {
+    const part = (try segmentsPart(arena, items)) orelse return &.{};
     return arena.dupe(Part, &.{part});
-}
-
-/// Splits `source` into `Code.Line` entries, numbered from `first_line` when non-null.
-pub fn codeLines(
-    arena: std.mem.Allocator,
-    source: []const u8,
-    first_line: ?u32,
-) std.mem.Allocator.Error![]const Code.Line {
-    if (source.len == 0) return &.{};
-    const clean = try normalizeText(arena, source);
-    const trimmed = std.mem.cutSuffix(u8, clean, "\n") orelse clean;
-    var list: std.ArrayList(Code.Line) = .empty;
-    var it = std.mem.splitScalar(u8, trimmed, '\n');
-    var line_no: ?u32 = first_line;
-    while (it.next()) |line| {
-        try list.append(arena, .{ .number = line_no, .text = line });
-        if (line_no) |n| line_no = n +| 1;
-    }
-    return list.items;
 }
 
 /// Derives a language hint from `path`: lower-case extension without the dot
@@ -640,47 +617,17 @@ pub fn languageHint(arena: std.mem.Allocator, path: []const u8) std.mem.Allocato
     return arena.dupe(u8, base);
 }
 
-/// Builds a `Part` carrying `application/vnd.jig.code+json` and, when
-/// `plain_text` is non-empty, `text/plain`.
-pub fn codePart(
-    arena: std.mem.Allocator,
-    code_value: Code,
-    plain_text: []const u8,
-) std.mem.Allocator.Error!Part {
-    if (plain_text.len == 0) {
-        return .{
-            .bundle = .{
-                .entries = try arena.dupe(Bundle.Entry, &.{
-                    .{ .mime = mime_code, .value = .{ .code = code_value } },
-                }),
-            },
-        };
-    }
-    const clean = try normalizeText(arena, plain_text);
-    return .{
-        .bundle = .{
-            .entries = try arena.dupe(Bundle.Entry, &.{
-                .{ .mime = mime_plain, .value = .{ .text = clean } },
-                .{ .mime = mime_code, .value = .{ .code = code_value } },
-            }),
-        },
-    };
+/// Builds a `Part` carrying `application/vnd.jig.code+json`.
+pub fn codePart(arena: std.mem.Allocator, code_value: Code) std.mem.Allocator.Error!Part {
+    var code = code_value;
+    code.text = try normalizeText(arena, code_value.text);
+    return single(arena, .{ .mime = mime_code, .value = .{ .code = code } });
 }
 
-/// Builds a `Part` carrying `text/markdown` and `text/plain`.
-pub fn markdownPart(
-    arena: std.mem.Allocator,
-    markdown_text: []const u8,
-) std.mem.Allocator.Error!Part {
+/// Builds a `Part` carrying `text/markdown`.
+pub fn markdownPart(arena: std.mem.Allocator, markdown_text: []const u8) std.mem.Allocator.Error!Part {
     const clean = try normalizeText(arena, markdown_text);
-    return .{
-        .bundle = .{
-            .entries = try arena.dupe(Bundle.Entry, &.{
-                .{ .mime = mime_plain, .value = .{ .text = clean } },
-                .{ .mime = mime_markdown, .value = .{ .text = clean } },
-            }),
-        },
-    };
+    return single(arena, .{ .mime = mime_markdown, .value = .{ .text = clean } });
 }
 
 /// Builds a single-part `text/markdown` body, or empty body when `markdown_text` is empty.
@@ -692,20 +639,14 @@ pub fn markdownBody(
     return try arena.dupe(Part, &.{try markdownPart(arena, markdown_text)});
 }
 
-/// Builds a `Part` carrying `text/x-diff` and `text/plain`.
-pub fn diffPart(
-    arena: std.mem.Allocator,
-    diff_text: []const u8,
-    plain_text: []const u8,
-) std.mem.Allocator.Error!Part {
-    return .{
-        .bundle = .{
-            .entries = try arena.dupe(Bundle.Entry, &.{
-                .{ .mime = mime_plain, .value = .{ .text = try normalizeText(arena, plain_text) } },
-                .{ .mime = mime_diff, .value = .{ .text = try normalizeText(arena, diff_text) } },
-            }),
-        },
-    };
+/// Builds a `Part` carrying `text/x-diff`.
+pub fn diffPart(arena: std.mem.Allocator, diff_text: []const u8) std.mem.Allocator.Error!Part {
+    const clean = try normalizeText(arena, diff_text);
+    return single(arena, .{ .mime = mime_diff, .value = .{ .text = clean } });
+}
+
+fn single(arena: std.mem.Allocator, entry: Bundle.Entry) std.mem.Allocator.Error!Part {
+    return .{ .bundle = .{ .entries = try arena.dupe(Bundle.Entry, &.{entry}) } };
 }
 
 /// An image payload for a model.
@@ -732,23 +673,23 @@ pub fn imageType(bytes: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Builds an image `Part` carrying `<media_type>` (base64 data) and a `text/plain`
-/// fallback (the given `caption`, or a short `[image: <subtype>]` placeholder).
+/// Builds an image `Part` carrying `<media_type>` (base64 data) and, when
+/// `caption` says more than the media type, `text/plain` with the caption.
 pub fn imagePart(
     arena: std.mem.Allocator,
     media_type: []const u8,
     base64_data: []const u8,
     caption: ?[]const u8,
 ) std.mem.Allocator.Error!Part {
-    const fallback = if (caption) |text_caption|
-        if (text_caption.len > 0) try normalizeText(arena, text_caption) else try imagePlaceholder(arena, media_type)
-    else
-        try imagePlaceholder(arena, media_type);
+    const image: Bundle.Entry = .{ .mime = media_type, .value = .{ .text = base64_data } };
+    const text_caption = caption orelse return single(arena, image);
+    if (text_caption.len == 0) return single(arena, image);
+    if (std.mem.eql(u8, text_caption, try imagePlaceholder(arena, media_type))) return single(arena, image);
     return .{
         .bundle = .{
             .entries = try arena.dupe(Bundle.Entry, &.{
-                .{ .mime = mime_plain, .value = .{ .text = fallback } },
-                .{ .mime = media_type, .value = .{ .text = base64_data } },
+                image,
+                .{ .mime = mime_plain, .value = .{ .text = try normalizeText(arena, text_caption) } },
             }),
         },
     };
@@ -809,101 +750,97 @@ test "a run in JSON leaves out the fields of its style that have their default" 
     try testing.expectEqualDeep(block, read);
 }
 
-test "Part and Bundle round-trip text, segments, code, diff, image, and custom JSON" {
+test "each part builder stores only its canonical MIME type" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const seg: Block = try .init(arena, &.{
-        .{ .text = "ok", .style = .{ .bold = true } },
-    });
+    const code = try codePart(arena, .{ .language = "zig", .start = 1, .text = "const x = 1;\r\n" });
+    try testing.expectEqual(1, code.bundle.entries.len);
+    try testing.expectEqualStrings("const x = 1;\n", code.bundle.code().?.text);
+
+    const styled = (try segmentsPart(arena, &.{.{ .text = "ok", .style = .{ .bold = true } }})).?;
+    try testing.expectEqual(1, styled.bundle.entries.len);
+    try testing.expect(styled.bundle.segments().?.runs[0].style.bold);
+
+    const markdown = try markdownPart(arena, "# title");
+    try testing.expectEqual(1, markdown.bundle.entries.len);
+    try testing.expectEqualStrings("# title", markdown.bundle.markdown().?);
+
+    const diff = try diffPart(arena, "-a\n+b\n");
+    try testing.expectEqual(1, diff.bundle.entries.len);
+    try testing.expectEqualStrings("-a\n+b\n", diff.bundle.diff().?);
+
+    const image = try imagePart(arena, "image/png", "AAAA", null);
+    try testing.expectEqual(1, image.bundle.entries.len);
+    const placeholder = try imagePart(arena, "image/png", "AAAA", "[image: png]");
+    try testing.expectEqual(1, placeholder.bundle.entries.len);
+    const captioned = try imagePart(arena, "image/png", "AAAA", "shot.png");
+    try testing.expectEqual(2, captioned.bundle.entries.len);
+    try testing.expectEqualStrings("shot.png", captioned.bundle.plain().?);
+}
+
+test "a segments part without styles is plain text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const part = (try segmentsPart(arena, &.{ .{ .text = "out\n" }, .{ .text = "more" } })).?;
+    try testing.expectEqual(1, part.bundle.entries.len);
+    try testing.expectEqualStrings("out\nmore", part.bundle.plain().?);
+    try testing.expectEqual(null, try segmentsPart(arena, &.{}));
+}
+
+test "negotiateBody keeps an accepted MIME type and turns the rest into plain text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
     const parts = [_]Part{
         .{
             .title = "file.zig",
-            .bundle = .{ .entries = &.{
-                .{ .mime = mime_plain, .value = .{ .text = "const x = 1;\n" } },
-                .{
-                    .mime = mime_code,
-                    .value = .{ .code = .{
-                        .language = "zig",
-                        .lines = &.{
-                            .{ .number = 1, .text = "const x = 1;" },
-                            .{ .text = "added", .change = .added },
-                        },
-                    } },
-                },
-            } },
+            .bundle = (try codePart(arena, .{ .language = "zig", .start = 4, .text = "a\nb\n" })).bundle,
         },
-        .{
-            .bundle = .{ .entries = &.{
-                .{ .mime = mime_plain, .value = .{ .text = "ok" } },
-                .{ .mime = mime_segments, .value = .{ .segments = seg } },
-                .{ .mime = "application/x-custom+json", .value = .{ .json = "{\"k\":1}" } },
-            } },
-        },
+        (try segmentsPart(arena, &.{.{ .text = "ok", .style = .{ .bold = true } }})).?,
+        try markdownPart(arena, "# md"),
+        try diffPart(arena, "-a\n+b"),
         try imagePart(arena, "image/png", "AAAA", null),
-        .{
-            .bundle = .{ .entries = &.{
-                .{ .mime = "application/x-only+json", .value = .{ .json = "{\"x\":1}" } },
-            } },
-        },
+        try imagePart(arena, "image/png", "BBBB", "shot.png"),
+        .{ .bundle = .{ .entries = &.{.{ .mime = "application/x-only+json", .value = .{ .json = "{\"x\":1}" } }} } },
+        .{ .bundle = .{ .entries = &.{.{
+            .mime = mime_code,
+            .value = .{ .code = .{ .diff = .{ .old_start = 1, .new_start = 1 }, .text = " a\n-b\n+c" } },
+        }} } },
     };
 
-    var out: std.Io.Writer.Allocating = .init(arena);
-    var json: std.json.Stringify = .{ .writer = &out.writer };
-    try json.write(&parts);
-    const parsed = try std.json.parseFromSliceLeaky([]const Part, arena, out.written(), .{});
-    try testing.expectEqual(parts.len, parsed.len);
-    try testing.expectEqualStrings("file.zig", parsed[0].title.?);
-    try testing.expectEqualStrings("zig", parsed[0].bundle.code().?.language);
-    try testing.expectEqual(@as(?u32, 1), parsed[0].bundle.code().?.lines[0].number);
-    try testing.expectEqual(@as(?u32, null), parsed[0].bundle.code().?.lines[1].number);
-    try testing.expectEqual(Code.Line.Change.added, parsed[0].bundle.code().?.lines[1].change.?);
-    try testing.expectEqual(null, parsed[1].title);
-    try testing.expect(parsed[1].bundle.segments().?.runs[0].style.bold);
-    try testing.expectEqualStrings("{\"k\":1}", parsed[1].bundle.get("application/x-custom+json").?.json);
-    try testing.expectEqualStrings("[image: png]", parsed[2].bundle.plain().?);
-    try testing.expectEqualStrings("AAAA", parsed[2].bundle.get("image/png").?.text);
-
-    // Filter with empty accept list keeps text/plain only (image keeps placeholder, custom-only part drops).
-    const plain_only = try filterBody(testing.allocator, &parts, &.{});
+    const plain_only = try negotiateBody(testing.allocator, &parts, &.{});
     defer deinitBody(testing.allocator, plain_only);
-    try testing.expectEqual(@as(usize, 3), plain_only.len);
-    try testing.expectEqual(@as(usize, 1), plain_only[0].bundle.entries.len);
-    try testing.expectEqualStrings(mime_plain, plain_only[0].bundle.entries[0].mime);
-    try testing.expectEqualStrings("[image: png]", plain_only[2].bundle.plain().?);
-    try testing.expectEqual(null, plain_only[2].bundle.get("image/png"));
+    const expected = [_][]const u8{
+        "a\nb\n", "ok", "# md", "-a\n+b", "[image: png]", "shot.png", "{\"x\":1}", " a\n-b\n+c",
+    };
+    try testing.expectEqual(expected.len, plain_only.len);
+    for (expected, plain_only) |value, part| {
+        try testing.expectEqual(1, part.bundle.entries.len);
+        try testing.expectEqualStrings(value, part.bundle.plain().?);
+    }
+    try testing.expectEqualStrings("file.zig", plain_only[0].title.?);
 
-    const filtered = try filterBody(testing.allocator, &parts, &.{ mime_code, "image/*" });
-    defer deinitBody(testing.allocator, filtered);
-    try testing.expectEqual(@as(usize, 3), filtered.len);
-    try testing.expectEqual(@as(usize, 1), filtered[0].bundle.entries.len);
-    try testing.expect(filtered[0].bundle.code() != null);
-    try testing.expectEqual(null, filtered[0].bundle.plain());
-    try testing.expectEqual(@as(usize, 1), filtered[1].bundle.entries.len);
-    try testing.expectEqualStrings("ok", filtered[1].bundle.plain().?);
-    try testing.expect(filtered[1].bundle.segments() == null);
-    try testing.expect(filtered[1].bundle.get("application/x-custom+json") == null);
-    try testing.expectEqual(@as(usize, 2), filtered[2].bundle.entries.len);
-    try testing.expectEqualStrings("AAAA", filtered[2].bundle.get("image/png").?.text);
-    try testing.expectEqualStrings("[image: png]", filtered[2].bundle.plain().?);
+    const rich = try negotiateBody(testing.allocator, &parts, &.{ mime_code, mime_segments, "text/*", "image/*" });
+    defer deinitBody(testing.allocator, rich);
+    try testing.expectEqual(@as(?u32, 4), rich[0].bundle.code().?.start);
+    try testing.expect(rich[1].bundle.segments().?.runs[0].style.bold);
+    try testing.expectEqualStrings("# md", rich[2].bundle.markdown().?);
+    try testing.expectEqualStrings("-a\n+b", rich[3].bundle.diff().?);
+    try testing.expectEqual(1, rich[4].bundle.entries.len);
+    try testing.expectEqualStrings("AAAA", rich[4].bundle.get("image/png").?.text);
+    try testing.expectEqual(2, rich[5].bundle.entries.len);
+    try testing.expectEqualStrings("shot.png", rich[5].bundle.plain().?);
+    try testing.expectEqualStrings("{\"x\":1}", rich[6].bundle.plain().?);
 
-    const multi_text = [_]Part{.{
-        .bundle = .{ .entries = &.{
-            .{ .mime = mime_plain, .value = .{ .text = "plain" } },
-            .{ .mime = mime_markdown, .value = .{ .text = "# md" } },
-            .{ .mime = mime_diff, .value = .{ .text = "+diff" } },
-        } },
-    }};
-    const prefer_diff = try filterBody(testing.allocator, &multi_text, &.{ mime_diff, "text/*" });
-    defer deinitBody(testing.allocator, prefer_diff);
-    try testing.expectEqual(@as(usize, 1), prefer_diff[0].bundle.entries.len);
-    try testing.expectEqualStrings("+diff", prefer_diff[0].bundle.diff().?);
-
-    const wildcard_text = try filterBody(testing.allocator, &multi_text, &.{"text/*"});
-    defer deinitBody(testing.allocator, wildcard_text);
-    try testing.expectEqual(@as(usize, 1), wildcard_text[0].bundle.entries.len);
-    try testing.expectEqualStrings("# md", wildcard_text[0].bundle.markdown().?);
+    const diff_only = try negotiateBody(testing.allocator, parts[2..4], &.{mime_diff});
+    defer deinitBody(testing.allocator, diff_only);
+    try testing.expectEqualStrings("# md", diff_only[0].bundle.plain().?);
+    try testing.expectEqualStrings("-a\n+b", diff_only[1].bundle.diff().?);
 }
 
 test "languageHint extracts lower-case extensions and extensionless basenames" {
@@ -920,44 +857,26 @@ test "languageHint extracts lower-case extensions and extensionless basenames" {
     try testing.expectEqualStrings("", try languageHint(arena, "/"));
 }
 
-test "Code round-trips lines with number, change, and no number through JSON" {
+test "Code round-trips plain, numbered and diff code through JSON without default fields" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const original = [_]Part{
+    const cases = [_]struct { Code, []const u8 }{
+        .{ .{ .text = "echo hi" }, "{\"text\":\"echo hi\"}" },
         .{
-            .title = "@@ -1,2 +1,2 @@",
-            .bundle = .{
-                .entries = &.{
-                    .{
-                        .mime = mime_code,
-                        .value = .{
-                            .code = .{
-                                .language = "lua",
-                                .lines = &.{
-                                    .{ .number = 1, .text = "local a = 1", .change = .removed },
-                                    .{ .number = 1, .text = "local a = 2", .change = .added },
-                                    .{ .text = "return a" },
-                                },
-                            },
-                        },
-                    },
-                },
-            },
+            .{ .language = "zig", .start = 3, .text = "a\nb" },
+            "{\"language\":\"zig\",\"start\":3,\"text\":\"a\\nb\"}",
+        },
+        .{
+            .{ .language = "lua", .diff = .{ .old_start = 1, .new_start = 2 }, .text = "-a\n+b\n c" },
+            "{\"language\":\"lua\",\"diff\":{\"old_start\":1,\"new_start\":2},\"text\":\"-a\\n+b\\n c\"}",
         },
     };
-    const encoded = try std.json.Stringify.valueAlloc(arena, original, .{});
-    const decoded = try std.json.parseFromSliceLeaky(Body, arena, encoded, .{});
-    try testing.expectEqual(@as(usize, 1), decoded.len);
-    try testing.expectEqualStrings("@@ -1,2 +1,2 @@", decoded[0].title.?);
-    const code = decoded[0].bundle.code().?;
-    try testing.expectEqualStrings("lua", code.language);
-    try testing.expectEqual(@as(usize, 3), code.lines.len);
-    try testing.expectEqual(@as(?u32, 1), code.lines[0].number);
-    try testing.expectEqual(Code.Line.Change.removed, code.lines[0].change.?);
-    try testing.expectEqual(@as(?u32, 1), code.lines[1].number);
-    try testing.expectEqual(Code.Line.Change.added, code.lines[1].change.?);
-    try testing.expectEqual(@as(?u32, null), code.lines[2].number);
-    try testing.expectEqual(@as(?Code.Line.Change, null), code.lines[2].change);
+    for (cases) |case| {
+        const encoded = try std.json.Stringify.valueAlloc(arena, case[0], .{});
+        try testing.expectEqualStrings(case[1], encoded);
+        const decoded = try std.json.parseFromSliceLeaky(Code, arena, encoded, .{});
+        try testing.expectEqualDeep(case[0], decoded);
+    }
 }

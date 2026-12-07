@@ -1323,7 +1323,7 @@ test "bash reports a zero exit code and shows the output without its status line
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
-    try testing.expectEqualStrings("hi\n", result.body[0].bundle.segments().?.text);
+    try testing.expectEqualStrings("hi\n", result.body[0].bundle.plain().?);
     try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"hi\\n\",\"code\":0,\"elapsed\":"));
 }
 
@@ -1421,8 +1421,8 @@ test "a bash result shows its output from the data of the call, not from its tex
         "text\n[exit code 0, elapsed 1.00s]",
         .{ .output = "out\n", .code = 0, .elapsed = 1 },
     );
-    try testing.expectEqualStrings("out\n", shown.body[0].bundle.segments().?.text);
-    try testing.expectEqualStrings("text\n[exit code 0, elapsed 1.00s]", shown.body[0].bundle.plain().?);
+    try testing.expectEqual(1, shown.body[0].bundle.entries.len);
+    try testing.expectEqualStrings("out\n", shown.body[0].bundle.plain().?);
 }
 
 test "bash keeps a tail of one long line without newlines and says how much it dropped" {
@@ -1642,14 +1642,10 @@ pub fn renderCall(
         try notes.appendSlice(arena, "in the background");
     }
     var parts: std.ArrayList(tools.content.Part) = .empty;
-    const code_lines = try tools.content.codeLines(arena, command, null);
-    try parts.append(
-        arena,
-        try tools.content.codePart(arena, .{ .language = "bash", .lines = code_lines }, command),
-    );
+    try parts.append(arena, try tools.content.codePart(arena, .{ .language = "bash", .text = command }));
     if (notes.items.len > 0) {
         const muted = try tools.content.role(arena, notes.items, .muted);
-        if (try tools.content.segmentsPart(arena, muted, notes.items)) |part| try parts.append(arena, part);
+        if (try tools.content.segmentsPart(arena, muted)) |part| try parts.append(arena, part);
     }
     return .{
         .summary = spans.items,
@@ -1661,12 +1657,12 @@ pub fn renderCall(
 /// and expanded body (output, omission note and sandbox denials).
 pub fn renderResult(
     arena: std.mem.Allocator,
-    text: []const u8,
+    _: []const u8,
     data: Data,
 ) std.mem.Allocator.Error!tools.RenderedResult {
     const body = if (data.body) |rich| rich else blk: {
         const spans = try outputOf(arena, data);
-        break :blk try tools.content.segmentsBody(arena, spans, if (text.len > 0) text else null);
+        break :blk try tools.content.segmentsBody(arena, spans);
     };
     if (data.job) |id| {
         const active = data.running orelse
@@ -2432,10 +2428,8 @@ test "bash renderCall emits a bash code part and keeps cwd and background notes 
     try testing.expectEqual(@as(usize, 2), shown.body.len);
     const code = shown.body[0].bundle.code() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("bash", code.language);
-    try testing.expectEqual(@as(usize, 1), code.lines.len);
-    try testing.expectEqual(@as(?u32, null), code.lines[0].number);
-    try testing.expectEqualStrings("if true; then echo hi; fi", code.lines[0].text);
-    try testing.expectEqualStrings("if true; then echo hi; fi", shown.body[0].bundle.plain().?);
+    try testing.expectEqual(null, code.start);
+    try testing.expectEqualStrings("if true; then echo hi; fi", code.text);
 
     const notes = shown.body[1].bundle.segments() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("in sub  in the background", notes.text);

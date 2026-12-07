@@ -86,9 +86,32 @@ function escapeHtml(text: string) {
   return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
 }
 
+type CodeLine = { number: number | null; text: string; change: "added" | "removed" | null };
+
+/** Splits the code's text into lines. A final newline ends the last line. */
+function codeLines(code: Code): CodeLine[] {
+  if (!code.text) return [];
+  const raw = code.text.replace(/\n$/, "").split("\n");
+  if (code.diff) {
+    let oldNumber = code.diff.old_start;
+    let newNumber = code.diff.new_start;
+    return raw.map((line) => {
+      const kind = line[0] ?? " ";
+      const change = kind === "-" ? "removed" : kind === "+" ? "added" : null;
+      const number = change === "removed" ? oldNumber : newNumber;
+      if (kind !== "+") oldNumber += 1;
+      if (kind !== "-") newNumber += 1;
+      return { number, text: line.slice(1), change };
+    });
+  }
+  const start = code.start;
+  return raw.map((line, index) => ({ number: start == null ? null : start + index, text: line, change: null }));
+}
+
 function codeHtml(code: Code): string | null {
-  const lines = code.lines ?? [];
+  const lines = codeLines(code);
   if (lines.length === 0) return null;
+  const language = code.language ?? "";
   let maxNum = 0;
   let hasNumbers = false;
   let hasChanges = false;
@@ -106,8 +129,8 @@ function codeHtml(code: Code): string | null {
   if (hasChanges) {
     const oldText = lines.filter((l) => l.change !== "added").map((l) => l.text ?? "").join("\n");
     const newText = lines.filter((l) => l.change !== "removed").map((l) => l.text ?? "").join("\n");
-    const oldHtml = highlightLines(oldText, code.language);
-    const newHtml = highlightLines(newText, code.language);
+    const oldHtml = highlightLines(oldText, language);
+    const newHtml = highlightLines(newText, language);
     let oldIdx = 0;
     let newIdx = 0;
     for (const line of lines) {
@@ -136,8 +159,8 @@ function codeHtml(code: Code): string | null {
     return parts.join("");
   }
 
-  const bashPrompt = !hasNumbers && code.language === "bash";
-  const allHtml = highlightLines(lines.map((l) => l.text ?? "").join("\n"), code.language);
+  const bashPrompt = !hasNumbers && language === "bash";
+  const allHtml = highlightLines(lines.map((l) => l.text).join("\n"), language);
   lines.forEach((line, index) => {
     if (index > 0) parts.push("\n");
     if (hasNumbers) parts.push(`<span class="muted prefix">${number(line.number)}  </span>`);
