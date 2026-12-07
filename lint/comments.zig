@@ -9,7 +9,6 @@ pub const name = "comments";
 
 pub const Config = struct {
     root: []const u8,
-    doc_exempt: []const []const u8 = &.{},
     data: []const u8,
     agent: []const u8 = "agent",
 };
@@ -81,7 +80,7 @@ fn checkFile(
     ast: Ast,
     findings: *std.ArrayList(Finding),
 ) Allocator.Error!void {
-    const counted = try commentLines(arena, config, data, path, ast);
+    const counted = try commentLines(arena, data, path, ast);
     const limit = allowed(data, path);
     if (counted.len == limit) return;
 
@@ -108,19 +107,15 @@ pub const Line = struct {
 
 pub fn commentLines(
     arena: Allocator,
-    config: Config,
     data: Data,
     path: []const u8,
     ast: Ast,
 ) Allocator.Error![]const Line {
-    const exempt = for (config.doc_exempt) |prefix| {
-        if (std.mem.startsWith(u8, path, prefix)) break true;
-    } else false;
     var counted: std.ArrayList(Line) = .empty;
     var number: usize = 1;
     var position: usize = 0;
     var gap_start: usize = 0;
-    for (ast.tokens.items(.tag), ast.tokens.items(.start), 0..) |tag, start, index| {
+    for (ast.tokens.items(.start), 0..) |start, index| {
         var gap_number = number + std.mem.countScalar(u8, ast.source[position..gap_start], '\n');
         var gap = std.mem.splitScalar(u8, ast.source[gap_start..start], '\n');
         while (gap.next()) |line| : (gap_number += 1) {
@@ -131,13 +126,7 @@ pub fn commentLines(
 
         number += std.mem.countScalar(u8, ast.source[position..start], '\n');
         position = start;
-        const slice = ast.tokenSlice(@intCast(index));
-        switch (tag) {
-            .doc_comment, .container_doc_comment => if (!exempt) try add(arena, &counted, data, path, slice, number),
-            else => {},
-        }
-
-        gap_start = start + slice.len;
+        gap_start = start + ast.tokenSlice(@intCast(index)).len;
     }
 
     return counted.items;
@@ -165,7 +154,7 @@ pub fn hashLine(line: []const u8) u64 {
 
 const testing = std.testing;
 
-const test_config: Config = .{ .root = "src", .doc_exempt = &.{"protocol/"}, .data = "lint/comments.zon" };
+const test_config: Config = .{ .root = "src", .data = "lint/comments.zon" };
 
 fn findingsOf(arena: Allocator, data: Data, path: []const u8, source: [:0]const u8) ![]const []const u8 {
     const ast = try Ast.parse(arena, source, .{});
@@ -192,24 +181,13 @@ const sample =
     \\
 ;
 
-test "plain and doc comments count, while text in strings and ziglint directives do not" {
+test "plain comments count, while doc comments, text in strings and ziglint directives do not" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const found = try findingsOf(arena_state.allocator(), .{}, "tools/x.zig", sample);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(
-        "J004: src/tools/x.zig:1: 4 comment lines, the baseline allows 0: remove the new comments",
-        found[0],
-    );
-}
-
-test "doc comments in an exempt path do not count, and plain comments there do" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const found = try findingsOf(arena_state.allocator(), .{}, "protocol/x.zig", sample);
-    try testing.expectEqual(1, found.len);
-    try testing.expectEqualStrings(
-        "J004: src/protocol/x.zig:6: 2 comment lines, the baseline allows 0: remove the new comments",
+        "J004: src/tools/x.zig:6: 2 comment lines, the baseline allows 0: remove the new comments",
         found[0],
     );
 }
@@ -217,7 +195,7 @@ test "doc comments in an exempt path do not count, and plain comments there do" 
 test "a file at its baseline passes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const data: Data = .{ .baseline = &.{.{ .path = "tools/x.zig", .lines = 4 }} };
+    const data: Data = .{ .baseline = &.{.{ .path = "tools/x.zig", .lines = 2 }} };
     try testing.expectEqual(0, (try findingsOf(arena_state.allocator(), data, "tools/x.zig", sample)).len);
 }
 
@@ -228,7 +206,7 @@ test "a file below its baseline is reported so that the baseline drops" {
     const found = try findingsOf(arena_state.allocator(), data, "tools/x.zig", sample);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(
-        "J004: src/tools/x.zig:1: 4 comment lines, the baseline allows 6: lower it in lint/comments.zon",
+        "J004: src/tools/x.zig:6: 2 comment lines, the baseline allows 6: lower it in lint/comments.zon",
         found[0],
     );
 }
@@ -237,12 +215,12 @@ test "an approved comment line does not count" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const data: Data = .{
-        .baseline = &.{.{ .path = "tools/x.zig", .lines = 3 }},
+        .baseline = &.{.{ .path = "tools/x.zig", .lines = 1 }},
         .approved = &.{.{ .path = "tools/x.zig", .hash = hashLine("  // A plain comment.") }},
     };
     try testing.expectEqual(0, (try findingsOf(arena_state.allocator(), data, "tools/x.zig", sample)).len);
     const elsewhere: Data = .{
-        .baseline = &.{.{ .path = "tools/y.zig", .lines = 3 }},
+        .baseline = &.{.{ .path = "tools/y.zig", .lines = 1 }},
         .approved = &.{.{ .path = "tools/x.zig", .hash = hashLine("// A plain comment.") }},
     };
     try testing.expectEqual(1, (try findingsOf(arena_state.allocator(), elsewhere, "tools/y.zig", sample)).len);

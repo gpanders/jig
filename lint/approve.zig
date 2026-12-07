@@ -178,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &buffer);
     for (try Source.all(arena, io, settings.root)) |file| {
-        const counted = try comments.commentLines(arena, settings, data, file.path, file.ast);
+        const counted = try comments.commentLines(arena, data, file.path, file.ast);
         if (counted.len <= comments.allowed(data, file.path)) continue;
         const path = try arena.print("{s}/{s}", .{ settings.root, file.path });
         const template = "commit.commit_id() ++ \"\\n\"";

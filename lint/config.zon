@@ -34,7 +34,6 @@
     },
     .comments = .{
         .root = "src",
-        .doc_exempt = .{"protocol/"},
         .data = "lint/comments.zon",
     },
     .words = .{
