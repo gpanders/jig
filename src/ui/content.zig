@@ -428,9 +428,68 @@ pub const Bundle = struct {
     }
 };
 
+/// Who sees a part. In JSON, `["model"]` or `["ui"]` lists the readers.
+/// A part for both leaves the field out.
+pub const Audience = enum {
+    both,
+    model_only,
+    ui_only,
+
+    pub fn model(self: Audience) bool {
+        return self != .ui_only;
+    }
+
+    pub fn ui(self: Audience) bool {
+        return self != .model_only;
+    }
+
+    pub fn jsonStringify(self: Audience, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginArray();
+        if (self.model()) try json.write("model");
+        if (self.ui()) try json.write("ui");
+        try json.endArray();
+    }
+
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!Audience {
+        const readers = try std.json.innerParse([]const []const u8, arena, source, options);
+        return fromReaders(readers) orelse error.UnexpectedToken;
+    }
+
+    pub fn jsonParseFromValue(
+        arena: std.mem.Allocator,
+        value: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Audience {
+        const readers = try std.json.innerParseFromValue([]const []const u8, arena, value, options);
+        return fromReaders(readers) orelse error.UnexpectedToken;
+    }
+
+    fn fromReaders(readers: []const []const u8) ?Audience {
+        var model_reads = false;
+        var ui_reads = false;
+        for (readers) |reader| {
+            if (std.mem.eql(u8, reader, "model")) {
+                model_reads = true;
+            } else if (std.mem.eql(u8, reader, "ui")) {
+                ui_reads = true;
+            } else return null;
+        }
+
+        if (model_reads and ui_reads) return .both;
+        if (model_reads) return .model_only;
+        if (ui_reads) return .ui_only;
+        return null;
+    }
+};
+
 /// One part of a tool call or result body: optional title plus MIME bundle.
 pub const Part = struct {
     title: ?[]const u8 = null,
+    audience: Audience = .both,
     bundle: Bundle = .{},
 
     pub fn jsonStringify(self: Part, json: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -438,6 +497,10 @@ pub const Part = struct {
         if (self.title) |title| {
             try json.objectField("title");
             try json.write(title);
+        }
+        if (self.audience != .both) {
+            try json.objectField("audience");
+            try json.write(self.audience);
         }
         try json.objectField("bundle");
         try json.write(self.bundle);
@@ -493,10 +556,10 @@ pub fn toPlain(arena: std.mem.Allocator, entry: Bundle.Entry) std.mem.Allocator.
     };
 }
 
-/// Copies `body` into `gpa` with one entry for each part: the first entry
-/// whose MIME type `accept` lists, in the order of `accept`. A part with no
-/// such entry gets `text/plain`, made from its first entry when it has none.
-/// An image keeps its `text/plain` caption.
+/// Copies the parts of `body` that a UI sees into `gpa` with one entry for
+/// each part: the first entry whose MIME type `accept` lists, in the order of
+/// `accept`. A part with no such entry gets `text/plain`, made from its first
+/// entry when it has none. An image keeps its `text/plain` caption.
 pub fn negotiateBody(
     gpa: std.mem.Allocator,
     body: Body,
@@ -514,6 +577,7 @@ pub fn negotiateBody(
     }
     for (body) |part| {
         if (part.bundle.entries.len == 0) continue;
+        if (!part.audience.ui()) continue;
         const chosen = bestEntry(part.bundle.entries, accept);
         const plain_entry: ?Bundle.Entry = if (chosen) |entry| plain: {
             if (!std.mem.startsWith(u8, entry.mime, "image/")) break :plain null;
@@ -541,6 +605,158 @@ pub fn negotiateBody(
     }
     if (built < parts.len) return gpa.realloc(parts, built);
     return parts;
+}
+
+/// The text and images that a model reads in a body.
+pub const ModelView = struct {
+    text: []const u8,
+    images: []const Image,
+};
+
+/// Joins the model forms of the parts in `parts` that a model sees. A code
+/// part with a first line number gives each line as `N│ line` and a newline.
+/// An image part gives its image. Any other part gives its plain text.
+pub fn projectForModel(arena: std.mem.Allocator, parts: Body) std.mem.Allocator.Error!ModelView {
+    var text_out: std.ArrayList(u8) = .empty;
+    var images: std.ArrayList(Image) = .empty;
+    for (parts) |part| {
+        if (!part.audience.model()) continue;
+        const form = try modelForm(arena, part);
+        if (form.image) |image| {
+            try images.append(arena, image);
+        } else {
+            try text_out.appendSlice(arena, form.text);
+        }
+    }
+    return .{ .text = try text_out.toOwnedSlice(arena), .images = try images.toOwnedSlice(arena) };
+}
+
+/// Builds parts from a tool result so that `projectForModel` gives back
+/// `model_text` and `images` exactly and a UI sees `body`. A body part whose
+/// model form appears in `model_text` is stored once for both readers.
+pub fn splitForModel(
+    arena: std.mem.Allocator,
+    model_text: []const u8,
+    images: []const Image,
+    body: Body,
+) std.mem.Allocator.Error!Body {
+    var parts: std.ArrayList(Part) = .empty;
+    var position: usize = 0;
+    var image_index: usize = 0;
+    for (body) |part| {
+        var shared = part;
+        shared.audience = .both;
+        const form = try modelForm(arena, part);
+        if (form.image) |image| {
+            if (image_index < images.len and imageEql(images[image_index], image)) {
+                try parts.append(arena, shared);
+                image_index += 1;
+                continue;
+            }
+        } else if (form.text.len > 0) {
+            if (std.mem.findPos(u8, model_text, position, form.text)) |at| {
+                if (at > position) try parts.append(arena, try modelText(arena, model_text[position..at]));
+                try parts.append(arena, shared);
+                position = at + form.text.len;
+                continue;
+            }
+        }
+
+        shared.audience = .ui_only;
+        try parts.append(arena, shared);
+    }
+    if (position < model_text.len) try parts.append(arena, try modelText(arena, model_text[position..]));
+    for (images[image_index..]) |image| try parts.append(arena, try modelImage(arena, image));
+
+    const split = try parts.toOwnedSlice(arena);
+    if (try matchesModel(arena, split, model_text, images)) return split;
+
+    var fallback: std.ArrayList(Part) = .empty;
+    if (model_text.len > 0) try fallback.append(arena, try modelText(arena, model_text));
+    for (body) |part| {
+        var hidden = part;
+        hidden.audience = .ui_only;
+        try fallback.append(arena, hidden);
+    }
+    for (images) |image| try fallback.append(arena, try modelImage(arena, image));
+    return fallback.toOwnedSlice(arena);
+}
+
+/// The plain text of the parts in `body`, one line break between two parts.
+/// Images give no text.
+pub fn bodyText(arena: std.mem.Allocator, body: Body) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (body) |part| {
+        const entry = for (part.bundle.entries) |entry| {
+            if (!std.mem.startsWith(u8, entry.mime, "image/")) break entry;
+        } else continue;
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, try toPlain(arena, entry));
+    }
+    return out.toOwnedSlice(arena);
+}
+
+const ModelForm = struct {
+    text: []const u8 = "",
+    image: ?Image = null,
+};
+
+fn modelForm(arena: std.mem.Allocator, part: Part) std.mem.Allocator.Error!ModelForm {
+    const entries = part.bundle.entries;
+    if (entries.len == 0) return .{};
+    for (entries) |entry| {
+        if (!std.mem.startsWith(u8, entry.mime, "image/")) continue;
+        switch (entry.value) {
+            .text => |data| return .{ .image = .{ .media_type = entry.mime, .data = data } },
+            else => {},
+        }
+    }
+
+    if (part.bundle.code()) |code| if (code.start) |start| return .{ .text = try numberLines(arena, code.text, start) };
+    const entry = for (entries) |entry| {
+        if (std.mem.eql(u8, entry.mime, mime_plain)) break entry;
+    } else entries[0];
+    return .{ .text = try toPlain(arena, entry) };
+}
+
+fn numberLines(arena: std.mem.Allocator, code_text: []const u8, start: u32) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const body_text = if (std.mem.endsWith(u8, code_text, "\n")) code_text[0 .. code_text.len - 1] else code_text;
+    var lines = std.mem.splitScalar(u8, body_text, '\n');
+    var number: u64 = start;
+    while (lines.next()) |line| : (number += 1) {
+        try out.print(arena, "{d}│ {s}\n", .{ number, line });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn imageEql(a: Image, b: Image) bool {
+    return std.mem.eql(u8, a.media_type, b.media_type) and std.mem.eql(u8, a.data, b.data);
+}
+
+fn modelText(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!Part {
+    var part = try single(arena, .{ .mime = mime_plain, .value = .{ .text = value } });
+    part.audience = .model_only;
+    return part;
+}
+
+fn modelImage(arena: std.mem.Allocator, image: Image) std.mem.Allocator.Error!Part {
+    var part = try single(arena, .{ .mime = image.media_type, .value = .{ .text = image.data } });
+    part.audience = .model_only;
+    return part;
+}
+
+fn matchesModel(
+    arena: std.mem.Allocator,
+    parts: Body,
+    model_text: []const u8,
+    images: []const Image,
+) std.mem.Allocator.Error!bool {
+    const model = try projectForModel(arena, parts);
+    if (!std.mem.eql(u8, model.text, model_text)) return false;
+    if (model.images.len != images.len) return false;
+    for (model.images, images) |a, b| if (!imageEql(a, b)) return false;
+    return true;
 }
 
 /// Normalizes UTF-8 and line endings (CR / CRLF -> LF) into `gpa`.
@@ -878,5 +1094,145 @@ test "Code round-trips plain, numbered and diff code through JSON without defaul
         try testing.expectEqualStrings(case[1], encoded);
         const decoded = try std.json.parseFromSliceLeaky(Code, arena, encoded, .{});
         try testing.expectEqualDeep(case[0], decoded);
+    }
+}
+
+test "a part's audience is left out of JSON for both and lists its flags otherwise" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain_part = try plainPart(arena, "x");
+    var model_part = plain_part;
+    model_part.audience = .model_only;
+    var ui_part = plain_part;
+    ui_part.audience = .ui_only;
+    const cases = [_]struct { Part, []const u8 }{
+        .{ plain_part, "{\"bundle\":{\"text/plain\":\"x\"}}" },
+        .{ model_part, "{\"audience\":[\"model\"],\"bundle\":{\"text/plain\":\"x\"}}" },
+        .{ ui_part, "{\"audience\":[\"ui\"],\"bundle\":{\"text/plain\":\"x\"}}" },
+    };
+    for (cases) |case| {
+        const encoded = try std.json.Stringify.valueAlloc(arena, case[0], .{});
+        try testing.expectEqualStrings(case[1], encoded);
+        const decoded = try std.json.parseFromSliceLeaky(Part, arena, encoded, .{});
+        try testing.expectEqual(case[0].audience, decoded.audience);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, encoded, .{});
+        const from_value = try std.json.parseFromValueLeaky(Part, arena, value, .{});
+        try testing.expectEqual(case[0].audience, from_value.audience);
+    }
+}
+
+test "negotiateBody leaves out parts for the model only and drops the audience" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var footer = try plainPart(arena, "[exit code 0]");
+    footer.audience = .model_only;
+    var shown = try plainPart(arena, "out");
+    shown.audience = .ui_only;
+    const parts = [_]Part{
+        try plainPart(arena, "both"),
+        footer,
+        shown,
+        try imagePart(arena, "image/png", "AAAA", null),
+    };
+    for ([_][]const []const u8{ &.{}, &.{"image/*"} }) |accept| {
+        const negotiated = try negotiateBody(testing.allocator, &parts, accept);
+        defer deinitBody(testing.allocator, negotiated);
+        try testing.expectEqual(3, negotiated.len);
+        try testing.expectEqualStrings("both", negotiated[0].bundle.plain().?);
+        try testing.expectEqualStrings("out", negotiated[1].bundle.plain().?);
+        for (negotiated) |part| try testing.expectEqual(Audience.both, part.audience);
+        try testing.expectEqual(accept.len > 0, negotiated[2].bundle.get("image/png") != null);
+    }
+}
+
+test "projectForModel numbers code lines and collects the images of parts the model sees" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var hidden = try diffPart(arena, "-a\n+b");
+    hidden.audience = .ui_only;
+    const parts = [_]Part{
+        try codePart(arena, .{ .start = 9, .text = "i\nj" }),
+        (try segmentsPart(arena, try role(arena, "[continue with offset=11]", .muted))).?,
+        try plainPart(arena, "\n"),
+        hidden,
+        try codePart(arena, .{ .language = "bash", .text = "ls\n" }),
+        try imagePart(arena, "image/png", "AAAA", "shot.png"),
+    };
+    const model = try projectForModel(arena, &parts);
+    try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11]\nls\n", model.text);
+    try testing.expectEqualDeep(@as([]const Image, &.{.{ .media_type = "image/png", .data = "AAAA" }}), model.images);
+}
+
+test "bodyText puts a line break between parts and leaves out images" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parts = [_]Part{
+        try diffPart(arena, "-a\n+b"),
+        try imagePart(arena, "image/png", "AAAA", null),
+        try plainPart(arena, "edited"),
+    };
+    try testing.expectEqualStrings("-a\n+b\nedited", try bodyText(arena, &parts));
+}
+
+test "splitForModel stores a body part once when the model text holds it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const read_body = [_]Part{
+        try codePart(arena, .{ .language = "txt", .start = 9, .text = "i\nj\n" }),
+        (try segmentsPart(arena, try role(arena, "[continue with offset=11]", .muted))).?,
+    };
+    const read_text = "9│ i\n10│ j\n[continue with offset=11]\n";
+    const read_parts = try splitForModel(arena, read_text, &.{}, &read_body);
+    try testing.expectEqual(3, read_parts.len);
+    try testing.expectEqual(Audience.both, read_parts[0].audience);
+    try testing.expectEqual(Audience.both, read_parts[1].audience);
+    try testing.expectEqual(Audience.model_only, read_parts[2].audience);
+    try testing.expectEqualStrings("\n", read_parts[2].bundle.plain().?);
+
+    const bash_body = [_]Part{try plainPart(arena, "hi\n")};
+    const bash_text = "hi\n[exit code 0, elapsed 0.01s]";
+    const bash_parts = try splitForModel(arena, bash_text, &.{}, &bash_body);
+    try testing.expectEqual(2, bash_parts.len);
+    try testing.expectEqual(Audience.both, bash_parts[0].audience);
+    try testing.expectEqualStrings("[exit code 0, elapsed 0.01s]", bash_parts[1].bundle.plain().?);
+    try testing.expectEqual(Audience.model_only, bash_parts[1].audience);
+
+    const edit_code: Code = .{ .diff = .{ .old_start = 1, .new_start = 1 }, .text = "-a\n+b" };
+    const edit_body = [_]Part{try codePart(arena, edit_code)};
+    const edit_parts = try splitForModel(arena, "edited f.txt", &.{}, &edit_body);
+    try testing.expectEqual(2, edit_parts.len);
+    try testing.expectEqual(Audience.ui_only, edit_parts[0].audience);
+    try testing.expectEqual(Audience.model_only, edit_parts[1].audience);
+
+    const images = [_]Image{.{ .media_type = "image/png", .data = "AAAA" }};
+    const image_body = [_]Part{try imagePart(arena, "image/png", "AAAA", "a.png: image/png, 3 B")};
+    const image_parts = try splitForModel(arena, "a.png: image/png, 3 B", &images, &image_body);
+    try testing.expectEqual(2, image_parts.len);
+    try testing.expectEqual(Audience.both, image_parts[0].audience);
+    try testing.expectEqual(Audience.model_only, image_parts[1].audience);
+    const lone_image = try splitForModel(arena, "", &images, &.{});
+    try testing.expectEqual(1, lone_image.len);
+    try testing.expectEqual(Audience.model_only, lone_image[0].audience);
+
+    const cases = [_]struct { []const u8, []const Image, []const Part }{
+        .{ read_text, &.{}, read_parts },
+        .{ bash_text, &.{}, bash_parts },
+        .{ "edited f.txt", &.{}, edit_parts },
+        .{ "a.png: image/png, 3 B", &images, image_parts },
+        .{ "", &images, lone_image },
+    };
+    for (cases) |case| {
+        const model = try projectForModel(arena, case[2]);
+        try testing.expectEqualStrings(case[0], model.text);
+        try testing.expectEqualDeep(case[1], model.images);
     }
 }

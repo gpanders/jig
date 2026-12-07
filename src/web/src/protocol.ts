@@ -17,7 +17,9 @@ export interface Style { bold?: boolean; italic?: boolean; role?: Role; prefix?:
 
 export type Role = "normal" | "muted" | "accent" | "added" | "removed" | "warning" | "err" | "hint";
 
-export interface Part { title?: string | null; bundle?: Bundle }
+export interface Part { title?: string | null; audience?: Audience; bundle?: Bundle }
+
+export type Audience = ("model" | "ui")[];
 
 export type Bundle = Record<string, unknown>;
 

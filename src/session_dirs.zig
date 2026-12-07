@@ -4,6 +4,7 @@
 const std = @import("std");
 
 const Journal = @import("Journal.zig");
+const content = @import("ui/content.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -298,6 +299,9 @@ fn searchFile(
             if (is_title) {
                 const parsed = Journal.parseLine(struct { title: []const u8 }, scratch, raw) catch break :blk "";
                 break :blk parsed.title;
+            } else if (is_tool) {
+                const parsed = Journal.parseLine(struct { parts: content.Body }, scratch, raw) catch break :blk "";
+                break :blk content.bodyText(scratch, parsed.parts) catch break :blk "";
             } else {
                 const parsed = Journal.parseLine(struct { text: []const u8 }, scratch, raw) catch break :blk "";
                 break :blk parsed.text;

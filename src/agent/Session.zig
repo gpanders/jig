@@ -2045,18 +2045,20 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
     // only hides the result from clients.
     const entry_id = self.showResult(stream, call_id, text, result) catch self.recordEntry(
         if (self.recorder()) |journal| blk: {
-            const fallback_body = [_]tools.content.Part{.{
+            const fallback_parts = [_]tools.content.Part{.{
                 .bundle = .{ .entries = &.{
                     .{ .mime = tools.content.mime_plain, .value = .{ .text = text } },
                 } },
             }};
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            const shown: []const tools.content.Part = if (text.len > 0) &fallback_parts else &.{};
+            const parts = tools.content.splitForModel(arena_state.allocator(), text, images, shown) catch shown;
             break :blk journal.toolResult(
                 call_id,
                 result.is_error,
-                text,
-                images,
                 .{},
-                if (text.len > 0) &fallback_body else &.{},
+                parts,
                 self.clock(),
             );
         } else null,
@@ -2148,8 +2150,11 @@ fn showResult(
                 .elapsed_ms = nested.elapsed_ms,
             }));
         }
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const parts = try tools.content.splitForModel(arena_state.allocator(), text, result.images, body);
         break :blk if (self.recorder()) |still|
-            still.toolResult(call_id, result.is_error, text, result.images, summary, body, time)
+            still.toolResult(call_id, result.is_error, summary, parts, time)
         else
             null;
     } else null);

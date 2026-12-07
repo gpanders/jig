@@ -1211,7 +1211,7 @@ test "serve resumes automatically when journal ends with a restart record" {
         .text = "",
         .tool_calls = &.{.{ .id = "c1", .name = "echo", .args_json = "{}" }},
     }, &.{}, 0);
-    _ = try journal.toolResult("c1", false, "ok", &.{}, .{}, &.{}, 0);
+    _ = try journal.toolResult("c1", false, .{}, try tools.content.plainBody(arena, "ok"), 0);
     try journal.restart(true);
     journal.close();
 

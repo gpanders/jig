@@ -951,6 +951,13 @@ pub const Target = struct {
 
 const helpers = @import("testing.zig");
 
+/// Fails unless each part of the body of `result` is also what the model reads,
+/// so a journal stores it once.
+pub fn expectStoredOnce(arena: Allocator, result: Result) !void {
+    const parts = try content.splitForModel(arena, result.text, result.images, result.body);
+    for (parts) |part| try testing.expect(part.audience != .ui_only);
+}
+
 /// Temporary directory used by the tool tests. Paths handed to the tools are
 /// absolute, so the process working directory does not have to change.
 pub const TestDir = struct {

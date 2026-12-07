@@ -6117,7 +6117,8 @@ test "a replay gives each prompt, reply and result the time in its record" {
     try journal.create(testing.io, tmp.dir, session_id, "/work");
     _ = try journal.user(.{ .text = "go" }, 10);
     _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} }, &.{}, 20);
-    _ = try journal.toolResult("call-1", false, "ok", &.{}, .{}, &.{}, 30);
+    const ok_entries = [_]ui_content.Bundle.Entry{.{ .mime = ui_content.mime_plain, .value = .{ .text = "ok" } }};
+    _ = try journal.toolResult("call-1", false, .{}, &.{.{ .bundle = .{ .entries = &ok_entries } }}, 30);
     _ = try journal.assistant("fake", .{ .text = "done", .tool_calls = &.{} }, &.{}, 40);
 
     var options = testOptions(&.{});
@@ -6233,7 +6234,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
             quiet += 1;
         },
         .tool_result => |result| {
-            try testing.expectEqualStrings("quiet got {}", result.text);
+            try testing.expectEqualStrings("quiet got {}", try ui_content.bodyText(arena, result.parts));
             results += 1;
         },
         else => {},

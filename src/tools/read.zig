@@ -479,6 +479,19 @@ test "read fails for a binary file" {
     try testing.expectEqualStrings(try dir.arena().print("{s}: binary file", .{path}), result.text);
 }
 
+test "a journal stores the lines, notes and images of a read result once" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const text_path = try dir.write("f.txt", "a\nbb\nccc\n");
+    const empty_path = try dir.write("empty.txt", "");
+    const image_path = try dir.write("shot.png", "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
+
+    try tools.expectStoredOnce(dir.arena(), dir.call("read", .{ .path = text_path, .limit = @as(u32, 2) }));
+    try tools.expectStoredOnce(dir.arena(), dir.call("read", .{ .path = text_path }));
+    try tools.expectStoredOnce(dir.arena(), dir.call("read", .{ .path = empty_path }));
+    try tools.expectStoredOnce(dir.arena(), dir.call("read", .{ .path = image_path }));
+}
+
 test "read detects images by content and returns type and size text" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();

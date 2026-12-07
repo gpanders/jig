@@ -178,7 +178,7 @@ fn emitRecord(
                 .call_id = result.call_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
-                .body = result.body,
+                .body = result.parts,
                 .time = result.time,
             }) });
         },
@@ -279,7 +279,7 @@ test "messages paginates on turn boundaries without orphaning tool results" {
             .time = 4,
             .calls = &.{.{ .id = "c1", .name = "read", .args = "{}" }},
         } },
-        .{ .tool_result = .{ .id = 6, .parent = 5, .call_id = "c1", .is_error = false, .text = "ok", .time = 5 } },
+        .{ .tool_result = .{ .id = 6, .parent = 5, .call_id = "c1", .is_error = false, .time = 5 } },
         .{ .assistant = .{ .id = 7, .parent = 6, .model = "m", .text = "a2", .time = 6 } },
     };
     const file: Journal.File = .{
@@ -371,10 +371,9 @@ test "fromText paginates large sessions without parsing records outside the page
         try text.print(
             testing.allocator,
             "{{\"type\":\"tool_result\",\"id\":{d},\"parent\":{d},\"time\":3,\"call_id\":\"c{d}\"," ++
-                "\"is_error\":false,\"text\":\"{s}\\n\",\"summary\":{{\"text\":\"ok\"}}," ++
-                "\"body\":[{{\"bundle\":{{\"entries\":[{{\"mime\":\"text/plain\"," ++
-                "\"value\":{{\"text\":\"{s}\\n\"}}}}]}}}}]}}\n",
-            .{ id, id - 1, turn, payload, payload },
+                "\"is_error\":false,\"summary\":{{\"text\":\"ok\"}}," ++
+                "\"parts\":[{{\"bundle\":{{\"text/plain\":\"{s}\\n\"}}}}]}}\n",
+            .{ id, id - 1, turn, payload },
         );
         id += 1;
     }
@@ -419,9 +418,9 @@ test "fromText follows active branch with reordered keys and hides omitted calls
         "\"calls\":[{\"id\":\"h1\",\"name\":\"secret\",\"args\":\"{}\",\"shown\":false}," ++
         "{\"id\":\"v1\",\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
         "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":5,\"call_id\":\"h1\"," ++
-        "\"is_error\":false,\"text\":\"hidden\"}\n" ++
+        "\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"hidden\"}}]}\n" ++
         "{\"type\":\"tool_result\",\"id\":5,\"parent\":4,\"time\":6,\"call_id\":\"v1\"," ++
-        "\"is_error\":false,\"text\":\"shown\",\"summary\":{\"text\":\"v1-ok\"}}\n";
+        "\"is_error\":false,\"summary\":{\"text\":\"v1-ok\"},\"parts\":[{\"bundle\":{\"text/plain\":\"shown\"}}]}\n";
     const Collector = struct {
         const Self = @This();
         gpa: Allocator,
@@ -491,10 +490,9 @@ test "fromFile paginates a large journal file without reading the whole file int
         try text.print(
             testing.allocator,
             "{{\"type\":\"tool_result\",\"id\":{d},\"parent\":{d},\"time\":3,\"call_id\":\"c{d}\"," ++
-                "\"is_error\":false,\"text\":\"{s}\\n\",\"summary\":{{\"text\":\"ok\"}}," ++
-                "\"body\":[{{\"bundle\":{{\"entries\":[{{\"mime\":\"text/plain\"," ++
-                "\"value\":{{\"text\":\"{s}\\n\"}}}}]}}}}]}}\n",
-            .{ id, id - 1, turn, payload, payload },
+                "\"is_error\":false,\"summary\":{{\"text\":\"ok\"}}," ++
+                "\"parts\":[{{\"bundle\":{{\"text/plain\":\"{s}\\n\"}}}}]}}\n",
+            .{ id, id - 1, turn, payload },
         );
         id += 1;
     }

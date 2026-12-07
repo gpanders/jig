@@ -23,6 +23,7 @@ const header =
 const custom = .{
     .{ protocol.Json, "unknown" },
     .{ content.Bundle, "Record<string, unknown>" },
+    .{ content.Audience, "(\"model\" | \"ui\")[]" },
 };
 
 /// Types whose custom JSON encoding only leaves out fields that hold their

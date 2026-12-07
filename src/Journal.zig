@@ -163,12 +163,9 @@ pub const ToolResult = struct {
     time: i64,
     call_id: []const u8,
     is_error: bool,
-    /// Result text sent to the model.
-    text: []const u8,
-    images: []const content.Image = &.{},
-    /// Result content rendered in the UI.
     summary: content.Block = .{},
-    body: content.Body = &.{},
+    /// The result's parts. Each part's audience says whether the model, a UI or both read it.
+    parts: content.Body = &.{},
 };
 
 pub const Selection = struct {
@@ -700,9 +697,13 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
                 .state = r.state,
             } } };
         },
-        .tool_result => |r| .{
-            .id = r.id,
-            .message = .{ .tool_result = .{ .call_id = r.call_id, .text = r.text, .images = r.images } },
+        .tool_result => |r| blk: {
+            const model = try content.projectForModel(arena, r.parts);
+            break :blk .{ .id = r.id, .message = .{ .tool_result = .{
+                .call_id = r.call_id,
+                .text = model.text,
+                .images = model.images,
+            } } };
         },
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
         .compaction, .selection, .cwd, .title, .usage, .nested_call, .restart => null,
@@ -768,8 +769,7 @@ const HistoryToolResult = struct {
     time: i64 = 0,
     call_id: []const u8,
     is_error: bool = false,
-    text: []const u8,
-    images: []const content.Image = &.{},
+    parts: content.Body = &.{},
 
     fn toToolResult(self: HistoryToolResult) ToolResult {
         return .{
@@ -778,8 +778,7 @@ const HistoryToolResult = struct {
             .time = self.time,
             .call_id = self.call_id,
             .is_error = self.is_error,
-            .text = self.text,
-            .images = self.images,
+            .parts = self.parts,
         };
     }
 };
@@ -1191,10 +1190,11 @@ fn parseLinearReader(
                     }
                 }
                 trailing_answered += 1;
+                const model = try content.projectForModel(arena, raw.parts);
                 try appendOwned(gpa, &history, raw.id, .{ .tool_result = .{
                     .call_id = raw.call_id,
-                    .text = raw.text,
-                    .images = raw.images,
+                    .text = model.text,
+                    .images = model.images,
                 } });
                 resume_run = false;
             },
@@ -1812,17 +1812,15 @@ fn openPath(
     const added_messages = loaded.history.items(.message)[added_start..];
     const added_ids = loaded.history.items(.id)[added_start..];
     for (added_messages, added_ids) |message, expected_id| {
-        const unknown_body = [_]content.Part{.{
+        const unknown_parts = [_]content.Part{.{
             .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = result_unknown } }} },
         }};
         try open_path_tw.check(.write_missing_result);
         const written_id = try self.toolResult(
             message.tool_result.call_id,
             true,
-            result_unknown,
-            &.{},
             .{ .text = "interrupted" },
-            &unknown_body,
+            &unknown_parts,
             self.now(),
         );
         std.debug.assert(written_id == expected_id);
@@ -1955,15 +1953,14 @@ pub fn assistant(
     });
 }
 
-/// `time` is in Unix milliseconds.
+/// Records a tool result. `parts` holds what the model reads and what a UI
+/// shows, as `content.splitForModel` builds it. `time` is in Unix milliseconds.
 pub fn toolResult(
     self: *Journal,
     call_id: []const u8,
     is_error: bool,
-    text: []const u8,
-    images: []const content.Image,
     summary: content.Block,
-    body: content.Body,
+    parts: content.Body,
     time: i64,
 ) Error!u32 {
     return self.appendRecord(ToolResult{
@@ -1972,10 +1969,8 @@ pub fn toolResult(
         .time = time,
         .call_id = call_id,
         .is_error = is_error,
-        .text = text,
-        .images = images,
         .summary = summary,
-        .body = body,
+        .parts = parts,
     });
 }
 
@@ -2237,6 +2232,11 @@ pub const max_header_len = ("{\"type\":\"session\",\"version\":4294967295,\"id\"
     id_len + 6 * std.fs.max_path_bytes;
 
 const testing = std.testing;
+
+fn plainParts(comptime text: []const u8) [1]content.Part {
+    return .{.{ .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = text } }} } }};
+}
+
 const helpers = @import("testing.zig");
 const session_dirs = @import("session_dirs.zig");
 
@@ -2290,21 +2290,25 @@ test "a session that was written loads with the same history, selection and tota
     _ = try journal.toolResult(
         "call-1",
         false,
-        "content",
-        &.{.{ .media_type = "image/png", .data = "iVBO" }},
         .{ .text = "1 line" },
-        &.{.{
-            .bundle = .{ .entries = &.{
-                .{ .mime = content.mime_plain, .value = .{ .text = "content" } },
-                .{
-                    .mime = content.mime_segments,
-                    .value = .{ .segments = .{
-                        .text = "content",
-                        .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }},
-                    } },
-                },
-            } },
-        }},
+        &.{
+            .{
+                .bundle = .{ .entries = &.{
+                    .{ .mime = content.mime_plain, .value = .{ .text = "content" } },
+                    .{
+                        .mime = content.mime_segments,
+                        .value = .{ .segments = .{
+                            .text = "content",
+                            .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }},
+                        } },
+                    },
+                } },
+            },
+            .{
+                .audience = .model_only,
+                .bundle = .{ .entries = &.{.{ .mime = "image/png", .value = .{ .text = "iVBO" } }} },
+            },
+        },
         0,
     );
     try journal.changeDir("/elsewhere");
@@ -2624,7 +2628,7 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     _ = try journal.user(.{ .text = "go" }, 0);
     _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{}, 0);
-    _ = try journal.toolResult("call-1", false, "content", &.{}, .{}, &.{}, 0);
+    _ = try journal.toolResult("call-1", false, .{}, &plainParts("content"), 0);
     journal.close();
 
     {
@@ -2668,18 +2672,18 @@ test "invalid complete record fails open with line number without altering file"
         .{
             3,
             header ++ prompt ++ "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":3,\"call_id\":\"c1\"," ++
-                "\"is_error\":false,\"text\":\"\",\"body\":[]}\n",
+                "\"is_error\":false,\"parts\":[]}\n",
         },
         .{
             5,
             header ++ prompt ++ calls ++ used ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3," ++
-                "\"call_id\":\"c2\",\"is_error\":false,\"text\":\"\",\"body\":[]}\n",
+                "\"call_id\":\"c2\",\"is_error\":false,\"parts\":[]}\n",
         },
         .{ 6, header ++ prompt ++ calls ++ used ++
             "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
-            "\"text\":\"\",\"body\":[]}\n" ++
+            "\"parts\":[]}\n" ++
             "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
-            "\"text\":\"\",\"body\":[]}\n" },
+            "\"parts\":[]}\n" },
     };
     for (cases) |case| {
         var tmp = testing.tmpDir(.{});
@@ -2792,13 +2796,13 @@ test "a failed allocation while a session loads leaks nothing" {
         "\"thinking\":\"t\",\"calls\":[{\"id\":\"c1\",\"name\":\"read\",\"args\":\"{}\"},{\"id\":\"c2\"," ++
         "\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
         "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
-        "\"text\":\"r\",\"summary\":{\"text\":\"r\",\"runs\":[]},\"body\":[{\"bundle\":{\"text/plain\":\"r\"}}]}\n" ++
+        "\"summary\":{\"text\":\"r\",\"runs\":[]},\"parts\":[{\"bundle\":{\"text/plain\":\"r\"}}]}\n" ++
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{text});
 }
 
-test "opening a session holds at most the file size" {
+test "a session file stores each result once and opening it holds at most 1.5 times its size" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -2816,10 +2820,9 @@ test "opening a session holds at most the file size" {
             .text = "an answer",
             .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{}" }},
         }, &.{}, 0);
-        const result_body = [_]content.Part{.{
-            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = result } }} },
-        }};
-        _ = try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, &result_body, 0);
+        const entries = [_]content.Bundle.Entry{.{ .mime = content.mime_plain, .value = .{ .text = result } }};
+        const parts = [_]content.Part{.{ .bundle = .{ .entries = &entries } }};
+        _ = try journal.toolResult(call_id, false, .{ .text = "a result" }, &parts, 0);
     }
     const written = try journal.snapshot(testing.allocator);
     defer testing.allocator.free(written);
@@ -2835,7 +2838,8 @@ test "opening a session holds at most the file size" {
     try testing.expectEqual(150, loaded.history.len);
     try testing.expectEqual(counts.allocations, counting.counts().frees);
     try testing.expect(counts.bytes <= written.len * 2);
-    try testing.expect(counts.peak <= written.len);
+    try testing.expect(written.len < 50 * result.len * 3 / 2);
+    try testing.expect(counts.peak <= written.len * 3 / 2);
 }
 
 test "opening a session handles records larger than the read buffer" {
@@ -3017,15 +3021,11 @@ test "journal snapshot captures written records including UI display metadata" {
         } },
         .nothing,
     }, 0);
-    _ = try journal.toolResult(
-        "call-1",
-        true,
-        "no",
-        &.{},
-        .{ .text = "short" },
-        try content.plainBody(arena, "long"),
-        0,
-    );
+    var model_part = try content.plainPart(arena, "no");
+    model_part.audience = .model_only;
+    var ui_part = try content.plainPart(arena, "long");
+    ui_part.audience = .ui_only;
+    _ = try journal.toolResult("call-1", true, .{ .text = "short" }, &.{ model_part, ui_part }, 0);
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
     const file = try read(arena, try journal.snapshot(arena));
@@ -3040,7 +3040,11 @@ test "journal snapshot captures written records including UI display metadata" {
     try testing.expectEqual(null, calls[2].shown);
     try testing.expect(file.path[3].tool_result.is_error);
     try testing.expectEqualStrings("short", file.path[3].tool_result.summary.text);
-    try testing.expectEqualStrings("long", file.path[3].tool_result.body[0].bundle.plain().?);
+    const parts = file.path[3].tool_result.parts;
+    try testing.expectEqual(2, parts.len);
+    try testing.expectEqual(content.Audience.model_only, parts[0].audience);
+    try testing.expectEqualStrings("long", parts[1].bundle.plain().?);
+    try testing.expectEqual(content.Audience.ui_only, parts[1].audience);
     try testing.expectEqual(provider.Usage{ .input = 9, .output = 1 }, tokens(file.last_request.?));
 
     // The journal still writes at its end after a snapshot.
@@ -3106,7 +3110,7 @@ test "nested_call records round-trip and do not affect model history or result o
         .time = 3,
         .elapsed_ms = null,
     });
-    _ = try journal.toolResult("call-cm", false, "hi", &.{}, .{}, try content.plainBody(arena, "hi"), 4);
+    _ = try journal.toolResult("call-cm", false, .{}, try content.plainBody(arena, "hi"), 4);
 
     const bytes = try journal.snapshot(arena);
     const file = try read(arena, bytes);
@@ -3142,7 +3146,7 @@ test "restart record carries resume_run until a new message or idle restart clea
         .text = "",
         .tool_calls = &.{.{ .id = "c1", .name = "echo", .args_json = "{}" }},
     }, &.{}, 0);
-    _ = try journal.toolResult("c1", false, "ok", &.{}, .{}, &.{}, 0);
+    _ = try journal.toolResult("c1", false, .{}, &plainParts("ok"), 0);
     try journal.restart(true);
 
     {

@@ -1325,6 +1325,7 @@ test "bash reports a zero exit code and shows the output without its status line
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings("hi\n", result.body[0].bundle.plain().?);
     try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"hi\\n\",\"code\":0,\"elapsed\":"));
+    try tools.expectStoredOnce(dir.arena(), result);
 }
 
 test "bash returns soon after the command exits while a background job keeps the output open" {
