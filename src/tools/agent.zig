@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const tools = @import("../tools.zig");
-const agents = @import("../agents.zig");
+const agents = @import("../prompt/agents.zig");
 const Latch = @import("../base/Latch.zig");
 const schema = @import("schema.zig");
 

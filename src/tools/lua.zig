@@ -1,7 +1,7 @@
 //! Runs a short Lua script in a fresh sandboxed VM per call.
 
 const std = @import("std");
-const agents = @import("../agents.zig");
+const agents = @import("../prompt/agents.zig");
 const Journal = @import("../session/Journal.zig");
 const Latch = @import("../base/Latch.zig");
 const Store = @import("../session/Store.zig");

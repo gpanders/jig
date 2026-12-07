@@ -18,7 +18,7 @@ pub const content = @import("protocol/content.zig");
 const provider = @import("provider.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
-const agents = @import("agents.zig");
+const agents = @import("prompt/agents.zig");
 pub const Jobs = job.Jobs;
 pub const Seen = @import("tools/seen.zig").Seen;
 

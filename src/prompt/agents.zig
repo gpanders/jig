@@ -2,7 +2,7 @@
 //! `jig.agents` and the built-in `default` agent.
 
 const std = @import("std");
-const models = @import("models.zig");
+const models = @import("../models.zig");
 const resources = @import("resources.zig");
 
 const Allocator = std.mem.Allocator;

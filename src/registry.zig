@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const provider = @import("provider.zig");
-const system_prompt = @import("prompt.zig");
+const system_prompt = @import("prompt/prompt.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;

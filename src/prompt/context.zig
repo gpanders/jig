@@ -2,9 +2,9 @@
 //! ancestor directories down to `cwd`.
 
 const std = @import("std");
-const content = @import("protocol/content.zig");
+const content = @import("../protocol/content.zig");
 const FileCache = @import("FileCache.zig");
-const helpers = @import("testing.zig");
+const helpers = @import("../testing.zig");
 const resources = @import("resources.zig");
 
 const Allocator = std.mem.Allocator;
