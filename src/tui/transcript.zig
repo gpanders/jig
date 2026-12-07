@@ -684,13 +684,16 @@ pub const Transcript = struct {
         return out;
     }
 
-    /// Marks the first call of each group of two or more of the root's calls.
+    fn groupable(tool: *const ToolResult) bool {
+        return tool.parent == null and tool.visualState() != .failed;
+    }
+
     fn findGroups(self: *const Transcript, out: []Place) void {
         const items = self.items.items;
         var index: usize = 0;
         while (index < items.len) : (index += 1) {
             const head = switch (items[index]) {
-                .tool => |*tool| if (tool.parent == null) tool else continue,
+                .tool => |*tool| if (groupable(tool)) tool else continue,
                 else => continue,
             };
             const last = self.groupEnd(index);
@@ -704,7 +707,8 @@ pub const Transcript = struct {
         var last = index;
         var next = index + 1;
         while (next < items.len) : (next += 1) switch (items[next]) {
-            .tool => |tool| if (tool.parent == null) {
+            .tool => |*tool| if (tool.parent == null) {
+                if (tool.visualState() == .failed) break;
                 last = next;
             },
             .notice, .event => {},
@@ -714,11 +718,8 @@ pub const Transcript = struct {
         return last;
     }
 
-    /// Delay before a closed tool group shows its running call's line.
     pub const running_delay_ms: i64 = 200;
 
-    /// The earliest Unix millisecond at which a running call in a closed group
-    /// reaches `running_delay_ms` of runtime. Null when none waits for the delay.
     pub fn nextGroupRevealAt(self: *const Transcript, now_ms: i64) ?i64 {
         if (self.tools != .coalesced) return null;
         const items = self.items.items;
@@ -726,7 +727,7 @@ pub const Transcript = struct {
         var index: usize = 0;
         while (index < items.len) : (index += 1) {
             const head = switch (items[index]) {
-                .tool => |*tool| if (tool.parent == null) tool else continue,
+                .tool => |*tool| if (groupable(tool)) tool else continue,
                 else => continue,
             };
             const last = self.groupEnd(index);
@@ -949,12 +950,13 @@ pub const Transcript = struct {
             }
         }
         const target = found orelse return null;
-        // If coalesced inside a closed group, open the head of the group.
-        var head = target;
-        while (head > 0) : (head -= 1) {
-            if (self.items.items[head - 1] != .tool) break;
+        if (self.items.items[target] == .tool and groupable(&self.items.items[target].tool)) {
+            var head = target;
+            while (head > 0) : (head -= 1) {
+                if (self.items.items[head - 1] != .tool or !groupable(&self.items.items[head - 1].tool)) break;
+            }
+            if (self.items.items[head] == .tool) self.items.items[head].tool.group_open = true;
         }
-        if (self.items.items[head] == .tool) self.items.items[head].tool.group_open = true;
         return target;
     }
 

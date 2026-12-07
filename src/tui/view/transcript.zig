@@ -1304,7 +1304,7 @@ fn surfaceOfAt(arena: std.mem.Allocator, transcript: *transcripts.Transcript, in
     return source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 40));
 }
 
-test "a closed group is one row that counts each tool in call order and the failed calls" {
+test "closed groups count non-failed calls in order while failed calls show on separate rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1319,21 +1319,16 @@ test "a closed group is one row that counts each tool in call order and the fail
     try namedCall(gpa, &transcript, "4", "bash", .ok);
     try namedCall(gpa, &transcript, "5", "edit", .failed);
     try namedCall(gpa, &transcript, "6", "read", .ok);
+    try namedCall(gpa, &transcript, "7", "read", .ok);
 
-    try testing.expectEqualSlices(u16, &.{ 1, 0, 0, 0, 0, 0 }, try heightsOf(arena, &transcript));
-    const row = try surfaceOf(arena, &transcript, 0);
-    try testing.expectEqualStrings(
-        "  \u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} 2 failed \u{25b8}",
-        try rowOf(arena, row, 0),
-    );
-    // Failed group uses tool_failed_name for tool names and tool_failed for counts.
-    try testing.expectEqual(default_theme.tool_failed_name, cellAt(row, 4, 0).?.style);
-    try testing.expectEqual(default_theme.tool_failed, cellAt(row, 9, 0).?.style);
-    const failed = "  \u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} ".len - 5;
-    try testing.expectEqual(default_theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
-    try testing.expectEqual(default_theme.decoration.fg, cellAt(row, 38, 0).?.style.fg);
+    try testing.expectEqualSlices(u16, &.{ 1, 0, 2, 1, 2, 1, 0 }, try heightsOf(arena, &transcript));
+    const group_row = try surfaceOf(arena, &transcript, 0);
+    try testing.expectEqualStrings("  \u{2713} read, edit \u{25b8}", try rowOf(arena, group_row, 0));
+    const first_failed = try surfaceOf(arena, &transcript, 2);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, first_failed, 0), "\u{2717} read") != null);
+    const tail_group = try surfaceOf(arena, &transcript, 5);
+    try testing.expectEqualStrings("  \u{2713} read \u{d7}2 \u{25b8}", try rowOf(arena, tail_group, 0));
 
-    // Completed group without failures dims its mark, names, and counts.
     var done = transcripts.Transcript.init(gpa);
     defer done.deinit();
     try namedCall(gpa, &done, "1", "read", .ok);
@@ -1345,7 +1340,6 @@ test "a closed group is one row that counts each tool in call order and the fail
     try testing.expect(cellAt(done_row, 4, 0).?.style.dim);
     try testing.expect(cellAt(done_row, 9, 0).?.style.dim);
 
-    // Group with a running background job shows the background mark and running row styles.
     done.items.items[1].tool.job_running = true;
     const bg_row = try surfaceOf(arena, &done, 0);
     try testing.expectEqualStrings("  \u{25cc} read \u{d7}2 \u{25b8}", try rowOf(arena, bg_row, 0));
@@ -1353,16 +1347,12 @@ test "a closed group is one row that counts each tool in call order and the fail
     try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_row, 4, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(bg_row, 9, 0).?.style);
 
-    // Once that background job ends in failure, the group shows the failed mark and count.
     done.items.items[1].tool.job_running = false;
     done.items.items[1].tool.job_status = .failed;
-    const bg_fail_row = try surfaceOf(arena, &done, 0);
-    try testing.expectEqualStrings(
-        "  \u{2717} read \u{d7}2 \u{b7} 1 failed \u{25b8}",
-        try rowOf(arena, bg_fail_row, 0),
-    );
+    try testing.expectEqualSlices(u16, &.{ 1, 1 }, try heightsOf(arena, &done));
+    const bg_fail_row = try surfaceOf(arena, &done, 1);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_fail_row, 0), "\u{2717} read") != null);
     try testing.expectEqual(default_theme.failed, cellAt(bg_fail_row, 2, 0).?.style);
-    try testing.expectEqual(default_theme.tool_failed_name, cellAt(bg_fail_row, 4, 0).?.style);
 }
 
 test "a running call shows below a closed group only after 200 ms, while an open group shows it at once" {
