@@ -5,6 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 const panic = std.debug.panic;
+const assert = std.debug.assert;
+const fuzz_abi = std.Build.abi.fuzz;
 
 pub const std_options: std.Options = .{
     .logFn = log,
@@ -86,6 +88,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         panic("unable to parse command line args: {t}", .{err});
 
     var listen = false;
+    var cache_dir: ?[]const u8 = null;
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--listen=-")) {
             listen = true;
@@ -93,10 +96,14 @@ pub fn main(init: std.process.Init.Minimal) void {
             testing.random_seed = std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0) catch
                 @panic("unable to parse --seed command line argument");
         } else if (std.mem.startsWith(u8, arg, "--cache-dir=")) {
-            // Accepted for compatibility with Zig's build runner.
+            cache_dir = arg["--cache-dir=".len..];
         } else {
             panic("unrecognized command line argument: {s}", .{arg});
         }
+    }
+
+    if (builtin.fuzz) {
+        fuzz_abi.fuzzer_init(.fromSlice(cache_dir orelse @panic("missing --cache-dir=[path] argument")));
     }
 
     const shard = Shard.fromEnviron(init.environ);
@@ -165,6 +172,7 @@ fn mainServer(init: std.process.Init.Minimal, shard: Shard) !void {
                 log_err_count = 0;
                 const local = try server.receiveBody_u32();
                 const test_fn = test_fns[shard.realIndex(local)];
+                is_fuzz_test = false;
 
                 try server.serveStringMessage(.test_started, &.{});
 
@@ -187,7 +195,7 @@ fn mainServer(init: std.process.Init.Minimal, shard: Shard) !void {
                     .index = local,
                     .flags = .{
                         .status = status,
-                        .fuzz = false,
+                        .fuzz = is_fuzz_test,
                         .log_err_count = std.math.lossyCast(
                             @FieldType(TestResults.Flags, "log_err_count"),
                             log_err_count,
@@ -199,6 +207,10 @@ fn mainServer(init: std.process.Init.Minimal, shard: Shard) !void {
                     },
                 });
             },
+            .start_fuzzing => {
+                if (!builtin.fuzz) unreachable;
+                try startFuzzing(init, &server);
+            },
             else => {
                 std.debug.print("unsupported message: {x}\n", .{@backingInt(hdr.tag)});
                 std.process.exit(1);
@@ -207,8 +219,61 @@ fn mainServer(init: std.process.Init.Minimal, shard: Shard) !void {
     }
 }
 
+fn startFuzzing(init: std.process.Init.Minimal, server: *std.zig.Server) !void {
+    var gpa_instance: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    defer if (gpa_instance.deinit() != 0) @panic("internal test runner memory leak");
+    const gpa = gpa_instance.allocator();
+    var io_instance: Io.Threaded = .init(gpa, .{
+        .argv0 = .init(init.args),
+        .environ = init.environ,
+    });
+    defer io_instance.deinit();
+
+    const mode: fuzz_abi.LimitKind = @fromBackingInt(@intCast(try server.receiveBody_u8()));
+    const amount_or_instance = try server.receiveBody_u64();
+    const main_instance = mode == .iterations or amount_or_instance == 0;
+    if (main_instance) {
+        const coverage = fuzz_abi.fuzzer_coverage();
+        try server.serveCoverageIdMessage(coverage.id, coverage.runs, coverage.unique, coverage.seen);
+    }
+
+    const n_tests: u32 = try server.receiveBody_u32();
+    const test_indexes = try gpa.alloc(u32, n_tests);
+    defer gpa.free(test_indexes);
+    fuzz_runner = .{
+        .indexes = test_indexes,
+        .server = server,
+        .gpa = gpa,
+        .threaded_io = &io_instance,
+        .input_poller = undefined,
+    };
+
+    var large_name: std.ArrayList(u8) = .empty;
+    defer large_name.deinit(gpa);
+    for (test_indexes) |*index| {
+        const name_len = try server.receiveBody_u32();
+        const name = if (name_len <= server.in.buffer.len) try server.in.take(name_len) else name: {
+            try large_name.resize(gpa, name_len);
+            try server.in.readSliceAll(large_name.items);
+            break :name large_name.items;
+        };
+        index.* = for (builtin.test_functions, 0..) |test_fn, test_index| {
+            if (std.mem.eql(u8, name, test_fn.name)) break @intCast(test_index);
+        } else panic("fuzz test {s} no longer exists", .{name});
+        if (main_instance) {
+            const entry = @intFromPtr(builtin.test_functions[index.*].func);
+            try server.serveU64Message(.fuzz_start_addr, fuzz_abi.fuzzer_unslide_address(entry));
+        }
+    }
+
+    fuzz_abi.fuzzer_main(n_tests, testing.random_seed, mode, amount_or_instance);
+    assert(mode != .forever);
+    std.process.exit(0);
+}
+
 fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
     @disableInstrumentation();
+    if (builtin.fuzz) @panic("fuzz test requires server");
     const test_fns = builtin.test_functions;
     const count = shard.len(test_fns.len);
     var ok_count: usize = 0;
@@ -303,4 +368,173 @@ pub fn log(
             args,
         );
     }
+}
+
+var is_fuzz_test: bool = undefined;
+var fuzz_runner: if (builtin.fuzz) struct {
+    indexes: []u32,
+    server: *std.zig.Server,
+    gpa: std.mem.Allocator,
+    threaded_io: *Io.Threaded,
+    input_poller: Io.Future(Io.Cancelable!void),
+
+    comptime {
+        @export(&runTest, .{ .name = "runner_test_run" });
+        @export(&testName, .{ .name = "runner_test_name" });
+        @export(&broadcastInput, .{ .name = "runner_broadcast_input" });
+        @export(&startInputPoller, .{ .name = "runner_start_input_poller" });
+        @export(&stopInputPoller, .{ .name = "runner_stop_input_poller" });
+        @export(&futexWait, .{ .name = "runner_futex_wait" });
+        @export(&futexWake, .{ .name = "runner_futex_wake" });
+    }
+
+    fn runTest(i: u32) callconv(.c) void {
+        @disableInstrumentation();
+        fuzz_runner.server.serveU32Message(.fuzz_test_change, i) catch |err| switch (err) {
+            error.WriteFailed => panic("failed to write to stdout: {t}", .{stdout_writer.err.?}),
+        };
+        testing.allocator_instance = .init(std.heap.page_allocator, .{
+            .canary = 0xc3a701ba,
+            .check_write_after_free = true,
+        });
+        defer if (testing.allocator_instance.deinit() != 0) std.process.exit(1);
+        is_fuzz_test = false;
+        testing.io_instance = .init(testing.allocator, .{
+            .argv0 = fuzz_runner.threaded_io.argv0,
+            .environ = fuzz_runner.threaded_io.environ.process_environ,
+        });
+        defer testing.io_instance.deinit();
+        builtin.test_functions[fuzz_runner.indexes[i]].func() catch |err| switch (err) {
+            error.SkipZigTest => return,
+            else => {
+                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                std.debug.print("failed with error.{t}\n", .{err});
+                std.process.exit(1);
+            },
+        };
+        if (!is_fuzz_test) @panic("missed call to std.testing.fuzz");
+        if (log_err_count != 0) @panic("error logs detected");
+    }
+
+    fn testName(i: u32) callconv(.c) fuzz_abi.Slice {
+        @disableInstrumentation();
+        return .fromSlice(builtin.test_functions[fuzz_runner.indexes[i]].name);
+    }
+
+    fn broadcastInput(test_i: u32, bytes: fuzz_abi.Slice) callconv(.c) void {
+        @disableInstrumentation();
+        fuzz_runner.server.serveBroadcastFuzzInputMessage(test_i, bytes.toSlice()) catch |err| switch (err) {
+            error.WriteFailed => panic("failed to write to stdout: {t}", .{stdout_writer.err.?}),
+        };
+    }
+
+    fn startInputPoller() callconv(.c) void {
+        @disableInstrumentation();
+        const io = fuzz_runner.threaded_io.io();
+        fuzz_runner.input_poller = io.concurrent(inputPoller, .{}) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => @panic("failed to spawn concurrent fuzz input poller"),
+        };
+    }
+
+    fn stopInputPoller() callconv(.c) void {
+        @disableInstrumentation();
+        assert(fuzz_runner.input_poller.cancel(fuzz_runner.threaded_io.io()) == error.Canceled);
+    }
+
+    fn futexWait(ptr: *const u32, expected: u32) callconv(.c) bool {
+        @disableInstrumentation();
+        return fuzz_runner.threaded_io.io().futexWait(u32, ptr, expected) == error.Canceled;
+    }
+
+    fn futexWake(ptr: *const u32, waiters: u32) callconv(.c) void {
+        @disableInstrumentation();
+        fuzz_runner.threaded_io.io().futexWake(u32, ptr, waiters);
+    }
+
+    fn inputPoller() Io.Cancelable!void {
+        @disableInstrumentation();
+        switch (readInputs()) {
+            error.Canceled => |err| return err,
+            error.ReadFailed => {
+                if (stdin_reader.err.? == error.Canceled) return error.Canceled;
+                panic("failed to read from stdin: {t}", .{stdin_reader.err.?});
+            },
+            error.EndOfStream => @panic("unexpected end of stdin"),
+        }
+    }
+
+    fn readInputs() (Io.Cancelable || Io.Reader.Error) {
+        @disableInstrumentation();
+        const server = fuzz_runner.server;
+        var large_bytes: std.ArrayList(u8) = .empty;
+        defer large_bytes.deinit(fuzz_runner.gpa);
+        while (true) {
+            const hdr = try server.receiveMessage();
+            if (hdr.tag != .new_fuzz_input) panic("unexpected message: {x}\n", .{@backingInt(hdr.tag)});
+            const test_i = try server.receiveBody_u32();
+            const input_len = hdr.bytes_len - 4;
+            const bytes = if (input_len <= server.in.buffer.len) try server.in.take(input_len) else bytes: {
+                large_bytes.resize(fuzz_runner.gpa, @intCast(input_len)) catch @panic("OOM");
+                try server.in.readSliceAll(large_bytes.items);
+                break :bytes large_bytes.items;
+            };
+            if (fuzz_abi.fuzzer_receive_input(test_i, .fromSlice(bytes))) return error.Canceled;
+        }
+    }
+} else void = undefined;
+
+pub fn fuzz(
+    context: anytype,
+    comptime testOne: fn (context: @TypeOf(context), *testing.Smith) anyerror!void,
+    options: testing.FuzzInputOptions,
+) anyerror!void {
+    @disableInstrumentation();
+    is_fuzz_test = true;
+    if (log_err_count != 0) @panic("error logs detected");
+
+    const global = struct {
+        var ctx: @TypeOf(context) = undefined;
+
+        fn testOneInput() callconv(.c) bool {
+            @disableInstrumentation();
+            testing.allocator_instance = .init(std.heap.page_allocator, .{
+                .canary = 0xcacce5e0,
+                .check_write_after_free = true,
+            });
+            defer if (testing.allocator_instance.deinit() != 0) std.process.exit(1);
+            log_err_count = 0;
+            testOne(ctx, @constCast(&testing.Smith{ .in = null })) catch |err| switch (err) {
+                error.SkipZigTest => return true,
+                else => {
+                    if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                    std.debug.print("failed with error.{t}\n", .{err});
+                    std.process.exit(1);
+                },
+            };
+            if (log_err_count != 0) {
+                std.debug.print("error logs detected\n", .{});
+                std.process.exit(1);
+            }
+
+            return false;
+        }
+    };
+
+    if (builtin.fuzz) {
+        const allocator_state = testing.allocator_instance;
+        defer testing.allocator_instance = allocator_state;
+        global.ctx = context;
+        fuzz_abi.fuzzer_set_test(&global.testOneInput);
+        for (options.corpus) |input| fuzz_abi.fuzzer_new_input(.fromSlice(input));
+        fuzz_abi.fuzzer_start_test();
+        return;
+    }
+
+    for (options.corpus) |input| {
+        var smith: testing.Smith = .{ .in = input };
+        try testOne(context, &smith);
+    }
+
+    var smith: testing.Smith = .{ .in = "" };
+    try testOne(context, &smith);
 }

@@ -57,7 +57,7 @@
         .{ .path = "session/Store.zig", .lines = 14 },
         .{ .path = "session/dirs.zig", .lines = 59 },
         .{ .path = "session/list.zig", .lines = 16 },
-        .{ .path = "test_runner.zig", .lines = 17 },
+        .{ .path = "test_runner.zig", .lines = 16 },
         .{ .path = "testing.zig", .lines = 57 },
         .{ .path = "tools/agent.zig", .lines = 26 },
         .{ .path = "tools/bash.zig", .lines = 83 },

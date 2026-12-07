@@ -1,6 +1,7 @@
 //! Test helpers: scripted provider recording requests, blocking event log and
 //! queue watchdog.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const protocol = @import("protocol/protocol.zig");
@@ -566,6 +567,28 @@ test "TempDir creates a short canonical directory with isolated runtime env and 
     try std.testing.expectEqualStrings(environ.get("TMPDIR").?, environ.get("XDG_RUNTIME_DIR").?);
     tmp.cleanup();
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, root, .{}));
+}
+
+test "a fuzz test without --fuzz runs each corpus input and an empty input" {
+    if (builtin.fuzz) return error.SkipZigTest;
+    const Inputs = struct {
+        const Self = @This();
+
+        seen: [3][]const u8 = undefined,
+        len: usize = 0,
+
+        fn one(self: *Self, smith: *std.testing.Smith) anyerror!void {
+            self.seen[self.len] = smith.in.?;
+            self.len += 1;
+        }
+    };
+
+    var inputs: Inputs = .{};
+    try std.testing.fuzz(&inputs, Inputs.one, .{ .corpus = &.{ "a", "bc" } });
+    try std.testing.expectEqual(3, inputs.len);
+    try std.testing.expectEqualStrings("a", inputs.seen[0]);
+    try std.testing.expectEqualStrings("bc", inputs.seen[1]);
+    try std.testing.expectEqualStrings("", inputs.seen[2]);
 }
 
 test {
