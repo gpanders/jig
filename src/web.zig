@@ -7,7 +7,7 @@ const Bridge = @import("web/Bridge.zig");
 const Cores = @import("web/Cores.zig");
 const web_ui = @import("web_ui");
 const session_dirs = @import("session/dirs.zig");
-const shims = @import("shims.zig");
+const shims = @import("sandbox/shims.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

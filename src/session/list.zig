@@ -6,7 +6,7 @@ const std = @import("std");
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const session_dirs = @import("dirs.zig");
-const shims = @import("../shims.zig");
+const shims = @import("../sandbox/shims.zig");
 const wire = @import("../protocol/wire.zig");
 
 const Allocator = std.mem.Allocator;

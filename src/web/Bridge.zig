@@ -4,7 +4,7 @@
 const std = @import("std");
 
 const Cores = @import("Cores.zig");
-const shims = @import("../shims.zig");
+const shims = @import("../sandbox/shims.zig");
 const tripwire = @import("../base/tripwire.zig");
 
 const Allocator = std.mem.Allocator;

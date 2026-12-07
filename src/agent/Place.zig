@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-const Sandbox = @import("../sandbox.zig").Sandbox;
+const Sandbox = @import("../sandbox/sandbox.zig").Sandbox;
 const system_prompt = @import("../prompt/prompt.zig");
 const tools = @import("../tools.zig");
 const Core = @import("core.zig").Core;

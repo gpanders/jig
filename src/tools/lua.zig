@@ -2684,7 +2684,7 @@ fn appendReturnValues(
 const testing = std.testing;
 const registry_mod = @import("../registry.zig");
 const Registry = registry_mod.Registry;
-const sandbox = @import("../sandbox.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
 
 test "lua tool captures print output" {
     var dir = try tools.TestDir.init();

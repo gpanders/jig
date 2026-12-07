@@ -5,8 +5,8 @@ const std = @import("std");
 
 const builtin = @import("builtin");
 const protocol = @import("protocol/protocol.zig");
-const sandbox = @import("sandbox.zig");
-const shims = @import("shims.zig");
+const sandbox = @import("sandbox/sandbox.zig");
+const shims = @import("sandbox/shims.zig");
 const remote = @import("remote.zig");
 const Journal = @import("session/Journal.zig");
 const logging = @import("base/log.zig");

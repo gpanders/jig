@@ -9,7 +9,7 @@ const wire = @import("protocol/wire.zig");
 const logging = @import("base/log.zig");
 const Hangup = @import("agent/connection.zig").Hangup;
 const Core = @import("agent/core.zig").Core;
-const shims = @import("shims.zig");
+const shims = @import("sandbox/shims.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
 

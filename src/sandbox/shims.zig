@@ -7,12 +7,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const protocol = @import("protocol/protocol.zig");
+const protocol = @import("../protocol/protocol.zig");
 const sandbox = @import("sandbox.zig");
 const denials = @import("denials.zig");
-const wire = @import("protocol/wire.zig");
-const Latch = @import("base/Latch.zig");
-const peer = @import("peer.zig");
+const wire = @import("../protocol/wire.zig");
+const Latch = @import("../base/Latch.zig");
+const peer = @import("../peer.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -877,7 +877,7 @@ fn exec(arena: Allocator, io: Io, path: []const u8, args: []const []const u8, en
 }
 
 const testing = std.testing;
-const helpers = @import("testing.zig");
+const helpers = @import("../testing.zig");
 
 test "find takes the first program in PATH outside the directory to skip" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
