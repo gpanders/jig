@@ -10268,15 +10268,21 @@ test "a child agent stays quiescent in the tree, and a user prompt runs it with 
     try testing.expectEqualSlices(Tag, kept.replay, unloaded.replay);
     try testing.expectEqual(kept.request.len, unloaded.request.len);
     for (kept.request, unloaded.request) |a, b| try testing.expectEqualStrings(a, b);
+    for ([_]PromptedChild{ kept, unloaded }) |child| {
+        try testing.expectEqual(1, child.subscriber_replays);
+        try testing.expectEqualStrings("firstsecond", child.subscriber_text);
+        try testing.expectEqualStrings("second", child.late_subscriber_text);
+    }
 }
 
 const PromptedChild = struct {
     arena: std.heap.ArenaAllocator,
     was_unloaded: bool,
-    /// The kind and text of each message of the child agent's request for the prompt.
     request: []const []const u8,
-    /// The tags of a replay of the child agent afterwards.
     replay: []const Tag,
+    subscriber_replays: usize = 0,
+    subscriber_text: []const u8 = "",
+    late_subscriber_text: []const u8 = "",
 
     fn deinit(self: PromptedChild) void {
         self.arena.deinit();
@@ -10309,6 +10315,10 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     options.unload_quiescent = unload;
     var later: EventLog = .{};
     defer later.deinit();
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    var late: EventLog = .{};
+    defer late.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -10327,13 +10337,17 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
+    const id = try arena.print("{s}/1", .{harness.core.id});
+    try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try harness.sendFrom(sub.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
+    try sub.waitFor(.replay_end, 1);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
-    const id = try arena.print("{s}/1", .{harness.core.id});
     try harness.waitQuiescent(id);
     try harness.waitQuiescent(harness.core.id);
     result.was_unloaded = try harness.waitUnloaded(id, unload == .immediately);
     try testing.expect(harness.core.canRun(id, actions.compact.name));
+    try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
 
     const prompt: Request.Method = .{ .submit = .{
         .agent = try testing.allocator.dupe(u8, id),
@@ -10343,6 +10357,11 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     try harness.script.waitForCount(5);
     try harness.waitQuiescent(id);
     try harness.waitIdle();
+    try sub.waitFor(.run_end, 2);
+    try late.waitFor(.run_end, 1);
+    result.subscriber_replays = sub.count(.replay_start) + late.count(.replay_start);
+    result.subscriber_text = try liveText(arena, &sub);
+    result.late_subscriber_text = try liveText(arena, &late);
     try testing.expectEqual(5, harness.script.count());
 
     const sub_messages = harness.script.answered(4).?.messages;
@@ -10360,6 +10379,12 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     try later.waitFor(.replay_end, 1);
     result.replay = try later.tags(arena);
     return result;
+}
+
+fn liveText(arena: std.mem.Allocator, log: *EventLog) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (log.events.items) |event| if (event == .text_delta) try text.appendSlice(arena, event.text_delta);
+    return text.items;
 }
 
 test "a prompt to a quiescent grandchild while its parent finishes runs the grandchild" {
