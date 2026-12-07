@@ -8,7 +8,8 @@ const Store = @import("../session/Store.zig");
 const lua_store = @import("../lua/store.zig");
 const library = @import("../lua/library.zig");
 const lua = @import("../lua/lua.zig");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
+const protocol = @import("../protocol/protocol.zig");
 const owned = @import("../base/owned.zig");
 const provider = @import("../providers/provider.zig");
 const tools = @import("tools.zig");
@@ -4814,7 +4815,7 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
         }
 
         fn list(_: *anyopaque, a: Allocator) Allocator.Error![]const models.Info {
-            var lvls: std.EnumArray(models.Level, bool) = .initFill(false);
+            var lvls: std.EnumArray(protocol.Level, bool) = .initFill(false);
             lvls.set(.off, true);
             lvls.set(.high, true);
             const items = try a.alloc(models.Info, 1);

@@ -3,7 +3,8 @@
 const std = @import("std");
 
 const content = @import("content.zig");
-const models = @import("../models.zig");
+const protocol = @import("protocol.zig");
+const meter = @import("meter.zig");
 
 pub const Hint = struct {
     name: []const u8,
@@ -14,12 +15,12 @@ pub const Hint = struct {
 
 pub const Status = struct {
     model: []const u8,
-    level: ?models.Level = null,
+    level: ?protocol.Level = null,
     cwd: []const u8,
     title: []const u8 = "",
     home: ?[]const u8 = null,
-    usage: models.Usage = .{},
-    cost: models.Spent = .{},
+    usage: meter.Usage = .{},
+    cost: meter.Spent = .{},
     models: []const ModelUse = &.{},
     context: ?Context = null,
     activity: ?Activity = null,
@@ -50,7 +51,7 @@ pub const Status = struct {
 pub const ModelUse = struct {
     /// `provider/name`.
     name: []const u8,
-    usage: models.Usage,
+    usage: meter.Usage,
     /// In USD. Null when the model has no price.
     cost: ?f64,
 };
@@ -218,7 +219,7 @@ pub const ActivityDisplay = struct {
     }
 };
 
-pub fn cacheHit(usage: models.Usage) ?f64 {
+pub fn cacheHit(usage: meter.Usage) ?f64 {
     const prompt = usage.input + usage.cache_read + usage.cache_write;
     if (prompt == 0) return null;
     return @as(f64, @floatFromInt(usage.cache_read)) / @as(f64, @floatFromInt(prompt));

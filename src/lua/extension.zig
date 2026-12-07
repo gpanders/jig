@@ -12,7 +12,8 @@ const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
 const trace = @import("../base/trace.zig");
 const mcp = @import("../tools/mcp.zig");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
+const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
 const provider = @import("../providers/provider.zig");
 const registry = @import("../tools/registry.zig");
@@ -315,7 +316,7 @@ pub const Host = struct {
             ctx: *anyopaque,
             agent: []const u8,
             model: ?[]const u8,
-            level: ?models.Level,
+            level: ?protocol.Level,
         ) SelectionError!void = null,
         title: ?*const fn (ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 = null,
         set_title: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void = null,
@@ -444,7 +445,7 @@ pub const Host = struct {
             ctx: *anyopaque,
             agent: []const u8,
             model: ?[]const u8,
-            level: ?models.Level,
+            level: ?protocol.Level,
         ) SelectionError!void {
             return coreOf(ctx).choose(agent, model, level);
         }
@@ -1432,7 +1433,7 @@ pub const Host = struct {
             context_window: u32 = 0,
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
             compaction: models.CompactionLimits = .{},
-            cost: ?models.Cost = null,
+            cost: ?meter.Cost = null,
             images: bool = false,
         };
         if (c.lua_type(state, table) != c.LUA_TTABLE) {
@@ -3315,12 +3316,12 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
         return 0;
     }
     var model: ?[]const u8 = null;
-    var level: ?models.Level = null;
+    var level: ?protocol.Level = null;
     if (std.mem.eql(u8, key, "model")) {
         if (c.lua_type(state, 2) != c.LUA_TSTRING) lua.raise(state, "ctx.set: model must be a string", .{});
         model = lua.string(state, 2).?;
     } else if (std.mem.eql(u8, key, "thinking")) {
-        level = std.meta.stringToEnum(models.Level, lua.string(state, 2) orelse "") orelse
+        level = std.meta.stringToEnum(protocol.Level, lua.string(state, 2) orelse "") orelse
             lua.raise(state, "ctx.set: thinking must be one of off, low, medium, high, max", .{});
     } else {
         lua.raise(state, "ctx.set: unknown key {s}; expected title, activity, model, or thinking", .{key});
@@ -8170,7 +8171,7 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
         true,
         built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?,
     );
-    try testing.expectEqual(models.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
+    try testing.expectEqual(meter.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
     try testing.expectEqual(1_048_576, cloud_big.context_window);
     // A model without an id is known to its provider by its name.
     try testing.expectEqualStrings("small", built.models[models.indexOf(built.models, "small").?].id);
@@ -8309,7 +8310,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
     const Chooser = struct {
         agent: std.ArrayList(u8) = .empty,
         model: std.ArrayList(u8) = .empty,
-        level: ?models.Level = null,
+        level: ?protocol.Level = null,
         title: std.ArrayList(u8) = .empty,
         title_agent: std.ArrayList(u8) = .empty,
 
@@ -8319,7 +8320,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
             ctx: *anyopaque,
             agent: []const u8,
             model: ?[]const u8,
-            level: ?models.Level,
+            level: ?protocol.Level,
         ) Host.CoreHooks.SelectionError!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (model) |name| if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
@@ -8576,7 +8577,7 @@ test "jig.agents reads agents by name" {
     try testing.expectEqual(4, read.agents.len);
     try testing.expectEqualStrings("default", read.agents[0].name);
     try testing.expectEqualStrings("local/default", read.agents[0].settings.model.?);
-    try testing.expectEqual(models.Level.medium, read.agents[0].settings.thinking.?);
+    try testing.expectEqual(protocol.Level.medium, read.agents[0].settings.thinking.?);
     try testing.expectEqual(null, read.agents[0].settings.tools);
     try testing.expectEqualStrings("helper", read.agents[1].name);
     try testing.expectEqualStrings("local/qwen", read.agents[1].settings.model.?);
@@ -8586,7 +8587,7 @@ test "jig.agents reads agents by name" {
     try testing.expectEqualStrings("reviewer", reviewer.name);
     try testing.expectEqualStrings("Reviews.", reviewer.settings.description.?);
     try testing.expectEqualStrings("read", reviewer.settings.tools.?[0]);
-    try testing.expectEqual(models.Level.high, reviewer.settings.thinking.?);
+    try testing.expectEqual(protocol.Level.high, reviewer.settings.thinking.?);
 
     try t.loadClean("jig.agents.default = { model = 'local/replaced' }");
     const replaced = try t.host.readSettings(t.dir.arena(), .{});
@@ -11171,7 +11172,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
         release: Io.Event = .unset,
         fail: bool = false,
         seen_max_output: ?u32 = null,
-        seen_thinking: models.Level = .off,
+        seen_thinking: protocol.Level = .off,
 
         fn chat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
             const self: *Self = @ptrCast(@alignCast(ctx));
@@ -11209,7 +11210,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
     try testing.expect(!res.is_error);
     try testing.expectEqualStrings("Short title|stop|cloud/tiny|4", res.text);
     try testing.expectEqual(@as(?u32, 24), fake.seen_max_output);
-    try testing.expectEqual(models.Level.low, fake.seen_thinking);
+    try testing.expectEqual(protocol.Level.low, fake.seen_thinking);
     try t.host.vm.run("assert(ran_concurrent == true)", "=check");
 
     // Runtime provider failure returns nil, err (not a Lua raise).

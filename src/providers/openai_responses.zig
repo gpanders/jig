@@ -1,7 +1,8 @@
 //! A client for the OpenAI Responses API.
 
 const std = @import("std");
-const models = @import("../models.zig");
+const models = @import("models.zig");
+const protocol = @import("../protocol/protocol.zig");
 const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
 const Image = @import("../protocol/content.zig").Image;
@@ -1171,7 +1172,7 @@ test "a reasoning level asks for the effort that the model calls it and for a su
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for ([_]models.Level{ .low, .medium, .high }) |level| {
+    for ([_]protocol.Level{ .low, .medium, .high }) |level| {
         const body = try http.bodyOf(
             @This(),
             arena,

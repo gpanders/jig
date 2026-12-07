@@ -6,7 +6,8 @@ const Journal = @import("../session/Journal.zig");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
 const LuaActor = @import("LuaActor.zig");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
+const protocol = @import("../protocol/protocol.zig");
 const provider = @import("../providers/provider.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const tools = @import("../tools/tools.zig");
@@ -1356,10 +1357,10 @@ pub fn parseModelTextRequest(state: State, index: c_int, arena: std.mem.Allocato
         lua.raise(state, "jig.models.text: prompt or messages is required", .{});
     }
 
-    var thinking: models.Level = .off;
+    var thinking: protocol.Level = .off;
     switch (c.lua_getfield(state, abs, "thinking")) {
         c.LUA_TNIL => {},
-        c.LUA_TSTRING => thinking = std.meta.stringToEnum(models.Level, lua.string(state, -1).?) orelse
+        c.LUA_TSTRING => thinking = std.meta.stringToEnum(protocol.Level, lua.string(state, -1).?) orelse
             lua.raise(state, "jig.models.text: thinking must be one of off, low, medium, high, max", .{}),
         else => lua.raise(state, "jig.models.text: thinking must be one of off, low, medium, high, max", .{}),
     }
@@ -1451,7 +1452,7 @@ pub fn pushModelList(state: State, items: []const models.Info) void {
 
         lua.createArray(state, 5);
         var level_idx: c_int = 1;
-        for (std.meta.tags(models.Level)) |level| {
+        for (std.meta.tags(protocol.Level)) |level| {
             if (info.levels.get(level)) {
                 lua.pushString(state, @tagName(level));
                 c.lua_rawseti(state, -2, level_idx);

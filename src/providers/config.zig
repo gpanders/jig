@@ -2,7 +2,9 @@
 
 const std = @import("std");
 const http = @import("../net/http.zig");
-const models = @import("../models.zig");
+const models = @import("models.zig");
+const protocol = @import("../protocol/protocol.zig");
+const meter = @import("../protocol/meter.zig");
 const trace = @import("../base/trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -12,8 +14,7 @@ pub const Header = struct { name: []const u8, value: []const u8 };
 
 pub const CredentialHeader = models.CredentialHeader;
 
-/// Provider-specific reasoning value for each level (null if unsupported).
-pub const Levels = std.enums.EnumFieldStruct(models.Level, ?[]const u8, @as(?[]const u8, null));
+pub const Levels = std.enums.EnumFieldStruct(protocol.Level, ?[]const u8, @as(?[]const u8, null));
 
 pub const Model = struct {
     /// The short name that a user types and a UI shows.
@@ -38,8 +39,7 @@ pub const Model = struct {
     /// small for a tool call that writes a file.
     max_output: u32 = 16 * 1024,
     compaction: models.CompactionLimits = .{},
-    /// In USD per million tokens. Null when the price is unknown.
-    cost: ?models.Cost = null,
+    cost: ?meter.Cost = null,
     /// Came from a catalog.
     remote: bool = false,
     /// Whether the model accepts images in tool results.
@@ -231,7 +231,7 @@ pub fn build(
                 .remote = model.remote,
                 .images = model.images,
             };
-            inline for (comptime std.enums.values(models.Level)) |level| {
+            inline for (comptime std.enums.values(protocol.Level)) |level| {
                 known.levels.set(level, @field(model.levels, @tagName(level)));
             }
             try entries.append(arena, known);
@@ -739,7 +739,7 @@ test "built-in config provides Workers AI models" {
     try testing.expectEqual(1_048_576, deepseek.context_window);
     try testing.expectEqual(16 * 1024, deepseek.max_output);
     try testing.expectEqual(
-        models.Cost{ .input = 0.30, .output = 1.20, .cache_read = 0.006 },
+        meter.Cost{ .input = 0.30, .output = 1.20, .cache_read = 0.006 },
         deepseek.cost.?,
     );
     try testing.expectEqualStrings("none", deepseek.levels.get(.off).?);
@@ -751,14 +751,14 @@ test "built-in config provides Workers AI models" {
     const qwen = built.models[models.indexOf(built.models, "workers-ai/qwen3.8-27b").?];
     try testing.expectEqualStrings("@cf/qwen/qwen3.8-27b", qwen.id);
     try testing.expectEqual(262_144, qwen.context_window);
-    try testing.expectEqual(models.Cost{ .input = 0.45, .output = 3.2, .cache_read = 0.05 }, qwen.cost.?);
+    try testing.expectEqual(meter.Cost{ .input = 0.45, .output = 3.2, .cache_read = 0.05 }, qwen.cost.?);
     try testing.expectEqual(null, qwen.levels.get(.high));
     try testing.expectEqualStrings("xhigh", qwen.levels.get(.max).?);
 
     const oss = built.models[models.indexOf(built.models, "workers-ai/gpt-oss-120b").?];
     try testing.expectEqualStrings("@cf/openai/gpt-oss-120b", oss.id);
     try testing.expectEqual(128_000, oss.context_window);
-    try testing.expectEqual(models.Cost{ .input = 0.35, .output = 0.75, .cache_read = 0.35 }, oss.cost.?);
+    try testing.expectEqual(meter.Cost{ .input = 0.35, .output = 0.75, .cache_read = 0.35 }, oss.cost.?);
     try testing.expectEqual(null, oss.levels.get(.off));
     try testing.expectEqualStrings("medium", oss.levels.get(.medium).?);
     try testing.expect(!oss.images);
@@ -798,7 +798,7 @@ test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI mo
     try testing.expectEqualStrings("@cf/qwen/qwen3.8-27b", qwen.id);
     try testing.expectEqualStrings("", qwen.url);
     try testing.expectEqualStrings("xhigh", qwen.levels.get(.max).?);
-    try testing.expectEqual(models.Cost{ .input = 0.45, .output = 3.2, .cache_read = 0.05 }, qwen.cost.?);
+    try testing.expectEqual(meter.Cost{ .input = 0.45, .output = 3.2, .cache_read = 0.05 }, qwen.cost.?);
     try testing.expectEqual(null, models.indexOf(built.models, "qwen3.8-27b"));
     for ([_][]const u8{ "deepseek-v4.1-flash", "gpt-oss-120b" }) |name| {
         try testing.expectEqual(2, models.count(built.models, name));
@@ -807,7 +807,7 @@ test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI mo
     const opus = built.models[models.indexOf(built.models, "claude-opus-5.5").?];
     try testing.expectEqualStrings("anthropic/claude-opus-5.5", opus.id);
     try testing.expectEqual(1_000_000, opus.context_window);
-    try testing.expectEqual(models.Cost{ .input = 4, .output = 20, .cache_read = 0.2, .cache_write = 5 }, opus.cost.?);
+    try testing.expectEqual(meter.Cost{ .input = 4, .output = 20, .cache_read = 0.2, .cache_write = 5 }, opus.cost.?);
     try testing.expectEqual(models.Shape.anthropic_messages, opus.shape);
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/messages", opus.url);
     try testing.expectEqual(@as(?[]const u8, null), opus.levels.get(.off));

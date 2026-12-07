@@ -2,7 +2,7 @@
 //! `jig.agents` and the built-in `default` agent.
 
 const std = @import("std");
-const models = @import("../models.zig");
+const protocol = @import("../protocol/protocol.zig");
 const resources = @import("resources.zig");
 
 const Allocator = std.mem.Allocator;
@@ -30,8 +30,7 @@ pub const Definition = struct {
     without: []const []const u8 = &.{},
     /// Null for the model of the parent, or of the session at the root.
     model: ?[]const u8 = null,
-    /// Null for the level of the parent, or of the session at the root.
-    thinking: ?models.Level = null,
+    thinking: ?protocol.Level = null,
     /// System prompt in place of Jig's base prompt. Empty takes the prompt of
     /// the parent, or the base prompt at the root.
     prompt: []const u8 = "",
@@ -148,7 +147,7 @@ pub const Settings = struct {
     description: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
     model: ?[]const u8 = null,
-    thinking: ?models.Level = null,
+    thinking: ?protocol.Level = null,
     prompt: ?[]const u8 = null,
 };
 
@@ -248,7 +247,7 @@ fn parse(
     };
     if (front.tools) |list| definition.tools = try toolList(arena, list);
     if (front.thinking) |level| {
-        definition.thinking = std.meta.stringToEnum(models.Level, level) orelse thinking: {
+        definition.thinking = std.meta.stringToEnum(protocol.Level, level) orelse thinking: {
             try notices.append(
                 arena,
                 try arena.print(
@@ -393,7 +392,7 @@ test "an agent file gives its name, description, tools, model, level and prompt"
     try testing.expectEqualStrings("read", definition.tools.?[0]);
     try testing.expectEqualStrings("bash", definition.tools.?[1]);
     try testing.expectEqualStrings("openai/gpt-5", definition.model.?);
-    try testing.expectEqual(models.Level.high, definition.thinking.?);
+    try testing.expectEqual(protocol.Level.high, definition.thinking.?);
     try testing.expectEqualStrings("You review changes.", definition.prompt);
     try testing.expectEqual(0, notices.items.len);
 
@@ -529,7 +528,7 @@ test "an agent takes the fields that jig.agents sets over those of its file" {
     try testing.expectEqualStrings(default.description, set[0].description);
     try testing.expectEqualStrings("read", set[0].tools.?[0]);
     try testing.expectEqualStrings("Be brief.", resolved.root.prompt);
-    try testing.expectEqual(models.Level.high, resolved.root.thinking.?);
+    try testing.expectEqual(protocol.Level.high, resolved.root.thinking.?);
     try testing.expectEqualStrings("helper", set[1].name);
     try testing.expectEqualStrings("Help.", set[1].prompt);
     try testing.expectEqual(null, set[1].tools);
@@ -578,7 +577,7 @@ test "an agent takes each field that it leaves unset from its parent" {
     try testing.expectEqualStrings("Looks.", scout.description);
     try testing.expectEqualDeep(@as([]const []const u8, &.{"read"}), scout.tools.?);
     try testing.expectEqualStrings("a/b", scout.model.?);
-    try testing.expectEqual(models.Level.high, scout.thinking.?);
+    try testing.expectEqual(protocol.Level.high, scout.thinking.?);
     try testing.expectEqualStrings("Review.", scout.prompt);
 
     const own: Definition = .{
@@ -590,6 +589,6 @@ test "an agent takes each field that it leaves unset from its parent" {
     };
     const kept = try inherit(arena, own, parent);
     try testing.expectEqualStrings("c/d", kept.model.?);
-    try testing.expectEqual(models.Level.low, kept.thinking.?);
+    try testing.expectEqual(protocol.Level.low, kept.thinking.?);
     try testing.expectEqualStrings("Mine.", kept.prompt);
 }

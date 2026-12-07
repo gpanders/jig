@@ -10,7 +10,9 @@ const deep = @import("../base/owned.zig");
 
 const content = @import("../protocol/content.zig");
 const CountingAllocator = @import("../base/CountingAllocator.zig");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
+const protocol = @import("../protocol/protocol.zig");
+const meter = @import("../protocol/meter.zig");
 const provider = @import("../providers/provider.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
@@ -207,8 +209,7 @@ pub const Selection = struct {
     parent: ?u32,
     time: i64,
     model: []const u8,
-    /// The level the user asked for.
-    level: models.Level,
+    level: protocol.Level,
 };
 
 /// The agent works in `cwd` from here on.
@@ -393,8 +394,7 @@ pub const Loaded = struct {
     /// How many messages at the end of `history` are results that the file
     /// does not hold: one for each call that had no result.
     added: usize,
-    /// The last selection of the conversation. Null when the file has none.
-    selection: ?struct { model: []const u8, level: models.Level },
+    selection: ?struct { model: []const u8, level: protocol.Level },
     /// The last working directory of the conversation. Null when the file
     /// has none, so the agent works where the session began.
     cwd: ?[]const u8,
@@ -405,8 +405,7 @@ pub const Loaded = struct {
     header_cwd: []const u8 = "",
     /// Child agent metadata from the header, if this is a child agent journal.
     meta: AgentMeta = .{},
-    /// Cumulative per-model usage across all branches in the file.
-    used: models.Used,
+    used: meter.Used,
     /// The last request of the file. Null when the file has none.
     last_request: ?Request,
     /// The id of the last record. Null when the file has no record.
@@ -429,7 +428,7 @@ pub const Loaded = struct {
         if (self.meta.title) |t| gpa.free(t);
         if (self.meta.call) |call| gpa.free(call);
         var used = self.used;
-        models.freeUsed(gpa, &used);
+        meter.freeUsed(gpa, &used);
     }
 };
 
@@ -503,8 +502,7 @@ pub const File = struct {
     meta: AgentMeta = .{},
     /// The records of the conversation, oldest first.
     path: []const Record,
-    /// Cumulative per-model usage across all branches in the file.
-    used: models.Used,
+    used: meter.Used,
     /// The usage record that the file got last.
     last_request: ?Usage,
     /// The id of the last record. Null when the file has no record.
@@ -1022,11 +1020,11 @@ fn readLines(
     line_number += 1;
     const head = header orelse return error.Invalid;
 
-    var used: models.Used = .{};
+    var used: meter.Used = .{};
     var last_request: ?Usage = null;
     for (nodes.items) |node| switch (node.record) {
         .usage => |record| {
-            try models.addUsed(arena, &used, record.model, tokens(record));
+            try meter.addUsed(arena, &used, record.model, tokens(record));
             last_request = record;
         },
         else => {},
@@ -1202,13 +1200,13 @@ fn parseLinearReader(
     errdefer deinitHistory(gpa, &history);
     var chosen_model: ?[]u8 = null;
     errdefer if (chosen_model) |m| gpa.free(m);
-    var chosen_level: models.Level = .off;
+    var chosen_level: protocol.Level = .off;
     var moved_cwd: ?[]u8 = null;
     errdefer if (moved_cwd) |c| gpa.free(c);
     var renamed_title: ?[]u8 = null;
     errdefer if (renamed_title) |t| gpa.free(t);
-    var used: models.Used = .{};
-    errdefer models.freeUsed(gpa, &used);
+    var used: meter.Used = .{};
+    errdefer meter.freeUsed(gpa, &used);
     var last_request_model: ?[]u8 = null;
     errdefer if (last_request_model) |m| gpa.free(m);
     var last_request_usage: provider.Usage = .{};
@@ -1427,7 +1425,7 @@ fn parseLinearReader(
                     return err;
                 };
                 const tok = tokens(record);
-                try models.addUsed(gpa, &used, record.model, tok);
+                try meter.addUsed(gpa, &used, record.model, tok);
                 try replaceOwned(gpa, &last_request_model, record.model);
                 last_request_usage = tok;
             },
@@ -1552,8 +1550,8 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     const title = if (renamed) |record| try gpa.dupe(u8, record.title) else null;
     errdefer if (title) |t| gpa.free(t);
     const added = history.len - complete;
-    var used = try models.cloneUsed(gpa, file.used);
-    errdefer models.freeUsed(gpa, &used);
+    var used = try meter.cloneUsed(gpa, file.used);
+    errdefer meter.freeUsed(gpa, &used);
     const last_request: ?Request = if (file.last_request) |last|
         .{ .model = try gpa.dupe(u8, last.model), .usage = tokens(last) }
     else
@@ -2361,8 +2359,7 @@ pub fn nestedCall(self: *Journal, entry: *const NestedCallInput) Error!void {
     });
 }
 
-/// `level` is the level the user asked for.
-pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!void {
+pub fn selection(self: *Journal, model: []const u8, level: protocol.Level) Error!void {
     _ = try self.appendRecord(
         Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level },
     );
@@ -2708,7 +2705,7 @@ test "a session that was written loads with the same history, selection and tota
     }, loaded.history.items(.message));
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
-    try testing.expectEqual(models.Level.low, loaded.selection.?.level);
+    try testing.expectEqual(protocol.Level.low, loaded.selection.?.level);
     try testing.expectEqualStrings("/other", loaded.cwd.?);
     try testing.expectEqual(3, loaded.used.map.count());
     try testing.expectEqual(
@@ -2717,10 +2714,9 @@ test "a session that was written loads with the same history, selection and tota
     );
     try testing.expectEqual(
         provider.Usage{ .input = 3_000_003, .output = 10, .cache_read = 5 },
-        models.totalOf(loaded.used),
+        meter.totalOf(loaded.used),
     );
-    // kimi: 0.95 + 10 * 4.00 / 1M + 5 * 0.16 / 1M. gpt-oss: 2 * 0.35. A model without a price adds none.
-    const spent: models.Spent = .of(&test_entries, loaded.used);
+    const spent = models.spent(&test_entries, loaded.used);
     try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), spent.usd, 1e-9);
     try testing.expectEqual(1, spent.unpriced);
 }
@@ -3088,7 +3084,7 @@ test "conversation follows active branch while usage aggregates all branches" {
     try testing.expectEqual(@as(u32, 3), left[1].id);
     try testing.expectEqualStrings("left", left[1].message.assistant.text);
     try testing.expectEqual(null, loaded.selection);
-    try testing.expectEqual(provider.Usage{ .input = 12, .output = 3 }, models.totalOf(loaded.used));
+    try testing.expectEqual(provider.Usage{ .input = 12, .output = 3 }, meter.totalOf(loaded.used));
     try testing.expectEqualStrings("fake", loaded.last_request.?.model);
     try testing.expectEqual(7, loaded.last_request.?.usage.input);
     try testing.expectEqual(6, loaded.leaf.?);

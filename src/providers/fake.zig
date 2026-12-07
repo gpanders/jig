@@ -220,7 +220,7 @@ pub const Fake = struct {
 };
 
 const testing = std.testing;
-const models = @import("../models.zig");
+const models = @import("models.zig");
 const Recorder = @import("http.zig").Recorder;
 const helpers = @import("../testing.zig");
 

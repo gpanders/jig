@@ -1,7 +1,8 @@
 //! A client for the OpenAI chat completions API, which many providers offer.
 
 const std = @import("std");
-const models = @import("../models.zig");
+const models = @import("models.zig");
+const protocol = @import("../protocol/protocol.zig");
 const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
 const Image = @import("../protocol/content.zig").Image;
@@ -706,7 +707,7 @@ test "comments, other fields and blank lines are skipped" {
     try testing.expectEqualStrings("ab", recorder.text.items);
 }
 
-fn bodyOf(arena: Allocator, model: *const models.Entry, level: models.Level) !std.json.ObjectMap {
+fn bodyOf(arena: Allocator, model: *const models.Entry, level: protocol.Level) !std.json.ObjectMap {
     var body: std.Io.Writer.Allocating = .init(arena);
     try writeBody(&body.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = model, .level = level });
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
@@ -724,7 +725,7 @@ test "the body names each level as the model's provider calls it" {
         .levels = .init(.{ .off = "none", .low = "minimal", .medium = null, .high = "high", .max = "xhigh" }),
         .max_output = 0,
     };
-    for (std.enums.values(models.Level)) |level| {
+    for (std.enums.values(protocol.Level)) |level| {
         const wire = entry.levels.get(level) orelse continue;
         try testing.expectEqualStrings(wire, (try bodyOf(arena, &entry, level)).get("reasoning_effort").?.string);
     }

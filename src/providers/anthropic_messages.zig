@@ -1,7 +1,8 @@
 //! A client for the Anthropic Messages API.
 
 const std = @import("std");
-const models = @import("../models.zig");
+const models = @import("models.zig");
+const protocol = @import("../protocol/protocol.zig");
 const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
 const Image = @import("../protocol/content.zig").Image;
@@ -857,7 +858,7 @@ test "a reasoning level asks for adaptive thinking with the effort that the mode
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for ([_]models.Level{ .low, .medium, .high, .max }) |level| {
+    for ([_]protocol.Level{ .low, .medium, .high, .max }) |level| {
         const body = try http.bodyOf(
             @This(),
             arena,
@@ -1290,7 +1291,7 @@ test "thread continuation sends only new messages while fixed fields and history
         messages: ?[]const provider.Message = null,
         system: []const u8 = "be brief",
         tools: ?provider.ToolSet = null,
-        level: models.Level = .high,
+        level: protocol.Level = .high,
         token: []const u8 = "secret",
         allowed: bool = true,
     };

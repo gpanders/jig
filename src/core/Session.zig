@@ -11,7 +11,8 @@ const log = logging.Scoped(.session);
 const provider = @import("../providers/provider.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
+const meter = @import("../protocol/meter.zig");
 const tools = @import("../tools/tools.zig");
 const protocol = @import("../protocol/protocol.zig");
 const actions = @import("../protocol/actions.zig");
@@ -55,16 +56,13 @@ next_id: u32 = 0,
 journal: ?*Journal = null,
 /// A write to `journal` failed, so the session writes no more to it.
 unrecorded: bool = false,
-/// The selection that the journal has last.
-journaled: ?struct { model: []const u8, wanted: models.Level } = null,
+journaled: ?struct { model: []const u8, wanted: protocol.Level } = null,
 /// The working directory that the journal holds last. Null until the first
 /// request, which takes the directory where the session began.
 journaled_cwd: ?[]const u8 = null,
 /// The context of the last request, or a guess after a compaction.
 context_tokens: u64 = 0,
-/// The use of each model by the agent and the agents below it. Guarded by
-/// the core's `usage_lock`.
-used: models.Used = .{},
+used: meter.Used = .{},
 /// The agent's last request that reported usage. Null until one did.
 /// Guarded by the core's `usage_lock`.
 last: ?Core.Last = null,
@@ -223,7 +221,7 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     }
     self.number = options.number;
     self.loaded = false;
-    self.used = try models.cloneUsed(gpa, options.loaded.used);
+    self.used = try meter.cloneUsed(gpa, options.loaded.used);
     if (options.loaded.last_request) |last| {
         const window = window: {
             core.status_lock.lockUncancelable(core.io);
@@ -321,7 +319,7 @@ pub fn deinit(self: *Session) void {
     Journal.deinitHistory(gpa, &self.history);
     actions.freeList(gpa, self.available);
     self.problem.deinit(gpa);
-    models.freeUsed(gpa, &self.used);
+    meter.freeUsed(gpa, &self.used);
     if (self.last) |last| gpa.free(last.model);
     self.seen.deinit();
     gpa.free(self.title);

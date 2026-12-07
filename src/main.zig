@@ -16,7 +16,7 @@ const config = @import("providers/config.zig");
 const paths = @import("base/paths.zig");
 const catalog = @import("providers/catalog.zig");
 const extension = @import("lua/extension.zig");
-const models = @import("models.zig");
+const models = @import("providers/models.zig");
 const protocol = @import("protocol/protocol.zig");
 const Registry = @import("tools/registry.zig").Registry;
 const mcp = @import("tools/mcp.zig");
@@ -620,7 +620,7 @@ pub const Flags = struct {
     /// standard input and messages leave on the standard output.
     stdio: bool = false,
     model: ?[]const u8 = null,
-    level: ?models.Level = null,
+    level: ?protocol.Level = null,
     session: Session = .new,
     no_init: bool = false,
     log_file: ?[]const u8 = null,
@@ -676,7 +676,7 @@ pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]
             index += 1;
         } else if (std.mem.eql(u8, arg, "--thinking")) {
             flags.level = std.meta.stringToEnum(
-                models.Level,
+                protocol.Level,
                 value orelse return error.MissingLevel,
             ) orelse return error.UnknownLevel;
             index += 1;
@@ -861,8 +861,7 @@ fn fail(comptime format: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 
-/// The model and the level that a core starts with.
-pub const Selected = struct { model: []const u8, level: ?models.Level };
+pub const Selected = struct { model: []const u8, level: ?protocol.Level };
 
 /// The arguments of a core, from the arguments of the UI or of the core
 /// before it. With an `id`, the new core goes on with that session. With
@@ -1275,7 +1274,7 @@ pub fn main(init: std.process.Init) !void {
     const root_agent = found_agents.root;
     var name: []const u8 = root_agent.model orelse "";
     catalogs.model = name;
-    var level = root_agent.thinking orelse models.default_level;
+    var level = root_agent.thinking orelse protocol.default_level;
     var root_cwd: ?[]const u8 = null;
     if (earlier) |earlier_session| {
         if (earlier_session.selection) |selection| {
@@ -1752,7 +1751,7 @@ const Replacer = struct {
         if (self.end) |end| end.readOn();
     }
 
-    fn run(ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: protocol.Level) anyerror {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
         defer if (self.end) |end| end.readOn();
         const selected: ?Selected = if (model) |name| .{ .model = name, .level = level } else null;
@@ -2093,7 +2092,7 @@ const CoreSetup = struct {
     catalogs: ?*Catalogs = null,
     models: []const models.Entry,
     model: ?usize,
-    level: models.Level,
+    level: protocol.Level,
     providers: []const Core.NamedProvider,
     registry: *const Registry,
     /// The Lua of the user, when there is an `init.lua`.
@@ -3508,7 +3507,7 @@ test {
     _ = @import("lua/extension.zig");
     _ = @import("lua/lua.zig");
     _ = @import("lua/LuaActor.zig");
-    _ = @import("models.zig");
+    _ = @import("providers/models.zig");
     _ = @import("protocol/protocol.zig");
     _ = @import("providers/provider.zig");
     _ = @import("tools/registry.zig");
@@ -3575,11 +3574,11 @@ test "a model flag without a name is reported" {
 test "the thinking flag sets the level" {
     try testing.expectEqual(null, (try parseFlags(&.{ "jig", "--model", "fake" })).level);
     try testing.expectEqual(
-        models.Level.max,
+        protocol.Level.max,
         (try parseFlags(&.{ "jig", "--thinking", "max", "--model", "fake" })).level.?,
     );
     try testing.expectEqual(
-        models.Level.off,
+        protocol.Level.off,
         (try parseFlags(&.{ "jig", "--model", "fake", "--thinking", "off" })).level.?,
     );
 }

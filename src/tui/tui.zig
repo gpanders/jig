@@ -13,7 +13,7 @@ const content = @import("../protocol/content.zig");
 const ui_spinner = @import("spinner.zig");
 const keys = @import("keys.zig");
 const ui_status = @import("../protocol/status.zig");
-const models = @import("../models.zig");
+const meter = @import("../protocol/meter.zig");
 const chrome = @import("chrome.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
@@ -2584,7 +2584,7 @@ pub const Tui = struct {
         };
         if (feed.usage) |message| {
             const report = message.usage;
-            status.usage = models.totalOf(report.session);
+            status.usage = meter.totalOf(report.session);
             status.cost = report.cost;
             if (report.context_window > 0) {
                 status.context = .{ .tokens = report.context_tokens, .window = report.context_window };
@@ -4107,7 +4107,7 @@ pub const Tui = struct {
                     pct,
                 });
             }
-            const total = models.totalOf(report.session);
+            const total = meter.totalOf(report.session);
             try w.print("Tokens:    in {d} · out {d} · cache r {d} / w {d}\n", .{
                 total.input,
                 total.output,
@@ -6950,7 +6950,7 @@ test "the footer shows the focused pane's agent with its model, cwd and usage" {
 }
 
 fn usageOf(model: []const u8, input: u64) !protocol.UsageReport {
-    var used: models.Used = .{};
+    var used: meter.Used = .{};
     try used.map.put(testing.allocator, try dupe(model), .{ .input = input });
     return .{
         .model = try dupe(model),
@@ -8236,7 +8236,7 @@ test "a resync clears stale usage from the footer while later usage restores it"
 
     try harness.setOptions("{\"footer\":[[\"(↑$usage.input)\"]]}");
 
-    var used: models.Used = .{};
+    var used: meter.Used = .{};
     try used.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 1000, .output = 200 });
     try harness.apply(.{ .usage = .{
         .model = try dupe("fake/model"),
@@ -8252,7 +8252,7 @@ test "a resync clears stale usage from the footer while later usage restores it"
     try harness.apply(.{ .replay_end = .{} });
     try testing.expectEqual(@as(usize, 0), tui.screen.footer_rows[0][0].len);
 
-    var restored: models.Used = .{};
+    var restored: meter.Used = .{};
     try restored.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 500 });
     try harness.apply(.{ .usage = .{
         .model = try dupe("fake/model"),

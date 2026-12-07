@@ -2,7 +2,8 @@
 //! conversation, so that it goes on when the context is nearly full.
 
 const std = @import("std");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
+const protocol = @import("../protocol/protocol.zig");
 const provider = @import("../providers/provider.zig");
 
 const Message = provider.Message;
@@ -17,8 +18,7 @@ pub const Settings = struct {
     keep_recent: u32 = 20000,
     /// The model that writes the summary. Null for the model of the session.
     model: ?[]const u8 = null,
-    /// The level of `model`. Null for the level of the session.
-    thinking: ?models.Level = null,
+    thinking: ?protocol.Level = null,
     /// Replaces the instructions that ask for the summary.
     prompt: ?[]const u8 = null,
 };

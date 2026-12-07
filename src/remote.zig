@@ -426,7 +426,7 @@ fn nextLine(
 
 const testing = std.testing;
 const helpers = @import("testing.zig");
-const models = @import("models.zig");
+const models = @import("providers/models.zig");
 const Connection = @import("core/connection.zig").Connection;
 
 const Requests = helpers.EventLog(Request);

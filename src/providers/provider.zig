@@ -1,5 +1,6 @@
 const std = @import("std");
-const models = @import("../models.zig");
+const models = @import("models.zig");
+const meter = @import("../protocol/meter.zig");
 const content = @import("../protocol/content.zig");
 const Latch = @import("../base/Latch.zig");
 const http = @import("../net/http.zig");
@@ -244,8 +245,7 @@ pub const Request = struct {
     messages: []const Message,
     tools: ToolSet,
     model: *const models.Entry,
-    /// A level that the model supports, or `off` for a model without reasoning.
-    level: models.Level = .off,
+    level: protocol.Level = .off,
     /// Overrides `model.max_output` for this request when non-null.
     max_output: ?u32 = null,
     /// Session affinity identifier for providers that declare `session_header`.
@@ -265,7 +265,7 @@ pub const ChatRequest = struct {
     agent: ?[]const u8 = null,
     system: []const u8 = "",
     messages: []const Message,
-    thinking: models.Level = .off,
+    thinking: protocol.Level = .off,
     max_output: ?u32 = null,
     /// Timeout in nanoseconds; 0 disables the timeout.
     timeout_ns: i96 = 60 * std.time.ns_per_s,
@@ -287,8 +287,7 @@ pub const ChatOutcome = union(enum) {
     oom,
 };
 
-/// The tokens one reply was billed for, or the sum over several replies.
-pub const Usage = models.Usage;
+pub const Usage = meter.Usage;
 
 pub const Finish = enum {
     stop,

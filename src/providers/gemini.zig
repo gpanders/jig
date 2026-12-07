@@ -2,7 +2,7 @@
 //! with `alt=sse`.
 
 const std = @import("std");
-const models = @import("../models.zig");
+const models = @import("models.zig");
 const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
 const Image = @import("../protocol/content.zig").Image;

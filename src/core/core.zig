@@ -2,7 +2,8 @@ const builtin = @import("builtin");
 const std = @import("std");
 
 const provider = @import("../providers/provider.zig");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
+const meter = @import("../protocol/meter.zig");
 const tools = @import("../tools/tools.zig");
 const Registry = @import("../tools/registry.zig").Registry;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
@@ -386,9 +387,7 @@ pub const Core = struct {
         /// must be set. Null when no model can be used: the core refuses
         /// prompts until a new list of models brings one.
         model: ?usize,
-        /// The reasoning level to start with. The core uses the nearest
-        /// level that the model supports.
-        level: models.Level = models.default_level,
+        level: protocol.Level = protocol.default_level,
         cwd: []const u8,
         /// The root agent's id. Empty for a new id. Copied by `init`.
         session_id: []const u8 = "",
@@ -412,8 +411,7 @@ pub const Core = struct {
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the core's allocator must own them.
         history: Journal.History.Slice = .empty,
-        /// Per-model usage carried over from an earlier conversation. Copied by `init`.
-        used: models.Used = .{},
+        used: meter.Used = .{},
         /// The last request of the earlier conversation. The core keeps a
         /// copy.
         last_request: ?Journal.Request = null,
@@ -499,7 +497,7 @@ pub const Core = struct {
     /// only on failure.
     pub const Restart = struct {
         ctx: *anyopaque,
-        run: *const fn (ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: models.Level) anyerror,
+        run: *const fn (ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: protocol.Level) anyerror,
         /// Stops reading client input before a latched restart broadcasts
         /// `restarting` and execs.
         pause: ?*const fn (ctx: *anyopaque) void = null,
@@ -526,10 +524,8 @@ pub const Core = struct {
     pub const Selection = struct {
         /// An index in `models`, or `none`.
         model: u16,
-        /// A level that the model supports.
-        level: models.Level,
-        /// The level the user asked for.
-        wanted: models.Level,
+        level: protocol.Level,
+        wanted: protocol.Level,
 
         /// Stands for no model, which only a start without a usable one has.
         const none = std.math.maxInt(u16);
@@ -565,8 +561,8 @@ pub const Core = struct {
         }
         const self = try gpa.create(Core);
         errdefer gpa.destroy(self);
-        var used = try models.cloneUsed(gpa, options.used);
-        errdefer models.freeUsed(gpa, &used);
+        var used = try meter.cloneUsed(gpa, options.used);
+        errdefer meter.freeUsed(gpa, &used);
         const new_id = Journal.newId(io);
         const sid = try gpa.dupe(u8, if (options.session_id.len > 0) options.session_id else &new_id);
         errdefer gpa.free(sid);
@@ -746,15 +742,15 @@ pub const Core = struct {
         const entries = self.models;
         self.usage_lock.lockUncancelable(self.io);
         defer self.usage_lock.unlock(self.io);
-        status.usage = models.totalOf(session.used);
-        status.cost = .of(entries, session.used);
+        status.usage = meter.totalOf(session.used);
+        status.cost = models.spent(entries, session.used);
         const list = try arena.alloc(ui_status.ModelUse, session.used.map.count());
         for (list, session.used.map.keys(), session.used.map.values()) |*item, name, usage| {
             const prices = if (models.indexOf(entries, name)) |index| entries[index].cost else null;
             item.* = .{
                 .name = try arena.dupe(u8, name),
                 .usage = usage,
-                .cost = if (prices) |known| models.cost(known, usage) else null,
+                .cost = if (prices) |known| meter.cost(known, usage) else null,
             };
         }
         status.models = list;
@@ -787,8 +783,8 @@ pub const Core = struct {
         var report: protocol.UsageReport = .{
             .model = self.gpa.dupe(u8, last.model) catch return null,
             .request = last.request,
-            .session = models.cloneUsed(self.gpa, used) catch .{},
-            .cost = .of(entries, used),
+            .session = meter.cloneUsed(self.gpa, used) catch .{},
+            .cost = models.spent(entries, used),
             .context_tokens = last.context_tokens,
             .context_window = last.context_window,
         };
@@ -800,7 +796,7 @@ pub const Core = struct {
             const index = models.indexOf(entries, name) orelse continue;
             const prices = entries[index].cost orelse continue;
             const key = self.gpa.dupe(u8, name) catch break;
-            report.costs.map.put(self.gpa, key, models.cost(prices, usage)) catch {
+            report.costs.map.put(self.gpa, key, meter.cost(prices, usage)) catch {
                 self.gpa.free(key);
                 break;
             };
@@ -828,7 +824,7 @@ pub const Core = struct {
         var each: ?*Session = session;
         while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
             // ziglint-ignore: Z026
-            models.addUsed(self.gpa, &above.used, name, usage) catch {};
+            meter.addUsed(self.gpa, &above.used, name, usage) catch {};
         }
         session.keepLast(name, usage, context);
         return self.usageReportLocked(session, entries);
@@ -838,7 +834,7 @@ pub const Core = struct {
         /// `provider/name`, empty when no model can be used. Lives as long
         /// as the core.
         model: []const u8,
-        level: models.Level,
+        level: protocol.Level,
         /// Whether the model reasons, so that `level` applies.
         reasons: bool,
     };
@@ -1205,11 +1201,7 @@ pub const Core = struct {
         }
     }
 
-    /// Selects `model`, `level` or both for the agent with the id `agent`
-    /// from any task. Its next request uses them, and the attached UIs
-    /// learn of them. Clamps `level` to the nearest level supported by the
-    /// model. An empty `agent` names the root.
-    pub fn choose(self: *Core, agent: []const u8, model: ?[]const u8, level: ?models.Level) ChooseError!void {
+    pub fn choose(self: *Core, agent: []const u8, model: ?[]const u8, level: ?protocol.Level) ChooseError!void {
         const id = id: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -1221,17 +1213,14 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .chosen = id }) catch unreachable;
     }
 
-    /// Selects `model`, `level` or both for the agent with the id `agent`
-    /// from any task, as `choose` does, but tells no UI.
-    pub fn pick(self: *Core, agent: []const u8, model: ?[]const u8, level: ?models.Level) ChooseError!Selection {
+    pub fn pick(self: *Core, agent: []const u8, model: ?[]const u8, level: ?protocol.Level) ChooseError!Selection {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const session = self.sessionWith(agent) orelse return error.UnknownAgent;
         return self.pickFor(session, model, level);
     }
 
-    /// The caller holds `status_lock`.
-    fn pickFor(self: *Core, session: *Session, model: ?[]const u8, level: ?models.Level) ChooseError!Selection {
+    fn pickFor(self: *Core, session: *Session, model: ?[]const u8, level: ?protocol.Level) ChooseError!Selection {
         var selected = session.selection;
         if (model) |name| {
             const index = models.indexOf(self.models, name) orelse
@@ -2277,8 +2266,8 @@ pub const Core = struct {
         var list: std.ArrayList(models.Info) = .empty;
         for (self.models, 0..) |entry, idx| {
             if (entry.pending) continue;
-            var supported: std.EnumArray(models.Level, bool) = .initFill(false);
-            for (std.meta.tags(models.Level)) |level| {
+            var supported: std.EnumArray(protocol.Level, bool) = .initFill(false);
+            for (std.meta.tags(protocol.Level)) |level| {
                 supported.set(level, entry.levels.get(level) != null);
             }
             try list.append(arena, .{
@@ -2643,7 +2632,7 @@ pub const Core = struct {
         var above = (opts.parent.agent orelse if (opts.place.agents) |set| set.root() else &agents.default).*;
         if (opts.parent.model) |name| above.model = name;
         if (opts.parent.thinking) |text| {
-            above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
+            above.thinking = std.meta.stringToEnum(protocol.Level, text) orelse above.thinking;
         }
         const inherited = agents.inherit(arena, opts.definition.*, above) catch
             return .{ .err = out_of_memory };
@@ -3234,7 +3223,7 @@ pub const Core = struct {
         while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
             for (child.used.map.keys(), child.used.map.values()) |model, usage| {
                 // ziglint-ignore: Z026
-                models.addUsed(self.gpa, &above.used, model, usage) catch {};
+                meter.addUsed(self.gpa, &above.used, model, usage) catch {};
             }
         }
     }
@@ -3275,7 +3264,7 @@ pub const Core = struct {
         };
     };
 
-    pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
+    pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: protocol.Level };
 
     /// Model and level used for compaction summaries, or null if unavailable.
     pub fn summaryWriter(self: *Core, now: Chosen) ?Writer {
@@ -3658,7 +3647,7 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     const attached = next.events.items[0].response.outcome.result.attach;
     try testing.expectEqualStrings("fake/narrow", attached.session.model);
     try testing.expectEqual(.low, attached.session.level);
-    try testing.expectEqual(7, models.totalOf(attached.usage.?.session).input);
+    try testing.expectEqual(7, meter.totalOf(attached.usage.?.session).input);
 }
 
 /// Outcome of a request: `ok` or the returned error code.
@@ -3695,7 +3684,7 @@ const Harness = struct {
     }
 
     fn initWith(self: *Harness, steps: []const Scripted.Step, model: *const models.Entry) !void {
-        return self.initModels(steps, model[0..1], models.default_level);
+        return self.initModels(steps, model[0..1], protocol.default_level);
     }
 
     /// Starts with the first of `entries`.
@@ -3703,7 +3692,7 @@ const Harness = struct {
         self: *Harness,
         steps: []const Scripted.Step,
         entries: []const models.Entry,
-        level: models.Level,
+        level: protocol.Level,
     ) !void {
         var options = testOptions(&.{});
         options.models = entries;
@@ -4286,8 +4275,8 @@ test "the agent records the conversation, the usage and the selection in its jou
     try testing.expectEqualStrings("[1]", messages[1].assistant.state.?.json);
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("fake/model", loaded.selection.?.model);
-    try testing.expectEqual(models.Level.high, loaded.selection.?.level);
-    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, models.totalOf(loaded.used));
+    try testing.expectEqual(protocol.Level.high, loaded.selection.?.level);
+    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, meter.totalOf(loaded.used));
 
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
@@ -4834,7 +4823,7 @@ test "agent resumes earlier history and usage on next request" {
     });
     var options = testOptions(&.{});
     options.history = history.toOwnedSlice();
-    var earlier: models.Used = .{};
+    var earlier: meter.Used = .{};
     try earlier.map.put(arena_state.allocator(), "fake/model", .{ .input = 100, .output = 5 });
     try earlier.map.put(arena_state.allocator(), "fake/gone", .{ .output = 1 });
     options.used = earlier;
@@ -6697,7 +6686,7 @@ fn hasAction(hints: []const ui_status.Hint, name: []const u8) bool {
 const FailingRestart = struct {
     asked: bool = false,
     model: ?[]const u8 = null,
-    level: ?models.Level = null,
+    level: ?protocol.Level = null,
     called: std.Io.Event = .unset,
     cancelled: std.Io.Event = .unset,
 
@@ -6710,7 +6699,7 @@ const FailingRestart = struct {
         self.cancelled.set(testing.io);
     }
 
-    fn run(ctx: *anyopaque, _: []const u8, model: ?[]const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, _: []const u8, model: ?[]const u8, level: protocol.Level) anyerror {
         const self: *FailingRestart = @ptrCast(@alignCast(ctx));
         self.asked = true;
         self.model = model;
@@ -6990,7 +6979,7 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expect(restart.asked);
     // The full name, because the name alone can be in more than one provider.
     try testing.expectEqualStrings("fake/plain", restart.model.?);
-    try testing.expectEqual(models.default_level, restart.level.?);
+    try testing.expectEqual(protocol.default_level, restart.level.?);
     // After a restart result no UI is attached.
     try testing.expectEqual(.not_attached, try harness.roundTrip(.{ .restart = .{} }));
     try harness.attachAgain();
@@ -7873,7 +7862,7 @@ test "history entries keep journal record ids across compaction and resume" {
     if (loaded.cwd) |cwd| testing.allocator.free(cwd);
     if (loaded.last_request) |last| testing.allocator.free(last.model);
     var used = loaded.used;
-    defer models.freeUsed(testing.allocator, &used);
+    defer meter.freeUsed(testing.allocator, &used);
 
     var resumed_options = compactingOptions();
     resumed_options.journal = reopened;
@@ -10205,7 +10194,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
     try harness.run("go");
     try harness.script.waitForCount(5);
     try testing.expectEqualStrings("fake/narrow", harness.core.current("s/1").model);
-    try testing.expectEqual(models.Level.low, harness.core.current("s/1").level);
+    try testing.expectEqual(protocol.Level.low, harness.core.current("s/1").level);
     try testing.expectEqualStrings("fake/narrow", harness.core.current("s/2").model);
     try testing.expect(!std.mem.eql(u8, "fake/narrow", harness.core.current("").model));
     harness.script.release();
@@ -10213,7 +10202,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
     harness.script.released.reset();
     try testing.expectEqualStrings("narrow", harness.script.answered(2).?.model);
     try testing.expectEqualStrings("narrow", harness.script.answered(4).?.model);
-    try testing.expectEqual(models.Level.low, harness.script.answered(4).?.level);
+    try testing.expectEqual(protocol.Level.low, harness.script.answered(4).?.level);
 
     _ = try harness.setModel("plain");
     try harness.runAndWake("again");
@@ -15377,7 +15366,7 @@ test "each request names the model and a reasoning level that the model supports
     try harness.run("go");
 
     try testing.expectEqualStrings("leveled", harness.request(0).model);
-    try testing.expectEqual(models.Level.high, harness.request(0).level);
+    try testing.expectEqual(protocol.Level.high, harness.request(0).level);
 }
 
 const choices = [_]models.Entry{
@@ -15469,7 +15458,7 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
     try testing.expectEqualStrings("fake/c", names[0]);
     try testing.expectEqualStrings("fake/b", names[2]);
     try testing.expectEqualStrings("fake/b", harness.core.current("").model);
-    try testing.expectEqual(models.Level.high, harness.core.current("").level);
+    try testing.expectEqual(protocol.Level.high, harness.core.current("").level);
     try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.id, "later", null));
 
     try harness.run("go");
@@ -15882,7 +15871,7 @@ test "a UI receives catalog download progress" {
     try expectActivity(&harness.log, null);
 }
 
-fn expectSelection(harness: *Harness, model: []const u8, level: ?models.Level) !void {
+fn expectSelection(harness: *Harness, model: []const u8, level: ?protocol.Level) !void {
     const selected = harness.selection().?;
     try testing.expectEqualStrings(model, selected.model);
     try testing.expectEqual(level, selected.level);
@@ -15904,15 +15893,15 @@ test "attach reports model catalog and reasoning level, and selection validates 
 
     const session = log.events.items[0].response.outcome.result.attach.session;
     try testing.expectEqualStrings("fake/wide", session.model);
-    try testing.expectEqual(models.Level.high, session.level.?);
+    try testing.expectEqual(protocol.Level.high, session.level.?);
     try testing.expectEqual(@as(usize, 3), session.models.len);
     try testing.expectEqualStrings("fake/wide", session.models[0].name);
-    try testing.expectEqualSlices(models.Level, &.{ .off, .low, .high }, session.models[0].levels);
+    try testing.expectEqualSlices(protocol.Level, &.{ .off, .low, .high }, session.models[0].levels);
     // The model without a provider is not there.
     try testing.expectEqualStrings("fake/plain", session.models[1].name);
     try testing.expectEqual(@as(usize, 0), session.models[1].levels.len);
     try testing.expectEqualStrings("fake/narrow", session.models[2].name);
-    try testing.expectEqualSlices(models.Level, &.{ .low, .medium }, session.models[2].levels);
+    try testing.expectEqualSlices(protocol.Level, &.{ .low, .medium }, session.models[2].levels);
 
     // Reattach harness log to exercise agent id validation and root /0 alias.
     try harness.sendFrom(log.deliveries(), .detach);
@@ -15935,7 +15924,7 @@ test "attach reports model catalog and reasoning level, and selection validates 
             } }),
         );
     }
-    for ([_][]const u8{ "s", "s/0" }, [_]models.Level{ .off, .low }) |id, level| {
+    for ([_][]const u8{ "s", "s/0" }, [_]protocol.Level{ .off, .low }) |id, level| {
         try testing.expectEqual(
             .ok,
             try harness.roundTrip(.{ .set_thinking = .{
@@ -15989,7 +15978,7 @@ test "external model choice notifies UI and applies to next request" {
     try harness.core.choose(harness.core.id, "narrow", null);
     // Seen at once by the one that chose.
     try testing.expectEqualStrings("fake/narrow", harness.core.current("").model);
-    try testing.expectEqual(models.Level.medium, harness.core.current("").level);
+    try testing.expectEqual(protocol.Level.medium, harness.core.current("").level);
     try harness.log.waitFor(.selection, 1);
     try expectSelection(&harness, "fake/narrow", .medium);
 
@@ -16003,7 +15992,7 @@ test "external model choice notifies UI and applies to next request" {
 
     try harness.run("go");
     try testing.expectEqualStrings("narrow", harness.request(0).model);
-    try testing.expectEqual(models.Level.low, harness.request(0).level);
+    try testing.expectEqual(protocol.Level.low, harness.request(0).level);
 
     // The level that was chosen comes back with a model that has it.
     _ = try harness.setModel("wide");
@@ -16026,9 +16015,9 @@ test "a change during a request applies from the next request of the same prompt
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqualStrings("wide", harness.request(0).model);
-    try testing.expectEqual(models.Level.high, harness.request(0).level);
+    try testing.expectEqual(protocol.Level.high, harness.request(0).level);
     try testing.expectEqualStrings("narrow", harness.request(1).model);
-    try testing.expectEqual(models.Level.low, harness.request(1).level);
+    try testing.expectEqual(protocol.Level.low, harness.request(1).level);
 }
 
 const priced_model: models.Entry = .{
@@ -16136,14 +16125,14 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
     };
     try testing.expectEqual(1, theirs.items.len);
     try testing.expectEqual(provider.Usage{ .input = 7 }, theirs.items[0].request);
-    try testing.expectEqual(7, models.totalOf(theirs.items[0].session).input);
+    try testing.expectEqual(7, meter.totalOf(theirs.items[0].session).input);
     try testing.expectEqual(@as(u64, 7), theirs.items[0].context_tokens);
 
     try testing.expectEqual(3, mine.items.len);
     try testing.expectEqual(provider.Usage{ .input = 300 }, mine.items[1].request);
-    try testing.expectEqual(307, models.totalOf(mine.items[1].session).input);
+    try testing.expectEqual(307, meter.totalOf(mine.items[1].session).input);
     try testing.expectEqual(@as(u64, 300), mine.items[1].context_tokens);
-    try testing.expectEqual(627, models.totalOf(mine.items[2].session).input);
+    try testing.expectEqual(627, meter.totalOf(mine.items[2].session).input);
     try testing.expectEqual(@as(u64, 320), mine.items[2].context_tokens);
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
@@ -16202,7 +16191,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
     try harness.core.fillUsage(arena, &status);
-    try testing.expectEqual(models.Spent{ .unpriced = 1 }, status.cost);
+    try testing.expectEqual(meter.Spent{ .unpriced = 1 }, status.cost);
     try testing.expectEqual(null, status.models[0].cost);
     try testing.expectEqual(null, status.context);
 
@@ -16215,7 +16204,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
     try testing.expectEqual(0, status.cost.unpriced);
     try harness.log.waitFor(.usage, 2);
     const reports = try harness.usage(arena);
-    try testing.expectEqual(models.Spent{ .unpriced = 1 }, reports[0].cost);
+    try testing.expectEqual(meter.Spent{ .unpriced = 1 }, reports[0].cost);
     try testing.expectEqual(0, reports[0].costs.map.count());
     try testing.expectApproxEqAbs(@as(f64, 0.009), reports[1].cost.usd, 1e-12);
 }

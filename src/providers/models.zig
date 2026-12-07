@@ -1,35 +1,10 @@
 //! The models built into jig, as plain data.
 
 const std = @import("std");
+const protocol = @import("../protocol/protocol.zig");
+const meter = @import("../protocol/meter.zig");
 
-/// The tokens one reply was billed for, or the sum over several replies.
-pub const Usage = struct {
-    /// Prompt tokens that were not read from a cache.
-    input: u64 = 0,
-    /// Includes reasoning tokens.
-    output: u64 = 0,
-    /// Prompt tokens read from a cache.
-    cache_read: u64 = 0,
-    /// Prompt tokens written to a cache.
-    cache_write: u64 = 0,
-
-    pub fn total(self: Usage) u64 {
-        return self.input + self.output + self.cache_read + self.cache_write;
-    }
-
-    pub fn add(self: *Usage, other: Usage) void {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-    }
-};
-
-/// How much the model reasons before it answers.
-pub const Level = enum { off, low, medium, high, max };
-
-/// The level a session starts with when the user picks none.
-pub const default_level: Level = .medium;
+const Level = protocol.Level;
 
 /// The API that a model is asked through.
 pub const Shape = enum { chat_completions, anthropic_messages, openai_responses, gemini };
@@ -50,14 +25,6 @@ pub fn defaultCredentialHeader(shape: Shape) CredentialHeader {
         .chat_completions, .openai_responses => .{ .name = "authorization", .scheme = "Bearer" },
     };
 }
-
-/// Prices in USD per million tokens.
-pub const Cost = struct {
-    input: f64 = 0,
-    output: f64 = 0,
-    cache_read: f64 = 0,
-    cache_write: f64 = 0,
-};
 
 /// Options of the chat completions API. Null leaves a field to the server.
 pub const ChatCompletionsOptions = struct {
@@ -108,8 +75,7 @@ pub const Entry = struct {
     /// The most tokens one reply may hold.
     max_output: u32,
     compaction: CompactionLimits = .{},
-    /// Null when the price is unknown.
-    cost: ?Cost = null,
+    cost: ?meter.Cost = null,
     /// Stands for a model of a catalog that has not come yet. It cannot
     /// be selected.
     pending: bool = false,
@@ -136,7 +102,7 @@ pub const Info = struct {
     max_output: u32,
     images: bool,
     levels: std.EnumArray(Level, bool),
-    cost: ?Cost,
+    cost: ?meter.Cost,
 };
 
 /// Where in `list` the model `name` is. `name` is `provider/name`, or the
@@ -180,9 +146,15 @@ pub fn fullNames(arena: std.mem.Allocator, list: []const Entry) std.mem.Allocato
     return names;
 }
 
-/// The level nearest to `level` that the model supports: `level` itself, else
-/// the next higher one, else the next lower one. `off` for a model without
-/// reasoning.
+pub fn spent(entries: []const Entry, used: meter.Used) meter.Spent {
+    var total: meter.Spent = .{};
+    for (used.map.keys(), used.map.values()) |name, usage| {
+        const prices = if (indexOf(entries, name)) |index| entries[index].cost else null;
+        if (prices) |known| total.usd += meter.cost(known, usage) else total.unpriced += 1;
+    }
+    return total;
+}
+
 pub fn clamp(entry: *const Entry, level: Level) Level {
     const all = std.enums.values(Level);
     const start = @backingInt(level);
@@ -209,62 +181,6 @@ pub fn reasons(entry: *const Entry) bool {
         }
     }
     return false;
-}
-
-/// Cumulative session token usage keyed by `provider/name`.
-pub const Used = std.json.ArrayHashMap(Usage);
-
-/// Accumulates `usage` for model `name` into `used` (keys owned by `gpa`).
-pub fn addUsed(gpa: std.mem.Allocator, used: *Used, name: []const u8, usage: Usage) error{OutOfMemory}!void {
-    if (used.map.getPtr(name)) |known| return known.add(usage);
-    const key = try gpa.dupe(u8, name);
-    errdefer gpa.free(key);
-    try used.map.put(gpa, key, usage);
-}
-
-pub fn cloneUsed(gpa: std.mem.Allocator, used: Used) error{OutOfMemory}!Used {
-    var copy: Used = .{};
-    errdefer freeUsed(gpa, &copy);
-    try copy.map.ensureTotalCapacity(gpa, used.map.count());
-    for (used.map.keys(), used.map.values()) |name, usage| try addUsed(gpa, &copy, name, usage);
-    return copy;
-}
-
-pub fn freeUsed(gpa: std.mem.Allocator, used: *Used) void {
-    for (used.map.keys()) |name| gpa.free(name);
-    used.map.deinit(gpa);
-}
-
-/// What every model of `used` used together.
-pub fn totalOf(used: Used) Usage {
-    var total: Usage = .{};
-    for (used.map.values()) |usage| total.add(usage);
-    return total;
-}
-
-/// What `used` costs at the prices of `entries`.
-pub const Spent = struct {
-    usd: f64 = 0,
-    /// The models without a price, whose use `usd` leaves out.
-    unpriced: u32 = 0,
-
-    pub fn of(entries: []const Entry, used: Used) Spent {
-        var spent: Spent = .{};
-        for (used.map.keys(), used.map.values()) |name, usage| {
-            const prices = if (indexOf(entries, name)) |index| entries[index].cost else null;
-            if (prices) |known| spent.usd += cost(known, usage) else spent.unpriced += 1;
-        }
-        return spent;
-    }
-};
-
-/// What `usage` costs at these prices, in USD.
-pub fn cost(prices: Cost, usage: Usage) f64 {
-    const per_million = 1_000_000.0;
-    return (prices.input * @as(f64, @floatFromInt(usage.input)) +
-        prices.output * @as(f64, @floatFromInt(usage.output)) +
-        prices.cache_read * @as(f64, @floatFromInt(usage.cache_read)) +
-        prices.cache_write * @as(f64, @floatFromInt(usage.cache_write))) / per_million;
 }
 
 const testing = std.testing;
@@ -320,18 +236,6 @@ test "the full name of a model is its provider and its name" {
     const name = try fullName(testing.allocator, &entry);
     defer testing.allocator.free(name);
     try testing.expectEqualStrings("p/org/c", name);
-}
-
-test "the cost is each token count at its price per million" {
-    const prices: Cost = .{ .input = 2, .output = 10, .cache_read = 1, .cache_write = 4 };
-    try testing.expectEqual(@as(f64, 0), cost(prices, .{}));
-    try testing.expectApproxEqAbs(@as(f64, 2), cost(prices, .{ .input = 1_000_000 }), 1e-9);
-    try testing.expectApproxEqAbs(
-        @as(f64, 3.7),
-        cost(prices, .{ .input = 1_000_000, .output = 100_000, .cache_read = 500_000, .cache_write = 50_000 }),
-        1e-9,
-    );
-    try testing.expectApproxEqAbs(@as(f64, 0.000012), cost(prices, .{ .cache_read = 12 }), 1e-12);
 }
 
 test "a level the model lacks becomes the next higher one, else the next lower one" {

@@ -2,7 +2,7 @@
 //! sends only the messages after that reply.
 
 const std = @import("std");
-const models = @import("../models.zig");
+const models = @import("models.zig");
 const provider = @import("provider.zig");
 const http = @import("http.zig");
 

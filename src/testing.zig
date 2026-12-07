@@ -5,7 +5,6 @@ const std = @import("std");
 
 const protocol = @import("protocol/protocol.zig");
 const provider = @import("providers/provider.zig");
-const models = @import("models.zig");
 const Latch = @import("base/Latch.zig");
 
 const test_options = @import("test_options");
@@ -62,7 +61,7 @@ pub const Scripted = struct {
         model: []const u8,
         /// The model's name in the provider's API.
         id: []const u8,
-        level: models.Level,
+        level: protocol.Level,
         max_output: ?u32 = null,
         /// The index of the step that answered it. Null when no step did.
         step: ?usize,

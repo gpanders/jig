@@ -5,7 +5,7 @@ const std = @import("std");
 const provider = @import("../providers/provider.zig");
 const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
-const models = @import("../models.zig");
+const models = @import("../providers/models.zig");
 const protocol = @import("../protocol/protocol.zig");
 const agents = @import("../prompt/agents.zig");
 const content = @import("../protocol/content.zig");
@@ -3051,7 +3051,7 @@ fn pick(
     method: std.meta.Tag(Request.Method),
     agent: []const u8,
     model: ?[]const u8,
-    level: ?models.Level,
+    level: ?protocol.Level,
 ) void {
     const selected = self.core.pick(agent, model, level) catch |err| return self.fail(reply, switch (err) {
         error.UnknownAgent => .unknown_agent,
@@ -3467,10 +3467,10 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
     }
     for (self.core.models, 0..) |*entry, index| {
         if (!self.selectable(index)) continue;
-        var levels: std.ArrayList(models.Level) = .empty;
+        var levels: std.ArrayList(protocol.Level) = .empty;
         defer levels.deinit(gpa);
         if (models.reasons(entry)) {
-            for (std.enums.values(models.Level)) |level| {
+            for (std.enums.values(protocol.Level)) |level| {
                 if (entry.levels.get(level) != null) try levels.append(gpa, level);
             }
         }

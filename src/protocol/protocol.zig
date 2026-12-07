@@ -4,7 +4,7 @@
 const std = @import("std");
 const owned = @import("../base/owned.zig");
 
-const models = @import("../models.zig");
+const meter = @import("meter.zig");
 const dialogs = @import("dialog.zig");
 const actions = @import("actions.zig");
 pub const ui_content = @import("content.zig");
@@ -73,8 +73,8 @@ pub const Content = ui_content.Content;
 pub const Part = ui_content.Part;
 pub const Body = ui_content.Body;
 pub const Bundle = ui_content.Bundle;
-pub const Usage = models.Usage;
-pub const Used = models.Used;
+pub const Usage = meter.Usage;
+pub const Used = meter.Used;
 
 /// An agent's last provider request and context size, and the totals of
 /// the agent and the agents below it, with what they cost.
@@ -84,8 +84,7 @@ pub const UsageReport = struct {
     request: Usage,
     /// By model, also those of the agents below it.
     session: Used,
-    /// The cost of `session` at the current prices.
-    cost: models.Spent = .{},
+    cost: meter.Spent = .{},
     /// In USD, by model. A model without a price is not in it.
     costs: std.json.ArrayHashMap(f64) = .{},
     /// How many tokens the agent's conversation holds after this request.
@@ -157,7 +156,9 @@ pub const Status = struct {
     }
 };
 
-pub const Level = models.Level;
+pub const Level = enum { off, low, medium, high, max };
+
+pub const default_level: Level = .medium;
 pub const Action = Available;
 pub const Dialog = dialogs.Dialog;
 /// An action of the core that can run now.
@@ -214,8 +215,7 @@ pub const Session = struct {
         /// The levels that it supports, in order. Empty for a model
         /// without reasoning.
         levels: []const Level = &.{},
-        /// Its prices. Null when they are unknown.
-        cost: ?models.Cost = null,
+        cost: ?meter.Cost = null,
     };
 
     pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
