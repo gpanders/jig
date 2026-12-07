@@ -94,7 +94,7 @@ pub const Scripted = struct {
             if (self.count() >= n) return;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
-        return error.Timeout;
+        return self.timedOut();
     }
 
     /// Waits until a request came for step `index`.
@@ -102,6 +102,27 @@ pub const Scripted = struct {
         for (0..10_000) |_| {
             if (self.answered(index) != null) return;
             try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return self.timedOut();
+    }
+
+    /// Prints each request that came, with its step and the last line of its first prompt.
+    fn timedOut(self: *Scripted) error{Timeout} {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        std.debug.print("the wait timed out after {d} requests\n", .{self.requests.items.len});
+        for (self.requests.items, 0..) |request, index| {
+            const first: []const u8 = for (request.messages) |message| switch (message) {
+                .user => |prompt| break prompt.text,
+                else => {},
+            } else "";
+            const last_line = first[if (std.mem.findScalarLast(u8, first, '\n')) |at| at + 1 else 0..];
+            std.debug.print("  request {d}: step {?d}, prompt \"{s}\", {d} messages\n", .{
+                index,
+                request.step,
+                last_line,
+                request.messages.len,
+            });
         }
         return error.Timeout;
     }
