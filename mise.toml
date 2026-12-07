@@ -14,6 +14,7 @@ test-tsan = "zig build test -Dtsan"
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
 fuzz = "zig build test --fuzz"
+lint-approve = "bs build lint-approve"
 web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
 
 [tasks.lint]

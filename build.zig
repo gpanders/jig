@@ -184,6 +184,18 @@ pub fn build(b: *std.Build) void {
     b.step("lint", "Check the rules of jig's source layout").dependOn(&run_lint.step);
     const lint_tests = b.addTest(.{ .root_module = lint_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(lint_tests).step);
+
+    const approve_module = b.createModule(.{
+        .root_source_file = b.path("lint/approve.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const run_approve = b.addRunArtifact(b.addExecutable(.{ .name = "approve", .root_module = approve_module }));
+    run_approve.setCwd(b.path("."));
+    run_approve.addArg("lint/config.zon");
+    b.step("lint-approve", "Approve the new comments that a person wrote").dependOn(&run_approve.step);
+    const approve_tests = b.addTest(.{ .root_module = approve_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(approve_tests).step);
 }
 
 fn configureTestRun(

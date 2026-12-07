@@ -11,6 +11,7 @@ pub const Config = struct {
     root: []const u8,
     doc_exempt: []const []const u8 = &.{},
     data: []const u8,
+    agent: []const u8 = "agent",
 };
 
 pub const Data = struct {
@@ -29,21 +30,7 @@ pub const Approved = struct {
 };
 
 pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
-    const text = try Io.Dir.cwd().readFileAllocOptions(io, config.data, arena, .limited(16 << 20), .of(u8), 0);
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const data = std.zon.parse.fromSlice(Data, .{
-        .gpa = arena,
-        .arena = arena,
-        .source = text,
-        .diagnostics = &diagnostics,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        error.ParseZon => {
-            diagnostics.log(config.data);
-            return err;
-        },
-    };
-
+    const data = try readData(arena, io, config.data);
     const sources = try Source.all(arena, io, config.root);
     for (sources) |source| try checkFile(arena, config, data, source.path, source.ast, findings);
     for (data.baseline) |entry| {
@@ -61,6 +48,29 @@ pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(
     }
 }
 
+pub fn readData(arena: Allocator, io: Io, path: []const u8) !Data {
+    const text = try Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(16 << 20), .of(u8), 0);
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    return std.zon.parse.fromSlice(Data, .{
+        .gpa = arena,
+        .arena = arena,
+        .source = text,
+        .diagnostics = &diagnostics,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.ParseZon => {
+            diagnostics.log(path);
+            return err;
+        },
+    };
+}
+
+pub fn allowed(data: Data, path: []const u8) u32 {
+    return for (data.baseline) |entry| {
+        if (std.mem.eql(u8, entry.path, path)) break entry.lines;
+    } else 0;
+}
+
 const code = "J004";
 
 fn checkFile(
@@ -71,70 +81,82 @@ fn checkFile(
     ast: Ast,
     findings: *std.ArrayList(Finding),
 ) Allocator.Error!void {
-    const counted = count(config, data, path, ast);
-    const allowed = for (data.baseline) |entry| {
-        if (std.mem.eql(u8, entry.path, path)) break entry.lines;
-    } else 0;
-    if (counted.lines == allowed) return;
+    const counted = try commentLines(arena, config, data, path, ast);
+    const limit = allowed(data, path);
+    if (counted.len == limit) return;
 
-    const fix = if (counted.lines > allowed)
+    const fix = if (counted.len > limit)
         "remove the new comments"
     else
         try arena.print("lower it in {s}", .{config.data});
     try findings.append(arena, .{
         .code = code,
         .path = try arena.print("{s}/{s}", .{ config.root, path }),
-        .line = counted.first_line,
+        .line = if (counted.len > 0) counted[0].number else 1,
         .message = try arena.print("{d} comment lines, the baseline allows {d}: {s} (D-69)", .{
-            counted.lines,
-            allowed,
+            counted.len,
+            limit,
             fix,
         }),
     });
 }
 
-const Counted = struct {
-    lines: u32 = 0,
-    first_line: usize = 1,
-    first_offset: ?usize = null,
+pub const Line = struct {
+    number: usize,
+    hash: u64,
 };
 
-fn count(config: Config, data: Data, path: []const u8, ast: Ast) Counted {
+pub fn commentLines(
+    arena: Allocator,
+    config: Config,
+    data: Data,
+    path: []const u8,
+    ast: Ast,
+) Allocator.Error![]const Line {
     const exempt = for (config.doc_exempt) |prefix| {
         if (std.mem.startsWith(u8, path, prefix)) break true;
     } else false;
-    var counted: Counted = .{};
+    var counted: std.ArrayList(Line) = .empty;
+    var number: usize = 1;
+    var position: usize = 0;
     var gap_start: usize = 0;
     for (ast.tokens.items(.tag), ast.tokens.items(.start), 0..) |tag, start, index| {
-        var offset = gap_start;
-        var lines = std.mem.splitScalar(u8, ast.source[gap_start..start], '\n');
-        while (lines.next()) |line| : (offset += line.len + 1) {
+        var gap_number = number + std.mem.countScalar(u8, ast.source[position..gap_start], '\n');
+        var gap = std.mem.splitScalar(u8, ast.source[gap_start..start], '\n');
+        while (gap.next()) |line| : (gap_number += 1) {
             const at = std.mem.find(u8, line, "//") orelse continue;
             if (std.mem.startsWith(u8, line[at..], "// ziglint-ignore")) continue;
-            add(&counted, data, path, line, offset);
+            try add(arena, &counted, data, path, line, gap_number);
         }
 
+        number += std.mem.countScalar(u8, ast.source[position..start], '\n');
+        position = start;
         const slice = ast.tokenSlice(@intCast(index));
         switch (tag) {
-            .doc_comment, .container_doc_comment => if (!exempt) add(&counted, data, path, slice, start),
+            .doc_comment, .container_doc_comment => if (!exempt) try add(arena, &counted, data, path, slice, number),
             else => {},
         }
 
         gap_start = start + slice.len;
     }
 
-    if (counted.first_offset) |offset| counted.first_line = std.mem.countScalar(u8, ast.source[0..offset], '\n') + 1;
-    return counted;
+    return counted.items;
 }
 
-fn add(counted: *Counted, data: Data, path: []const u8, line: []const u8, offset: usize) void {
+fn add(
+    arena: Allocator,
+    counted: *std.ArrayList(Line),
+    data: Data,
+    path: []const u8,
+    line: []const u8,
+    number: usize,
+) Allocator.Error!void {
     const hash = hashLine(line);
     for (data.approved) |entry| {
         if (entry.hash == hash and std.mem.eql(u8, entry.path, path)) return;
     }
 
-    counted.lines += 1;
-    if (counted.first_offset == null) counted.first_offset = offset;
+    try counted.append(arena, .{ .number = number, .hash = hash });
 }
 
 pub fn hashLine(line: []const u8) u64 {
