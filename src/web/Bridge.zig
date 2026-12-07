@@ -34,9 +34,9 @@ pub const Client = struct {
     bridge: *Bridge,
     token: [16]u8,
     fd: std.posix.fd_t,
-    target: Cores.Target,
-    live_path: ?[]u8,
-    runtime_parent: []const u8,
+    sock_path: []u8,
+    session_id: []u8,
+    was_spawned: bool,
     write_lock: Io.Mutex = .init,
     queue_lock: Io.Mutex = .init,
     queue_ready: Io.Event = .unset,
@@ -65,7 +65,8 @@ pub const Client = struct {
         file.close(self.io);
         for (self.queue.items[self.queue_head..]) |ev| ev.deinit(gpa);
         self.queue.deinit(gpa);
-        if (self.live_path) |p| gpa.free(p);
+        if (self.sock_path.len > 0) gpa.free(self.sock_path);
+        if (self.session_id.len > 0) gpa.free(self.session_id);
         self.* = undefined;
         gpa.destroy(self);
     }
@@ -205,9 +206,11 @@ pub const Client = struct {
 
         const expected = self.closed.load(.acquire) or self.bridge.stopping.load(.acquire);
         if (!expected) {
-            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena_state.deinit();
-            if (self.target.settle(arena_state.allocator(), self.io, self.runtime_parent) == .end) {
+            const settled: Cores.Settle = if (self.bridge.cores) |cores|
+                cores.settleSession(self.sock_path, self.session_id, self.was_spawned)
+            else
+                Cores.settleLive(self.io, self.sock_path, 2_000);
+            if (settled == .end) {
                 self.push(.end);
             }
             self.closeQueue();
@@ -220,6 +223,7 @@ const Bridge = @This();
 gpa: Allocator,
 io: Io,
 runtime_parent: []const u8,
+cores: ?*Cores = null,
 disconnect_grace_ms: u64 = 2_000,
 lock: Io.Mutex = .init,
 clients: std.array_hash_map.String(*Client) = .empty,
@@ -249,7 +253,7 @@ const connect_tw = tripwire.Module(enum {
     spawn_reader,
 }, error{ OutOfMemory, Stopping, ConcurrencyUnavailable });
 
-pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
+pub fn connect(self: *Bridge, arena: Allocator, sid: []const u8, target: Cores.Target) !*Client {
     if (self.stopping.load(.acquire)) return error.Stopping;
     const sock_path = try target.socketPath(arena, self.io, self.runtime_parent);
     const addr = try shims.unixAddress(sock_path);
@@ -263,11 +267,10 @@ pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
         }
 
         try connect_tw.check(.live_copy);
-        const live_copy: ?[]u8 = switch (target) {
-            .live => |p| try self.gpa.dupe(u8, p),
-            .spawned => null,
-        };
-        errdefer if (live_copy) |p| self.gpa.free(p);
+        const sock_copy = try self.gpa.dupe(u8, sock_path);
+        errdefer self.gpa.free(sock_copy);
+        const sid_copy: []u8 = if (sid.len > 0) try self.gpa.dupe(u8, sid) else &.{};
+        errdefer if (sid_copy.len > 0) self.gpa.free(sid_copy);
 
         try connect_tw.check(.alloc_client);
         const c = try self.gpa.create(Client);
@@ -279,9 +282,9 @@ pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
             .bridge = self,
             .token = std.fmt.bytesToHex(raw_token, .lower),
             .fd = fd,
-            .target = if (live_copy) |p| .{ .live = p } else target,
-            .live_path = live_copy,
-            .runtime_parent = self.runtime_parent,
+            .sock_path = sock_copy,
+            .session_id = sid_copy,
+            .was_spawned = target == .spawned,
         };
         break :initClient c;
     };
@@ -393,6 +396,24 @@ pub fn notifyReload(self: *Bridge, timeout_ms: u64) void {
     }
 }
 
+pub fn endSessionOpaque(ctx: *anyopaque, sid: []const u8) void {
+    const self: *Bridge = @ptrCast(@alignCast(ctx));
+    self.endSession(sid);
+}
+
+pub fn endSession(self: *Bridge, sid: []const u8) void {
+    if (sid.len == 0) return;
+    const snapshot = self.snapshotClients();
+    defer self.releaseSnapshot(snapshot);
+    for (snapshot) |client| {
+        if (!std.mem.eql(u8, client.session_id, sid)) continue;
+        client.closed.store(true, .release);
+        client.push(.end);
+        client.closeQueue();
+        client.shutdownSocket();
+    }
+}
+
 pub fn closeAll(self: *Bridge) void {
     self.stopping.store(true, .release);
     const snapshot = self.snapshotClients();
@@ -437,9 +458,9 @@ test "a browser that reads slowly gets every message from the core" {
         .bridge = &bridge,
         .token = @splat('0'),
         .fd = fds[0],
-        .target = .{ .live = "" },
-        .live_path = null,
-        .runtime_parent = "",
+        .sock_path = &.{},
+        .session_id = &.{},
+        .was_spawned = false,
         .queue_limit = 4,
     };
     defer client.release();
@@ -483,7 +504,7 @@ test "connect fails cleanly when the bridge is stopping" {
     defer bridge.deinit();
     bridge.closeAll();
 
-    try testing.expectError(error.Stopping, bridge.connect(arena, .{ .live = sock_path }));
+    try testing.expectError(error.Stopping, bridge.connect(arena, "", .{ .live = sock_path }));
 }
 
 test "connect cleans up across all tripwire failure points" {
@@ -511,7 +532,7 @@ test "connect cleans up across all tripwire failure points" {
         defer bridge.deinit();
 
         connect_tw.errorAlways(point, expected);
-        try testing.expectError(expected, bridge.connect(arena, .{ .live = sock_path }));
+        try testing.expectError(expected, bridge.connect(arena, "", .{ .live = sock_path }));
         try connect_tw.end(.reset);
         try testing.expect(!bridge.hasClients());
     }

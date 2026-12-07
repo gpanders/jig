@@ -364,3 +364,23 @@ test("header and tab bar buttons open splits and tabs", { skip }, async () => {
   await evaluate(`press(1, "Close pane")`);
   await until(`document.querySelectorAll(".pane").length === 1`);
 });
+
+test("unloading a loaded session stops its core and allows deleting it", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "ping")`);
+  await until(`paneText(0).includes("pong") && location.hash.length > 1`);
+  const id = await evaluate(`decodeURIComponent(location.hash.slice(1))`);
+  const row = `.session-row:has(.session[data-session="${id}"])`;
+
+  await until(`document.querySelector(${JSON.stringify(`${row} .unload-session`)})`);
+  assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(`${row} button[aria-label="Delete session"]`)}))`), false);
+
+  await evaluate(`document.querySelector(${JSON.stringify(`${row} .unload-session`)}).click()`);
+  await until(`document.querySelector(${JSON.stringify(`${row} button[aria-label="Delete session"]`)})`);
+  assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(`${row} .unload-session`)}))`), false);
+
+  await evaluate(`document.querySelector(${JSON.stringify(`${row} button[aria-label="Delete session"]`)}).click()`);
+  await until(`document.querySelector(".confirm-yes")`);
+  await evaluate(`document.querySelector(".confirm-yes").click()`);
+  await until(`!document.querySelector(${JSON.stringify(`.session[data-session="${id}"]`)})`);
+});

@@ -28,16 +28,6 @@ pub const Target = union(enum) {
             },
         };
     }
-
-    pub fn settle(self: Target, arena: Allocator, io: Io, runtime_parent: []const u8) Settle {
-        return switch (self) {
-            .spawned => |core| {
-                _ = core.socketPath(arena, runtime_parent, 10_000) catch return .end;
-                return .restart;
-            },
-            .live => |path| settleLive(io, path, 2_000),
-        };
-    }
 };
 
 /// A `jig serve --stdio` core started by the proxy. Its stdin stays open while
@@ -450,6 +440,61 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]cons
     return core.currentId(arena) orelse error.Unavailable;
 }
 
+pub const UnloadError = error{ NotFound, NotLoaded, External, OutOfMemory };
+
+pub fn unloadSession(
+    self: *Cores,
+    arena: Allocator,
+    sid: []const u8,
+    ctx: *anyopaque,
+    on_disconnect: *const fn (*anyopaque, []const u8) void,
+) UnloadError!void {
+    self.open_lock.lockUncancelable(self.io);
+    defer self.open_lock.unlock(self.io);
+
+    if (!session_dirs.validSessionId(sid)) return error.NotFound;
+
+    self.lock.lockUncancelable(self.io);
+    var found: ?*SpawnedCore = null;
+    for (self.started.items, 0..) |core, idx| {
+        core.state_lock.lockUncancelable(self.io);
+        const matches = if (core.id) |id| std.mem.eql(u8, id, sid) else false;
+        core.state_lock.unlock(self.io);
+        if (matches) {
+            found = self.started.swapRemove(idx);
+            if (self.first) |first| switch (first) {
+                .spawned => |first_core| if (first_core == found.?) {
+                    self.first = null;
+                },
+                .live => {},
+            };
+            break;
+        }
+    }
+    self.lock.unlock(self.io);
+
+    const core = found orelse {
+        const sock = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
+        if (socketAccepts(self.io, sock)) return error.External;
+        return error.NotLoaded;
+    };
+
+    on_disconnect(ctx, sid);
+    _ = core.closeAndDestroy();
+    self.changed.set(self.io);
+}
+
+pub fn settleSession(self: *Cores, sock_path: []const u8, sid: []const u8, was_spawned: bool) Settle {
+    if (!was_spawned) return settleLive(self.io, sock_path, 2_000);
+    const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + 10_000;
+    while (Io.Clock.awake.now(self.io).toMilliseconds() < deadline_ms) {
+        if (sid.len > 0 and self.findSpawned(sid) == null) return .end;
+        if (socketAccepts(self.io, sock_path)) return .restart;
+        self.io.sleep(.fromMilliseconds(100), .awake) catch return .end;
+    }
+    return .end;
+}
+
 pub const DeleteError = error{ NotFound, Busy, Failed, OutOfMemory };
 
 /// Deletes the saved session `sid` from disk when no live core holds it.
@@ -503,6 +548,7 @@ pub const SessionJson = struct {
     preview: []const u8,
     title: []const u8,
     locked: bool,
+    loaded: bool,
     live: ?Live.State,
     activity: ?[]const u8,
     older_core: bool,
@@ -549,6 +595,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
                 .preview = try arena.dupe(u8, summary.preview),
                 .title = try arena.dupe(u8, summary.title),
                 .locked = summary.locked,
+                .loaded = false,
                 .live = null,
                 .activity = null,
                 .older_core = false,
@@ -581,6 +628,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
                 .preview = try arena.dupe(u8, info.preview),
                 .title = try arena.dupe(u8, info.title),
                 .locked = false,
+                .loaded = false,
                 .live = st.state,
                 .activity = activity,
                 .older_core = false,
@@ -598,6 +646,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
             gop.value_ptr.* = try projectRoot(arena, self.io, entry.cwd);
         }
         entry.project = gop.value_ptr.*;
+        entry.loaded = self.findSpawned(entry.id) != null;
         entry.older_core = entry.locked and entry.live == null;
         try result.append(arena, entry);
     }
@@ -649,7 +698,7 @@ fn liveAlive(io: Io, sock_path: []const u8) bool {
     return socketAccepts(io, sock_path);
 }
 
-fn settleLive(io: Io, path: []const u8, timeout_ms: u64) Settle {
+pub fn settleLive(io: Io, path: []const u8, timeout_ms: u64) Settle {
     const deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
     while (Io.Clock.awake.now(io).toMilliseconds() < deadline_ms) {
         if (socketAccepts(io, path)) return .restart;

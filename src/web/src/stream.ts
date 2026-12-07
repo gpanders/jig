@@ -1,9 +1,10 @@
 import { Connection } from "./connection.svelte.ts";
 import type { PaneHost } from "./connection.svelte.ts";
+import { sessionOf } from "./ids.ts";
 import type { Attached, Requests } from "./protocol.ts";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response } from "./rpc.ts";
-import { listSessions, narrow, sidebar } from "./sidebar/store.svelte.ts";
+import { listSessions, narrow, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
 import { app, defaults, token } from "./state.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
 import { Workspace } from "./workspace.svelte.ts";
@@ -99,6 +100,28 @@ export async function openSession(id: string, { cwd, inSplit = false }: { cwd?: 
   const pane = targetPane && workspace.panes.has(targetPane.id) ? targetPane : workspace.focused;
   if (inSplit) workspace.split("row", opened, pane?.id);
   else if (pane) workspace.show(pane, opened);
+}
+
+export async function unloadSession(id: string): Promise<boolean> {
+  if (!id) return false;
+  const affected = [...workspace.panes.values()].filter((pane) => sessionOf(pane.agent) === id);
+  for (const pane of affected) {
+    if (!workspace.panes.has(pane.id)) continue;
+    if (workspace.panes.size > 1) {
+      workspace.close(pane.id);
+    } else {
+      workspace.show(pane, "");
+      history.replaceState(null, "", `${location.pathname}${location.search}`);
+      showSidebar(true);
+      setLine("Select a session");
+    }
+  }
+  const err = await unloadSessionApi(id);
+  if (err) {
+    focusedConnection()?.note("err", `cannot unload session: ${err}`);
+    return false;
+  }
+  return true;
 }
 
 export function showSidebar(on: boolean) {

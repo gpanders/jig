@@ -42,6 +42,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `GET /events` | Streams core messages to one UI client. |
 | `POST /rpc` | Sends one protocol request from a UI client to its core. |
 | `POST /open` | Makes sure that a core runs a session. |
+| `POST /unload` | Stops a proxy-started core for a session. |
 | `GET /sessions` | Lists saved and live sessions. |
 | `DELETE /sessions` | Permanently removes a saved, inactive session. |
 | `GET /search` | Searches saved session transcripts by text. |
@@ -68,6 +69,8 @@ The client must attach before the core sends it messages. To skip a round trip, 
 
 `POST /open?token=TOKEN` with the body `{"session":"ID"}` starts a core for session `ID` if none runs. Use `{"session":"new","cwd":"DIR"}` to start a new session in directory `DIR` (leading `~` expands to `HOME`; omit `cwd` to inherit `jig web`'s working directory). The body `{}` opens the session of the `--attach` core, or else the newest live session. The response is `{"session":"ID"}`, or `{"session":null}` when there is no session to open.
 
+`POST /unload?token=TOKEN` with the body `{"session":"ID"}` stops the core that `jig web` started for session `ID`, ends any browser streams attached to it, releases its lock and socket, and returns `204 No Content`. It returns `409 Conflict` when another Jig process holds the session, or `404 Not Found` when no core is loaded for `ID`.
+
 `GET /dirs?token=TOKEN&path=PREFIX` lists up to 64 subdirectories matching `PREFIX` as a JSON array of absolute paths. A trailing `/` (or `~` or empty `path`) lists the subdirectories inside that directory; otherwise the last component filters by case-insensitive prefix. Hidden directories appear only when the prefix starts with `.`.
 
 `GET /sessions?token=TOKEN&cwd=DIR` lists the saved sessions of directory `DIR`. Add `all=1` to list the sessions of all directories. Each entry has these fields:
@@ -75,6 +78,7 @@ The client must attach before the core sends it messages. To skip a round trip, 
 - `id`, `cwd`, `project`, `title` and `preview` (`project` is the main checkout of the session's jj repository or git worktree, or `cwd` outside a repository)
 - `mtime_ms`: the time of the last change, in milliseconds since the epoch
 - `locked`: whether a core holds the session
+- `loaded`: whether `jig web` started and manages the core holding the session
 - `live`: `working`, `idle`, `blocked`, `error`, or `null` without a live core
 - `activity`: the current activity or failure, or `null`
 - `older_core`: whether a core that `jig web` cannot reach holds the session

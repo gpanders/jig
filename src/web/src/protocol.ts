@@ -105,7 +105,7 @@ export interface RestartResult { pending: boolean; reason: string }
 
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; status: Status }
 
-export interface SessionEntry { id: string; cwd: string; project: string; mtime_ms: number; preview: string; title: string; locked: boolean; live: LiveState | null; activity: string | null; older_core: boolean }
+export interface SessionEntry { id: string; cwd: string; project: string; mtime_ms: number; preview: string; title: string; locked: boolean; loaded: boolean; live: LiveState | null; activity: string | null; older_core: boolean }
 
 export type LiveState = "working" | "idle" | "blocked" | "error";
 

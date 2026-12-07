@@ -17,7 +17,7 @@
   } from "../sidebar/store.svelte.ts";
   import { agentHint } from "../live.ts";
   import { app, levels, small } from "../state.svelte.ts";
-  import { openSession, reloadAll, showSidebar, view, workspace } from "../stream.ts";
+  import { openSession, reloadAll, showSidebar, unloadSession, view, workspace } from "../stream.ts";
 
   interface Command {
     label: string;
@@ -80,6 +80,9 @@
       else add("Pin session", () => togglePinSession(sid));
       if (sidebar.archived.has(sid)) add("Unarchive session", () => unarchiveSession(sid));
       else add("Archive session", () => archiveSession(sid));
+      if (sidebar.list.find((entry) => entry.id === sid)?.loaded) {
+        add("Unload session", () => void unloadSession(sid));
+      }
     }
     if (agent !== connection.root) add("Show the main agent", () => view(null));
     if (connection.agents.size > 1) pick("Switch agent", "Choose an agent", () => agents(view));

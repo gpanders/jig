@@ -102,6 +102,25 @@ export function togglePinSession(id: string) {
   saveSet(PINNED_SESSIONS_KEY, sidebar.pinnedSessions);
 }
 
+export async function unloadSessionApi(id: string): Promise<string | null> {
+  const response = await fetch(`/unload?token=${encodeURIComponent(token)}`, {
+    method: "POST",
+    body: JSON.stringify({ session: id }),
+  }).catch(() => null);
+  if (!response) return "the proxy is not reachable";
+  if (!response.ok) return (await response.text()).trim() || "failed to unload session";
+  if (id in sidebar.live) {
+    const next = { ...sidebar.live };
+    delete next[id];
+    sidebar.live = next;
+  }
+  sidebar.list = sidebar.list.map((entry) =>
+    entry.id === id ? { ...entry, loaded: false, locked: false, live: null, activity: null } : entry,
+  );
+  listSessions();
+  return null;
+}
+
 export async function deleteSession(id: string): Promise<string | null> {
   const params = new URLSearchParams({ token, session: id });
   const response = await fetch(`/sessions?${params}`, { method: "DELETE" }).catch(() => null);
@@ -117,6 +136,7 @@ export async function deleteSession(id: string): Promise<string | null> {
 export interface SidebarActions {
   /** Opens the session `id`, a new one in `cwd` for "new", in the focused pane or in a split beside it. */
   open(id: string, options?: { cwd?: string; inSplit?: boolean }): void;
+  unload(id: string): Promise<boolean>;
   openDirPicker(): void;
   view(id: string | null): void;
   split(id: string | null): void;

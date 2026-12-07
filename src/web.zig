@@ -496,6 +496,7 @@ pub const App = struct {
         };
         try self.cores.init(gpa, io, env, cfg.jig_exe, cfg.core_args, cfg.runtime_parent, cfg.sessions_root);
         self.bridge.init(gpa, io, cfg.runtime_parent);
+        self.bridge.cores = &self.cores;
     }
 
     pub fn close(self: *App) u8 {
@@ -714,7 +715,10 @@ pub const App = struct {
             self.requestReload();
             return;
         }
-        if (!std.mem.eql(u8, path, "/rpc") and !std.mem.eql(u8, path, "/open")) {
+        if (!std.mem.eql(u8, path, "/rpc") and
+            !std.mem.eql(u8, path, "/open") and
+            !std.mem.eql(u8, path, "/unload"))
+        {
             return respondText(req, .not_found, "not found\n");
         }
         const body = readBody(arena, req, max_rpc_body_bytes) catch |err| switch (err) {
@@ -726,6 +730,9 @@ pub const App = struct {
         };
         if (std.mem.eql(u8, path, "/open")) {
             return self.handleOpen(arena, req, parsed.value);
+        }
+        if (std.mem.eql(u8, path, "/unload")) {
+            return self.handleUnload(arena, req, parsed.value);
         }
         if (parsed.value != .object or parsed.value.object.get("method") == null) {
             return respondText(req, .bad_request, "not a request\n");
@@ -772,6 +779,22 @@ pub const App = struct {
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         jw.write(.{ .session = opened }) catch return respondText(req, .internal_server_error, "encode failed\n");
         respondJson(req, .ok, out.written());
+    }
+
+    fn handleUnload(self: *App, arena: Allocator, req: *http.Server.Request, value: std.json.Value) void {
+        if (value != .object) return respondText(req, .bad_request, "invalid session\n");
+        const raw = value.object.get("session") orelse return respondText(req, .bad_request, "missing session\n");
+        const sid = switch (raw) {
+            .string => |s| s,
+            else => return respondText(req, .bad_request, "invalid session\n"),
+        };
+        if (sid.len == 0) return respondText(req, .bad_request, "missing session\n");
+        self.cores.unloadSession(arena, sid, &self.bridge, Bridge.endSessionOpaque) catch |err| switch (err) {
+            error.NotFound, error.NotLoaded => return respondText(req, .not_found, "session is not loaded\n"),
+            error.External => return respondText(req, .conflict, "session is held by another jig\n"),
+            error.OutOfMemory => return respondText(req, .internal_server_error, "oom\n"),
+        };
+        respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
 
     fn handleDelete(
@@ -943,7 +966,7 @@ pub const App = struct {
     ) error{ NotFound, NoActiveSession, Unavailable }!*Bridge.Client {
         const target = (self.cores.resolveTarget(arena, sid) catch return error.NotFound) orelse
             return error.NoActiveSession;
-        if (self.bridge.connect(arena, target)) |client| return client else |err| {
+        if (self.bridge.connect(arena, sid, target)) |client| return client else |err| {
             if (err == error.Stopping) return error.Unavailable;
         }
         if (sid.len == 0) return error.Unavailable;
@@ -954,7 +977,7 @@ pub const App = struct {
         } orelse return error.NoActiveSession;
         const retry_target = (self.cores.resolveTarget(arena, opened) catch return error.NotFound) orelse
             return error.NoActiveSession;
-        return self.bridge.connect(arena, retry_target) catch return error.Unavailable;
+        return self.bridge.connect(arena, opened, retry_target) catch return error.Unavailable;
     }
 };
 
@@ -1551,6 +1574,7 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         if (std.mem.eql(u8, entry.id, sid)) {
             try testing.expectEqualStrings(ws_dir, entry.cwd);
             try testing.expectEqualStrings(repo_dir, entry.project);
+            try testing.expect(entry.loaded);
             found_ws = true;
         }
     }
@@ -1618,6 +1642,22 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     const sess_after = try rawHttp(arena, io, port, "GET", try arena.print("/sessions?token={s}", .{token}), host, "");
     try testing.expectEqual(@as(u16, 200), sess_after.status);
     try testing.expectEqual(orig_pid, proc.id.?);
+
+    const open_temp = try rawHttp(arena, io, port, "POST", open_url, host, "{\"session\":\"new\"}");
+    try testing.expectEqual(@as(u16, 200), open_temp.status);
+    const parsed_temp = try std.json.parseFromSlice(std.json.Value, arena, open_temp.body, .{});
+    const temp_sid = parsed_temp.value.object.get("session").?.string;
+
+    const del_url = try arena.print("/sessions?token={s}&session={s}", .{ token, temp_sid });
+    const del_busy = try rawHttp(arena, io, port, "DELETE", del_url, host, "");
+    try testing.expectEqual(@as(u16, 409), del_busy.status);
+
+    const unload_url = try arena.print("/unload?token={s}", .{token});
+    const unload_body = try arena.print("{{\"session\":\"{s}\"}}", .{temp_sid});
+    const unload_res = try rawHttp(arena, io, port, "POST", unload_url, host, unload_body);
+    try testing.expectEqual(@as(u16, 204), unload_res.status);
+    const unload_again = try rawHttp(arena, io, port, "POST", unload_url, host, unload_body);
+    try testing.expectEqual(@as(u16, 404), unload_again.status);
 }
 
 test "web: --attach connects by session ID and exits when core stops" {

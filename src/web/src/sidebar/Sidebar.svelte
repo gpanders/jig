@@ -104,6 +104,7 @@
   const archivedCount = $derived(sidebar.list.filter((entry) => sidebar.archived.has(entry.id)).length);
   let confirmingDelete = $state<string | null>(null);
   let deleting = $state<string | null>(null);
+  let unloading = $state<string | null>(null);
   let transcriptHits = $state<Record<string, string>>({});
   let searching = $state(false);
   let searchSeq = 0;
@@ -210,6 +211,15 @@
     deleting = null;
     confirmingDelete = null;
     if (err) act().fail(`cannot delete session: ${err}`);
+  }
+
+  async function unload(id: string) {
+    unloading = id;
+    try {
+      await act().unload(id);
+    } finally {
+      if (unloading === id) unloading = null;
+    }
   }
 
   function toggleAgents(event: Event) {
@@ -506,6 +516,21 @@
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                         <rect x="3" y="4" width="18" height="4" rx="1" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8" />
                         <path d="M10 12h4" />
+                      </svg>
+                    </button>
+                  {/if}
+                  {#if entry.loaded}
+                    <button
+                      type="button"
+                      class="icon-button row-action unload-session"
+                      title="Unload session"
+                      aria-label="Unload session"
+                      disabled={unloading === entry.id}
+                      onclick={() => unload(entry.id)}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 3v9" />
+                        <path d="M6.8 6.8a8 8 0 1 0 10.4 0" />
                       </svg>
                     </button>
                   {/if}

@@ -10,7 +10,7 @@
   import { connectSidebar, narrow, sidebar } from "./sidebar/store.svelte.ts";
   import Split from "./Split.svelte";
   import { app, small, startsOpen } from "./state.svelte.ts";
-  import { focusedConnection, openSession, showInHash, showSidebar, split, start, view, workspace } from "./stream.ts";
+  import { focusedConnection, openSession, showInHash, showSidebar, split, start, unloadSession, view, workspace } from "./stream.ts";
   import TabBar from "./TabBar.svelte";
 
   const dark = matchMedia("(prefers-color-scheme: dark)");
@@ -20,6 +20,7 @@
 
   connectSidebar({
     open: openSession,
+    unload: unloadSession,
     openDirPicker: () => (app.dirPickerOpen = true),
     view,
     split,
