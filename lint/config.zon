@@ -68,4 +68,12 @@
     .catches = .{
         .root = "src",
     },
+    .paths = .{
+        .files = .{"AGENTS.md"},
+        .docs = .{ "docs", "examples" },
+        .prefixes = .{ "src/", "docs/", "examples/", "lint/", "bench/", "scripts/" },
+        .allowed = .{
+            .{ .path = "docs/tui.md", .target = "src/scanner.c" },
+        },
+    },
 }

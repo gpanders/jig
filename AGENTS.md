@@ -47,6 +47,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 - Check J004 (`lint/comments.zig`) counts the comment lines of each file in `src/`, doc comments included, against its baseline in `lint/comments.zon`. Doc comments in `protocol/` do not count. A file fails when it has more lines than its baseline, and also when it has fewer, so that the baseline only goes down. Lines in the `approved` list do not count.
 - Check J005 (`lint/words.zig`) fails on human verbs such as `tells`, `gives` and `forget` (D-8, D-9, D-14, D-17) in identifiers and comments in `src/`, and in the prose of `docs/`. Code blocks and code spans in Markdown are not checked. `phrases` lists standard terms that hold such a word, and `allowed` lists a word that one file may use.
 - Check J006 (`lint/catches.zig`) fails on `catch |err| switch (err) { else => {} }`, which drops every error (D-3). Propagate the error, or use `catch {}` with a `// ziglint-ignore: Z026` directive.
+- Check J007 (`lint/paths.zig`) fails when a code span in `AGENTS.md`, `docs/` or `examples/` names a path that does not exist. Only paths that start with a listed prefix such as `src/` are checked. `allowed` lists a path that belongs to another project.
 
 ## Testing
 
