@@ -4,7 +4,6 @@ const std = @import("std");
 
 const content = @import("content.zig");
 const models = @import("../models.zig");
-const provider = @import("../providers/provider.zig");
 
 pub const Hint = struct {
     name: []const u8,
@@ -19,7 +18,7 @@ pub const Status = struct {
     cwd: []const u8,
     title: []const u8 = "",
     home: ?[]const u8 = null,
-    usage: provider.Usage = .{},
+    usage: models.Usage = .{},
     cost: models.Spent = .{},
     models: []const ModelUse = &.{},
     context: ?Context = null,
@@ -51,7 +50,7 @@ pub const Status = struct {
 pub const ModelUse = struct {
     /// `provider/name`.
     name: []const u8,
-    usage: provider.Usage,
+    usage: models.Usage,
     /// In USD. Null when the model has no price.
     cost: ?f64,
 };
@@ -219,8 +218,7 @@ pub const ActivityDisplay = struct {
     }
 };
 
-/// Fraction of prompt tokens served from cache (0 to 1), or null if none.
-pub fn cacheHit(usage: provider.Usage) ?f64 {
+pub fn cacheHit(usage: models.Usage) ?f64 {
     const prompt = usage.input + usage.cache_read + usage.cache_write;
     if (prompt == 0) return null;
     return @as(f64, @floatFromInt(usage.cache_read)) / @as(f64, @floatFromInt(prompt));
