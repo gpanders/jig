@@ -38,6 +38,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). |
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
+| `jig -h`, `jig --help` | Print the commands and options, then exit. An unknown option prints an error and exits with status 1. |
 | `jig serve [options]` | Run only the core. UIs attach through its socket. Accepts `--session <id>` to resume a saved session. The core runs until a UI sends `stop`. |
 | `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
 | `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Structured logs also append to `$XDG_STATE_HOME/jig/jig.log` (or `~/.local/state/jig/jig.log`, rotated at 10 MiB to `.1`). Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info`). |

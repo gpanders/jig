@@ -621,24 +621,41 @@ pub const Flags = struct {
     model: ?[]const u8 = null,
     level: ?models.Level = null,
     session: Session = .new,
-    /// Do not run `init.lua`.
     no_init: bool = false,
-    /// Where a core writes its standard error.
     log_file: ?[]const u8 = null,
+    help: bool = false,
 
     pub const Session = union(enum) {
-        /// Start a session with a new file.
         new,
-        /// Keep no session file.
         none,
-        /// Go on with the session of the working directory that was used last.
         last_used,
-        /// Go on with the session that has this id.
         id: []const u8,
     };
 };
 
-/// The command whose flags are parsed.
+const usage =
+    \\Usage:
+    \\  jig [options]                  start a session in the working directory
+    \\  jig serve [--stdio] [--session ID] [options]
+    \\                                 run only the core
+    \\  jig attach SESSION|unix://PATH|fd://N [options]
+    \\                                 attach the TUI to a running or saved session
+    \\  jig auth login|logout PROVIDER|mcp:SERVER
+    \\                                 store or remove credentials
+    \\  jig docs [TEXT...]             print or search the documentation
+    \\  jig web [options]              serve the browser UI (see jig web --help)
+    \\
+    \\Options:
+    \\  -c, --continue     resume the last session of the working directory
+    \\  --no-session       keep no session file
+    \\  --model NAME       start with the model NAME
+    \\  --thinking LEVEL   off, low, medium, high or max
+    \\  --no-init          do not run init.lua
+    \\  --log-file PATH    write the standard error of the core to PATH
+    \\  -h, --help         print this help
+    \\
+;
+
 pub const Command = enum { ui, serve };
 
 pub fn parseFlags(args: []const []const u8) FlagError!Flags {
@@ -676,6 +693,9 @@ pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]
         } else if (std.mem.eql(u8, arg, "--log-file")) {
             flags.log_file = value orelse return error.MissingLogFile;
             index += 1;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            flags.help = true;
+            return flags;
         } else {
             unknown.* = arg;
             return error.UnknownArgument;
@@ -1007,9 +1027,14 @@ pub fn main(init: std.process.Init) !void {
         if (serves) .serve else .ui,
         &unknown,
     ) catch |err| switch (err) {
-        error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
+        error.UnknownArgument => fail("unknown argument: {s} (see jig --help)", .{unknown}),
         else => fail("{s}", .{explain(err)}),
     };
+    if (flags.help) {
+        var out = std.Io.File.stdout().writerStreaming(io, &.{});
+        try out.interface.writeAll(usage);
+        std.process.exit(0);
+    }
 
     var adopted: ?Adopted = null;
     var attach_session: ?AttachSession = null;
@@ -4967,4 +4992,31 @@ test "a place has the problems, skills, agents and default model of its director
     try testing.expectEqual(0, a.problems.len);
     try testing.expectEqual(null, a.agents.?.find("helper"));
     try testing.expectEqual(null, a.agents.?.root_agent.?.model);
+}
+
+test "jig --help prints the usage and an unknown flag fails" {
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const env = try tmp.env(arena);
+    const exe = try helpers.builtJig(arena);
+
+    for ([_][]const []const u8{
+        &.{ exe, "--help" },
+        &.{ exe, "-h" },
+        &.{ exe, "serve", "--help" },
+        &.{ exe, "--model", "fake", "--help" },
+    }) |argv| {
+        const result = try std.process.run(arena, testing.io, .{ .argv = argv, .environ_map = &env });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+        try testing.expect(std.mem.startsWith(u8, result.stdout, "Usage:"));
+        try testing.expectEqualStrings("", result.stderr);
+    }
+
+    const result = try std.process.run(arena, testing.io, .{ .argv = &.{ exe, "--bogus" }, .environ_map = &env });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
+    try testing.expect(std.mem.find(u8, result.stderr, "unknown argument: --bogus") != null);
+    try testing.expect(std.mem.find(u8, result.stderr, "jig --help") != null);
 }
