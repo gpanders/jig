@@ -18,45 +18,95 @@ pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfM
     return Io.Dir.path.join(arena, &.{ home, ".local", "state", "jig", "sessions" });
 }
 
-/// The name of the session directory of the project at this real path.
-pub fn dirName(real_path: []const u8) [16]u8 {
+const max_name_bytes = 255;
+
+const hash_name_len = 16;
+
+fn readableName(buffer: *[max_name_bytes]u8, path: []const u8) []const u8 {
+    var len: usize = 0;
+    var replaced_run = false;
+    for (path) |char| {
+        const kept = std.ascii.isAlphanumeric(char) or char == '_' or char == '.' or char == '-';
+        if (!kept and replaced_run) continue;
+        replaced_run = !kept;
+        if (len == buffer.len) break;
+        buffer[len] = if (kept) char else '-';
+        len += 1;
+    }
+    return buffer[0..len];
+}
+
+fn hashedName(path: []const u8) [hash_name_len]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(real_path, &digest, .{});
+    std.crypto.hash.sha2.Sha256.hash(path, &digest, .{});
     return std.fmt.bytesToHex(digest[0..8].*, .lower);
 }
 
-/// Opens or creates the session directory for project `cwd` under `root_path`.
-/// Equivalent paths to the same directory share one session directory. Caller
-/// closes the returned handle.
+fn dirName(io: Io, buffer: *[max_name_bytes]u8, root_path: []const u8, path: []const u8) ![]const u8 {
+    const readable = readableName(buffer, path);
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var owner_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const fits = readable.len < max_name_bytes;
+    if (fits) {
+        const owner_path = try std.mem.print(&path_buffer, "{s}{c}{s}{c}path", .{
+            root_path,
+            Io.Dir.path.sep,
+            readable,
+            Io.Dir.path.sep,
+        });
+        const owner = Io.Dir.cwd().readFile(io, owner_path, &owner_buffer) catch |err| switch (err) {
+            error.FileNotFound => return readable,
+            else => return err,
+        };
+        if (std.mem.eql(u8, owner, path)) return readable;
+    }
+    const kept = @min(readable.len, max_name_bytes - hash_name_len - 1);
+    buffer[kept] = '-';
+    buffer[kept + 1 ..][0..hash_name_len].* = hashedName(path);
+    return buffer[0 .. kept + 1 + hash_name_len];
+}
+
 pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
+    var name_buffer: [max_name_bytes]u8 = undefined;
+    const name = try dirName(io, &name_buffer, root_path, real);
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, dirName(real) });
+    const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, name });
+    var old_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const old = try std.mem.print(&old_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, hashedName(real) });
+    Io.Dir.cwd().rename(old, Io.Dir.cwd(), path, io) catch |err| switch (err) {
+        error.FileNotFound, error.DirNotEmpty => {},
+        else => return err,
+    };
     _ = try Io.Dir.cwd().createDirPathStatus(io, path, Journal.private_dir);
     const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     errdefer dir.close(io);
-    // So that a person can find the directory of a project.
     try dir.writeFile(io, .{ .sub_path = "path", .data = real });
     return dir;
 }
 
-/// Opens an existing project session directory under `root_path` without
-/// creating it. Works even if `cwd` has been deleted, resolving symlinks when
-/// present.
 pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const direct = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, dirName(cwd) });
-    if (Io.Dir.cwd().openDir(io, direct, .{ .iterate = true })) |dir| return dir else |err| {
-        if (err != error.FileNotFound) return err;
-    }
+    if (try openNamed(io, root_path, cwd)) |dir| return dir;
     var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
-    const resolved = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, dirName(real) });
-    return Io.Dir.cwd().openDir(io, resolved, .{ .iterate = true });
+    return try openNamed(io, root_path, real) orelse error.FileNotFound;
 }
 
-/// Reads a session file, inflating it when compressed.
+fn openNamed(io: Io, root_path: []const u8, path: []const u8) !?Io.Dir {
+    var name_buffer: [max_name_bytes]u8 = undefined;
+    const hashed = hashedName(path);
+    const names = [_][]const u8{ try dirName(io, &name_buffer, root_path, path), &hashed };
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for (names) |name| {
+        const full = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, name });
+        if (Io.Dir.cwd().openDir(io, full, .{ .iterate = true })) |dir| return dir else |err| {
+            if (err != error.FileNotFound) return err;
+        }
+    }
+    return null;
+}
+
 const SessionReader = struct {
     file: Io.File.Reader,
     decompress: std.compress.flate.Decompress,
@@ -871,11 +921,107 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         }
     }
 
-    const name = dirName(project);
+    var name_buffer: [max_name_bytes]u8 = undefined;
+    const name = readableName(&name_buffer, project);
     try testing.expectEqualStrings(
         project,
-        try tmp.dir.readFileAlloc(io, try Io.Dir.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)),
+        try tmp.dir.readFileAlloc(io, try Io.Dir.path.join(arena, &.{ "state", name, "path" }), arena, .limited(4096)),
     );
+}
+
+test "a session directory is named after its project's path" {
+    var name_buffer: [max_name_bytes]u8 = undefined;
+    try testing.expectEqualStrings(
+        "-Users-greg-Developer-jig",
+        readableName(&name_buffer, "/Users/greg/Developer/jig"),
+    );
+    try testing.expectEqualStrings("-a-b-c.d_e-f", readableName(&name_buffer, "/a b//c.d_e-f"));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
+
+    try tmp.dir.createDirPath(io, "a-b");
+    const dashed = try Io.Dir.path.join(arena, &.{ base, "a-b" });
+    (try openDir(io, sessions, dashed)).close(io);
+    const dashed_name = readableName(&name_buffer, dashed);
+    const dashed_dir = try Io.Dir.path.join(arena, &.{ "state", dashed_name });
+    try testing.expectEqualStrings(dashed, try tmp.dir.readFileAlloc(
+        io,
+        try Io.Dir.path.join(arena, &.{ dashed_dir, "path" }),
+        arena,
+        .limited(4096),
+    ));
+
+    try tmp.dir.createDirPath(io, "a/b");
+    const nested = try Io.Dir.path.join(arena, &.{ base, "a", "b" });
+    try testing.expectEqualStrings(dashed_name, readableName(&name_buffer, nested));
+    {
+        const dir = try openDir(io, sessions, nested);
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "marker", .data = "" });
+    }
+    {
+        const dir = try openDirExisting(io, sessions, nested);
+        defer dir.close(io);
+        _ = try dir.statFile(io, "marker", .{});
+    }
+    {
+        const dir = try openDir(io, sessions, dashed);
+        defer dir.close(io);
+        try testing.expectError(error.FileNotFound, dir.statFile(io, "marker", .{}));
+    }
+
+    const segment: [100]u8 = @splat('x');
+    const long_rel = try Io.Dir.path.join(arena, &.{ &segment, &segment, &segment });
+    try tmp.dir.createDirPath(io, long_rel);
+    const long = try Io.Dir.path.join(arena, &.{ base, long_rel });
+    {
+        const dir = try openDir(io, sessions, long);
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "marker", .data = "" });
+    }
+    {
+        const dir = try openDirExisting(io, sessions, long);
+        defer dir.close(io);
+        _ = try dir.statFile(io, "marker", .{});
+    }
+
+    try tmp.dir.createDirPath(io, "old");
+    const old = try Io.Dir.path.join(arena, &.{ base, "old" });
+    const hashed = hashedName(old);
+    try tmp.dir.createDirPath(io, try Io.Dir.path.join(arena, &.{ "state", &hashed }));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ "state", &hashed, "marker" }),
+        .data = "",
+    });
+    {
+        const dir = try openDirExisting(io, sessions, old);
+        defer dir.close(io);
+        _ = try dir.statFile(io, "marker", .{});
+    }
+    {
+        const dir = try openDir(io, sessions, old);
+        defer dir.close(io);
+        _ = try dir.statFile(io, "marker", .{});
+    }
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, try Io.Dir.path.join(arena, &.{ "state", &hashed }), .{}),
+    );
+
+    try tmp.dir.deleteTree(io, "old");
+    {
+        const dir = try openDirExisting(io, sessions, old);
+        defer dir.close(io);
+        _ = try dir.statFile(io, "marker", .{});
+    }
 }
 
 test "list scans cwd or all project dirs with previews, counts, lock state and sort order" {
