@@ -2,7 +2,7 @@
 //! agents, and parses their YAML front matter.
 
 const std = @import("std");
-const config = @import("../providers/config.zig");
+const dataDir = @import("../base/paths.zig").dataDir;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -19,7 +19,7 @@ pub fn places(
     var dirs: std.ArrayList([]const u8) = .empty;
     try dirs.append(arena, try Io.Dir.path.join(arena, &.{ ".agents", kind }));
     const home = env.get("HOME");
-    if (config.dataDir(arena, env)) |dir| {
+    if (dataDir(arena, env)) |dir| {
         try dirs.append(arena, try Io.Dir.path.join(arena, &.{ dir, kind }));
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

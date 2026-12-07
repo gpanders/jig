@@ -181,41 +181,6 @@ pub const Config = struct {
     }
 };
 
-fn xdgDir(
-    arena: Allocator,
-    env: *const Environ.Map,
-    env_var: []const u8,
-    fallback: []const []const u8,
-) error{ OutOfMemory, NoHome }![]const u8 {
-    if (env.get(env_var)) |base| if (base.len > 0) {
-        return std.Io.Dir.path.join(arena, &.{ base, "jig" });
-    };
-    const home = env.get("HOME") orelse return error.NoHome;
-    var parts: [4][]const u8 = undefined;
-    parts[0] = home;
-    @memcpy(parts[1 .. 1 + fallback.len], fallback);
-    parts[1 + fallback.len] = "jig";
-    return std.Io.Dir.path.join(arena, parts[0 .. 2 + fallback.len]);
-}
-
-/// The directory of the user's config.
-pub fn dir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
-    return xdgDir(arena, env, "XDG_CONFIG_HOME", &.{".config"});
-}
-
-/// The directory of the user's data, for things that belong to one machine.
-pub fn dataDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
-    return xdgDir(arena, env, "XDG_DATA_HOME", &.{ ".local", "share" });
-}
-
-/// The directory of the user's Lua modules in the data directory.
-pub fn modulesDir(
-    arena: Allocator,
-    env: *const Environ.Map,
-) error{ OutOfMemory, NoHome }![]const u8 {
-    return std.Io.Dir.path.join(arena, &.{ try dataDir(arena, env), "plugin" });
-}
-
 /// The config of `input`, with providers and models in the order of their
 /// names. The result lives in `arena`, in `input` and in `env`.
 pub fn build(
@@ -1466,36 +1431,4 @@ test "pending credential keeps provider usable, guards catalog URLs, and records
     const explicit = built.provider("explicit").?.catalog.?;
     try testing.expectEqual(null, explicit.credential);
     try testing.expectEqual(null, explicit.credential_header);
-}
-
-test "the config is in the XDG config directory, or below the home directory" {
-    var fixture: Fixture = undefined;
-    try fixture.init(&.{.{ "HOME", "/home/u" }});
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    try testing.expectEqualStrings("/home/u/.config/jig", try dir(arena, &fixture.env));
-    try fixture.env.put("XDG_CONFIG_HOME", "");
-    try testing.expectEqualStrings("/home/u/.config/jig", try dir(arena, &fixture.env));
-    try fixture.env.put("XDG_CONFIG_HOME", "/cfg");
-    try testing.expectEqualStrings("/cfg/jig", try dir(arena, &fixture.env));
-    _ = fixture.env.swapRemove("HOME");
-    _ = fixture.env.swapRemove("XDG_CONFIG_HOME");
-    try testing.expectError(error.NoHome, dir(arena, &fixture.env));
-}
-
-test "the data is in the XDG data directory, or below the home directory" {
-    var fixture: Fixture = undefined;
-    try fixture.init(&.{.{ "HOME", "/home/u" }});
-    defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    try testing.expectEqualStrings("/home/u/.local/share/jig", try dataDir(arena, &fixture.env));
-    try fixture.env.put("XDG_DATA_HOME", "");
-    try testing.expectEqualStrings("/home/u/.local/share/jig", try dataDir(arena, &fixture.env));
-    try fixture.env.put("XDG_DATA_HOME", "/data");
-    try testing.expectEqualStrings("/data/jig", try dataDir(arena, &fixture.env));
-    try testing.expectEqualStrings("/data/jig/plugin", try modulesDir(arena, &fixture.env));
-    _ = fixture.env.swapRemove("HOME");
-    _ = fixture.env.swapRemove("XDG_DATA_HOME");
-    try testing.expectError(error.NoHome, dataDir(arena, &fixture.env));
-    try testing.expectError(error.NoHome, modulesDir(arena, &fixture.env));
 }

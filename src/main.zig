@@ -13,6 +13,7 @@ const helpers = @import("testing.zig");
 const auth = @import("providers/auth.zig");
 const compaction = @import("core/compaction.zig");
 const config = @import("providers/config.zig");
+const paths = @import("base/paths.zig");
 const catalog = @import("providers/catalog.zig");
 const extension = @import("lua/extension.zig");
 const models = @import("models.zig");
@@ -309,7 +310,7 @@ fn bootstrapHost(
     errdefer lua_host.destroy();
     lua_host.cwd = cwd;
     lua_host.environ = env;
-    const modules_dir: ?[]const u8 = config.modulesDir(arena, env) catch |err| switch (err) {
+    const modules_dir: ?[]const u8 = paths.modulesDir(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
@@ -322,7 +323,7 @@ fn bootstrapHost(
         },
         .program = exe,
         .docs = docs_dir,
-        .data = config.dataDir(arena, env) catch |err| switch (err) {
+        .data = paths.dataDir(arena, env) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => null,
         },
@@ -346,7 +347,7 @@ fn loadSettings(
         .auth = &auth.default_sources,
     };
 
-    const config_dir: []const u8 = config.dir(arena, env) catch |err| switch (err) {
+    const config_dir: []const u8 = paths.configDir(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => return defaults,
     };
@@ -1092,7 +1093,7 @@ pub fn main(init: std.process.Init) !void {
         .explicit_log_file = flags.log_file,
     });
 
-    const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
+    const config_dir: ?[]const u8 = paths.configDir(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
@@ -3478,6 +3479,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
 
 test {
     _ = @import("base/Latch.zig");
+    _ = @import("base/paths.zig");
     _ = @import("base/pending.zig");
     _ = @import("peer.zig");
     _ = @import("base/log.zig");
