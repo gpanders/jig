@@ -168,7 +168,7 @@ fn report(
         .code = code,
         .path = path,
         .line = line,
-        .message = try arena.print("{s} is a human verb (D-8, D-9, D-17): use {s}", .{
+        .message = try arena.print("{s} is a human verb: use {s}", .{
             listed.word,
             listed.use orelse "a literal verb",
         }),
@@ -218,11 +218,11 @@ test "a listed word in an identifier is reported with its replacement" {
     );
     try testing.expectEqual(2, found.len);
     try testing.expectEqualStrings(
-        "J005: src/x.zig:2: forget is a human verb (D-8, D-9, D-17): use drop, clear or remove",
+        "J005: src/x.zig:2: forget is a human verb: use drop, clear or remove",
         found[0],
     );
     try testing.expectEqualStrings(
-        "J005: src/x.zig:3: forget is a human verb (D-8, D-9, D-17): use drop, clear or remove",
+        "J005: src/x.zig:3: forget is a human verb: use drop, clear or remove",
         found[1],
     );
 }
@@ -239,11 +239,11 @@ test "comments and doc comments are checked, and strings and allowed phrases are
     );
     try testing.expectEqual(2, found.len);
     try testing.expectEqualStrings(
-        "J005: src/x.zig:2: sees is a human verb (D-8, D-9, D-17): use a literal verb",
+        "J005: src/x.zig:2: sees is a human verb: use a literal verb",
         found[0],
     );
     try testing.expectEqualStrings(
-        "J005: src/x.zig:4: tells is a human verb (D-8, D-9, D-17): use a literal verb",
+        "J005: src/x.zig:4: tells is a human verb: use a literal verb",
         found[1],
     );
 }
@@ -263,11 +263,11 @@ test "markdown prose is checked, and code blocks and code spans are not" {
     );
     try testing.expectEqual(2, found.len);
     try testing.expectEqualStrings(
-        "J005: docs/b.md:1: tells is a human verb (D-8, D-9, D-17): use a literal verb",
+        "J005: docs/b.md:1: tells is a human verb: use a literal verb",
         found[0],
     );
     try testing.expectEqualStrings(
-        "J005: docs/b.md:7: sees is a human verb (D-8, D-9, D-17): use a literal verb",
+        "J005: docs/b.md:7: sees is a human verb: use a literal verb",
         found[1],
     );
 }

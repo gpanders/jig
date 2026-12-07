@@ -1,8 +1,8 @@
 //! Temporary macOS NSPasteboard clipboard image backend.
 //!
 //! TEMPORARY: Blocked on Kitty clipboard protocol (OSC 5522 / mode 5522)
-//! support in libvaxis (tracked in squawkbox jig-ui/T-134). Remove or demote
-//! once vaxis handles mode 5522 paste events natively over the terminal.
+//! support in libvaxis. Remove or demote once vaxis handles mode 5522
+//! paste events natively over the terminal.
 
 const std = @import("std");
 const ui_content = @import("../../protocol/content.zig");

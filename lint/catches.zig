@@ -35,7 +35,7 @@ fn checkFile(arena: Allocator, path: []const u8, ast: Ast, findings: *std.ArrayL
             .path = path,
             .line = ast.tokenLocation(0, @intCast(index)).line + 1,
             .message = "this catch drops every error: propagate it, " ++
-                "or use catch {} with a // ziglint-ignore: Z026 directive (D-3, D-10)",
+                "or use catch {} with a // ziglint-ignore: Z026 directive",
         });
     }
 }
@@ -64,7 +64,7 @@ test "a catch that switches on the error only to drop it is reported" {
     try testing.expectEqual(2, findings.len);
     try testing.expectEqualStrings(
         "J006: src/x.zig:2: this catch drops every error: propagate it, " ++
-            "or use catch {} with a // ziglint-ignore: Z026 directive (D-3, D-10)",
+            "or use catch {} with a // ziglint-ignore: Z026 directive",
         try arena.print("{f}", .{findings[0]}),
     );
     try testing.expectEqual(5, findings[1].line);

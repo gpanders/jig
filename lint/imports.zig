@@ -40,7 +40,7 @@ fn checkFile(
     if (contains(config.skip, path)) return;
     const shown = try arena.print("{s}/{s}", .{ config.root, path });
     const from = moduleOf(config, path) orelse {
-        const message = "the file is in no module (D-70)";
+        const message = "the file is in no module";
         try findings.append(arena, .{ .code = code, .path = shown, .line = 1, .message = message });
         return;
     };
@@ -59,7 +59,7 @@ fn checkFile(
             .code = code,
             .path = shown,
             .line = ast.tokenLocation(0, @intCast(index)).line + 1,
-            .message = try arena.print("{s}/ may not import {s} (D-70)", .{ from.name, resolved }),
+            .message = try arena.print("{s}/ may not import {s}", .{ from.name, resolved }),
         });
     }
 }
@@ -152,7 +152,7 @@ test "imports within a module and of modules it may import pass" {
     try testing.expectEqual(0, found.len);
 }
 
-test "an import of a module the importer may not import names the edge and D-70" {
+test "an import of a module the importer may not import names the edge" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const found = try findingsOf(arena_state.allocator(), "tui/tui.zig",
@@ -162,8 +162,8 @@ test "an import of a module the importer may not import names the edge and D-70"
         \\
     );
     try testing.expectEqual(2, found.len);
-    try testing.expectEqualStrings("J003: src/tui/tui.zig:2: tui/ may not import session/Journal.zig (D-70)", found[0]);
-    try testing.expectEqualStrings("J003: src/tui/tui.zig:3: tui/ may not import tools/tools.zig (D-70)", found[1]);
+    try testing.expectEqualStrings("J003: src/tui/tui.zig:2: tui/ may not import session/Journal.zig", found[0]);
+    try testing.expectEqualStrings("J003: src/tui/tui.zig:3: tui/ may not import tools/tools.zig", found[1]);
 }
 
 test "a module may import only the named files of another module" {
@@ -176,7 +176,7 @@ test "a module may import only the named files of another module" {
     );
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(
-        "J003: src/session/Journal.zig:2: session/ may not import providers/models.zig (D-70)",
+        "J003: src/session/Journal.zig:2: session/ may not import providers/models.zig",
         found[0],
     );
 }
@@ -204,7 +204,7 @@ test "an import in a test follows the same rules" {
     );
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(
-        "J003: src/providers/fake.zig:4: providers/ may not import tools/agent.zig (D-70)",
+        "J003: src/providers/fake.zig:4: providers/ may not import tools/agent.zig",
         found[0],
     );
 }
@@ -223,8 +223,8 @@ test "a file outside every module and an import of one are reported" {
     const arena = arena_state.allocator();
     const outside = try findingsOf(arena, "stray.zig", "const std = @import(\"std\");\n");
     try testing.expectEqual(1, outside.len);
-    try testing.expectEqualStrings("J003: src/stray.zig:1: the file is in no module (D-70)", outside[0]);
+    try testing.expectEqualStrings("J003: src/stray.zig:1: the file is in no module", outside[0]);
     const imported = try findingsOf(arena, "tui/tui.zig", "const stray = @import(\"../stray.zig\");\n");
     try testing.expectEqual(1, imported.len);
-    try testing.expectEqualStrings("J003: src/tui/tui.zig:1: tui/ may not import stray.zig (D-70)", imported[0]);
+    try testing.expectEqualStrings("J003: src/tui/tui.zig:1: tui/ may not import stray.zig", imported[0]);
 }

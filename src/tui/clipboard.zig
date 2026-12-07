@@ -2,7 +2,7 @@
 //!
 //! Platform-specific clipboard readers live under `clipboard/` and are
 //! temporary until libvaxis supports the Kitty clipboard protocol (OSC 5522 /
-//! mode 5522, tracked in squawkbox jig-ui/T-134).
+//! mode 5522).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -40,7 +40,7 @@ pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(
             .code = code,
             .path = config.data,
             .line = 1,
-            .message = try arena.print("the baseline names {s}/{s}, which does not exist (D-69)", .{
+            .message = try arena.print("the baseline names {s}/{s}, which does not exist", .{
                 config.root,
                 entry.path,
             }),
@@ -93,7 +93,7 @@ fn checkFile(
         .code = code,
         .path = try arena.print("{s}/{s}", .{ config.root, path }),
         .line = if (counted.len > 0) counted[0].number else 1,
-        .message = try arena.print("{d} comment lines, the baseline allows {d}: {s} (D-69)", .{
+        .message = try arena.print("{d} comment lines, the baseline allows {d}: {s}", .{
             counted.len,
             limit,
             fix,
@@ -198,7 +198,7 @@ test "plain and doc comments count, while text in strings and ziglint directives
     const found = try findingsOf(arena_state.allocator(), .{}, "tools/x.zig", sample);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(
-        "J004: src/tools/x.zig:1: 4 comment lines, the baseline allows 0: remove the new comments (D-69)",
+        "J004: src/tools/x.zig:1: 4 comment lines, the baseline allows 0: remove the new comments",
         found[0],
     );
 }
@@ -209,7 +209,7 @@ test "doc comments in an exempt path do not count, and plain comments there do" 
     const found = try findingsOf(arena_state.allocator(), .{}, "protocol/x.zig", sample);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(
-        "J004: src/protocol/x.zig:6: 2 comment lines, the baseline allows 0: remove the new comments (D-69)",
+        "J004: src/protocol/x.zig:6: 2 comment lines, the baseline allows 0: remove the new comments",
         found[0],
     );
 }
@@ -228,7 +228,7 @@ test "a file below its baseline is reported so that the baseline drops" {
     const found = try findingsOf(arena_state.allocator(), data, "tools/x.zig", sample);
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings(
-        "J004: src/tools/x.zig:1: 4 comment lines, the baseline allows 6: lower it in lint/comments.zon (D-69)",
+        "J004: src/tools/x.zig:1: 4 comment lines, the baseline allows 6: lower it in lint/comments.zon",
         found[0],
     );
 }
