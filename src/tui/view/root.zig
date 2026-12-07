@@ -1280,7 +1280,8 @@ const Draw = struct {
 
     fn user(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .user = .{ .text = copy, .time = 0 } }) catch unreachable;
+        const prompt: transcripts.User = .{ .prompt = .{ .text = copy, .time = 0 } };
+        self.transcript.items.append(testing.allocator, .{ .user = prompt }) catch unreachable;
     }
 
     fn assistant(self: *Draw, text: []const u8) void {

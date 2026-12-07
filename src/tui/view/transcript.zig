@@ -13,6 +13,7 @@ const Memo = @import("Memo.zig");
 const trace = @import("../../trace.zig");
 const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
+const view_picture = @import("picture.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
 const syntax = @import("../syntax.zig");
@@ -27,6 +28,7 @@ const cellAt = @import("testing.zig").cellAt;
 const helpers = @import("../../testing.zig");
 const wire = @import("../../wire.zig");
 const ui_content = @import("../../ui/content.zig");
+const tui_images = @import("../images.zig");
 
 /// Asks for the mouse `shape` without asking for a frame. The TUI draws a
 /// frame only when the shape changes, so motion over one widget draws none.
@@ -158,7 +160,7 @@ pub fn dividers(
 /// The latest time of `item`, in Unix milliseconds. Null when it has none.
 fn timeOf(item: *const transcripts.Transcript.Item) ?i64 {
     const time = switch (item.*) {
-        .user => |prompt| prompt.time,
+        .user => |user| user.prompt.time,
         .assistant => |reply| reply.time,
         .thinking => |thinking| thinking.time,
         .tool => |tool| tool.ended_ms orelse tool.started_ms orelse 0,
@@ -176,9 +178,9 @@ fn keyOf(
 ) Memo.Key {
     var key: Memo.Key = .{ .width = width, .width_method = width_method };
     switch (item.*) {
-        .user => |prompt| {
-            key.texts[0] = prompt.text;
-            key.texts[1] = prompt.from;
+        .user => |user| {
+            key.texts[0] = user.prompt.text;
+            key.texts[1] = user.prompt.from;
         },
         .assistant => |reply| key.texts[0] = reply.text.items,
         .thinking => |thinking| {
@@ -293,7 +295,7 @@ pub const Heights = struct {
     /// Item display text and expanded/collapsed state.
     fn shown(item: *const transcripts.Transcript.Item) struct { []const u8, bool } {
         return switch (item.*) {
-            .user => |*prompt| .{ prompt.text, true },
+            .user => |*user| .{ user.prompt.text, true },
             .assistant => |*reply| .{ reply.text.items, true },
             .thinking => |*thinking| .{ thinking.text.items, thinking.open },
             .notice => |*notice| .{ notice.text, true },
@@ -477,7 +479,7 @@ const Item = struct {
     /// Whether `row` of the item names the agent that sent its prompt.
     fn sentByRow(self: *const Item, row: i16) bool {
         const item_now = self.item();
-        return item_now.* == .user and item_now.user.from.len > 0 and row == @intFromBool(self.separator);
+        return item_now.* == .user and item_now.user.prompt.from.len > 0 and row == @intFromBool(self.separator);
     }
 
     /// `body` below a line that names the agent that sent the prompt.
@@ -706,7 +708,7 @@ const Item = struct {
     fn stampTime(self: *const Item, width: u16) ?i64 {
         if (!self.timestamps or width < 2 * stamp_width + gutters.width) return null;
         const time = switch (self.item().*) {
-            .user => |prompt| prompt.time,
+            .user => |user| user.prompt.time,
             .assistant => |reply| reply.time,
             .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
             .thinking, .notice, .compaction, .event => 0,
@@ -852,10 +854,10 @@ const Item = struct {
     ) std.mem.Allocator.Error!?vxfw.Widget {
         const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
         switch (self.transcript.items.items[self.index]) {
-            .user => |prompt| {
-                const text = try markdownWidget(
+            .user => |user| {
+                const markdown = try markdownWidget(
                     arena,
-                    prompt.text,
+                    user.prompt.text,
                     null,
                     self.theme,
                     self.transcript.languages,
@@ -863,7 +865,20 @@ const Item = struct {
                     .keep,
                     self.sources,
                 );
-                const body = if (prompt.from.len == 0) text else try self.sentBy(arena, prompt.from, text);
+                const text = if (user.pictures.len == 0) markdown else text: {
+                    const children = try arena.alloc(vxfw.Widget, user.pictures.len + 1);
+                    children[0] = markdown;
+                    for (user.pictures, children[1..]) |picture, *child| {
+                        const shown = try arena.create(view_picture.Picture);
+                        shown.* = .{ .picture = picture };
+                        child.* = shown.widget();
+                    }
+                    const column = try arena.create(view_text.Column);
+                    column.* = .{ .children = children };
+                    break :text column.widget();
+                };
+                const from = user.prompt.from;
+                const body = if (from.len == 0) text else try self.sentBy(arena, from, text);
                 return if (gutters.isBar(self.look.user.glyph))
                     try gutters.gutterBar(arena, self.look.user, body)
                 else
@@ -1111,6 +1126,29 @@ test "items after the first start with a blank separator row" {
     try testing.expectEqual(@as(i17, 1), second_surface.children[0].origin.row);
 }
 
+test "a prompt draws its pictures below its text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const shown = try testing.allocator.alloc(ui_content.Image, 1);
+    shown[0] = .{
+        .media_type = try testing.allocator.dupe(u8, "image/png"),
+        .data = try testing.allocator.dupe(u8, tui_images.test_png),
+    };
+    try owned.addUser(.{ .text = try testing.allocator.dupe(u8, "hi"), .images = shown, .time = 0 });
+
+    const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try prompt.widget().draw(context(arena, 10));
+    try testing.expectEqual(@as(u16, 2), surface.size.height);
+    try testing.expectEqualStrings("h", cellAt(surface, 2, 0).?.char.grapheme);
+    const placed = cellAt(surface, 2, 1).?.image orelse return error.TestExpectedImage;
+    try testing.expectEqual(owned.items.items[0].user.pictures[0].id, placed.img_id);
+}
+
 test "prompts draw a vertical bar on every line while replies have no visible gutter mark" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1121,7 +1159,7 @@ test "prompts draw a vertical bar on every line while replies have no visible gu
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
-        .{ .user = .{ .text = try testing.allocator.dupe(u8, "hi\nthere"), .time = 0 } },
+        .{ .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, "hi\nthere"), .time = 0 } } },
     );
     try owned.items.append(
         testing.allocator,
@@ -1152,7 +1190,7 @@ test "prompts draw a vertical bar on every line while replies have no visible gu
 
     try owned.items.append(
         testing.allocator,
-        .{ .user = .{ .text = try testing.allocator.dupe(u8, "**a** `b`"), .time = 0 } },
+        .{ .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, "**a** `b`"), .time = 0 } } },
     );
     const styled: Item = .{ .transcript = &owned, .index = 2, .separator = false };
     const styled_surface = try styled.widget().draw(context(arena, 10));
@@ -1382,7 +1420,8 @@ fn pause(gpa: std.mem.Allocator, transcript: *transcripts.Transcript, after: i64
     try transcript.items.append(gpa, .{
         .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "one")), .time = two_pm },
     });
-    try transcript.items.append(gpa, .{ .user = .{ .text = try gpa.dupe(u8, "two"), .time = two_pm + after } });
+    const two: transcripts.User = .{ .prompt = .{ .text = try gpa.dupe(u8, "two"), .time = two_pm + after } };
+    try transcript.items.append(gpa, .{ .user = two });
 }
 
 /// The surface of the item at `index` at width 20, with a rule after a pause
@@ -1453,7 +1492,7 @@ test "a prompt soon after the latest time above it has no rule" {
     try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min));
 
     // A call that ended 5 minutes before the prompt is the latest time.
-    transcript.items.items[1].user.time = two_pm + 20 * std.time.ms_per_min;
+    transcript.items.items[1].user.prompt.time = two_pm + 20 * std.time.ms_per_min;
     const prompt = transcript.items.pop().?;
     try namedCall(testing.allocator, &transcript, "a", "read", .ok);
     transcript.items.items[1].tool.ended_ms = two_pm + 15 * std.time.ms_per_min;
@@ -1497,7 +1536,7 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     var transcript = transcripts.Transcript.init(testing.allocator);
     defer transcript.deinit();
     const gpa = testing.allocator;
-    try transcript.items.append(gpa, .{ .user = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } });
+    try transcript.items.append(gpa, .{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } } });
     try transcript.items.append(gpa, .{
         .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "ok")), .time = two_pm + std.time.ms_per_min },
     });
@@ -1533,7 +1572,7 @@ test "the text of an item with a timestamp wraps short of the time" {
     // 26 cells fill a row of 30 after the gutter, and not a row of 24.
     const text = "aaaaaaaaaaaaa bbbbbbbbbbbb";
     try transcript.items.append(testing.allocator, .{
-        .user = .{ .text = try testing.allocator.dupe(u8, text), .time = two_pm },
+        .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, text), .time = two_pm } },
     });
 
     const builder: Builder = .{ .transcript = &transcript, .arena = arena, .zone = local_time.utc };
@@ -2240,7 +2279,7 @@ test "an item taller than the row limit is cut at the limit" {
     );
     try owned.items.append(
         testing.allocator,
-        .{ .user = .{ .text = try testing.allocator.dupe(u8, text.items), .time = 0 } },
+        .{ .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, text.items), .time = 0 } } },
     );
 
     const prompt = try arena.create(Item);

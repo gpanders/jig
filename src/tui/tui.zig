@@ -1224,10 +1224,7 @@ pub const Tui = struct {
                     .prompt_start => |prompt| {
                         if (feed.queued.items.len > 0) Feed.freeQueued(self.gpa, feed.queued.orderedRemove(0));
                         feed.transcript.release();
-                        feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                            owned.deinit(self.gpa, prompt);
-                            return err;
-                        };
+                        try feed.transcript.addUser(prompt);
                         self.toBottom(feed);
                     },
                     .prompts_returned => |returned| {
@@ -1312,10 +1309,7 @@ pub const Tui = struct {
                     },
                     .user_message => |prompt| {
                         feed.transcript.release();
-                        feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                            owned.deinit(self.gpa, prompt);
-                            return err;
-                        };
+                        try feed.transcript.addUser(prompt);
                     },
                     .usage => {
                         if (feed.usage) |old| old.deinit(self.gpa);
@@ -1932,7 +1926,7 @@ pub const Tui = struct {
         const index = transcript.opened orelse return;
         transcript.opened = null;
         if (index >= transcript.items.items.len or transcript.items.items[index] != .user) return;
-        const from = try self.gpa.dupe(u8, transcript.items.items[index].user.from);
+        const from = try self.gpa.dupe(u8, transcript.items.items[index].user.prompt.from);
         defer self.gpa.free(from);
         try self.showAgent(self.pane, from);
     }
@@ -5334,9 +5328,9 @@ test "messages for two agents go to their own panes" {
 
     try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("to the child"), .time = 0 } });
-    try testing.expectEqualStrings("to the root", root.feed.transcript.items.items[0].user.text);
+    try testing.expectEqualStrings("to the root", root.feed.transcript.items.items[0].user.prompt.text);
     try testing.expectEqual(@as(usize, 1), root.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("to the child", child.feed.transcript.items.items[0].user.text);
+    try testing.expectEqualStrings("to the child", child.feed.transcript.items.items[0].user.prompt.text);
     try testing.expectEqual(@as(usize, 1), child.feed.transcript.items.items.len);
 }
 
@@ -5387,7 +5381,7 @@ test "the prompts in the transcript and the queue keep their images" {
     try testing.expectEqual(1, tui.pane.feed.queued.items[0].images.len);
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("new"), .images = try dupeImages(), .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
-    try testing.expectEqualStrings("aGk=", items[items.len - 1].user.images[0].data);
+    try testing.expectEqualStrings("aGk=", items[items.len - 1].user.prompt.images[0].data);
 }
 
 test "a pasted image path becomes a marker and its image goes with the prompt" {
@@ -5790,7 +5784,7 @@ test "two panes on one agent show the same messages and keep their own draft and
 
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("both"), .time = 0 } });
     try testing.expectEqual(first.feed, second.feed);
-    try testing.expectEqualStrings("both", second.feed.transcript.items.items[0].user.text);
+    try testing.expectEqualStrings("both", second.feed.transcript.items.items[0].user.prompt.text);
 
     try second.editor.insert("draft");
     second.view.scrollUp(3);
@@ -7227,7 +7221,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try testing.expect(tui.pane.editor.isEmpty());
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("second", tui.pane.feed.queued.items[0].text);
-    try testing.expectEqualStrings("first", tui.pane.feed.transcript.items.items[0].user.text);
+    try testing.expectEqualStrings("first", tui.pane.feed.transcript.items.items[0].user.prompt.text);
     try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
 
     var screen: Fixture = undefined;
@@ -7250,7 +7244,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try harness.apply(.{ .text_delta = try dupe("two") });
     try harness.endRun();
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("second", tui.pane.feed.transcript.items.items[2].user.text);
+    try testing.expectEqualStrings("second", tui.pane.feed.transcript.items.items[2].user.prompt.text);
 }
 
 test "a refused prompt goes back to a pane on the agent it was sent to" {
@@ -7500,7 +7494,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try harness.apply(.{ .replay_end = .{} });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
-    try testing.expectEqualStrings("earlier", items[0].user.text);
+    try testing.expectEqualStrings("earlier", items[0].user.prompt.text);
     try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", items[1].notice.text);
     try testing.expectEqualStrings("the conversation above is what the session file recorded", items[2].notice.text);
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.pane.editor.slice());
@@ -7802,10 +7796,10 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 28), items.len);
-    try testing.expectEqualStrings("old 0", items[0].user.text);
-    try testing.expectEqualStrings("old 1", items[1].user.text);
+    try testing.expectEqualStrings("old 0", items[0].user.prompt.text);
+    try testing.expectEqualStrings("old 1", items[1].user.prompt.text);
     try testing.expectEqualStrings("old reply", items[2].assistant.text.items);
-    try testing.expectEqualStrings("latest 0", items[3].user.text);
+    try testing.expectEqualStrings("latest 0", items[3].user.prompt.text);
     try testing.expect(!tui.pane.view.follow);
     try testing.expectEqual(@as(u32, 5), tui.pane.view.bars.scroll_view.scroll.top);
     try testing.expectEqual(@as(usize, 7), tui.pane.view.focus.?.index);
@@ -7832,8 +7826,8 @@ test "prepend replay preserves queued prompts and live transcript items" {
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0].text);
     try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("earlier", tui.pane.feed.transcript.items.items[0].user.text);
-    try testing.expectEqualStrings("current", tui.pane.feed.transcript.items.items[1].user.text);
+    try testing.expectEqualStrings("earlier", tui.pane.feed.transcript.items.items[0].user.prompt.text);
+    try testing.expectEqualStrings("current", tui.pane.feed.transcript.items.items[1].user.prompt.text);
 }
 
 test "core ending during a prepend replay frees staged items cleanly" {
@@ -7911,11 +7905,11 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
-    try testing.expectEqualStrings("go", items[0].user.text);
+    try testing.expectEqualStrings("go", items[0].user.prompt.text);
     try testing.expectEqualStrings("done", items[1].assistant.text.items);
-    try testing.expectEqualStrings("more", items[2].user.text);
-    try testing.expectEqual(10, items[0].user.time);
-    try testing.expectEqual(20, items[2].user.time);
+    try testing.expectEqualStrings("more", items[2].user.prompt.text);
+    try testing.expectEqual(10, items[0].user.prompt.time);
+    try testing.expectEqual(20, items[2].user.prompt.time);
 }
 
 test "a resync clears stale usage from the footer while later usage restores it" {
@@ -7979,7 +7973,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("next"), .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
-    try testing.expectEqualStrings("next", items[2].user.text);
+    try testing.expectEqualStrings("next", items[2].user.prompt.text);
 }
 
 test "responses match requests by id out of order and ignore unknown ids" {
@@ -9575,7 +9569,7 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
 
     // Populate a prompt, two coalesced tool calls, and a reply.
     try tui.pane.feed.transcript.items.append(testing.allocator, .{
-        .user = .{ .text = try testing.allocator.dupe(u8, "run checks"), .time = 0 },
+        .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, "run checks"), .time = 0 } },
     });
     var big_body: std.ArrayList(u8) = .empty;
     for (0..30) |i| try big_body.print(testing.allocator, "line {d}\n", .{i});

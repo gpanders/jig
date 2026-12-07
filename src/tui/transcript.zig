@@ -10,6 +10,13 @@ const images = @import("images.zig");
 
 pub const State = enum { running, ok, failed };
 
+/// A prompt in the transcript.
+pub const User = struct {
+    prompt: protocol.Prompt,
+    /// The PNG images of the prompt, which show after its text.
+    pictures: []const images.Picture = &.{},
+};
+
 pub const ToolResult = struct {
     id: []const u8,
     /// The call that this call runs inside. Null for a call of the model.
@@ -371,6 +378,21 @@ pub const Transcript = struct {
             .run_action,
             => event.deinit(self.gpa),
         }
+    }
+
+    /// Appends `prompt`, which it then owns, with its PNG images stored.
+    pub fn addUser(self: *Transcript, prompt: protocol.Prompt) std.mem.Allocator.Error!void {
+        errdefer owned.deinit(self.gpa, prompt);
+        try self.items.ensureUnusedCapacity(self.gpa, 1);
+        var found: std.ArrayList(images.Picture) = .empty;
+        errdefer found.deinit(self.gpa);
+        for (prompt.images) |image| {
+            if (!std.mem.eql(u8, image.media_type, images.mime_png)) continue;
+            const picture = try self.images.add(self.gpa, image.data) orelse continue;
+            try found.append(self.gpa, picture);
+        }
+        const kept = try found.toOwnedSlice(self.gpa);
+        self.items.appendAssumeCapacity(.{ .user = .{ .prompt = prompt, .pictures = kept } });
     }
 
     /// Stores the PNG images in `body`.
@@ -977,7 +999,7 @@ pub const Transcript = struct {
     };
 
     pub const Item = union(enum) {
-        user: protocol.Prompt,
+        user: User,
         assistant: Reply,
         thinking: Thinking,
         tool: ToolResult,
@@ -988,7 +1010,10 @@ pub const Transcript = struct {
 
         pub fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
-                .user => |prompt| owned.deinit(gpa, prompt),
+                .user => |user| {
+                    owned.deinit(gpa, user.prompt);
+                    gpa.free(user.pictures);
+                },
                 .assistant => |reply| gpa.free(reply.text.allocatedSlice()),
                 .thinking => |thinking| gpa.free(thinking.text.allocatedSlice()),
                 .tool => |tool| {
@@ -1509,20 +1534,37 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     try testing.expectEqualStrings("retrying", transcript.items.items[2].notice.text);
 }
 
+test "a prompt keeps its PNG images as pictures" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    const shown = try gpa.alloc(ui_content.Image, 2);
+    shown[0] = .{ .media_type = try gpa.dupe(u8, "image/jpeg"), .data = try gpa.dupe(u8, "/9j/") };
+    shown[1] = .{ .media_type = try gpa.dupe(u8, images.mime_png), .data = try gpa.dupe(u8, images.test_png) };
+    try transcript.addUser(.{ .text = try gpa.dupe(u8, "see"), .images = shown, .time = 0 });
+
+    const user = transcript.items.items[0].user;
+    try testing.expectEqualStrings("see", user.prompt.text);
+    try testing.expectEqual(1, user.pictures.len);
+    try testing.expectEqual(2, user.pictures[0].width);
+    try testing.expectEqualStrings(images.test_png, transcript.images.get(user.pictures[0].id).?);
+}
+
 test "stream_discard removes failed partial thinking and text without touching earlier items" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
     transcript.setRunning(true);
-    try transcript.items.append(gpa, .{ .user = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } });
+    try transcript.items.append(gpa, .{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } } });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "partial thought") });
     transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "mid-thought") } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "half reply") });
     transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "held") } });
     transcript.apply(.{ .stream_discard = .{ .text = "half reply".len, .thinking = "partial thought".len } });
     try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
-    try testing.expectEqualStrings("hello", transcript.items.items[0].user.text);
+    try testing.expectEqualStrings("hello", transcript.items.items[0].user.prompt.text);
     try testing.expectEqualStrings("mid-thought", transcript.items.items[1].notice.text);
     try testing.expectEqualStrings("held", transcript.items.items[2].notice.text);
 
