@@ -659,9 +659,10 @@ pub const Message = union(enum) {
     prompt_start: Prompt,
     /// An interrupt took the first `count` prompts off the subscribed
     /// agent's queue. `text` joins the user's prompts among them in queue
-    /// order with blank lines. A `count` of 0 after an
-    /// attach returns the prompts of an interrupt while no UI was attached.
-    prompts_returned: struct { count: u32, text: []const u8 },
+    /// order with blank lines, and `images` holds their attached images.
+    /// A `count` of 0 after an attach returns prompts interrupted while no
+    /// UI was attached.
+    prompts_returned: struct { count: u32, text: []const u8, images: []const ui_content.Image = &.{} },
     /// A restart is latched and waiting for a safe point (`reason` non-empty),
     /// or the latch was cleared (`reason` empty). Sent to every attached UI.
     restart_pending: []const u8,

@@ -855,20 +855,37 @@ const Item = struct {
         const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
         switch (self.transcript.items.items[self.index]) {
             .user => |user| {
+                const display_text = if (user.prompt.text.len == 0 and user.pictures.len == 0 and user.image_count > 0)
+                    if (user.image_count == 1)
+                        "[image]"
+                    else
+                        try arena.print("[{d} images]", .{user.image_count})
+                else
+                    user.prompt.text;
+                const style = if (user.prompt.text.len == 0 and user.pictures.len == 0 and user.image_count > 0)
+                    self.theme.roles.get(.muted)
+                else
+                    self.theme.user;
                 const markdown = try markdownWidget(
                     arena,
-                    user.prompt.text,
+                    display_text,
                     null,
                     self.theme,
                     self.transcript.languages,
-                    self.theme.user,
+                    style,
                     .keep,
                     self.sources,
                 );
                 const text = if (user.pictures.len == 0) markdown else text: {
-                    const children = try arena.alloc(vxfw.Widget, user.pictures.len + 1);
-                    children[0] = markdown;
-                    for (user.pictures, children[1..]) |picture, *child| {
+                    const has_text = user.prompt.text.len > 0;
+                    const count = user.pictures.len + @intFromBool(has_text);
+                    const children = try arena.alloc(vxfw.Widget, count);
+                    var offset: usize = 0;
+                    if (has_text) {
+                        children[0] = markdown;
+                        offset = 1;
+                    }
+                    for (user.pictures, children[offset..]) |picture, *child| {
                         const shown = try arena.create(view_picture.Picture);
                         shown.* = .{ .picture = picture };
                         child.* = shown.widget();
@@ -1139,7 +1156,7 @@ test "a prompt draws its pictures below its text" {
         .media_type = try testing.allocator.dupe(u8, "image/png"),
         .data = try testing.allocator.dupe(u8, tui_images.test_png),
     };
-    try owned.addUser(.{ .text = try testing.allocator.dupe(u8, "hi"), .images = shown, .time = 0 });
+    try owned.addUser(.{ .text = try testing.allocator.dupe(u8, "hi"), .images = shown, .time = 0 }, true);
 
     const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try prompt.widget().draw(context(arena, 10));

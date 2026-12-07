@@ -14,7 +14,7 @@ const Io = std.Io;
 const http = std.http;
 
 const heartbeat_ms: u64 = 15_000;
-const max_rpc_body_bytes: usize = 16 << 20;
+const max_rpc_body_bytes: usize = 64 << 20;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 const max_sse_batch_events: usize = 256;

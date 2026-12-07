@@ -44,7 +44,7 @@ pub const CoreEnd = struct {
     /// Guards `out`.
     writing: Io.Mutex = .init,
     /// The longest line that `serve` reads. It skips longer lines.
-    max_line: usize = 16 << 20,
+    max_line: usize = 64 << 20,
     /// A line that `serve` takes before it reads its input.
     unread: []const u8 = "",
     /// The `serve` of `serveUntilHangup` returned, or the connection was
@@ -136,6 +136,9 @@ pub const CoreEnd = struct {
             const text = nextLine(in, &line, .limited(self.max_line + 1)) catch |err| switch (err) {
                 error.LineTooLong => {
                     self.report("a line is too long", "");
+                    if (try wire.rejection(self.gpa, line.written())) |response| {
+                        _ = self.sink().send(.{ .message = .{ .response = response } });
+                    }
                     continue;
                 },
                 else => |failure| return failure,

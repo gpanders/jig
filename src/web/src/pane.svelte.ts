@@ -13,8 +13,14 @@ export interface Attachment {
   done: Promise<void>;
 }
 
+const MAX_PROMPT_IMAGES = 8;
+
 let nextPane = 1;
 let nextAttachment = 1;
+
+function revokePreview(url: string) {
+  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
 
 /** A view of one agent, with its own scroll, prompt box and attachments. */
 export class Pane {
@@ -53,7 +59,7 @@ export class Pane {
 
   close() {
     this.connection.release(this.agent);
-    for (const item of this.attachments) URL.revokeObjectURL(item.previewUrl);
+    for (const item of this.attachments) revokePreview(item.previewUrl);
   }
 
   /** Adds an image, which `encode` prepares while the user writes. */
@@ -77,8 +83,24 @@ export class Pane {
   removeAttachment(id: number) {
     const index = this.attachments.findIndex((item) => item.id === id);
     if (index < 0) return;
-    URL.revokeObjectURL(this.attachments[index].previewUrl);
+    revokePreview(this.attachments[index].previewUrl);
     this.attachments.splice(index, 1);
+  }
+
+  /** Restores returned prompt text and images into the composer. */
+  restore(text: string, images: Image[] = []) {
+    if (text) this.prompt = text + (this.prompt ? `\n\n${this.prompt}` : "");
+    if (images.length === 0) return;
+    const restored: Attachment[] = images.map((image, i) => ({
+      id: nextAttachment++,
+      name: `image-${i + 1}.${image.media_type.split("/")[1] || "png"}`,
+      previewUrl: `data:${image.media_type};base64,${image.data}`,
+      image,
+      error: "",
+      encoding: false,
+      done: Promise.resolve(),
+    }));
+    this.attachments = [...restored, ...this.attachments];
   }
 
   /** Sends the prompt and the images to the agent, interrupting its run when `interrupt` holds. */
@@ -96,16 +118,36 @@ export class Pane {
         return;
       }
       const request = connection.request;
-      const text = this.prompt;
+      const rawText = this.prompt;
       const images = this.attachments.flatMap((item) => (item.image ? [item.image] : []));
-      if (!text.trim() && images.length === 0) {
+      if (images.length > MAX_PROMPT_IMAGES) {
+        this.feed.transcript.note("err", `too many images on one prompt (max ${MAX_PROMPT_IMAGES})`);
+        return;
+      }
+      if (!rawText.trim() && images.length === 0) {
         if (interrupt && this.feed.queued.length > 0) request("run_action", { agent, name: "send_now" });
         return;
       }
-      request("submit", { agent, text, ...(images.length > 0 && { images }), ...(interrupt && { interrupt }) });
+      const text = rawText.trim() ? rawText : "";
+      const sentAttachments = this.attachments;
       this.prompt = "";
-      for (const item of this.attachments) URL.revokeObjectURL(item.previewUrl);
       this.attachments = [];
+      request(
+        "submit",
+        { agent, text, ...(images.length > 0 && { images }), ...(interrupt && { interrupt }) },
+        (_result, error) => {
+          if (error) {
+            if (this.agent === agent && this.connection === connection) {
+              if (rawText) this.prompt = rawText + (this.prompt ? `\n\n${this.prompt}` : "");
+              this.attachments = [...sentAttachments, ...this.attachments];
+            } else {
+              for (const item of sentAttachments) revokePreview(item.previewUrl);
+            }
+            return;
+          }
+          for (const item of sentAttachments) revokePreview(item.previewUrl);
+        },
+      );
     } finally {
       this.#submitting = false;
     }

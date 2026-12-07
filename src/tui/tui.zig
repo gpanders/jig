@@ -527,9 +527,15 @@ pub const Tui = struct {
 
     const Prompt = struct {
         text: []const u8,
+        images: []const content.Image = &.{},
         /// The feed of the agent that the prompt went to, or null after the
         /// feed is freed.
         feed: ?*Feed,
+
+        fn deinit(self: Prompt, gpa: std.mem.Allocator) void {
+            gpa.free(self.text);
+            owned.deinit(gpa, self.images);
+        }
     };
 
     /// Frees the TUI, its state and the events nobody read.
@@ -1224,16 +1230,17 @@ pub const Tui = struct {
                     .prompt_start => |prompt| {
                         if (feed.queued.items.len > 0) Feed.freeQueued(self.gpa, feed.queued.orderedRemove(0));
                         feed.transcript.release();
-                        try feed.transcript.addUser(prompt);
+                        try feed.transcript.addUser(prompt, self.opened and self.vx.caps.kitty_graphics);
                         self.toBottom(feed);
                     },
                     .prompts_returned => |returned| {
                         defer self.gpa.free(returned.text);
+                        defer owned.deinit(self.gpa, returned.images);
                         // The prompts can outnumber the queue after a resync.
                         const count = @min(returned.count, feed.queued.items.len);
                         for (feed.queued.items[0..count]) |prompt| Feed.freeQueued(self.gpa, prompt);
                         feed.queued.replaceRangeAssumeCapacity(0, count, &.{});
-                        try self.promptPane(feed).restore(returned.text);
+                        try self.promptPane(feed).restore(returned.text, returned.images);
                     },
                     .restart_pending => |reason| {
                         defer self.gpa.free(reason);
@@ -1309,7 +1316,7 @@ pub const Tui = struct {
                     },
                     .user_message => |prompt| {
                         feed.transcript.release();
-                        try feed.transcript.addUser(prompt);
+                        try feed.transcript.addUser(prompt, self.opened and self.vx.caps.kitty_graphics);
                     },
                     .usage => {
                         if (feed.usage) |old| old.deinit(self.gpa);
@@ -1510,9 +1517,9 @@ pub const Tui = struct {
                 defer self.gpa.free(err.message);
                 // A prompt that the core did not take goes back to the editor.
                 if (sent.prompt) |prompt| {
-                    defer self.gpa.free(prompt.text);
+                    defer prompt.deinit(self.gpa);
                     const pane = if (prompt.feed) |feed| self.promptPane(feed) else self.pane;
-                    try pane.restore(prompt.text);
+                    try pane.restore(prompt.text, prompt.images);
                 }
                 switch (err.code) {
                     .already_attached => return error.AlreadyAttached,
@@ -1553,7 +1560,7 @@ pub const Tui = struct {
                     try self.useSnapshot(&rest);
                     for (self.workspace.feeds.items) |feed| try self.subscribe(feed);
                 },
-                .submit => self.gpa.free(sent.prompt.?.text),
+                .submit => sent.prompt.?.deinit(self.gpa),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |info| info.deinit(self.gpa),
                 .restart => |r| {
@@ -1829,20 +1836,35 @@ pub const Tui = struct {
     fn returnPrompts(self: *Tui, feed: ?*Feed) !void {
         var waiting: std.ArrayList(u8) = .empty;
         defer waiting.deinit(self.gpa);
+        var waiting_images: std.ArrayList(content.Image) = .empty;
+        defer {
+            for (waiting_images.items) |img| owned.deinit(self.gpa, img);
+            waiting_images.deinit(self.gpa);
+        }
         if (feed) |shown| {
             for (shown.queued.items) |prompt| {
                 if (prompt.from.len > 0) continue;
-                try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
+                if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0) {
+                    try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
+                }
+                for (prompt.images) |img| {
+                    try waiting_images.append(self.gpa, try owned.dupe(self.gpa, img));
+                }
             }
             for (shown.queued.items) |prompt| Feed.freeQueued(self.gpa, prompt);
             shown.queued.clearRetainingCapacity();
         }
         for (self.pending.items) |sent| if (sent.prompt) |prompt| {
             if (prompt.feed != feed) continue;
-            try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
+            if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0) {
+                try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
+            }
+            for (prompt.images) |img| {
+                try waiting_images.append(self.gpa, try owned.dupe(self.gpa, img));
+            }
         };
         const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
-        try pane.restore(waiting.items);
+        try pane.restore(waiting.items, waiting_images.items);
     }
 
     /// Detaches from the core and frees the core messages that arrive until
@@ -1871,7 +1893,7 @@ pub const Tui = struct {
                         const feed = if (delivery.agent) |agent| self.feedOf(agent) else null;
                         const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
                         // ziglint-ignore: Z026
-                        pane.restore(returned.text) catch {};
+                        pane.restore(returned.text, returned.images) catch {};
                     },
                     else => {},
                 }
@@ -1889,9 +1911,7 @@ pub const Tui = struct {
         self.restart_id = null;
         self.clearRestartPending();
         for (self.pending.items) |sent| {
-            if (sent.prompt) |prompt| {
-                self.gpa.free(prompt.text);
-            }
+            if (sent.prompt) |prompt| prompt.deinit(self.gpa);
         }
         self.pending.clearRetainingCapacity();
         for (self.backlog.items) |method| (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
@@ -2216,14 +2236,24 @@ pub const Tui = struct {
             errdefer self.gpa.free(agent);
             const attached: []const content.Image = try self.pane.editor.images(self.gpa);
             errdefer owned.deinit(self.gpa, attached);
+            if (attached.len > content.max_prompt_images) {
+                owned.deinit(self.gpa, attached);
+                self.gpa.free(agent);
+                self.gpa.free(prompt);
+                try self.notify("too many images on one prompt (max 8)");
+                return;
+            }
+            const kept_images: []const content.Image = try self.pane.editor.images(self.gpa);
+            errdefer owned.deinit(self.gpa, kept_images);
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
                 .{ .submit = .{ .agent = agent, .text = copy, .images = attached, .interrupt = mode == .interrupt } },
-                .{ .text = prompt, .feed = self.pane.feed },
+                .{ .text = prompt, .images = kept_images, .feed = self.pane.feed },
             )) {
                 self.pane.editor.clear();
                 break :send true;
             }
+            owned.deinit(self.gpa, kept_images);
             owned.deinit(self.gpa, attached);
             self.gpa.free(copy);
             self.gpa.free(agent);
@@ -4264,8 +4294,7 @@ pub const Tui = struct {
         if (std.mem.endsWith(u8, text, "\n")) {
             text = text[0 .. text.len - 1];
         }
-        self.pane.editor.clear();
-        if (text.len > 0) try self.pane.editor.insert(text);
+        try self.pane.editor.replaceTextKeepingImages(text);
         self.dirty = true;
     }
 
@@ -5381,7 +5410,9 @@ test "the prompts in the transcript and the queue keep their images" {
     try testing.expectEqual(1, tui.pane.feed.queued.items[0].images.len);
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("new"), .images = try dupeImages(), .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
-    try testing.expectEqualStrings("aGk=", items[items.len - 1].user.prompt.images[0].data);
+    try testing.expectEqual(@as(usize, 1), items[items.len - 1].user.image_count);
+    try testing.expectEqual(@as(usize, 0), items[items.len - 1].user.prompt.images.len);
+    try testing.expectEqual(@as(usize, 0), items[items.len - 1].user.pictures.len);
 }
 
 test "a pasted image path becomes a marker and its image goes with the prompt" {
@@ -8168,9 +8199,9 @@ test "returned prompts replace a draft that is only whitespace" {
     const tui = harness.tui;
 
     try tui.pane.editor.insert(" \n");
-    try tui.pane.restore("a");
+    try tui.pane.restore("a", &.{});
     try testing.expectEqualStrings("a", tui.pane.editor.slice());
-    try tui.pane.restore("");
+    try tui.pane.restore("", &.{});
     try testing.expectEqualStrings("a", tui.pane.editor.slice());
 }
 

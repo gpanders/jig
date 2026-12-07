@@ -11,7 +11,7 @@
 {#if feed.queued.length > 0}
   <div class="queue">
     {#each feed.queued as prompt, index (index)}
-      <div class="queued">{#if prompt.from}{`agent ${agentNumber(prompt.from)}: `}{/if}{prompt.text}</div>
+      <div class="queued">{#if prompt.from}{`agent ${agentNumber(prompt.from)}: `}{/if}{prompt.text}{#if prompt.images && prompt.images.length > 0}<div class="queued-images">{#each prompt.images as image, i (i)}<img class="queued-image" src={`data:${image.media_type};base64,${image.data}`} alt="" />{/each}</div>{/if}</div>
     {/each}
     {#if recall || sendNow}
       <div class="actions">
@@ -42,6 +42,9 @@
     align-self: flex-end; max-width: 80%; background: var(--soft); padding: 8px 13px; border-radius: 14px;
     white-space: pre-wrap; overflow-wrap: anywhere; opacity: .55;
   }
+  .queued-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .queued-images:first-child { margin-top: 0; }
+  .queued-image { max-width: 96px; max-height: 72px; border-radius: 6px; object-fit: cover; display: block; }
   .actions { align-self: flex-end; display: flex; gap: 4px; align-items: center; }
   .icon-button :global(svg) { width: 15px; height: 15px; }
   .link { border: 0; padding: 2px 4px; font-size: var(--smaller); color: var(--muted); }

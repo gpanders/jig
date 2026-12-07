@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const provider = @import("../provider.zig");
+const deep = @import("../owned.zig");
 const trace = @import("../trace.zig");
 const models = @import("../models.zig");
 const protocol = @import("../protocol.zig");
@@ -103,9 +104,19 @@ const Clients = struct {
     /// The notices that came while no UI was attached, for the next one.
     unseen: std.ArrayList(Notice) = .empty,
     /// Prompts that an interrupt returned while no UI was attached, for the next one.
-    returned: ?[]const u8 = null,
+    returned: ?ReturnedPrompts = null,
     /// Borrowed from `Loop.custom_actions`, used to filter `.actions` per UI.
     custom_actions: []const actions.Scoped = &.{},
+
+    const ReturnedPrompts = struct {
+        text: []const u8,
+        images: []const tools.content.Image = &.{},
+
+        fn deinit(self: ReturnedPrompts, gpa: Allocator) void {
+            gpa.free(self.text);
+            deep.deinit(gpa, self.images);
+        }
+    };
 
     const max_unseen = 16;
 
@@ -185,7 +196,7 @@ const Clients = struct {
     fn deinit(self: *Clients, gpa: Allocator) void {
         for (self.unseen.items) |notice| (protocol.Message{ .notice = notice }).deinit(gpa);
         self.unseen.deinit(gpa);
-        if (self.returned) |text| gpa.free(text);
+        if (self.returned) |ret| ret.deinit(gpa);
         for (self.subscriptions.items) |subscription| gpa.free(subscription.agent);
         self.subscriptions.deinit(gpa);
         for (self.uis.items) |ui| ui.deinit(gpa);
@@ -393,13 +404,18 @@ const Clients = struct {
         agent: []const u8,
         count: u32,
         text: []const u8,
+        images: []const tools.content.Image,
         to_serial: ?u32,
     ) void {
         const serial = to_serial orelse {
-            return self.sendToAgent(gpa, agent, .{ .prompts_returned = .{ .count = count, .text = text } });
+            return self.sendToAgent(gpa, agent, .{
+                .prompts_returned = .{ .count = count, .text = text, .images = images },
+            });
         };
         if (self.only != null or !self.hasPeer(agent, serial)) {
-            return self.sendToAgent(gpa, agent, .{ .prompts_returned = .{ .count = count, .text = text } });
+            return self.sendToAgent(gpa, agent, .{
+                .prompts_returned = .{ .count = count, .text = text, .images = images },
+            });
         }
         {
             self.subscriptions.lockPointers();
@@ -410,13 +426,17 @@ const Clients = struct {
                 if (sub.peer.serial == serial and !delivered_to_sender) {
                     delivered_to_sender = true;
                     sub.peer.sendFor(sub.agent, .{
-                        .prompts_returned = .{ .count = count, .text = text },
+                        .prompts_returned = .{ .count = count, .text = text, .images = images },
                     }, self.budget);
                 } else {
                     sub.peer.sendFor(sub.agent, .{
                         .prompts_returned = .{ .count = count, .text = "" },
                     }, self.budget);
                 }
+            }
+            if (!delivered_to_sender) {
+                gpa.free(text);
+                deep.deinit(gpa, images);
             }
         }
     }
@@ -437,7 +457,7 @@ const Clients = struct {
         if (self.sendAll(gpa, audience, message)) return;
         switch (message) {
             .notice => |notice| self.keepUnseen(gpa, notice),
-            .prompts_returned => |returned| self.keepReturned(gpa, returned.text),
+            .prompts_returned => |ret| self.keepReturned(gpa, .{ .text = ret.text, .images = ret.images }),
             else => message.deinit(gpa),
         }
     }
@@ -644,14 +664,41 @@ const Clients = struct {
     }
 
     /// Keeps returned prompts, which it owns, for the next subscriber.
-    fn keepReturned(self: *Clients, gpa: Allocator, text: []const u8) void {
+    fn keepReturned(self: *Clients, gpa: Allocator, next: ReturnedPrompts) void {
         const old = self.returned orelse {
-            self.returned = text;
+            self.returned = next;
             return;
         };
-        defer gpa.free(text);
-        self.returned = std.mem.join(gpa, "\n\n", &.{ old, text }) catch return;
-        gpa.free(old);
+        defer next.deinit(gpa);
+        const joined_text = if (old.text.len == 0)
+            gpa.dupe(u8, next.text) catch return
+        else if (next.text.len == 0)
+            gpa.dupe(u8, old.text) catch return
+        else
+            std.mem.join(gpa, "\n\n", &.{ old.text, next.text }) catch return;
+        errdefer gpa.free(joined_text);
+        const combined_images = gpa.alloc(tools.content.Image, old.images.len + next.images.len) catch return;
+        var built: usize = 0;
+        errdefer {
+            for (combined_images[0..built]) |img| deep.deinit(gpa, img);
+            gpa.free(combined_images);
+        }
+        for (old.images) |img| {
+            combined_images[built] = .{
+                .media_type = gpa.dupe(u8, img.media_type) catch return,
+                .data = gpa.dupe(u8, img.data) catch return,
+            };
+            built += 1;
+        }
+        for (next.images) |img| {
+            combined_images[built] = .{
+                .media_type = gpa.dupe(u8, img.media_type) catch return,
+                .data = gpa.dupe(u8, img.data) catch return,
+            };
+            built += 1;
+        }
+        old.deinit(gpa);
+        self.returned = .{ .text = joined_text, .images = combined_images };
     }
 
     /// Keeps a notice, which it owns, for the next subscriber, or frees it.
@@ -2537,6 +2584,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .submit => |prompt| {
             defer self.core.gpa.free(prompt.agent);
             const queued: provider.Prompt = .{ .text = prompt.text, .images = prompt.images };
+            if (validatePromptImages(prompt.images)) |reason| {
+                queued.deinit(self.core.gpa);
+                return self.failMessage(reply, .invalid, reason);
+            }
             const agent = self.agentWith(prompt.agent) orelse {
                 queued.deinit(self.core.gpa);
                 return self.fail(reply, .unknown_agent);
@@ -3180,9 +3231,9 @@ fn greet(self: *Loop, ui: Peer) void {
 
 /// Sends queued notices and returned prompts matching `peer`'s subscriptions.
 fn sendEvents(self: *Loop, peer: Peer) void {
-    if (self.clients.returned) |text| {
+    if (self.clients.returned) |ret| {
         self.clients.returned = null;
-        self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
+        self.send(.{ .prompts_returned = .{ .count = 0, .text = ret.text, .images = ret.images } });
     }
     for (self.core.problems) |problem| self.sendNotice(problem.kind, problem.text);
     self.sendUnseenTo(peer, null);
@@ -4592,7 +4643,25 @@ fn stop(self: *Loop) void {
 
 /// Clears the queue of `agent` and sends the text of the user's prompts in
 /// it back to its subscribers. With `keep_messages`, the prompts from other
-/// agents join the queue again.
+fn validatePromptImages(images: []const tools.content.Image) ?[]const u8 {
+    if (images.len > tools.content.max_prompt_images) {
+        return "too many images on one prompt";
+    }
+    for (images) |img| {
+        if (!tools.content.isSupportedImageType(img.media_type)) {
+            return "unsupported image media type";
+        }
+        const decoded = std.base64.standard.Decoder.calcSizeForSlice(img.data) catch {
+            return "invalid base64 image data";
+        };
+        if (decoded > tools.content.max_image_bytes) {
+            return "image exceeds maximum size";
+        }
+    }
+    return null;
+}
+
+/// Sends queued prompts back to the editor, keeping agent messages if asked.
 fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
     const gpa = self.core.gpa;
     const to_serial = agent.return_to;
@@ -4608,17 +4677,50 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
     {
         agent.queued.lockPointers();
         defer agent.queued.unlockPointers();
+        var returned_images: std.ArrayList(tools.content.Image) = .empty;
+        errdefer {
+            for (returned_images.items) |img| deep.deinit(gpa, img);
+            returned_images.deinit(gpa);
+        }
+        var image_oom = false;
         for (taken) |prompt| {
             if (prompt.from.len > 0) continue;
-            if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len == 0) continue;
-            parts[returned] = prompt.text;
-            returned += 1;
+            const has_text = std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0;
+            if (!has_text and prompt.images.len == 0) continue;
+            if (has_text) {
+                parts[returned] = prompt.text;
+                returned += 1;
+            }
+            if (!image_oom) {
+                for (prompt.images) |img| {
+                    const mt = gpa.dupe(u8, img.media_type) catch {
+                        image_oom = true;
+                        break;
+                    };
+                    const data = gpa.dupe(u8, img.data) catch {
+                        gpa.free(mt);
+                        image_oom = true;
+                        break;
+                    };
+                    returned_images.append(gpa, .{ .media_type = mt, .data = data }) catch {
+                        gpa.free(mt);
+                        gpa.free(data);
+                        image_oom = true;
+                        break;
+                    };
+                }
+            }
         }
         const text = std.mem.join(gpa, "\n\n", parts[0..returned]) catch text: {
             self.sendNoticeTo(agent, .err, "out of memory; the queued prompts were lost");
             break :text "";
         };
-        self.clients.sendReturned(gpa, agent.id, @intCast(taken.len), text, to_serial);
+        const images_slice = returned_images.toOwnedSlice(gpa) catch blk: {
+            for (returned_images.items) |img| deep.deinit(gpa, img);
+            returned_images.deinit(gpa);
+            break :blk &.{};
+        };
+        self.clients.sendReturned(gpa, agent.id, @intCast(taken.len), text, images_slice, to_serial);
         for (taken) |prompt| {
             if (keep_messages and prompt.from.len > 0) {
                 taken[kept] = prompt;

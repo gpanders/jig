@@ -6,10 +6,12 @@ import { app } from "../src/state.svelte.ts";
 
 function setup() {
   const sent: { method: string; params: unknown }[] = [];
+  const dones: (((result: unknown, error?: { code: string; message?: string }) => void) | undefined)[] = [];
   const panes: Pane[] = [];
   const host = { panes: () => panes, focused: () => panes[0] };
-  const connection = new Connection((method: string, params?: unknown) => {
+  const connection = new Connection((method: string, params?: unknown, done?: (result: unknown, error?: { code: string; message?: string }) => void) => {
     sent.push({ method, params });
+    dones.push(done);
     return 0;
   }, host);
   connection.connecting = "s";
@@ -29,7 +31,7 @@ function setup() {
     jobs: [],
     usage: null,
   });
-  return { connection, sent, panes, open, attach };
+  return { connection, sent, dones, panes, open, attach };
 }
 
 function texts(pane: Pane) {
@@ -201,18 +203,38 @@ test("agentless prompts_returned restores text to the focused pane and disconnec
   assert.equal(sent.length, before);
 });
 
-test("pane.submit ignores concurrent submits and aborts if the pane switched agents mid-upload", async () => {
+test("pane.submit ignores concurrent submits and aborts if the pane switched agents while encoding", async () => {
   const { sent, open, attach } = setup();
   const pane = open("s");
   attach();
-  let finishUpload!: (path: string) => void;
+  let finishEncode!: (image: { media_type: string; data: string }) => void;
   pane.prompt = "with image";
-  pane.attach(new File(["x"], "a.png", { type: "image/png" }), () => new Promise((resolve) => (finishUpload = resolve)));
+  pane.attach(new File(["x"], "a.png", { type: "image/png" }), () => new Promise((resolve) => (finishEncode = resolve)));
 
   const first = pane.submit(false);
   const second = pane.submit(false);
   pane.show("s/1");
-  finishUpload("/tmp/a.png");
+  finishEncode({ media_type: "image/png", data: "iVBO" });
   await Promise.all([first, second]);
   assert.equal(sent.filter((call) => call.method === "submit").length, 0);
+});
+
+test("prompts_returned restores returned images and failed submits keep attachments", async () => {
+  const { sent, dones, connection, open, attach } = setup();
+  const pane = open("s");
+  attach();
+  const img = { media_type: "image/png", data: "iVBO" };
+  connection.handle({ method: "prompts_returned", params: { count: 1, text: "", images: [img] } });
+  assert.equal(pane.attachments.length, 1);
+  assert.deepEqual(pane.attachments[0].image, img);
+
+  pane.prompt = "   ";
+  await pane.submit(false);
+  const idx = sent.findIndex((c) => c.method === "submit");
+  assert.ok(idx >= 0);
+  assert.equal((sent[idx].params as { text: string }).text, "");
+  // Simulate failed submit; prompt and attachment should be restored.
+  dones[idx]?.(undefined, { code: "unsent", message: "HTTP 413" });
+  assert.equal(pane.attachments.length, 1);
+  assert.deepEqual(pane.attachments[0].image, img);
 });

@@ -261,12 +261,13 @@ fn writeBlocks(
     switch (message) {
         .user => |prompt| {
             const sends = prompt.sendsImages(model);
+            const has_text = std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0;
             if (sends) for (prompt.images, 0..) |image, index| try writeImage(
                 json,
                 image,
-                cache and prompt.text.len == 0 and index == prompt.images.len - 1,
+                cache and !has_text and index == prompt.images.len - 1,
             );
-            if (prompt.text.len > 0 or !sends) try writeText(json, &prompt.parts(model), cache);
+            if (has_text or !sends) try writeText(json, &prompt.parts(model), cache);
         },
         // The format has no role for an event, so it goes as marked user text.
         .event => |event| try writeText(

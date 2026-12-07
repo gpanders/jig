@@ -876,6 +876,16 @@ pub const Image = struct {
 
 /// The most an image may hold. APIs take no more than 5 MB.
 pub const max_image_bytes = 5 * 1024 * 1024;
+/// Maximum images accepted on a single user prompt.
+pub const max_prompt_images: usize = 8;
+
+/// Whether `media_type` is one of the image MIME types models accept.
+pub fn isSupportedImageType(media_type: []const u8) bool {
+    return std.mem.eql(u8, media_type, "image/png") or
+        std.mem.eql(u8, media_type, "image/jpeg") or
+        std.mem.eql(u8, media_type, "image/gif") or
+        std.mem.eql(u8, media_type, "image/webp");
+}
 
 /// The media type of an image that starts with `bytes`, or null.
 pub fn imageType(bytes: []const u8) ?[]const u8 {

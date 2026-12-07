@@ -259,7 +259,9 @@ export class Connection {
         break;
       case "prompts_returned":
         feed.queued.splice(0, message.params.count);
-        if (message.params.text) this.#returnPrompts(feed.agent, message.params.text);
+        if (message.params.text || (message.params.images && message.params.images.length > 0)) {
+          this.#returnPrompts(feed.agent, message.params.text, message.params.images ?? []);
+        }
         break;
       case "usage": feed.usage = message.params; break;
       case "actions": feed.available = new SvelteMap(message.params.map((action) => [action.name, action])); break;
@@ -279,10 +281,10 @@ export class Connection {
   }
 
   // Returned prompts go back to the focused pane's prompt box when it shows the agent.
-  #returnPrompts(agent: string, text: string) {
+  #returnPrompts(agent: string, text: string, images: import("./protocol.ts").Image[] = []) {
     const focused = this.host.focused();
     const pane = focused?.agent === agent ? focused : this.host.panes().find((pane) => pane.agent === agent);
-    if (pane) pane.prompt = text + (pane.prompt ? `\n\n${pane.prompt}` : "");
+    if (pane) pane.restore(text, images);
   }
 
   #openDialog(dialog: Dialog) {

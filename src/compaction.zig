@@ -40,24 +40,27 @@ pub fn overLimit(settings: Settings, model: *const models.Entry, tokens: u64) bo
     return tokens > model.context_window - reserve;
 }
 
-/// A guess at the tokens of a message: four bytes each.
+/// Rough token estimate per attached image when computing context size.
+const tokens_per_image: u64 = 1200;
+
+/// A guess at the tokens of a message: four bytes each, plus a flat estimate per image.
 pub fn estimate(message: Message) u64 {
-    const bytes: usize = switch (message) {
-        .user => |prompt| bytes: {
+    const bytes: usize, const image_count: usize = switch (message) {
+        .user => |prompt| blk: {
             var sum: usize = 0;
             for (prompt.parts(null)) |part| sum += part.len;
-            break :bytes sum;
+            break :blk .{ sum, prompt.images.len };
         },
-        .summary => |text| text.len,
-        .assistant => |assistant| bytes: {
+        .summary => |text| .{ text.len, 0 },
+        .assistant => |assistant| blk: {
             var sum = assistant.text.len + assistant.thinking.len;
             for (assistant.tool_calls) |call| sum += call.name.len + call.args_json.len;
-            break :bytes sum;
+            break :blk .{ sum, 0 };
         },
-        .tool_result => |result| result.text.len,
-        .event => |event| event.source.len + event.text.len,
+        .tool_result => |result| .{ result.text.len, result.images.len },
+        .event => |event| .{ event.source.len + event.text.len, 0 },
     };
-    return bytes / 4;
+    return bytes / 4 + @as(u64, image_count) * tokens_per_image;
 }
 
 pub fn estimateAll(messages: []const Message) u64 {

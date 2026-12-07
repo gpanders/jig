@@ -7,6 +7,7 @@ const editors = @import("editor.zig");
 const Feed = @import("Feed.zig");
 const View = @import("view/root.zig").View;
 const row_view = @import("view/row.zig");
+const ui_content = @import("../ui/content.zig");
 
 /// The feed that the pane shows. Panes on the same agent share it.
 feed: *Feed,
@@ -35,19 +36,24 @@ pub fn destroy(self: *Pane, gpa: std.mem.Allocator) void {
     gpa.destroy(self);
 }
 
-/// Prepends returned prompt text to the editor separated by blank lines,
-/// skipping whitespace-only entries.
-pub fn restore(self: *Pane, text: []const u8) !void {
-    if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) {
+/// Prepends returned prompt text and images to the editor separated by blank
+/// lines, skipping entries that have neither non-whitespace text nor images.
+pub fn restore(self: *Pane, text: []const u8, images: []const ui_content.Image) !void {
+    const has_text = std.mem.trim(u8, text, &std.ascii.whitespace).len > 0;
+    if (!has_text and images.len == 0) {
         return;
     }
-    if (std.mem.trim(u8, self.editor.slice(), &std.ascii.whitespace).len == 0) {
-        self.editor.clear();
-    } else {
-        self.editor.cursor = 0;
-        try self.editor.insert("\n\n");
-        self.editor.cursor = 0;
+    if (has_text) {
+        const empty_draft = std.mem.trim(u8, self.editor.slice(), &std.ascii.whitespace).len == 0;
+        if (empty_draft and self.editor.pastes.items.len == 0) {
+            self.editor.clear();
+        } else {
+            self.editor.cursor = 0;
+            try self.editor.insert("\n\n");
+            self.editor.cursor = 0;
+        }
+        try self.editor.insert(text);
     }
-    try self.editor.insert(text);
+    try self.editor.restoreImages(images);
     self.editor.cursor = self.editor.text.items.len;
 }

@@ -426,7 +426,6 @@ fn writeCall(json: *std.json.Stringify, call: provider.ToolCall) std.Io.Writer.E
     });
 }
 
-/// Writes a message whose content is the parts joined, with its phase unless empty.
 fn writeImage(json: *std.json.Stringify, image: tools.Image) std.Io.Writer.Error!void {
     try json.beginObject();
     try json.objectField("type");
@@ -436,6 +435,7 @@ fn writeImage(json: *std.json.Stringify, image: tools.Image) std.Io.Writer.Error
     try json.endObject();
 }
 
+/// Writes a message whose content is the parts joined, with its phase unless empty.
 fn writeMessage(
     json: *std.json.Stringify,
     role: []const u8,
@@ -868,6 +868,23 @@ test "a prompt's images come before its text for vision models or become a note 
     try testing.expectEqualStrings(
         "what is [image 1]?\n" ++ provider.image_left_out,
         blind.get("input").?.array.items[0].object.get("content").?.string,
+    );
+
+    const multi = [_]tools.Image{
+        .{ .media_type = "image/png", .data = "iVBO" },
+        .{ .media_type = "image/jpeg", .data = "/9j/" },
+    };
+    const image_only = [_]provider.Message{.{ .user = .{ .text = "", .images = &multi } }};
+    const only_seen = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &image_only,
+        .tools = .empty,
+        .model = &seeing,
+    });
+    try expectJson(
+        "[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBO\"}," ++
+            "{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,/9j/\"}]",
+        only_seen.get("input").?.array.items[0].object.get("content").?,
     );
 }
 

@@ -26,6 +26,12 @@ pub const Paste = struct {
     content: []const u8,
     /// The media type of an image, or empty for text.
     media_type: []const u8 = "",
+
+    fn deinit(self: Paste, gpa: std.mem.Allocator) void {
+        gpa.free(self.label);
+        gpa.free(self.content);
+        if (self.media_type.len > 0) gpa.free(self.media_type);
+    }
 };
 
 pub const Editor = struct {
@@ -253,6 +259,69 @@ pub const Editor = struct {
         });
         self.cursor += label.len;
         self.next_paste_id += 1;
+    }
+
+    /// Replaces editor text with `text`, preserving existing image paste
+    /// entries whose markers remain in `text` (used by `open_editor`).
+    pub fn replaceTextKeepingImages(self: *Editor, text: []const u8) !void {
+        var kept: std.ArrayList(Paste) = .empty;
+        errdefer {
+            for (kept.items) |paste| paste.deinit(self.gpa);
+            kept.deinit(self.gpa);
+        }
+        var old = self.pastes;
+        self.pastes = .empty;
+        for (old.items) |paste| {
+            if (paste.media_type.len > 0 and std.mem.find(u8, text, paste.label) != null) {
+                try kept.append(self.gpa, paste);
+            } else {
+                paste.deinit(self.gpa);
+            }
+        }
+        old.deinit(self.gpa);
+        self.pastes = kept;
+        self.text.clearRetainingCapacity();
+        if (text.len > 0) try self.text.appendSlice(self.gpa, text);
+        self.cursor = self.text.items.len;
+    }
+
+    /// Re-attaches returned `images` to markers already present in the editor
+    /// text, or appends new markers for images without one.
+    pub fn restoreImages(self: *Editor, returned: []const ui_content.Image) !void {
+        if (returned.len == 0) return;
+        var search_pos: usize = 0;
+        var next_img: usize = 0;
+        while (next_img < returned.len) {
+            const prefix = "[image #";
+            const start = std.mem.findPos(u8, self.text.items, search_pos, prefix) orelse break;
+            const close = std.mem.findScalarPos(u8, self.text.items, start + prefix.len, ']') orelse break;
+            const end = close + 1;
+            const label_slice = self.text.items[start..end];
+            search_pos = end;
+            if (self.pasteStartingAt(start) != null) continue;
+            const label = try self.gpa.dupe(u8, label_slice);
+            errdefer self.gpa.free(label);
+            const mt = try self.gpa.dupe(u8, returned[next_img].media_type);
+            errdefer self.gpa.free(mt);
+            const data = try self.gpa.dupe(u8, returned[next_img].data);
+            errdefer self.gpa.free(data);
+            try self.pastes.append(self.gpa, .{
+                .id = self.next_paste_id,
+                .label = label,
+                .content = data,
+                .media_type = mt,
+            });
+            self.next_paste_id += 1;
+            next_img += 1;
+        }
+        while (next_img < returned.len) : (next_img += 1) {
+            self.cursor = self.text.items.len;
+            if (self.text.items.len > 0 and !std.ascii.isWhitespace(self.text.items[self.text.items.len - 1])) {
+                try self.insert(" ");
+            }
+            try self.insertImage(returned[next_img].media_type, returned[next_img].data);
+        }
+        self.cursor = self.text.items.len;
     }
 
     /// Copies of the images whose markers are in the text, in text order.

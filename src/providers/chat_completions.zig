@@ -387,6 +387,23 @@ test "a prompt's images come before its text for vision models or become a note 
         "what is [image 1]?\n" ++ provider.image_left_out,
         blind.get("messages").?.array.items[1].object.get("content").?.string,
     );
+
+    const multi = [_]tools.Image{
+        .{ .media_type = "image/png", .data = "iVBO" },
+        .{ .media_type = "image/jpeg", .data = "/9j/" },
+    };
+    const image_only = [_]provider.Message{.{ .user = .{ .text = "", .images = &multi } }};
+    const only_seen = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &image_only,
+        .tools = .empty,
+        .model = &seeing,
+    });
+    try http.expectJson(
+        "[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBO\"}}," ++
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/\"}}]",
+        only_seen.get("messages").?.array.items[1].object.get("content").?,
+    );
 }
 
 test "tool result images follow in a user message or become notes without vision" {

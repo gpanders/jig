@@ -631,6 +631,23 @@ test "a prompt's images come before its text for vision models or become a note 
         "[{\"text\":\"what is [image 1]?\\n" ++ provider.image_left_out ++ "\"}]",
         blind.get("contents").?.array.items[0].object.get("parts").?,
     );
+
+    const multi = [_]tools.Image{
+        .{ .media_type = "image/png", .data = "iVBO" },
+        .{ .media_type = "image/jpeg", .data = "/9j/" },
+    };
+    const image_only = [_]provider.Message{.{ .user = .{ .text = "", .images = &multi } }};
+    const only_seen = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &image_only,
+        .tools = .empty,
+        .model = &seeing,
+    });
+    try http.expectJson(
+        "[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBO\"}}," ++
+            "{\"inlineData\":{\"mimeType\":\"image/jpeg\",\"data\":\"/9j/\"}}]",
+        only_seen.get("contents").?.array.items[0].object.get("parts").?,
+    );
 }
 
 test "tool result images go in the function response, or become a note without vision" {

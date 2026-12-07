@@ -151,7 +151,7 @@ export interface Notifications {
   turn_end: { time: number };
   run_end: RunEnd;
   prompt_start: Prompt;
-  prompts_returned: { count: number; text: string };
+  prompts_returned: { count: number; text: string; images: Array<Image> };
   restart_pending: string;
   restarting: null;
   run_action: { name: string; args: unknown };

@@ -1,8 +1,21 @@
 import type { Image } from "../protocol.ts";
 
 const DIRECT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const EXT_TO_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const IMAGE_NAME_RE = /\.(png|jpe?g|gif|webp|tiff?|heic|heif|bmp|avif)$/i;
+
+function inferredType(file: File): string {
+  if (file.type) return file.type.toLowerCase();
+  const match = /\.([a-z0-9]+)$/i.exec(file.name);
+  return match ? (EXT_TO_MIME[match[1].toLowerCase()] ?? "") : "";
+}
 
 function isImage(file: File, mime: string) {
   return (mime || file.type || "").toLowerCase().startsWith("image/") || IMAGE_NAME_RE.test(file.name);
@@ -23,7 +36,10 @@ export function imageFiles(transfer: DataTransfer | null): File[] {
 // A model takes PNG, JPEG, GIF and WebP up to a size limit. Other images
 // convert to PNG, then to smaller JPEGs until one fits.
 async function prepare(file: File): Promise<Blob> {
-  if (DIRECT_IMAGE_TYPES.has(file.type.toLowerCase()) && file.size <= MAX_IMAGE_BYTES) return file;
+  const mime = inferredType(file);
+  if (DIRECT_IMAGE_TYPES.has(mime) && file.size <= MAX_IMAGE_BYTES) {
+    return file.type ? file : new Blob([file], { type: mime });
+  }
   let bitmap: ImageBitmap;
   try {
     bitmap = await createImageBitmap(file);

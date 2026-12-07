@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const max_queued_events: usize = 16_384;
-const max_core_line_bytes: usize = 16 * 1024 * 1024;
+const max_core_line_bytes: usize = 64 * 1024 * 1024;
 
 pub const Event = union(enum) {
     hello: []u8,

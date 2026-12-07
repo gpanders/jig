@@ -15,6 +15,8 @@ pub const User = struct {
     prompt: protocol.Prompt,
     /// The PNG images of the prompt, which show after its text.
     pictures: []const images.Picture = &.{},
+    /// Number of images attached to the prompt (preserved after freeing raw image data).
+    image_count: usize = 0,
 };
 
 pub const ToolResult = struct {
@@ -380,19 +382,31 @@ pub const Transcript = struct {
         }
     }
 
-    /// Appends `prompt`, which it then owns, with its PNG images stored.
-    pub fn addUser(self: *Transcript, prompt: protocol.Prompt) std.mem.Allocator.Error!void {
-        errdefer owned.deinit(self.gpa, prompt);
+    /// Appends `prompt`, which it then owns. Decodes PNG images when
+    /// `show_images` is true, and frees raw `prompt.images` immediately so no
+    /// duplicate base64 copy stays in memory.
+    pub fn addUser(self: *Transcript, prompt: protocol.Prompt, show_images: bool) std.mem.Allocator.Error!void {
+        var stored = prompt;
+        errdefer owned.deinit(self.gpa, stored);
         try self.items.ensureUnusedCapacity(self.gpa, 1);
+        const image_count = stored.images.len;
         var found: std.ArrayList(images.Picture) = .empty;
         errdefer found.deinit(self.gpa);
-        for (prompt.images) |image| {
-            if (!std.mem.eql(u8, image.media_type, images.mime_png)) continue;
-            const picture = try self.images.add(self.gpa, image.data) orelse continue;
-            try found.append(self.gpa, picture);
+        if (show_images) {
+            for (stored.images) |image| {
+                if (!std.mem.eql(u8, image.media_type, images.mime_png)) continue;
+                const picture = try self.images.add(self.gpa, image.data) orelse continue;
+                try found.append(self.gpa, picture);
+            }
         }
         const kept = try found.toOwnedSlice(self.gpa);
-        self.items.appendAssumeCapacity(.{ .user = .{ .prompt = prompt, .pictures = kept } });
+        owned.deinit(self.gpa, stored.images);
+        stored.images = &.{};
+        self.items.appendAssumeCapacity(.{ .user = .{
+            .prompt = stored,
+            .pictures = kept,
+            .image_count = image_count,
+        } });
     }
 
     /// Stores the PNG images in `body`.
@@ -1542,7 +1556,7 @@ test "a prompt keeps its PNG images as pictures" {
     const shown = try gpa.alloc(ui_content.Image, 2);
     shown[0] = .{ .media_type = try gpa.dupe(u8, "image/jpeg"), .data = try gpa.dupe(u8, "/9j/") };
     shown[1] = .{ .media_type = try gpa.dupe(u8, images.mime_png), .data = try gpa.dupe(u8, images.test_png) };
-    try transcript.addUser(.{ .text = try gpa.dupe(u8, "see"), .images = shown, .time = 0 });
+    try transcript.addUser(.{ .text = try gpa.dupe(u8, "see"), .images = shown, .time = 0 }, true);
 
     const user = transcript.items.items[0].user;
     try testing.expectEqualStrings("see", user.prompt.text);
