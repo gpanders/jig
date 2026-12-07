@@ -1145,8 +1145,8 @@ test "equivalent cwd paths map to same session directory while distinct paths di
 test "a session directory is named after its project's path" {
     var name_buffer: [max_name_bytes]u8 = undefined;
     try testing.expectEqualStrings(
-        "-Users-greg-Developer-jig",
-        readableName(&name_buffer, "/Users/greg/Developer/jig"),
+        "-home-user-src-jig",
+        readableName(&name_buffer, "/home/user/src/jig"),
     );
     try testing.expectEqualStrings("-a-b-c.d_e-f", readableName(&name_buffer, "/a b//c.d_e-f"));
 
