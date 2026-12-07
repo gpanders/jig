@@ -3235,7 +3235,6 @@ pub const Tui = struct {
         in_jobs_mode: bool,
         selected: bool,
         indent: bool,
-        hint: []const u8,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!View.JobRow {
         const openable = pane.feed.transcript.hasCall(job.call);
@@ -3243,7 +3242,7 @@ pub const Tui = struct {
         const row_hint = if (in_jobs_mode and selected)
             try self.formatJobModeHint(arena, openable, stoppable)
         else
-            hint;
+            "";
         return .{
             .segments = try formatJobRow(
                 arena,
@@ -3302,17 +3301,11 @@ pub const Tui = struct {
                     true,
                     selected,
                     false,
-                    "",
                     changes_at,
                 );
             }
             return rows;
         }
-
-        const jobs_hint: []const u8 = if (self.keymap.keyForMode("jobs")) |key|
-            try arena.print("{s} Jobs", .{key})
-        else
-            "";
 
         if (ordered.len <= self.options.jobs.max_rows) {
             pane.jobs_expanded = false;
@@ -3326,7 +3319,6 @@ pub const Tui = struct {
                     false,
                     false,
                     false,
-                    if (row_i == 0) jobs_hint else "",
                     changes_at,
                 );
             }
@@ -3335,7 +3327,7 @@ pub const Tui = struct {
 
         std.debug.assert(ordered.len >= 2);
         const summary: View.JobRow = .{
-            .segments = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded, jobs_hint),
+            .segments = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded),
             .kind = .toggle,
         };
         if (!pane.jobs_expanded) {
@@ -3352,7 +3344,6 @@ pub const Tui = struct {
                 false,
                 false,
                 true,
-                "",
                 changes_at,
             );
         }
@@ -3364,7 +3355,6 @@ pub const Tui = struct {
         theme: *const view_theme.Theme,
         count: usize,
         expanded: bool,
-        hint: []const u8,
     ) std.mem.Allocator.Error!chrome.Row {
         std.debug.assert(count >= 2);
         const left = try arena.dupe(row_view.Span, &.{
@@ -3382,9 +3372,7 @@ pub const Tui = struct {
                 .resolved = theme.decoration,
             },
         });
-        if (hint.len == 0) return try arena.dupe(row_view.Segment, &.{left});
-        const right = try arena.dupe(row_view.Span, &.{.{ .text = hint, .style = .{ .role = .hint } }});
-        return try arena.dupe(row_view.Segment, &.{ left, right });
+        return try arena.dupe(row_view.Segment, &.{left});
     }
 
     fn formatJobRow(
@@ -7196,7 +7184,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const right = try row_view.plain(arena_state.allocator(), harness.tui.pane.view.job_rows[0].segments[1]);
-    try testing.expect(std.mem.startsWith(u8, right, "ctrl+s>b Jobs \u{b7} "));
+    try testing.expect(std.mem.find(u8, right, "Jobs") == null);
     try testing.expect(harness.tui.pane.view.job_rows[0].kind == .job);
     try testing.expect(harness.tui.pane.view.job_rows[0].kind.job.openable);
     try testing.expect(harness.tui.pane.view.job_rows[0].kind.job.stoppable);
