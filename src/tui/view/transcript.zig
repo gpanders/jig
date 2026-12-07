@@ -2201,7 +2201,7 @@ test "a long line without newlines draws every character" {
     }
 }
 
-test "lines that cross a chunk boundary stay whole" {
+test "long lines that end in spaces stay whole" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
