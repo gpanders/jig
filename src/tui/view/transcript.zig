@@ -853,45 +853,7 @@ const Item = struct {
         const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
         switch (self.transcript.items.items[self.index]) {
             .user => |user| {
-                const display_text = if (user.prompt.text.len == 0 and user.pictures.len == 0 and user.image_count > 0)
-                    if (user.image_count == 1)
-                        "[image]"
-                    else
-                        try arena.print("[{d} images]", .{user.image_count})
-                else
-                    user.prompt.text;
-                const style = if (user.prompt.text.len == 0 and user.pictures.len == 0 and user.image_count > 0)
-                    self.theme.roles.get(.muted)
-                else
-                    self.theme.user;
-                const markdown = try markdownWidget(
-                    arena,
-                    display_text,
-                    null,
-                    self.theme,
-                    self.transcript.languages,
-                    style,
-                    .keep,
-                    self.sources,
-                );
-                const text = if (user.pictures.len == 0) markdown else text: {
-                    const has_text = user.prompt.text.len > 0;
-                    const count = user.pictures.len + @intFromBool(has_text);
-                    const children = try arena.alloc(vxfw.Widget, count);
-                    var offset: usize = 0;
-                    if (has_text) {
-                        children[0] = markdown;
-                        offset = 1;
-                    }
-                    for (user.pictures, children[offset..]) |picture, *child| {
-                        const shown = try arena.create(view_picture.Picture);
-                        shown.* = .{ .picture = picture };
-                        child.* = shown.widget();
-                    }
-                    const column = try arena.create(view_text.Column);
-                    column.* = .{ .children = children };
-                    break :text column.widget();
-                };
+                const text = try self.userContentWidget(arena, user);
                 const from = user.prompt.from;
                 const body = if (from.len == 0) text else try self.sentBy(arena, from, text);
                 return if (gutters.isBar(self.look.user.glyph))
@@ -1035,6 +997,174 @@ const Item = struct {
             },
         }
     }
+
+    fn userContentWidget(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        user: transcripts.User,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        if (user.pictures.len == 0) {
+            const display_text = if (user.prompt.text.len == 0 and user.image_count > 0)
+                if (user.image_count == 1)
+                    "[image]"
+                else
+                    try arena.print("[{d} images]", .{user.image_count})
+            else
+                user.prompt.text;
+            const style = if (user.prompt.text.len == 0 and user.image_count > 0)
+                self.theme.roles.get(.muted)
+            else
+                self.theme.user;
+            return markdownWidget(
+                arena,
+                display_text,
+                null,
+                self.theme,
+                self.transcript.languages,
+                style,
+                .keep,
+                self.sources,
+            );
+        }
+
+        var children: std.ArrayList(vxfw.Widget) = .empty;
+        const prompt_text = user.prompt.text;
+        var chunk_start: usize = 0;
+        var scan_pos: usize = 0;
+        var img_index: usize = 0;
+        while (img_index < user.pictures.len) {
+            const marker = findImageMarker(prompt_text, scan_pos) orelse break;
+            const picture = user.pictures[img_index];
+            img_index += 1;
+            scan_pos = marker.end;
+            if (picture) |pic| {
+                const raw_before = prompt_text[chunk_start..marker.start];
+                const before = trimAroundMarker(raw_before, chunk_start > 0, true);
+                if (before.len > 0) {
+                    if (chunk_start > 0 and hasLeadingBlankLine(raw_before)) {
+                        try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+                    }
+                    try children.append(arena, try markdownWidget(
+                        arena,
+                        before,
+                        null,
+                        self.theme,
+                        self.transcript.languages,
+                        self.theme.user,
+                        .keep,
+                        self.sources,
+                    ));
+                    if (hasTrailingBlankLine(raw_before)) {
+                        try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+                    }
+                } else if (children.items.len > 0 and hasBlankLine(raw_before)) {
+                    try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+                }
+                const shown = try arena.create(view_picture.Picture);
+                shown.* = .{ .picture = pic };
+                try children.append(arena, shown.widget());
+                chunk_start = marker.end;
+            }
+        }
+        const raw_tail = prompt_text[chunk_start..];
+        const tail = trimAroundMarker(raw_tail, chunk_start > 0, false);
+        if (tail.len > 0) {
+            if (chunk_start > 0 and hasLeadingBlankLine(raw_tail)) {
+                try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+            }
+            try children.append(arena, try markdownWidget(
+                arena,
+                tail,
+                null,
+                self.theme,
+                self.transcript.languages,
+                self.theme.user,
+                .keep,
+                self.sources,
+            ));
+        }
+        for (user.pictures[img_index..]) |maybe_pic| {
+            const pic = maybe_pic orelse continue;
+            const shown = try arena.create(view_picture.Picture);
+            shown.* = .{ .picture = pic };
+            try children.append(arena, shown.widget());
+        }
+        if (children.items.len == 1) return children.items[0];
+        const column = try arena.create(view_text.Column);
+        column.* = .{ .children = children.items };
+        return column.widget();
+    }
+
+    const ImageMarker = struct {
+        start: usize,
+        end: usize,
+    };
+
+    fn findImageMarker(text: []const u8, from: usize) ?ImageMarker {
+        const prefix = "[image #";
+        var pos = from;
+        while (std.mem.findPos(u8, text, pos, prefix)) |start| {
+            var idx = start + prefix.len;
+            const digits_start = idx;
+            while (idx < text.len and std.ascii.isDigit(text[idx])) : (idx += 1) {}
+            if (idx > digits_start and idx < text.len and text[idx] == ' ') {
+                const close = std.mem.findScalarPos(u8, text, idx + 1, ']') orelse return null;
+                if (std.mem.findScalar(u8, text[idx..close], '\n') == null and close > idx + 1) {
+                    return .{ .start = start, .end = close + 1 };
+                }
+            }
+            pos = start + prefix.len;
+        }
+        return null;
+    }
+
+    fn trimAroundMarker(chunk: []const u8, after_marker: bool, before_marker: bool) []const u8 {
+        var out = chunk;
+        if (after_marker) out = std.mem.trimStart(u8, out, " \t\r\n");
+        if (before_marker) out = std.mem.trimEnd(u8, out, " \t\r\n");
+        return out;
+    }
+
+    fn hasLeadingBlankLine(chunk: []const u8) bool {
+        var newlines: usize = 0;
+        for (chunk) |ch| switch (ch) {
+            ' ', '\t', '\r' => {},
+            '\n' => {
+                newlines += 1;
+                if (newlines >= 2) return true;
+            },
+            else => return false,
+        };
+        return false;
+    }
+
+    fn hasTrailingBlankLine(chunk: []const u8) bool {
+        var newlines: usize = 0;
+        var idx = chunk.len;
+        while (idx > 0) {
+            idx -= 1;
+            switch (chunk[idx]) {
+                ' ', '\t', '\r' => {},
+                '\n' => {
+                    newlines += 1;
+                    if (newlines >= 2) return true;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn hasBlankLine(chunk: []const u8) bool {
+        var newlines: usize = 0;
+        for (chunk) |ch| {
+            if (ch == '\n') {
+                newlines += 1;
+                if (newlines >= 2) return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// `child` right of `depth` empty gutters.
@@ -1160,7 +1290,95 @@ test "a prompt draws its pictures below its text" {
     try testing.expectEqual(@as(u16, 2), surface.size.height);
     try testing.expectEqualStrings("h", cellAt(surface, 2, 0).?.char.grapheme);
     const placed = cellAt(surface, 2, 1).?.image orelse return error.TestExpectedImage;
-    try testing.expectEqual(owned.items.items[0].user.pictures[0].id, placed.img_id);
+    try testing.expectEqual(owned.items.items[0].user.pictures[0].?.id, placed.img_id);
+}
+
+test "user prompt replaces image markers inline with rendered PNG pictures" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const shown = try testing.allocator.alloc(ui_content.Image, 1);
+    shown[0] = .{
+        .media_type = try testing.allocator.dupe(u8, tui_images.mime_png),
+        .data = try testing.allocator.dupe(u8, tui_images.test_png),
+    };
+    try owned.addUser(.{
+        .text = try testing.allocator.dupe(u8, "[image #1 png 1 KB]\ncheck this"),
+        .images = shown,
+        .time = 0,
+    }, true);
+
+    const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try prompt.widget().draw(context(arena, 40));
+    try testing.expectEqual(@as(u16, 2), surface.size.height);
+    const placed = cellAt(surface, 2, 0).?.image orelse return error.TestExpectedImage;
+    try testing.expectEqual(owned.items.items[0].user.pictures[0].?.id, placed.img_id);
+    try testing.expectEqualStrings("c", cellAt(surface, 2, 1).?.char.grapheme);
+}
+
+test "user prompt preserves blank lines around replaced image markers" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const shown = try testing.allocator.alloc(ui_content.Image, 1);
+    shown[0] = .{
+        .media_type = try testing.allocator.dupe(u8, tui_images.mime_png),
+        .data = try testing.allocator.dupe(u8, tui_images.test_png),
+    };
+    try owned.addUser(.{
+        .text = try testing.allocator.dupe(u8, "before\n\n[image #1 png 1 KB]\n\nafter"),
+        .images = shown,
+        .time = 0,
+    }, true);
+
+    const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try prompt.widget().draw(context(arena, 40));
+    try testing.expectEqual(@as(u16, 5), surface.size.height);
+    try testing.expectEqualStrings("b", cellAt(surface, 2, 0).?.char.grapheme);
+    try testing.expectEqualStrings(" ", cellAt(surface, 2, 1).?.char.grapheme);
+    const placed = cellAt(surface, 2, 2).?.image orelse return error.TestExpectedImage;
+    try testing.expectEqual(owned.items.items[0].user.pictures[0].?.id, placed.img_id);
+    try testing.expectEqualStrings(" ", cellAt(surface, 2, 3).?.char.grapheme);
+    try testing.expectEqualStrings("a", cellAt(surface, 2, 4).?.char.grapheme);
+}
+
+test "user prompt keeps undecoded non-PNG image marker while replacing PNG marker" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const shown = try testing.allocator.alloc(ui_content.Image, 2);
+    shown[0] = .{
+        .media_type = try testing.allocator.dupe(u8, "image/jpeg"),
+        .data = try testing.allocator.dupe(u8, "eA=="),
+    };
+    shown[1] = .{
+        .media_type = try testing.allocator.dupe(u8, tui_images.mime_png),
+        .data = try testing.allocator.dupe(u8, tui_images.test_png),
+    };
+    try owned.addUser(.{
+        .text = try testing.allocator.dupe(u8, "[image #1 jpeg 1 KB]\n[image #2 png 1 KB]"),
+        .images = shown,
+        .time = 0,
+    }, true);
+
+    const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try prompt.widget().draw(context(arena, 40));
+    try testing.expectEqual(@as(u16, 2), surface.size.height);
+    try testing.expectEqualStrings("[", cellAt(surface, 2, 0).?.char.grapheme);
+    const placed = cellAt(surface, 2, 1).?.image orelse return error.TestExpectedImage;
+    try testing.expectEqual(owned.items.items[0].user.pictures[1].?.id, placed.img_id);
 }
 
 test "prompts draw a vertical bar on every line while replies have no visible gutter mark" {

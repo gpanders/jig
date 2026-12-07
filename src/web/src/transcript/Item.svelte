@@ -12,6 +12,33 @@
 
   let { item }: { item: Item } = $props();
   const pane = usePane();
+
+  type UserPart = { kind: "text"; text: string } | { kind: "image"; image: { media_type: string; data: string } };
+
+  function splitUserContent(text: string, images: { media_type: string; data: string }[]): UserPart[] {
+    if (images.length === 0) return text ? [{ kind: "text", text }] : [];
+    const parts: UserPart[] = [];
+    const pattern = /\[image #\d+ [^\]]+\]/g;
+    let last = 0;
+    let imgIndex = 0;
+    for (const match of text.matchAll(pattern)) {
+      if (imgIndex >= images.length) break;
+      const start = match.index ?? 0;
+      let before = text.slice(last, start);
+      if (last > 0) before = before.replace(/^[ \t\r\n]+/, "");
+      before = before.replace(/[ \t\r\n]+$/, "");
+      if (before) parts.push({ kind: "text", text: before });
+      parts.push({ kind: "image", image: images[imgIndex++] });
+      last = start + match[0].length;
+    }
+    let tail = text.slice(last);
+    if (last > 0) tail = tail.replace(/^[ \t\r\n]+/, "");
+    if (tail) parts.push({ kind: "text", text: tail });
+    while (imgIndex < images.length) {
+      parts.push({ kind: "image", image: images[imgIndex++] });
+    }
+    return parts;
+  }
 </script>
 
 {#if item.kind === "user"}
@@ -22,9 +49,12 @@
         >From agent {agentNumber(item.from)}</button
       >
     {/if}
-    <span class="user-text">{item.text}</span>
-    {#each item.images as image, index (index)}
-      <img class="prompt-image" src={`data:${image.media_type};base64,${image.data}`} alt="" />
+    {#each splitUserContent(item.text, item.images) as part, index (index)}
+      {#if part.kind === "text"}
+        <span class="user-text">{part.text}</span>
+      {:else}
+        <img class="prompt-image" src={`data:${part.image.media_type};base64,${part.image.data}`} alt="" />
+      {/if}
     {/each}
   </div>
 {:else if item.kind === "assistant"}

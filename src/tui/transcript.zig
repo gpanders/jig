@@ -13,8 +13,7 @@ pub const State = enum { running, ok, failed };
 /// A prompt in the transcript.
 pub const User = struct {
     prompt: protocol.Prompt,
-    /// The PNG images of the prompt, which show after its text.
-    pictures: []const images.Picture = &.{},
+    pictures: []const ?images.Picture = &.{},
     /// Number of images attached to the prompt (preserved after freeing raw image data).
     image_count: usize = 0,
 };
@@ -388,16 +387,24 @@ pub const Transcript = struct {
         errdefer owned.deinit(self.gpa, stored);
         try self.items.ensureUnusedCapacity(self.gpa, 1);
         const image_count = stored.images.len;
-        var found: std.ArrayList(images.Picture) = .empty;
+        var found: std.ArrayList(?images.Picture) = .empty;
         errdefer found.deinit(self.gpa);
-        if (show_images) {
+        var any_picture = false;
+        if (show_images and stored.images.len > 0) {
+            try found.ensureTotalCapacity(self.gpa, stored.images.len);
             for (stored.images) |image| {
-                if (!std.mem.eql(u8, image.media_type, images.mime_png)) continue;
-                const picture = try self.images.add(self.gpa, image.data) orelse continue;
-                try found.append(self.gpa, picture);
+                const picture: ?images.Picture = if (std.mem.eql(u8, image.media_type, images.mime_png))
+                    try self.images.add(self.gpa, image.data)
+                else
+                    null;
+                if (picture != null) any_picture = true;
+                found.appendAssumeCapacity(picture);
             }
         }
-        const kept = try found.toOwnedSlice(self.gpa);
+        const kept = if (any_picture) try found.toOwnedSlice(self.gpa) else blk: {
+            found.deinit(self.gpa);
+            break :blk &.{};
+        };
         owned.deinit(self.gpa, stored.images);
         stored.images = &.{};
         self.items.appendAssumeCapacity(.{ .user = .{
@@ -1603,9 +1610,10 @@ test "a prompt keeps its PNG images as pictures" {
 
     const user = transcript.items.items[0].user;
     try testing.expectEqualStrings("see", user.prompt.text);
-    try testing.expectEqual(1, user.pictures.len);
-    try testing.expectEqual(2, user.pictures[0].width);
-    try testing.expectEqualStrings(images.test_png, transcript.images.get(user.pictures[0].id).?);
+    try testing.expectEqual(2, user.pictures.len);
+    try testing.expectEqual(@as(?images.Picture, null), user.pictures[0]);
+    try testing.expectEqual(2, user.pictures[1].?.width);
+    try testing.expectEqualStrings(images.test_png, transcript.images.get(user.pictures[1].?.id).?);
 }
 
 test "stream_discard removes failed partial thinking and text without touching earlier items" {
