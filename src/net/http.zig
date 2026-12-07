@@ -12,7 +12,6 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
-const config = @import("../providers/config.zig");
 const logging = @import("../base/log.zig");
 const tls = @import("tls.zig");
 
@@ -115,12 +114,12 @@ pub const Client = struct {
             return error.InvalidUri;
         }
         for (options.extra_headers) |header| {
-            if (!config.isToken(header.name)) return error.InvalidHeader;
+            if (!isToken(header.name)) return error.InvalidHeader;
             if (isManagedHeader(header.name)) return error.InvalidHeader;
-            if (!config.isValue(header.value)) return error.InvalidHeader;
+            if (!isValue(header.value)) return error.InvalidHeader;
         }
         if (options.content_type) |value| {
-            if (!config.isValue(value)) return error.InvalidHeader;
+            if (!isValue(value)) return error.InvalidHeader;
         }
 
         const protocol = Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
@@ -827,6 +826,42 @@ fn checkedContentLengthDiscard(io_r: *Reader, limit: Io.Limit) Reader.Error!usiz
         error.WriteFailed => unreachable,
         error.ReadFailed, error.EndOfStream => |e| return e,
     };
+}
+
+pub fn isToken(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (!std.ascii.isAlphanumeric(c) and
+            std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn isValue(text: []const u8) bool {
+    for (text) |c| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+    }
+    return true;
+}
+
+pub fn sameOrigin(a: Uri, b: Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    var buffers: [2][256]u8 = undefined;
+    const host_a = (a.host orelse return false).toRaw(&buffers[0]) catch return false;
+    const host_b = (b.host orelse return false).toRaw(&buffers[1]) catch return false;
+    return std.ascii.eqlIgnoreCase(host_a, host_b) and portOf(a) == portOf(b);
+}
+
+fn portOf(uri: Uri) ?u16 {
+    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https"))
+        443
+    else if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+        80
+    else
+        null;
 }
 
 const testing = std.testing;

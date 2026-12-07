@@ -1,6 +1,7 @@
 //! The providers, the models and the defaults of jig.
 
 const std = @import("std");
+const http = @import("../net/http.zig");
 const models = @import("../models.zig");
 const trace = @import("../base/trace.zig");
 
@@ -401,12 +402,12 @@ fn resolve(
     const url = try httpUrl(try expandVars(arena, entry.url, vars, missing));
     const base = std.Uri.parse(url) catch unreachable;
     const headers = try expandHeaders(arena, entry.headers, vars, missing);
-    if (entry.session_header) |name| if (!isToken(name)) return error.BadHeaderName;
+    if (entry.session_header) |name| if (!http.isToken(name)) return error.BadHeaderName;
     if (entry.credential_header) |placement| {
-        if (!isToken(placement.name)) return error.BadHeaderName;
-        if (placement.scheme) |scheme| if (!isToken(scheme)) return error.BadScheme;
+        if (!http.isToken(placement.name)) return error.BadHeaderName;
+        if (placement.scheme) |scheme| if (!http.isToken(scheme)) return error.BadScheme;
     }
-    if (token) |value| if (!isValue(value)) return error.BadToken;
+    if (token) |value| if (!http.isValue(value)) return error.BadToken;
     // A url from a catalog could take the credential and the headers to another server.
     const sends_credentials = token != null or credential.pending or headers.len > 0 or entry.session_header != null;
     const urls = try arena.alloc(?[]const u8, given.len);
@@ -453,7 +454,7 @@ fn resolve(
         };
         const catalog_url = httpUrl(resolved) catch return error.BadCatalogUrl;
         const own = try expandHeaders(arena, source.headers, vars, missing);
-        const trusted = sameOrigin(
+        const trusted = http.sameOrigin(
             base,
             std.Uri.parse(catalog_url) catch return error.BadCatalogUrl,
         );
@@ -519,7 +520,7 @@ fn modelUrl(
         try resolveUrl(arena, base, try expandVars(arena, reference, vars, missing)),
     );
 
-    if (guarded and !sameOrigin(base, std.Uri.parse(resolved) catch unreachable)) {
+    if (guarded and !http.sameOrigin(base, std.Uri.parse(resolved) catch unreachable)) {
         return error.OtherOrigin;
     }
 
@@ -556,56 +557,17 @@ fn expandHeaders(
 ) ResolveError![]const Header {
     const out = try arena.alloc(Header, headers.len);
     for (out, headers) |*header, source| {
-        if (!isToken(source.name)) return error.BadHeaderName;
+        if (!http.isToken(source.name)) return error.BadHeaderName;
         header.* = .{
             .name = source.name,
             .value = try expandVars(arena, source.value, vars, missing),
         };
-        if (!isValue(header.value)) {
+        if (!http.isValue(header.value)) {
             missing.* = source.name;
             return error.BadHeaderValue;
         }
     }
     return out;
-}
-
-/// Whether `text` is an HTTP token, as a header name or a scheme must be.
-pub fn isToken(text: []const u8) bool {
-    if (text.len == 0) return false;
-    for (text) |c| {
-        if (!std.ascii.isAlphanumeric(c) and
-            std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-/// Whether `text` can be the value of a header.
-pub fn isValue(text: []const u8) bool {
-    for (text) |c| {
-        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
-    }
-    return true;
-}
-
-/// Whether `a` and `b` have the same scheme, host and port.
-pub fn sameOrigin(a: std.Uri, b: std.Uri) bool {
-    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
-    var buffers: [2][256]u8 = undefined;
-    const host_a = (a.host orelse return false).toRaw(&buffers[0]) catch return false;
-    const host_b = (b.host orelse return false).toRaw(&buffers[1]) catch return false;
-    return std.ascii.eqlIgnoreCase(host_a, host_b) and portOf(a) == portOf(b);
-}
-
-fn portOf(uri: std.Uri) ?u16 {
-    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https"))
-        443
-    else if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
-        80
-    else
-        null;
 }
 
 /// `reference` resolved against `base`, as a browser resolves a link.

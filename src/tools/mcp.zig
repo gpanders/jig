@@ -780,7 +780,7 @@ const Connection = struct {
         };
         const headers = try arena.alloc(std.http.Header, http.headers.len);
         for (headers, http.headers) |*header, given| {
-            if (!config.isToken(given.name)) {
+            if (!http_client.isToken(given.name)) {
                 self.problem = "a header name is not valid";
                 return;
             }
@@ -794,7 +794,7 @@ const Connection = struct {
                     return;
                 },
             };
-            if (!config.isValue(value)) {
+            if (!http_client.isValue(value)) {
                 self.problem = try arena.print("the value of its header {s} is not valid", .{given.name});
                 return;
             }

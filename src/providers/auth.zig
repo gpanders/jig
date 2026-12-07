@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const Latch = @import("../base/Latch.zig");
+const http = @import("../net/http.zig");
 const oauth = @import("../net/oauth.zig");
 const config = @import("config.zig");
 
@@ -420,7 +421,7 @@ pub const Commands = struct {
             return;
         }
         const tok = outcome.token.?;
-        if (!config.isValue(tok)) {
+        if (!http.isValue(tok)) {
             const reason = "its credential is not a valid header value";
             entry.result = .{ .problem = reason };
             if (self.on_failure) |f| f.report(f.ctx, entry.provider, reason);

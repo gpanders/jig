@@ -2,7 +2,6 @@
 //! discovery, RFC 7591 Dynamic Client Registration, and token refresh.
 
 const std = @import("std");
-const config = @import("../providers/config.zig");
 const http_client = @import("http.zig");
 const owned = @import("../base/owned.zig");
 const provider = @import("../providers/provider.zig");
@@ -494,7 +493,7 @@ pub fn discoverResource(
     var count: usize = 0;
     if (challenge) |ch| if (ch.resource_metadata) |url| {
         if (std.Uri.parse(url)) |meta_uri| {
-            if (config.sameOrigin(mcp_uri, meta_uri)) {
+            if (http_client.sameOrigin(mcp_uri, meta_uri)) {
                 candidates[count] = url;
                 count += 1;
             }
@@ -529,7 +528,7 @@ fn isResourcePrefix(arena: Allocator, advertised: []const u8, canonical: []const
     if (std.mem.eql(u8, norm, canonical)) return true;
     const adv_uri = std.Uri.parse(norm) catch return false;
     const can_uri = std.Uri.parse(canonical) catch return false;
-    if (!config.sameOrigin(adv_uri, can_uri)) return false;
+    if (!http_client.sameOrigin(adv_uri, can_uri)) return false;
     if (norm.len >= canonical.len) return false;
     return std.mem.startsWith(u8, canonical, norm) and canonical[norm.len] == '/';
 }
@@ -844,7 +843,7 @@ fn postTokenRequest(
         else => return fail(diagnostics, "token response is not valid JSON", .{}),
     };
     const access = raw.access_token orelse return fail(diagnostics, "token response missing access_token", .{});
-    if (access.len == 0 or !config.isValue(access)) {
+    if (access.len == 0 or !http_client.isValue(access)) {
         return fail(diagnostics, "token response has invalid access_token", .{});
     }
     if (raw.token_type) |tt| if (!std.ascii.eqlIgnoreCase(tt, "bearer")) {
