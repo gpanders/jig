@@ -1,12 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const tools = @import("../tools.zig");
+const tools = @import("tools.zig");
 const Latch = @import("../base/Latch.zig");
 const schema = @import("schema.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const denials = @import("../sandbox/denials.zig");
 const Jobs = @import("job.zig").Jobs;
-const Registry = @import("../registry.zig").Registry;
+const Registry = @import("registry.zig").Registry;
 const OutputFile = @import("bash/OutputFile.zig");
 const helpers = @import("../testing.zig");
 

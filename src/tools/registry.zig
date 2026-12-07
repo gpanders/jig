@@ -2,13 +2,13 @@
 //! during startup.
 
 const std = @import("std");
-const provider = @import("providers/provider.zig");
-const system_prompt = @import("prompt/prompt.zig");
+const provider = @import("../providers/provider.zig");
+const system_prompt = @import("../prompt/prompt.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Tool = tools.Tool;
-const Latch = @import("base/Latch.zig");
+const Latch = @import("../base/Latch.zig");
 
 /// Dynamic tool provider (e.g. MCP servers). Returned tools must live as long
 /// as the registry.

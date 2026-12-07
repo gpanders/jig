@@ -10,7 +10,7 @@ const lua = @import("../lua.zig");
 const models = @import("../models.zig");
 const owned = @import("../base/owned.zig");
 const provider = @import("../providers/provider.zig");
-const tools = @import("../tools.zig");
+const tools = @import("tools.zig");
 const schema = @import("schema.zig");
 const content = @import("../protocol/content.zig");
 const ui_status = @import("../protocol/status.zig");
@@ -2682,7 +2682,7 @@ fn appendReturnValues(
 }
 
 const testing = std.testing;
-const registry_mod = @import("../registry.zig");
+const registry_mod = @import("registry.zig");
 const Registry = registry_mod.Registry;
 const sandbox = @import("../sandbox/sandbox.zig");
 

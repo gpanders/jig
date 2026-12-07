@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const tools = @import("../tools.zig");
-const Registry = @import("../registry.zig").Registry;
+const tools = @import("tools.zig");
+const Registry = @import("registry.zig").Registry;
 const schema = @import("schema.zig");
 
 pub const definition = .{

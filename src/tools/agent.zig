@@ -3,7 +3,7 @@
 //! between agents, and `agent__interrupt` ends the run of an agent.
 
 const std = @import("std");
-const tools = @import("../tools.zig");
+const tools = @import("tools.zig");
 const agents = @import("../prompt/agents.zig");
 const Latch = @import("../base/Latch.zig");
 const schema = @import("schema.zig");

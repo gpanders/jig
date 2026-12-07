@@ -2,25 +2,25 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-const Latch = @import("base/Latch.zig");
+const Latch = @import("../base/Latch.zig");
 
-pub const read = @import("tools/read.zig");
-pub const write = @import("tools/write.zig");
-pub const edit = @import("tools/edit.zig");
-pub const bash = @import("tools/bash.zig");
-pub const job = @import("tools/job.zig");
-pub const cd = @import("tools/cd.zig");
-pub const lua = @import("tools/lua.zig");
-pub const agent = @import("tools/agent.zig");
-pub const schema = @import("tools/schema.zig");
-pub const diff = @import("tools/diff.zig");
-pub const content = @import("protocol/content.zig");
-const provider = @import("providers/provider.zig");
+pub const read = @import("read.zig");
+pub const write = @import("write.zig");
+pub const edit = @import("edit.zig");
+pub const bash = @import("bash.zig");
+pub const job = @import("job.zig");
+pub const cd = @import("cd.zig");
+pub const lua = @import("lua.zig");
+pub const agent = @import("agent.zig");
+pub const schema = @import("schema.zig");
+pub const diff = @import("diff.zig");
+pub const content = @import("../protocol/content.zig");
+const provider = @import("../providers/provider.zig");
 const Registry = @import("registry.zig").Registry;
-const sandbox = @import("sandbox/sandbox.zig");
-const agents = @import("prompt/agents.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const agents = @import("../prompt/agents.zig");
 pub const Jobs = job.Jobs;
-pub const Seen = @import("tools/seen.zig").Seen;
+pub const Seen = @import("seen.zig").Seen;
 
 /// The most lines and bytes of text that one call returns by default.
 pub const max_output_lines = 2000;
@@ -410,7 +410,7 @@ pub const Definition = provider.ToolDefinition;
 
 pub const Set = provider.ToolSet;
 
-pub const Action = @import("protocol/actions.zig").Available;
+pub const Action = @import("../protocol/actions.zig").Available;
 
 /// Semantic hints describing a tool's effects, following MCP tool annotations.
 /// Null fields are unspecified.
@@ -948,7 +948,7 @@ pub const Target = struct {
     }
 };
 
-const helpers = @import("testing.zig");
+const helpers = @import("../testing.zig");
 
 /// Fails unless every body part of `result` is also read by the model,
 /// so the journal stores it once.

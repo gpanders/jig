@@ -4,7 +4,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const FileCache = @import("FileCache.zig");
 const skills = @import("skills.zig");
-const tools = @import("../tools.zig");
+const tools = @import("../tools/tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

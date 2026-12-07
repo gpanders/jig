@@ -1,5 +1,5 @@
 const std = @import("std");
-const tools = @import("../tools.zig");
+const tools = @import("tools.zig");
 const schema = @import("schema.zig");
 
 pub const definition = .{

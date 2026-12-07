@@ -17,8 +17,8 @@ const catalog = @import("providers/catalog.zig");
 const extension = @import("extension.zig");
 const models = @import("models.zig");
 const protocol = @import("protocol/protocol.zig");
-const Registry = @import("registry.zig").Registry;
-const mcp = @import("mcp.zig");
+const Registry = @import("tools/registry.zig").Registry;
+const mcp = @import("tools/mcp.zig");
 const oauth = @import("net/oauth.zig");
 const http_client = @import("net/http.zig");
 const builtin = @import("builtin");
@@ -3106,7 +3106,7 @@ const content = @import("protocol/content.zig");
 const tui_chrome = @import("tui/chrome.zig");
 const tui_options = @import("tui/options.zig");
 const tui_row = @import("tui/view/row.zig");
-const Ui = @import("registry.zig").Ui;
+const Ui = @import("tools/registry.zig").Ui;
 
 test "the default TUI options round-trip through ui_attach and expand to the default chrome" {
     var t: extension.TestHost = undefined;
@@ -3510,8 +3510,8 @@ test {
     _ = @import("models.zig");
     _ = @import("protocol/protocol.zig");
     _ = @import("providers/provider.zig");
-    _ = @import("registry.zig");
-    _ = @import("mcp.zig");
+    _ = @import("tools/registry.zig");
+    _ = @import("tools/mcp.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/http.zig");
     _ = @import("net/tls.zig");
@@ -3526,7 +3526,7 @@ test {
     _ = @import("providers/http.zig");
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");
-    _ = @import("tools.zig");
+    _ = @import("tools/tools.zig");
     _ = @import("tui/images.zig");
     _ = @import("tui/view/picture.zig");
     _ = @import("tui/transcript.zig");
@@ -3563,7 +3563,7 @@ test {
 }
 
 const testing = std.testing;
-const tools = @import("tools.zig");
+const tools = @import("tools/tools.zig");
 const Watchdog = @import("testing.zig").Watchdog;
 const Fixture = @import("tui/view/testing.zig").Fixture;
 

@@ -13,8 +13,8 @@ const models = @import("../src/models.zig");
 const prompt = @import("../src/prompt/prompt.zig");
 const protocol = @import("../src/protocol/protocol.zig");
 const provider = @import("../src/providers/provider.zig");
-const registry = @import("../src/registry.zig");
-const tools = @import("../src/tools.zig");
+const registry = @import("../src/tools/registry.zig");
+const tools = @import("../src/tools/tools.zig");
 const wire = @import("../src/protocol/wire.zig");
 
 const Harness = harness.Harness;

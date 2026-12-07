@@ -9,7 +9,7 @@ const protocol = @import("../protocol/protocol.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const Latch = @import("../base/Latch.zig");
 const schema = @import("schema.zig");
-const tools = @import("../tools.zig");
+const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -1786,7 +1786,7 @@ test "a job line cuts a long command between characters" {
 
 test "allowed, always, and never background modes control schema and execution" {
     const testing = std.testing;
-    const Registry = @import("../registry.zig").Registry;
+    const Registry = @import("registry.zig").Registry;
     const Stub = struct {
         gate: Io.Event = .unset,
 
@@ -1906,7 +1906,7 @@ test "allowed, always, and never background modes control schema and execution" 
 
 test "tools that define their own background parameter keep it untouched" {
     const testing = std.testing;
-    const Registry = @import("../registry.zig").Registry;
+    const Registry = @import("registry.zig").Registry;
     const Echo = struct {
         fn run(_: *const tools.Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
             return tools.plainResult(arena, arena.print("args={s}", .{args_json}) catch "", false);
@@ -1990,7 +1990,7 @@ test "tools that define their own background parameter keep it untouched" {
 
 test "a wait on a running job times out and job__stop ends it" {
     const testing = std.testing;
-    const Registry = @import("../registry.zig").Registry;
+    const Registry = @import("registry.zig").Registry;
     const Hold = struct {
         fn run(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             var wake: Io.Event = .unset;
@@ -2180,7 +2180,7 @@ test "Jobs.Handle.handoff transfers a running call to a replacement task without
     };
 
     var handoff_state: HandingOff = .{};
-    const Registry = @import("../registry.zig").Registry;
+    const Registry = @import("registry.zig").Registry;
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
         .name = "handoff_tool",
@@ -2247,7 +2247,7 @@ test "tailPreview keeps the end of kept output on UTF-8 and line boundaries" {
 
 test "job output and wait forward the underlying tool's rich MIME body" {
     const testing = std.testing;
-    const Registry = @import("../registry.zig").Registry;
+    const Registry = @import("registry.zig").Registry;
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

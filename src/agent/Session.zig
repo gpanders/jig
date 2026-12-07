@@ -12,14 +12,14 @@ const provider = @import("../providers/provider.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const models = @import("../models.zig");
-const tools = @import("../tools.zig");
+const tools = @import("../tools/tools.zig");
 const protocol = @import("../protocol/protocol.zig");
 const actions = @import("../protocol/actions.zig");
 const Journal = @import("../session/Journal.zig");
 const compaction = @import("../compaction.zig");
 const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
-const HookPrompt = @import("../registry.zig").Prompt;
+const HookPrompt = @import("../tools/registry.zig").Prompt;
 const Block = protocol.Block;
 const Notice = protocol.Notice;
 
@@ -30,9 +30,9 @@ const Place = @import("Place.zig");
 const Run = @import("Run.zig");
 const Latch = @import("../base/Latch.zig");
 const dialogs = @import("../protocol/dialog.zig");
-const Registry = @import("../registry.zig").Registry;
-const HookCall = @import("../registry.zig").Call;
-const DirectoryChange = @import("../registry.zig").DirectoryChange;
+const Registry = @import("../tools/registry.zig").Registry;
+const HookCall = @import("../tools/registry.zig").Call;
+const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 
 const assert = std.debug.assert;
 

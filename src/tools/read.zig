@@ -1,5 +1,5 @@
 const std = @import("std");
-const tools = @import("../tools.zig");
+const tools = @import("tools.zig");
 const schema = @import("schema.zig");
 
 const default_limit = tools.max_output_lines;

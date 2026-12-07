@@ -3,19 +3,19 @@
 //! `<server>__<tool>`.
 
 const std = @import("std");
-const auth = @import("providers/auth.zig");
-const config = @import("providers/config.zig");
-const http_client = @import("net/http.zig");
-const oauth = @import("net/oauth.zig");
-const owned = @import("base/owned.zig");
-const sandbox = @import("sandbox/sandbox.zig");
+const auth = @import("../providers/auth.zig");
+const config = @import("../providers/config.zig");
+const http_client = @import("../net/http.zig");
+const oauth = @import("../net/oauth.zig");
+const owned = @import("../base/owned.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
 const tools = @import("tools.zig");
 const registry = @import("registry.zig");
-const sse = @import("net/sse.zig");
-const helpers = @import("testing.zig");
-const tripwire = @import("base/tripwire.zig");
-const Latch = @import("base/Latch.zig");
-const Pending = @import("base/pending.zig").Pending;
+const sse = @import("../net/sse.zig");
+const helpers = @import("../testing.zig");
+const tripwire = @import("../base/tripwire.zig");
+const Latch = @import("../base/Latch.zig");
+const Pending = @import("../base/pending.zig").Pending;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
