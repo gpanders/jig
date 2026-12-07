@@ -3,7 +3,6 @@
 const std = @import("std");
 const provider = @import("provider.zig");
 const Latch = @import("../base/Latch.zig");
-const agent_tool = @import("../tools/agent.zig");
 
 /// The picture that the `image` script writes.
 const png = @embedFile("fake.png");
@@ -28,12 +27,11 @@ pub const Fake = struct {
     ) provider.StreamError!provider.Finish {
         _ = diagnostics;
         const self: *Fake = @ptrCast(@alignCast(ctx));
-        // A message after a tool result or an event is the closing answer of the script.
         if (request.messages.len > 0) switch (request.messages[request.messages.len - 1]) {
             .tool_result, .event => return replyText(out, "done"),
             else => {},
         };
-        const prompt = withoutPreamble(lastUser(request.messages));
+        const prompt = lastParagraph(lastUser(request.messages));
 
         if (std.mem.eql(u8, prompt, "ping")) {
             return replyText(out, "pong");
@@ -136,19 +134,16 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    /// Starts a child agent that runs the `slow` script.
     fn startAgent(out: provider.StreamSink) provider.Finish {
         out.textDelta("starting a child agent");
         out.toolCall(.{
             .id = "call-agent",
-            .name = agent_tool.tool_name,
+            .name = "agent__spawn",
             .args_json = "{\"title\":\"Count slowly\",\"prompt\":\"slow\"}",
         });
         return .tool_calls;
     }
 
-    /// Sends a message. `script` is the recipients separated by commas, a
-    /// space, then the text.
     fn sendMessage(out: provider.StreamSink, script: []const u8) provider.StreamError!provider.Finish {
         const space = std.mem.findScalar(u8, script, ' ') orelse script.len;
         const text = if (space < script.len) script[space + 1 ..] else "";
@@ -158,7 +153,7 @@ pub const Fake = struct {
             "{{\"to\":[{s}],\"text\":{f}}}",
             .{ script[0..space], std.json.fmt(text, .{}) },
         ) catch return error.Provider;
-        out.toolCall(.{ .id = "call-message", .name = agent_tool.message_tool_name, .args_json = args });
+        out.toolCall(.{ .id = "call-message", .name = "agent__message", .args_json = args });
         return .tool_calls;
     }
 
@@ -171,11 +166,9 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    /// A child agent's task starts with the preamble that `agent__spawn` adds.
-    fn withoutPreamble(prompt: []const u8) []const u8 {
-        const prefix = agent_tool.preamble ++ "\n\n";
-        if (std.mem.startsWith(u8, prompt, prefix)) return prompt[prefix.len..];
-        return prompt;
+    fn lastParagraph(prompt: []const u8) []const u8 {
+        const end = std.mem.findLast(u8, prompt, "\n\n") orelse return prompt;
+        return prompt[end + 2 ..];
     }
 
     fn replyText(out: provider.StreamSink, text: []const u8) provider.Finish {
@@ -242,6 +235,20 @@ test "an event after the agent script gets the closing answer" {
     try testing.expectEqualStrings("done", recorder.text.items);
 }
 
+test "a task with instructions before a blank line runs the script after it" {
+    const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
+    const messages = [_]provider.Message{.{ .user = .{ .text = "Do this task.\nEnd with the answer.\n\nping" } }};
+    var fake: Fake = .{ .io = testing.io };
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Latch = .{};
+    var diagnostics: provider.Diagnostics = .{};
+    const request: provider.Request = .{ .system = "", .messages = &messages, .tools = .empty, .model = &model };
+    const finish = try fake.asProvider().stream(request, recorder.sink(), &abort, &diagnostics);
+    try testing.expectEqual(provider.Finish.stop, finish);
+    try testing.expectEqualStrings("pong", recorder.text.items);
+}
+
 test "the message script sends its text to the agents it names" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
     const messages = [_]provider.Message{.{ .user = .{ .text = "message 1 check again" } }};
@@ -253,7 +260,7 @@ test "the message script sends its text to the agents it names" {
     const request: provider.Request = .{ .system = "", .messages = &messages, .tools = .empty, .model = &model };
     const finish = try fake.asProvider().stream(request, recorder.sink(), &abort, &diagnostics);
     try testing.expectEqual(provider.Finish.tool_calls, finish);
-    try testing.expectEqualStrings(agent_tool.message_tool_name, recorder.calls.items[0].name);
+    try testing.expectEqualStrings("agent__message", recorder.calls.items[0].name);
     try testing.expectEqualStrings("{\"to\":[1],\"text\":\"check again\"}", recorder.calls.items[0].args_json);
 }
 
