@@ -18,6 +18,7 @@ const chrome = @import("chrome.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const images = @import("images.zig");
+const clipboard = @import("clipboard.zig");
 const transcript_view = @import("view/transcript.zig");
 const syntax = @import("syntax.zig");
 const View = @import("view/root.zig").View;
@@ -94,6 +95,7 @@ const KeyResult = enum {
 /// and paste_end, so that a bracketed paste becomes one insert.
 const PasteBuffer = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     text: std.ArrayList(u8) = .empty,
     active: bool = false,
     newlines: usize = 0,
@@ -109,8 +111,8 @@ const PasteBuffer = struct {
 
     const end_marker = "\x1b[201~";
 
-    fn init(gpa: std.mem.Allocator) PasteBuffer {
-        return .{ .gpa = gpa };
+    fn init(gpa: std.mem.Allocator, io: std.Io) PasteBuffer {
+        return .{ .gpa = gpa, .io = io };
     }
 
     fn deinit(self: *PasteBuffer) void {
@@ -173,13 +175,18 @@ const PasteBuffer = struct {
     fn finish(self: *PasteBuffer, editor: *editors.Editor, dialogs: *Dialogs) !void {
         defer self.reset();
         if (self.target) |to| return dialogs.paste(to, self.text.items);
-        if (dialogs.isEmpty()) try editor.insertPaste(self.text.items);
+        if (!dialogs.isEmpty()) return;
+        const image = try clipboard.imageAtPath(self.gpa, self.io, self.text.items) orelse
+            return editor.insertPaste(self.text.items);
+        defer self.gpa.free(image.media_type);
+        defer self.gpa.free(image.data);
+        try editor.insertImage(image.media_type, image.data);
     }
 
     fn reset(self: *PasteBuffer) void {
         var text = self.text;
         text.clearRetainingCapacity();
-        self.* = .{ .gpa = self.gpa, .text = text };
+        self.* = .{ .gpa = self.gpa, .io = self.io, .text = text };
     }
 
     /// Shows `editor` in `preview` with the open paste inserted as it would
@@ -376,7 +383,7 @@ pub const Tui = struct {
                 .options_arena = .init(gpa),
                 .chrome_arena = .init(gpa),
                 .dialogs = .init(gpa),
-                .paste = .init(gpa),
+                .paste = .init(gpa, io),
                 .preview = .init(gpa),
                 .timers = .init(gpa, io),
                 .ctx = .{
@@ -2213,14 +2220,17 @@ pub const Tui = struct {
             errdefer self.gpa.free(prompt);
             const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
             errdefer self.gpa.free(agent);
+            const attached: []const content.Image = try self.pane.editor.images(self.gpa);
+            errdefer owned.deinit(self.gpa, attached);
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
-                .{ .submit = .{ .agent = agent, .text = copy, .interrupt = mode == .interrupt } },
+                .{ .submit = .{ .agent = agent, .text = copy, .images = attached, .interrupt = mode == .interrupt } },
                 .{ .text = prompt, .feed = self.pane.feed },
             )) {
                 self.pane.editor.clear();
                 break :send true;
             }
+            owned.deinit(self.gpa, attached);
             self.gpa.free(copy);
             self.gpa.free(agent);
             self.gpa.free(prompt);
@@ -4168,6 +4178,15 @@ pub const Tui = struct {
         try self.replacePrompt(arena, edited);
     }
 
+    fn pasteImage(self: *Tui) !void {
+        const image = try clipboard.readImage(self.gpa, self.io, self.env_map) orelse
+            return self.note(self.pane.feed, .warning, "The clipboard holds no image");
+        defer self.gpa.free(image.media_type);
+        defer self.gpa.free(image.data);
+        try self.pane.editor.insertImage(image.media_type, image.data);
+        self.dirty = true;
+    }
+
     fn editorCommand(self: *const Tui) ?[]const u8 {
         const env_map = self.env_map orelse return null;
         if (env_map.get("VISUAL")) |value| {
@@ -4439,6 +4458,7 @@ pub const Tui = struct {
             },
             .@"suspend" => return .@"suspend",
             .open_editor => try self.openEditor(args),
+            .paste_image => try self.pasteImage(),
             .page_up => {
                 self.pane.view.pageUp();
                 try self.maybeLoadEarlier(self.pane);
@@ -4706,7 +4726,7 @@ const Timers = struct {
 };
 
 test "a bracketed paste inserts once and never submits" {
-    var paste = PasteBuffer.init(testing.allocator);
+    var paste = PasteBuffer.init(testing.allocator, testing.io);
     defer paste.deinit();
     var dialogs: Dialogs = .init(testing.allocator);
     defer dialogs.deinit();
@@ -4733,7 +4753,7 @@ test "a bracketed paste inserts once and never submits" {
 }
 
 test "a paste maps control keys to text and ignores the rest" {
-    var paste = PasteBuffer.init(testing.allocator);
+    var paste = PasteBuffer.init(testing.allocator, testing.io);
     defer paste.deinit();
     var dialogs: Dialogs = .init(testing.allocator);
     defer dialogs.deinit();
@@ -4757,7 +4777,7 @@ test "a paste maps control keys to text and ignores the rest" {
 }
 
 test "a paste of more than ten lines becomes one marker that expands for the agent" {
-    var paste = PasteBuffer.init(testing.allocator);
+    var paste = PasteBuffer.init(testing.allocator, testing.io);
     defer paste.deinit();
     var dialogs: Dialogs = .init(testing.allocator);
     defer dialogs.deinit();
@@ -5368,6 +5388,30 @@ test "the prompts in the transcript and the queue keep their images" {
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("new"), .images = try dupeImages(), .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings("aGk=", items[items.len - 1].user.images[0].data);
+}
+
+test "a pasted image path becomes a marker and its image goes with the prompt" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\n" });
+
+    var buffer: [256]u8 = undefined;
+    const pasted = try std.mem.print(&buffer, "\x1b[200~{s}/shot.png\x1b[201~", .{tmp.path()});
+    try tui.pane.editor.insert("see ");
+    try readTerminal(tui, &.{pasted});
+    try testing.expectEqualStrings("see [image #1 png 1 KB]", tui.pane.editor.slice());
+
+    try harness.key(vaxis.Key.enter);
+    try harness.expectSubmitted(&.{"see [image #1 png 1 KB]"});
+    const sent = lastMethod(&harness).submit;
+    try testing.expectEqual(1, sent.images.len);
+    try testing.expectEqualStrings("image/png", sent.images[0].media_type);
+    try testing.expectEqualStrings("iVBORw0KGgo=", sent.images[0].data);
 }
 
 test "a draft stays in its pane when the focus moves" {

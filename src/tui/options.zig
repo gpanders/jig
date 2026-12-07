@@ -141,6 +141,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+shift+r", .action = "tui.restart" },
     .{ .key = "ctrl+z", .action = "tui.suspend" },
     .{ .key = "ctrl+s>e", .action = "tui.open_editor" },
+    .{ .key = "ctrl+v", .action = "tui.paste_image" },
     .{ .key = "ctrl+y", .action = "tui.copy_to_prompt" },
     .{ .key = "ctrl+s>t", .action = "tui.enter_mode", .args = "{\"name\":\"transcript\"}" },
     .{ .key = "transcript/j", .action = "tui.focus_next" },

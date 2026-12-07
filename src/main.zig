@@ -3482,6 +3482,7 @@ test {
     _ = @import("catalog.zig");
     _ = @import("ui/content.zig");
     _ = @import("tui/editor.zig");
+    _ = @import("tui/clipboard.zig");
     _ = @import("extension.zig");
     _ = @import("lua.zig");
     _ = @import("LuaActor.zig");

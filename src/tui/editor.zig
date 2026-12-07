@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const vaxis = @import("vaxis");
+const ui_content = @import("../ui/content.zig");
 
 /// Maximum number of visible prompt rows.
 pub const max_rows = 8;
@@ -21,7 +22,10 @@ pub const Row = struct {
 pub const Paste = struct {
     id: usize,
     label: []const u8,
+    /// The pasted text, or an image's bytes in base64.
     content: []const u8,
+    /// The media type of an image, or empty for text.
+    media_type: []const u8 = "",
 };
 
 pub const Editor = struct {
@@ -48,6 +52,7 @@ pub const Editor = struct {
         for (self.pastes.items) |paste| {
             self.gpa.free(paste.label);
             self.gpa.free(paste.content);
+            self.gpa.free(paste.media_type);
         }
         self.pastes.deinit(self.gpa);
         self.* = undefined;
@@ -221,6 +226,63 @@ pub const Editor = struct {
         self.next_paste_id += 1;
     }
 
+    /// Inserts an atomic marker for an image of `media_type`, such as
+    /// `image/png`, with `data` in base64. The marker stays in the text, and
+    /// `images` gives the image.
+    pub fn insertImage(self: *Editor, media_type: []const u8, data: []const u8) !void {
+        const slash = std.mem.findScalar(u8, media_type, '/') orelse return error.InvalidMediaType;
+        const subtype = media_type[slash + 1 ..];
+        const bytes = std.base64.standard.Decoder.calcSizeForSlice(data) catch return error.InvalidImage;
+        const label = try self.gpa.print("[image #{d} {s} {d} KB]", .{
+            self.next_paste_id,
+            subtype,
+            std.math.divCeil(usize, bytes, 1024) catch unreachable,
+        });
+        errdefer self.gpa.free(label);
+        const kind = try self.gpa.dupe(u8, media_type);
+        errdefer self.gpa.free(kind);
+        const copy = try self.gpa.dupe(u8, data);
+        errdefer self.gpa.free(copy);
+        try self.pastes.ensureUnusedCapacity(self.gpa, 1);
+        try self.text.insertSlice(self.gpa, self.cursor, label);
+        self.pastes.appendAssumeCapacity(.{
+            .id = self.next_paste_id,
+            .label = label,
+            .content = copy,
+            .media_type = kind,
+        });
+        self.cursor += label.len;
+        self.next_paste_id += 1;
+    }
+
+    /// Copies of the images whose markers are in the text, in text order.
+    /// The caller owns the slice and each image's strings.
+    pub fn images(self: *const Editor, gpa: std.mem.Allocator) ![]ui_content.Image {
+        var out: std.ArrayList(ui_content.Image) = .empty;
+        errdefer {
+            for (out.items) |image| {
+                gpa.free(image.media_type);
+                gpa.free(image.data);
+            }
+            out.deinit(gpa);
+        }
+        const text = self.text.items;
+        var offset: usize = 0;
+        while (offset < text.len) {
+            const paste = self.pasteStartingAt(offset) orelse {
+                offset = self.nextPasteOffset(offset);
+                continue;
+            };
+            offset += paste.label.len;
+            if (paste.media_type.len == 0) continue;
+            try out.ensureUnusedCapacity(gpa, 1);
+            const media_type = try gpa.dupe(u8, paste.media_type);
+            errdefer gpa.free(media_type);
+            out.appendAssumeCapacity(.{ .media_type = media_type, .data = try gpa.dupe(u8, paste.content) });
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
     /// The marker that the next paste of `len` normalized bytes in `lines`
     /// lines gets, or null when the paste is inserted as text. The caller owns
     /// the marker.
@@ -250,7 +312,7 @@ pub const Editor = struct {
         var offset: usize = 0;
         while (offset < text.len) {
             if (self.pasteStartingAt(offset)) |paste| {
-                try out.appendSlice(self.gpa, paste.content);
+                try out.appendSlice(self.gpa, if (paste.media_type.len > 0) paste.label else paste.content);
                 offset += paste.label.len;
             } else {
                 const next = self.nextPasteOffset(offset);
@@ -295,6 +357,7 @@ pub const Editor = struct {
             if (std.mem.find(u8, self.text.items, paste.label) == null) {
                 self.gpa.free(paste.label);
                 self.gpa.free(paste.content);
+                self.gpa.free(paste.media_type);
                 _ = self.pastes.orderedRemove(index);
             }
         }
@@ -313,6 +376,7 @@ pub const Editor = struct {
         for (self.pastes.items) |paste| {
             self.gpa.free(paste.label);
             self.gpa.free(paste.content);
+            self.gpa.free(paste.media_type);
         }
         self.pastes.clearRetainingCapacity();
         self.next_paste_id = 1;
@@ -977,6 +1041,53 @@ test "backspace removes a marker and its paste as one unit" {
     const taken = try editor.take();
     defer testing.allocator.free(taken);
     try testing.expectEqualStrings("", taken);
+}
+
+test "an image becomes a marker that stays in the text and gives its image on submit" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    const data: [4096]u8 = @splat('A');
+    try editor.insert("see ");
+    try editor.insertImage("image/png", &data);
+    try editor.insert(" and ");
+    try editor.insertImage("image/jpeg", "eA==");
+    try testing.expectEqualStrings("see [image #1 png 3 KB] and [image #2 jpeg 1 KB]", editor.slice());
+
+    const shown = try editor.images(testing.allocator);
+    defer {
+        for (shown) |image| {
+            testing.allocator.free(image.media_type);
+            testing.allocator.free(image.data);
+        }
+        testing.allocator.free(shown);
+    }
+    try testing.expectEqual(2, shown.len);
+    try testing.expectEqualStrings("image/png", shown[0].media_type);
+    try testing.expectEqualStrings("eA==", shown[1].data);
+
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("see [image #1 png 3 KB] and [image #2 jpeg 1 KB]", taken);
+}
+
+test "backspace removes an image marker and its image" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertImage("image/png", "aGk=");
+    try editor.insertImage("image/png", "aGk=");
+    editor.backspace();
+    try testing.expectEqualStrings("[image #1 png 1 KB]", editor.slice());
+    const shown = try editor.images(testing.allocator);
+    defer {
+        for (shown) |image| {
+            testing.allocator.free(image.media_type);
+            testing.allocator.free(image.data);
+        }
+        testing.allocator.free(shown);
+    }
+    try testing.expectEqual(1, shown.len);
 }
 
 test "the cursor jumps over a marker" {
