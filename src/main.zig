@@ -43,7 +43,7 @@ const denials = @import("sandbox/denials.zig");
 const logging = @import("base/log.zig");
 const trace = @import("base/trace.zig");
 const tui = @import("tui/tui.zig");
-const web = @import("web.zig");
+const web = @import("web/web.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .debug,
@@ -3520,7 +3520,7 @@ test {
     _ = @import("session/Journal.zig");
     _ = @import("session/dirs.zig");
     _ = @import("session/list.zig");
-    _ = @import("web.zig");
+    _ = @import("web/web.zig");
     _ = @import("web/Bridge.zig");
     _ = @import("web/protocol_ts.zig");
     _ = @import("providers/http.zig");

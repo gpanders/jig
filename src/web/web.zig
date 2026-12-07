@@ -3,11 +3,11 @@
 
 const std = @import("std");
 
-const Bridge = @import("web/Bridge.zig");
-const Cores = @import("web/Cores.zig");
+const Bridge = @import("Bridge.zig");
+const Cores = @import("Cores.zig");
 const web_ui = @import("web_ui");
-const session_dirs = @import("session/dirs.zig");
-const shims = @import("sandbox/shims.zig");
+const session_dirs = @import("../session/dirs.zig");
+const shims = @import("../sandbox/shims.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -1368,8 +1368,8 @@ comptime {
 }
 
 const testing = std.testing;
-const helpers = @import("testing.zig");
-const TestJournal = @import("session/Journal.zig");
+const helpers = @import("../testing.zig");
+const TestJournal = @import("../session/Journal.zig");
 
 test "web: parseArgs handles attach targets, token-file, core args, and errors" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
