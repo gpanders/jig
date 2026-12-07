@@ -2,8 +2,8 @@
 //! conversation, so that it goes on when the context is nearly full.
 
 const std = @import("std");
-const models = @import("models.zig");
-const provider = @import("providers/provider.zig");
+const models = @import("../models.zig");
+const provider = @import("../providers/provider.zig");
 
 const Message = provider.Message;
 

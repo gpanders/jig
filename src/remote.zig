@@ -7,8 +7,8 @@ const std = @import("std");
 const protocol = @import("protocol/protocol.zig");
 const wire = @import("protocol/wire.zig");
 const logging = @import("base/log.zig");
-const Hangup = @import("agent/connection.zig").Hangup;
-const Core = @import("agent/core.zig").Core;
+const Hangup = @import("core/connection.zig").Hangup;
+const Core = @import("core/core.zig").Core;
 const shims = @import("sandbox/shims.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
@@ -427,7 +427,7 @@ fn nextLine(
 const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
-const Connection = @import("agent/connection.zig").Connection;
+const Connection = @import("core/connection.zig").Connection;
 
 const Requests = helpers.EventLog(Request);
 const Messages = helpers.EventLog(Message);

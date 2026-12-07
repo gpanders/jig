@@ -1,7 +1,7 @@
 const std = @import("std");
 const models = @import("../models.zig");
 const content = @import("../protocol/content.zig");
-const compaction = @import("../compaction.zig");
+const compaction = @import("../core/compaction.zig");
 const Latch = @import("../base/Latch.zig");
 const protocol = @import("../protocol/protocol.zig");
 
