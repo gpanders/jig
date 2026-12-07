@@ -5,6 +5,7 @@ const agents = @import("../prompt/agents.zig");
 const Journal = @import("../session/Journal.zig");
 const Latch = @import("../base/Latch.zig");
 const Store = @import("../session/Store.zig");
+const lua_store = @import("../lua/store.zig");
 const library = @import("../lua/library.zig");
 const lua = @import("../lua/lua.zig");
 const models = @import("../models.zig");
@@ -902,7 +903,7 @@ const Runner = struct {
         library.pushTimeTable(state, &self.ctx.io, luaTimeSleep, self);
         lua.c.lua_setfield(state, -2, "time");
 
-        Store.pushTable(state, &self.store);
+        lua_store.pushTable(state, &self.store);
         lua.c.lua_setfield(state, -2, "store");
 
         lua.c.lua_createtable(state, 0, 2);

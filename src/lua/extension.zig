@@ -20,6 +20,7 @@ const system_prompt = @import("../prompt/prompt.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const shims = @import("../sandbox/shims.zig");
 const Store = @import("../session/Store.zig");
+const lua_store = @import("store.zig");
 const tools = @import("../tools/tools.zig");
 const ui_status = @import("../protocol/status.zig");
 const dialogs = @import("../protocol/dialog.zig");
@@ -723,7 +724,7 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "crypto");
         library.pushTimeTable(state, &self.io, library.timeSleepHost, self);
         c.lua_setfield(state, -2, "time");
-        Store.pushTable(state, &self.core.store);
+        lua_store.pushTable(state, &self.core.store);
         c.lua_setfield(state, -2, "store");
         c.lua_createtable(state, 0, models_functions.len);
         registerFunctions(state, self, models_functions);
@@ -11030,7 +11031,7 @@ test "the type definitions have an entry for every function of jig" {
     inline for (library.time_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.time." ++ entry[0] ++ "(") != null);
     }
-    inline for (Store.lua_functions) |entry| {
+    inline for (lua_store.functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.store." ++ entry[0] ++ "(") != null);
     }
     inline for (models_functions) |entry| {
@@ -11096,7 +11097,7 @@ test "the type definitions have an entry for every function of jig" {
         library.path_functions.len,
         library.crypto_functions.len,
         library.time_functions.len,
-        Store.lua_functions.len,
+        lua_store.functions.len,
         models_functions.len,
     }));
 }
