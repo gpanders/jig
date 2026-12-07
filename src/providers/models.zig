@@ -207,6 +207,33 @@ test "a model is found by provider/name, or by its name alone when one provider 
     try testing.expectEqual(null, indexOf(&list, ""));
 }
 
+test "spent prices the usage of each model and counts the models without a price" {
+    const list = [_]Entry{
+        .{
+            .name = "a",
+            .id = "a",
+            .provider = "p",
+            .max_output = 0,
+            .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 },
+        },
+        .{
+            .name = "b",
+            .id = "b",
+            .provider = "p",
+            .max_output = 0,
+            .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 },
+        },
+    };
+    var used: meter.Used = .{};
+    defer meter.freeUsed(testing.allocator, &used);
+    try meter.addUsed(testing.allocator, &used, "a", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
+    try meter.addUsed(testing.allocator, &used, "b", .{ .input = 2_000_000 });
+    try meter.addUsed(testing.allocator, &used, "unknown", .{ .input = 3 });
+    const total = spent(&list, used);
+    try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), total.usd, 1e-9);
+    try testing.expectEqual(1, total.unpriced);
+}
+
 test "short model name prefers static model over catalog model from another provider" {
     const list = [_]Entry{
         .{ .name = "b", .id = "listed", .provider = "gateway", .remote = true, .max_output = 0 },

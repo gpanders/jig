@@ -10,7 +10,6 @@ const deep = @import("../base/owned.zig");
 
 const content = @import("../protocol/content.zig");
 const CountingAllocator = @import("../base/CountingAllocator.zig");
-const models = @import("../providers/models.zig");
 const protocol = @import("../protocol/protocol.zig");
 const meter = @import("../protocol/meter.zig");
 const provider = @import("../providers/provider.zig");
@@ -2596,22 +2595,6 @@ fn plainParts(comptime text: []const u8) [1]content.Part {
 const helpers = @import("../testing.zig");
 const session_dirs = @import("dirs.zig");
 
-const test_entries = [_]models.Entry{
-    .{
-        .name = "kimi-k2.6",
-        .id = "k",
-        .provider = "p",
-        .max_output = 0,
-        .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 },
-    },
-    .{
-        .name = "gpt-oss-120b",
-        .id = "g",
-        .provider = "p",
-        .max_output = 0,
-        .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 },
-    },
-};
 const test_id = "20260102T030405-0123abcd";
 
 fn expectHistory(expected: []const Message, actual: []const Message) !void {
@@ -2716,9 +2699,6 @@ test "a session that was written loads with the same history, selection and tota
         provider.Usage{ .input = 3_000_003, .output = 10, .cache_read = 5 },
         meter.totalOf(loaded.used),
     );
-    const spent = models.spent(&test_entries, loaded.used);
-    try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), spent.usd, 1e-9);
-    try testing.expectEqual(1, spent.unpriced);
 }
 
 test "a prompt from an agent keeps its sender when the session loads and is read" {
@@ -3139,7 +3119,6 @@ test "a state written without its model loads with no model, so no model reads i
     const state = loaded.history.items(.message)[1].assistant.state.?;
     try testing.expectEqualStrings("", state.model);
     try testing.expectEqualStrings("[1]", state.json);
-    for (test_entries) |entry| try testing.expect(!entry.isNamed(state.model));
 }
 
 test "a failed allocation while a session loads leaks nothing" {
