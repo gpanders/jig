@@ -18,6 +18,7 @@ const max_rpc_body_bytes: usize = 64 << 20;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 const max_sse_batch_events: usize = 256;
+const keep_cores_env = "JIG_WEB_CORES";
 const max_sse_batch_bytes: usize = 256 * 1024;
 
 const EmbeddedAsset = struct {
@@ -304,8 +305,11 @@ pub fn command(
 
     installSignals();
 
+    var clean_env = try env.clone(arena);
+    const kept_cores = takeKeptCores(arena, &clean_env);
+
     var app: App = undefined;
-    try app.init(gpa, arena, io, env, .{
+    try app.init(gpa, arena, io, &clean_env, .{
         .listener = listener,
         .port = bound_port,
         .token = token,
@@ -316,26 +320,50 @@ pub fn command(
         .assets_dir = opts.assets_dir,
     });
 
-    if (live_sock) |path| {
-        app.cores.first = .{ .live = path };
-    } else if (resume_session) |res| {
-        const spawn_args = [_][]const u8{ "--session", res.id };
-        app.cores.first = .{ .spawned = app.cores.startCore(&spawn_args, res.cwd) catch |err| {
-            _ = app.close();
-            reportErr("jig web: cannot resume session {s}: {t}\n", io, .{ res.id, err });
-            return 1;
-        } };
+    for (kept_cores) |kept| {
+        const adopted = app.cores.adoptCore(kept) catch {
+            if (kept.stdin >= 3) (Io.File{ .handle = kept.stdin, .flags = .{ .nonblocking = false } }).close(io);
+            if (kept.stdout >= 3) (Io.File{ .handle = kept.stdout, .flags = .{ .nonblocking = false } }).close(io);
+            continue;
+        };
+        if (resume_session) |res| if (std.mem.eql(u8, kept.id, res.id)) {
+            app.cores.first = .{ .spawned = adopted };
+        };
+    }
+
+    if (app.cores.first == null) {
+        if (live_sock) |path| {
+            app.cores.first = .{ .live = path };
+        } else if (resume_session) |res| {
+            const spawn_args = [_][]const u8{ "--session", res.id };
+            app.cores.first = .{ .spawned = app.cores.startCore(&spawn_args, res.cwd) catch |err| {
+                _ = app.close();
+                reportErr("jig web: cannot resume session {s}: {t}\n", io, .{ res.id, err });
+                return 1;
+            } };
+        }
     }
 
     writeStdout(io, url_line);
 
     const result = app.run();
-    const core_code = app.close();
-
     if (result == .reload) {
-        try execReload(arena, io, env, full_argv, bound_port, token);
+        const handover = try app.prepareReload(arena);
+        defer for (handover.files) |file| file.close(io);
+        try execReload(arena, io, &clean_env, full_argv, bound_port, token, handover.cores, handover.files);
     }
+    const core_code = app.close();
     return if (resume_session != null) core_code else 0;
+}
+
+fn takeKeptCores(arena: Allocator, env: *std.process.Environ.Map) []const Cores.KeptCore {
+    const raw = env.get(keep_cores_env) orelse return &.{};
+    const copy = arena.dupe(u8, raw) catch return &.{};
+    _ = env.swapRemove(keep_cores_env);
+    if (copy.len == 0) return &.{};
+    return std.json.parseFromSliceLeaky([]const Cores.KeptCore, arena, copy, .{
+        .ignore_unknown_fields = true,
+    }) catch &.{};
 }
 
 fn execReload(
@@ -345,16 +373,36 @@ fn execReload(
     orig_argv: []const []const u8,
     port: u16,
     token: []const u8,
+    kept_cores: []const Cores.KeptCore,
+    inherit_files: []const Io.File,
 ) !noreturn {
     var next_env = try env.clone(arena);
     try next_env.put("JIG_WEB_TOKEN", token);
+    if (kept_cores.len > 0) {
+        var encoded: Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &encoded.writer };
+        try jw.write(kept_cores);
+        try next_env.put(keep_cores_env, encoded.written());
+    } else {
+        _ = next_env.swapRemove(keep_cores_env);
+    }
     const exec_argv = try reloadArgv(arena, orig_argv, port);
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try std.process.executablePath(io, &exe_buf);
     exec_argv[0] = try arena.dupe(u8, exe_buf[0..len]);
+
+    var cleared: usize = 0;
+    defer for (inherit_files[0..cleared]) |file| {
+        _ = std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    };
+    for (inherit_files) |file| {
+        if (std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, 0)) != 0) return error.Unexpected;
+        cleared += 1;
+    }
     return std.process.replace(io, .{
         .argv = exec_argv,
         .environ_map = &next_env,
+        .inherit_files = inherit_files,
     });
 }
 
@@ -505,6 +553,14 @@ pub const App = struct {
         const code = self.cores.close();
         self.* = undefined;
         return code;
+    }
+
+    pub fn prepareReload(self: *App, arena: Allocator) !Cores.ReloadHandover {
+        self.bridge.deinit();
+        self.listener.deinit(self.io);
+        const handover = try self.cores.prepareReload(arena);
+        self.* = undefined;
+        return handover;
     }
 
     pub fn requestStop(self: *App) void {
@@ -1621,6 +1677,24 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         if (std.mem.find(u8, msg, "\"id\":8") != null) break;
     }
 
+    const info_before = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        rpc_url,
+        host,
+        try arena.print("{{\"id\":9,\"method\":\"session_info\",\"params\":\"{s}\"}}", .{sid}),
+    );
+    try testing.expectEqual(@as(u16, 204), info_before.status);
+    const core_pid_before = pid: while (true) {
+        const msg = try readSseEventData(arena, &sse_reader.interface, "message");
+        if (std.mem.find(u8, msg, "\"id\":9") == null) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, msg, .{});
+        break :pid parsed.value.object.get("result").?.object.get("pid").?.integer;
+    };
+    try testing.expect(core_pid_before > 0);
+
     const orig_pid = proc.id.?;
     const rel = try rawHttp(arena, io, port, "POST", try arena.print("/reload?token={s}", .{token}), host, "");
     try testing.expectEqual(@as(u16, 204), rel.status);
@@ -1633,12 +1707,46 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
 
     const st_after = try rawHttp(arena, io, port, "GET", try arena.print("/status?token={s}", .{token}), host, "");
     try testing.expectEqual(@as(u16, 200), st_after.status);
+    try testing.expect(std.mem.find(u8, st_after.body, sid) != null);
 
     _ = std.c.kill(orig_pid, .HUP);
     line.clearRetainingCapacity();
     _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
     _ = try reader.interface.takeByte();
     try testing.expectEqualStrings(url, std.mem.trim(u8, line.written(), "\r\n"));
+
+    const sse_after_stream = try sse_addr.connect(io, .{ .mode = .stream });
+    defer sse_after_stream.close(io);
+    var sse_after_wbuf: [512]u8 = undefined;
+    var sse_after_writer = sse_after_stream.writer(io, &sse_after_wbuf);
+    try sse_after_writer.interface.print(
+        "GET /events?token={s}&session={s} HTTP/1.1\r\nHost: {s}\r\n\r\n",
+        .{ token, sid, host },
+    );
+    try sse_after_writer.interface.flush();
+    var sse_after_rbuf: [4096]u8 = undefined;
+    var sse_after_reader = sse_after_stream.reader(io, &sse_after_rbuf);
+    const hello_after = try readSseEventData(arena, &sse_after_reader.interface, "hello");
+    const hello_after_json = try std.json.parseFromSlice(std.json.Value, arena, hello_after, .{});
+    const client_after = hello_after_json.value.object.get("client").?.string;
+    const rpc_after = try arena.print("/rpc?token={s}&client={s}", .{ token, client_after });
+    const info_after = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        rpc_after,
+        host,
+        try arena.print("{{\"id\":10,\"method\":\"session_info\",\"params\":\"{s}\"}}", .{sid}),
+    );
+    try testing.expectEqual(@as(u16, 204), info_after.status);
+    const core_pid_after = pid: while (true) {
+        const msg = try readSseEventData(arena, &sse_after_reader.interface, "message");
+        if (std.mem.find(u8, msg, "\"id\":10") == null) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, msg, .{});
+        break :pid parsed.value.object.get("result").?.object.get("pid").?.integer;
+    };
+    try testing.expectEqual(core_pid_before, core_pid_after);
 
     const sess_after = try rawHttp(arena, io, port, "GET", try arena.print("/sessions?token={s}", .{token}), host, "");
     try testing.expectEqual(@as(u16, 200), sess_after.status);

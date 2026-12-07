@@ -32,6 +32,13 @@ pub const Target = union(enum) {
 
 /// A `jig serve --stdio` core started by the proxy. Its stdin stays open while
 /// the proxy runs so the core stays alive until closed or stopped.
+pub const KeptCore = struct {
+    pid: u32 = 0,
+    stdin: Io.File.Handle,
+    stdout: Io.File.Handle,
+    id: []const u8 = "",
+};
+
 pub const SpawnedCore = struct {
     gpa: Allocator,
     io: Io,
@@ -45,6 +52,7 @@ pub const SpawnedCore = struct {
     waiting_session: ?[]u8 = null,
     waiting_done: Io.Event = .unset,
     ended: Io.Event = .unset,
+    keep_fds: std.atomic.Value(bool) = .init(false),
     changed: *Io.Event,
     id: ?[]u8 = null,
     reader_task: ?Io.Future(void) = null,
@@ -107,14 +115,65 @@ pub const SpawnedCore = struct {
         return self;
     }
 
+    pub fn adopt(
+        gpa: Allocator,
+        io: Io,
+        kept: KeptCore,
+        changed: *Io.Event,
+    ) !*SpawnedCore {
+        if (kept.stdin < 3 or kept.stdout < 3) return error.InvalidFd;
+        _ = std.c.fcntl(kept.stdin, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        _ = std.c.fcntl(kept.stdout, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        const stdin_file: Io.File = .{ .handle = kept.stdin, .flags = .{ .nonblocking = false } };
+        const stdout_file: Io.File = .{ .handle = kept.stdout, .flags = .{ .nonblocking = false } };
+        errdefer {
+            stdin_file.close(io);
+            stdout_file.close(io);
+        }
+
+        const self = try gpa.create(SpawnedCore);
+        errdefer gpa.destroy(self);
+
+        const owned_id: ?[]u8 = if (kept.id.len > 0) try gpa.dupe(u8, kept.id) else null;
+        errdefer if (owned_id) |sid| gpa.free(sid);
+
+        var process: std.process.Child = .{
+            .id = null,
+            .thread_handle = undefined,
+            .stdin = null,
+            .stdout = null,
+            .stderr = null,
+            .request_resource_usage_statistics = false,
+        };
+        if (std.math.cast(std.process.Child.Id, kept.pid)) |pid| {
+            if (pid > 0 and std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
+                process.id = pid;
+            }
+        }
+
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .process = process,
+            .stdin = stdin_file,
+            .stdout = stdout_file,
+            .changed = changed,
+            .id = owned_id,
+        };
+        self.reader_task = try io.concurrent(readLoop, .{self});
+        return self;
+    }
+
     fn readLoop(self: *SpawnedCore) void {
         defer {
-            self.stdout.close(self.io);
-            self.ended.set(self.io);
-            self.state_lock.lockUncancelable(self.io);
-            self.waiting_done.set(self.io);
-            self.state_lock.unlock(self.io);
-            self.changed.set(self.io);
+            if (!self.keep_fds.load(.acquire)) {
+                self.stdout.close(self.io);
+                self.ended.set(self.io);
+                self.state_lock.lockUncancelable(self.io);
+                self.waiting_done.set(self.io);
+                self.state_lock.unlock(self.io);
+                self.changed.set(self.io);
+            }
         }
         var buf: [4096]u8 = undefined;
         var reader = self.stdout.readerStreaming(self.io, &buf);
@@ -323,6 +382,66 @@ pub fn close(self: *Cores) u8 {
     gpa.free(self.base_args);
     self.* = undefined;
     return first_code;
+}
+
+pub const ReloadHandover = struct {
+    cores: []const KeptCore,
+    files: []const Io.File,
+};
+
+pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
+    const gpa = self.gpa;
+    self.lock.lockUncancelable(self.io);
+    const list = self.started.toOwnedSlice(gpa) catch &.{};
+    self.lock.unlock(self.io);
+    defer gpa.free(list);
+
+    var kept: std.ArrayList(KeptCore) = .empty;
+    var files: std.ArrayList(Io.File) = .empty;
+    errdefer for (files.items) |file| file.close(self.io);
+
+    for (list) |core| {
+        if (!core.isRunning() or core.stdin == null) {
+            _ = core.closeAndDestroy();
+            continue;
+        }
+        core.keep_fds.store(true, .release);
+        if (core.reader_task) |*task| task.cancel(self.io);
+        if (core.ended.isSet()) {
+            core.keep_fds.store(false, .release);
+            _ = core.closeAndDestroy();
+            continue;
+        }
+        const stdin_file = core.stdin.?;
+        const stdout_file = core.stdout;
+        const pid: u32 = if (core.process.id) |id| std.math.cast(u32, id) orelse 0 else 0;
+        const sid = if (core.id) |s| try arena.dupe(u8, s) else "";
+        try kept.append(arena, .{
+            .pid = pid,
+            .stdin = stdin_file.handle,
+            .stdout = stdout_file.handle,
+            .id = sid,
+        });
+        try files.append(arena, stdin_file);
+        try files.append(arena, stdout_file);
+        if (core.id) |s| gpa.free(s);
+        if (core.waiting_session) |s| gpa.free(s);
+        core.* = undefined;
+        gpa.destroy(core);
+    }
+
+    gpa.free(self.base_args);
+    self.* = undefined;
+    return .{ .cores = kept.items, .files = files.items };
+}
+
+pub fn adoptCore(self: *Cores, kept: KeptCore) !*SpawnedCore {
+    const core = try SpawnedCore.adopt(self.gpa, self.io, kept, &self.changed);
+    errdefer _ = core.closeAndDestroy();
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    try self.started.append(self.gpa, core);
+    return core;
 }
 
 const start_core_tw = tripwire.Module(enum {
