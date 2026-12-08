@@ -349,11 +349,15 @@ fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
     }
     root_node.end();
     var buffer: [4096]u8 = undefined;
-    const stderr = std.debug.lockStderr(&buffer);
-    const writer = &stderr.file_writer.interface;
-    const over_budget = report.write(writer, budget) catch |err| panic("unable to write the test times: {t}", .{err});
-    writer.flush() catch |err| panic("unable to write the test times: {t}", .{err});
-    std.debug.unlockStderr();
+    const write_result: Io.Writer.Error!bool = blk: {
+        const stderr = std.debug.lockStderr(&buffer);
+        defer std.debug.unlockStderr();
+        const writer = &stderr.file_writer.interface;
+        const result = report.write(writer, budget) catch |err| break :blk err;
+        writer.flush() catch |err| break :blk err;
+        break :blk result;
+    };
+    const over_budget = write_result catch |err| panic("unable to write the test times: {t}", .{err});
     if (ok_count == count) {
         std.debug.print("All {d} tests passed.\n", .{ok_count});
     } else {

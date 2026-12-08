@@ -5535,10 +5535,10 @@ const Harness = struct {
 
     /// Applies queued events up to and including a tick.
     fn applyUntilTick(self: *Harness) !void {
-        var watchdog: Watchdog = try .start(testing.io, &self.tui.events);
+        var watchdog: Watchdog = try .start(self.tui.io, &self.tui.events);
         defer watchdog.stop();
         while (true) {
-            const event = try self.tui.events.getOne(testing.io);
+            const event = try self.tui.events.getOne(self.tui.io);
             _ = try self.tui.handle(event);
             if (event == .tick) {
                 return;

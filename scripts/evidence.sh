@@ -5,10 +5,13 @@ filter=${1:-}
 
 change=$(jj log -r @ --no-graph -T 'change_id.short()')
 title=$(jj log -r @ --no-graph -T 'description.first_line()')
-parent=$(jj log -r @- --no-graph -T 'commit_id')
+parent=$(jj log -r @- --no-graph --limit 1 -T 'commit_id')
 out=zig-out/evidence/$change.md
 logs=$(mktemp -d "${TMPDIR:-/tmp}/jig-evidence.XXXXXX")
-trap 'rm -rf "$logs"' EXIT
+cleanup() { rm -rf "$logs"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 mkdir -p zig-out/evidence
 
 result() {
@@ -28,7 +31,7 @@ bench() {
 {
   echo "# Evidence for $change: ${title:-(no description)}"
   echo
-  echo "Parent: $(jj log -r @- --no-graph -T 'change_id.short() ++ " " ++ description.first_line()')"
+  echo "Parent: $(jj log -r @- --no-graph --limit 1 -T 'change_id.short() ++ " " ++ description.first_line()')"
   echo
   echo '## Diff'
   echo
@@ -36,10 +39,15 @@ bench() {
   jj diff --stat -r @
   echo '```'
   echo
-  echo "## Lint: $(result mise run lint)"
+  lint_status=$(result mise run lint)
+  echo "## Lint: $lint_status"
   echo
   if grep -qE '^[A-Z][0-9]{3}: ' "$logs/out"; then
     grep -E '^[A-Z][0-9]{3}: ' "$logs/out" | sed 's/^/- /'
+    echo
+  fi
+  if [ "$lint_status" = failed ]; then
+    fenced 40
     echo
   fi
   echo '## Comment baselines'
@@ -52,17 +60,19 @@ bench() {
     echo 'Unchanged.'
   fi
   echo
-  echo "## Tests: $(result mise run test)"
+  test_status=$(result mise run test)
+  echo "## Tests: $test_status"
   echo
-  if grep -q 'error:' "$logs/out"; then
+  if [ "$test_status" = failed ]; then
     fenced 40
     echo
   fi
   if jj diff -r @ --git -- 'glob:**/*.zig' | grep -E '^[-+]' | grep -qE 'concurrent|Mutex|Event|Queue|Group'; then
-    echo "## ThreadSanitizer: $(result mise run test-tsan)"
+    tsan_status=$(result mise run test-tsan)
+    echo "## ThreadSanitizer: $tsan_status"
     echo
     echo 'The diff changes code that uses concurrency.'
-    if grep -q 'error:' "$logs/out"; then
+    if [ "$tsan_status" = failed ]; then
       echo
       fenced 40
     fi
@@ -76,7 +86,7 @@ bench() {
   echo
   mkdir -p "$logs/parent"
   git --git-dir "$(jj git root)" archive "$parent" | tar -x -C "$logs/parent"
-  if (cd "$logs/parent" && pnpm --dir src/web install --frozen-lockfile --offline >/dev/null 2>&1 && bench) >"$logs/before" 2>&1 &&
+  if (cd "$logs/parent" && pnpm --dir src/web install --frozen-lockfile --offline && bench) >"$logs/before" 2>&1 &&
     bench >"$logs/after" 2>&1; then
     echo 'Times are the minimum and median CPU microseconds of one iteration. Allocations are exact.'
     echo
@@ -87,9 +97,13 @@ bench() {
         name = substr($0, 1, 32); sub(/ +$/, "", name)
         n = split(substr($0, 33), f, " ")
         if (n < 7 || f[1] !~ /^[0-9]+$/) next
+        leak = (n >= 8 && f[8] == "LEAK") ? " LEAK" : ""
         if (file == 1) { before[name] = f[2] "-" f[3]; ba[name] = f[4]; bb[name] = f[6]; next }
-        b = (name in before) ? before[name] : "new"
-        printf "| %s | %s | %s-%s | %s -> %s | %s -> %s |\n", name, b, f[2], f[3], ba[name], f[4], bb[name], f[6]
+        if (name in before) {
+          printf "| %s | %s | %s-%s | %s -> %s | %s -> %s%s |\n", name, before[name], f[2], f[3], ba[name], f[4], bb[name], f[6], leak
+        } else {
+          printf "| %s | new | %s-%s | %s | %s%s |\n", name, f[2], f[3], f[4], f[6], leak
+        }
       }' "$logs/before" "$logs/after"
   else
     echo 'The benchmarks failed:'

@@ -115,7 +115,8 @@ pub const Scripted = struct {
                 .user => |prompt| break prompt.text,
                 else => {},
             } else "";
-            const last_line = first[if (std.mem.findScalarLast(u8, first, '\n')) |at| at + 1 else 0..];
+            const trimmed = std.mem.trimEnd(u8, first, "\n");
+            const last_line = trimmed[if (std.mem.findScalarLast(u8, trimmed, '\n')) |at| at + 1 else 0..];
             std.debug.print("  request {d}: step {?d}, prompt \"{s}\", {d} messages\n", .{
                 index,
                 request.step,

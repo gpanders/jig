@@ -294,8 +294,9 @@ fn trace(arena: Allocator, io: Io, dir: []const u8, request: []const u8) ![]cons
     if (failed == null) try settle(arena, io, dir, .fromSeconds(10));
     try std.posix.kill(recorder.id.?, std.posix.SIG.INT);
     _ = reader.interface.discardRemaining() catch 0;
+    const term = try recorder.wait(io);
     recording = false;
-    if (!(try recorder.wait(io)).success()) return error.RecordingFailed;
+    if (!term.success()) return error.RecordingFailed;
     if (failed) |err| return replyError(err);
 
     const spans = try std.process.run(arena, io, .{

@@ -32,7 +32,9 @@ rm -rf /tmp/check
   default size is 80x24.
 - `trace JSON` sends one request like `send`, records the core with
   Instruments until the agents settle, and prints the count and duration
-  of each span. It needs macOS and a driver built with `-Dtrace`:
+  of each span. It needs macOS, a core started with `-Dtrace`
+  (`zig build driver -Dtrace -- /tmp/check start`), and a driver built
+  with `-Dtrace`:
   `zig build driver -Dtrace -- /tmp/check trace JSON`. The recording is
   in `DIR/trace.trace`. Use `scripts/profile.py` on it for samples and
   callers.
