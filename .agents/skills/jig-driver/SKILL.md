@@ -38,6 +38,13 @@ rm -rf /tmp/check
   `zig build driver -Dtrace -- /tmp/check trace JSON`. The recording is
   in `DIR/trace.trace`. Use `scripts/profile.py` on it for samples and
   callers.
+- `record SCRIPT` sends the requests in the file SCRIPT on one new
+  connection and prints every line of that connection, in order, as
+  `{"from":"ui"|"core","line":LINE}`. Each script line is a request
+  without an `id`, or `{"until":"METHOD"}`, which waits for a message
+  with that method. `SESSION` in the script stands for the session id.
+  The script attaches itself when it needs to:
+  `{"method":"attach","params":{"version":1,"name":"recorder"}}`.
 - Always run `stop`, also after a failure.
 
 The fake model answers the last paragraph of the last user message:

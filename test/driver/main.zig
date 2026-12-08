@@ -7,7 +7,7 @@ const vaxis = @import("vaxis");
 const paths = Io.Dir.path;
 
 const usage = "usage: driver JIG DIR start | send JSON | settle [SECONDS] | state | " ++
-    "screen [COLSxROWS [TEXT]] | trace JSON | stop";
+    "screen [COLSxROWS [TEXT]] | trace JSON | record SCRIPT | stop";
 const wait_step: Io.Duration = .fromMilliseconds(20);
 const start_timeout: Io.Duration = .fromSeconds(10);
 const screen_quiet: Io.Duration = .fromMilliseconds(300);
@@ -15,7 +15,7 @@ const default_size: vaxis.Winsize = .{ .cols = 80, .rows = 24, .x_pixel = 0, .y_
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
-const Command = enum { start, send, settle, state, screen, trace, stop };
+const Command = enum { start, send, settle, state, screen, trace, record, stop };
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -61,6 +61,10 @@ pub fn main(init: std.process.Init) !void {
         .trace => blk: {
             if (rest.len != 1) fatal(usage, .{});
             break :blk trace(arena, io, dir, rest[0]) catch |err| fatal("trace: {t}", .{err});
+        },
+        .record => blk: {
+            if (rest.len != 1) fatal(usage, .{});
+            break :blk record(arena, io, dir, rest[0]) catch |err| fatal("record: {t}", .{err});
         },
         .stop => blk: {
             if (rest.len != 0) fatal(usage, .{});
@@ -191,6 +195,58 @@ fn state(arena: Allocator, io: Io, dir: []const u8) ![]const u8 {
     }
     try writer.writeAll("]}");
     return out.written();
+}
+
+/// Sends the requests of the script at `path` on one new connection and
+/// returns each line that the connection carries, in order, as JSON lines
+/// of the form `{"from":"ui"|"core","line":LINE}`. Each script line is a
+/// request without an `id`, or `{"until":METHOD}`, which waits for a message
+/// with that method. `SESSION` in the script stands for the session id.
+fn record(arena: Allocator, io: Io, dir: []const u8, path: []const u8) ![]const u8 {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+    const script = try std.mem.replaceOwned(u8, arena, text, "SESSION", try sessionOf(arena, io, dir));
+    const connection = try Connection.connect(arena, io, dir);
+    defer connection.close(io);
+    var out: Io.Writer.Allocating = .init(arena);
+    var lines = std.mem.tokenizeScalar(u8, script, '\n');
+    while (lines.next()) |line| {
+        const step = std.json.parseFromSliceLeaky(Value, arena, line, .{}) catch return error.InvalidRequest;
+        if (step != .object or step.object.contains("id")) return error.InvalidRequest;
+        if (step.object.get("until")) |until| {
+            if (until != .string) return error.InvalidRequest;
+            while (true) {
+                const got = try connection.readLine(arena);
+                try out.writer.print("{{\"from\":\"core\",\"line\":{s}}}\n", .{got});
+                if (methodOf(arena, got)) |method| if (std.mem.eql(u8, method, until.string)) break;
+            }
+            continue;
+        }
+
+        const id = connection.next_id;
+        connection.next_id += 1;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        const sent = try arena.print("{{\"id\":{d},{s}", .{ id, trimmed[1..] });
+        try connection.writer.interface.print("{s}\n", .{sent});
+        try connection.writer.interface.flush();
+        try out.writer.print("{{\"from\":\"ui\",\"line\":{s}}}\n", .{sent});
+        while (true) {
+            const got = try connection.readLine(arena);
+            try out.writer.print("{{\"from\":\"core\",\"line\":{s}}}\n", .{got});
+            const reply = std.json.parseFromSliceLeaky(Value, arena, got, .{}) catch continue;
+            if (reply != .object) continue;
+            const answered = reply.object.get("id") orelse continue;
+            if (answered == .integer and answered.integer == id) break;
+        }
+    }
+
+    return std.mem.trimEnd(u8, out.written(), "\n");
+}
+
+fn methodOf(arena: Allocator, line: []const u8) ?[]const u8 {
+    const message = std.json.parseFromSliceLeaky(Value, arena, line, .{}) catch return null;
+    if (message != .object) return null;
+    const method = message.object.get("method") orelse return null;
+    return if (method == .string) method.string else null;
 }
 
 fn screen(
@@ -382,6 +438,21 @@ const Connection = struct {
     agents: []const Value,
 
     fn open(arena: Allocator, io: Io, dir: []const u8) !*Connection {
+        const connection = try connect(arena, io, dir);
+        errdefer connection.close(io);
+
+        const attach = "\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"driver\"}}";
+        const line = try connection.call(arena, attach);
+        const reply = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
+        if (reply.object.get("error")) |err| return replyError(err);
+        const result = reply.object.get("result") orelse return error.InvalidReply;
+        const agents = result.object.get("agents") orelse return error.InvalidReply;
+        if (agents != .array) return error.InvalidReply;
+        connection.agents = agents.array.items;
+        return connection;
+    }
+
+    fn connect(arena: Allocator, io: Io, dir: []const u8) !*Connection {
         const path = try socketPath(arena, io, dir);
         const address = try Io.net.UnixAddress.init(path);
         const stream = address.connect(io) catch |err| switch (err) {
@@ -400,16 +471,6 @@ const Connection = struct {
         };
         connection.reader = stream.reader(io, &connection.read_buffer);
         connection.writer = stream.writer(io, &connection.write_buffer);
-        errdefer connection.close(io);
-
-        const attach = "\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"driver\"}}";
-        const line = try connection.call(arena, attach);
-        const reply = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
-        if (reply.object.get("error")) |err| return replyError(err);
-        const result = reply.object.get("result") orelse return error.InvalidReply;
-        const agents = result.object.get("agents") orelse return error.InvalidReply;
-        if (agents != .array) return error.InvalidReply;
-        connection.agents = agents.array.items;
         return connection;
     }
 
@@ -511,6 +572,25 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     } else {
         try testing.expectError(error.NotTraced, trace(arena, io, dir, submit));
     }
+
+    const script = try paths.join(arena, &.{ dir, "script" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data =
+        \\{"method":"attach","params":{"version":1,"name":"recorder"}}
+        \\{"method":"subscribe","params":"SESSION"}
+        \\{"method":"submit","params":{"agent":"SESSION","text":"ping"}}
+        \\{"until":"run_end"}
+    });
+    const recorded = try record(arena, io, dir, script);
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
+    try testing.expect(std.mem.startsWith(
+        u8,
+        lines.first(),
+        "{\"from\":\"ui\",\"line\":{\"id\":1,\"method\":\"attach\"",
+    ));
+    try testing.expect(std.mem.find(u8, recorded, "{\"from\":\"core\",\"line\":{\"id\":3,\"result\":null}}") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"method\":\"text_delta\"") != null);
+    try testing.expect(std.mem.find(u8, recorded, "\"params\":\"pong\"") != null);
+    try testing.expect(std.mem.endsWith(u8, recorded, "}}") and std.mem.find(u8, lines.rest(), "\"run_end\"") != null);
 
     const shown = try screen(arena, io, dir, driver_options.jig_exe, parseSize("60x20").?, "pong");
     try testing.expect(std.mem.find(u8, shown, "ping") != null);
