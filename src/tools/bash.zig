@@ -1112,10 +1112,14 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
     return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 
-fn setFlagAfter(flag: *Latch, ms: u64) void {
-    // ziglint-ignore: Z026
-    std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
-    flag.set(testing.io);
+/// Sets the abort flag of `dir` once the command has created the file `started`.
+fn abortWhenStarted(dir: *tools.TestDir) void {
+    for (0..3000) |_| {
+        if (dir.tmp.dir.access(testing.io, "started", .{})) |_| break else |_| {}
+        // ziglint-ignore: Z026
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch return;
+    }
+    dir.abort.set(testing.io);
 }
 
 fn actionAfter(actions: *tools.Actions, index: u8, ms: u64) void {
@@ -1545,20 +1549,19 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         ready += 1;
     }
 
-    // Concurrent runs keep the test as long as one timeout.
     const started = std.Io.Clock.awake.now(testing.io);
     var group: std.Io.Group = .init;
     defer group.cancel(testing.io);
     for (&runs, 0..) |*run, index| {
         const interrupt = index >= commands.len;
+        const command = commands[index % commands.len];
         if (interrupt) {
-            try group.concurrent(testing.io, setFlagAfter, .{ &run.dir.abort, 300 });
+            try group.concurrent(testing.io, abortWhenStarted, .{&run.dir});
+            const marked = try run.dir.arena().print("touch started; {s}", .{command});
+            try group.concurrent(testing.io, Stopped.run, .{ run, marked, 60 });
+        } else {
+            try group.concurrent(testing.io, Stopped.run, .{ run, command, 1 });
         }
-        try group.concurrent(
-            testing.io,
-            Stopped.run,
-            .{ run, commands[index % commands.len], if (interrupt) 60 else 1 },
-        );
     }
     try group.await(testing.io);
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;

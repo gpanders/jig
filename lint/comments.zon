@@ -45,7 +45,7 @@
         .{ .path = "session/list.zig", .lines = 1 },
         .{ .path = "test_runner.zig", .lines = 15 },
         .{ .path = "testing.zig", .lines = 2 },
-        .{ .path = "tools/bash.zig", .lines = 31 },
+        .{ .path = "tools/bash.zig", .lines = 30 },
         .{ .path = "tools/bash/OutputFile.zig", .lines = 2 },
         .{ .path = "tools/diff.zig", .lines = 3 },
         .{ .path = "tools/edit.zig", .lines = 2 },
