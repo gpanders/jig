@@ -163,7 +163,7 @@ pub const recall: Available = .{
 pub const send_now: Available = .{
     .name = "send_now",
     .label = "Send now",
-    .description = "Interrupt the agent and send queued prompts now",
+    .description = "Interrupt and send queued prompts",
 };
 /// Accepts `{ instructions = "..." }` as JSON arguments.
 pub const compact: Available = .{
@@ -181,7 +181,7 @@ pub const tool_stop: Available = .{
 pub const tool_background: Available = .{
     .name = "tool.background",
     .label = "Run in background",
-    .description = "Move the running tool call to the background",
+    .description = "Move running tool to background",
 };
 
 /// Dispatches the functions of extension actions asynchronously.

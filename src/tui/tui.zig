@@ -1251,7 +1251,12 @@ pub const Tui = struct {
                 }
             },
             .mouse => |mouse| switch (mouse.button) {
-                .wheel_up, .wheel_down => |button| if (!self.dialogs.hasModal()) {
+                .wheel_up, .wheel_down => |button| if (self.dialogs.hasModal()) {
+                    if (self.dialogs.handleModalWheel(button == .wheel_up)) {
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                } else {
                     const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
                     const pane = try self.paneAt(mouse) orelse self.pane;
                     const going = if (self.wheel) |wheel|
@@ -1272,6 +1277,43 @@ pub const Tui = struct {
                     self.urgent_frame = true;
                 },
                 else => {
+                    if (self.dialogs.hasModal()) {
+                        if (mouse.type == .press and mouse.button == .left and mouse.row >= 0 and mouse.col >= 0) {
+                            switch (try self.dialogs.handleModalClick(@intCast(mouse.row), @intCast(mouse.col))) {
+                                .none, .ignored => {},
+                                .handled => {
+                                    self.dirty = true;
+                                    self.urgent_frame = true;
+                                    return true;
+                                },
+                                .toggle_sessions_scope => {},
+                                .answered => |answered| {
+                                    const res = try self.answer(answered);
+                                    self.dirty = true;
+                                    self.urgent_frame = true;
+                                    switch (res) {
+                                        .quit => {
+                                            self.outcome = .quit;
+                                            return false;
+                                        },
+                                        .new_session => {
+                                            self.outcome = .new_session;
+                                            return false;
+                                        },
+                                        .switch_session => {
+                                            self.outcome = .switch_session;
+                                            return false;
+                                        },
+                                        .@"suspend" => try self.suspendProcess(),
+                                        .passed, .handled => {},
+                                    }
+                                    return true;
+                                },
+                            }
+                        }
+                        try self.route(mouse);
+                        return true;
+                    }
                     if (mouse.type == .press and mouse.button == .left and try self.clickTabBar(mouse)) return true;
                     if (mouse.type == .press and mouse.button == .left and mouse.row >= 0 and mouse.col >= 0) {
                         switch (try self.dialogs.handleClick(@intCast(mouse.row), @intCast(mouse.col))) {
@@ -2888,7 +2930,12 @@ pub const Tui = struct {
     /// then it bubbles back out until one consumes it. An open dialog takes
     /// every mouse event.
     fn route(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (self.dialogs.hasModal() or mouse.row < 0 or mouse.col < 0) {
+        if (mouse.row < 0 or mouse.col < 0) return;
+        if (self.dialogs.hasModal()) {
+            self.next_shape = if (self.dialogs.hoverModal(@intCast(mouse.row), @intCast(mouse.col)))
+                .pointer
+            else
+                .default;
             return;
         }
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
@@ -4159,14 +4206,6 @@ pub const Tui = struct {
         }
     }
 
-    fn formatPaletteDetail(arena: std.mem.Allocator, key: ?[]const u8, description: []const u8) ![]const u8 {
-        if (key) |k| {
-            if (description.len > 0) return arena.print("{s} · {s}", .{ k, description });
-            return arena.dupe(u8, k);
-        }
-        return arena.dupe(u8, description);
-    }
-
     fn hintContext(self: *const Tui) Keymap.HintContext {
         const model_count = if (self.session) |session| session.models.len else 0;
         const level_count = self.activeModelLevels().len;
@@ -4205,7 +4244,8 @@ pub const Tui = struct {
             ) catch spec.name();
             try items.append(arena, .{
                 .label = spec.label,
-                .detail = try formatPaletteDetail(arena, self.keyForAction(full_name), spec.description),
+                .detail = spec.description,
+                .hint = self.keyForAction(full_name) orelse "",
             });
             try self.palette_entries.append(self.gpa, .{ .tui = spec.name() });
         }
@@ -4215,7 +4255,8 @@ pub const Tui = struct {
                 const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
                 try items.append(arena, .{
                     .label = action.label,
-                    .detail = try formatPaletteDetail(arena, self.keyForAction(action.name), action.description),
+                    .detail = action.description,
+                    .hint = self.keyForAction(action.name) orelse "",
                 });
                 const entry: PaletteEntry = if (is_compact)
                     .compact
@@ -4362,8 +4403,9 @@ pub const Tui = struct {
         const items = try arena.alloc(dialogs_ui.Option, levels.len);
         var selected: u32 = 0;
         for (levels, items, 0..) |level, *item, index| {
-            item.* = .{ .label = @tagName(level) };
-            if (current == level) selected = @intCast(index);
+            const is_current = current == level;
+            item.* = .{ .label = @tagName(level), .hint = if (is_current) "current" else "" };
+            if (is_current) selected = @intCast(index);
         }
         try self.showDialog(
             .{ .id = 0, .questions = &.{.{ .header = "Thinking level", .options = items, .selected = &.{selected} }} },
@@ -4455,8 +4497,9 @@ pub const Tui = struct {
         const current = self.selectionOf(self.pane.feed).model;
         var selected: u32 = 0;
         for (session.models, items, 0..) |choice, *item, index| {
-            item.* = .{ .label = choice.name };
-            if (std.mem.eql(u8, choice.name, current)) selected = @intCast(index);
+            const is_current = std.mem.eql(u8, choice.name, current);
+            item.* = .{ .label = choice.name, .hint = if (is_current) "current" else "" };
+            if (is_current) selected = @intCast(index);
         }
         try self.showDialog(
             .{ .id = 0, .questions = &.{.{ .header = "Model", .options = items, .selected = &.{selected} }} },

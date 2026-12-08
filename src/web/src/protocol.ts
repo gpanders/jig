@@ -55,7 +55,7 @@ export interface Dialog { id: number; agent: string; questions: Array<Question> 
 
 export interface Question { header: string; text: Block; options: Array<Option>; multiple: boolean; selected: Array<number> }
 
-export interface Option { label: string; detail: string; input: Input | null }
+export interface Option { label: string; detail: string; hint: string; input: Input | null }
 
 export interface Input { value: string; placeholder: string }
 

@@ -73,7 +73,7 @@
         .{ .path = "tui/tui.zig", .lines = 176 },
         .{ .path = "tui/view/Screen.zig", .lines = 5 },
         .{ .path = "tui/view/body.zig", .lines = 4 },
-        .{ .path = "tui/view/dialog.zig", .lines = 6 },
+        .{ .path = "tui/view/dialog.zig", .lines = 4 },
         .{ .path = "tui/view/markdown.zig", .lines = 11 },
         .{ .path = "tui/view/root.zig", .lines = 39 },
         .{ .path = "tui/view/row.zig", .lines = 3 },

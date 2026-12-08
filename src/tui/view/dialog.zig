@@ -20,9 +20,9 @@ const Option = dialogs.Option;
 const Question = dialogs.Question;
 
 /// The most options that a modal list shows at once.
-const list_rows = 10;
+const list_rows = 12;
 /// The widest that a modal dialog draws.
-const max_width = 80;
+const max_width = 116;
 /// The widest that a bottom-docked core dialog draws.
 const max_dock_width = 120;
 
@@ -167,6 +167,8 @@ pub const Dialogs = struct {
     dock_size: vxfw.Size = .{ .width = 0, .height = 0 },
     tab_hits: std.ArrayList(Hit) = .empty,
     option_hits: std.ArrayList(Hit) = .empty,
+    modal_bounds: ?Hit = null,
+    modal_option_hits: std.ArrayList(Hit) = .empty,
 
     /// Interactive hit region recorded in coordinates local to the last drawn
     /// docked dialog surface.
@@ -191,6 +193,7 @@ pub const Dialogs = struct {
         self.open.deinit(self.gpa);
         self.tab_hits.deinit(self.gpa);
         self.option_hits.deinit(self.gpa);
+        self.modal_option_hits.deinit(self.gpa);
         self.replies.deinit();
         self.* = undefined;
     }
@@ -476,6 +479,60 @@ pub const Dialogs = struct {
         return .handled;
     }
 
+    /// Whether screen coordinates `(row, col)` lie over a clickable option row
+    /// in the topmost modal dialog.
+    pub fn hoverModal(self: *const Dialogs, row: u16, col: u16) bool {
+        if (!self.hasModal()) return false;
+        for (self.modal_option_hits.items) |hit| if (hit.contains(row, col)) return true;
+        return false;
+    }
+
+    /// Steps selection in the topmost modal dialog when scrolled with the mouse wheel.
+    pub fn handleModalWheel(self: *Dialogs, up: bool) bool {
+        if (!self.hasModal()) return false;
+        self.open.lockPointers();
+        defer self.open.unlockPointers();
+        const open = self.top() orelse return false;
+        if (open.source == .core) return false;
+        const question = open.question();
+        if (question.options.len == 0 or isField(question)) return false;
+        const asked = open.state();
+        const filter = if (isFilterable(question)) asked.filter.slice() else "";
+        const next = step(question.options, filter, asked.selected, !up);
+        if (next == asked.selected) return false;
+        asked.selected = next;
+        return true;
+    }
+
+    /// Handles a left-click at screen coordinates `(row, col)` against the
+    /// topmost modal dialog. Clicking outside the modal box cancels it.
+    pub fn handleModalClick(self: *Dialogs, row: u16, col: u16) !Outcome {
+        _ = self.replies.reset(.retain_capacity);
+        if (!self.hasModal()) return .none;
+        self.open.lockPointers();
+        defer self.open.unlockPointers();
+        const open = self.top() orelse return .none;
+        if (open.source == .core) return .none;
+        const question = open.question();
+        const asked = open.state();
+        for (self.modal_option_hits.items) |hit| {
+            if (!hit.contains(row, col)) continue;
+            if (hit.index >= question.options.len) continue;
+            asked.selected = hit.index;
+            if (question.options[hit.index].input != null) return .handled;
+            if (question.multiple) {
+                asked.chosen[hit.index] = !asked.chosen[hit.index];
+                return .handled;
+            }
+            asked.chooseSelected();
+            return self.advance(open);
+        }
+        if (self.modal_bounds) |bounds| {
+            if (!bounds.contains(row, col)) return open.answered(.cancel);
+        }
+        return .handled;
+    }
+
     /// Draws the topmost docked core dialog for a region of `width` by
     /// `max_height` cells, or null when no core dialog is open.
     pub fn drawDocked(
@@ -517,24 +574,54 @@ pub const Dialogs = struct {
         cursor_shape: vaxis.Cell.CursorShape,
         size: vxfw.Size,
     ) Allocator.Error![]vxfw.SubSurface {
+        self.modal_bounds = null;
+        self.modal_option_hits.clearRetainingCapacity();
         if (size.width < 2 or size.height == 0) return &.{};
         self.open.lockPointers();
         defer self.open.unlockPointers();
+        var top_modal_idx: ?usize = null;
+        for (self.open.items, 0..) |*open, idx| {
+            if (open.source != .core) top_modal_idx = idx;
+        }
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         for (self.open.items, 0..) |*open, index| {
             if (open.source == .core) continue;
+            const is_top_modal = top_modal_idx != null and top_modal_idx.? == index;
             const width: u16 = @max(@min(size.width -| 2, max_width), @min(size.width, 10));
             const most: u16 = @max(size.height -| 2, 1);
+            const filterable = isFilterable(open.question());
             var drawer: Drawer = .{
                 .ctx = ctx,
                 .owner = owner,
                 .theme = theme,
                 .open = open,
                 .cursor = if (index + 1 == self.open.items.len) cursor_shape else null,
+                .dialogs = if (is_top_modal) self else null,
+                .record_modal = is_top_modal,
             };
             const surface = try drawer.dialog(width, most);
+            const row: u16 = if (filterable)
+                @min(size.height / 6, size.height -| surface.size.height)
+            else
+                (size.height -| surface.size.height) / 2;
+            const col: u16 = (size.width -| width) / 2;
+            if (is_top_modal) {
+                self.modal_bounds = .{
+                    .row_start = row,
+                    .row_end = row +| surface.size.height,
+                    .col_start = col,
+                    .col_end = col +| surface.size.width,
+                    .index = 0,
+                };
+                for (self.modal_option_hits.items) |*hit| {
+                    hit.row_start +|= row;
+                    hit.row_end +|= row;
+                    hit.col_start +|= col;
+                    hit.col_end +|= col;
+                }
+            }
             try children.append(ctx.arena, .{
-                .origin = .{ .row = (size.height -| surface.size.height) / 2, .col = (size.width -| width) / 2 },
+                .origin = .{ .row = row, .col = col },
                 .surface = surface,
             });
         }
@@ -542,13 +629,22 @@ pub const Dialogs = struct {
     }
 };
 
-/// Whether option `index` matches `filter`: it holds it, whatever the case.
+/// Whether option `index` matches `filter`: every whitespace-separated token in
+/// `filter` appears case-insensitively in `label`, `detail`, or `hint`.
 fn matches(options: []const Option, filter: []const u8, index: u32) bool {
     if (index >= options.len) return false;
     if (filter.len == 0) return true;
     const option = options[index];
-    return std.ascii.findIgnoreCase(option.label, filter) != null or
-        std.ascii.findIgnoreCase(option.detail, filter) != null;
+    var tokens = std.mem.tokenizeAny(u8, filter, " \t");
+    var any_token = false;
+    while (tokens.next()) |token| {
+        any_token = true;
+        const hit = std.ascii.findIgnoreCase(option.label, token) != null or
+            std.ascii.findIgnoreCase(option.detail, token) != null or
+            std.ascii.findIgnoreCase(option.hint, token) != null;
+        if (!hit) return false;
+    }
+    return any_token or true;
 }
 
 fn firstMatch(options: []const Option, filter: []const u8) ?u32 {
@@ -597,8 +693,10 @@ const Drawer = struct {
     open: *Open,
     cursor: ?vaxis.Cell.CursorShape = null,
     dialogs: ?*Dialogs = null,
+    record_modal: bool = false,
 
     fn dialog(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
         const inner = width -| 4;
         const room = height -| 2;
         const open = self.open;
@@ -609,28 +707,385 @@ const Drawer = struct {
         else if (header.len == 0)
             open.label
         else
-            try self.ctx.arena.print("{s} · {s}", .{ open.label, header });
+            try arena.print("{s} · {s}", .{ open.label, header });
         if (inner == 0) return self.box(title, vxfw.Surface.empty(self.owner), width);
+
+        if (isFilterable(question) and question.options.len > 0) {
+            return self.modalFilterBox(title, width, room);
+        }
+
         var parts: std.ArrayList(vxfw.Surface) = .empty;
         var used: u16 = 0;
+        const footer_reserve: u16 = if (room >= 5) 2 else 0;
+        const body_room = room -| footer_reserve;
         if (open.asked.len > 1) {
             const headers = try self.tabs(inner);
-            try parts.append(self.ctx.arena, headers);
+            try parts.append(arena, headers);
             used += headers.size.height + 1;
         }
         if (question.text.text.len > 0) {
-            const text = try self.paragraph(question.text, inner, room -| used -| 2);
-            try parts.append(self.ctx.arena, text);
+            const text = try self.paragraph(question.text, inner, body_room -| used -| 2);
+            try parts.append(arena, text);
             used += text.size.height + 1;
         }
         if (isField(question)) {
             const option = question.options[0];
             const input = option.input.?;
-            try parts.append(self.ctx.arena, try self.field(&open.state().texts[0], input.placeholder, inner));
+            try parts.append(arena, try self.field(&open.state().texts[0], input.placeholder, inner));
         } else if (question.options.len > 0) {
-            try parts.append(self.ctx.arena, try self.list(inner, room -| used));
+            try parts.append(arena, try self.listAt(inner, body_room -| used, 1 + used, 2));
         }
-        return self.box(title, try self.stack(parts.items, inner), width);
+        const body = try self.stack(parts.items, inner);
+        if (footer_reserve > 0) {
+            const footer = try self.modalHintLine(inner);
+            return self.boxSections(title, &.{ body, footer }, width);
+        }
+        return self.box(title, body, width);
+    }
+
+    fn modalFilterBox(self: *Drawer, title: []const u8, width: u16, room: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const inner = width -| 4;
+        const question = self.open.question();
+        const options = question.options;
+        const state = self.open.state();
+        const filter = state.filter.slice();
+
+        var shown: std.ArrayList(u32) = .empty;
+        for (0..options.len) |index| {
+            if (matches(options, filter, @intCast(index))) try shown.append(arena, @intCast(index));
+        }
+
+        const search_surface = try self.modalSearchRow(&state.filter, shown.items.len, options.len, inner);
+        const show_footer = room >= 6;
+        const overhead: u16 = 1 + 1 + if (show_footer) @as(u16, 2) else 0;
+        const max_rows: usize = @max(@min(@as(usize, list_rows), @as(usize, room -| overhead)), 1);
+        const stable_rows: usize = @min(options.len, max_rows);
+
+        const at = std.mem.findScalar(u32, shown.items, state.selected) orelse 0;
+        var first: usize = @min(state.top, shown.items.len);
+        if (at < first) first = at;
+        if (at >= first + max_rows) first = at + 1 - max_rows;
+        if (shown.items.len > max_rows and first + max_rows > shown.items.len) {
+            first = shown.items.len - max_rows;
+        }
+        state.top = @intCast(first);
+
+        const has_scrollbar = shown.items.len > max_rows and inner > 12;
+        const content_w: u16 = if (has_scrollbar) inner - 2 else inner;
+        const hint_col_w = self.modalHintWidth(options, content_w);
+        const label_col = self.modalLabelCol(options, if (hint_col_w > 0) content_w - hint_col_w - 2 else content_w);
+
+        var rows: std.ArrayList(vxfw.SubSurface) = .empty;
+        const list_top_in_box: u16 = 3;
+        if (shown.items.len == 0) {
+            const none = try arena.dupe(vaxis.Segment, &.{.{
+                .text = "  No matching items",
+                .style = self.theme.role(.muted),
+            }});
+            try rows.append(arena, .{
+                .origin = .{ .row = 0, .col = 0 },
+                .surface = try self.line(none, content_w),
+            });
+        } else {
+            const end = @min(shown.items.len, first + max_rows);
+            for (shown.items[first..end], 0..) |index, row_idx| {
+                const row_u16: u16 = @intCast(row_idx);
+                if (self.record_modal) if (self.dialogs) |d| {
+                    try d.modal_option_hits.append(d.gpa, .{
+                        .row_start = list_top_in_box + row_u16,
+                        .row_end = list_top_in_box + row_u16 + 1,
+                        .col_start = 2,
+                        .col_end = 2 + content_w,
+                        .index = index,
+                    });
+                };
+                try rows.append(arena, .{
+                    .origin = .{ .row = row_u16, .col = 0 },
+                    .surface = try self.modalOptionRow(index, filter, content_w, label_col, hint_col_w),
+                });
+            }
+        }
+        const list_h: u16 = @intCast(@max(stable_rows, 1));
+        var list_surface = try self.blank(inner, list_h);
+        if (has_scrollbar) {
+            const thumb_h: usize = @max(1, (list_h * list_h) / shown.items.len);
+            const max_scroll = shown.items.len - list_h;
+            const thumb_top: usize = if (max_scroll == 0)
+                0
+            else
+                (first * (list_h - thumb_h)) / max_scroll;
+            const sb_col = inner - 1;
+            for (0..list_h) |r| {
+                const in_thumb = r >= thumb_top and r < thumb_top + thumb_h;
+                list_surface.writeCell(sb_col, @intCast(r), .{
+                    .char = .{ .grapheme = if (in_thumb) "\u{2590}" else "\u{2502}", .width = 1 },
+                    .style = if (in_thumb) self.theme.scrollbar else self.theme.border,
+                });
+            }
+        }
+        list_surface.children = rows.items;
+
+        if (show_footer) {
+            const footer = try self.modalHintLine(inner);
+            return self.boxSections(title, &.{ search_surface, list_surface, footer }, width);
+        }
+        return self.boxSections(title, &.{ search_surface, list_surface }, width);
+    }
+
+    fn modalSearchRow(
+        self: *Drawer,
+        editor: *const editors.Editor,
+        shown: usize,
+        total: usize,
+        width: u16,
+    ) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const value = editor.slice();
+        const count_text = try arena.print("{d} / {d}", .{ shown, total });
+        const count_w: u16 = @intCast(self.ctx.stringWidth(count_text));
+        const show_count = width > count_w + 8;
+        const input_w: u16 = if (show_count) width - count_w - 2 else width;
+
+        var segs: std.ArrayList(vaxis.Segment) = .empty;
+        try segs.append(arena, .{ .text = "\u{203a} ", .style = self.theme.role(.accent) });
+        if (value.len == 0) {
+            try segs.append(arena, .{ .text = "Type to filter\u{2026}", .style = self.theme.role(.muted) });
+        } else {
+            try segs.append(arena, .{ .text = value });
+        }
+        const left_surface = try self.line(segs.items, input_w);
+        var surface = try self.blank(width, 1);
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = left_surface });
+        if (show_count) {
+            const count_seg = try arena.dupe(vaxis.Segment, &.{.{
+                .text = count_text,
+                .style = self.theme.role(.muted),
+            }});
+            const right_surface = try self.line(count_seg, count_w);
+            try children.append(arena, .{
+                .origin = .{ .row = 0, .col = width - count_w },
+                .surface = right_surface,
+            });
+        }
+        surface.children = children.items;
+        if (self.cursor) |shape| {
+            const prefix_w: u16 = 2;
+            const raw_col = if (value.len == 0)
+                prefix_w
+            else
+                prefix_w +| self.cursorCol(value[0..editor.cursor], input_w -| prefix_w -| 1);
+            surface.cursor = .{
+                .row = 0,
+                .col = @min(raw_col, input_w -| 1),
+                .shape = shape,
+            };
+        }
+        return surface;
+    }
+
+    fn modalLabelCol(self: *Drawer, options: []const Option, content_w: u16) u16 {
+        var has_detail = false;
+        var max_label: usize = 0;
+        for (options) |opt| {
+            if (opt.detail.len > 0) has_detail = true;
+            max_label = @max(max_label, self.ctx.stringWidth(opt.label));
+        }
+        if (!has_detail) return 0;
+        const cap: usize = @max(content_w / 3, 14);
+        return @intCast(@min(max_label + 2, @min(cap, content_w -| 8)));
+    }
+
+    fn modalHintWidth(self: *Drawer, options: []const Option, content_w: u16) u16 {
+        var max_hint: usize = 0;
+        for (options) |opt| {
+            max_hint = @max(max_hint, self.ctx.stringWidth(opt.hint));
+        }
+        if (max_hint == 0 or content_w <= max_hint + 12) return 0;
+        return @intCast(@min(max_hint, content_w / 3));
+    }
+
+    fn modalOptionRow(
+        self: *Drawer,
+        index: u32,
+        filter: []const u8,
+        width: u16,
+        label_col: u16,
+        hint_col_w: u16,
+    ) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const question = self.open.question();
+        const state = self.open.state();
+        const option = question.options[index];
+        const selected = index == state.selected;
+
+        const has_bg = self.theme.selected.bg != .default;
+        const row_fill: vaxis.Style = if (!selected)
+            .{}
+        else if (has_bg)
+            .{ .bg = self.theme.selected.bg }
+        else
+            .{ .reverse = true };
+        const label_base: vaxis.Style = if (selected)
+            self.theme.selected
+        else
+            .{};
+        const accent_style: vaxis.Style = if (selected)
+            themes.merge(self.theme.role(.accent), row_fill)
+        else
+            self.theme.role(.accent);
+        const detail_base: vaxis.Style = if (selected)
+            themes.merge(self.theme.role(.muted), row_fill)
+        else
+            self.theme.role(.muted);
+        const hint_base: vaxis.Style = if (selected)
+            themes.merge(self.theme.role(.hint), row_fill)
+        else
+            self.theme.role(.hint);
+        const label_match: vaxis.Style = themes.merge(label_base, self.theme.match);
+        const detail_match: vaxis.Style = themes.merge(detail_base, self.theme.match);
+        const hint_match: vaxis.Style = themes.merge(hint_base, self.theme.match);
+
+        const show_hint = option.hint.len > 0 and hint_col_w > 0;
+        const hint_w: u16 = if (show_hint)
+            @intCast(@min(self.ctx.stringWidth(option.hint), hint_col_w))
+        else
+            0;
+        const left_w: u16 = if (hint_col_w > 0) width - hint_col_w - 2 else width;
+
+        var left_segs: std.ArrayList(vaxis.Segment) = .empty;
+        try left_segs.append(arena, .{ .text = if (selected) "\u{203a} " else "  ", .style = accent_style });
+        if (question.multiple) {
+            try left_segs.append(arena, .{
+                .text = if (state.chosen[index]) "[x] " else "[ ] ",
+                .style = label_base,
+            });
+        }
+        try appendHighlighted(arena, &left_segs, option.label, filter, label_base, label_match);
+        if (option.detail.len > 0) {
+            const label_w: u16 = @intCast(self.ctx.stringWidth(option.label));
+            const pad_count: usize = if (label_col > label_w) label_col - label_w else 2;
+            const pad_buf = try arena.alloc(u8, pad_count);
+            @memset(pad_buf, ' ');
+            try left_segs.append(arena, .{ .text = pad_buf, .style = row_fill });
+            try appendHighlighted(arena, &left_segs, option.detail, filter, detail_base, detail_match);
+        }
+
+        var surface = try vxfw.Surface.init(arena, self.owner, .{ .width = width, .height = 1 });
+        @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_fill });
+
+        const left_rich = try arena.create(vxfw.RichText);
+        left_rich.* = .{
+            .text = try self.clipEllipsis(left_segs.items, left_w, detail_base),
+            .softwrap = false,
+            .overflow = .clip,
+            .width_basis = .parent,
+        };
+        const left_drawn = try left_rich.widget().draw(self.ctx.withConstraints(
+            .{ .width = left_w, .height = 1 },
+            .{ .width = left_w, .height = 1 },
+        ));
+        if (selected) {
+            for (left_drawn.buffer) |*cell| {
+                if (has_bg) cell.style.bg = self.theme.selected.bg else cell.style.reverse = true;
+            }
+        }
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = left_drawn });
+
+        if (show_hint) {
+            var hint_segs: std.ArrayList(vaxis.Segment) = .empty;
+            try appendHighlighted(arena, &hint_segs, option.hint, filter, hint_base, hint_match);
+            const right_rich = try arena.create(vxfw.RichText);
+            right_rich.* = .{
+                .text = try self.clip(hint_segs.items, hint_w),
+                .softwrap = false,
+                .overflow = .clip,
+                .width_basis = .parent,
+            };
+            const right_drawn = try right_rich.widget().draw(self.ctx.withConstraints(
+                .{ .width = hint_w, .height = 1 },
+                .{ .width = hint_w, .height = 1 },
+            ));
+            if (selected) {
+                for (right_drawn.buffer) |*cell| {
+                    if (has_bg) cell.style.bg = self.theme.selected.bg else cell.style.reverse = true;
+                }
+            }
+            try children.append(arena, .{
+                .origin = .{ .row = 0, .col = width - hint_w },
+                .surface = right_drawn,
+            });
+        }
+        surface.children = children.items;
+        return surface;
+    }
+
+    fn modalHintLine(self: *Drawer, width: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const question = self.open.question();
+        const text = if (question.options.len == 0)
+            "Enter continue \u{00b7} Esc close"
+        else if (isField(question))
+            "Enter confirm \u{00b7} Esc cancel"
+        else if (question.multiple)
+            "\u{2191}/\u{2193} move \u{00b7} Space toggle \u{00b7} Enter confirm \u{00b7} Esc close"
+        else
+            "\u{2191}/\u{2193} move \u{00b7} Enter select \u{00b7} Esc close";
+        const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = self.theme.role(.hint) }});
+        return self.line(seg, width);
+    }
+
+    fn boxSections(
+        self: *Drawer,
+        title: []const u8,
+        sections: []const vxfw.Surface,
+        width: u16,
+    ) Allocator.Error!vxfw.Surface {
+        std.debug.assert(width >= 2);
+        const arena = self.ctx.arena;
+        var inner_rows: u16 = 0;
+        for (sections, 0..) |section, idx| {
+            if (idx > 0) inner_rows += 1;
+            inner_rows += section.size.height;
+        }
+        const total_rows = inner_rows + 2;
+        var surface = try self.blank(width, total_rows);
+        view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.border);
+
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        var row: u16 = 1;
+        for (sections, 0..) |section, idx| {
+            if (idx > 0) {
+                surface.writeCell(0, row, .{
+                    .char = .{ .grapheme = "\u{251c}", .width = 1 },
+                    .style = self.theme.border,
+                });
+                for (1..width - 1) |c| {
+                    surface.writeCell(@intCast(c), row, .{
+                        .char = .{ .grapheme = "\u{2500}", .width = 1 },
+                        .style = self.theme.border,
+                    });
+                }
+                surface.writeCell(width - 1, row, .{
+                    .char = .{ .grapheme = "\u{2524}", .width = 1 },
+                    .style = self.theme.border,
+                });
+                row += 1;
+            }
+            try children.append(arena, .{ .origin = .{ .row = row, .col = 2 }, .surface = section });
+            row += section.size.height;
+        }
+        if (title.len > 0 and width > 6) {
+            const label = try arena.print(" {s} ", .{title});
+            const room: u16 = @intCast(@min(self.ctx.stringWidth(label), width - 4));
+            const title_seg = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = self.theme.strong }});
+            const drawn = try self.line(title_seg, room);
+            try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = drawn });
+        }
+        surface.children = children.items;
+        return surface;
     }
 
     fn dockedDialog(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
@@ -1134,6 +1589,25 @@ const Drawer = struct {
         return segments;
     }
 
+    fn clipEllipsis(
+        self: *Drawer,
+        segments: []const vaxis.Segment,
+        width: u16,
+        ellipsis_style: vaxis.Style,
+    ) Allocator.Error![]const vaxis.Segment {
+        var total: usize = 0;
+        for (segments) |seg| {
+            total += self.ctx.stringWidth(seg.text);
+        }
+        if (total <= width) return segments;
+        if (width == 0) return &.{};
+        const prefix = try self.clip(segments, width - 1);
+        const out = try self.ctx.arena.alloc(vaxis.Segment, prefix.len + 1);
+        @memcpy(out[0..prefix.len], prefix);
+        out[prefix.len] = .{ .text = "\u{2026}", .style = ellipsis_style };
+        return out;
+    }
+
     fn paragraph(self: *Drawer, block: content.Block, width: u16, height: u16) Allocator.Error!vxfw.Surface {
         const arena = self.ctx.arena;
         const segments = try arena.alloc(vaxis.Segment, block.runs.len);
@@ -1219,14 +1693,34 @@ const Drawer = struct {
             try segments.append(arena, .{ .text = text, .style = base });
             return;
         }
-        var pos: usize = 0;
-        while (std.ascii.findIgnoreCase(text[pos..], filter)) |rel| {
-            const hit = pos + rel;
-            if (hit > pos) try segments.append(arena, .{ .text = text[pos..hit], .style = base });
-            try segments.append(arena, .{ .text = text[hit .. hit + filter.len], .style = match_style });
-            pos = hit + filter.len;
+        const marks = try arena.alloc(bool, text.len);
+        @memset(marks, false);
+        var any = false;
+        var tokens = std.mem.tokenizeAny(u8, filter, " \t");
+        while (tokens.next()) |token| {
+            var pos: usize = 0;
+            while (std.ascii.findIgnoreCase(text[pos..], token)) |rel| {
+                const hit = pos + rel;
+                @memset(marks[hit .. hit + token.len], true);
+                any = true;
+                pos = hit + token.len;
+            }
         }
-        if (pos < text.len) try segments.append(arena, .{ .text = text[pos..], .style = base });
+        if (!any) {
+            try segments.append(arena, .{ .text = text, .style = base });
+            return;
+        }
+        var run_start: usize = 0;
+        while (run_start < text.len) {
+            const is_match = marks[run_start];
+            var run_end = run_start + 1;
+            while (run_end < text.len and marks[run_end] == is_match) : (run_end += 1) {}
+            try segments.append(arena, .{
+                .text = text[run_start..run_end],
+                .style = if (is_match) match_style else base,
+            });
+            run_start = run_end;
+        }
     }
 
     fn list(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
@@ -1278,7 +1772,8 @@ const Drawer = struct {
         }
         for (shown.items[first..@min(shown.items.len, first + room)]) |index| {
             if (self.dialogs) |d| {
-                try d.option_hits.append(d.gpa, .{
+                const target = if (self.record_modal) &d.modal_option_hits else &d.option_hits;
+                try target.append(d.gpa, .{
                     .row_start = row_origin + row,
                     .row_end = row_origin + row + 1,
                     .col_start = col_origin,
@@ -1823,31 +2318,146 @@ test "select filter supports readline editing, cursor placement, padding and bol
         .cell_size = .{},
     };
     const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
-    const body = drawn[0].surface.children[0].surface.children[0].surface;
-    const filter_row = body.children[0];
-    const item_row = body.children[1];
-    try testing.expectEqual(@as(i17, 0), filter_row.origin.row);
-    try testing.expectEqual(@as(i17, 2), item_row.origin.row);
-    try testing.expectEqual(@as(u16, 3), filter_row.surface.cursor.?.col);
-    try testing.expectEqual(vaxis.Cell.CursorShape.beam_blink, filter_row.surface.cursor.?.shape);
+    const flat = try flattenSurface(ctx.arena, drawn[0].surface);
+    const search_child = drawn[0].surface.children[0];
+    try testing.expectEqual(@as(i17, 1), search_child.origin.row);
+    try testing.expectEqual(@as(u16, 5), search_child.surface.cursor.?.col);
+    try testing.expectEqual(vaxis.Cell.CursorShape.beam_blink, search_child.surface.cursor.?.shape);
 
-    // The matched "ell" inside "yellow" is bold.
-    const item_rich = item_row.surface.children[0].surface;
     var found_bold_e = false;
-    for (0..item_rich.size.width) |col| {
-        const cell = item_rich.readCell(@intCast(col), 0);
+    for (0..flat.size.width) |col| {
+        const cell = flat.readCell(@intCast(col), 3);
         if (std.mem.eql(u8, cell.char.grapheme, "e") and cell.style.bold) found_bold_e = true;
     }
     try testing.expect(found_bold_e);
 
-    // Dialog title follows theme.strong.
     var custom = themes.default;
     const title_fg: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
     custom.strong = .{ .fg = title_fg };
     const styled = try set.drawModals(ctx, owner, &custom, .beam_blink, .{ .width = 40, .height = 12 });
-    const title_surface = styled[0].surface.children[1].surface.children[0].surface;
-    try testing.expectEqual(title_fg, title_surface.readCell(1, 0).style.fg);
-    try testing.expect(!title_surface.readCell(1, 0).style.bold);
+    const styled_flat = try flattenSurface(ctx.arena, styled[0].surface);
+    try testing.expectEqual(title_fg, styled_flat.readCell(3, 0).style.fg);
+    try testing.expect(!styled_flat.readCell(3, 0).style.bold);
 
     try testing.expectEqual(@as(u32, 1), picked(try press(&set, enter)));
+}
+
+test "modal picker uses top-anchored Option A layout, multi-token filter, right-aligned hints, and mouse actions" {
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(.{
+        .id = 0,
+        .questions = &.{.{
+            .header = "Commands",
+            .options = &.{
+                .{ .label = "Switch model", .detail = "Choose the active model", .hint = "ctrl+m" },
+                .{ .label = "Cycle model", .detail = "Next configured model", .hint = "alt+m" },
+                .{ .label = "Thinking level", .detail = "Set reasoning effort", .hint = "ctrl+t" },
+                .{ .label = "Compact", .detail = "Summarize earlier conversation", .hint = "ctrl+k" },
+            },
+        }},
+    }), .command_palette);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    vxfw.DrawContext.init(.wcwidth);
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 100, .height = 30 },
+        .cell_size = .{},
+    };
+
+    var nord = themes.default;
+    nord.selected = .{ .fg = .{ .rgb = .{ 0xec, 0xef, 0xf4 } }, .bg = .{ .rgb = .{ 0x43, 0x4c, 0x5e } } };
+    nord.match = .{ .fg = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } }, .bold = true };
+
+    const before = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
+    const top_before = before[0].origin.row;
+    const height_before = before[0].surface.size.height;
+    try testing.expect(top_before <= 6);
+
+    for ("sw mod") |ch| {
+        const buf = [_]u8{ch};
+        try testing.expectEqual(Outcome.handled, try press(&set, typed(&buf)));
+    }
+    const after = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
+    try testing.expectEqual(top_before, after[0].origin.row);
+    try testing.expectEqual(height_before, after[0].surface.size.height);
+
+    const flat = try flattenSurface(ctx.arena, after[0].surface);
+    const search_row = try surfaceRowText(ctx.arena, flat, 1);
+    try testing.expect(std.mem.find(u8, search_row, "\u{203a} sw mod") != null);
+    try testing.expect(std.mem.find(u8, search_row, "1 / 4") != null);
+
+    const divider_row = try surfaceRowText(ctx.arena, flat, 2);
+    try testing.expect(std.mem.startsWith(u8, divider_row, "\u{251c}"));
+    try testing.expect(std.mem.endsWith(u8, divider_row, "\u{2524}"));
+
+    const opt_row = try surfaceRowText(ctx.arena, flat, 3);
+    try testing.expect(std.mem.find(u8, opt_row, "Switch model") != null);
+    try testing.expect(std.mem.find(u8, opt_row, "Choose the active model") != null);
+    try testing.expect(std.mem.find(u8, opt_row, "ctrl+m") != null);
+
+    for (2..flat.size.width - 2) |col| {
+        try testing.expectEqual(nord.selected.bg, flat.readCell(@intCast(col), 3).style.bg);
+    }
+
+    const footer_row = try surfaceRowText(ctx.arena, flat, flat.size.height - 2);
+    try testing.expect(std.mem.find(u8, footer_row, "Enter") != null);
+    try testing.expect(std.mem.find(u8, footer_row, "Esc") != null);
+
+    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'u', .mods = .{ .ctrl = true } }));
+    const reset = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
+    const box_top: u16 = @intCast(reset[0].origin.row);
+    const box_left: u16 = @intCast(reset[0].origin.col);
+    try testing.expect(set.hoverModal(box_top + 4, box_left + 4));
+    try testing.expect(!set.hoverModal(0, 0));
+
+    try testing.expect(set.handleModalWheel(false));
+    try testing.expectEqual(@as(u32, 1), set.open.items[0].asked[0].selected);
+    try testing.expect(set.handleModalWheel(true));
+    try testing.expectEqual(@as(u32, 0), set.open.items[0].asked[0].selected);
+
+    const clicked = try set.handleModalClick(box_top + 4, box_left + 4);
+    try testing.expectEqual(@as(u32, 1), picked(clicked));
+
+    try set.show(try owned(fruit), .model_picker);
+    _ = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
+    const outside = try set.handleModalClick(0, 0);
+    try testing.expectEqual(dialogs.Answer.cancel, outside.answered.reply.answer);
+}
+
+fn flattenSurface(arena: Allocator, root: vxfw.Surface) !vxfw.Surface {
+    var out = try vxfw.Surface.init(arena, root.widget, root.size);
+    @memset(out.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
+    blitSurface(&out, root, 0, 0);
+    return out;
+}
+
+fn blitSurface(dst: *vxfw.Surface, src: vxfw.Surface, row_off: i32, col_off: i32) void {
+    if (src.buffer.len > 0) {
+        for (0..src.size.height) |r| {
+            const dr = row_off + @as(i32, @intCast(r));
+            if (dr < 0 or dr >= dst.size.height) continue;
+            for (0..src.size.width) |c| {
+                const dc = col_off + @as(i32, @intCast(c));
+                if (dc < 0 or dc >= dst.size.width) continue;
+                dst.writeCell(@intCast(dc), @intCast(dr), src.readCell(@intCast(c), @intCast(r)));
+            }
+        }
+    }
+    for (src.children) |child| {
+        blitSurface(dst, child.surface, row_off + child.origin.row, col_off + child.origin.col);
+    }
+}
+
+fn surfaceRowText(arena: Allocator, surface: vxfw.Surface, row: u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..surface.size.width) |col| {
+        const cell = surface.readCell(@intCast(col), row);
+        try out.appendSlice(arena, if (cell.char.grapheme.len > 0) cell.char.grapheme else " ");
+    }
+    return out.items;
 }
