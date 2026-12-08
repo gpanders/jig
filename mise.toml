@@ -30,8 +30,8 @@ depends = ["web-deps"]
 run = "zig build test -Dtsan --test-timeout 120s"
 
 [tasks.lint]
-depends = ["web-deps"]
-run = ["ziglint", "bs build lint", "pnpm --dir src/web run check"]
+depends = ["web-deps", "site-deps"]
+run = ["ziglint", "bs build lint", "pnpm --dir src/web run check", "pnpm --dir site run check"]
 
 [tasks.web-deps]
 dir = "src/web"
@@ -49,7 +49,7 @@ run = "pnpm exec vite"
 run = "zig fmt --check build.zig bench.zig src bench lint test"
 
 [tasks.check]
-depends = ["test", "lint", "fmt-check"]
+depends = ["test", "test-site", "lint", "fmt-check"]
 
 [tasks.web]
 run = "bs build run -- web"
@@ -57,3 +57,19 @@ run = "bs build run -- web"
 [tasks.test-web]
 depends = ["web-deps"]
 run = ["bs build test --test-timeout 60s -Dtest-filter=web:", "pnpm --dir src/web run test"]
+
+[tasks.site-deps]
+dir = "site"
+run = "pnpm install --frozen-lockfile"
+sources = ["pnpm-lock.yaml"]
+outputs = ["node_modules/.pnpm/lock.yaml"]
+
+# Builds the review site and serves it as its Worker does.
+[tasks.site]
+depends = ["site-deps", "review-facts"]
+dir = "site"
+run = ["pnpm run build", "pnpm exec wrangler dev"]
+
+[tasks.test-site]
+depends = ["site-deps"]
+run = "pnpm --dir site run test"

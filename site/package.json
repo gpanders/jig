@@ -1,0 +1,26 @@
+{
+  "name": "jig-site",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#lib": "./src/lib",
+    "#lib/*": "./src/lib/*"
+  },
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "wrangler dev",
+    "check": "svelte-kit sync && svelte-check --fail-on-warnings",
+    "test": "node --test 'test/*.test.ts'"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-cloudflare": "9.1.0",
+    "@sveltejs/kit": "3.5.1",
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "svelte": "5.60.2",
+    "svelte-check": "4.7.9",
+    "typescript": "6.0.3",
+    "vite": "8.4.1",
+    "wrangler": "4.171.1"
+  }
+}
