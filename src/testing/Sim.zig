@@ -13,7 +13,9 @@ const testing = std.testing;
 const mar = @import("marionette");
 
 const helpers = @import("../testing.zig");
+const test_options = @import("test_options");
 
+seed: u64,
 world: mar.World,
 simulation: mar.Sim,
 nodes: []Node,
@@ -44,7 +46,7 @@ const Listener = struct {
 /// Starts the world. Its clocks start at a fixed time and advance in steps of 1 ms.
 pub fn init(self: *Sim, options: Options) !void {
     const gpa = std.heap.smp_allocator;
-    self.* = .{ .world = undefined, .simulation = undefined, .nodes = &.{} };
+    self.* = .{ .seed = options.seed, .world = undefined, .simulation = undefined, .nodes = &.{} };
     self.world = try .init(gpa, .{ .seed = options.seed, .tick_ns = std.time.ns_per_ms });
     errdefer self.world.deinit();
     self.simulation = try self.world.simulate(.{ .network = .{ .nodes = options.nodes } });
@@ -64,6 +66,33 @@ pub fn deinit(self: *Sim) void {
     gpa.free(self.nodes);
     self.world.deinit();
     self.* = undefined;
+}
+
+/// The seeds of the worlds that `eachSeed` runs.
+const Seeds = struct {
+    first: u64,
+    count: u64,
+};
+
+/// Runs `body` in a new world for each seed that the build options
+/// `-Dsim-seed` (the first seed, 0 by default) and `-Dsim-seeds` (the number
+/// of seeds, 1 by default) select. Prints the seed of the first run that
+/// fails and returns its error.
+pub fn eachSeed(body: fn (*Sim) anyerror!void) !void {
+    try eachSeedOf(.{ .first = test_options.sim_seed, .count = test_options.sim_seeds }, body);
+}
+
+fn eachSeedOf(seeds: Seeds, body: fn (*Sim) anyerror!void) !void {
+    for (0..seeds.count) |offset| {
+        const seed = seeds.first + offset;
+        var sim: Sim = undefined;
+        try sim.init(.{ .seed = seed });
+        defer sim.deinit();
+        body(&sim) catch |err| {
+            std.debug.print("failed with -Dsim-seed={d}\n", .{seed});
+            return err;
+        };
+    }
 }
 
 /// A peer check that admits every client. A simulated socket has no peer
@@ -288,17 +317,18 @@ fn checkClosedPeer(io_: std.Io, dir: []const u8) !void {
 }
 
 /// Runs `check` in a temporary directory on the real `Io` and in a
-/// directory of a simulated world.
+/// directory of a simulated world for each seed of `eachSeed`.
 pub fn onRealAndSimulated(check: fn (std.Io, []const u8) anyerror!void) !void {
     var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     try check(testing.io, tmp.path());
 
-    var sim: Sim = undefined;
-    try sim.init(.{});
-    defer sim.deinit();
-    try std.Io.Dir.cwd().createDirPath(sim.io(0), "run");
-    try check(sim.io(0), "run");
+    try eachSeed(struct {
+        fn body(sim: *Sim) !void {
+            try std.Io.Dir.cwd().createDirPath(sim.io(0), "run");
+            try check(sim.io(0), "run");
+        }
+    }.body);
 }
 
 test "a Unix socket carries bytes both ways" {
@@ -311,4 +341,18 @@ test "a Unix socket path with no listener refuses connections and stays in use" 
 
 test "a write to a Unix socket whose peer closed fails" {
     try onRealAndSimulated(checkClosedPeer);
+}
+
+test "each seed runs the body once in a world with that seed" {
+    const Seen = struct {
+        var seeds: [4]u64 = undefined;
+        var count: usize = 0;
+
+        fn body(sim: *Sim) !void {
+            seeds[count] = sim.seed;
+            count += 1;
+        }
+    };
+    try eachSeedOf(.{ .first = 5, .count = 3 }, Seen.body);
+    try testing.expectEqualSlices(u64, &.{ 5, 6, 7 }, Seen.seeds[0..Seen.count]);
 }
