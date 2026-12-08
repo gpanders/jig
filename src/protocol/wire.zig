@@ -451,6 +451,16 @@ test "every message is one line and reads back as the same message" {
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
         .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = 194_000 } },
         .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = null } },
+        .{ .display = .{
+            .parts = &.{.{
+                .title = "Chart",
+                .bundle = .{ .entries = &.{
+                    .{ .mime = protocol.ui_content.mime_html, .value = .{ .text = "<h1>Hi</h1>" } },
+                    .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "Chart" } },
+                } },
+            }},
+            .time = 1_794_000_000_999,
+        } },
         .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
         .{ .session = .{ .id = "", .cwd = "/" } },
         .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },

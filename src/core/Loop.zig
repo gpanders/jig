@@ -588,6 +588,11 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, event.body);
                 event.body = filtered;
             },
+            .display => |*disp| {
+                const filtered = tools.content.negotiateBody(gpa, disp.parts, accept) catch return out;
+                tools.content.deinitBody(gpa, disp.parts);
+                disp.parts = filtered;
+            },
             .actions => |list| {
                 const filtered = actions.filterForUi(
                     gpa,
@@ -625,6 +630,7 @@ const Clients = struct {
             .tool_call => |*v| &v.body,
             .tool_result => |*v| &v.body,
             .event => |*v| &v.body,
+            .display => |*v| &v.parts,
             .job_start => |*v| &v.result,
             .job_end => |*v| &v.result,
             else => return copy,
@@ -660,6 +666,7 @@ const Clients = struct {
             .tool_progress,
             .tool_result,
             .event,
+            .display,
             .compaction,
             .queued_prompt,
             .prompt_start,
@@ -3241,7 +3248,15 @@ fn replayFromFile(
             sink.loop.send(message);
         }
     };
-    return try replay_records.fromFile(self.core.gpa, self.core.io, file, before, limit, Sink{ .loop = self });
+    return try replay_records.fromFile(
+        self.core.gpa,
+        self.core.io,
+        file,
+        before,
+        limit,
+        .{ .dir = self.core.session_dir, .session_id = self.core.id },
+        Sink{ .loop = self },
+    );
 }
 
 fn replayText(
@@ -3259,7 +3274,14 @@ fn replayText(
             sink.loop.send(message);
         }
     };
-    return try replay_records.fromText(self.core.gpa, text, before, limit, Sink{ .loop = self });
+    return try replay_records.fromText(
+        self.core.gpa,
+        text,
+        before,
+        limit,
+        .{ .dir = self.core.session_dir, .session_id = self.core.id },
+        Sink{ .loop = self },
+    );
 }
 
 /// Answers after the ui_attach hooks ran. The messages for the UI that

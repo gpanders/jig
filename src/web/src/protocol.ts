@@ -35,6 +35,8 @@ export type NoticeKind = "err" | "warning" | "info";
 
 export interface Compaction { tokens_before: number; tokens_after: number; elapsed_ms: number | null }
 
+export interface Display { parts: Array<Part>; time: number }
+
 export interface Selection { agent: string; model: string; level: Level | null }
 
 export type Level = "off" | "low" | "medium" | "high" | "max";
@@ -135,6 +137,7 @@ export interface Notifications {
   notice: Notice;
   compaction: Compaction;
   event: { source: string; text: string; body: Array<Part> };
+  display: Display;
   session: { id: string; cwd: string };
   selection: Selection;
   models: Array<SessionChoice>;

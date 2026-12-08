@@ -194,6 +194,8 @@ pub const mime_segments = "application/vnd.jig.segments+json";
 pub const mime_code = "application/vnd.jig.code+json";
 pub const mime_diff = "text/x-diff";
 pub const mime_markdown = "text/markdown";
+pub const mime_html = "text/html";
+pub const mime_svg = "image/svg+xml";
 
 /// Code for `application/vnd.jig.code+json`.
 pub const Code = struct {
@@ -535,6 +537,7 @@ fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?*const 
         const prefix = if (wildcard) pattern[0 .. pattern.len - 1] else "";
         for (entries) |*entry| {
             if (std.mem.eql(u8, entry.mime, mime_plain)) continue;
+            if (wildcard and std.mem.eql(u8, entry.mime, mime_html)) continue;
             const matched = if (wildcard)
                 std.mem.startsWith(u8, entry.mime, prefix)
             else
@@ -548,6 +551,7 @@ fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?*const 
 /// The plain text form of `entry`.
 pub fn toPlain(arena: std.mem.Allocator, entry: Bundle.Entry) std.mem.Allocator.Error![]const u8 {
     if (std.mem.startsWith(u8, entry.mime, "image/")) return imagePlaceholder(arena, entry.mime);
+    if (std.mem.eql(u8, entry.mime, mime_html)) return "[html]";
     return switch (entry.value) {
         .text => |value| value,
         .segments => |block| block.text,
@@ -576,7 +580,11 @@ pub fn negotiateBody(
         if (!part.audience.ui()) continue;
         const chosen = bestEntry(part.bundle.entries, accept);
         const plain_entry: ?Bundle.Entry = if (chosen) |entry| plain: {
-            if (!std.mem.startsWith(u8, entry.mime, "image/")) break :plain null;
+            if (!std.mem.startsWith(u8, entry.mime, "image/") and
+                !std.mem.eql(u8, entry.mime, mime_html))
+            {
+                break :plain null;
+            }
             const caption = part.bundle.get(mime_plain) orelse break :plain null;
             break :plain .{ .mime = mime_plain, .value = caption };
         } else plain: {
@@ -1054,6 +1062,27 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
     defer deinitBody(testing.allocator, diff_only);
     try testing.expectEqualStrings("# md", diff_only[0].bundle.plain().?);
     try testing.expectEqualStrings("-a\n+b", diff_only[1].bundle.diff().?);
+
+    const html_parts = [_]Part{
+        .{ .title = "Chart", .bundle = .{ .entries = &.{
+            .{ .mime = mime_html, .value = .{ .text = "<h1>Hi</h1>" } },
+            .{ .mime = mime_plain, .value = .{ .text = "Chart summary" } },
+        } } },
+        .{ .bundle = .{ .entries = &.{
+            .{ .mime = mime_html, .value = .{ .text = "<svg/>" } },
+        } } },
+    };
+    const html_plain = try negotiateBody(testing.allocator, &html_parts, &.{});
+    defer deinitBody(testing.allocator, html_plain);
+    try testing.expectEqualStrings("Chart summary", html_plain[0].bundle.plain().?);
+    try testing.expectEqualStrings("[html]", html_plain[1].bundle.plain().?);
+
+    const html_rich = try negotiateBody(testing.allocator, &html_parts, &.{mime_html});
+    defer deinitBody(testing.allocator, html_rich);
+    try testing.expectEqualStrings("<h1>Hi</h1>", html_rich[0].bundle.get(mime_html).?.text);
+    try testing.expectEqualStrings("Chart summary", html_rich[0].bundle.plain().?);
+    try testing.expectEqual(1, html_rich[1].bundle.entries.len);
+    try testing.expectEqualStrings("<svg/>", html_rich[1].bundle.get(mime_html).?.text);
 }
 
 test "languageHint extracts lower-case extensions and extensionless basenames" {
@@ -1236,4 +1265,34 @@ test "splitForModel stores a body part once when the model text holds it" {
     const empty_code = [_]Part{try codePart(arena, .{ .language = "zig", .start = 1, .text = "" })};
     const empty_proj = try projectForModel(arena, &empty_code);
     try testing.expectEqualStrings("", empty_proj.text);
+}
+
+test "negotiateBody skips text/html for wildcard text/* so TUI prefers image/png or caption" {
+    const gpa = testing.allocator;
+    const html_and_png: Body = &.{.{
+        .title = "Chart",
+        .bundle = .{ .entries = &.{
+            .{ .mime = mime_html, .value = .{ .text = "<h1>Chart</h1>" } },
+            .{ .mime = "image/png", .value = .{ .text = "iVBORw==" } },
+            .{ .mime = mime_plain, .value = .{ .text = "Chart caption" } },
+        } },
+    }};
+
+    const tui_with_png = try negotiateBody(gpa, html_and_png, &.{ "text/*", "image/png" });
+    defer deinitBody(gpa, tui_with_png);
+    try testing.expectEqual(@as(usize, 1), tui_with_png.len);
+    try testing.expectEqual(@as(usize, 2), tui_with_png[0].bundle.entries.len);
+    try testing.expectEqualStrings("image/png", tui_with_png[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings(mime_plain, tui_with_png[0].bundle.entries[1].mime);
+
+    const tui_text_only = try negotiateBody(gpa, html_and_png, &.{"text/*"});
+    defer deinitBody(gpa, tui_text_only);
+    try testing.expectEqual(@as(usize, 1), tui_text_only.len);
+    try testing.expectEqual(@as(usize, 1), tui_text_only[0].bundle.entries.len);
+    try testing.expectEqualStrings(mime_plain, tui_text_only[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings("Chart caption", tui_text_only[0].bundle.entries[0].value.text);
+
+    const web_explicit = try negotiateBody(gpa, html_and_png, &.{ mime_html, "text/*", "image/*" });
+    defer deinitBody(gpa, web_explicit);
+    try testing.expectEqualStrings(mime_html, web_explicit[0].bundle.entries[0].mime);
 }

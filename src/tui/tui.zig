@@ -1480,6 +1480,7 @@ pub const Tui = struct {
                     .tool_output,
                     .tool_result,
                     .event,
+                    .display,
                     .compaction,
                     => {
                         self.screen.last = null;

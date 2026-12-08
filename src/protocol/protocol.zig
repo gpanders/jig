@@ -61,6 +61,13 @@ pub const Notice = struct {
     pub const Kind = enum { err, warning, info };
 };
 
+/// User-facing visual or rich content displayed inline in the transcript.
+pub const Display = struct {
+    parts: Body = &.{},
+    /// Unix milliseconds.
+    time: i64,
+};
+
 /// Conversation history was compacted.
 pub const Compaction = struct {
     tokens_before: u64,
@@ -630,6 +637,9 @@ pub const Message = union(enum) {
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     /// `body` holds optional MIME-bundled parts for rich rendering in UIs.
     event: struct { source: []const u8, text: []const u8, body: Body = &.{} },
+    /// User-facing visual or rich content displayed inline in the transcript.
+    /// Never enters model history.
+    display: Display,
     /// The root agent's working directory changed. Each agent's own
     /// directory is in its `agent_update`.
     session: struct { id: []const u8, cwd: []const u8 },

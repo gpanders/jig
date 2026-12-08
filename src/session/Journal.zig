@@ -27,11 +27,14 @@ const Io = std.Io;
 
 const Journal = @This();
 
+const write_guard_enabled = builtin.mode == .debug or builtin.mode == .safe;
+
 io: Io,
 buffer: [4096]u8 = undefined,
 next_id: u32,
 leaf: ?u32,
 storage: Storage = .closed,
+write_active: if (write_guard_enabled) std.atomic.Value(bool) else void = if (write_guard_enabled) .init(false) else {},
 /// Guards `storage` transitions and in-memory buffer access, which `snapshot` reads from another task.
 lock: Io.Mutex = .init,
 
@@ -480,12 +483,36 @@ pub const NestedCall = struct {
     elapsed_ms: ?u64 = null,
 };
 
+/// User-facing visual content displayed inline in the transcript.
+/// Stored for UI replay only and omitted from model history.
+pub const Display = struct {
+    type: []const u8 = "display",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    parts: []const Part = &.{},
+
+    pub const Part = struct {
+        title: ?[]const u8 = null,
+        caption: ?[]const u8 = null,
+        bundle: content.Bundle = .{},
+        artifacts: []const Artifact = &.{},
+    };
+
+    pub const Artifact = struct {
+        mime: []const u8,
+        file: []const u8,
+        bytes: u64 = 0,
+    };
+};
+
 pub const Record = union(enum) {
     user: User,
     event: Event,
     assistant: Assistant,
     tool_result: ToolResult,
     nested_call: NestedCall,
+    display: Display,
     selection: Selection,
     usage: Usage,
     compaction: Compaction,
@@ -849,7 +876,7 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
             } } };
         },
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
-        .compaction, .selection, .cwd, .title, .usage, .nested_call, .restart => null,
+        .compaction, .selection, .cwd, .title, .usage, .nested_call, .display, .restart => null,
     };
 }
 
@@ -1000,6 +1027,21 @@ fn readLines(
                 if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
                 break :blk .{ .parent = record.parent, .record = .{ .nested_call = record } };
             },
+            .display => if (!include_views) blk: {
+                const raw = try parseLine(HistoryNestedCall, arena, line);
+                if (raw.id != nodes.items.len) return error.Invalid;
+                if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
+                break :blk .{ .parent = raw.parent, .record = .{ .display = .{
+                    .id = raw.id,
+                    .parent = raw.parent,
+                    .time = 0,
+                } } };
+            } else blk: {
+                const record = try parseLine(Display, arena, line);
+                if (record.id != nodes.items.len) return error.Invalid;
+                if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
+                break :blk .{ .parent = record.parent, .record = .{ .display = record } };
+            },
             inline else => |known| node: {
                 const record = try parseLine(@FieldType(Record, @tagName(known)), arena, line);
                 if (record.id != nodes.items.len) {
@@ -1076,7 +1118,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .nested_call, .usage, .selection, .cwd, .title, .restart => {},
+        .tool_result, .nested_call, .display, .usage, .selection, .cwd, .title, .restart => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -1367,7 +1409,7 @@ fn parseLinearReader(
                 } });
                 resume_run = false;
             },
-            .nested_call => {
+            .nested_call, .display => {
                 const raw = parseLine(HistoryNestedCall, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
@@ -1974,10 +2016,45 @@ pub fn compressSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !voi
     if (path_stat.inode != stat.inode) return;
 
     // Compress child directories while holding the root session lock.
-    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}), extension, true);
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}), ".txt", false);
+    try compressArtifactsDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/artifacts", .{id}));
     try compressLockedFile(gpa, io, dir, name, file, stat, true);
+}
+
+fn isAlreadyCompressedArtifact(name: []const u8) bool {
+    const ext = Io.Dir.path.extension(name);
+    return std.ascii.eqlIgnoreCase(ext, ".gz") or
+        std.ascii.eqlIgnoreCase(ext, ".png") or
+        std.ascii.eqlIgnoreCase(ext, ".jpg") or
+        std.ascii.eqlIgnoreCase(ext, ".jpeg") or
+        std.ascii.eqlIgnoreCase(ext, ".gif") or
+        std.ascii.eqlIgnoreCase(ext, ".webp");
+}
+
+fn compressArtifactsDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
+    var sub = dir.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer sub.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var entries = sub.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file or isAlreadyCompressedArtifact(entry.name)) continue;
+        try names.append(gpa, try gpa.dupe(u8, entry.name));
+    }
+    for (names.items) |name| {
+        _ = compressFile(gpa, io, sub, name, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+    }
 }
 
 fn collectMatchingNames(
@@ -2077,9 +2154,10 @@ fn compressLockedFile(
 }
 
 fn inflateCompanionDirs(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
-    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
     try inflateDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}));
     try inflateDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}));
+    try inflateDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/artifacts", .{id}));
 }
 
 fn inflateDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !void {
@@ -2293,6 +2371,206 @@ pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content
     });
 }
 
+/// Appends a user-facing `display` record. `time` is in Unix milliseconds.
+pub fn display(self: *Journal, parts: []const Display.Part, time: i64) Error!u32 {
+    return self.appendRecord(Display{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = time,
+        .parts = parts,
+    });
+}
+
+/// Returns the filename extension (including leading dot) for an artifact MIME type.
+pub fn artifactExt(mime: []const u8) []const u8 {
+    if (std.mem.eql(u8, mime, "image/png")) return ".png";
+    if (std.mem.eql(u8, mime, "image/jpeg")) return ".jpg";
+    if (std.mem.eql(u8, mime, "image/gif")) return ".gif";
+    if (std.mem.eql(u8, mime, "image/webp")) return ".webp";
+    if (std.mem.eql(u8, mime, content.mime_svg)) return ".svg";
+    if (std.mem.eql(u8, mime, content.mime_html)) return ".html";
+    if (std.mem.eql(u8, mime, content.mime_markdown)) return ".md";
+    if (std.mem.eql(u8, mime, content.mime_plain)) return ".txt";
+    if (std.mem.eql(u8, mime, "application/json")) return ".json";
+    return ".bin";
+}
+
+/// Returns whether an artifact MIME type carries binary bytes that are
+/// base64-encoded on the wire.
+pub fn isBinaryArtifactMime(mime: []const u8) bool {
+    return std.mem.eql(u8, mime, "image/png") or
+        std.mem.eql(u8, mime, "image/jpeg") or
+        std.mem.eql(u8, mime, "image/gif") or
+        std.mem.eql(u8, mime, "image/webp");
+}
+
+/// Validates that `name` is a single safe filename inside `<session>/artifacts/`.
+pub fn isSafeArtifactName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    return true;
+}
+
+/// Writes an artifact payload atomically to `<session_id>/artifacts/<file_name>`.
+pub fn writeArtifact(
+    io: Io,
+    dir: Io.Dir,
+    session_id: []const u8,
+    file_name: []const u8,
+    data: []const u8,
+) !void {
+    if (!isSafeArtifactName(session_id) or !isSafeArtifactName(file_name)) return error.Invalid;
+    var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sub_path = try std.mem.print(&sub_buf, "{s}/artifacts", .{session_id});
+    try dir.createDirPath(io, sub_path);
+    var sub = try dir.openDir(io, sub_path, .{});
+    defer sub.close(io);
+    var atomic = try sub.createFileAtomic(io, file_name, .{ .permissions = private_file, .replace = true });
+    defer atomic.deinit(io);
+    var write_buf: [16384]u8 = undefined;
+    var writer = atomic.file.writer(io, &write_buf);
+    try writer.interface.writeAll(data);
+    try writer.interface.flush();
+    try atomic.file.sync(io);
+    try atomic.replace(io);
+    try syncDir(io, sub, ".");
+    try syncParents(io, dir, sub_path);
+}
+
+/// Reads an artifact payload from `<session_id>/artifacts/<file_name>`, falling
+/// back to inflating `<file_name>.gz` when compressed.
+pub fn readArtifact(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    session_id: []const u8,
+    file_name: []const u8,
+    max_bytes: usize,
+) ![]u8 {
+    if (!isSafeArtifactName(session_id) or !isSafeArtifactName(file_name)) return error.Invalid;
+    var sub_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sub_path = try std.mem.print(&sub_buf, "{s}/artifacts", .{session_id});
+    var sub = try dir.openDir(io, sub_path, .{});
+    defer sub.close(io);
+    return sub.readFileAlloc(io, file_name, gpa, .limited(max_bytes)) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            var gz_buf: [140]u8 = undefined;
+            const gz_name = try std.mem.print(&gz_buf, "{s}.gz", .{file_name});
+            const gz = try sub.openFile(io, gz_name, .{});
+            defer gz.close(io);
+            var read_buf: [65536]u8 = undefined;
+            var in = gz.reader(io, &read_buf);
+            const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+            defer gpa.free(window);
+            var decompress: std.compress.flate.Decompress = .init(&in.interface, .gzip, window);
+            var out: Io.Writer.Allocating = .init(gpa);
+            errdefer out.deinit();
+            var chunk: [16384]u8 = undefined;
+            while (true) {
+                const n = try decompress.reader.readSliceShort(&chunk);
+                if (n == 0) break;
+                if (out.writer.end + n > max_bytes) return error.StreamTooLong;
+                try out.writer.writeAll(chunk[0..n]);
+            }
+            break :blk try out.toOwnedSlice();
+        },
+        else => return err,
+    };
+}
+
+/// Deep-copies `parts` so they can cross task ownership boundaries.
+pub fn dupeDisplayParts(gpa: Allocator, parts: []const Display.Part) Allocator.Error![]const Display.Part {
+    return deep.dupe(gpa, parts);
+}
+
+/// Frees `Display.Part` slices created by `dupeDisplayParts`.
+pub fn freeDisplayParts(gpa: Allocator, parts: []const Display.Part) void {
+    deep.deinit(gpa, parts);
+}
+
+/// Hydrates journal `Display.Part` entries into an owned wire `content.Body`,
+/// loading all referenced artifact files from disk.
+pub fn hydrateDisplayParts(
+    gpa: Allocator,
+    io: ?Io,
+    dir: ?Io.Dir,
+    session_id: []const u8,
+    parts: []const Display.Part,
+) Allocator.Error!content.Body {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var built_parts: std.ArrayList(content.Part) = .empty;
+    for (parts) |part| {
+        var entries: std.ArrayList(content.Bundle.Entry) = .empty;
+        for (part.bundle.entries) |entry| {
+            try entries.append(arena, entry);
+        }
+        for (part.artifacts) |art| {
+            if (dir != null and io != null) {
+                const maybe_raw = try readArtifactOrNull(
+                    arena,
+                    io.?,
+                    dir.?,
+                    session_id,
+                    art.file,
+                    content.max_image_bytes,
+                );
+                if (maybe_raw) |raw| {
+                    if (!isBinaryArtifactMime(art.mime) and
+                        (!std.unicode.utf8ValidateSlice(raw) or std.mem.findScalar(u8, raw, 0) != null))
+                    {
+                        continue;
+                    }
+                    const value_text = if (isBinaryArtifactMime(art.mime)) blk: {
+                        const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
+                        const enc = try arena.alloc(u8, enc_len);
+                        _ = std.base64.standard.Encoder.encode(enc, raw);
+                        break :blk enc;
+                    } else raw;
+                    if (!hasMime(entries.items, art.mime)) {
+                        try entries.append(arena, .{ .mime = art.mime, .value = .{ .text = value_text } });
+                    }
+                }
+            }
+        }
+        if (part.caption) |caption| {
+            if (caption.len > 0 and !hasMime(entries.items, content.mime_plain)) {
+                try entries.append(arena, .{ .mime = content.mime_plain, .value = .{ .text = caption } });
+            }
+        }
+        if (entries.items.len == 0) continue;
+        try built_parts.append(arena, .{
+            .title = part.title,
+            .bundle = .{ .entries = entries.items },
+        });
+    }
+    return content.dupeBody(gpa, built_parts.items);
+}
+
+fn readArtifactOrNull(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    session_id: []const u8,
+    file_name: []const u8,
+    max_bytes: usize,
+) Allocator.Error!?[]u8 {
+    return readArtifact(gpa, io, dir, session_id, file_name, max_bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+fn hasMime(entries: []const content.Bundle.Entry, mime: []const u8) bool {
+    for (entries) |entry| if (std.mem.eql(u8, entry.mime, mime)) return true;
+    return false;
+}
+
 /// `time` is in Unix milliseconds.
 pub fn user(self: *Journal, prompt: provider.Prompt, time: i64) Error!u32 {
     return self.appendRecord(User{
@@ -2462,6 +2740,12 @@ pub fn restart(self: *Journal, resume_run: bool) Error!void {
 }
 
 fn appendRecord(self: *Journal, value: anytype) Error!u32 {
+    if (write_guard_enabled) {
+        std.debug.assert(!self.write_active.swap(true, .acq_rel));
+    }
+    defer if (write_guard_enabled) {
+        self.write_active.store(false, .release);
+    };
     if (self.storage == .pending) try self.materialize();
     var record = value;
     record.id = self.next_id;
@@ -3631,6 +3915,59 @@ test "deferred journal recovers from a failed header write" {
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     try expectHistory(&.{.{ .user = .{ .text = "retry" } }}, loaded.history.items(.message));
+}
+
+test "display records stay out of model history, preserve tool pairing, and compress artifacts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "visualize this" }, 1);
+    const call: provider.ToolCall = .{ .id = "c1", .name = "display", .args_json = "{}" };
+    _ = try journal.assistant("fake/m", .{ .text = "", .tool_calls = &.{call} }, &.{null}, 2);
+    try writeArtifact(io, tmp.dir, test_id, "a1.html", "<h1>Diagram</h1>");
+    try writeArtifact(io, tmp.dir, test_id, "a1.png", "\x89PNG\r\n\x1a\nfake");
+    const disp_parts = [_]Display.Part{.{
+        .title = "Architecture",
+        .caption = "Architecture diagram",
+        .artifacts = &.{
+            .{ .mime = content.mime_html, .file = "a1.html", .bytes = 16 },
+            .{ .mime = "image/png", .file = "a1.png", .bytes = 12 },
+        },
+    }};
+    _ = try journal.display(&disp_parts, 3);
+    const result_parts = [_]content.Part{.{ .bundle = .{ .entries = &.{
+        .{ .mime = content.mime_plain, .value = .{ .text = "Displayed: Architecture" } },
+    } } }};
+    _ = try journal.toolResult("c1", false, .{}, &result_parts, 4);
+    journal.close();
+
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a1.html", .{}));
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.html.gz", .{});
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.png", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a1.png.gz", .{}));
+
+    const html_while_compressed = try readArtifact(testing.allocator, io, tmp.dir, test_id, "a1.html", 1024);
+    defer testing.allocator.free(html_while_compressed);
+    try testing.expectEqualStrings("<h1>Diagram</h1>", html_while_compressed);
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+    try testing.expectEqual(@as(usize, 3), loaded.history.len);
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.html", .{});
+
+    const hydrated = try hydrateDisplayParts(testing.allocator, io, tmp.dir, test_id, &disp_parts);
+    defer content.deinitBody(testing.allocator, hydrated);
+    try testing.expectEqual(@as(usize, 1), hydrated.len);
+    try testing.expectEqualStrings("Architecture", hydrated[0].title.?);
+    try testing.expectEqualStrings("<h1>Diagram</h1>", hydrated[0].bundle.get(content.mime_html).?.text);
+    try testing.expect(hydrated[0].bundle.get("image/png") != null);
+    try testing.expectEqualStrings("Architecture diagram", hydrated[0].bundle.plain().?);
 }
 
 test "title records keep the latest title, clear on empty, and defer until first message" {

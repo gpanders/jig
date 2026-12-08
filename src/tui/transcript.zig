@@ -346,6 +346,7 @@ pub const Transcript = struct {
                 } });
             },
             .notice => |notice| self.addAside(.{ .notice = notice }),
+            .display => |disp| ui_content.deinitBody(self.gpa, disp.parts),
             .compaction => |done| self.addAside(.{ .compaction = done }),
             .response,
             .session,

@@ -11,6 +11,18 @@ const content = @import("../protocol/content.zig");
 const Allocator = std.mem.Allocator;
 const RecordTag = std.meta.Tag(Journal.Record);
 
+/// Soft byte budget per replay page so bursts of large artifacts stay below the
+/// outbox limit. Always includes at least the final turn so pagination advances.
+pub const default_page_bytes: usize = 4 << 20;
+
+/// Optional context for artifact hydration and replay page sizing.
+pub const Options = struct {
+    io: ?std.Io = null,
+    dir: ?std.Io.Dir = null,
+    session_id: []const u8 = "",
+    page_bytes: usize = default_page_bytes,
+};
+
 /// Replays a page of records directly from an open journal file without reading
 /// the entire file into memory. Indexes record offsets with a fixed buffer, then
 /// reads and parses only the display records inside the requested window.
@@ -20,6 +32,7 @@ pub fn fromFile(
     file: std.Io.File,
     before: ?u64,
     limit: ?u32,
+    options: Options,
     sink: anytype,
 ) !?u64 {
     if (limit) |n| if (n == 0) return null;
@@ -29,12 +42,23 @@ pub fn fromFile(
     const index = try Journal.readFileIndex(gpa, index_arena, io, file);
 
     const end: usize = if (before) |b| @intCast(@min(b, index.branch.len)) else index.branch.len;
-    const start: usize = computeStart(Journal.FileLineRef, index.branch, end, limit);
+    var start: usize = computeStart(Journal.FileLineRef, index.branch, end, limit);
     std.debug.assert(start <= end);
     std.debug.assert(end <= index.branch.len);
 
     var line_arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer line_arena_state.deinit();
+    if (options.page_bytes > 0 and start < end) {
+        start = try clampStartForBytes(
+            Journal.FileLineRef,
+            index.branch,
+            start,
+            end,
+            options.page_bytes,
+            FileTurnReader{ .gpa = gpa, .io = io, .file = file, .arena = &line_arena_state },
+        );
+    }
+
     var hidden: std.ArrayList([]const u8) = .empty;
     const window = index.branch[start..end];
     if (window.len > 0) {
@@ -56,7 +80,7 @@ pub fn fromFile(
                 const rel: usize = @intCast(entry.offset - first_offset);
                 const line = buf[rel .. rel + entry.len];
                 const record = try Journal.parseRecord(line_arena_state.allocator(), entry.tag, line);
-                try emitRecord(gpa, index_arena, &record, &hidden, sink);
+                try emitRecord(gpa, index_arena, io, options, &record, &hidden, sink);
             }
         } else {
             var line_buf: std.ArrayList(u8) = .empty;
@@ -68,7 +92,7 @@ pub fn fromFile(
                 const got = try file.readPositionalAll(io, line_buf.items, entry.offset);
                 if (got < entry.len) return error.Invalid;
                 const record = try Journal.parseRecord(line_arena_state.allocator(), entry.tag, line_buf.items);
-                try emitRecord(gpa, index_arena, &record, &hidden, sink);
+                try emitRecord(gpa, index_arena, io, options, &record, &hidden, sink);
             }
         }
     }
@@ -84,6 +108,7 @@ pub fn fromText(
     text: []const u8,
     before: ?u64,
     limit: ?u32,
+    options: Options,
     sink: anytype,
 ) !?u64 {
     if (limit) |n| if (n == 0) return null;
@@ -93,18 +118,29 @@ pub fn fromText(
     const index = try Journal.readIndex(index_arena, text);
 
     const end: usize = if (before) |b| @intCast(@min(b, index.branch.len)) else index.branch.len;
-    const start: usize = computeStart(Journal.LineRef, index.branch, end, limit);
+    var start: usize = computeStart(Journal.LineRef, index.branch, end, limit);
     std.debug.assert(start <= end);
     std.debug.assert(end <= index.branch.len);
 
     var line_arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer line_arena_state.deinit();
+    if (options.page_bytes > 0 and start < end) {
+        start = try clampStartForBytes(
+            Journal.LineRef,
+            index.branch,
+            start,
+            end,
+            options.page_bytes,
+            TextTurnReader{ .arena = &line_arena_state },
+        );
+    }
+
     var hidden: std.ArrayList([]const u8) = .empty;
     for (index.branch[start..end]) |entry| {
         if (!isDisplayRecord(entry.tag)) continue;
         defer _ = line_arena_state.reset(.retain_capacity);
         const record = try Journal.parseRecord(line_arena_state.allocator(), entry.tag, entry.line);
-        try emitRecord(gpa, index_arena, &record, &hidden, sink);
+        try emitRecord(gpa, index_arena, options.io, options, &record, &hidden, sink);
     }
 
     return if (start > 0) @as(u64, @intCast(start)) else null;
@@ -131,7 +167,7 @@ pub fn messages(
 
     var hidden: std.ArrayList([]const u8) = .empty;
     for (file.path[start..end]) |*record| {
-        try emitRecord(gpa, arena, record, &hidden, sink);
+        try emitRecord(gpa, arena, null, .{}, record, &hidden, sink);
     }
 
     return if (start > 0) @as(u64, @intCast(start)) else null;
@@ -140,6 +176,8 @@ pub fn messages(
 fn emitRecord(
     gpa: Allocator,
     arena: Allocator,
+    io: ?std.Io,
+    options: Options,
     record: *const Journal.Record,
     hidden: *std.ArrayList([]const u8),
     sink: anytype,
@@ -219,6 +257,14 @@ fn emitRecord(
             .text = event.text,
             .body = event.body,
         }) }),
+        .display => |*disp| {
+            const hydrated = try Journal.hydrateDisplayParts(gpa, io, options.dir, options.session_id, disp.parts);
+            if (hydrated.len == 0) {
+                content.deinitBody(gpa, hydrated);
+                return;
+            }
+            sink.send(.{ .display = .{ .parts = hydrated, .time = disp.time } });
+        },
         .compaction => |*done| sink.send(.{ .compaction = .{
             .tokens_before = done.tokens_before,
             .tokens_after = done.tokens_after,
@@ -230,7 +276,7 @@ fn emitRecord(
 
 fn isDisplayRecord(tag: RecordTag) bool {
     return switch (tag) {
-        .user, .assistant, .tool_result, .nested_call, .event, .compaction => true,
+        .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction => true,
         .selection, .usage, .cwd, .title, .restart => false,
     };
 }
@@ -238,8 +284,91 @@ fn isDisplayRecord(tag: RecordTag) bool {
 fn isTurnBoundary(tag: RecordTag) bool {
     return switch (tag) {
         .user, .assistant, .event, .compaction => true,
-        .tool_result, .nested_call, .selection, .usage, .cwd, .title, .restart => false,
+        .tool_result, .nested_call, .display, .selection, .usage, .cwd, .title, .restart => false,
     };
+}
+
+fn displayArtifactWireBytes(disp: Journal.Display) usize {
+    var total: usize = 0;
+    for (disp.parts) |part| {
+        for (part.artifacts) |art| {
+            const raw: usize = @intCast(@min(art.bytes, content.max_image_bytes));
+            const wire_size = if (Journal.isBinaryArtifactMime(art.mime)) (raw * 4) / 3 + 4 else raw;
+            total +|= wire_size;
+        }
+    }
+    return total;
+}
+
+const FileTurnReader = struct {
+    gpa: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    arena: *std.heap.ArenaAllocator,
+
+    fn entryBytes(self: FileTurnReader, line_buf: *std.ArrayList(u8), entry: Journal.FileLineRef) !usize {
+        var bytes: usize = entry.len;
+        if (entry.tag == .display) {
+            defer _ = self.arena.reset(.retain_capacity);
+            try line_buf.resize(self.gpa, entry.len);
+            const got = try self.file.readPositionalAll(self.io, line_buf.items, entry.offset);
+            if (got < entry.len) return error.Invalid;
+            const rec = try Journal.parseRecord(self.arena.allocator(), .display, line_buf.items);
+            bytes +|= displayArtifactWireBytes(rec.display);
+        }
+        return bytes;
+    }
+};
+
+const TextTurnReader = struct {
+    arena: *std.heap.ArenaAllocator,
+
+    fn entryBytes(self: TextTurnReader, _: *std.ArrayList(u8), entry: Journal.LineRef) !usize {
+        var bytes: usize = entry.line.len;
+        if (entry.tag == .display) {
+            defer _ = self.arena.reset(.retain_capacity);
+            const rec = try Journal.parseRecord(self.arena.allocator(), .display, entry.line);
+            bytes +|= displayArtifactWireBytes(rec.display);
+        }
+        return bytes;
+    }
+};
+
+fn clampStartForBytes(
+    comptime T: type,
+    branch: []const T,
+    start: usize,
+    end: usize,
+    budget: usize,
+    reader: anytype,
+) !usize {
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer if (@hasField(@TypeOf(reader), "gpa")) line_buf.deinit(reader.gpa);
+    var total: usize = 0;
+    var kept_start = end;
+    var cursor = end;
+    while (cursor > start) {
+        var turn_start = cursor - 1;
+        while (turn_start > start and !isTurnBoundary(branch[turn_start].tag)) {
+            turn_start -= 1;
+        }
+        var turn_bytes: usize = 0;
+        for (branch[turn_start..cursor]) |entry| {
+            if (!isDisplayRecord(entry.tag)) continue;
+            turn_bytes +|= try reader.entryBytes(&line_buf, entry);
+        }
+        if (turn_bytes > 0 and kept_start < end and total +| turn_bytes > budget) break;
+        total +|= turn_bytes;
+        kept_start = turn_start;
+        cursor = turn_start;
+    }
+    if (kept_start > 0) {
+        const has_earlier = for (branch[0..kept_start]) |entry| {
+            if (isDisplayRecord(entry.tag)) break true;
+        } else false;
+        if (!has_earlier) return 0;
+    }
+    return kept_start;
 }
 
 fn tagOf(comptime T: type, item: T) RecordTag {
@@ -409,7 +538,7 @@ test "fromText paginates large sessions without parsing records outside the page
     var counting = CountingAllocator.init(testing.allocator);
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
-    const cursor1 = try fromText(counting.allocator(), text.items, null, 2, &page1);
+    const cursor1 = try fromText(counting.allocator(), text.items, null, 2, .{}, &page1);
     try testing.expectEqual(@as(?u64, 238), cursor1);
     try testing.expectEqual(@as(usize, 4), page1.items.items.len);
     try testing.expectEqual(.reply_start, std.meta.activeTag(page1.items.items[0]));
@@ -451,7 +580,7 @@ test "fromText follows active branch with reordered keys and hides omitted calls
 
     var out: Collector = .{ .gpa = testing.allocator };
     defer out.deinit();
-    const cursor = try fromText(testing.allocator, text, null, 10, &out);
+    const cursor = try fromText(testing.allocator, text, null, 10, .{}, &out);
     try testing.expectEqual(@as(?u64, null), cursor);
     try testing.expectEqual(@as(usize, 6), out.items.items.len);
     try testing.expectEqualStrings("root", out.items.items[0].user_message.text);
@@ -532,7 +661,7 @@ test "fromFile paginates a large journal file without reading the whole file int
     var counting = CountingAllocator.init(testing.allocator);
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
-    const cursor1 = try fromFile(counting.allocator(), testing.io, file, null, 2, &page1);
+    const cursor1 = try fromFile(counting.allocator(), testing.io, file, null, 2, .{}, &page1);
     try testing.expectEqual(@as(?u64, 238), cursor1);
     try testing.expectEqual(@as(usize, 4), page1.items.items.len);
     try testing.expectEqualStrings("a79", page1.items.items[1].text_delta);
@@ -541,7 +670,82 @@ test "fromFile paginates a large journal file without reading the whole file int
 
     var page2: Collector = .{ .gpa = testing.allocator };
     defer page2.deinit();
-    const cursor2 = try fromFile(testing.allocator, testing.io, file, cursor1, 3, &page2);
+    const cursor2 = try fromFile(testing.allocator, testing.io, file, cursor1, 3, .{}, &page2);
     try testing.expectEqual(@as(?u64, 235), cursor2);
     try testing.expectEqualStrings("a78", page2.items.items[1].text_delta);
+}
+
+test "fromFile hydrates display artifacts and splits pages by byte budget" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const sid = "20260102T030405-0123abcd";
+
+    const html1 = try testing.allocator.alloc(u8, 600);
+    defer testing.allocator.free(html1);
+    @memset(html1, 'x');
+    const html2 = try testing.allocator.alloc(u8, 600);
+    defer testing.allocator.free(html2);
+    @memset(html2, 'y');
+
+    try Journal.writeArtifact(io, tmp.dir, sid, "a1.html", html1);
+    try Journal.writeArtifact(io, tmp.dir, sid, "a2.html", html2);
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, sid, "/work");
+    try journal.selection("fake/m", .off);
+    _ = try journal.user(.{ .text = "first" }, 1);
+    _ = try journal.display(&.{.{
+        .title = "One",
+        .caption = "First chart",
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "a1.html", .bytes = html1.len }},
+    }}, 2);
+    _ = try journal.user(.{ .text = "second" }, 3);
+    _ = try journal.display(&.{.{
+        .title = "Two",
+        .caption = "Second chart",
+        .artifacts = &.{
+            .{ .mime = content.mime_html, .file = "a2.html", .bytes = html2.len },
+            .{ .mime = "image/png", .file = "a2.png", .bytes = 600 },
+        },
+    }}, 4);
+    journal.close();
+
+    const file = try tmp.dir.openFile(io, sid ++ Journal.extension, .{ .mode = .read_only });
+    defer file.close(io);
+
+    const Collector = struct {
+        const Self = @This();
+        gpa: Allocator,
+        items: std.ArrayList(protocol.Message) = .empty,
+
+        pub fn send(self: *Self, msg: protocol.Message) void {
+            self.items.append(self.gpa, msg) catch unreachable;
+        }
+
+        fn deinit(self: *Self) void {
+            for (self.items.items) |m| m.deinit(self.gpa);
+            self.items.deinit(self.gpa);
+            self.* = undefined;
+        }
+    };
+
+    const opts: Options = .{ .dir = tmp.dir, .session_id = sid, .page_bytes = 900 };
+    var page1: Collector = .{ .gpa = testing.allocator };
+    defer page1.deinit();
+    const cursor1 = try fromFile(testing.allocator, io, file, null, 20, opts, &page1);
+    try testing.expect(cursor1 != null);
+    try testing.expectEqual(@as(usize, 2), page1.items.items.len);
+    try testing.expectEqualStrings("second", page1.items.items[0].user_message.text);
+    try testing.expectEqualStrings("Two", page1.items.items[1].display.parts[0].title.?);
+    try testing.expectEqualStrings(html2, page1.items.items[1].display.parts[0].bundle.get(content.mime_html).?.text);
+
+    var page2: Collector = .{ .gpa = testing.allocator };
+    defer page2.deinit();
+    const cursor2 = try fromFile(testing.allocator, io, file, cursor1, 20, opts, &page2);
+    try testing.expectEqual(@as(?u64, null), cursor2);
+    try testing.expectEqual(@as(usize, 2), page2.items.items.len);
+    try testing.expectEqualStrings("first", page2.items.items[0].user_message.text);
+    try testing.expectEqualStrings("One", page2.items.items[1].display.parts[0].title.?);
+    try testing.expectEqualStrings(html1, page2.items.items[1].display.parts[0].bundle.get(content.mime_html).?.text);
 }
