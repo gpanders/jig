@@ -35,6 +35,11 @@ declare module "$outboxWasm?url" {
   export default url;
 }
 
+declare module "$journalWasm?url" {
+  const url: string;
+  export default url;
+}
+
 declare module "cloudflare:workers" {
   export const env: {
     DIGESTS: { get<T>(key: string, type: "json"): Promise<T | null> };

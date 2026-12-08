@@ -4,6 +4,7 @@
   import { resolve } from "$app/paths";
   import ModuleMap from "#lib/ModuleMap.svelte";
   import ProtocolExplorer from "#lib/ProtocolExplorer.svelte";
+  import JournalCrash from "#lib/JournalCrash.svelte";
   import TurnFigure from "#lib/TurnFigure.svelte";
   import OutboxFigure from "#lib/OutboxFigure.svelte";
   import { moduleMap } from "#lib/map.ts";
@@ -51,6 +52,8 @@
         <div class="figure"><TurnFigure /></div>
       {:else if part === "outbox"}
         <div class="figure"><OutboxFigure /></div>
+      {:else if part === "journal-crash"}
+        <div class="figure"><JournalCrash /></div>
       {/if}
     {/each}
 

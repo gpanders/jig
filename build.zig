@@ -253,22 +253,31 @@ pub fn build(b: *std.Build) void {
     const review_step = b.step("review-facts", "Write facts about the source for review");
     review_step.dependOn(&install_review.step);
     const wasm_step = b.step("wasm", "Build the WebAssembly modules of the review site");
-    const WasmModule = enum { agent, outbox };
-    for ([_]WasmModule{ .agent, .outbox }) |module| {
+    const WasmModule = enum { agent, journal, outbox };
+    for ([_]WasmModule{ .agent, .journal, .outbox }) |module| {
+        const wasm_target = b.resolveTargetQuery(.{
+            .cpu_arch = .wasm32,
+            .os_tag = if (module == .journal) .wasi else .freestanding,
+        });
         const wasm_options = b.addOptions();
         wasm_options.addOption(WasmModule, "module", module);
         const root = b.createModule(.{
             .root_source_file = b.path("src/wasm.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .target = wasm_target,
             .optimize = .ReleaseSafe,
             .strip = true,
         });
         root.addImport("wasm_options", wasm_options.createModule());
+        root.addImport("build_options", build_options_mod);
+        if (module == .journal) root.addImport("marionette", b.dependency("marionette", .{
+            .target = wasm_target,
+            .optimize = .ReleaseSafe,
+        }).module("marionette"));
         const wasm = b.addExecutable(.{ .name = @tagName(module), .root_module = root });
         wasm.entry = .disabled;
         wasm.rdynamic = true;
-        const install = b.addInstallFileWithDir(wasm.getEmittedBin(), .prefix, b.fmt("review/{t}.wasm", .{module}));
-        wasm_step.dependOn(&install.step);
+        const name = b.fmt("review/{t}.wasm", .{module});
+        wasm_step.dependOn(&b.addInstallFileWithDir(wasm.getEmittedBin(), .prefix, name).step);
     }
     const review_tests = b.addTest(.{ .root_module = review_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(review_tests).step);

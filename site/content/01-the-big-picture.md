@@ -37,7 +37,7 @@ A core's lifetime depends on how it was started. A core started with a client (t
 | `lua` | `lua/extension.zig`, `lua/LuaActor.zig`, `lua/lua.zig`, `lua/library.zig`, `lua/store.zig`, `jig.lua` | every module above, except `net` |
 | `app` | `serve`, `attach`, `child`, `remote`, `commands`, `flags` | everything |
 | `tui`, `web` | the two UIs | `base`, `protocol`, `runtime`, `session/list.zig`, `session/dirs.zig` |
-| `wasm` | The WebAssembly modules of the site: the `Agent` state machine (`wasm/agent.zig`) and the connection outbox (`wasm/outbox.zig`) | `core`, `protocol` |
+| `wasm` | The WebAssembly modules of the site: the `Agent` state machine (`wasm/agent.zig`), the connection outbox (`wasm/outbox.zig`) and the session journal on a simulated disk (`wasm/journal.zig`) | `core`, `protocol`, `session` |
 
 A few files import beyond the table: the provider implementations import `tools/tools.zig`, `prompt/prompt.zig` imports `providers/provider.zig` and `tools/tools.zig`, `tools/mcp.zig` imports `net`, and `tools/lua.zig` imports parts of `lua`.
 

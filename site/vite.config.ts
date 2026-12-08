@@ -96,6 +96,7 @@ export default defineConfig({
       { find: "$facts", replacement: facts },
       { find: /^\$agentWasm/, replacement: wasm },
       { find: /^\$outboxWasm/, replacement: resolve(facts, "../outbox.wasm") },
+      { find: /^\$journalWasm/, replacement: resolve(facts, "../journal.wasm") },
     ],
   },
   server: { fs: { allow: [".", dirname(wasm)] } },

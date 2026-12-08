@@ -6,6 +6,10 @@ A journal is an append-only JSONL file storing a conversation tree. Line 1 is th
 
 The journal syncs its file after each record, and syncs the directories when it creates a file. A power loss or system crash then damages at most the record being written. Opening a journal cuts a damaged last line: one that ends without a newline, or one that holds a NUL byte, which JSON never does.
 
+The figure below runs the real journal on a simulated disk. The disk writes in 16-byte sectors and can lose power after any operation. A write is pending until the next sync, and a crash can lose, tear or reorder each pending write. After the crash, the disk restarts and jig opens the journal again. Write the four prompts, pull the plug at any point, and check that every acknowledged prompt survives. The same scenario runs in jig's tests, for every crash point.
+
+<!-- figure journal-crash -->
+
 A new session creates its journal file on its first record, so an empty session writes nothing to disk. Under `--no-session`, the journal stays strictly in memory.
 
 Opening a journal streams it line by line. Replay reads the file directly. [`Journal.readFileIndex`](session/Journal.zig:readFileIndex) scans the file once with a fixed buffer to build byte offsets for the active branch. `replay.fromFile` parses only the requested page and expands backward to a turn boundary so tool results stay paired with their calls. It also clamps each page to a 4 MiB byte budget while keeping at least the final turn. Long sessions are never loaded completely into memory for replay.
