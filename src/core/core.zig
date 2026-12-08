@@ -18478,7 +18478,7 @@ test "unseen child notices stay out of root peers and flush to a late child subs
     try child_peer.waitFor(.notice, 1);
     try testing.expectEqualStrings("child heads-up", firstNotice(&child_peer).?);
 
-    try harness.script.waitForStep(1);
+    try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
 }
