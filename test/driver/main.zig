@@ -99,13 +99,21 @@ fn start(arena: Allocator, io: Io, dir: []const u8, jig: []const u8) !void {
         .pgid = 0,
     });
 
+    try waitReady(arena, io, dir, start_timeout);
+}
+
+/// Returns once the core in `dir` accepts a connection.
+fn waitReady(arena: Allocator, io: Io, dir: []const u8, timeout: Io.Duration) !void {
     const began = Io.Clock.awake.now(io);
     while (true) {
-        if (socketPath(arena, io, dir)) |_| return else |err| switch (err) {
+        if (Connection.open(arena, io, dir)) |connection| {
+            connection.close(io);
+            return;
+        } else |err| switch (err) {
             error.NotRunning => {},
             else => return err,
         }
-        if (began.untilNow(io, .awake).nanoseconds > start_timeout.nanoseconds) return error.Timeout;
+        if (began.untilNow(io, .awake).nanoseconds > timeout.nanoseconds) return error.Timeout;
         try io.sleep(wait_step, .awake);
     }
 }
@@ -444,6 +452,21 @@ fn fatal(comptime format: []const u8, args: anytype) noreturn {
 }
 
 const testing = std.testing;
+
+test "a core is not ready while its socket refuses connections" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tmp/jig/session");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try paths.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "tmp", "jig", "session", "sock" });
+    var server = try (try Io.net.UnixAddress.init(path)).listen(io, .{});
+    server.deinit(io);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try testing.expectError(error.Timeout, waitReady(arena, io, dir, .fromMilliseconds(100)));
+}
 
 test "a driven core answers requests, runs a prompt, shows its transcript and stops" {
     testing.log_level = .err;
