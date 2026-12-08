@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const imports = @import("imports.zig");
+const protocol = @import("protocol.zig");
 const Source = @import("Source.zig");
 
 const Config = struct {
@@ -14,6 +15,7 @@ const Config = struct {
 pub const Facts = struct {
     imports: Imports,
     files: []const Facts.File,
+    protocol: protocol.Protocol,
 
     pub const Imports = struct {
         layers: []const imports.Module,
@@ -60,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
         .layers = config.imports.modules,
         .exceptions = config.imports.edges,
         .links = try imports.links(arena, config.imports, sources),
-    }, .files = try files(arena, sources) };
+    }, .files = try files(arena, sources), .protocol = try readProtocol(arena, sources) };
 
     var json: Io.Writer.Allocating = .init(arena);
     try writeJson(&json.writer, facts);
@@ -71,6 +73,17 @@ pub fn main(init: std.process.Init) !void {
     try dir.writeFile(io, .{ .sub_path = "facts.json", .data = json.written() });
     try dir.writeFile(io, .{ .sub_path = "imports.md", .data = page.written() });
 }
+
+fn readProtocol(arena: Allocator, sources: []const Source) !protocol.Protocol {
+    for (sources) |*source| {
+        if (!std.mem.eql(u8, source.path, protocol_path)) continue;
+        return protocol.read(arena, &source.ast) catch |err| fatal("{s}: {t}", .{ protocol_path, err });
+    }
+
+    fatal("{s}: not found", .{protocol_path});
+}
+
+const protocol_path = "protocol/protocol.zig";
 
 fn fatal(comptime format: []const u8, args: anytype) noreturn {
     std.log.err(format, args);
@@ -133,6 +146,10 @@ pub fn writeImports(writer: *Io.Writer, facts: Facts.Imports) Io.Writer.Error!vo
 
 const testing = std.testing;
 
+test {
+    _ = protocol;
+}
+
 const test_facts: Facts = .{ .imports = .{
     .layers = &.{
         .{ .name = "base" },
@@ -147,9 +164,14 @@ const test_facts: Facts = .{ .imports = .{
 }, .files = &.{
     .{ .path = "base/list.zig", .lines = 40, .tests = 15 },
     .{ .path = "main.zig", .lines = 12, .tests = 0 },
+}, .protocol = .{
+    .requests = &.{.{ .name = "detach", .doc = "Detaches.", .type = "" }},
+    .results = &.{},
+    .errors = &.{},
+    .messages = &.{},
 } };
 
-test "the facts are JSON with the layers, exceptions, links and files in order" {
+test "the facts are JSON with the layers, exceptions, links, files and protocol in order" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try writeJson(&out.writer, test_facts);
@@ -205,7 +227,19 @@ test "the facts are JSON with the layers, exceptions, links and files in order" 
         \\      "lines": 12,
         \\      "tests": 0
         \\    }
-        \\  ]
+        \\  ],
+        \\  "protocol": {
+        \\    "requests": [
+        \\      {
+        \\        "name": "detach",
+        \\        "doc": "Detaches.",
+        \\        "type": ""
+        \\      }
+        \\    ],
+        \\    "results": [],
+        \\    "errors": [],
+        \\    "messages": []
+        \\  }
         \\}
         \\
     , out.written());
