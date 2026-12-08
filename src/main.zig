@@ -693,6 +693,7 @@ test {
     _ = @import("app/serve.zig");
     _ = @import("sandbox/sandbox.zig");
     _ = @import("session/Journal.zig");
+    _ = @import("session/crash_test.zig");
     _ = @import("session/dirs.zig");
     _ = @import("session/list.zig");
     _ = @import("web/web.zig");

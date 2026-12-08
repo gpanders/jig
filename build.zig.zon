@@ -118,6 +118,10 @@
             .hash = "N-V-__8AABV0FwFoNpDVbhYQMEJgss9bkxDorw6hbZVJPCdg",
             .lazy = true,
         },
+        .marionette = .{
+            .url = "https://github.com/sb2bg/marionette/archive/a0e2d39eb28c1bcfdbae5c3af21f4e680bb687c8.tar.gz",
+            .hash = "marionette-0.9.0-jTrEFCy8GQA_6vN4jybHkOaFb4sIrvwcZ0UmKmM_JijX",
+        },
     },
     .paths = .{
         "build.zig",

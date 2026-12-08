@@ -6,6 +6,7 @@
 //! the last record back to the root.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const deep = @import("../base/owned.zig");
 
 const content = @import("../protocol/content.zig");
@@ -946,6 +947,7 @@ fn readLines(
     var valid_len: usize = 0;
     while (std.mem.findScalarPos(u8, text, valid_len, '\n')) |end| {
         const line = text[valid_len..end];
+        if (end + 1 == text.len and isCrashDamage(line)) break;
         valid_len = end + 1;
         line_number += 1;
         if (header == null) {
@@ -1134,7 +1136,11 @@ fn readCompleteLine(
     scratch: *Io.Writer.Allocating,
 ) (error{ReadFailed} || Allocator.Error)!NextLine {
     if (reader.takeDelimiterInclusive('\n')) |with_nl| {
-        return .{ .line = with_nl[0 .. with_nl.len - 1] };
+        const line = with_nl[0 .. with_nl.len - 1];
+        if (!isCrashDamage(line)) return .{ .line = line };
+        scratch.clearRetainingCapacity();
+        scratch.writer.writeAll(line) catch return error.OutOfMemory;
+        return damagedLine(reader, scratch.written());
     } else |err| switch (err) {
         error.EndOfStream => return if (reader.bufferedLen() > 0) .eof_truncated else .eof_clean,
         error.StreamTooLong => {
@@ -1145,10 +1151,27 @@ fn readCompleteLine(
                 error.ReadFailed => return error.ReadFailed,
             };
             reader.toss(1);
-            return .{ .line = scratch.written() };
+            return damagedLine(reader, scratch.written());
         },
         error.ReadFailed => return error.ReadFailed,
     }
+}
+
+/// Whether a line holds a NUL byte. JSON never does, so such a line was not
+/// written whole: a power loss left blocks of zeros in it.
+fn isCrashDamage(line: []const u8) bool {
+    return std.mem.findScalar(u8, line, 0) != null;
+}
+
+/// A damaged line at the end of the file is a record that a power loss cut,
+/// so it ends the file like a truncated line. Earlier lines were synced.
+fn damagedLine(reader: *Io.Reader, line: []const u8) error{ReadFailed}!NextLine {
+    if (!isCrashDamage(line)) return .{ .line = line };
+    _ = reader.peekByte() catch |err| switch (err) {
+        error.EndOfStream => return .eof_truncated,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    return .{ .line = line };
 }
 
 fn replaceOwned(gpa: Allocator, slot: *?[]u8, value: []const u8) Allocator.Error!void {
@@ -1724,6 +1747,7 @@ pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const 
     }
     self.begin(io, file, 0, null);
     try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
+    try syncParents(io, dir, name);
 }
 
 /// Starts a new session with this id in `dir` without creating its file yet.
@@ -1811,6 +1835,7 @@ pub fn createAgent(
         .depth = meta.depth,
         .call = meta.call,
     });
+    try syncParents(io, dir, path.items);
 }
 
 /// Opens an existing child agent journal `<session id>/agents/<agent_id>.jsonl`
@@ -2503,6 +2528,8 @@ fn materializeWith(
     var writer = file.writer(self.io, &self.buffer);
     writer.pos = 0;
     try write_header(self, pending, &writer.interface);
+    file.sync(self.io) catch return error.WriteFailed;
+    syncParents(self.io, pending.dir, name) catch return error.WriteFailed;
     const pos = writer.pos;
     self.storage = .{ .open = .{ .file = file, .writer = undefined } };
     self.storage.open.writer = file.writer(self.io, &self.buffer);
@@ -2520,9 +2547,27 @@ fn write(self: *Journal, value: anytype) Error!void {
             defer self.lock.unlock(self.io);
             return writeLine(&mem.writer.writer, value);
         },
-        .open => |*open_file| return writeLine(&open_file.writer.interface, value),
+        .open => |*open_file| {
+            try writeLine(&open_file.writer.interface, value);
+            open_file.file.sync(self.io) catch return error.WriteFailed;
+        },
         .closed, .pending => return error.WriteFailed,
     }
+}
+
+/// Makes the directory entries on the way to `path` durable, from the
+/// deepest directory up to `dir`.
+fn syncParents(io: Io, dir: Io.Dir, path: []const u8) !void {
+    if (builtin.os.tag == .windows) return;
+    var parent = Io.Dir.path.dirname(path);
+    while (parent) |sub| : (parent = Io.Dir.path.dirname(sub)) try syncDir(io, dir, sub);
+    try syncDir(io, dir, ".");
+}
+
+fn syncDir(io: Io, dir: Io.Dir, path: []const u8) !void {
+    const file = try dir.openFile(io, path, .{ .allow_directory = true });
+    defer file.close(io);
+    try file.sync(io);
 }
 
 fn writeLine(out: *Io.Writer, value: anytype) Error!void {
@@ -2935,6 +2980,36 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
         .{ .user = .{ .text = "two" } },
     }, loaded.history.items(.message));
     try testing.expectEqual(text.len, loaded.valid_len);
+}
+
+test "a last line with zeros from a power loss is cut on open, and a NUL byte before it fails open" {
+    const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
+    const prompt = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one\"}\n";
+    const torn = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\"text\":\"two\"}\n";
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = test_id ++ extension, .data = header ++ prompt ++ torn });
+        var journal: Journal = undefined;
+        const loaded = try journal.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+        defer loaded.deinit(testing.allocator);
+        defer journal.close();
+        try expectHistory(&.{.{ .user = .{ .text = "one" } }}, loaded.history.items(.message));
+        const after = try readSession(tmp.dir, testing.allocator);
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(header ++ prompt, after);
+    }
+
+    const parsed = try parse(testing.allocator, header ++ prompt ++ torn);
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqual(header.len + prompt.len, parsed.valid_len);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_id ++ extension, .data = header ++ torn ++ prompt });
+    var journal: Journal = undefined;
+    try testing.expectError(error.Invalid, journal.open(testing.allocator, testing.io, tmp.dir, test_id, null));
 }
 
 test "dangling tool calls get synthetic error results persisted on reopen" {

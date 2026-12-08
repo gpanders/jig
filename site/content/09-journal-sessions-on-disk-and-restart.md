@@ -4,6 +4,8 @@
 
 A journal is an append-only JSONL file storing a conversation tree. Line 1 is the header containing the session id and starting directory. Each subsequent line is a record with an incrementing integer id (starting at 0) and a parent id. The active conversation is the path from the latest record back to the root. Record types are `user`, `event`, `assistant`, `tool_result`, `nested_call`, `selection`, `usage`, `compaction`, `cwd`, `title`, and `restart`. `nested_call` persists a tool call invoked inside another tool for UI replay while excluding it from model requests.
 
+The journal syncs its file after each record, and syncs the directories when it creates a file. A power loss or system crash then damages at most the record being written. Opening a journal cuts a damaged last line: one that ends without a newline, or one that holds a NUL byte, which JSON never does.
+
 A new session creates its journal file on its first record, so an empty session writes nothing to disk. Under `--no-session`, the journal stays strictly in memory.
 
 Opening a journal streams it line by line. Replay reads the file directly. [`Journal.readFileIndex`](session/Journal.zig:readFileIndex) scans the file once with a fixed buffer to build byte offsets for the active branch. `replay.fromFile` then parses only the requested page, expanding backward to a turn boundary so tool results stay paired with their calls. Long sessions are never loaded completely into memory for replay.
@@ -25,6 +27,7 @@ If the core crashes during a saved session, the TUI spawns a replacement core an
 **Why it is this way**
 
 - Appending records keeps journal writes simple and crash-safe while the core runs.
+- A sync after each record limits the loss from a power loss to one record. A turn writes few records, so the cost is small.
 - Offset-indexed replay avoids loading full session histories into memory.
 - Restarts stay safe at any point: `ctrl+shift+r` latches and waits for background jobs, while only explicit `force` interrupts active work.
 - Restart state is stored in the journal with a `resume` flag rather than a `--resume` CLI flag.

@@ -122,6 +122,10 @@ pub fn build(b: *std.Build) void {
         test_options.addOption([]const u8, "grammars_dir", "");
     }
     test_module.addImport("test_options", test_options.createModule());
+    test_module.addImport("marionette", b.dependency("marionette", .{
+        .target = target,
+        .optimize = optimize,
+    }).module("marionette"));
     const tests = b.addTest(.{
         .root_module = test_module,
         .filters = test_filters,
