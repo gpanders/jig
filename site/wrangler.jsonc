@@ -6,5 +6,9 @@
     { "pattern": "jig.gpanders.com/docs", "zone_name": "gpanders.com" },
     { "pattern": "jig.gpanders.com/docs/*", "zone_name": "gpanders.com" }
   ],
-  "workers_dev": false
+  "workers_dev": false,
+  "kv_namespaces": [{ "binding": "DIGESTS", "id": "1d875e3704a0415ba836d10eac707333" }],
+  "ai": { "binding": "AI" },
+  "workflows": [{ "name": "jig-digest", "binding": "DIGEST", "class_name": "Digest" }],
+  "triggers": { "crons": ["17 11 * * *"] }
 }

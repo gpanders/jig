@@ -6,3 +6,6 @@ export const blobAt = (commit: string, path: string, line?: number) =>
 
 /** The URL of a directory under src/ at `commit`. */
 export const treeAt = (commit: string, path: string) => `${repo}/tree/${commit}/src/${path}`;
+
+/** The URL of a commit. */
+export const commitAt = (commit: string) => `${repo}/commit/${commit}`;

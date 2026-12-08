@@ -16,6 +16,8 @@
       <li><a href={resolve("/[slug]", { slug: section.slug })}>{section.title.replace(/^\d+\.\s*/, "")}</a></li>
     {/each}
   </ol>
+
+  <p><a href={resolve("/changes")}>Daily summaries of changes</a></p>
 </article>
 
 <style>

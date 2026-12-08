@@ -11,3 +11,15 @@ declare module "$pages" {
   const pages: Pages;
   export default pages;
 }
+
+declare module "$commits" {
+  import type { Commit } from "#lib/digest.ts";
+  const commits: Commit[];
+  export default commits;
+}
+
+declare module "cloudflare:workers" {
+  export const env: {
+    DIGESTS: { get<T>(key: string, type: "json"): Promise<T | null> };
+  };
+}

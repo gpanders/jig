@@ -4,8 +4,9 @@ import { resolve } from "node:path";
 import adapter from "@sveltejs/adapter-cloudflare";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig, type Plugin } from "vite";
+import { readCommits } from "./commits.ts";
 import { loadPages } from "./pages.ts";
-import { blobAt } from "./src/lib/links.ts";
+import { blobAt, repo } from "./src/lib/links.ts";
 
 function currentCommit() {
   if (process.env.JIG_COMMIT) return process.env.JIG_COMMIT;
@@ -55,8 +56,21 @@ function pages(): Plugin {
   };
 }
 
+function commits(): Plugin {
+  const id = "$commits";
+  const resolved = `\0${id}`;
+  return {
+    name: "jig-commits",
+    resolveId: (name) => (name === id ? resolved : undefined),
+    load(name) {
+      if (name !== resolved) return;
+      return `export default ${JSON.stringify(readCommits(resolve(".."), repo, commit, 200))};`;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [pages(), sveltekit({ adapter: adapter(), paths: { base } })],
+  plugins: [pages(), commits(), sveltekit({ adapter: adapter(), paths: { base } })],
   define: { __COMMIT__: JSON.stringify(commit) },
   resolve: { alias: { $facts: facts } },
 });

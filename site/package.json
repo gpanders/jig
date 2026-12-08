@@ -8,9 +8,9 @@
   },
   "scripts": {
     "dev": "vite dev",
-    "build": "vite build",
+    "build": "vite build && node worker/link.ts",
     "preview": "wrangler dev",
-    "check": "svelte-kit sync && svelte-check --fail-on-warnings",
+    "check": "svelte-kit sync && wrangler types .svelte-kit/worker-configuration.d.ts >/dev/null && svelte-check --fail-on-warnings && tsc -p worker",
     "test": "node --test 'test/*.test.ts'"
   },
   "devDependencies": {
