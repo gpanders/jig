@@ -703,6 +703,7 @@ test {
     _ = @import("providers/net_test.zig");
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");
+    _ = @import("testing/Sim.zig");
     _ = @import("tools/tools.zig");
     _ = @import("tui/images.zig");
     _ = @import("tui/view/picture.zig");

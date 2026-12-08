@@ -57,6 +57,8 @@ pub const FailOnce = struct {
     }
 };
 
+pub const Sim = @import("testing/Sim.zig");
+
 /// A simulated world in which time passes only while every task waits.
 /// Its clocks start at a fixed time and advance in steps of 1 ms.
 pub const VirtualTime = struct {

@@ -1,0 +1,283 @@
+//! A simulated world for tests: virtual time, a disk, and a network of nodes
+//! that share the disk. A Unix socket is a simulated TCP connection that its
+//! path names, so code that listens and connects by path runs unchanged.
+
+const Sim = @This();
+
+const std = @import("std");
+const net = std.Io.net;
+const testing = std.testing;
+
+const mar = @import("marionette");
+
+const helpers = @import("../testing.zig");
+
+world: mar.World,
+simulation: mar.Sim,
+nodes: []Node,
+/// The listener that each Unix socket path names.
+sockets: std.StringHashMapUnmanaged(Listener) = .empty,
+next_port: u16 = first_port,
+
+const first_port = 10_000;
+
+pub const Options = struct {
+    seed: u64 = 0,
+    nodes: mar.NodeId = 1,
+};
+
+/// One node of the world. Its `Io` passes every operation to the node's
+/// simulated `Io`.
+const Node = struct {
+    sim: *Sim,
+    id: mar.NodeId,
+    inner: std.Io,
+};
+
+const Listener = struct {
+    node: mar.NodeId,
+    port: u16,
+};
+
+/// Starts the world. Its clocks start at a fixed time and advance in steps of 1 ms.
+pub fn init(self: *Sim, options: Options) !void {
+    const gpa = std.heap.smp_allocator;
+    self.* = .{ .world = undefined, .simulation = undefined, .nodes = &.{} };
+    self.world = try .init(gpa, .{ .seed = options.seed, .tick_ns = std.time.ns_per_ms });
+    errdefer self.world.deinit();
+    self.simulation = try self.world.simulate(.{ .network = .{ .nodes = options.nodes } });
+    self.nodes = try gpa.alloc(Node, options.nodes);
+    errdefer gpa.free(self.nodes);
+    for (self.nodes, 0..) |*node, id| {
+        const node_id: mar.NodeId = @intCast(id);
+        node.* = .{ .sim = self, .id = node_id, .inner = (try self.simulation.envForNode(node_id)).io() };
+    }
+}
+
+pub fn deinit(self: *Sim) void {
+    const gpa = std.heap.smp_allocator;
+    var keys = self.sockets.keyIterator();
+    while (keys.next()) |key| gpa.free(key.*);
+    self.sockets.deinit(gpa);
+    gpa.free(self.nodes);
+    self.world.deinit();
+    self.* = undefined;
+}
+
+/// The `Io` of `node`.
+pub fn io(self: *Sim, node: mar.NodeId) std.Io {
+    return .{ .userdata = &self.nodes[node], .vtable = &vtable };
+}
+
+const vtable: std.Io.VTable = table: {
+    var table: std.Io.VTable = undefined;
+    for (@typeInfo(std.Io.VTable).@"struct".field_names) |name| {
+        @field(table, name) = forward(name);
+    }
+    table.netListenUnix = listenUnix;
+    table.netConnectUnix = connectUnix;
+    break :table table;
+};
+
+/// Creates a file at the path, as a bound socket does, and listens on a
+/// simulated TCP port that the path then names.
+fn listenUnix(
+    userdata: ?*anyopaque,
+    address: *const net.UnixAddress,
+    options: net.UnixAddress.ListenOptions,
+) net.UnixAddress.ListenError!net.Socket.Handle {
+    const node: *Node = @ptrCast(@alignCast(userdata));
+    const sim = node.sim;
+    const inner = node.inner;
+    const gpa = std.heap.smp_allocator;
+    const cwd = std.Io.Dir.cwd();
+    const file = cwd.createFile(inner, address.path, .{ .exclusive = true }) catch |err| return switch (err) {
+        error.PathAlreadyExists => error.AddressInUse,
+        error.FileNotFound => error.FileNotFound,
+        error.NotDir => error.NotDir,
+        error.AccessDenied => error.AccessDenied,
+        error.PermissionDenied => error.PermissionDenied,
+        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
+        error.Canceled => error.Canceled,
+        else => error.Unexpected,
+    };
+    file.close(inner);
+
+    const entry = sim.sockets.getOrPut(gpa, address.path) catch return error.SystemResources;
+    if (!entry.found_existing) {
+        entry.key_ptr.* = gpa.dupe(u8, address.path) catch {
+            sim.sockets.removeByPtr(entry.key_ptr);
+            return error.SystemResources;
+        };
+    }
+    const port = sim.next_port;
+    sim.next_port += 1;
+    entry.value_ptr.* = .{ .node = node.id, .port = port };
+    const ip = mar.AnyNetworkControl.hostIp4(node.id, port);
+    const server = ip.listen(inner, .{ .kernel_backlog = options.kernel_backlog }) catch |err| return switch (err) {
+        error.AddressInUse => error.AddressInUse,
+        error.SystemResources => error.SystemResources,
+        error.Canceled => error.Canceled,
+        else => error.Unexpected,
+    };
+    return server.socket.handle;
+}
+
+/// Connects to the listener that the path names. A path with no file fails
+/// with `FileNotFound`, and a file with no listener behind it fails with
+/// `ConnectionRefused`, as a stale socket does.
+fn connectUnix(userdata: ?*anyopaque, address: *const net.UnixAddress) net.UnixAddress.ConnectError!net.Socket.Handle {
+    const node: *Node = @ptrCast(@alignCast(userdata));
+    const inner = node.inner;
+    std.Io.Dir.cwd().access(inner, address.path, .{}) catch |err| return switch (err) {
+        error.FileNotFound => error.FileNotFound,
+        error.AccessDenied => error.AccessDenied,
+        error.PermissionDenied => error.PermissionDenied,
+        error.SymLinkLoop => error.SymLinkLoop,
+        error.SystemResources => error.SystemResources,
+        error.Canceled => error.Canceled,
+        else => error.Unexpected,
+    };
+    const listener = node.sim.sockets.get(address.path) orelse return error.ConnectionRefused;
+    const ip = mar.AnyNetworkControl.hostIp4(listener.node, listener.port);
+    const stream = ip.connect(inner, .{ .mode = .stream }) catch |err| return switch (err) {
+        error.ConnectionRefused => error.ConnectionRefused,
+        error.SystemResources => error.SystemResources,
+        error.Canceled => error.Canceled,
+        else => error.Unexpected,
+    };
+    return stream.socket.handle;
+}
+
+/// A vtable function that calls the node's simulated `Io`.
+fn forward(comptime name: []const u8) @FieldType(std.Io.VTable, name) {
+    const info = @typeInfo(@typeInfo(@FieldType(std.Io.VTable, name)).pointer.child).@"fn";
+    const return_type = info.return_type.?;
+    const params = info.param_types;
+    const Call = struct {
+        fn call(userdata: ?*anyopaque, args: anytype) return_type {
+            const node: *Node = @ptrCast(@alignCast(userdata));
+            const inner = node.inner;
+            return @call(.auto, @field(inner.vtable, name), .{inner.userdata} ++ args);
+        }
+    };
+    return switch (params.len) {
+        1 => struct {
+            fn f(u: ?*anyopaque) return_type {
+                return Call.call(u, .{});
+            }
+        }.f,
+        2 => struct {
+            fn f(u: ?*anyopaque, a: params[1].?) return_type {
+                return Call.call(u, .{a});
+            }
+        }.f,
+        3 => struct {
+            fn f(u: ?*anyopaque, a: params[1].?, b: params[2].?) return_type {
+                return Call.call(u, .{ a, b });
+            }
+        }.f,
+        4 => struct {
+            fn f(u: ?*anyopaque, a: params[1].?, b: params[2].?, c: params[3].?) return_type {
+                return Call.call(u, .{ a, b, c });
+            }
+        }.f,
+        5 => struct {
+            fn f(u: ?*anyopaque, a: params[1].?, b: params[2].?, c: params[3].?, d: params[4].?) return_type {
+                return Call.call(u, .{ a, b, c, d });
+            }
+        }.f,
+        6 => struct {
+            fn f(
+                u: ?*anyopaque,
+                a: params[1].?,
+                b: params[2].?,
+                c: params[3].?,
+                d: params[4].?,
+                e: params[5].?,
+            ) return_type {
+                return Call.call(u, .{ a, b, c, d, e });
+            }
+        }.f,
+        7 => struct {
+            fn f(
+                u: ?*anyopaque,
+                a: params[1].?,
+                b: params[2].?,
+                c: params[3].?,
+                d: params[4].?,
+                e: params[5].?,
+                g: params[6].?,
+            ) return_type {
+                return Call.call(u, .{ a, b, c, d, e, g });
+            }
+        }.f,
+        else => @compileError("no forwarder for " ++ name),
+    };
+}
+
+fn sendLine(io_: std.Io, stream: net.Stream, line: []const u8) !void {
+    var buffer: [64]u8 = undefined;
+    var writer = stream.writer(io_, &buffer);
+    try writer.interface.writeAll(line);
+    try writer.interface.flush();
+}
+
+fn expectLine(io_: std.Io, stream: net.Stream, line: []const u8) !void {
+    var buffer: [64]u8 = undefined;
+    var reader = stream.reader(io_, &buffer);
+    try testing.expectEqualStrings(line, try reader.interface.takeDelimiterInclusive('\n'));
+}
+
+fn socketPath(buffer: []u8, dir: []const u8) !net.UnixAddress {
+    return net.UnixAddress.init(try std.mem.print(buffer, "{s}/sock", .{dir}));
+}
+
+fn checkRoundTrip(io_: std.Io, dir: []const u8) !void {
+    var buffer: [net.UnixAddress.max_len]u8 = undefined;
+    const address = try socketPath(&buffer, dir);
+    var server = try address.listen(io_, .{});
+    defer server.deinit(io_);
+    const client = try address.connect(io_);
+    defer client.close(io_);
+    const accepted = try server.accept(io_);
+    defer accepted.close(io_);
+
+    try sendLine(io_, client, "ping\n");
+    try expectLine(io_, accepted, "ping\n");
+    try sendLine(io_, accepted, "pong\n");
+    try expectLine(io_, client, "pong\n");
+}
+
+fn checkRefusals(io_: std.Io, dir: []const u8) !void {
+    var buffer: [net.UnixAddress.max_len]u8 = undefined;
+    const address = try socketPath(&buffer, dir);
+    try testing.expectError(error.FileNotFound, address.connect(io_));
+
+    var server = try address.listen(io_, .{});
+    server.deinit(io_);
+    try testing.expectError(error.ConnectionRefused, address.connect(io_));
+    try testing.expectError(error.AddressInUse, address.listen(io_, .{}));
+}
+
+/// Runs `check` in a temporary directory on the real `Io` and in a
+/// directory of a simulated world.
+fn onRealAndSimulated(check: fn (std.Io, []const u8) anyerror!void) !void {
+    var tmp = try helpers.TempDir.init(testing.io);
+    defer tmp.cleanup();
+    try check(testing.io, tmp.path());
+
+    var sim: Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    try std.Io.Dir.cwd().createDirPath(sim.io(0), "run");
+    try check(sim.io(0), "run");
+}
+
+test "a Unix socket carries bytes both ways" {
+    try onRealAndSimulated(checkRoundTrip);
+}
+
+test "a Unix socket path with no listener refuses connections and stays in use" {
+    try onRealAndSimulated(checkRefusals);
+}
