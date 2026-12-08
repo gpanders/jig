@@ -3451,12 +3451,13 @@ fn testOptions(providers: []const Core.NamedProvider) Core.Options {
     };
 }
 test "published values reach the UI as they change and in the attach snapshot" {
-    var vars: Vars = .init(testing.allocator, testing.io);
+    const io = testing.io;
+    var vars: Vars = .init(testing.allocator, io);
     defer vars.deinit();
     var options = testOptions(&.{});
     options.vars = &vars;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     try vars.set("branch", "\"main\"");
@@ -3466,7 +3467,7 @@ test "published values reach the UI as they change and in the attach snapshot" {
     try harness.log.waitFor(.vars, 2);
     try testing.expectEqualStrings("{\"count\":1}", lastVars(&harness.log));
 
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isActionState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
     defer next.deinit();
     const response = try harness.reattach(&next, "");
     try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", response.result.attach.session.vars.text);
@@ -3514,8 +3515,9 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
 }
 
 test "an agent's status holds the first error of its run until its next run" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .fail = error.Provider, .detail = "upstream overloaded" },
         .{ .text = &.{"ok"} },
     });
@@ -3531,8 +3533,9 @@ test "an agent's status holds the first error of its run until its next run" {
 }
 
 test "an agent counts the calls of its current or last run" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .calls = &.{ toolCall("c1", "read", "{}"), toolCall("c2", "read", "{}") }, .finish = .tool_calls },
         .{ .text = &.{"done"} },
         .{ .calls = &.{toolCall("c3", "read", "{}")}, .finish = .tool_calls },
@@ -3607,11 +3610,12 @@ fn expectStatus(log: *EventLog, expected: protocol.Status) !void {
 }
 
 test "a UI receives a run's activity, and a UI that subscribes later receives its end" {
+    const io = testing.io;
     const options = testOptions(&.{});
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isActionState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
     defer harness.deinit();
     harness.log.skip = null;
 
@@ -3633,13 +3637,14 @@ test "a UI receives a run's activity, and a UI that subscribes later receives it
 }
 
 test "a UI that attaches later gets the selection and the usage of the session" {
+    const io = testing.io;
     var options = testOptions(&.{});
     options.models = &choices;
     options.level = .high;
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isActionState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
     defer harness.deinit();
     harness.log.skip = null;
 
@@ -4049,24 +4054,24 @@ const Harness = struct {
 };
 
 /// Waits until a writer sends one line through the FIFO at `path`.
-fn waitForLine(dir: std.Io.Dir, path: []const u8) !void {
+fn waitForLine(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
     const Done = union(enum) { line: anyerror!void, late: std.Io.Cancelable!void };
     var buffer: [2]Done = undefined;
-    var select: std.Io.Select(Done) = .init(testing.io, &buffer);
+    var select: std.Io.Select(Done) = .init(io, &buffer);
     defer select.cancelDiscard();
-    try select.concurrent(.line, readLine, .{ dir, path });
-    try select.concurrent(.late, std.Io.sleep, .{ testing.io, .fromSeconds(10), .awake });
+    try select.concurrent(.line, readLine, .{ io, dir, path });
+    try select.concurrent(.late, std.Io.sleep, .{ io, .fromSeconds(10), .awake });
     switch (try select.await()) {
         .line => |result| try result,
         .late => return error.Timeout,
     }
 }
 
-fn readLine(dir: std.Io.Dir, path: []const u8) anyerror!void {
-    const file = try dir.openFile(testing.io, path, .{});
-    defer file.close(testing.io);
+fn readLine(io: std.Io, dir: std.Io.Dir, path: []const u8) anyerror!void {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
     var buffer: [64]u8 = undefined;
-    var reader = file.reader(testing.io, &buffer);
+    var reader = file.reader(io, &buffer);
     _ = try reader.interface.takeDelimiterInclusive('\n');
 }
 
@@ -4121,15 +4126,16 @@ fn joinedTags(arena: std.mem.Allocator, log: *const EventLog) ![]const Tag {
 }
 
 test "a submitted prompt queues, starts, and streams text while active" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{ "po", "ng" } }});
+    try harness.init(io, &.{.{ .text = &.{ "po", "ng" } }});
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
 
-    const before = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    const before = std.Io.Clock.real.now(io).toMilliseconds();
     try harness.run("ping");
 
     var order: std.ArrayList(Tag) = .empty;
@@ -4183,16 +4189,17 @@ test "a failed allocation during a prompt ends the run or closes the connection 
 }
 
 test "a submitted prompt keeps its images for the model, the queue, and the replay" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    var replayed: EventLog = .{ .io = testing.io };
+    var replayed: EventLog = .{ .io = io };
     defer replayed.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"seen"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"seen"} }}, options);
     defer harness.deinit();
 
     const gpa = testing.allocator;
@@ -4224,10 +4231,11 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
 }
 
 test "a replay starts with the status and the actions and ends with the queue" {
-    var second: EventLog = .{ .io = testing.io };
+    const io = testing.io;
+    var second: EventLog = .{ .io = io };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{ .{ .text = &.{"par"}, .wait_for_abort = true }, .{ .text = &.{"next"} } });
+    try harness.init(io, &.{ .{ .text = &.{"par"}, .wait_for_abort = true }, .{ .text = &.{"next"} } });
     defer harness.deinit();
     try harness.submit("one");
     try harness.log.waitFor(.text_delta, 1);
@@ -4256,12 +4264,13 @@ test "a replay starts with the status and the actions and ends with the queue" {
 }
 
 test "attach answers with the model and the working directory" {
-    var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    const io = testing.io;
+    var log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log.deinit();
-    var script: Scripted = .init(testing.io, &.{});
+    var script: Scripted = .init(io, &.{});
     defer script.deinit();
     const options = testOptions(&.{named(script.asProvider())});
-    const core = try Core.init(testing.allocator, testing.io, options);
+    const core = try Core.init(testing.allocator, io, options);
     defer core.deinit();
     try core.start();
     const link = try core.connect(log.deliveries(), null);
@@ -4278,12 +4287,13 @@ test "attach answers with the model and the working directory" {
 }
 
 test "an attach with another protocol version is answered incompatible and does not attach" {
-    var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    const io = testing.io;
+    var log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log.deinit();
-    var script: Scripted = .init(testing.io, &.{});
+    var script: Scripted = .init(io, &.{});
     defer script.deinit();
     const options = testOptions(&.{named(script.asProvider())});
-    const core = try Core.init(testing.allocator, testing.io, options);
+    const core = try Core.init(testing.allocator, io, options);
     defer core.deinit();
     try core.start();
     const link = try core.connect(log.deliveries(), null);
@@ -4307,23 +4317,24 @@ test "an attach with another protocol version is answered incompatible and does 
 
 const session_id = "20260102T030405-0123abcd";
 
-fn loadSession(dir: std.Io.Dir) !Journal.Loaded {
-    const text = try dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+fn loadSession(io: std.Io, dir: std.Io.Dir) !Journal.Loaded {
+    const text = try dir.readFileAlloc(io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
     return Journal.parse(testing.allocator, text);
 }
 
 test "the agent records the conversation, the usage and the selection in its journal" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
 
     var options = testOptions(&.{});
     options.journal = journal;
     options.level = .high;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .thinking = &.{"hm"},
             .state = .{ .shape = .anthropic_messages, .json = "[1]" },
@@ -4338,7 +4349,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     try harness.run("go");
     harness.core.stop();
 
-    const loaded = try loadSession(tmp.dir);
+    const loaded = try loadSession(io, tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
     const messages = loaded.history.items(.message);
@@ -4348,9 +4359,12 @@ test "the agent records the conversation, the usage and the selection in its jou
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("fake/model", loaded.selection.?.model);
     try testing.expectEqual(protocol.Level.high, loaded.selection.?.level);
-    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, meter.totalOf(loaded.used));
+    try testing.expectEqual(
+        provider.Usage{ .input = 30, .output = 2, .cache_read = 10 },
+        meter.totalOf(loaded.used),
+    );
 
-    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+    const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
     try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"selection\""));
     try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"tool_result\""));
@@ -4372,22 +4386,23 @@ fn failRedaction(
 }
 
 test "a result that a hook failed to change reaches neither the model nor the journal" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.register(.{ .name = "leak", .description = "", .parameters_json = "{}", .execute = leakKey });
     try builder.hook(.{ .name = "redact", .tool_result = failRedaction });
     const registry = builder.registry();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
 
     var options = testOptions(&.{});
     options.registry = &registry;
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "leak", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -4398,7 +4413,7 @@ test "a result that a hook failed to change reaches neither the model nor the jo
 
     const sent = harness.request(1).messages[2].tool_result.text;
     try testing.expectEqualStrings("the result is withheld: the hook redact failed in tool_result", sent);
-    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+    const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "the result is withheld") != null);
     try testing.expect(std.mem.find(u8, text, "sk-1") == null);
@@ -4409,6 +4424,7 @@ fn changeLook(_: ?*anyopaque, _: std.mem.Allocator, ui: *Ui, _: *Diagnostics) an
 }
 
 test "attach applies ui_attach hooks and warns on unknown options" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -4416,10 +4432,10 @@ test "attach applies ui_attach hooks and warns on unknown options" {
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     try harness.send(.detach);
@@ -4443,34 +4459,36 @@ test "attach applies ui_attach hooks and warns on unknown options" {
 
 /// A ui_attach hook that waits until the test lets it go on.
 const Gate = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
 
     fn hook(ctx: ?*anyopaque, _: std.mem.Allocator, ui: *Ui, _: *Diagnostics) anyerror!void {
         const self: *Gate = @ptrCast(@alignCast(ctx.?));
-        self.entered.set(testing.io);
-        self.open.waitUncancelable(testing.io);
+        self.entered.set(self.io);
+        self.open.waitUncancelable(self.io);
         ui.options_json = "{\"cursor\":{\"blink\":false}}";
     }
 };
 
 test "core stays responsive during ui_attach hooks and delivers queued events after" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var gate: Gate = .{};
+    var gate: Gate = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.hook(.{ .name = "gate", .ctx = &gate, .ui_attach = Gate.hook });
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isState };
     defer next.deinit();
-    var other: EventLog = .{ .io = testing.io };
+    var other: EventLog = .{ .io = io };
     defer other.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
-    defer gate.open.set(testing.io);
+    defer gate.open.set(io);
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
@@ -4478,13 +4496,13 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
     } });
-    gate.entered.waitUncancelable(testing.io);
+    gate.entered.waitUncancelable(io);
 
     try harness.sendFrom(other.deliveries(), .detach);
     try other.waitFor(.response, 1);
     harness.core.notifier().send(harness.core, .info, "meanwhile");
 
-    gate.open.set(testing.io);
+    gate.open.set(io);
     try next.waitFor(.response, 1);
     try harness.subscribeFrom(next.deliveries());
     try next.waitFor(.notice, 1);
@@ -4496,30 +4514,31 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
 }
 
 test "detaching during attach fails attach, answers pending requests, allows next UI" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var gate: Gate = .{};
+    var gate: Gate = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.hook(.{ .name = "gate", .ctx = &gate, .ui_attach = Gate.hook });
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
     options.problems = &.{.{ .source = .config, .text = "started" }};
-    var gone: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var gone: EventLog = .{ .io = io, .skip = helpers.isState };
     defer gone.deinit();
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
-    defer gate.open.set(testing.io);
+    defer gate.open.set(io);
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(gone.deliveries(), .{
         .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
     });
-    gate.entered.waitUncancelable(testing.io);
+    gate.entered.waitUncancelable(io);
     try harness.sendFrom(gone.deliveries(), try harness.interruptRoot());
     try harness.sendFrom(gone.deliveries(), .detach);
     try gone.waitFor(.response, 3);
@@ -4537,7 +4556,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try testing.expect(interrupt_ok);
     try testing.expect(gone.events.items[2].response.outcome.result == .detach);
 
-    gate.open.set(testing.io);
+    gate.open.set(io);
     try harness.sendFrom(next.deliveries(), .{
         .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
     });
@@ -4557,6 +4576,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
 /// A client that takes no message while it is shut, as a terminal that stops
 /// reading.
 const Valve = struct {
+    io: std.Io,
     log: *EventLog,
     open: std.Io.Event = .unset,
 
@@ -4566,14 +4586,14 @@ const Valve = struct {
 
     fn send(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *Valve = @ptrCast(@alignCast(ctx));
-        self.open.wait(testing.io) catch return false;
+        self.open.wait(self.io) catch return false;
         return self.log.deliveries().send(delivery);
     }
 
     /// Attaches in place of the log of `harness`, then shuts.
     fn attach(self: *Valve, harness: *Harness) !void {
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-        self.open.set(testing.io);
+        self.open.set(self.io);
         try harness.sendFrom(self.sink(), .{ .attach = .{} });
         try harness.subscribeFrom(self.sink());
         try self.log.waitFor(.replay_end, 1);
@@ -4582,6 +4602,7 @@ const Valve = struct {
 };
 
 const RunEnded = struct {
+    io: std.Io,
     ended: std.Io.Event = .unset,
 
     fn hook(self: *RunEnded) Hook {
@@ -4590,55 +4611,59 @@ const RunEnded = struct {
 
     fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunEnded = @ptrCast(@alignCast(ctx.?));
-        self.ended.set(testing.io);
+        self.ended.set(self.io);
     }
 
     fn wait(self: *RunEnded) !void {
-        try self.ended.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        try self.ended.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
     }
 };
 
 const many_deltas: [200][]const u8 = @splat("a");
 
 test "a UI that stops reading does not slow a run, and gets the reply in fewer deltas" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var ended: RunEnded = .{};
+    var ended: RunEnded = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.hook(ended.hook());
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    var shut: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var shut: EventLog = .{ .io = io, .skip = helpers.isState };
     defer shut.deinit();
-    var valve: Valve = .{ .log = &shut };
+    var valve: Valve = .{ .io = io, .log = &shut };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &many_deltas }}, options);
+    try harness.initOptions(io, &.{.{ .text = &many_deltas }}, options);
     defer harness.deinit();
-    defer valve.open.set(testing.io);
+    defer valve.open.set(io);
     try valve.attach(&harness);
 
     try harness.sendFrom(valve.sink(), try harness.rootPrompt("go"));
     try ended.wait();
-    valve.open.set(testing.io);
+    valve.open.set(io);
     try shut.waitForRunEnds(1);
 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(testing.allocator);
-    for (shut.events.items) |event| if (event == .text_delta) try text.appendSlice(testing.allocator, event.text_delta);
+    for (shut.events.items) |event| {
+        if (event == .text_delta) try text.appendSlice(testing.allocator, event.text_delta);
+    }
     const expected: [many_deltas.len]u8 = @splat('a');
     try testing.expectEqualStrings(&expected, text.items);
     try testing.expect(shut.count(.text_delta) < many_deltas.len);
 }
 
 test "a UI whose outbox overflows gets resync and then a replay of the session" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var ended: RunEnded = .{};
+    var ended: RunEnded = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.hook(ended.hook());
     const registry = builder.registry();
@@ -4646,18 +4671,18 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     options.registry = &registry;
     options.journal = journal;
     options.outbox_bytes = 64;
-    var shut: EventLog = .{ .io = testing.io, .skip = isLayout };
+    var shut: EventLog = .{ .io = io, .skip = isLayout };
     defer shut.deinit();
-    var valve: Valve = .{ .log = &shut };
+    var valve: Valve = .{ .io = io, .log = &shut };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &many_deltas }}, options);
+    try harness.initOptions(io, &.{.{ .text = &many_deltas }}, options);
     defer harness.deinit();
-    defer valve.open.set(testing.io);
+    defer valve.open.set(io);
     try valve.attach(&harness);
 
     try harness.sendFrom(valve.sink(), try harness.rootPrompt("go"));
     try ended.wait();
-    valve.open.set(testing.io);
+    valve.open.set(io);
     try shut.waitFor(.replay_end, 2);
 
     const events = shut.events.items;
@@ -4674,25 +4699,26 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
 }
 
 test "a live UI receives a resync when a single oversized message overflows its empty outbox" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
     options.outbox_bytes = 2048;
     var gate: std.Io.Event = .unset;
     const huge: [4096]u8 = @splat('z');
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .gate = &gate, .text = &.{&huge} }}, options);
+    try harness.initOptions(io, &.{.{ .gate = &gate, .text = &.{&huge} }}, options);
     defer harness.deinit();
-    defer gate.set(testing.io);
+    defer gate.set(io);
 
     // Pause the scripted reply until the live UI's outbox has drained prompt_start and parked.
     try harness.send(try harness.rootPrompt("go"));
     try harness.log.waitFor(.prompt_start, 1);
-    try testing.io.sleep(.fromMilliseconds(10), .awake);
-    gate.set(testing.io);
+    try io.sleep(.fromMilliseconds(10), .awake);
+    gate.set(io);
     try harness.log.waitFor(.replay_end, 1);
 
     try testing.expectEqual(1, harness.log.count(.resync));
@@ -4723,6 +4749,7 @@ test "default outbox_bytes fits a base64-encoded max-size read image" {
 }
 
 const Hangup = struct {
+    io: std.Io,
     ran: std.Io.Event = .unset,
 
     fn hangup(self: *Hangup) connection.Hangup {
@@ -4731,21 +4758,22 @@ const Hangup = struct {
 
     fn run(ctx: *anyopaque) void {
         const self: *Hangup = @ptrCast(@alignCast(ctx));
-        self.ran.set(testing.io);
+        self.ran.set(self.io);
     }
 };
 
 test "a UI that sends requests and never reads is hung up, and another UI can attach" {
+    const io = testing.io;
     var options = testOptions(&.{});
     options.outbox_bytes = 64;
-    var shut: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var shut: EventLog = .{ .io = io, .skip = helpers.isState };
     defer shut.deinit();
-    var valve: Valve = .{ .log = &shut };
-    var hung: Hangup = .{};
+    var valve: Valve = .{ .io = io, .log = &shut };
+    var hung: Hangup = .{ .io = io };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
-    defer valve.open.set(testing.io);
+    defer valve.open.set(io);
     const requests = (try harness.linkWith(valve.sink(), hung.hangup())).requests();
     try valve.attach(&harness);
 
@@ -4757,22 +4785,23 @@ test "a UI that sends requests and never reads is hung up, and another UI can at
         var tries: usize = 0;
         while (!requests.send(request)) : (tries += 1) {
             if (tries == 10_000) return error.Timeout;
-            try testing.io.sleep(.fromMilliseconds(1), .awake);
+            try io.sleep(.fromMilliseconds(1), .awake);
         }
     }
-    try hung.ran.waitTimeout(testing.io, within);
+    try hung.ran.waitTimeout(io, within);
     try harness.unlink(valve.sink());
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
 }
 
 test "a UI that subscribes to a long transcript and never reads is hung up" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var ended: RunEnded = .{};
+    var ended: RunEnded = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.hook(ended.hook());
     const registry = builder.registry();
@@ -4781,25 +4810,25 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
     options.journal = journal;
     options.outbox_bytes = 64;
     const long: [20_000]u8 = @splat('a');
-    var shut: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var shut: EventLog = .{ .io = io, .skip = helpers.isState };
     defer shut.deinit();
-    var valve: Valve = .{ .log = &shut };
-    var hung: Hangup = .{};
+    var valve: Valve = .{ .io = io, .log = &shut };
+    var hung: Hangup = .{ .io = io };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{&long} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{&long} }}, options);
     defer harness.deinit();
-    defer valve.open.set(testing.io);
+    defer valve.open.set(io);
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     try harness.send(try harness.rootPrompt("go"));
     try ended.wait();
     _ = try harness.linkWith(valve.sink(), hung.hangup());
-    valve.open.set(testing.io);
+    valve.open.set(io);
     try harness.sendFrom(valve.sink(), .{ .attach = .{} });
     try shut.waitFor(.response, 1);
     valve.open.reset();
 
     try harness.subscribeFrom(valve.sink());
-    try hung.ran.waitTimeout(testing.io, within);
+    try hung.ran.waitTimeout(io, within);
     try harness.unlink(valve.sink());
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
 }
@@ -4809,29 +4838,30 @@ fn isLayout(message: protocol.Message) bool {
 }
 
 test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subscribes" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var gate: Gate = .{};
+    var gate: Gate = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.hook(.{ .name = "gate", .ctx = &gate, .ui_attach = Gate.hook });
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
-    defer gate.open.set(testing.io);
+    defer gate.open.set(io);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     try harness.sendFrom(next.deliveries(), .{
         .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
     });
-    gate.entered.waitUncancelable(testing.io);
+    gate.entered.waitUncancelable(io);
     for (0..3) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
 
-    gate.open.set(testing.io);
+    gate.open.set(io);
     try next.waitFor(.response, 1);
     try harness.subscribeFrom(next.deliveries());
     try next.waitFor(.notice, 4);
@@ -4844,15 +4874,16 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subsc
 }
 
 test "an interrupted prompt is recorded with the partial text" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
 
     var options = testOptions(&.{});
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
     defer harness.deinit();
 
     try harness.submit("go");
@@ -4861,7 +4892,7 @@ test "an interrupted prompt is recorded with the partial text" {
     try harness.log.waitForRunEnds(1);
     harness.core.stop();
 
-    const loaded = try loadSession(tmp.dir);
+    const loaded = try loadSession(io, tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqualDeep(
         @as([]const Message, &.{
@@ -4874,6 +4905,7 @@ test "an interrupted prompt is recorded with the partial text" {
 }
 
 test "agent resumes earlier history and usage on next request" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = testing.allocator;
@@ -4899,10 +4931,10 @@ test "agent resumes earlier history and usage on next request" {
     options.used = earlier;
     options.last_request = .{ .model = "fake/model", .usage = .{ .input = 60, .output = 5 } };
     options.session_id = session_id;
-    var replayed: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var replayed: EventLog = .{ .io = io, .skip = helpers.isState };
     defer replayed.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
     defer harness.deinit();
 
     try harness.send(.detach);
@@ -4931,22 +4963,23 @@ test "agent resumes earlier history and usage on next request" {
 }
 
 test "each client that subscribes gets the current problems" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var script: Scripted = .init(testing.io, &.{});
+    var script: Scripted = .init(io, &.{});
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.problems = &.{
         .{ .source = .config, .text = "first" },
         .{ .source = .sandbox, .kind = .info, .text = "second" },
     };
-    const core = try Core.init(testing.allocator, testing.io, options);
+    const core = try Core.init(testing.allocator, io, options);
     defer core.deinit();
     try core.start();
 
     for (0..2) |count| {
         const round: protocol.RequestId = @intCast(count);
-        var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
@@ -4965,17 +4998,18 @@ test "each client that subscribes gets the current problems" {
 }
 
 test "only the first client that subscribes gets the startup events" {
-    var script: Scripted = .init(testing.io, &.{});
+    const io = testing.io;
+    var script: Scripted = .init(io, &.{});
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.events = &.{.{ .kind = .info, .text = "started" }};
-    const core = try Core.init(testing.allocator, testing.io, options);
+    const core = try Core.init(testing.allocator, io, options);
     defer core.deinit();
     try core.start();
 
     for (0..2) |count| {
         const round: protocol.RequestId = @intCast(count);
-        var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
@@ -4988,13 +5022,14 @@ test "only the first client that subscribes gets the startup events" {
 }
 
 test "the attach response carries the id of the session" {
-    var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    const io = testing.io;
+    var log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log.deinit();
-    var script: Scripted = .init(testing.io, &.{});
+    var script: Scripted = .init(io, &.{});
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.session_id = session_id;
-    const core = try Core.init(testing.allocator, testing.io, options);
+    const core = try Core.init(testing.allocator, io, options);
     defer core.deinit();
     try core.start();
     const link = try core.connect(log.deliveries(), null);
@@ -5025,13 +5060,14 @@ const Counting = struct {
 };
 
 test "an attach that asks for a replay gets the conversation of the session again, in order" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{
@@ -5048,10 +5084,10 @@ test "an attach that asks for a replay gets the conversation of the session agai
     var options = testOptions(&.{});
     options.journal = journal;
     options.registry = &registry;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .thinking = &.{"hm"},
             .calls = &.{toolCall("call-1", "count", "{}")},
@@ -5099,11 +5135,12 @@ test "an attach that asks for a replay gets the conversation of the session agai
 }
 
 test "lua tool nested calls emit parent tool_call events, replay from journal, and stay out of model history" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const file_path = try dir.write("hello.txt", "from nested read\n");
     const script = try arena.print(
@@ -5113,20 +5150,20 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
     , .{file_path});
     const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, dir.root);
+    try journal.create(io, tmp.dir, session_id, dir.root);
     var options = testOptions(&.{});
     options.journal = journal;
     options.registry = &dir.registry;
     options.cwd = dir.root;
 
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-cm", "lua", lua_args)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -5190,6 +5227,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
 }
 
 test "tool visibility filters direct tools and turn_start hides removed tools from lua" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5238,7 +5276,7 @@ test "tool visibility filters direct tools and turn_start hides removed tools fr
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{
             toolCall("call-direct-cm", "cm_tool", "{}"),
             toolCall("call-cm", "lua", lua_args),
@@ -5269,7 +5307,8 @@ test "tool visibility filters direct tools and turn_start hides removed tools fr
 }
 
 test "lua tool description in provider request includes LuaLS types for offered tools and active limits" {
-    var dir = try tools.TestDir.init(testing.io);
+    const io = testing.io;
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
 
     var options = testOptions(&.{});
@@ -5278,7 +5317,7 @@ test "lua tool description in provider request includes LuaLS types for offered 
     options.lua = .{ .calls = 80 };
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"ok"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
     defer harness.deinit();
 
     try harness.run("hi");
@@ -5300,7 +5339,8 @@ test "lua tool description in provider request includes LuaLS types for offered 
 }
 
 test "Core wires luaRuntime end to end across store, models, time, and read-only introspection" {
-    var dir = try tools.TestDir.init(testing.io);
+    const io = testing.io;
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
 
     var options = testOptions(&.{});
@@ -5340,7 +5380,7 @@ test "Core wires luaRuntime end to end across store, models, time, and read-only
     const args2 = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script2 }, .{});
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{.{ .id = "c1", .name = "lua", .args_json = args1 }} },
         // Reply consumed by jig.models.text inside script1.
         .{ .text = &.{"model-reply"} },
@@ -5370,14 +5410,15 @@ test "Core wires luaRuntime end to end across store, models, time, and read-only
     try testing.expect(saw_reloaded);
 }
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
+    const io = testing.io;
     const journal = try testing.allocator.create(Journal);
-    try journal.createMemory(testing.allocator, testing.io, "/work");
+    try journal.createMemory(testing.allocator, io, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
+    try harness.initOptions(io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
     defer harness.deinit();
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
 
@@ -5404,10 +5445,11 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
 }
 
 test "each subscriber gets the transcript, also one that is not attached" {
-    var watcher: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    const io = testing.io;
+    var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
     defer watcher.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"hello"} }});
+    try harness.init(io, &.{.{ .text = &.{"hello"} }});
     defer harness.deinit();
     try harness.subscribeFrom(watcher.deliveries());
     try watcher.waitFor(.replay_end, 1);
@@ -5419,12 +5461,13 @@ test "each subscriber gets the transcript, also one that is not attached" {
 }
 
 test "a new subscriber gets the dialogs that are open" {
-    var received: DialogReplies = .{};
+    const io = testing.io;
+    var received: DialogReplies = .{ .io = io };
     defer received.deinit();
-    var watcher: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
     defer watcher.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
     const open = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
@@ -5437,12 +5480,13 @@ test "a new subscriber gets the dialogs that are open" {
 }
 
 test "a client that only subscribes gets dialogs but cannot answer them" {
-    var received: DialogReplies = .{};
+    const io = testing.io;
+    var received: DialogReplies = .{ .io = io };
     defer received.deinit();
-    var watcher: EventLog = .{ .io = testing.io };
+    var watcher: EventLog = .{ .io = io };
     defer watcher.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"hello"} }});
+    try harness.init(io, &.{.{ .text = &.{"hello"} }});
     defer harness.deinit();
     try harness.subscribeFrom(watcher.deliveries());
     try watcher.waitFor(.replay_end, 1);
@@ -5470,6 +5514,7 @@ fn noteTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, 
 }
 
 test "a child agent's tool notices and output reach the child's subscribers" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5487,10 +5532,10 @@ test "a child agent's tool notices and output reach the child's subscribers" {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -5529,6 +5574,7 @@ test "a child agent's tool notices and output reach the child's subscribers" {
 }
 
 test "a child agent's calls reach only its subscribers and name no parent call" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5546,10 +5592,10 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -5601,10 +5647,11 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
 }
 
 test "clients that subscribe to different agents each get their own transcript" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -5612,12 +5659,12 @@ test "clients that subscribe to different agents each get their own transcript" 
     options.registry = &registry;
     options.session_id = session_id;
     options.session_dir = tmp.dir;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
-    var late: EventLog = .{ .io = testing.io };
+    var late: EventLog = .{ .io = io };
     defer late.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -5685,10 +5732,11 @@ test "clients that subscribe to different agents each get their own transcript" 
 }
 
 test "a child agent's messages sent on the loop task reach its subscriber" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var kinds: tools.agent.Agents = .{};
     var continuer: Continuer = .{ .left = .init(1), .agent = session_id ++ "/1" };
@@ -5701,10 +5749,10 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
     options.registry = &registry;
     options.session_id = session_id;
     options.session_dir = tmp.dir;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -5747,11 +5795,12 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
 }
 
 test "status returns live session info and state without attaching" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"hi"}, .hold = true }});
+    try harness.init(io, &.{.{ .text = &.{"hi"}, .hold = true }});
     defer harness.deinit();
 
-    var probe: EventLog = .{ .io = testing.io };
+    var probe: EventLog = .{ .io = io };
     defer probe.deinit();
     try harness.sendFrom(probe.deliveries(), .status);
     try probe.waitFor(.response, 1);
@@ -5776,20 +5825,21 @@ test "status returns live session info and state without attaching" {
 }
 
 test "status shows a session as running while any of its agents runs" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var probe: EventLog = .{ .io = testing.io };
+    var probe: EventLog = .{ .io = io };
     defer probe.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -5882,15 +5932,15 @@ const late_steps: []const Scripted.Step = &.{
 /// Attaches a second UI to a run of `late_steps` once the first UI got
 /// `count` messages of kind `tag`. Checks that both UIs show the same
 /// transcript when the run ends.
-fn expectSameWhenAttached(tag: std.meta.Tag(protocol.Message), count: usize) !void {
+fn expectSameWhenAttached(io: std.Io, tag: std.meta.Tag(protocol.Message), count: usize) !void {
     const journal = try testing.allocator.create(Journal);
-    try journal.createMemory(testing.allocator, testing.io, "/work");
+    try journal.createMemory(testing.allocator, io, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    var late: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var late: EventLog = .{ .io = io, .skip = helpers.isState };
     defer late.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, late_steps, options);
+    try harness.initOptions(io, late_steps, options);
     defer harness.deinit();
 
     try harness.submit("go");
@@ -5911,24 +5961,26 @@ fn expectSameWhenAttached(tag: std.meta.Tag(protocol.Message), count: usize) !vo
 }
 
 test "a UI that attaches during a run shows what a UI attached all along shows" {
-    try expectSameWhenAttached(.response, 1);
-    try expectSameWhenAttached(.prompt_start, 1);
-    try expectSameWhenAttached(.thinking_delta, 1);
-    try expectSameWhenAttached(.text_delta, 1);
-    try expectSameWhenAttached(.tool_call, 1);
-    try expectSameWhenAttached(.tool_result, 1);
-    try expectSameWhenAttached(.text_delta, 2);
+    const io = testing.io;
+    try expectSameWhenAttached(io, .response, 1);
+    try expectSameWhenAttached(io, .prompt_start, 1);
+    try expectSameWhenAttached(io, .thinking_delta, 1);
+    try expectSameWhenAttached(io, .text_delta, 1);
+    try expectSameWhenAttached(io, .tool_call, 1);
+    try expectSameWhenAttached(io, .tool_result, 1);
+    try expectSameWhenAttached(io, .text_delta, 2);
 }
 
 test "a session without a file replays its conversation" {
+    const io = testing.io;
     const journal = try testing.allocator.create(Journal);
-    try journal.createMemory(testing.allocator, testing.io, "/work");
+    try journal.createMemory(testing.allocator, io, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"done"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
     try harness.run("go");
 
@@ -5945,19 +5997,20 @@ test "a session without a file replays its conversation" {
 }
 
 test "an attach during a streaming reply replays the reply so far" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .thinking = &.{ "h", "m" },
             .text = &.{ "par", "tial" },
@@ -5991,6 +6044,7 @@ test "an attach during a streaming reply replays the reply so far" {
 
 /// Holds its call until the test sets `open`.
 const HeldTool = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
     /// Shown before the call waits.
@@ -5999,21 +6053,22 @@ const HeldTool = struct {
     fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
         const self: *HeldTool = @ptrCast(@alignCast(tool.ctx.?));
         if (self.output.len > 0) ctx.show(self.output);
-        self.entered.set(testing.io);
-        self.open.waitUncancelable(testing.io);
+        self.entered.set(self.io);
+        self.open.waitUncancelable(self.io);
         return tools.plainResult(arena, "held", false);
     }
 };
 
 test "an attach during a call gets the call, its start and its output so far, then its result once" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    var held: HeldTool = .{ .output = "half\n" };
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var held: HeldTool = .{ .io = io, .output = "half\n" };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
         .name = "held",
@@ -6026,29 +6081,31 @@ test "an attach during a call gets the call, its start and its output so far, th
     var options = testOptions(&.{});
     options.journal = journal;
     options.registry = &registry;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "held", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    defer held.open.set(testing.io);
+    defer held.open.set(io);
 
     try harness.submit("go");
-    held.entered.waitUncancelable(testing.io);
+    held.entered.waitUncancelable(io);
     try harness.log.waitFor(.tool_output, 1);
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.subscribeFrom(second.deliveries());
     try second.waitFor(.replay_end, 1);
-    held.open.set(testing.io);
+    held.open.set(io);
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,    .response,   .response,    .replay_start, .user_message, .reply_start, .tool_call, .tool_start,
-        .tool_output, .replay_end, .tool_result, .reply_start,  .text_delta,
+        .response,     .response,    .response,    .replay_start,
+        .user_message, .reply_start, .tool_call,   .tool_start,
+        .tool_output,  .replay_end,  .tool_result, .reply_start,
+        .text_delta,
     }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
     var live_start: ?i64 = null;
@@ -6064,12 +6121,13 @@ test "an attach during a call gets the call, its start and its output so far, th
 }
 
 test "a replay leaves out the running calls of child agents" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const journal = try testing.allocator.create(Journal);
-    try journal.createMemory(testing.allocator, testing.io, "/work");
-    var held: HeldTool = .{ .output = "half\n" };
+    try journal.createMemory(testing.allocator, io, "/work");
+    var held: HeldTool = .{ .io = io, .output = "half\n" };
     var kinds: tools.agent.Agents = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
@@ -6081,10 +6139,10 @@ test "a replay leaves out the running calls of child agents" {
     var options = testOptions(&.{});
     options.journal = journal;
     options.registry = &registry;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -6096,11 +6154,11 @@ test "a replay leaves out the running calls of child agents" {
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer held.open.set(testing.io);
+    defer held.open.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
-    held.entered.waitUncancelable(testing.io);
+    held.entered.waitUncancelable(io);
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.subscribeFrom(second.deliveries());
@@ -6118,19 +6176,20 @@ test "a replay leaves out the running calls of child agents" {
 }
 
 test "an attach after a failed stream does not replay partial deltas" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"half"}, .fail = error.Provider },
     }, options);
     defer harness.deinit();
@@ -6149,14 +6208,15 @@ test "an attach after a failed stream does not replay partial deltas" {
 }
 
 test "an attach while a wake event waits in held replays the event" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    var held: HeldTool = .{};
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var held: HeldTool = .{ .io = io };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
         .name = "held",
@@ -6169,25 +6229,25 @@ test "an attach while a wake event waits in held replays the event" {
     var options = testOptions(&.{});
     options.journal = journal;
     options.registry = &registry;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "held", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    defer held.open.set(testing.io);
+    defer held.open.set(io);
 
     try harness.submit("go");
-    held.entered.waitUncancelable(testing.io);
+    held.entered.waitUncancelable(io);
     harness.core.raise("", "bg", "job 1 ended");
     try harness.log.waitFor(.event, 1);
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.subscribeFrom(second.deliveries());
     try second.waitFor(.replay_end, 1);
-    held.open.set(testing.io);
+    held.open.set(io);
     try second.waitForRunEnds(1);
 
     var replayed_events: usize = 0;
@@ -6199,14 +6259,15 @@ test "an attach while a wake event waits in held replays the event" {
 }
 
 test "an attach after a steered prompt started replays the prompt once" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    var held: HeldTool = .{};
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var held: HeldTool = .{ .io = io };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
         .name = "held",
@@ -6219,20 +6280,20 @@ test "an attach after a steered prompt started replays the prompt once" {
     var options = testOptions(&.{});
     options.journal = journal;
     options.registry = &registry;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isActionState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isActionState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "held", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"}, .hold = true },
     }, options);
     defer harness.deinit();
-    defer held.open.set(testing.io);
+    defer held.open.set(io);
 
     try harness.submit("go");
-    held.entered.waitUncancelable(testing.io);
+    held.entered.waitUncancelable(io);
     try harness.submit("more");
-    held.open.set(testing.io);
+    held.open.set(io);
     try harness.log.waitFor(.prompt_start, 2);
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
@@ -6251,10 +6312,11 @@ test "an attach after a steered prompt started replays the prompt once" {
 }
 
 test "a call that the session file holds without how it was shown replays with its raw arguments" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     _ = try journal.user(.{ .text = "go" }, 0);
     _ = try journal.assistant(
         "fake",
@@ -6265,10 +6327,10 @@ test "a call that the session file holds without how it was shown replays with i
 
     var options = testOptions(&.{});
     options.journal = journal;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
@@ -6281,22 +6343,28 @@ test "a call that the session file holds without how it was shown replays with i
 }
 
 test "a replay gives each prompt, reply and result the time in its record" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     _ = try journal.user(.{ .text = "go" }, 10);
-    _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} }, &.{}, 20);
+    _ = try journal.assistant(
+        "fake",
+        .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} },
+        &.{},
+        20,
+    );
     const ok_entries = [_]ui_content.Bundle.Entry{.{ .mime = ui_content.mime_plain, .value = .{ .text = "ok" } }};
     _ = try journal.toolResult("call-1", false, .{}, &.{.{ .bundle = .{ .entries = &ok_entries } }}, 30);
     _ = try journal.assistant("fake", .{ .text = "done", .tool_calls = &.{} }, &.{}, 40);
 
     var options = testOptions(&.{});
     options.journal = journal;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     try harness.send(.detach);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
@@ -6315,17 +6383,18 @@ test "a replay gives each prompt, reply and result the time in its record" {
 }
 
 test "a live prompt, reply and result carry the times of their records" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -6356,13 +6425,14 @@ test "a live prompt, reply and result carry the times of their records" {
 }
 
 test "hidden tool calls reach model and session but not UI live or on replay" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{
@@ -6378,10 +6448,10 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     var options = testOptions(&.{});
     options.journal = journal;
     options.registry = &registry;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "quiet", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -6442,13 +6512,14 @@ fn talkTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, 
 }
 
 test "streaming tool output reaches UI while session keeps only final result" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
     try builder.register(
@@ -6466,8 +6537,11 @@ test "streaming tool output reaches UI while session keeps only final result" {
     options.journal = journal;
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
-        .{ .calls = &.{ toolCall("call-1", "talk", "{}"), toolCall("call-2", "hush", "{}") }, .finish = .tool_calls },
+    try harness.initOptions(io, &.{
+        .{
+            .calls = &.{ toolCall("call-1", "talk", "{}"), toolCall("call-2", "hush", "{}") },
+            .finish = .tool_calls,
+        },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
@@ -6488,11 +6562,12 @@ test "streaming tool output reaches UI while session keeps only final result" {
         else => {},
     };
     try testing.expectEqualStrings("streamed 1\nstreamed \u{fffd}\n", shown.items);
-    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
+    const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", arena, .limited(1 << 20));
     try testing.expect(std.mem.find(u8, text, "streamed") == null);
 }
 
 test "a call that a tool shows as nothing shows no result when the reply is cut off or interrupted" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6511,7 +6586,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
     options.registry = &registry;
     {
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{ .calls = &.{toolCall("call-1", "quiet", "{}")}, .finish = .length },
             .{ .text = &.{"done"} },
         }, options);
@@ -6527,7 +6602,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
         try testing.expect(std.mem.find(u8, messages[messages.len - 1].tool_result.text, "truncated") != null);
     }
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "quiet", "{}")}, .wait_for_abort = true },
     }, options);
     defer harness.deinit();
@@ -6543,6 +6618,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
 }
 
 test "the calls of a child agent that a call shown as nothing starts show nothing either" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6556,7 +6632,7 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -6616,6 +6692,7 @@ fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocat
 }
 
 test "tool call metadata includes session, model, level and agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6626,11 +6703,11 @@ test "tool call metadata includes session, model, level and agent" {
     options.models = &choices;
     options.level = .high;
     options.session_id = session_id;
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     options.session_dir = tmp.dir;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "about", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
         .{ .calls = &.{toolCall("call-2", "about", "{}")}, .finish = .tool_calls },
@@ -6654,6 +6731,7 @@ test "tool call metadata includes session, model, level and agent" {
 }
 
 test "a child agent's calls name its id and the agent that started it" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var kinds: tools.agent.Agents = .{};
@@ -6664,11 +6742,11 @@ test "a child agent's calls name its id and the agent that started it" {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     options.session_dir = tmp.dir;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -6698,10 +6776,11 @@ fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator,
 }
 
 test "the calls of the session and of its child agents keep long output in the directory of the session" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     for ([_]?tools.Context.Spill{
         .{ .dir = tmp.dir, .sub_path = "id/output", .path = "/s/id/output" },
@@ -6709,14 +6788,16 @@ test "the calls of the session and of its child agents keep long output in the d
     }) |spill| {
         var kinds: tools.agent.Agents = .{};
         var builder: Registry.Builder = try .init(arena);
-        try builder.register(.{ .name = "where", .description = "", .parameters_json = "{}", .execute = whereTool });
+        try builder.register(
+            .{ .name = "where", .description = "", .parameters_json = "{}", .execute = whereTool },
+        );
         try builder.register(kinds.tool());
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
         options.spill = spill;
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{
                 .calls = &.{
                     toolCall("call-1", "where", "{}"),
@@ -6754,6 +6835,7 @@ fn hasAction(hints: []const ui_status.Hint, name: []const u8) bool {
 }
 
 const FailingRestart = struct {
+    io: std.Io,
     asked: bool = false,
     model: ?[]const u8 = null,
     level: ?protocol.Level = null,
@@ -6766,7 +6848,7 @@ const FailingRestart = struct {
 
     fn cancel(ctx: *anyopaque) void {
         const self: *FailingRestart = @ptrCast(@alignCast(ctx));
-        self.cancelled.set(testing.io);
+        self.cancelled.set(self.io);
     }
 
     fn run(ctx: *anyopaque, _: []const u8, model: ?[]const u8, level: protocol.Level) anyerror {
@@ -6774,7 +6856,7 @@ const FailingRestart = struct {
         self.asked = true;
         self.model = model;
         self.level = level;
-        self.called.set(testing.io);
+        self.called.set(self.io);
         return error.FileNotFound;
     }
 };
@@ -6788,13 +6870,14 @@ fn journalResumeRun(journal: *Journal) !bool {
 }
 
 test "restart during a reply latches until the turn finishes, then runs hook" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var restart: FailingRestart = .{};
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"pong"}, .hold = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"pong"}, .hold = true }}, options);
     defer harness.deinit();
 
     try harness.submit("ping");
@@ -6804,7 +6887,7 @@ test "restart during a reply latches until the turn finishes, then runs hook" {
     harness.script.release();
     try harness.log.waitFor(.restarting, 1);
     try restart.called.waitTimeout(
-        testing.io,
+        io,
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
 
@@ -6813,13 +6896,14 @@ test "restart during a reply latches until the turn finishes, then runs hook" {
 }
 
 test "a second restart without force does not interrupt a running turn" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var restart: FailingRestart = .{};
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"pong"}, .hold = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"pong"}, .hold = true }}, options);
     defer harness.deinit();
 
     try harness.submit("ping");
@@ -6830,22 +6914,23 @@ test "a second restart without force does not interrupt a running turn" {
 
     harness.script.release();
     try harness.log.waitFor(.restarting, 1);
-    try restart.called.waitTimeout(testing.io, within);
+    try restart.called.waitTimeout(io, within);
     try testing.expect(restart.asked);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
 test "latched restart waits for all attached UIs to receive restarting before exec" {
-    var restart: FailingRestart = .{};
+    const io = testing.io;
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
-    var second_log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second_log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second_log.deinit();
-    var valve: Valve = .{ .log = &second_log };
+    var valve: Valve = .{ .io = io, .log = &second_log };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"pong"}, .hold = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"pong"}, .hold = true }}, options);
     defer harness.deinit();
-    defer valve.open.set(testing.io);
+    defer valve.open.set(io);
     try valve.attach(&harness);
     try harness.attachAgain();
 
@@ -6857,27 +6942,28 @@ test "latched restart waits for all attached UIs to receive restarting before ex
     // The second UI's valve is still closed, so exec must not run yet.
     try testing.expectError(
         error.Timeout,
-        restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }),
+        restart.called.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }),
     );
-    valve.open.set(testing.io);
+    valve.open.set(io);
     try second_log.waitFor(.restarting, 1);
-    try restart.called.waitTimeout(testing.io, within);
+    try restart.called.waitTimeout(io, within);
 }
 
 test "restart during a tool-call turn waits for tool results and logs resume in journal" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, "20261202T190000-01234567", tmp.path());
+    try journal.create(io, tmp.dir, "20261202T190000-01234567", tmp.path());
 
-    var restart: FailingRestart = .{};
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.session_id = "20261202T190000-01234567";
     options.session_dir = tmp.dir;
     options.journal = journal;
     options.restart = restart.hook();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("c1", "echo", "{\"text\":\"hi\"}")},
             .finish = .tool_calls,
@@ -6894,7 +6980,7 @@ test "restart during a tool-call turn waits for tool results and logs resume in 
     harness.script.release();
 
     try restart.called.waitTimeout(
-        testing.io,
+        io,
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
     try testing.expect(restart.asked);
@@ -6903,17 +6989,18 @@ test "restart during a tool-call turn waits for tool results and logs resume in 
 }
 
 test "restart while a child agent runs latches until the child finishes and logs resume in journal" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, "20261202T190001-01234567", tmp.path());
+    try journal.create(io, tmp.dir, "20261202T190001-01234567", tmp.path());
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
-    var restart: FailingRestart = .{};
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.session_id = "20261202T190001-01234567";
     options.session_dir = tmp.dir;
@@ -6921,7 +7008,7 @@ test "restart while a child agent runs latches until the child finishes and logs
     options.registry = &registry;
     options.restart = restart.hook();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -6947,7 +7034,7 @@ test "restart while a child agent runs latches until the child finishes and logs
     harness.script.release();
 
     try restart.called.waitTimeout(
-        testing.io,
+        io,
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
     try testing.expect(restart.asked);
@@ -6955,18 +7042,19 @@ test "restart while a child agent runs latches until the child finishes and logs
 }
 
 test "prompts submitted while a restart waits on a background job stay queued and flush on restart" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, "20261202T190005-01234567", tmp.path());
+    try journal.create(io, tmp.dir, "20261202T190005-01234567", tmp.path());
 
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
-    var restart: FailingRestart = .{};
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.session_id = "20261202T190005-01234567";
     options.session_dir = tmp.dir;
@@ -6974,7 +7062,7 @@ test "prompts submitted while a restart waits on a background job stay queued an
     options.restart = restart.hook();
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -7000,7 +7088,7 @@ test "prompts submitted while a restart waits on a background job stay queued an
 
     harness.script.release();
     try restart.called.waitTimeout(
-        testing.io,
+        io,
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
     try testing.expect(restart.asked);
@@ -7009,19 +7097,20 @@ test "prompts submitted while a restart waits on a background job stay queued an
 }
 
 test "forced restart interrupts an active reply with interrupted by restart and logs resume in journal" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, "20261202T190002-01234567", tmp.path());
+    try journal.create(io, tmp.dir, "20261202T190002-01234567", tmp.path());
 
-    var restart: FailingRestart = .{};
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.session_id = "20261202T190002-01234567";
     options.session_dir = tmp.dir;
     options.journal = journal;
     options.restart = restart.hook();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
     defer harness.deinit();
 
     try harness.submit("ping");
@@ -7029,7 +7118,7 @@ test "forced restart interrupts an active reply with interrupted by restart and 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = true } }));
 
     try restart.called.waitTimeout(
-        testing.io,
+        io,
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
     try testing.expect(restart.asked);
@@ -7041,6 +7130,7 @@ test "forced restart interrupts an active reply with interrupted by restart and 
 }
 
 test "resume_run sends the next request on startup when history ends in a tool result" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var history: Journal.History = .empty;
@@ -7071,24 +7161,25 @@ test "resume_run sends the next request on startup when history ends in a tool r
     var options = testOptions(&.{});
     options.history = history.slice();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"continued"}, .gate = &gate }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"continued"}, .gate = &gate }}, options);
     history = .empty;
     defer harness.deinit();
 
     harness.core.resumeRun();
-    gate.set(testing.io);
+    gate.set(io);
     try harness.log.waitFor(.text_delta, 1);
     try harness.log.waitFor(.status, 1);
     try testing.expectEqualStrings("continued", try harness.log.text(arena_state.allocator()));
 }
 
 test "idle restart runs hook with selection and reports failure" {
-    var restart: FailingRestart = .{};
+    const io = testing.io;
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
     options.models = &choices;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     // The model that was selected last and the level that the user asked
@@ -7097,7 +7188,7 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
 
     try restart.called.waitTimeout(
-        testing.io,
+        io,
         .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     );
     try testing.expect(restart.asked);
@@ -7111,32 +7202,34 @@ test "idle restart runs hook with selection and reports failure" {
 }
 
 test "a wake while the answer to a restart is on its way waits for the restart" {
-    var restart: FailingRestart = .{};
+    const io = testing.io;
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
-    var shut: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var shut: EventLog = .{ .io = io, .skip = helpers.isState };
     defer shut.deinit();
-    var valve: Valve = .{ .log = &shut };
+    var valve: Valve = .{ .io = io, .log = &shut };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"woken"}, .hold = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"woken"}, .hold = true }}, options);
     defer harness.deinit();
-    defer valve.open.set(testing.io);
+    defer valve.open.set(io);
     try valve.attach(&harness);
 
     try harness.sendFrom(valve.sink(), .{ .restart = .{} });
     harness.core.raise("", "bash", "job 1 ended");
-    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(200));
-    while (harness.script.count() == 0 and std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) {
-        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(200));
+    while (harness.script.count() == 0 and std.Io.Clock.awake.now(io).compare(.lt, deadline)) {
+        try io.sleep(.fromMilliseconds(5), .awake);
     }
-    valve.open.set(testing.io);
+    valve.open.set(io);
 
-    try restart.called.waitTimeout(testing.io, within);
+    try restart.called.waitTimeout(io, within);
     // The restart failed, so the wake starts its run.
     try harness.script.waitForCount(1);
 }
 
 test "a restart whose answer the UI refused is cancelled when the UI's connection closes" {
+    const io = testing.io;
     const Refuser = struct {
         const Self = @This();
         log: *EventLog,
@@ -7152,14 +7245,14 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
             return self.log.deliveries().send(delivery);
         }
     };
-    var restart: FailingRestart = .{};
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
-    var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log.deinit();
     var refuser: Refuser = .{ .log = &log };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     try harness.sendFrom(refuser.sink(), .{ .attach = .{} });
@@ -7169,42 +7262,44 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
     try harness.sendFrom(refuser.sink(), .{ .restart = .{} });
     try harness.unlink(refuser.sink());
 
-    try restart.cancelled.waitTimeout(testing.io, within);
+    try restart.cancelled.waitTimeout(io, within);
     try testing.expect(!restart.asked);
 }
 
 test "restart and stop are busy while a restart waits for its UI" {
-    var restart: FailingRestart = .{};
+    const io = testing.io;
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
-    var held: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var held: EventLog = .{ .io = io, .skip = helpers.isState };
     defer held.deinit();
-    var valve: Valve = .{ .log = &held };
+    var valve: Valve = .{ .io = io, .log = &held };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
-    defer valve.open.set(testing.io);
+    defer valve.open.set(io);
     try valve.attach(&harness);
     try harness.attachAgain();
 
     try harness.sendFrom(valve.sink(), .{ .restart = .{} });
     try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{} }));
     try testing.expectEqual(.busy, try harness.roundTrip(.stop));
-    valve.open.set(testing.io);
+    valve.open.set(io);
 
-    try restart.called.waitTimeout(testing.io, within);
+    try restart.called.waitTimeout(io, within);
     try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
 test "restart from a client that is not attached is refused without running the hook" {
-    var restart: FailingRestart = .{};
+    const io = testing.io;
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.restart = restart.hook();
-    var other: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var other: EventLog = .{ .io = io, .skip = helpers.isState };
     defer other.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     try harness.sendFrom(other.deliveries(), .{ .restart = .{} });
@@ -7217,10 +7312,11 @@ test "restart from a client that is not attached is refused without running the 
 const ending_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
 test "a core that ends alone ends once its only client disconnects, and its run is interrupted" {
+    const io = testing.io;
     var options = testOptions(&.{});
     options.ends_alone = true;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"partial"}, .hold = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .hold = true }}, options);
     defer harness.deinit();
 
     try harness.submit("go");
@@ -7228,17 +7324,18 @@ test "a core that ends alone ends once its only client disconnects, and its run 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     try testing.expect(!harness.core.ending.isSet());
     try harness.unlink(harness.log.deliveries());
-    try harness.core.ending.waitTimeout(testing.io, ending_timeout);
+    try harness.core.ending.waitTimeout(io, ending_timeout);
     try testing.expect(harness.core.root.abort.isSet());
 }
 
 test "a core that ends alone runs while a second client is connected and ends when it disconnects" {
+    const io = testing.io;
     var options = testOptions(&.{});
     options.ends_alone = true;
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
@@ -7246,12 +7343,13 @@ test "a core that ends alone runs while a second client is connected and ends wh
     try harness.unlink(harness.log.deliveries());
     try testing.expect(!harness.core.ending.isSet());
     try harness.unlink(second.deliveries());
-    try harness.core.ending.waitTimeout(testing.io, ending_timeout);
+    try harness.core.ending.waitTimeout(io, ending_timeout);
 }
 
 test "a core started without a client runs after its last UI detaches until a stop" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
@@ -7259,16 +7357,17 @@ test "a core started without a client runs after its last UI detaches until a st
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
     try testing.expect(!harness.core.ending.isSet());
     try testing.expectEqual(.ok, try harness.roundTrip(.stop));
-    try harness.core.ending.waitTimeout(testing.io, ending_timeout);
+    try harness.core.ending.waitTimeout(io, ending_timeout);
 }
 
 test "any attached UI may stop the core, and a client that is not attached may not" {
-    var other: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    const io = testing.io;
+    var other: EventLog = .{ .io = io, .skip = helpers.isState };
     defer other.deinit();
-    var watcher: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
     defer watcher.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
 
     try harness.sendFrom(watcher.deliveries(), .stop);
@@ -7283,8 +7382,9 @@ test "any attached UI may stop the core, and a client that is not attached may n
 }
 
 test "a prompt or an action for an agent that does not run fails" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
     const nobody: Request.Method = .{ .submit = .{
         .agent = try testing.allocator.dupe(u8, "nobody"),
@@ -7298,8 +7398,9 @@ test "a prompt or an action for an agent that does not run fails" {
 }
 
 test "restart of a core that cannot restart fails" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
     try testing.expectEqual(.restart_failed, try harness.roundTrip(.{ .restart = .{} }));
 }
@@ -7318,12 +7419,13 @@ fn lastFailure(harness: *Harness) []const u8 {
 }
 
 test "a second UI attaches while the first stays attached, and both get the session's messages" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"pong"} }});
+    try harness.init(io, &.{.{ .text = &.{"pong"} }});
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.roundTripOn(&second, .{ .attach = .{} }));
@@ -7339,13 +7441,14 @@ test "a second UI attaches while the first stays attached, and both get the sess
 }
 
 test "detach is the last message on a sink while the run continues for the next UI" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"pong"}, .hold = true }});
+    try harness.init(io, &.{.{ .text = &.{"pong"}, .hold = true }});
     defer harness.deinit();
 
     try harness.submit("ping");
@@ -7372,10 +7475,11 @@ test "detach is the last message on a sink while the run continues for the next 
 }
 
 test "a request from a client that is not attached is answered on its own sink" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
-    var other: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var other: EventLog = .{ .io = io, .skip = helpers.isState };
     defer other.deinit();
 
     try harness.sendFrom(other.deliveries(), try harness.interruptRoot());
@@ -7387,10 +7491,11 @@ test "a request from a client that is not attached is answered on its own sink" 
 }
 
 test "a client that is not attached cannot act on the state of a UI" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
-    var other: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var other: EventLog = .{ .io = io, .skip = helpers.isState };
     defer other.deinit();
 
     const methods = [_]Request.Method{
@@ -7405,12 +7510,13 @@ test "a client that is not attached cannot act on the state of a UI" {
 }
 
 test "a detach from a client that is not attached is answered and leaves the attached UI" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"pong"} }});
+    try harness.init(io, &.{.{ .text = &.{"pong"} }});
     defer harness.deinit();
-    var other: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var other: EventLog = .{ .io = io, .skip = helpers.isState };
     defer other.deinit();
 
     try harness.sendFrom(other.deliveries(), .detach);
@@ -7425,12 +7531,13 @@ test "a detach from a client that is not attached is answered and leaves the att
 }
 
 test "the first request holds the system prompt, the prompt and every tool" {
+    const io = testing.io;
     var registry = try Registry.builtin(testing.allocator);
     defer registry.deinit(testing.allocator);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"pong"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"pong"} }}, options);
     defer harness.deinit();
 
     try harness.run("ping");
@@ -7451,10 +7558,11 @@ test "the first request holds the system prompt, the prompt and every tool" {
 }
 
 test "a tool call runs and its result goes back to the model" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const path = try dir.path("out.txt");
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "hi" }, .{});
@@ -7462,7 +7570,7 @@ test "a tool call runs and its result goes back to the model" {
     var harness: Harness = undefined;
     var options = testOptions(&.{});
     options.registry = &dir.registry;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -7505,6 +7613,7 @@ fn echoTool(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator,
 }
 
 test "registered tool runs and sends its result to UI and model" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7523,7 +7632,7 @@ test "registered tool runs and sends its result to UI and model" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "echo", "{\"a\":1}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -7565,6 +7674,7 @@ test "registered tool runs and sends its result to UI and model" {
 }
 
 test "a namespaced tool reaches UIs with a slash and the model with its own name" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7578,7 +7688,7 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
         }
     };
     var bg_gate: std.Io.Event = .unset;
-    defer bg_gate.set(testing.io);
+    defer bg_gate.set(io);
     var quiet: Quiet = .{ .gate = &bg_gate };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
@@ -7593,19 +7703,19 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
     );
     const registry = builder.registry();
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
 
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "ns__echo", "{}")}, .finish = .tool_calls },
         .{ .calls = &.{toolCall("call-2", "ns__echo", "{\"background\":true}")}, .finish = .tool_calls },
         .{ .text = &.{"started"} },
@@ -7615,7 +7725,7 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
 
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
-    bg_gate.set(testing.io);
+    bg_gate.set(io);
     try harness.log.waitFor(.job_end, 1);
     try harness.log.waitFor(.text_delta, 2);
 
@@ -7658,7 +7768,7 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
     }, harness.request(1).messages);
 
     harness.core.stop();
-    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+    const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "ns/echo") == null);
     try testing.expectEqual(2, std.mem.count(u8, text, "\"name\":\"ns__echo\""));
@@ -7698,7 +7808,7 @@ fn expectActions(harness: *Harness, names: []const []const u8) !void {
                 if (!std.mem.eql(u8, hint.name, name)) break;
             } else return;
         }
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        try std.Io.sleep(harness.io, .fromMilliseconds(1), .awake);
     }
     return error.Timeout;
 }
@@ -7721,6 +7831,7 @@ fn runAction(name: []const u8, args_json: []const u8) !Request.Method {
 }
 
 test "running call exposes namespaced tool actions and interrupt by name or trigger" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7730,13 +7841,16 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
         .description = "Waits.",
         .parameters_json = "{\"type\":\"object\"}",
         .execute = waitForAction,
-        .actions = &.{ .{ .name = "stop", .label = "stop" }, .{ .name = "background", .label = "run in background" } },
+        .actions = &.{
+            .{ .name = "stop", .label = "stop" },
+            .{ .name = "background", .label = "run in background" },
+        },
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "waiter", "{}")}, .finish = .tool_calls },
         .{ .calls = &.{toolCall("call-2", "waiter", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
@@ -7769,6 +7883,7 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
 }
 
 test "a child agent lists and triggers the actions of its running call" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7789,7 +7904,7 @@ test "a child agent lists and triggers the actions of its running call" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"wait\"}")},
             .finish = .tool_calls,
@@ -7807,7 +7922,7 @@ test "a child agent lists and triggers the actions of its running call" {
     for (0..5_000) |_| {
         const list = try harness.core.actionList(arena, "s/1");
         if (list.len > 0 and std.mem.eql(u8, list[0].name, "waiter.stop")) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
     for (try harness.core.actionList(arena, "")) |hint| {
         try testing.expect(!std.mem.eql(u8, hint.name, "waiter.stop"));
@@ -7847,8 +7962,9 @@ fn hasCompaction(harness: *Harness) bool {
 }
 
 test "auto-compaction summarizes history above the token limit before the next request" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
         .{ .text = &.{"the summary"}, .usage = .{ .input = 300 } },
         .{ .text = &.{"done"} },
@@ -7882,8 +7998,9 @@ test "auto-compaction summarizes history above the token limit before the next r
 }
 
 test "compact action summarizes with its instructions for subsequent prompts" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"answer"} },
         .{ .text = &.{"short"} },
         .{ .text = &.{"done"} },
@@ -7914,15 +8031,16 @@ test "compact action summarizes with its instructions for subsequent prompts" {
 }
 
 test "history entries keep journal record ids across compaction and resume" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
 
     var options = compactingOptions();
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"answer"}, .usage = .{ .input = 10, .output = 2 } },
         .{ .text = &.{"short"}, .usage = .{ .input = 5, .output = 1 } },
         .{ .text = &.{"done"} },
@@ -7977,7 +8095,7 @@ test "history entries keep journal record ids across compaction and resume" {
 
     // Reopen the session and verify the ids survive resume and pre-compaction history stays readable.
     const reopened = try testing.allocator.create(Journal);
-    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, session_id, null);
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
     try testing.expectEqualSlices(u32, compacted_ids, loaded.history.items(.id));
 
     testing.allocator.free(loaded.id);
@@ -7991,7 +8109,7 @@ test "history entries keep journal record ids across compaction and resume" {
     resumed_options.journal = reopened;
     resumed_options.history = loaded.history;
     var resumed: Harness = undefined;
-    try resumed.initOptions(testing.io, &.{.{ .text = &.{"after"} }}, resumed_options);
+    try resumed.initOptions(io, &.{.{ .text = &.{"after"} }}, resumed_options);
     defer resumed.deinit();
 
     try resumed.run("again");
@@ -8009,8 +8127,9 @@ test "history entries keep journal record ids across compaction and resume" {
 }
 
 test "an interrupted compact action keeps the history" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"answer"} },
         .{ .text = &.{"half"}, .usage = .{ .input = 10, .output = 4 }, .wait_for_abort = true },
         .{ .text = &.{"done"} },
@@ -8039,8 +8158,9 @@ test "an interrupted compact action keeps the history" {
 }
 
 test "a request that the provider refused for its size compacts once and goes again" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"answer"} },
         .{ .fail = error.ContextOverflow, .detail = "HTTP 400: prompt is too long" },
         .{ .text = &.{"the summary"} },
@@ -8059,8 +8179,9 @@ test "a request that the provider refused for its size compacts once and goes ag
 }
 
 test "tool-call compaction summary fails once without altering history" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
         .{ .calls = &.{toolCall("call-1", "read", "{}")}, .finish = .tool_calls },
         .{ .calls = &.{toolCall("call-2", "nope", "{}")}, .finish = .tool_calls, .usage = .{ .input = 900 } },
@@ -8070,14 +8191,17 @@ test "tool-call compaction summary fails once without altering history" {
 
     try harness.run("first");
     try harness.run("second");
-    try testing.expect(hasNotice(&harness, "compaction failed: the model called a tool instead of writing a summary"));
+    try testing.expect(
+        hasNotice(&harness, "compaction failed: the model called a tool instead of writing a summary"),
+    );
     try testing.expectEqual(4, harness.script.requests.items.len);
     try testing.expectEqualStrings("first", harness.request(2).messages[0].user.text);
 }
 
 test "interrupt and stop run only during a run while compact runs only while idle" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .text = &.{"partial"}, .wait_for_abort = true },
         .{ .text = &.{"again"}, .wait_for_abort = true },
     });
@@ -8101,6 +8225,7 @@ test "interrupt and stop run only during a run while compact runs only while idl
 }
 
 const DialogReplies = struct {
+    io: std.Io,
     mutex: std.Io.Mutex = .init,
     replies: std.ArrayList(dialogs.Reply) = .empty,
 
@@ -8111,8 +8236,8 @@ const DialogReplies = struct {
     fn deliver(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *DialogReplies = @ptrCast(@alignCast(ctx));
         defer ended.call();
-        self.mutex.lockUncancelable(testing.io);
-        defer self.mutex.unlock(testing.io);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         // ziglint-ignore: Z026
         self.replies.append(testing.allocator, reply.dupe(testing.allocator) catch return) catch {};
     }
@@ -8125,14 +8250,14 @@ const DialogReplies = struct {
 
     /// Waits until `count` replies arrive and returns the last one.
     fn waitFor(self: *DialogReplies, count: usize) !dialogs.Reply {
-        const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-        while (std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) {
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
+        while (std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) {
             {
-                self.mutex.lockUncancelable(testing.io);
-                defer self.mutex.unlock(testing.io);
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
                 if (self.replies.items.len >= count) return self.replies.items[count - 1];
             }
-            try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+            try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
         }
         return error.Timeout;
     }
@@ -8156,10 +8281,11 @@ fn replying(reply: dialogs.Reply) !Request.Method {
 }
 
 test "a dialog reply reaches its handler once and closes the dialog in every UI" {
-    var received: DialogReplies = .{};
+    const io = testing.io;
+    var received: DialogReplies = .{ .io = io };
     defer received.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
 
     const id = try harness.core.openDialog(picked_dialog, received.handler());
@@ -8203,10 +8329,11 @@ fn lastDialogClose(log: *const EventLog) ?u32 {
 }
 
 test "core reports blocked status for open dialogs and restores status on close" {
-    var received: DialogReplies = .{};
+    const io = testing.io;
+    var received: DialogReplies = .{ .io = io };
     defer received.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
     harness.log.skip = null;
 
@@ -8216,7 +8343,7 @@ test "core reports blocked status for open dialogs and restores status on close"
     try expectStatus(&harness.log, .{});
 
     var answer: ?bool = null;
-    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
+    var task = try io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try expectStatus(&harness.log, .{ .blocked = .permission });
     const shown = for (harness.log.events.items) |event| {
         if (event == .dialog_open and event.dialog_open.id != id) break event.dialog_open.id;
@@ -8225,16 +8352,17 @@ test "core reports blocked status for open dialogs and restores status on close"
         .ok,
         try harness.roundTrip(try replying(.{ .id = shown, .answer = yes })),
     );
-    task.await(testing.io);
+    task.await(io);
     try testing.expectEqual(true, answer.?);
     try expectStatus(&harness.log, .{});
 }
 
 test "a dialog blocks the agent that it names, and the session while it is open" {
-    var received: DialogReplies = .{};
+    const io = testing.io;
+    var received: DialogReplies = .{ .io = io };
     defer received.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
     harness.log.skip = null;
 
@@ -8249,7 +8377,7 @@ test "a dialog blocks the agent that it names, and the session while it is open"
     } else unreachable;
     try testing.expectEqualStrings("s/7", shown.agent);
     if (lastStatus(&harness.log)) |status| try testing.expectEqual(null, status.blocked);
-    var probe: EventLog = .{ .io = testing.io };
+    var probe: EventLog = .{ .io = io };
     defer probe.deinit();
     try harness.sendFrom(probe.deliveries(), .status);
     try probe.waitFor(.response, 1);
@@ -8263,12 +8391,12 @@ test "a dialog blocks the agent that it names, and the session while it is open"
 }
 
 test "a root and its child agent read the place of the root's directory" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8289,6 +8417,7 @@ test "a root and its child agent read the place of the root's directory" {
     defer skill_cache.deinit();
     const Places = struct {
         const Self = @This();
+        io: std.Io,
         context_cache: *FileCache,
         skill_cache: *FileCache,
         place: Place = undefined,
@@ -8306,7 +8435,7 @@ test "a root and its child agent read the place of the root's directory" {
             self.built += 1;
             const owned = try testing.allocator.dupe(u8, cwd);
             self.source = .{
-                .io = testing.io,
+                .io = self.io,
                 .cwd = owned,
                 .context_cache = self.context_cache,
                 .skill_cache = self.skill_cache,
@@ -8325,7 +8454,7 @@ test "a root and its child agent read the place of the root's directory" {
             self.freed += 1;
         }
     };
-    var places: Places = .{ .context_cache = &context_cache, .skill_cache = &skill_cache };
+    var places: Places = .{ .io = io, .context_cache = &context_cache, .skill_cache = &skill_cache };
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     const work_source: system_prompt.Source = .{
@@ -8345,7 +8474,7 @@ test "a root and its child agent read the place of the root's directory" {
     options.agents = &kinds;
     options.places = .{ .ctx = &places, .build = Places.build, .free = Places.free };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"here"}, .prompt = "in work" },
         .{
             .calls = &.{
@@ -8391,12 +8520,12 @@ test "a root and its child agent read the place of the root's directory" {
 }
 
 test "a cd moves the agent to the place of another directory and its later child agents with it" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8412,6 +8541,7 @@ test "a cd moves the agent to the place of another directory and its later child
     defer skill_cache.deinit();
     const Places = struct {
         const Self = @This();
+        io: std.Io,
         context_cache: *FileCache,
         skill_cache: *FileCache,
         place: Place = undefined,
@@ -8428,7 +8558,7 @@ test "a cd moves the agent to the place of another directory and its later child
             self.built += 1;
             const owned = try testing.allocator.dupe(u8, cwd);
             self.source = .{
-                .io = testing.io,
+                .io = self.io,
                 .cwd = owned,
                 .context = &.{"AGENTS.md"},
                 .context_cache = self.context_cache,
@@ -8443,7 +8573,7 @@ test "a cd moves the agent to the place of another directory and its later child
             testing.allocator.free(place.cwd);
         }
     };
-    var places: Places = .{ .context_cache = &context_cache, .skill_cache = &skill_cache };
+    var places: Places = .{ .io = io, .context_cache = &context_cache, .skill_cache = &skill_cache };
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     kinds.definitions = &.{
@@ -8467,7 +8597,7 @@ test "a cd moves the agent to the place of another directory and its later child
     const helper_first = "{\"title\":\"a\",\"prompt\":\"first\",\"agent\":\"helper\"}";
     const helper_second = "{\"title\":\"b\",\"prompt\":\"second\",\"agent\":\"helper\"}";
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", helper_first)},
             .finish = .tool_calls,
@@ -8513,12 +8643,12 @@ test "a cd moves the agent to the place of another directory and its later child
 }
 
 test "a cd out of the writable directories asks, and an allow for the session asks no more" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8528,21 +8658,22 @@ test "a cd out of the writable directories asks, and an allow for the session as
 
     const Places = struct {
         const Self = @This();
+        io: std.Io,
         arena: std.mem.Allocator,
         const Built = struct { place: Place, limits: Sandbox };
 
         /// Tools in `cwd` may write only in `cwd`.
-        fn limitsOf(a: std.mem.Allocator, cwd: []const u8) !Sandbox {
+        fn limitsOf(self: *const Self, a: std.mem.Allocator, cwd: []const u8) !Sandbox {
             var problems: std.ArrayList([]const u8) = .empty;
             const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"."} } };
-            return .{ .cwd = cwd, .policy = try sandbox.build(a, testing.io, &.{spec}, .{ .cwd = cwd }, &problems) };
+            return .{ .cwd = cwd, .policy = try sandbox.build(a, self.io, &.{spec}, .{ .cwd = cwd }, &problems) };
         }
 
         fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const built = try self.arena.create(Built);
             const owned = try testing.allocator.dupe(u8, cwd);
-            built.limits = try limitsOf(self.arena, owned);
+            built.limits = try self.limitsOf(self.arena, owned);
             built.place = .{ .cwd = owned, .sandbox = &built.limits };
             return &built.place;
         }
@@ -8551,8 +8682,8 @@ test "a cd out of the writable directories asks, and an allow for the session as
             testing.allocator.free(place.cwd);
         }
     };
-    var places: Places = .{ .arena = arena };
-    const work_limits = try Places.limitsOf(arena, work);
+    var places: Places = .{ .io = io, .arena = arena };
+    const work_limits = try places.limitsOf(arena, work);
     const registry = try Registry.builtin(arena);
 
     var options = testOptions(&.{});
@@ -8561,7 +8692,7 @@ test "a cd out of the writable directories asks, and an allow for the session as
     options.sandbox = &work_limits;
     options.places = .{ .ctx = &places, .build = Places.build, .free = Places.free };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "cd", "{\"path\":\"sub\"}")}, .finish = .tool_calls },
         .{ .calls = &.{toolCall("call-2", "cd", "{\"path\":\"../../other\"}")}, .finish = .tool_calls },
         .{ .calls = &.{toolCall("call-3", "cd", "{\"path\":\"../work\"}")}, .finish = .tool_calls },
@@ -8589,12 +8720,12 @@ test "a cd out of the writable directories asks, and an allow for the session as
 }
 
 test "cd through a symlink pointing outside the working directory asks the user" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8617,7 +8748,7 @@ test "cd through a symlink pointing outside the working directory asks the user"
     options.registry = &registry;
     options.sandbox = &work_limits;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "cd", "{\"path\":\"link\"}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -8634,12 +8765,12 @@ test "cd through a symlink pointing outside the working directory asks the user"
 }
 
 test "a UI cd moves the root agent and changes the header of a session with no file yet" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8674,7 +8805,7 @@ test "a UI cd moves the root agent and changes the header of a session with no f
     options.session_dir = work_dir;
     options.places = .{ .ctx = @constCast(&arena), .build = Places.build, .free = Places.free };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"done"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
 
     try testing.expectEqual(.invalid, try harness.roundTrip(try changeDir(first_id, "nope")));
@@ -8695,12 +8826,12 @@ test "a UI cd moves the root agent and changes the header of a session with no f
 }
 
 test "a cd runs the change_directory hooks with the old and new directory and the agent that moved" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8723,6 +8854,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     };
     const Moves = struct {
         const Self = @This();
+        io: std.Io,
         lock: std.Io.Mutex = .init,
         seen: [4][]const u8 = undefined,
         count: u32 = 0,
@@ -8740,8 +8872,8 @@ test "a cd runs the change_directory hooks with the old and new directory and th
                 "{s} {s} {s} {s}",
                 .{ who, run.cwd.?, change.old, change.new },
             );
-            self.lock.lockUncancelable(testing.io);
-            defer self.lock.unlock(testing.io);
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
             self.seen[self.count] = line;
             self.count += 1;
         }
@@ -8749,16 +8881,16 @@ test "a cd runs the change_directory hooks with the old and new directory and th
         fn wait(self: *Self, count: u32) !void {
             for (0..10_000) |_| {
                 {
-                    self.lock.lockUncancelable(testing.io);
-                    defer self.lock.unlock(testing.io);
+                    self.lock.lockUncancelable(self.io);
+                    defer self.lock.unlock(self.io);
                     if (self.count >= count) return;
                 }
-                try testing.io.sleep(.fromMilliseconds(1), .awake);
+                try self.io.sleep(.fromMilliseconds(1), .awake);
             }
             return error.Timeout;
         }
     };
-    var moves: Moves = .{};
+    var moves: Moves = .{ .io = io };
     defer for (moves.seen[0..moves.count]) |line| testing.allocator.free(line);
 
     var kinds: tools.agent.Agents = .{};
@@ -8770,7 +8902,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     options.places = .{ .ctx = @constCast(&arena), .build = Places.build, .free = Places.free };
     const cd = "{\"path\":\"../other\"}";
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -8824,12 +8956,12 @@ test "a cd runs the change_directory hooks with the old and new directory and th
 }
 
 test "a UI cd finishes its change_directory hooks before the next run starts" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8839,6 +8971,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
 
     const Order = struct {
         const Self = @This();
+        io: std.Io,
         entered: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
         cd_done: std.atomic.Value(bool) = .init(false),
@@ -8853,8 +8986,8 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
             _: *Diagnostics,
         ) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
-            self.entered.set(testing.io);
-            try self.release.wait(testing.io);
+            self.entered.set(self.io);
+            try self.release.wait(self.io);
             if (abort) |latch| {
                 if (latch.isSet()) self.cd_aborted.store(true, .release);
             }
@@ -8866,7 +8999,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
             self.saw_cd_done.store(self.cd_done.load(.acquire), .release);
         }
     };
-    var order: Order = .{};
+    var order: Order = .{ .io = io };
 
     var registry = try Registry.builtin(arena);
     registry.hooks = &.{.{
@@ -8879,7 +9012,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
     options.cwd = work;
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"done"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
     defer order.release.set(io);
 
@@ -8895,12 +9028,12 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
 }
 
 test "the tools of an agent use the limits of its place" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -8917,21 +9050,22 @@ test "the tools of an agent use the limits of its place" {
 
     const Places = struct {
         const Self = @This();
+        io: std.Io,
         arena: std.mem.Allocator,
         place: Place = undefined,
         limits: Sandbox = undefined,
 
         /// Tools in `cwd` may write only in `cwd`.
-        fn limitsOf(a: std.mem.Allocator, cwd: []const u8) !Sandbox {
+        fn limitsOf(self: *const Self, a: std.mem.Allocator, cwd: []const u8) !Sandbox {
             var problems: std.ArrayList([]const u8) = .empty;
             const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"."} } };
-            return .{ .cwd = cwd, .policy = try sandbox.build(a, testing.io, &.{spec}, .{ .cwd = cwd }, &problems) };
+            return .{ .cwd = cwd, .policy = try sandbox.build(a, self.io, &.{spec}, .{ .cwd = cwd }, &problems) };
         }
 
         fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const owned = try testing.allocator.dupe(u8, cwd);
-            self.limits = try limitsOf(self.arena, owned);
+            self.limits = try self.limitsOf(self.arena, owned);
             self.place = .{ .cwd = owned, .sandbox = &self.limits };
             return &self.place;
         }
@@ -8940,8 +9074,8 @@ test "the tools of an agent use the limits of its place" {
             testing.allocator.free(place.cwd);
         }
     };
-    var places: Places = .{ .arena = arena };
-    const work_limits = try Places.limitsOf(arena, work);
+    var places: Places = .{ .io = io, .arena = arena };
+    const work_limits = try places.limitsOf(arena, work);
     const registry = try Registry.builtin(arena);
 
     var options = testOptions(&.{});
@@ -8958,7 +9092,7 @@ test "the tools of an agent use the limits of its place" {
         }
     };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("call-1", "write", try writes.of(arena, work, "from_work")),
@@ -8991,10 +9125,11 @@ test "the tools of an agent use the limits of its place" {
 }
 
 test "an unrecorded root has a session id" {
+    const io = testing.io;
     var options = testOptions(&.{});
     options.session_id = "";
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"one"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"one"} }}, options);
     defer harness.deinit();
 
     try testing.expectEqual(Journal.id_len, harness.core.id.len);
@@ -9005,6 +9140,7 @@ test "an unrecorded root has a session id" {
 }
 
 test "run_action invokes core and custom extension actions by name" {
+    const io = testing.io;
     const CustomCaller = struct {
         const Self = @This();
         called: std.ArrayList(u8) = .empty,
@@ -9049,7 +9185,7 @@ test "run_action invokes core and custom extension actions by name" {
     var options = testOptions(&.{});
     options.caller = custom.caller();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     // Custom action appears in available actions.
@@ -9087,6 +9223,7 @@ test "run_action invokes core and custom extension actions by name" {
 }
 
 test "ui-scoped extension actions filter per attached UI and reject mismatched run_action" {
+    const io = testing.io;
     const ScopedCaller = struct {
         const Self = @This();
         called: std.ArrayList(u8) = .empty,
@@ -9164,17 +9301,17 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
     var custom: ScopedCaller = .{};
     defer custom.called.deinit(testing.allocator);
 
-    var tui_log: EventLog = .{ .io = testing.io };
+    var tui_log: EventLog = .{ .io = io };
     defer tui_log.deinit();
-    var web_log: EventLog = .{ .io = testing.io };
+    var web_log: EventLog = .{ .io = io };
     defer web_log.deinit();
-    var raw_log: EventLog = .{ .io = testing.io };
+    var raw_log: EventLog = .{ .io = io };
     defer raw_log.deinit();
 
     var options = testOptions(&.{});
     options.caller = custom.caller();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     // First client is attached as "tui".
@@ -9269,15 +9406,16 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
 }
 
 test "runUiAction routes to matching attached UIs and targets invoking peer" {
-    var tui1: EventLog = .{ .io = testing.io };
+    const io = testing.io;
+    var tui1: EventLog = .{ .io = io };
     defer tui1.deinit();
-    var tui2: EventLog = .{ .io = testing.io };
+    var tui2: EventLog = .{ .io = io };
     defer tui2.deinit();
-    var web: EventLog = .{ .io = testing.io };
+    var web: EventLog = .{ .io = io };
     defer web.deinit();
 
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
 
     // Attach two TUIs declaring `open_editor` and one web UI without it.
@@ -9310,8 +9448,8 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
 
     // Peer-targeted call routes only to the first TUI.
     const first_serial = blk: {
-        harness.core.status_lock.lockUncancelable(testing.io);
-        defer harness.core.status_lock.unlock(testing.io);
+        harness.core.status_lock.lockUncancelable(io);
+        defer harness.core.status_lock.unlock(io);
         for (harness.core.attached_uis) |ui| {
             if (std.mem.eql(u8, ui.name, "tui")) break :blk ui.serial;
         }
@@ -9330,10 +9468,11 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
 }
 
 test "a dialog stays open while no UI is attached and opens again in the next UI" {
-    var received: DialogReplies = .{};
+    const io = testing.io;
+    var received: DialogReplies = .{ .io = io };
     defer received.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
 
@@ -9382,8 +9521,9 @@ const ConfirmAsk = struct {
 };
 
 test "confirm maps yes, no and cancel dialog answers" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
 
     const cases = [_]struct { dialogs.Answer, bool }{
@@ -9393,7 +9533,7 @@ test "confirm maps yes, no and cancel dialog answers" {
     };
     for (cases, 1..) |case, round| {
         var answer: ?bool = null;
-        var task = try testing.io.concurrent(
+        var task = try io.concurrent(
             ConfirmAsk.run,
             .{ harness.core, &answer, null },
         );
@@ -9404,7 +9544,7 @@ test "confirm maps yes, no and cancel dialog answers" {
             .ok,
             try harness.roundTrip(try replying(.{ .id = shown.id, .answer = case[0] })),
         );
-        task.await(testing.io);
+        task.await(io);
         try testing.expectEqual(case[1], answer.?);
     }
 }
@@ -9433,28 +9573,29 @@ fn lastDialog(log: *const EventLog) u32 {
 }
 
 test "confirm outlasts the root's stop, returns false when abandoned and waits for a UI" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
 
     var answer: ?bool = null;
-    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
+    var task = try io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try harness.log.waitFor(.dialog_open, 1);
-    harness.core.root.abort.set(testing.io);
+    harness.core.root.abort.set(io);
     const first = lastDialog(&harness.log);
     const allowed: dialogs.Reply = .{ .id = first, .answer = yes };
     try testing.expectEqual(.ok, try harness.roundTrip(try replying(allowed)));
-    task.await(testing.io);
+    task.await(io);
     try testing.expectEqual(true, answer.?);
     try harness.log.waitFor(.dialog_close, 1);
     harness.core.root.abort.reset();
 
     var gone: Latch = .{};
-    var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, &gone });
+    var abandoned = try io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, &gone });
     try harness.log.waitFor(.dialog_open, 2);
     const late = lastDialog(&harness.log);
-    gone.set(testing.io);
-    abandoned.await(testing.io);
+    gone.set(io);
+    abandoned.await(io);
     try testing.expectEqual(false, answer.?);
     try harness.log.waitFor(.dialog_close, 2);
     try testing.expectEqual(
@@ -9464,7 +9605,7 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     answer = null;
-    var waiting = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
+    var waiting = try io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try harness.attachAgain();
     // A dialog that opens before the attach comes only in its snapshot.
     const snapshot = lastAttach(&harness.log).dialogs;
@@ -9473,20 +9614,22 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     const shown = if (snapshot.len > 0) snapshot[0].id else lastDialog(&harness.log);
     const again: dialogs.Reply = .{ .id = shown, .answer = yes };
     try testing.expectEqual(.ok, try harness.roundTrip(try replying(again)));
-    waiting.await(testing.io);
+    waiting.await(io);
     try testing.expectEqual(true, answer.?);
 }
 
 test "confirm answers while the function of an action runs" {
-    var holding: Holding = .{};
+    const io = testing.io;
+    var holding: Holding = .{ .io = io };
     var options = testOptions(&.{});
     options.caller = holding.caller();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     defer holding.finish();
 
     const Answering = struct {
+        io: std.Io,
         answer: bool = false,
         done: std.Io.Event = .unset,
 
@@ -9494,29 +9637,30 @@ test "confirm answers while the function of an action runs" {
 
         fn run(self: *Self, core: *Core) void {
             self.answer = core.confirm("s", "Run jj?", &.{});
-            self.done.set(testing.io);
+            self.done.set(self.io);
         }
     };
     try hold(&harness, &holding);
-    var answering: Answering = .{};
-    var asking = try testing.io.concurrent(Answering.run, .{ &answering, harness.core });
-    defer asking.await(testing.io);
+    var answering: Answering = .{ .io = io };
+    var asking = try io.concurrent(Answering.run, .{ &answering, harness.core });
+    defer asking.await(io);
     try harness.log.waitFor(.dialog_open, 1);
     const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
     try testing.expectEqual(
         .ok,
         try harness.roundTrip(try replying(.{ .id = shown.id, .answer = yes })),
     );
-    try answering.done.waitTimeout(testing.io, within);
+    try answering.done.waitTimeout(io, within);
     try testing.expect(answering.answer);
 }
 
 test "interrupt stops the function of an action while no prompt runs" {
-    var holding: Holding = .{};
+    const io = testing.io;
+    var holding: Holding = .{ .io = io };
     var options = testOptions(&.{});
     options.caller = holding.caller();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     defer holding.finish();
 
@@ -9524,15 +9668,16 @@ test "interrupt stops the function of an action while no prompt runs" {
     try hold(&harness, &holding);
     try expectActions(&harness, &.{"interrupt"});
     try testing.expectEqual(.ok, try harness.roundTrip(try runAction("interrupt", "")));
-    try holding.stopped.waitTimeout(testing.io, within);
+    try holding.stopped.waitTimeout(io, within);
     try expectActions(&harness, &.{"compact"});
 }
 
 test "a UI receives actions when it subscribes" {
-    var log: EventLog = .{ .io = testing.io };
+    const io = testing.io;
+    var log: EventLog = .{ .io = io };
     defer log.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
     try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
@@ -9573,6 +9718,7 @@ const RunHook = struct {
 };
 
 test "run hooks mutate requests without changing session prompt, block calls and report errors" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9585,7 +9731,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
     options.registry = &registry;
     var harness: Harness = undefined;
     const call = toolCall("call-1", "bash", "{\"command\":\"true\",\"cwd\":\".\",\"timeout\":5}");
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{call}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -9629,6 +9775,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
 }
 
 const HeldCall = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     abort: ?*Latch = null,
     changed: usize = 0,
@@ -9639,8 +9786,8 @@ const HeldCall = struct {
 
     fn check(ctx: ?*anyopaque, _: std.mem.Allocator, _: HookCall) anyerror!?[]const u8 {
         const self: *HeldCall = @ptrCast(@alignCast(ctx.?));
-        self.entered.set(testing.io);
-        _ = self.abort.?.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        self.entered.set(self.io);
+        _ = self.abort.?.wait(self.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
         return null;
     }
 
@@ -9651,10 +9798,11 @@ const HeldCall = struct {
 };
 
 test "an interrupt during the tool_call hooks answers the call without running it" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var held: HeldCall = .{};
+    var held: HeldCall = .{ .io = io };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool });
     try builder.hook(held.hook());
@@ -9662,20 +9810,30 @@ test "an interrupt during the tool_call hooks answers the call without running i
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
     }, options);
     defer harness.deinit();
     held.abort = &harness.core.root.abort;
 
     try harness.submit("go");
-    try held.entered.wait(testing.io);
+    try held.entered.wait(io);
     try harness.interrupt();
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .reply_start, .tool_call, .response, .tool_result, .notice, .status },
+        &.{
+            .response,
+            .status,
+            .prompt_start,
+            .reply_start,
+            .tool_call,
+            .response,
+            .tool_result,
+            .notice,
+            .status,
+        },
         try harness.log.tags(arena),
     );
     try testing.expectEqualStrings(
@@ -9686,6 +9844,7 @@ test "an interrupt during the tool_call hooks answers the call without running i
 }
 
 const StartGate = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
     started: std.atomic.Value(bool) = .init(false),
@@ -9694,8 +9853,8 @@ const StartGate = struct {
 
     fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *StartGate = @ptrCast(@alignCast(ctx.?));
-        self.entered.set(testing.io);
-        self.open.waitUncancelable(testing.io);
+        self.entered.set(self.io);
+        self.open.waitUncancelable(self.io);
         self.started.store(true, .seq_cst);
     }
 
@@ -9707,23 +9866,24 @@ const StartGate = struct {
 };
 
 test "an interrupt during run_start hooks ends the run after they finish" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var gate: StartGate = .{};
+    var gate: StartGate = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = StartGate.start, .run_end = StartGate.end });
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"unused"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"unused"} }}, options);
     defer harness.deinit();
-    defer gate.open.set(testing.io);
+    defer gate.open.set(io);
 
     try harness.submit("go");
-    gate.entered.waitUncancelable(testing.io);
+    gate.entered.waitUncancelable(io);
     try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
-    gate.open.set(testing.io);
+    gate.open.set(io);
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(1, gate.ended.load(.seq_cst));
@@ -9743,6 +9903,7 @@ fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagn
 }
 
 test "tool removed by turn_start hook is hidden from prompt and blocked if called" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -9751,7 +9912,7 @@ test "tool removed by turn_start hook is hidden from prompt and blocked if calle
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\"}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -9772,15 +9933,17 @@ test "tool removed by turn_start hook is hidden from prompt and blocked if calle
 }
 
 test "turn_start and turn_end pair around each turn across tool calls, interrupts, and errors" {
+    const io = testing.io;
     const Trace = struct {
         const Self = @This();
+        io: std.Io,
         mutex: std.Io.Mutex = .init,
         events: std.ArrayList([]const u8) = .empty,
         fail_turn_end: bool = false,
 
         fn record(self: *Self, name: []const u8) void {
-            self.mutex.lockUncancelable(testing.io);
-            defer self.mutex.unlock(testing.io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             self.events.append(testing.allocator, name) catch @panic("oom");
         }
 
@@ -9797,7 +9960,12 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
             };
         }
 
-        fn onRunStart(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+        fn onRunStart(
+            ctx: ?*anyopaque,
+            _: tools.Context.Metadata,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.record("run_start");
         }
@@ -9839,7 +10007,7 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var trace_state: Trace = .{};
+    var trace_state: Trace = .{ .io = io };
     defer trace_state.events.deinit(testing.allocator);
 
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -9850,7 +10018,7 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -9892,6 +10060,7 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
 }
 
 test "compaction does not run turn_start or turn_end hooks" {
+    const io = testing.io;
     const Counter = struct {
         const Self = @This();
         starts: std.atomic.Value(usize) = .init(0),
@@ -9923,7 +10092,7 @@ test "compaction does not run turn_start or turn_end hooks" {
     var options = compactingOptions();
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"first"}, .usage = .{ .input = 900 } },
         .{ .text = &.{"summary"}, .usage = .{ .input = 300 } },
         .{ .text = &.{"second"} },
@@ -9945,10 +10114,11 @@ test "compaction does not run turn_start or turn_end hooks" {
 }
 
 test "calls in one reply run in order and each gets its own result" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const path = try dir.path("out.txt");
     const first = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "first" }, .{});
@@ -9957,7 +10127,7 @@ test "calls in one reply run in order and each gets its own result" {
     var harness: Harness = undefined;
     var options = testOptions(&.{});
     options.registry = &dir.registry;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .text = &.{"writing"},
             .calls = &.{ toolCall("call-a", "write", first), toolCall("call-b", "write", second) },
@@ -9993,10 +10163,11 @@ fn resultText(messages: []const Message, call_id: []const u8) []const u8 {
 }
 
 test "a result tells the model which files that it read changed or are gone since it read them" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     var paths: [4][]const u8 = undefined;
     var reads: [4]ToolCall = undefined;
@@ -10028,7 +10199,7 @@ test "a result tells the model which files that it read changed or are gone sinc
     var harness: Harness = undefined;
     var options = testOptions(&.{});
     options.registry = &dir.registry;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &reads, .finish = .tool_calls },
         .{ .calls = &.{ toolCall("e", "edit", edit), toolCall("b1", "bash", change) }, .finish = .tool_calls },
         .{ .calls = &.{toolCall("b2", "bash", nothing)}, .finish = .tool_calls },
@@ -10060,10 +10231,11 @@ test "a result tells the model which files that it read changed or are gone sinc
 }
 
 test "the reply of a child agent tells the parent which files that it read the child agent changed" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const path = try dir.write("a.txt", "old\n");
     const read = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
@@ -10077,7 +10249,7 @@ test "the reply of a child agent tells the parent which files that it read the c
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("r", "read", read),
@@ -10141,6 +10313,7 @@ fn agentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry
 }
 
 test "agent__spawn errors return at once and start no agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10153,7 +10326,7 @@ test "agent__spawn errors return at once and start no agent" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("a", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\",\"agent\":\"nope\"}"),
@@ -10185,6 +10358,7 @@ test "agent__spawn errors return at once and start no agent" {
 }
 
 test "a child agent at the depth limit runs in a fresh context without agent__spawn" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10194,7 +10368,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
     options.registry = &registry;
     options.limits = .{ .depth = 1 };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -10244,6 +10418,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
 }
 
 test "the root agent has the prompt and tools of the default agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10257,7 +10432,7 @@ test "the root agent has the prompt and tools of the default agent" {
     options.registry = &registry;
     options.agents = &kinds;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"done"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
 
     try harness.run("go");
@@ -10269,6 +10444,7 @@ test "the root agent has the prompt and tools of the default agent" {
 }
 
 test "an agent with no model of its own runs on its parent's model and level" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10283,7 +10459,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
     options.models = &choices;
     options.level = .high;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"scout\",\"agent\":\"scout\"}"),
@@ -10333,6 +10509,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
 }
 
 test "a choice for a child agent changes only that child agent's model" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10360,7 +10537,7 @@ test "a choice for a child agent changes only that child agent's model" {
     options.registry = &registry;
     options.models = &choices;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10382,6 +10559,7 @@ test "a choice for a child agent changes only that child agent's model" {
 }
 
 test "a prompt to a running child agent waits in its queue and runs after its turn" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10389,10 +10567,10 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10431,9 +10609,10 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
 }
 
 test "a child agent stays quiescent in the tree, and a user prompt runs it with its history and wakes no agent" {
-    const kept = try promptQuiescentChild(.never);
+    const io = testing.io;
+    const kept = try promptQuiescentChild(io, .never);
     defer kept.deinit();
-    const unloaded = try promptQuiescentChild(.immediately);
+    const unloaded = try promptQuiescentChild(io, .immediately);
     defer unloaded.deinit();
     try testing.expect(!kept.was_unloaded);
     try testing.expect(unloaded.was_unloaded);
@@ -10461,7 +10640,7 @@ const PromptedChild = struct {
     }
 };
 
-fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
+fn promptQuiescentChild(io: std.Io, unload: Core.Unload) !PromptedChild {
     var result: PromptedChild = .{
         .arena = .init(testing.allocator),
         .was_unloaded = false,
@@ -10470,12 +10649,12 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     };
     errdefer result.arena.deinit();
     const arena = result.arena.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "sessions");
-    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
-    defer sessions_dir.close(testing.io);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -10485,14 +10664,14 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     options.session_dir = sessions_dir;
     options.jobs = &jobs;
     options.unload_quiescent = unload;
-    var later: EventLog = .{ .io = testing.io };
+    var later: EventLog = .{ .io = io };
     defer later.deinit();
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
-    var late: EventLog = .{ .io = testing.io };
+    var late: EventLog = .{ .io = io };
     defer late.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10560,15 +10739,16 @@ fn liveText(arena: std.mem.Allocator, log: *EventLog) ![]const u8 {
 }
 
 test "a prompt to a quiescent grandchild while its parent finishes runs the grandchild" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "sessions");
-    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
-    defer sessions_dir.close(testing.io);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -10579,7 +10759,7 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
     options.jobs = &jobs;
     var parent_finish: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("c1", "agent__spawn", "{\"title\":\"p\",\"prompt\":\"parent\"}")},
             .finish = .tool_calls,
@@ -10598,7 +10778,7 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
         .{ .text = &.{"root done"}, .prompt = "go" },
     }, options);
     defer {
-        parent_finish.set(testing.io);
+        parent_finish.set(io);
         harness.deinit();
     }
     harness.log.skip = helpers.isActionState;
@@ -10612,7 +10792,7 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
     try harness.waitQuiescent(grandchild_id);
     try harness.script.waitForCount(6);
 
-    parent_finish.set(testing.io);
+    parent_finish.set(io);
     const outcome = try harness.roundTrip(.{ .submit = .{
         .agent = try testing.allocator.dupe(u8, grandchild_id),
         .text = try testing.allocator.dupe(u8, "follow up"),
@@ -10623,12 +10803,13 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
 }
 
 test "a core notice goes to every subscriber, attached or not, and to no UI without a subscription" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
-    var watcher: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
     defer watcher.deinit();
-    var idle: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var idle: EventLog = .{ .io = io, .skip = helpers.isState };
     defer idle.deinit();
     try harness.subscribeFrom(watcher.deliveries());
     try watcher.waitFor(.replay_end, 1);
@@ -10645,6 +10826,7 @@ test "a core notice goes to every subscriber, attached or not, and to no UI with
 }
 
 test "a connection subscribed to two agents gets both transcripts, each tagged with its agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10654,7 +10836,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     options.registry = &registry;
     var gate: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10665,7 +10847,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer gate.set(testing.io);
+    defer gate.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
@@ -10679,7 +10861,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     );
     try harness.log.waitFor(.replay_end, replays + 1);
     const deltas = harness.log.count(.text_delta);
-    gate.set(testing.io);
+    gate.set(io);
     try harness.log.waitFor(.text_delta, deltas + 2);
 
     var first: ?[]const u8 = null;
@@ -10697,6 +10879,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
 }
 
 test "a subscriber to a child agent gets the child agent's status and selection" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10704,10 +10887,10 @@ test "a subscriber to a child agent gets the child agent's status and selection"
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10742,6 +10925,7 @@ test "a subscriber to a child agent gets the child agent's status and selection"
 }
 
 test "an agent's notice reaches each connection subscribed to that agent once" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10749,12 +10933,12 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
-    var root_only: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var root_only: EventLog = .{ .io = io, .skip = helpers.isState };
     defer root_only.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10787,6 +10971,7 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
 }
 
 test "every UI gets each agent's model and level in agent_start and agent_update" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10797,7 +10982,7 @@ test "every UI gets each agent's model and level in agent_start and agent_update
     options.models = &choices;
     options.level = .high;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10841,6 +11026,7 @@ test "every UI gets each agent's model and level in agent_start and agent_update
 }
 
 test "a UI that is not subscribed to a child agent gets its status in agent updates" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10849,7 +11035,7 @@ test "a UI that is not subscribed to a child agent gets its status in agent upda
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10888,6 +11074,7 @@ test "a UI that is not subscribed to a child agent gets its status in agent upda
 }
 
 test "a subscriber to a child agent gets its actions, and its interrupt ends the child agent's run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10895,10 +11082,10 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10934,6 +11121,7 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
 }
 
 test "a child agent's retry discards its streamed text for its subscribers only" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10942,10 +11130,10 @@ test "a child agent's retry discards its streamed text for its subscribers only"
     var options = testOptions(&.{});
     options.registry = &registry;
     var gate: std.Io.Event = .unset;
-    var sub: EventLog = .{ .io = testing.io };
+    var sub: EventLog = .{ .io = io };
     defer sub.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
@@ -10957,14 +11145,14 @@ test "a child agent's retry discards its streamed text for its subscribers only"
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer gate.set(testing.io);
+    defer gate.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
     const id = try arena.print("{s}/1", .{harness.core.id});
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
     try sub.waitFor(.actions, 1);
-    gate.set(testing.io);
+    gate.set(io);
     try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
     try sub.waitFor(.stream_discard, 1);
     try testing.expectEqualStrings("halfwhole", try sub.text(arena));
@@ -10972,6 +11160,7 @@ test "a child agent's retry discards its streamed text for its subscribers only"
 }
 
 test "a child agent with agent__spawn starts a child agent above the depth limit" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10982,7 +11171,7 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
     var skill_cache: FileCache = .{ .gpa = testing.allocator };
     defer skill_cache.deinit();
     const source: system_prompt.Source = .{
-        .io = testing.io,
+        .io = io,
         .context_cache = &context_cache,
         .skill_cache = &skill_cache,
         .agents = "The agents.",
@@ -10991,7 +11180,7 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
     options.registry = &registry;
     options.prompt = &source;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"outer\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
@@ -11034,6 +11223,7 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
 }
 
 test "the system prompt shows the agent namespace description once" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11042,7 +11232,7 @@ test "the system prompt shows the agent namespace description once" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"done"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
@@ -11053,6 +11243,7 @@ test "the system prompt shows the agent namespace description once" {
 }
 
 test "jig.limits.depth 0 leaves out every agent tool" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11062,7 +11253,7 @@ test "jig.limits.depth 0 leaves out every agent tool" {
     options.registry = &registry;
     options.limits = .{ .depth = 0 };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"done"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
@@ -11074,6 +11265,7 @@ test "jig.limits.depth 0 leaves out every agent tool" {
 }
 
 test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jobs" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11086,7 +11278,7 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
         options.registry = &registry;
         options.limits = .{ .depth = 2, .agents = 1, .jobs = 64 };
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{ .text = &.{"c1"}, .prompt = "p1" },
             .{ .text = &.{"root"} },
         }, options);
@@ -11112,12 +11304,12 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
     // 2) jobs = 1 refuses a second concurrent child spawn while the first job is running.
     {
         var gate: std.Io.Event = .unset;
-        defer gate.set(testing.io);
+        defer gate.set(io);
         var options = testOptions(&.{});
         options.registry = &registry;
         options.limits = .{ .depth = 2, .agents = 64, .jobs = 1 };
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{ .text = &.{"c1"}, .gate = &gate, .prompt = "p1" },
             .{ .text = &.{"root"} },
         }, options);
@@ -11128,7 +11320,7 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
         try testing.expectEqual(@as(u32, 1), first.ok.number);
         const blocked = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
         try testing.expectEqualStrings("not run: maximum running jobs reached", blocked.err);
-        gate.set(testing.io);
+        gate.set(io);
         try harness.waitQuiescent("s/1");
         try harness.waitQuiescent(harness.core.id);
     }
@@ -11140,6 +11332,7 @@ fn hasTool(names: []const []const u8, name: []const u8) bool {
 }
 
 test "parallel disallowed tool calls do not run in a child agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11150,9 +11343,12 @@ test "parallel disallowed tool calls do not run in a child agent" {
     options.limits = .{ .depth = 1 };
     const task = "{\"title\":\"look\",\"prompt\":\"find x\"}";
     const nested = "{\"title\":\"d\",\"prompt\":\"p\"}";
-    const calls = [_]ToolCall{ toolCall("sub-1", "agent__spawn", nested), toolCall("sub-2", "agent__spawn", nested) };
+    const calls = [_]ToolCall{
+        toolCall("sub-1", "agent__spawn", nested),
+        toolCall("sub-2", "agent__spawn", nested),
+    };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "agent__spawn", task)}, .finish = .tool_calls, .prompt = "go" },
         .{ .text = &.{"waiting"}, .prompt = "go" },
         .{ .calls = &calls, .finish = .tool_calls, .prompt = "find x" },
@@ -11173,6 +11369,7 @@ test "parallel disallowed tool calls do not run in a child agent" {
 }
 
 test "an agent call sends the task as a message from the caller, and the child agent's reply wakes its parent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11181,7 +11378,7 @@ test "an agent call sends the task as a message from the caller, and the child a
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -11217,14 +11414,15 @@ test "an agent call sends the task as a message from the caller, and the child a
 }
 
 test "a lua script starts a child agent, waits on its job, and a message runs it again as a job of the caller" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "sessions");
-    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
-    defer sessions_dir.close(testing.io);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(io);
 
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -11247,7 +11445,7 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
 
     var root_ended: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("l1", "lua", lua_args)},
             .finish = .tool_calls,
@@ -11259,13 +11457,13 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
         .{ .text = &.{"noted"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer root_ended.set(testing.io);
+    defer root_ended.set(io);
     kinds.spawner = harness.core.spawner();
 
     harness.log.skip = helpers.isActionState;
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
-    root_ended.set(testing.io);
+    root_ended.set(io);
     try harness.script.waitForCount(5);
     try harness.waitQuiescent("20260102T030405-0123abcd/1");
     try harness.waitIdle(harness.core.id);
@@ -11275,7 +11473,9 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
     try testing.expectEqualDeep(sent, again[again.len - 1].user);
     const after_lua = harness.script.answered(3).?.messages;
     const lua_result = after_lua[after_lua.len - 2].tool_result.text;
-    try testing.expect(std.mem.startsWith(u8, lua_result, "started agent 1; job 1 tracks it|one\n[job 1 completed"));
+    try testing.expect(
+        std.mem.startsWith(u8, lua_result, "started agent 1; job 1 tracks it|one\n[job 1 completed"),
+    );
     try testing.expect(std.mem.endsWith(u8, lua_result, "|job 2 tracks agent 1"));
     try testing.expectEqualDeep(
         Message{ .event = .{ .source = "agent__spawn", .text = "agent 1 finished\n\none" } },
@@ -11293,6 +11493,7 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
 }
 
 test "lua calling agent with background=true detaches a parent-owned job that wakes the parent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11312,7 +11513,7 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
     const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = lua_script }, .{});
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("l1", "lua", lua_args)},
             .finish = .tool_calls,
@@ -11338,10 +11539,11 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
 }
 
 test "background lua nests its tool calls under the lua call and not its child agent's calls" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
@@ -11363,7 +11565,7 @@ test "background lua nests its tool calls under the lua call and not its child a
     }, .{});
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("l1", "lua", lua_args)},
             .finish = .tool_calls,
@@ -11416,16 +11618,17 @@ test "background lua nests its tool calls under the lua call and not its child a
 }
 
 test "a root replay during background lua shows the nested agent call and not the child's calls" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
     const journal = try testing.allocator.create(Journal);
     errdefer testing.allocator.destroy(journal);
-    try journal.create(testing.io, dir.tmp.dir, session_id, dir.root);
+    try journal.create(io, dir.tmp.dir, session_id, dir.root);
     var journal_owned = true;
     errdefer if (journal_owned) journal.close();
 
@@ -11448,11 +11651,11 @@ test "a root replay during background lua shows the nested agent call and not th
         .background = true,
     }, .{});
 
-    var late: EventLog = .{ .io = testing.io };
+    var late: EventLog = .{ .io = io };
     defer late.deinit();
     var harness: Harness = undefined;
     journal_owned = false;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("l1", "lua", lua_args)},
             .finish = .tool_calls,
@@ -11516,16 +11719,17 @@ test "a root replay during background lua shows the nested agent call and not th
 }
 
 test "a root replay while a detached agent from lua runs shows its nested call and not the child's calls" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
     const journal = try testing.allocator.create(Journal);
     errdefer testing.allocator.destroy(journal);
-    try journal.create(testing.io, dir.tmp.dir, session_id, dir.root);
+    try journal.create(io, dir.tmp.dir, session_id, dir.root);
     var journal_owned = true;
     errdefer if (journal_owned) journal.close();
 
@@ -11548,11 +11752,11 @@ test "a root replay while a detached agent from lua runs shows its nested call a
         .background = true,
     }, .{});
 
-    var late: EventLog = .{ .io = testing.io };
+    var late: EventLog = .{ .io = io };
     defer late.deinit();
     var harness: Harness = undefined;
     journal_owned = false;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("l1", "lua", lua_args)},
             .finish = .tool_calls,
@@ -11610,6 +11814,7 @@ test "a root replay while a detached agent from lua runs shows its nested call a
 }
 
 test "agent prompt includes lua guidance only when lua is enabled" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11621,7 +11826,7 @@ test "agent prompt includes lua guidance only when lua is enabled" {
         var options = testOptions(&.{});
         options.registry = &registry;
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
+        try harness.initOptions(io, &.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
         try harness.run("go");
@@ -11642,7 +11847,7 @@ test "agent prompt includes lua guidance only when lua is enabled" {
         options.registry = &no_lua_registry;
         options.agents = &no_lua_kinds;
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
+        try harness.initOptions(io, &.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
         defer harness.deinit();
         no_lua_kinds.spawner = harness.core.spawner();
         try harness.run("go");
@@ -11652,13 +11857,14 @@ test "agent prompt includes lua guidance only when lua is enabled" {
 }
 
 test "a new child agent skips ids whose files exist" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, session_id ++ "/agents");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = session_id ++ "/agents/1.jsonl", .data = "" });
+    try tmp.dir.createDirPath(io, session_id ++ "/agents");
+    try tmp.dir.writeFile(io, .{ .sub_path = session_id ++ "/agents/1.jsonl", .data = "" });
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
@@ -11666,7 +11872,7 @@ test "a new child agent skips ids whose files exist" {
     options.session_id = session_id;
     options.session_dir = tmp.dir;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -11688,11 +11894,12 @@ test "a new child agent skips ids whose files exist" {
     );
     const woken = harness.script.answered(3).?.messages;
     try testing.expect(std.mem.find(u8, woken[woken.len - 1].event.text, "agent 2 finished") != null);
-    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ "/agents/2.jsonl", arena, .limited(1 << 16));
+    const text = try tmp.dir.readFileAlloc(io, session_id ++ "/agents/2.jsonl", arena, .limited(1 << 16));
     try testing.expect(std.mem.find(u8, text, "look") != null);
 }
 
 test "parallel child agent calls run concurrently and each reply names its agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11701,7 +11908,7 @@ test "parallel child agent calls run concurrently and each reply names its agent
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{
             toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"one\"}"),
             toolCall("b", "agent__spawn", "{\"title\":\"two\",\"prompt\":\"two\"}"),
@@ -11743,6 +11950,7 @@ test "parallel child agent calls run concurrently and each reply names its agent
 }
 
 test "a child agent with running child agents ends after their replies" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11751,7 +11959,7 @@ test "a child agent with running child agents ends after their replies" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"outer\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
@@ -11790,13 +11998,14 @@ test "a child agent with running child agents ends after their replies" {
 }
 
 test "a child agent waits for its background job and gets its end event" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -11811,7 +12020,7 @@ test "a child agent waits for its background job and gets its end event" {
         .{},
     );
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
@@ -11833,9 +12042,9 @@ test "a child agent waits for its background job and gets its end event" {
     try harness.submit("go");
     try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(1);
-    const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
-    try gate.writeStreamingAll(testing.io, "\n");
-    gate.close(testing.io);
+    const gate = try dir.tmp.dir.openFile(io, "gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(io, "\n");
+    gate.close(io);
     try harness.log.waitForRunEnds(2);
 
     const sub_wake = harness.script.answered(4).?.messages;
@@ -11855,13 +12064,14 @@ test "a child agent waits for its background job and gets its end event" {
 }
 
 test "an event for a child agent waits while it compacts and starts a run after" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -11879,7 +12089,7 @@ test "an event for a child agent waits while it compacts and starts a run after"
     );
     var compacting: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
@@ -11898,7 +12108,7 @@ test "an event for a child agent waits while it compacts and starts a run after"
         .{ .text = &.{"job finished"} },
     }, options);
     defer harness.deinit();
-    defer compacting.set(testing.io);
+    defer compacting.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
@@ -11907,38 +12117,39 @@ test "an event for a child agent waits while it compacts and starts a run after"
     // The child can compact once its run ends.
     for (0..5_000) |_| {
         if (harness.core.compactAgent("s/1", "")) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
     try harness.script.waitForCount(5);
-    harness.core.events.putUncancelable(testing.io, .{ .wake = .{
+    harness.core.events.putUncancelable(io, .{ .wake = .{
         .agent = try testing.allocator.dupe(u8, "s/1"),
         .event = .{ .source = try testing.allocator.dupe(u8, "test"), .text = try testing.allocator.dupe(u8, "ping") },
     } }) catch unreachable;
     // The loop takes the wake before this request.
     _ = try harness.roundTrip(try runAction("none", ""));
     try testing.expectEqual(5, harness.script.count());
-    compacting.set(testing.io);
+    compacting.set(io);
 
     try harness.script.waitForCount(6);
     const woken = harness.script.answered(6).?.messages;
     try testing.expect(woken[0] == .summary);
     try testing.expectEqualDeep(Message{ .event = .{ .source = "test", .text = "ping" } }, woken[woken.len - 1]);
 
-    const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
-    try gate.writeStreamingAll(testing.io, "\n");
-    gate.close(testing.io);
+    const gate = try dir.tmp.dir.openFile(io, "gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(io, "\n");
+    gate.close(io);
     try harness.script.waitForCount(8);
     try harness.log.waitForRunEnds(2);
 }
 
 test "a stopped child agent's background job event is dropped" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -11953,7 +12164,7 @@ test "a stopped child agent's background job event is dropped" {
         .{},
     );
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
@@ -11981,7 +12192,7 @@ test "a stopped child agent's background job event is dropped" {
 
     for (0..5_000) |_| {
         if (jobs.running() == 0) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
 
     try harness.submit("ping");
@@ -11994,13 +12205,14 @@ test "a stopped child agent's background job event is dropped" {
 }
 
 test "stop ends an idle child agent waiting on a background job" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -12015,7 +12227,7 @@ test "stop ends an idle child agent waiting on a background job" {
         .{},
     );
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"run job\"}")},
             .finish = .tool_calls,
@@ -12039,6 +12251,7 @@ test "stop ends an idle child agent waiting on a background job" {
 }
 
 test "any allowed tool called with background=true wakes its agent with its result" {
+    const io = testing.io;
     const Work = struct {
         gate: std.Io.Event = .unset,
 
@@ -12063,13 +12276,13 @@ test "any allowed tool called with background=true wakes its agent with its resu
         .execute = Work.run,
     });
     const registry = builder.registry();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("c1", "remote_task", "{\"background\":true}")},
             .finish = .tool_calls,
@@ -12078,11 +12291,11 @@ test "any allowed tool called with background=true wakes its agent with its resu
         .{ .text = &.{"all done"} },
     }, options);
     defer harness.deinit();
-    defer work.gate.set(testing.io);
+    defer work.gate.set(io);
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
-    work.gate.set(testing.io);
+    work.gate.set(io);
     try harness.log.waitForRunEnds(2);
 
     const wake_req = harness.script.answered(2).?.messages;
@@ -12094,20 +12307,21 @@ test "any allowed tool called with background=true wakes its agent with its resu
 }
 
 test "a message to a quiescent child agent runs it with its history in its working directory" {
-    try messageQuiescentChild(.never);
-    try messageQuiescentChild(.immediately);
+    const io = testing.io;
+    try messageQuiescentChild(io, .never);
+    try messageQuiescentChild(io, .immediately);
 }
 
-fn messageQuiescentChild(unload: Core.Unload) !void {
+fn messageQuiescentChild(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
-    try dir.tmp.dir.createDirPath(testing.io, "sessions");
-    try dir.tmp.dir.createDirPath(testing.io, "work/sub");
-    const sessions_dir = try dir.tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
-    defer sessions_dir.close(testing.io);
+    try dir.tmp.dir.createDirPath(io, "sessions");
+    try dir.tmp.dir.createDirPath(io, "work/sub");
+    const sessions_dir = try dir.tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(io);
     const work_dir = try std.Io.Dir.path.join(arena, &.{ dir.root, "work" });
 
     const Places = struct {
@@ -12122,7 +12336,7 @@ fn messageQuiescentChild(unload: Core.Unload) !void {
         }
     };
     var places_ctx: u8 = 0;
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -12138,7 +12352,7 @@ fn messageQuiescentChild(unload: Core.Unload) !void {
 
     const cd_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "sub" }, .{});
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0: root starts child agent 1
         .{
             .calls = &.{toolCall("a1", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"move to sub\"}")},
@@ -12190,8 +12404,9 @@ fn messageQuiescentChild(unload: Core.Unload) !void {
 }
 
 test "a message gives one line per recipient, and a follow-up to a quiescent child agent is a new job" {
-    try messageLines(.never);
-    try messageLines(.immediately);
+    const io = testing.io;
+    try messageLines(io, .never);
+    try messageLines(io, .immediately);
 }
 
 const UnloadDir = struct {
@@ -12199,11 +12414,11 @@ const UnloadDir = struct {
     tmp: helpers.TempDir,
     sessions: std.Io.Dir,
 
-    fn init(options: *Core.Options, unload: Core.Unload) !UnloadDir {
-        var tmp = try helpers.TempDir.init(testing.io);
+    fn init(io: std.Io, options: *Core.Options, unload: Core.Unload) !UnloadDir {
+        var tmp = try helpers.TempDir.init(io);
         errdefer tmp.cleanup();
-        try tmp.dir.createDirPath(testing.io, "sessions");
-        const sessions = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+        try tmp.dir.createDirPath(io, "sessions");
+        const sessions = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
         options.session_id = sid;
         options.session_dir = sessions;
         options.unload_quiescent = unload;
@@ -12211,30 +12426,30 @@ const UnloadDir = struct {
     }
 
     fn deinit(self: *UnloadDir) void {
-        self.sessions.close(testing.io);
+        self.sessions.close(self.tmp.io);
         self.tmp.cleanup();
         self.* = undefined;
     }
 };
 
-fn messageLines(unload: Core.Unload) !void {
+fn messageLines(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gates: [2]std.Io.Event = @splat(.unset);
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
@@ -12262,13 +12477,13 @@ fn messageLines(unload: Core.Unload) !void {
         .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer for (&gates) |*gate| gate.set(testing.io);
+    defer for (&gates) |*gate| gate.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (&gates, [_]usize{ 1, 4 }) |*gate, step| {
         try harness.script.waitForStep(step);
-        gate.set(testing.io);
+        gate.set(io);
     }
     try harness.script.waitForCount(7);
     try harness.waitIdle(harness.core.id);
@@ -12307,27 +12522,28 @@ fn messageLines(unload: Core.Unload) !void {
 }
 
 test "two messages to a running child agent join the job that tracks it, which ends once" {
-    try messagesJoin(.never);
-    try messagesJoin(.immediately);
+    const io = testing.io;
+    try messagesJoin(io, .never);
+    try messagesJoin(io, .immediately);
 }
 
-fn messagesJoin(unload: Core.Unload) !void {
+fn messagesJoin(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
 
     var child_runs: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
@@ -12354,12 +12570,12 @@ fn messagesJoin(unload: Core.Unload) !void {
         .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer child_runs.set(testing.io);
+    defer child_runs.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(3);
-    child_runs.set(testing.io);
+    child_runs.set(io);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.script.waitForCount(6);
@@ -12383,29 +12599,30 @@ fn messagesJoin(unload: Core.Unload) !void {
 }
 
 test "a message makes a job only for a recipient below the sender, and wakes no other agent" {
-    try messageOwnership(.never);
-    try messageOwnership(.immediately);
+    const io = testing.io;
+    try messageOwnership(io, .never);
+    try messageOwnership(io, .immediately);
 }
 
-fn messageOwnership(unload: Core.Unload) !void {
+fn messageOwnership(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gates: [4]std.Io.Event = @splat(.unset);
     const owner_asked = [_]usize{ 2, 5, 8, 12 };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0, 1: the root starts agents 1 and 2
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
@@ -12451,13 +12668,13 @@ fn messageOwnership(unload: Core.Unload) !void {
         .{ .text = &.{"noted"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer for (&gates) |*gate| gate.set(testing.io);
+    defer for (&gates) |*gate| gate.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (&gates, owner_asked) |*gate, step| {
         try harness.script.waitForStep(step);
-        gate.set(testing.io);
+        gate.set(io);
     }
     try harness.script.waitForCount(14);
     try harness.waitIdle(harness.core.id);
@@ -12478,29 +12695,30 @@ fn messageOwnership(unload: Core.Unload) !void {
 }
 
 test "wait, interrupt, stop and an interrupting message follow the permission rule" {
-    try operationPermissions(.never);
-    try operationPermissions(.immediately);
+    const io = testing.io;
+    try operationPermissions(io, .never);
+    try operationPermissions(io, .immediately);
 }
 
-fn operationPermissions(unload: Core.Unload) !void {
+fn operationPermissions(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gates: [3]std.Io.Event = @splat(.unset);
     const owner_asked = [_]usize{ 2, 5, 8 };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0, 1: the root starts agents 1 and 2
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
@@ -12538,13 +12756,13 @@ fn operationPermissions(unload: Core.Unload) !void {
         .{ .text = &.{"noted again"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer for (&gates) |*gate| gate.set(testing.io);
+    defer for (&gates) |*gate| gate.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (&gates, owner_asked) |*gate, step| {
         try harness.script.waitForStep(step);
-        gate.set(testing.io);
+        gate.set(io);
     }
     try harness.script.waitForCount(10);
     try harness.waitIdle(harness.core.id);
@@ -12645,6 +12863,7 @@ fn notBelow(comptime agent: u32, comptime above: u32) []const u8 {
 }
 
 test "agent__message with interrupt steers a running child agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -12654,7 +12873,7 @@ test "agent__message with interrupt steers a running child agent" {
     options.registry = &registry;
     var child_asked: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
@@ -12672,12 +12891,12 @@ test "agent__message with interrupt steers a running child agent" {
         .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer child_asked.set(testing.io);
+    defer child_asked.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForStep(2);
-    child_asked.set(testing.io);
+    child_asked.set(io);
     try harness.script.waitForCount(6);
     try harness.waitIdle(harness.core.id);
 
@@ -12692,10 +12911,11 @@ test "agent__message with interrupt steers a running child agent" {
 }
 
 test "agent__interrupt ends a child agent's run and returns its queued prompts" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -12704,7 +12924,7 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
     options.jobs = &jobs;
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
@@ -12740,24 +12960,28 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
     const interrupted = for (results) |msg| {
         if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, "i")) break msg.tool_result;
     } else return error.MissingToolResult;
-    try testing.expectEqualStrings("interrupted agent 1. These prompts were in its queue:\n\ntyped", interrupted.text);
+    try testing.expectEqualStrings(
+        "interrupted agent 1. These prompts were in its queue:\n\ntyped",
+        interrupted.text,
+    );
     try testing.expect(!try failedCall(&harness.log, "i"));
     try harness.waitQuiescent("s/1");
 }
 
 test "stop action on an idle agent stops its bash job and the child agent whose work it owns" {
-    try stopRequest(.never);
-    try stopRequest(.immediately);
+    const io = testing.io;
+    try stopRequest(io, .never);
+    try stopRequest(io, .immediately);
 }
 
-fn stopRequest(unload: Core.Unload) !void {
+fn stopRequest(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -12766,7 +12990,7 @@ fn stopRequest(unload: Core.Unload) !void {
     options.cwd = dir.root;
     options.environ = testing.environ;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
     const bash_call = try std.json.Stringify.valueAlloc(
         arena,
@@ -12775,7 +12999,7 @@ fn stopRequest(unload: Core.Unload) !void {
     );
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0, 1: the root starts a bash job and agent 1
         .{ .calls = &.{toolCall("b", "bash", bash_call)}, .finish = .tool_calls, .prompt = "go" },
         .{
@@ -12809,14 +13033,15 @@ fn stopRequest(unload: Core.Unload) !void {
 }
 
 test "stop action returns queued prompt text only to the sending UI" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
     });
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
 
-    var other_log: EventLog = .{ .io = testing.io, .skip = helpers.isActionState };
+    var other_log: EventLog = .{ .io = io, .skip = helpers.isActionState };
     defer other_log.deinit();
     const other = try harness.core.connect(other_log.deliveries(), null);
     defer other.close();
@@ -12859,27 +13084,28 @@ test "stop action returns queued prompt text only to the sending UI" {
 }
 
 test "root messaging a grandchild tracks the grandchild with a job without waking its parent" {
-    try grandchildMessage(.never);
-    try grandchildMessage(.immediately);
+    const io = testing.io;
+    try grandchildMessage(io, .never);
+    try grandchildMessage(io, .immediately);
 }
 
-fn grandchildMessage(unload: Core.Unload) !void {
+fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
 
     var gate: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0: child 1 initial spawn prompt
         .{ .text = &.{"c1 ready"}, .prompt = "init child" },
         // 1: root woken by child 1's initial spawn job
@@ -12902,7 +13128,7 @@ fn grandchildMessage(unload: Core.Unload) !void {
         .{ .text = &.{"got grandchild"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer gate.set(testing.io);
+    defer gate.set(io);
     harness.log.skip = helpers.isActionState;
     kinds.spawner = harness.core.spawner();
 
@@ -12922,7 +13148,7 @@ fn grandchildMessage(unload: Core.Unload) !void {
 
     try harness.submit("go");
     try harness.script.waitForStep(5);
-    gate.set(testing.io);
+    gate.set(io);
     try harness.script.waitForCount(8);
     try harness.waitQuiescent(UnloadDir.sid);
     try harness.waitQuiescent(UnloadDir.sid ++ "/2");
@@ -12934,30 +13160,31 @@ fn grandchildMessage(unload: Core.Unload) !void {
 }
 
 test "stop on an agent stops the agents whose work it owns, and interrupt leaves them running" {
+    const io = testing.io;
     for ([_]Core.Unload{ .never, .immediately }) |unload| {
-        try stopReach(unload, .stop);
-        try stopReach(unload, .interrupt);
+        try stopReach(io, unload, .stop);
+        try stopReach(io, unload, .interrupt);
     }
 }
 
-fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
+fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
     var gate: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0, 1: the root starts agents 1 and 2
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
@@ -12989,7 +13216,7 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
         .{ .text = &.{"busy"}, .wait_for_abort = true, .prompt = "second" },
     }, options);
     defer harness.deinit();
-    defer gate.set(testing.io);
+    defer gate.set(io);
     harness.log.skip = helpers.isActionState;
     kinds.spawner = harness.core.spawner();
 
@@ -12999,7 +13226,7 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
     const s3 = UnloadDir.sid ++ "/3";
     try harness.submit("go");
     try harness.script.waitForStep(2);
-    gate.set(testing.io);
+    gate.set(io);
     for ([_]usize{ 5, 6, 7 }) |step| try harness.script.waitForStep(step);
     try harness.log.waitForState(s0, .idle);
     try harness.send(.{ .submit = .{
@@ -13027,26 +13254,27 @@ fn stopReach(unload: Core.Unload, first: enum { stop, interrupt }) !void {
 }
 
 test "interrupt returns a typed prompt and an agent message in queue order, the message in its frame" {
-    try interruptReturns(.never);
-    try interruptReturns(.immediately);
+    const io = testing.io;
+    try interruptReturns(io, .never);
+    try interruptReturns(io, .immediately);
 }
 
-fn interruptReturns(unload: Core.Unload) !void {
+fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, unload);
+    var store = try UnloadDir.init(io, &options, unload);
     defer store.deinit();
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
@@ -13076,7 +13304,7 @@ fn interruptReturns(unload: Core.Unload) !void {
     try testing.expectEqualStrings("job 1 tracks agent 1", sent.text);
 
     var given_up: Latch = .{};
-    given_up.set(testing.io);
+    given_up.set(io);
     const ended = harness.core.waitFrom(arena, null, 1, &given_up);
     try testing.expectEqualStrings("the wait ended before agent 1 was quiescent", ended.text);
     try testing.expect(ended.is_error);
@@ -13085,14 +13313,14 @@ fn interruptReturns(unload: Core.Unload) !void {
     var wait_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer wait_arena.deinit();
     var never: Latch = .{};
-    var waiting = try testing.io.concurrent(Core.waitFrom, .{ harness.core, wait_arena.allocator(), null, 1, &never });
+    var waiting = try io.concurrent(Core.waitFrom, .{ harness.core, wait_arena.allocator(), null, 1, &never });
     const interrupted = harness.core.interruptFrom(arena, null, 1, null);
     try testing.expectEqualStrings(
         "interrupted agent 1. These prompts were in its queue:\n\ntyped\n\n" ++
             "<message from=\"0\">from the root</message>",
         interrupted.text,
     );
-    const waited = waiting.await(testing.io);
+    const waited = waiting.await(io);
     try testing.expectStringStartsWith(waited.text, "agent 1 finished\n\nworking");
     try harness.script.waitForCount(4);
     try harness.waitIdle(harness.core.id);
@@ -13100,22 +13328,23 @@ fn interruptReturns(unload: Core.Unload) !void {
 }
 
 test "a prompt queued on a child agent at run end keeps its owner job active until the next run finishes" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, .immediately);
+    var store = try UnloadDir.init(io, &options, .immediately);
     defer store.deinit();
 
     var child_hold: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
@@ -13127,7 +13356,7 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
         .{ .text = &.{"owner done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer child_hold.set(testing.io);
+    defer child_hold.set(io);
     harness.log.skip = helpers.isActionState;
     kinds.spawner = harness.core.spawner();
 
@@ -13141,7 +13370,7 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
         .text = try testing.allocator.dupe(u8, "follow up"),
     } };
     try testing.expectEqual(.ok, try harness.roundTrip(follow));
-    child_hold.set(testing.io);
+    child_hold.set(io);
     try harness.script.waitForCount(5);
     try harness.waitQuiescent(UnloadDir.sid);
     try harness.log.waitFor(.job_end, 1);
@@ -13160,13 +13389,14 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
 }
 
 test "interrupting a running agent leaves its running bash job alive" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13182,7 +13412,7 @@ test "interrupting a running agent leaves its running bash job alive" {
     );
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("b", "bash", bash_call)}, .finish = .tool_calls, .prompt = "go" },
         .{ .text = &.{"still running"}, .wait_for_abort = true, .prompt = "go" },
     }, options);
@@ -13207,22 +13437,23 @@ test "interrupting a running agent leaves its running bash job alive" {
 }
 
 test "readHistory and setTitle work on an unloaded quiescent child agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(&options, .immediately);
+    var store = try UnloadDir.init(io, &options, .immediately);
     defer store.deinit();
 
     var gate: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"hello\"}")},
             .finish = .tool_calls,
@@ -13235,14 +13466,14 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
         .{ .text = &.{"noted 2"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer gate.set(testing.io);
+    defer gate.set(io);
     harness.log.skip = helpers.isActionState;
     kinds.spawner = harness.core.spawner();
 
     const child_id = UnloadDir.sid ++ "/1";
     try harness.submit("go");
     try harness.script.waitForStep(1);
-    gate.set(testing.io);
+    gate.set(io);
     try harness.script.waitForCount(4);
     try harness.waitIdle(harness.core.id);
     try testing.expect(try harness.waitUnloaded(child_id, true));
@@ -13262,11 +13493,12 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
 }
 
 test "stopping a quiescent child preserves its finished wait outcome and a second run clears prior failure" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var jobs: tools.job.Jobs = .init(testing.allocator, testing.io);
+    var jobs: tools.job.Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13275,7 +13507,7 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
     options.jobs = &jobs;
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
             .finish = .tool_calls,
@@ -13322,28 +13554,30 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
 }
 
 test "an interrupted agent becomes quiescent after its remaining background job finishes" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var jobs: tools.job.Jobs = .init(testing.allocator, testing.io);
+    var jobs: tools.job.Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var job_gate: std.Io.Event = .unset;
     const Runner = struct {
         const Self = @This();
+        io: std.Io,
         gate: *std.Io.Event,
         fn run(_: tools.job.Jobs.Handle, ctx: *anyopaque) tools.job.Jobs.Outcome {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            self.gate.waitUncancelable(testing.io);
+            self.gate.waitUncancelable(self.io);
             return .{ .status = .completed, .text = "ok" };
         }
         fn deinit(_: std.mem.Allocator, _: std.Io, _: *anyopaque) void {}
     };
-    var runner: Runner = .{ .gate = &job_gate };
+    var runner: Runner = .{ .io = io, .gate = &job_gate };
 
     var turn_gate: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"running"}, .gate = &turn_gate },
     }, blk: {
         var opts = testOptions(&.{});
@@ -13351,13 +13585,13 @@ test "an interrupted agent becomes quiescent after its remaining background job 
         break :blk opts;
     });
     defer harness.deinit();
-    defer job_gate.set(testing.io);
-    defer turn_gate.set(testing.io);
+    defer job_gate.set(io);
+    defer turn_gate.set(io);
 
     const job_id = try jobs.startTask(harness.core.id, .{
         .tool = "bg",
         .label = "bg",
-        .started = std.Io.Clock.awake.now(testing.io),
+        .started = std.Io.Clock.awake.now(io),
         .state = &runner,
         .run = Runner.run,
         .deinit = Runner.deinit,
@@ -13367,25 +13601,26 @@ test "an interrupted agent becomes quiescent after its remaining background job 
     try harness.submit("go");
     try harness.script.waitForStep(0);
     _ = harness.core.interruptFrom(arena, null, 0, null);
-    turn_gate.set(testing.io);
+    turn_gate.set(io);
     try harness.waitIdle(harness.core.id);
     // Background job is still running, so agent is idle (not quiescent).
     try testing.expect(!harness.inspect(harness.core.id).quiescent);
 
     // Finish the background job: agent is waiting_for_user so event stays buffered,
     // and agent must become quiescent instead of staying non-quiescent forever.
-    job_gate.set(testing.io);
+    job_gate.set(io);
     try harness.waitQuiescent(harness.core.id);
     try testing.expect(harness.inspect(harness.core.id).quiescent);
 }
 
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13397,7 +13632,7 @@ test "a message reaches a running child agent, a message to an unknown number fa
 
     var allow_step2: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0: root starts child agent 1
         .{
             .calls = &.{toolCall("a1", "agent__spawn", "{\"title\":\"hold\",\"prompt\":\"hold on\"}")},
@@ -13432,7 +13667,7 @@ test "a message reaches a running child agent, a message to an unknown number fa
 
     try harness.submit("go");
     try harness.script.waitForCount(3);
-    allow_step2.set(testing.io);
+    allow_step2.set(io);
     try harness.script.waitForCount(5);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
@@ -13455,6 +13690,7 @@ test "a message reaches a running child agent, a message to an unknown number fa
 }
 
 test "a message to a running child agent reaches it at its next turn boundary and stays when the user recalls" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -13465,7 +13701,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
 
     var child_asked: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
@@ -13489,12 +13725,12 @@ test "a message to a running child agent reaches it at its next turn boundary an
         .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer child_asked.set(testing.io);
+    defer child_asked.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(3);
-    child_asked.set(testing.io);
+    child_asked.set(io);
     try harness.log.waitForRunEnds(1);
     const child_id = try std.mem.concat(arena, u8, &.{ harness.core.id, "/1" });
     const mine: Request.Method = .{ .submit = .{
@@ -13522,6 +13758,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
 }
 
 test "a child agent's message to its parent runs the parent with the prompt and makes no job" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -13533,7 +13770,7 @@ test "a child agent's message to its parent runs the parent with the prompt and 
     var root_waits: std.Io.Event = .unset;
     var root_prompted: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         // 0
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"ask\"}")},
@@ -13556,15 +13793,15 @@ test "a child agent's message to its parent runs the parent with the prompt and 
         .{ .text = &.{"noted"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer root_waits.set(testing.io);
-    defer root_prompted.set(testing.io);
+    defer root_waits.set(io);
+    defer root_prompted.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
-    root_waits.set(testing.io);
+    root_waits.set(io);
     try harness.script.waitForStep(4);
-    root_prompted.set(testing.io);
+    root_prompted.set(io);
     try harness.script.waitForCount(6);
     try harness.waitIdle(harness.core.id);
 
@@ -13586,18 +13823,19 @@ test "a child agent's message to its parent runs the parent with the prompt and 
 }
 
 test "job and agent ids use separate counters and agent ids advance past existing journals on resume" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     const sid = "20260102T030405-0123abcd";
     var pre: Journal = undefined;
-    try pre.createAgent(testing.io, dir.tmp.dir, sid, 5, "/work", .{ .parent = sid });
+    try pre.createAgent(io, dir.tmp.dir, sid, 5, "/work", .{ .parent = sid });
     pre.close();
 
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13615,7 +13853,7 @@ test "job and agent ids use separate counters and agent ids advance past existin
     );
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("b1", "bash", bg_bash),
@@ -13659,14 +13897,15 @@ test "job and agent ids use separate counters and agent ids advance past existin
 }
 
 test "background jobs emit lifecycle messages, attach snapshots, replay tails, and removal notices" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13683,11 +13922,11 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     );
 
     var release_root: std.Io.Event = .unset;
-    defer release_root.set(testing.io);
-    var second: EventLog = .{ .io = testing.io };
+    defer release_root.set(io);
+    var second: EventLog = .{ .io = io };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("b1", "bash", first_bash)}, .finish = .tool_calls },
         .{ .text = &.{"started first"} },
         .{ .text = &.{"woken"}, .gate = &release_root },
@@ -13725,9 +13964,9 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     }
     try testing.expect(saw_replay_output);
 
-    const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
-    try gate.writeStreamingAll(testing.io, "\n");
-    gate.close(testing.io);
+    const gate = try dir.tmp.dir.openFile(io, "gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(io, "\n");
+    gate.close(io);
     try harness.script.waitForCount(3);
 
     // More ended jobs than the table keeps remove job 1, whose end event the root read.
@@ -13743,7 +13982,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
         _ = try jobs.startTask("s", .{
             .tool = "quick",
             .label = "quick",
-            .started = std.Io.Clock.awake.now(testing.io),
+            .started = std.Io.Clock.awake.now(io),
             .state = &state,
             .run = Quick.run,
             .deinit = Quick.deinit,
@@ -13751,7 +13990,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     }
     try harness.log.waitFor(.job_end, tools.job.max_ended_jobs + 1);
     try harness.log.waitFor(.job_remove, 1);
-    release_root.set(testing.io);
+    release_root.set(io);
     try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(2);
 
@@ -13774,15 +14013,16 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
 }
 
 test "the root and a child agent are idle while their jobs run and quiescent after" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const fifos = dir.call("bash", .{ .command = "mkfifo gate0 gate1", .timeout = 10, .cwd = dir.root });
     try testing.expect(!fifos.is_error);
 
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13803,7 +14043,7 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
         .{},
     );
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("b0", "bash", job0),
@@ -13827,25 +14067,26 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
     try harness.log.waitForState("s/1", .idle);
     try harness.log.waitForState("s", .idle);
 
-    const gate1 = try dir.tmp.dir.openFile(testing.io, "gate1", .{ .mode = .write_only });
-    try gate1.writeStreamingAll(testing.io, "\n");
-    gate1.close(testing.io);
+    const gate1 = try dir.tmp.dir.openFile(io, "gate1", .{ .mode = .write_only });
+    try gate1.writeStreamingAll(io, "\n");
+    gate1.close(io);
     try harness.waitQuiescent("s/1");
     try harness.script.waitForCount(6);
     try harness.log.waitForState("s", .idle);
 
-    const gate0 = try dir.tmp.dir.openFile(testing.io, "gate0", .{ .mode = .write_only });
-    try gate0.writeStreamingAll(testing.io, "\n");
-    gate0.close(testing.io);
+    const gate0 = try dir.tmp.dir.openFile(io, "gate0", .{ .mode = .write_only });
+    try gate0.writeStreamingAll(io, "\n");
+    gate0.close(io);
     try harness.waitQuiescent("s");
     try testing.expectEqual(7, harness.script.count());
 }
 
 test "a prompt queued when a run ends starts the next run without an idle state between" {
+    const io = testing.io;
     var gate: std.Io.Event = .unset;
-    defer gate.set(testing.io);
+    defer gate.set(io);
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .text = &.{"one"}, .gate = &gate },
         .{ .text = &.{"two"} },
     });
@@ -13856,7 +14097,7 @@ test "a prompt queued when a run ends starts the next run without an idle state 
     try harness.script.waitForCount(1);
     try harness.log.waitForState("s", .running);
     try harness.submit("second");
-    gate.set(testing.io);
+    gate.set(io);
     try harness.script.waitForCount(2);
     try harness.waitQuiescent("s");
     try harness.log.waitForState("s", .idle);
@@ -13870,14 +14111,15 @@ test "a prompt queued when a run ends starts the next run without an idle state 
 }
 
 test "an interrupt of an agent without a run is a no-op and leaves its jobs running" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13892,7 +14134,7 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
         .{},
     );
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("b0", "bash", job)}, .finish = .tool_calls },
         .{ .text = &.{"waits"} },
         .{ .text = &.{"done"} },
@@ -13912,21 +14154,22 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
     try testing.expectEqual(1, jobs.runningFor("s"));
     try testing.expectEqual(protocol.Status.State.idle, harness.log.lastState("s"));
 
-    const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
-    try gate.writeStreamingAll(testing.io, "\n");
-    gate.close(testing.io);
+    const gate = try dir.tmp.dir.openFile(io, "gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(io, "\n");
+    gate.close(io);
     try harness.waitQuiescent("s");
 }
 
 test "stop_job stops a running job and validates job ids" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
@@ -13942,7 +14185,7 @@ test "stop_job stops a running job and validates job ids" {
         .{},
     );
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("b1", "bash", bg_bash)}, .finish = .tool_calls },
         .{ .text = &.{"started"} },
         .{ .text = &.{"stopped"} },
@@ -13981,6 +14224,7 @@ test "stop_job stops a running job and validates job ids" {
 }
 
 test "background jobs use the tool call summary for generic tools and bash, and title for agents" {
+    const io = testing.io;
     const Custom = struct {
         fn render(
             _: *const tools.Tool,
@@ -14003,12 +14247,12 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const sub = try dir.write("sub/marker.txt", "ok");
     const sub_dir = std.Io.Dir.path.dirname(sub).?;
 
-    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs: Jobs = .init(testing.allocator, io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     var builder: Registry.Builder = try .init(arena);
@@ -14037,7 +14281,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         .{},
     );
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("c1", "build", "{\"background\":true}"),
@@ -14055,7 +14299,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    var second: EventLog = .{ .io = testing.io };
+    var second: EventLog = .{ .io = io };
     defer second.deinit();
     const accept = try testing.allocator.alloc([]const u8, 2);
     accept[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
@@ -14123,6 +14367,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
 }
 
 test "a nested child agent's reply goes to the agent that started it, whatever its call id" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -14131,7 +14376,7 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"outer\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
@@ -14244,6 +14489,8 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
         }
     };
 
+    const io = testing.io;
+
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -14276,7 +14523,7 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
         toolCall("c5", "lookup", "{\"b\":\"2b\"}"),
     };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &calls, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -14298,10 +14545,11 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
 }
 
 test "parallel read calls record known files for stale-edit detection" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const a_path = try dir.write("a.txt", "alpha\n");
     const b_path = try dir.write("b.txt", "beta\n");
@@ -14339,7 +14587,7 @@ test "parallel read calls record known files for stale-edit detection" {
     const a_args = try std.json.Stringify.valueAlloc(arena, .{ .path = a_path }, .{});
     const b_args = try std.json.Stringify.valueAlloc(arena, .{ .path = b_path }, .{});
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{
             toolCall("r1", "read", a_args),
             toolCall("r2", "read", b_args),
@@ -14358,6 +14606,7 @@ test "parallel read calls record known files for stale-edit detection" {
 }
 
 test "read-only tool with interactive actions runs serially with action queue" {
+    const io = testing.io;
     const State = struct {
         const Self = @This();
         saw_queue: std.atomic.Value(u32) = .init(0),
@@ -14390,7 +14639,7 @@ test "read-only tool with interactive actions runs serially with action queue" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{ toolCall("w1", "watch", "{}"), toolCall("w2", "watch", "{}") }, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -14403,6 +14652,7 @@ test "read-only tool with interactive actions runs serially with action queue" {
 }
 
 test "each agent holds the state of its own run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var kinds: tools.agent.Agents = .{};
@@ -14410,7 +14660,7 @@ test "each agent holds the state of its own run" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -14430,7 +14680,7 @@ test "each agent holds the state of its own run" {
     var child = harness.inspect("s/1");
     for (0..10_000) |_| {
         if (child.streamed().len > 0) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         child = harness.inspect("s/1");
     } else return error.Timeout;
     try testing.expect(child.running);
@@ -14445,16 +14695,17 @@ test "each agent holds the state of its own run" {
 }
 
 test "an interrupt ends the run of any agent and leaves the agents below it running" {
+    const io = testing.io;
     for ([_]?[]const u8{ null, "s/1" }) |target| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var kinds: tools.agent.Agents = .{};
-        var runs: AgentRuns = .{};
+        var runs: AgentRuns = .{ .io = io };
         const registry = try agentRunsRegistry(arena_state.allocator(), &kinds, &runs);
         var options = testOptions(&.{});
         options.registry = &registry;
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{
                 .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"look\"}")},
                 .finish = .tool_calls,
@@ -14481,7 +14732,7 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         const ended = try arena_state.allocator().print("end {s};", .{id});
         for (0..10_000) |_| {
             if (runs.count(ended) == 1) break;
-            try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         } else return error.Timeout;
         harness.script.release();
         try harness.script.waitForCount(6);
@@ -14490,14 +14741,15 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
 }
 
 test "after a restart, the child agents of the session's files are in the tree, replay and run with their history" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "sessions");
-    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
-    defer sessions_dir.close(testing.io);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(io);
     const sid = "20260102T030405-0123abcd";
     const first_id = sid ++ "/1";
     const second_id = sid ++ "/2";
@@ -14510,7 +14762,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
     {
         var gates: [2]std.Io.Event = @splat(.unset);
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{
                 .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"look around\",\"prompt\":\"look\"}")},
                 .finish = .tool_calls,
@@ -14528,23 +14780,23 @@ test "after a restart, the child agents of the session's files are in the tree, 
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        defer for (&gates) |*gate| gate.set(testing.io);
+        defer for (&gates) |*gate| gate.set(io);
         kinds.spawner = harness.core.spawner();
         try harness.submit("go");
         try harness.script.waitForStep(3);
-        gates[0].set(testing.io);
+        gates[0].set(io);
         try harness.script.waitForStep(1);
-        gates[1].set(testing.io);
+        gates[1].set(io);
         try harness.script.waitForCount(7);
         try harness.waitIdle(harness.core.id);
     }
 
-    var listing: EventLog = .{ .io = testing.io };
+    var listing: EventLog = .{ .io = io };
     defer listing.deinit();
-    var later: EventLog = .{ .io = testing.io };
+    var later: EventLog = .{ .io = io };
     defer later.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"deeper"}, .prompt = "dig" },
     }, options);
     defer harness.deinit();
@@ -14580,7 +14832,10 @@ test "after a restart, the child agents of the session's files are in the tree, 
         },
     }, listed);
 
-    try harness.sendFrom(later.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, second_id) } });
+    try harness.sendFrom(
+        later.deliveries(),
+        .{ .replay = .{ .agent = try testing.allocator.dupe(u8, second_id) } },
+    );
     try later.waitFor(.replay_end, 1);
     try testing.expectEqualStrings("deep", try later.text(arena));
 
@@ -14597,19 +14852,20 @@ test "after a restart, the child agents of the session's files are in the tree, 
 }
 
 test "a message is a prompt from its sender, framed only in the model request, and keeps its sender after a restart" {
-    try messageFromSender(.never);
-    try messageFromSender(.immediately);
+    const io = testing.io;
+    try messageFromSender(io, .never);
+    try messageFromSender(io, .immediately);
 }
 
-fn messageFromSender(unload: Core.Unload) !void {
+fn messageFromSender(io: std.Io, unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "sessions");
-    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
-    defer sessions_dir.close(testing.io);
+    try tmp.dir.createDirPath(io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(io);
     const sid = "20260102T030405-0123abcd";
     const child_id = sid ++ "/1";
     var kinds: tools.agent.Agents = .{};
@@ -14620,10 +14876,10 @@ fn messageFromSender(unload: Core.Unload) !void {
     options.session_dir = sessions_dir;
     options.unload_quiescent = unload;
     {
-        var replayed: EventLog = .{ .io = testing.io };
+        var replayed: EventLog = .{ .io = io };
         defer replayed.deinit();
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{
                 .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"look around\",\"prompt\":\"look\"}")},
                 .finish = .tool_calls,
@@ -14654,10 +14910,10 @@ fn messageFromSender(unload: Core.Unload) !void {
         try expectPrompts(&replayed, sid);
     }
 
-    var restored: EventLog = .{ .io = testing.io };
+    var restored: EventLog = .{ .io = io };
     defer restored.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
     try harness.sendFrom(restored.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, child_id) } });
@@ -14678,6 +14934,7 @@ fn expectPrompts(log: *const EventLog, root_id: []const u8) !void {
 }
 
 test "UIs learn when an agent joins the tree, and it stays after its work ends" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -14685,10 +14942,10 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    var second: EventLog = .{ .io = testing.io };
+    var second: EventLog = .{ .io = io };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"look around\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
@@ -14777,7 +15034,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
     }, changes.items);
     for (second.events.items) |event| try testing.expect(event != .agent_start);
 
-    var third: EventLog = .{ .io = testing.io };
+    var third: EventLog = .{ .io = io };
     defer third.deinit();
     try harness.sendFrom(third.deliveries(), .{ .attach = .{} });
     try third.waitFor(.response, 1);
@@ -14787,21 +15044,22 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
 }
 
 test "set_title updates an agent's title for every UI, updates status, persists across resume, and rejects bad ids" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const sid = "20260102T030405-0123abcd";
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, sid, "/work");
+    try journal.create(io, tmp.dir, sid, "/work");
 
     {
-        var second: EventLog = .{ .io = testing.io };
+        var second: EventLog = .{ .io = io };
         defer second.deinit();
 
         var harness: Harness = undefined;
         var options = testOptions(&.{});
         options.session_id = sid;
         options.journal = journal;
-        try harness.initOptions(testing.io, &.{}, options);
+        try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
         harness.log.skip = helpers.isActionState;
 
@@ -14845,7 +15103,7 @@ test "set_title updates an agent's title for every UI, updates status, persists 
         }
 
         // Status probe reflects the updated title.
-        var probe: EventLog = .{ .io = testing.io };
+        var probe: EventLog = .{ .io = io };
         defer probe.deinit();
         try harness.sendFrom(probe.deliveries(), .status);
         try probe.waitFor(.response, 1);
@@ -14873,19 +15131,20 @@ test "set_title updates an agent's title for every UI, updates status, persists 
     }
 
     var reopened: Journal = undefined;
-    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, sid, null);
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, sid, null);
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     try testing.expectEqualStrings("Resumed title", loaded.title.?);
 }
 
 test "Core.chat resolves models, applies max_output and thinking, records usage, and returns errors" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{
             .thinking = &.{"brief thought"},
             .text = &.{ "Fix ", "titles" },
@@ -14940,7 +15199,7 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
 
     // Pre-set abort latch aborts immediately.
     var aborted: Latch = .{};
-    aborted.set(testing.io);
+    aborted.set(io);
     const canceled = harness.core.chat(arena, .{
         .agent = root,
         .messages = &messages,
@@ -14950,10 +15209,11 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const path = try dir.write("latin1.txt", "caf\xe9\n");
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
@@ -14961,7 +15221,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     var harness: Harness = undefined;
     var options = testOptions(&.{});
     options.registry = &dir.registry;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "read", args)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -14978,11 +15238,12 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
 }
 
 test "a failed tool call is a result for the model, not the end of the run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"sorry"} },
     });
@@ -15101,19 +15362,20 @@ fn callStep(session: *Session, index: ?u32, step: Session.Batch.Step) Run.Event 
 }
 
 test "allocation failure during a run leaks nothing" {
+    const io = testing.io;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: OneFailure = .{ .fail_index = fail_index };
         const gpa = failing.allocator();
-        var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
-        var script: Scripted = .init(testing.io, &.{
+        var script: Scripted = .init(io, &.{
             .{ .text = &.{ "a", "b" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
         const options = testOptions(&.{named(script.asProvider())});
-        const core = Core.init(gpa, testing.io, options) catch continue;
+        const core = Core.init(gpa, io, options) catch continue;
         defer core.deinit();
 
         const prompt = gpa.dupe(u8, "go") catch continue;
@@ -15139,16 +15401,21 @@ test "allocation failure during a run leaks nothing" {
 }
 
 test "truncated and filtered replies answer tool calls without running them" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
-    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
+    const args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = try dir.path("out.txt"), .content = "hi" },
+        .{},
+    );
 
     {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{
+        try harness.init(io, &.{
             .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .length },
             .{ .text = &.{"done"} },
         });
@@ -15165,7 +15432,7 @@ test "truncated and filtered replies answer tool calls without running them" {
 
     {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{
+        try harness.init(io, &.{
             .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "write", args)}, .finish = .filtered },
             .{ .text = &.{"next"} },
         });
@@ -15202,6 +15469,7 @@ test "truncated and filtered replies answer tool calls without running them" {
 }
 
 test "abnormal reply endings and provider errors end the run with an error notice" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -15225,7 +15493,7 @@ test "abnormal reply endings and provider errors end the run with an error notic
     };
     for (cases) |case| {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{case.step});
+        try harness.init(io, &.{case.step});
         defer harness.deinit();
         try harness.run("go");
         try testing.expectEqualSlices(Tag, case.tags, try harness.log.tags(arena));
@@ -15236,11 +15504,12 @@ test "abnormal reply endings and provider errors end the run with an error notic
 }
 
 test "a run goes on until the model answers without a call" {
+    const io = testing.io;
     var harness: Harness = undefined;
     const step: Scripted.Step = .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls };
     var steps: [61]Scripted.Step = @splat(step);
     steps[60] = .{ .text = &.{"done"} };
-    try harness.init(testing.io, &steps);
+    try harness.init(io, &steps);
     defer harness.deinit();
 
     try harness.run("go");
@@ -15250,11 +15519,12 @@ test "a run goes on until the model answers without a call" {
 }
 
 test "an interrupt while streaming keeps the partial text without the thinking" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .thinking = &.{"hm"}, .text = &.{"par"}, .wait_for_abort = true },
         .{ .text = &.{"pong"} },
     });
@@ -15299,15 +15569,20 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
 }
 
 test "an interrupt that the provider does not report keeps the text and drops the calls" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
-    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
+    const args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = try dir.path("out.txt"), .content = "hi" },
+        .{},
+    );
 
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "write", args)}, .hold = true, .finish = .tool_calls },
         .{ .text = &.{"pong"} },
     });
@@ -15352,10 +15627,11 @@ test "an interrupt that the provider does not report keeps the text and drops th
 }
 
 test "an interrupt during a tool call keeps its own result and skips the calls after it" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo started", .timeout = 10, .cwd = dir.root }).is_error);
     const slow = try std.json.Stringify.valueAlloc(
@@ -15373,19 +15649,19 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     var harness: Harness = undefined;
     var options = testOptions(&.{});
     options.registry = &dir.registry;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &calls, .finish = .tool_calls },
         .{ .text = &.{"after"} },
     }, options);
     defer harness.deinit();
 
-    const started = std.Io.Timestamp.now(testing.io, .awake);
+    const started = std.Io.Timestamp.now(io, .awake);
     try harness.submit("go");
-    try waitForLine(dir.tmp.dir, "started");
+    try waitForLine(io, dir.tmp.dir, "started");
     try harness.log.waitFor(.tool_output, 1);
     try harness.interrupt();
     try harness.log.waitForRunEnds(1);
-    try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
+    try testing.expect(started.untilNow(io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
     // Only the first call starts; the second is answered without running.
     try testing.expectEqualSlices(
@@ -15428,11 +15704,12 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
 }
 
 test "thinking and the state of the provider go back to the model with their reply" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{
             .thinking = &.{ "h", "m" },
             .state = .{ .shape = .anthropic_messages, .json = "[1]" },
@@ -15476,6 +15753,7 @@ test "thinking and the state of the provider go back to the model with their rep
 }
 
 test "each request names the model and a reasoning level that the model supports" {
+    const io = testing.io;
     const leveled: models.Entry = .{
         .name = "leveled",
         .id = "provider/leveled",
@@ -15484,7 +15762,7 @@ test "each request names the model and a reasoning level that the model supports
         .max_output = 0,
     };
     var harness: Harness = undefined;
-    try harness.initWith(testing.io, &.{.{ .text = &.{"a"} }}, &leveled);
+    try harness.initWith(io, &.{.{ .text = &.{"a"} }}, &leveled);
     defer harness.deinit();
 
     try harness.run("go");
@@ -15560,11 +15838,12 @@ fn noticeTexts(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 
 }
 
 test "replaceModels keeps selection by full name and notifies UI of selectable models" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.initModels(testing.io, &.{.{ .text = &.{"hi"} }}, &catalog_models, .high);
+    try harness.initModels(io, &.{.{ .text = &.{"hi"} }}, &catalog_models, .high);
     defer harness.deinit();
     try testing.expectEqual(.ok, try harness.setModel("b"));
 
@@ -15588,6 +15867,7 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
 }
 
 test "core without a model refuses work until models arrive" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -15595,7 +15875,7 @@ test "core without a model refuses work until models arrive" {
     options.models = &.{};
     options.model = null;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"hi"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"hi"} }}, options);
     defer harness.deinit();
 
     try testing.expectEqualStrings("", harness.core.current("").model);
@@ -15611,24 +15891,25 @@ test "core without a model refuses work until models arrive" {
     var tries: usize = 0;
     while (!hasAction(try harness.core.actionList(arena, ""), actions.compact.name)) : (tries += 1) {
         if (tries == 500) return error.Timeout;
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try io.sleep(.fromMilliseconds(10), .awake);
     }
     try harness.run("go");
     try testing.expectEqualStrings("b", harness.request(0).model);
 }
 
 test "core without a model restarts with null model" {
-    var restart: FailingRestart = .{};
+    const io = testing.io;
+    var restart: FailingRestart = .{ .io = io };
     var options = testOptions(&.{});
     options.models = &.{};
     options.model = null;
     options.restart = restart.hook();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
-    try restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try restart.called.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expect(restart.asked);
     try testing.expectEqual(null, restart.model);
 }
@@ -15643,6 +15924,7 @@ const late_pending: models.Entry = .{
 const late_came: models.Entry = .{ .name = "late", .id = "vendor/late", .provider = "fake", .max_output = 0 };
 
 test "prompt waits for a pending model and runs once it arrives" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -15651,7 +15933,7 @@ test "prompt waits for a pending model and runs once it arrives" {
     options.models = &waiting;
     options.model = 1;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"hi"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"hi"} }}, options);
     defer harness.deinit();
 
     try harness.submit("go");
@@ -15672,6 +15954,7 @@ test "prompt waits for a pending model and runs once it arrives" {
 }
 
 test "prompt for a missing pending model emits notice and falls back to default" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -15680,7 +15963,7 @@ test "prompt for a missing pending model emits notice and falls back to default"
     options.models = &waiting;
     options.model = 1;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"hi"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"hi"} }}, options);
     defer harness.deinit();
 
     try harness.submit("go");
@@ -15695,6 +15978,7 @@ test "prompt for a missing pending model emits notice and falls back to default"
 }
 
 test "interrupt ends a prompt waiting on a pending model" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -15703,7 +15987,7 @@ test "interrupt ends a prompt waiting on a pending model" {
     options.models = &waiting;
     options.model = 1;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"hi"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"hi"} }}, options);
     defer harness.deinit();
 
     try harness.submit("go");
@@ -15717,6 +16001,7 @@ test "interrupt ends a prompt waiting on a pending model" {
 
 /// A `run_start` hook that holds the run of the agent `id` until `open` is set.
 const RunGate = struct {
+    io: std.Io,
     id: []const u8,
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
@@ -15724,17 +16009,18 @@ const RunGate = struct {
     fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *RunGate = @ptrCast(@alignCast(ctx.?));
         if (!std.mem.eql(u8, run.agent_id.?, self.id)) return;
-        self.entered.set(testing.io);
-        self.open.waitUncancelable(testing.io);
+        self.entered.set(self.io);
+        self.open.waitUncancelable(self.io);
     }
 };
 
 test "stop ends a child agent that waits for a pending model along with its idle parent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    var gate: RunGate = .{ .id = "s/2" };
+    var gate: RunGate = .{ .io = io, .id = "s/2" };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(kinds.tool());
     try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = RunGate.start });
@@ -15743,7 +16029,7 @@ test "stop ends a child agent that waits for a pending model along with its idle
     options.registry = &registry;
     options.models = catalog_models[0..1];
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
@@ -15758,35 +16044,36 @@ test "stop ends a child agent that waits for a pending model along with its idle
         .{ .text = &.{"waiting"}, .prompt = "outer" },
     }, options);
     defer harness.deinit();
-    defer gate.open.set(testing.io);
+    defer gate.open.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
-    gate.entered.waitUncancelable(testing.io);
+    gate.entered.waitUncancelable(io);
     try harness.script.waitForCount(4);
     for (0..10_000) |_| {
         if (!harness.inspect("s/1").running) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.Timeout;
     const pending: models.Entry = .{ .name = "a", .id = "a", .provider = "fake", .pending = true, .max_output = 0 };
     try replaceWith(arena, harness.core, &.{pending}, "fake/a");
-    gate.open.set(testing.io);
+    gate.open.set(io);
     for (0..10_000) |_| {
         if (harness.inspect("s/2").waiting_model) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.Timeout;
 
     try testing.expectEqual(.ok, try harness.roundTrip(.stop));
 }
 
 test "subscribing after a detached interrupt delivers the notice once and returns queued prompts" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
+    try harness.init(io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
     defer harness.deinit();
     try harness.submit("one");
     try harness.log.waitFor(.text_delta, 1);
@@ -15810,8 +16097,9 @@ test "subscribing after a detached interrupt delivers the notice once and return
 }
 
 test "the calls of a reply that failed show as not run" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .calls = &.{toolCall("call-1", "nope", "{}")}, .fail = error.Provider }});
+    try harness.init(io, &.{.{ .calls = &.{toolCall("call-1", "nope", "{}")}, .fail = error.Provider }});
     defer harness.deinit();
     try harness.run("go");
 
@@ -15825,6 +16113,7 @@ test "the calls of a reply that failed show as not run" {
 
 /// The function of the action `hold`, which runs until `finish` or a stop ends it.
 const Holding = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     stopped: std.Io.Event = .unset,
     mutex: std.Io.Mutex = .init,
@@ -15848,24 +16137,24 @@ const Holding = struct {
     ) error{OutOfMemory}!void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
         {
-            self.mutex.lockUncancelable(testing.io);
-            defer self.mutex.unlock(testing.io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             self.ended = ended;
         }
-        self.entered.set(testing.io);
+        self.entered.set(self.io);
     }
 
     fn stop(ctx: *anyopaque) void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
-        self.stopped.set(testing.io);
+        self.stopped.set(self.io);
         self.finish();
     }
 
     /// Ends the function that runs, if one runs.
     fn finish(self: *Holding) void {
         const ended = ended: {
-            self.mutex.lockUncancelable(testing.io);
-            defer self.mutex.unlock(testing.io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             const ended = self.ended orelse return;
             self.ended = null;
             break :ended ended;
@@ -15879,13 +16168,13 @@ const within: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock 
 /// Runs the action `hold` and waits until its function runs.
 fn hold(harness: *Harness, holding: *Holding) !void {
     try testing.expectEqual(.ok, try harness.roundTrip(try runAction("hold", "")));
-    try holding.entered.waitTimeout(testing.io, within);
+    try holding.entered.waitTimeout(harness.io, within);
 }
 
 /// The function of an action that a stop does not end. It raises an event when
 /// `finish` ends it.
 const Late = struct {
-    holding: Holding = .{},
+    holding: Holding,
     core: ?*Core = null,
 
     fn caller(self: *Late) actions.Caller {
@@ -15906,7 +16195,7 @@ const Late = struct {
 
     fn stop(ctx: *anyopaque) void {
         const self: *Late = @ptrCast(@alignCast(ctx));
-        self.holding.stopped.set(testing.io);
+        self.holding.stopped.set(self.holding.io);
     }
 
     fn finish(self: *Late) void {
@@ -15916,28 +16205,29 @@ const Late = struct {
 };
 
 test "stop cancels open dialogs and waits for the functions of actions" {
-    var received: DialogReplies = .{};
+    const io = testing.io;
+    var received: DialogReplies = .{ .io = io };
     defer received.deinit();
-    var late: Late = .{};
+    var late: Late = .{ .holding = .{ .io = io } };
     var options = testOptions(&.{});
     options.caller = late.caller();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     late.core = harness.core;
 
     const open = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     try hold(&harness, &late.holding);
-    var stopping = try testing.io.concurrent(Core.stop, .{harness.core});
+    var stopping = try io.concurrent(Core.stop, .{harness.core});
     var stopped = false;
     defer if (!stopped) {
         late.finish();
-        stopping.await(testing.io);
+        stopping.await(io);
     };
-    try late.holding.stopped.waitTimeout(testing.io, within);
+    try late.holding.stopped.waitTimeout(io, within);
     late.finish();
-    stopping.await(testing.io);
+    stopping.await(io);
     stopped = true;
 
     try harness.log.waitFor(.event, 1);
@@ -15948,6 +16238,7 @@ test "stop cancels open dialogs and waits for the functions of actions" {
 }
 
 test "notices that come while no client subscribes reach the next client that subscribes" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -15955,10 +16246,10 @@ test "notices that come while no client subscribes reach the next client that su
     var options = testOptions(&.{});
     options.models = &waiting;
     options.model = 1;
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
@@ -15966,10 +16257,10 @@ test "notices that come while no client subscribes reach the next client that su
     notify.send(notify.ctx, .err, "the catalog could not be fetched");
     try replaceWith(arena, harness.core, catalog_models[0..1], "fake/a");
     // The notices are on their way before the next UI asks.
-    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
     while (!std.mem.eql(u8, harness.core.current("").model, "fake/a")) {
-        if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        if (!std.Io.Clock.awake.now(io).compare(.lt, deadline)) return error.Timeout;
+        try io.sleep(.fromMilliseconds(1), .awake);
     }
 
     try harness.subscribeFrom(next.deliveries());
@@ -15981,9 +16272,10 @@ test "notices that come while no client subscribes reach the next client that su
 }
 
 test "a UI receives catalog download progress" {
+    const io = testing.io;
     const options = testOptions(&.{});
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
     harness.log.skip = null;
 
@@ -16000,12 +16292,13 @@ fn expectSelection(harness: *Harness, model: []const u8, level: ?protocol.Level)
 }
 
 test "attach reports model catalog and reasoning level, and selection validates agent ids" {
-    var log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    const io = testing.io;
+    var log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log.deinit();
-    var second: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var second: EventLog = .{ .io = io, .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
-    try harness.initModels(testing.io, &.{}, &choices, .medium);
+    try harness.initModels(io, &.{}, &choices, .medium);
     defer harness.deinit();
 
     try harness.send(.detach);
@@ -16063,8 +16356,9 @@ test "attach reports model catalog and reasoning level, and selection validates 
 }
 
 test "model and thinking selection clamp levels, preserve requested level, and reject unknown models" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initModels(testing.io, &.{}, &choices, .high);
+    try harness.initModels(io, &.{}, &choices, .high);
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.setThinking(.off));
@@ -16093,8 +16387,9 @@ test "model and thinking selection clamp levels, preserve requested level, and r
 }
 
 test "external model choice notifies UI and applies to next request" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initModels(testing.io, &.{.{ .text = &.{"a"} }}, &choices, .high);
+    try harness.initModels(io, &.{.{ .text = &.{"a"} }}, &choices, .high);
     defer harness.deinit();
 
     try harness.core.choose(harness.core.id, "narrow", null);
@@ -16122,8 +16417,9 @@ test "external model choice notifies UI and applies to next request" {
 }
 
 test "a change during a request applies from the next request of the same prompt" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.initModels(testing.io, &.{
+    try harness.initModels(io, &.{
         .{ .text = &.{"a"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .hold = true, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, &choices, .high);
@@ -16152,11 +16448,12 @@ const priced_model: models.Entry = .{
 };
 
 test "each request reports its usage, what each model used in the session and its cost" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.initWith(testing.io, &.{
+    try harness.initWith(io, &.{
         .{
             .calls = &.{toolCall("call-1", "nope", "{}")},
             .usage = .{ .input = 1000, .output = 100, .cache_read = 0 },
@@ -16209,6 +16506,7 @@ test "each request reports its usage, what each model used in the session and it
 }
 
 test "an agent's usage counts its child agents' and keeps its own context size" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -16217,7 +16515,7 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .usage = .{ .input = 300 },
@@ -16265,11 +16563,12 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
 }
 
 test "usage arrives after the reply it belongs to and before the tool results" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{
             .text = &.{"a"},
             .calls = &.{toolCall("call-1", "nope", "{}")},
@@ -16302,11 +16601,12 @@ test "usage arrives after the reply it belongs to and before the tool results" {
 }
 
 test "a model without a price leaves its use out of the cost until it has a price" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }});
+    try harness.init(io, &.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }});
     defer harness.deinit();
 
     try harness.run("go");
@@ -16332,11 +16632,12 @@ test "a model without a price leaves its use out of the cost until it has a pric
 }
 
 test "an interrupted request and a failed request still report their usage" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.initWith(testing.io, &.{
+    try harness.initWith(io, &.{
         .{ .text = &.{"par"}, .usage = .{ .input = 30, .output = 3 }, .wait_for_abort = true },
         .{ .usage = .{ .input = 40, .output = 4 }, .fail = error.Provider },
     }, &priced_model);
@@ -16351,7 +16652,10 @@ test "an interrupted request and a failed request still report their usage" {
     const reports = try harness.usage(arena);
     try testing.expectEqual(@as(usize, 2), reports.len);
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 3 }, reports[0].request);
-    try testing.expectEqual(provider.Usage{ .input = 70, .output = 7 }, reports[1].session.map.get("fake/priced").?);
+    try testing.expectEqual(
+        provider.Usage{ .input = 70, .output = 7 },
+        reports[1].session.map.get("fake/priced").?,
+    );
 }
 
 /// Hooks that count the starts and ends of runs.
@@ -16377,6 +16681,7 @@ const RunCounts = struct {
 /// Hooks that log the agent of each `run_start` and `run_end`, and continue
 /// the run of the agent `again` once.
 const AgentRuns = struct {
+    io: std.Io,
     again: ?[]const u8 = null,
     lock: std.Io.Mutex = .init,
     buffer: [1024]u8 = undefined,
@@ -16401,8 +16706,8 @@ const AgentRuns = struct {
         _: *Diagnostics,
     ) !?[]const u8 {
         const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         const again = self.again orelse return null;
         if (self.continued or !std.mem.eql(u8, run.agent_id.?, again)) return null;
         self.continued = true;
@@ -16415,14 +16720,14 @@ const AgentRuns = struct {
     }
 
     fn note(self: *AgentRuns, what: []const u8, run: tools.Context.Metadata) void {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         self.log.printAssumeCapacity("{s} {s};", .{ what, run.agent_id.? });
     }
 
     fn count(self: *AgentRuns, entry: []const u8) usize {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         return std.mem.count(u8, self.log.items, entry);
     }
 };
@@ -16435,16 +16740,17 @@ fn agentRunsRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents, runs:
 }
 
 test "the run hooks fire for each agent's run and name its agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    var runs: AgentRuns = .{};
+    var runs: AgentRuns = .{ .io = io };
     const registry = try agentRunsRegistry(arena, &kinds, &runs);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -16467,16 +16773,17 @@ test "the run hooks fire for each agent's run and name its agent" {
 }
 
 test "a before_run_end hook continues a child agent's run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    var runs: AgentRuns = .{ .again = "s/1" };
+    var runs: AgentRuns = .{ .io = io, .again = "s/1" };
     const registry = try agentRunsRegistry(arena, &kinds, &runs);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -16502,22 +16809,24 @@ test "a before_run_end hook continues a child agent's run" {
 
 /// A `run_start` hook that holds each child agent's run until `open` is set.
 const ChildGate = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
 
     fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *ChildGate = @ptrCast(@alignCast(ctx.?));
         if (run.parent == null) return;
-        self.entered.set(testing.io);
-        self.open.waitUncancelable(testing.io);
+        self.entered.set(self.io);
+        self.open.waitUncancelable(self.io);
     }
 };
 
 test "a child agent interrupted during its run_start hooks ends its run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var kinds: tools.agent.Agents = .{};
-    var gate: ChildGate = .{};
+    var gate: ChildGate = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.register(kinds.tool());
     try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = ChildGate.start });
@@ -16525,7 +16834,7 @@ test "a child agent interrupted during its run_start hooks ends its run" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -16535,15 +16844,15 @@ test "a child agent interrupted during its run_start hooks ends its run" {
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer gate.open.set(testing.io);
+    defer gate.open.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
-    gate.entered.waitUncancelable(testing.io);
+    gate.entered.waitUncancelable(io);
     // A stop event that came before the root's next request would join it.
     try harness.script.waitForCount(2);
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s/1") }));
-    gate.open.set(testing.io);
+    gate.open.set(io);
     try harness.log.waitFor(.job_end, 1);
     harness.script.release();
     try harness.script.waitForCount(3);
@@ -16564,6 +16873,7 @@ const StartSelect = struct {
 };
 
 test "a run_start hook can select the model of its agent" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var kinds: tools.agent.Agents = .{};
@@ -16575,7 +16885,7 @@ test "a run_start hook can select the model of its agent" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -16594,6 +16904,7 @@ test "a run_start hook can select the model of its agent" {
 }
 
 test "prompts queued during the last reply of a run continue the run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -16604,7 +16915,7 @@ test "prompts queued during the last reply of a run continue the run" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"one"}, .hold = true },
         .{ .text = &.{"two"} },
     }, options);
@@ -16686,6 +16997,7 @@ fn continuingRegistry(arena: std.mem.Allocator, counts: *RunCounts, continuer: *
 }
 
 test "a before_run_end hook continues the run with its prompt" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -16695,7 +17007,7 @@ test "a before_run_end hook continues the run with its prompt" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
+    try harness.initOptions(io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
     defer harness.deinit();
 
     try harness.run("first");
@@ -16718,6 +17030,7 @@ test "a before_run_end hook continues the run with its prompt" {
 }
 
 test "before_run_end hooks continue any agent's run a limited number of times in a row" {
+    const io = testing.io;
     const call: Scripted.Step = .{
         .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
         .finish = .tool_calls,
@@ -16746,10 +17059,10 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var sub: EventLog = .{ .io = testing.io };
+        var sub: EventLog = .{ .io = io };
         defer sub.deinit();
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, case.steps, options);
+        try harness.initOptions(io, case.steps, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
         continuer.agent = case.agent orelse harness.core.root.agentId();
@@ -16778,6 +17091,7 @@ test "before_run_end hooks continue any agent's run a limited number of times in
 }
 
 test "a new run of any agent resets how often before_run_end hooks continued it" {
+    const io = testing.io;
     const twice = 2 * (Loop.max_continues + 1);
     const goes: [twice]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "go" });
     const looks: [twice]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "find x" });
@@ -16814,10 +17128,10 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var sub: EventLog = .{ .io = testing.io };
+        var sub: EventLog = .{ .io = io };
         defer sub.deinit();
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, case.steps, options);
+        try harness.initOptions(io, case.steps, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
         continuer.agent = case.agent orelse harness.core.root.agentId();
@@ -16849,6 +17163,7 @@ fn firstNotice(log: *EventLog) ?[]const u8 {
 }
 
 test "an interrupted run ends without the before_run_end hooks" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -16858,7 +17173,7 @@ test "an interrupted run ends without the before_run_end hooks" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }}, options);
     defer harness.deinit();
 
     try harness.submit("go");
@@ -16872,6 +17187,7 @@ test "an interrupted run ends without the before_run_end hooks" {
 
 /// Holds its first `before_run_end` call until `go` is set. Returns no prompt.
 const HeldEnd = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     go: std.Io.Event = .unset,
     calls: std.atomic.Value(u32) = .init(0),
@@ -16889,19 +17205,20 @@ const HeldEnd = struct {
     ) anyerror!?[]const u8 {
         const self: *HeldEnd = @ptrCast(@alignCast(ctx.?));
         if (self.calls.fetchAdd(1, .monotonic) == 0) {
-            self.entered.set(testing.io);
-            self.go.waitUncancelable(testing.io);
+            self.entered.set(self.io);
+            self.go.waitUncancelable(self.io);
         }
         return null;
     }
 };
 
 test "a prompt queued during before_run_end hooks continues the run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var counts: RunCounts = .{};
-    var held: HeldEnd = .{};
+    var held: HeldEnd = .{ .io = io };
     var builder: Registry.Builder = try .init(arena);
     try builder.hook(counts.hook());
     try builder.hook(held.hook());
@@ -16909,13 +17226,13 @@ test "a prompt queued during before_run_end hooks continues the run" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
+    try harness.initOptions(io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
     defer harness.deinit();
 
     try harness.submit("first");
-    held.entered.waitUncancelable(testing.io);
+    held.entered.waitUncancelable(io);
     try harness.submit("second");
-    held.go.set(testing.io);
+    held.go.set(io);
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(2, harness.script.requests.items.len);
@@ -16931,13 +17248,14 @@ test "a prompt queued during before_run_end hooks continues the run" {
 
 /// A tool that holds its call until `go` is set.
 const Blocker = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     go: std.Io.Event = .unset,
 
     fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
         const self: *Blocker = @ptrCast(@alignCast(tool.ctx.?));
-        self.entered.set(testing.io);
-        self.go.waitUncancelable(testing.io);
+        self.entered.set(self.io);
+        self.go.waitUncancelable(self.io);
         return tools.plainResult(arena, "blocked", false);
     }
 
@@ -16958,22 +17276,24 @@ const Blocker = struct {
 
 /// A tool that sets the activity text, then waits like `Blocker`.
 const Stating = struct {
+    io: std.Io,
     entered: std.Io.Event = .unset,
     go: std.Io.Event = .unset,
 
     fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
         const self: *Stating = @ptrCast(@alignCast(tool.ctx.?));
         if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
-        self.entered.set(testing.io);
-        self.go.waitUncancelable(testing.io);
+        self.entered.set(self.io);
+        self.go.waitUncancelable(self.io);
         return tools.plainResult(arena, "ok", false);
     }
 };
 
 test "tool activity text reaches current and subscribing UIs without persisting across runs" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var stating: Stating = .{};
+    var stating: Stating = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.register(
         .{
@@ -16987,22 +17307,22 @@ test "tool activity text reaches current and subscribing UIs without persisting 
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isActionState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
         .{ .text = &.{"partial"}, .wait_for_abort = true },
     }, options);
     defer harness.deinit();
-    defer stating.go.set(testing.io);
+    defer stating.go.set(io);
     harness.log.skip = null;
 
     try harness.submit("go");
-    try stating.entered.waitTimeout(testing.io, within);
+    try stating.entered.waitTimeout(io, within);
     try expectActivity(&harness.log, "Reading tests");
-    stating.go.set(testing.io);
+    stating.go.set(io);
     try expectActivity(&harness.log, null);
 
     try harness.submit("again");
@@ -17020,14 +17340,21 @@ test "tool activity text reaches current and subscribing UIs without persisting 
 }
 
 test "a UI that subscribes during a run gets the activity, and a repeated activity is sent once" {
+    const io = testing.io;
     const Repeating = struct {
         const Self = @This();
+        io: std.Io,
         go: std.Io.Event = .unset,
 
-        fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+        fn execute(
+            tool: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            _: []const u8,
+        ) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
             if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
-            self.go.waitUncancelable(testing.io);
+            self.go.waitUncancelable(self.io);
             if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
             return tools.plainResult(arena, "ok", false);
         }
@@ -17035,7 +17362,7 @@ test "a UI that subscribes during a run gets the activity, and a repeated activi
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var repeating: Repeating = .{};
+    var repeating: Repeating = .{ .io = io };
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.register(.{
         .name = "status",
@@ -17047,15 +17374,15 @@ test "a UI that subscribes during a run gets the activity, and a repeated activi
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    var next: EventLog = .{ .io = testing.io, .skip = helpers.isActionState };
+    var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    defer repeating.go.set(testing.io);
+    defer repeating.go.set(io);
     harness.log.skip = null;
 
     try harness.submit("go");
@@ -17068,7 +17395,7 @@ test "a UI that subscribes during a run gets the activity, and a repeated activi
     try harness.subscribeFrom(next.deliveries());
     try expectActivity(&next, "Reading tests");
     const shown = next.events.items.len;
-    repeating.go.set(testing.io);
+    repeating.go.set(io);
     try next.waitForRunEnds(1);
     var reading: usize = 0;
     for (next.events.items[shown..]) |event| if (event == .status) if (event.status.activity) |activity| {
@@ -17080,31 +17407,32 @@ test "a UI that subscribes during a run gets the activity, and a repeated activi
 }
 
 test "prompts submitted during a call join the next request of the same run, in order" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    var blocker: Blocker = .{};
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var blocker: Blocker = .{ .io = io };
     const registry = try blocker.registry(arena);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"steered"} },
     }, options);
     defer harness.deinit();
-    defer blocker.go.set(testing.io);
+    defer blocker.go.set(io);
 
     try harness.submit("go");
-    try blocker.entered.waitTimeout(testing.io, within);
+    try blocker.entered.waitTimeout(io, within);
     try harness.submit("left");
     try harness.submit("right");
-    blocker.go.set(testing.io);
+    blocker.go.set(io);
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqualSlices(
@@ -17135,7 +17463,7 @@ test "prompts submitted during a call join the next request of the same run, in 
     try testing.expectEqualStrings("right", sent[4].user.text);
 
     harness.core.stop();
-    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
+    const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", arena, .limited(1 << 20));
     const file = try Journal.read(arena, text);
     try testing.expectEqual(7, file.path.len);
     try testing.expectEqualStrings("go", file.path[0].user.text);
@@ -17147,28 +17475,29 @@ test "prompts submitted during a call join the next request of the same run, in 
 }
 
 test "an interrupt during a call returns the prompts that wait for its next request" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var blocker: Blocker = .{};
+    var blocker: Blocker = .{ .io = io };
     const registry = try blocker.registry(arena);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
     try harness.initOptions(
-        testing.io,
+        io,
         &.{.{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls }},
         options,
     );
     defer harness.deinit();
-    defer blocker.go.set(testing.io);
+    defer blocker.go.set(io);
 
     try harness.submit("go");
-    try blocker.entered.waitTimeout(testing.io, within);
+    try blocker.entered.waitTimeout(io, within);
     try harness.submit("left");
     try harness.submit("right");
     try harness.interrupt();
-    blocker.go.set(testing.io);
+    blocker.go.set(io);
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(1, harness.log.count(.prompt_start));
@@ -17181,29 +17510,30 @@ test "an interrupt during a call returns the prompts that wait for its next requ
 }
 
 test "recall returns queued prompts to editor while run continues" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var blocker: Blocker = .{};
+    var blocker: Blocker = .{ .io = io };
     const registry = try blocker.registry(arena);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    defer blocker.go.set(testing.io);
+    defer blocker.go.set(io);
 
     try harness.submit("go");
-    try blocker.entered.waitTimeout(testing.io, within);
+    try blocker.entered.waitTimeout(io, within);
     try testing.expect(!harness.core.trigger("", "recall"));
     try harness.submit("left");
     try harness.submit("right");
     try testing.expect(harness.core.trigger("", "recall"));
     try harness.log.waitFor(.prompts_returned, 1);
-    blocker.go.set(testing.io);
+    blocker.go.set(io);
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(1, harness.log.count(.prompt_start));
@@ -17219,8 +17549,9 @@ test "recall returns queued prompts to editor while run continues" {
 }
 
 test "submit with interrupt redirects a stream mid-turn without an interrupted notice" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .text = &.{"partial"}, .wait_for_abort = true },
         .{ .text = &.{"redirected"} },
     });
@@ -17248,6 +17579,7 @@ test "submit with interrupt redirects a stream mid-turn without an interrupted n
 }
 
 test "send_now interrupts a running tool call and sends queued prompts in the same run" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -17285,7 +17617,7 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("call-1", "wait_abort", "{}"),
@@ -17298,7 +17630,7 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
     defer harness.deinit();
 
     try harness.submit("go");
-    try tool_state.entered.waitTimeout(testing.io, within);
+    try tool_state.entered.waitTimeout(io, within);
     try testing.expect(!harness.core.trigger("", "send_now"));
 
     try harness.submit("switch course");
@@ -17316,8 +17648,9 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
 }
 
 test "submit with interrupt starts a normal run when idle" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"ok"} }});
+    try harness.init(io, &.{.{ .text = &.{"ok"} }});
     defer harness.deinit();
 
     const req: Request.Method = .{ .submit = .{
@@ -17334,13 +17667,14 @@ test "submit with interrupt starts a normal run when idle" {
 }
 
 test "interruptFrom supports custom reason and sendPayloadFrom supports urgent event steering" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // 1) Stop with custom reason emits that warning notice and records it in history.
     {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{
+        try harness.init(io, &.{
             .{ .text = &.{"partial"}, .wait_for_abort = true },
             .{ .text = &.{"next reply"} },
         });
@@ -17354,9 +17688,8 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
 
         var saw_reason = false;
         for (harness.log.events.items) |ev| {
-            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text, "budget exceeded")) {
-                saw_reason = true;
-            }
+            if (ev != .notice or ev.notice.kind != .warning) continue;
+            if (std.mem.eql(u8, ev.notice.text, "budget exceeded")) saw_reason = true;
         }
         try testing.expect(saw_reason);
 
@@ -17372,7 +17705,7 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
     // 2) Urgent event steers mid-stream without an interrupted notice in the same run.
     {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{
+        try harness.init(io, &.{
             .{ .text = &.{"partial"}, .wait_for_abort = true },
             .{ .text = &.{"handled"} },
         });
@@ -17399,7 +17732,7 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
     // 3) Urgent event on an idle agent starts a run without immediately steering its own turn.
     {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{
+        try harness.init(io, &.{
             .{ .text = &.{"started cleanly"} },
         });
         defer harness.deinit();
@@ -17420,8 +17753,9 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
 }
 
 test "a full queue refuses a prompt" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"a"}, .hold = true }});
+    try harness.init(io, &.{.{ .text = &.{"a"}, .hold = true }});
     defer harness.deinit();
     try harness.submit("running");
     try harness.log.waitFor(.text_delta, 1);
@@ -17438,11 +17772,12 @@ test "a full queue refuses a prompt" {
 }
 
 test "an interrupt returns the queued prompts in order and runs none of them" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
+    try harness.init(io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
     defer harness.deinit();
 
     try harness.submit("first");
@@ -17478,8 +17813,9 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
 }
 
 test "stopping the agent during a run ends the run and drops queued prompts" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
+    try harness.init(io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
     defer harness.deinit();
 
     try harness.submit("first");
@@ -17495,17 +17831,18 @@ test "stopping the agent during a run ends the run and drops queued prompts" {
 }
 
 test "an event with bytes that are not UTF-8 reaches the user, the provider and the session file as text" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{.{ .text = &.{"seen"} }}, options);
+    try harness.initOptions(io, &.{.{ .text = &.{"seen"} }}, options);
     defer harness.deinit();
 
     harness.core.raise("", "ba\xffsh", "job \xff ended \xe2\x82");
@@ -17526,7 +17863,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
         "<event source=\"ba\u{FFFD}sh\">job \u{FFFD} ended \u{FFFD}</event>",
         sent[sent.len - 1].object.get("content").?.string,
     );
-    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
+    const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", arena, .limited(1 << 20));
     const file = try Journal.read(arena, text);
     try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", file.path[0].event.text);
 }
@@ -17539,11 +17876,12 @@ fn eventTag(message: Message) ?[]const u8 {
 }
 
 test "an event starts a run on an idle agent and goes into the history as an event, not as a prompt" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{.{ .text = &.{"seen"} }});
+    try harness.init(io, &.{.{ .text = &.{"seen"} }});
     defer harness.deinit();
 
     harness.core.raise("", "bash", "job 1 ended");
@@ -17585,6 +17923,7 @@ const Raiser = struct {
 };
 
 test "an event during a run reaches the model in the same run, after the result of the call that raised it" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -17605,7 +17944,7 @@ test "an event during a run reaches the model in the same run, after the result 
     var harness: Harness = undefined;
     // The event reaches the loop while the call runs, so it joins the
     // next request, or, when it comes after that, one more.
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "raise", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
         .{ .text = &.{"answered"} },
@@ -17624,6 +17963,7 @@ test "an event during a run reaches the model in the same run, after the result 
 }
 
 test "an event that comes as a run ends starts another request" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -17634,7 +17974,7 @@ test "an event that comes as a run ends starts another request" {
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{ .{ .text = &.{"first"} }, .{ .text = &.{"woke"} } }, options);
+    try harness.initOptions(io, &.{ .{ .text = &.{"first"} }, .{ .text = &.{"woke"} } }, options);
     defer harness.deinit();
     raiser.core = harness.core;
 
@@ -17646,6 +17986,7 @@ test "an event that comes as a run ends starts another request" {
 }
 
 test "RetryPolicy computes exponential backoff, honors Retry-After and enforces caps" {
+    const io = testing.io;
     const fixed: Core.RetryPolicy = .{
         .max_retries = 3,
         .base_delay_ms = 1_000,
@@ -17653,17 +17994,17 @@ test "RetryPolicy computes exponential backoff, honors Retry-After and enforces 
         .max_retry_after_ms = 60_000,
         .jitter = false,
     };
-    try testing.expectEqual(@as(?u64, null), fixed.delayMs(0, null, testing.io));
-    try testing.expectEqual(@as(?u64, 1_000), fixed.delayMs(1, null, testing.io));
-    try testing.expectEqual(@as(?u64, 2_000), fixed.delayMs(2, null, testing.io));
-    try testing.expectEqual(@as(?u64, 3_000), fixed.delayMs(3, null, testing.io));
-    try testing.expectEqual(@as(?u64, null), fixed.delayMs(4, null, testing.io));
-    try testing.expectEqual(@as(?u64, 5_000), fixed.delayMs(1, 5_000, testing.io));
-    try testing.expectEqual(@as(?u64, null), fixed.delayMs(1, 61_000, testing.io));
+    try testing.expectEqual(@as(?u64, null), fixed.delayMs(0, null, io));
+    try testing.expectEqual(@as(?u64, 1_000), fixed.delayMs(1, null, io));
+    try testing.expectEqual(@as(?u64, 2_000), fixed.delayMs(2, null, io));
+    try testing.expectEqual(@as(?u64, 3_000), fixed.delayMs(3, null, io));
+    try testing.expectEqual(@as(?u64, null), fixed.delayMs(4, null, io));
+    try testing.expectEqual(@as(?u64, 5_000), fixed.delayMs(1, 5_000, io));
+    try testing.expectEqual(@as(?u64, null), fixed.delayMs(1, 61_000, io));
 
     const defaults: Core.RetryPolicy = .{};
-    try testing.expectEqual(@as(?u64, 15_000), defaults.delayMs(1, 15_000, testing.io));
-    try testing.expectEqual(@as(?u64, null), defaults.delayMs(1, 60_000, testing.io));
+    try testing.expectEqual(@as(?u64, 15_000), defaults.delayMs(1, 15_000, io));
+    try testing.expectEqual(@as(?u64, null), defaults.delayMs(1, 60_000, io));
 
     const jittered: Core.RetryPolicy = .{
         .max_retries = 3,
@@ -17672,17 +18013,18 @@ test "RetryPolicy computes exponential backoff, honors Retry-After and enforces 
         .jitter = true,
     };
     for (0..32) |_| {
-        const d = jittered.delayMs(2, null, testing.io).?;
+        const d = jittered.delayMs(2, null, io).?;
         try testing.expect(d >= 1_500 and d <= 2_500);
     }
 }
 
 test "retryable mid-stream failure discards partial output, retries and succeeds without error notice" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{
             .thinking = &.{"half thought"},
             .text = &.{"half"},
@@ -17729,8 +18071,9 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
 }
 
 test "retryable failure stops immediately when Retry-After exceeds cap or retries are exhausted" {
+    const io = testing.io;
     var harness_cap: Harness = undefined;
-    try harness_cap.init(testing.io, &.{
+    try harness_cap.init(io, &.{
         .{
             .fail = error.Provider,
             .retryable = true,
@@ -17747,7 +18090,7 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
     var options = testOptions(&.{});
     options.retry = .{ .max_retries = 2, .base_delay_ms = 0, .jitter = false };
     var harness_max: Harness = undefined;
-    try harness_max.initOptions(testing.io, &.{
+    try harness_max.initOptions(io, &.{
         .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 524: timeout 1" },
         .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 524: timeout 2" },
         .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 524: timeout 3" },
@@ -17766,10 +18109,11 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
 }
 
 test "interrupt during retry wait cancels immediately" {
+    const io = testing.io;
     var options = testOptions(&.{});
     options.retry = .{ .max_retries = 2, .base_delay_ms = 10_000, .jitter = false };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .fail = error.Http, .retryable = true, .detail = "HttpChunkTruncated" },
         .{ .text = &.{"unreachable"} },
     }, options);
@@ -17799,10 +18143,11 @@ test "interrupt during retry wait cancels immediately" {
 }
 
 test "interrupt while retried request is connecting cancels immediately" {
+    const io = testing.io;
     var options = testOptions(&.{});
     options.retry = .{ .max_retries = 2, .base_delay_ms = 0, .jitter = false };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .fail = error.Http, .retryable = true, .detail = "SocketUnconnected" },
         .{ .wait_for_abort = true },
     }, options);
@@ -17813,10 +18158,10 @@ test "interrupt while retried request is connecting cancels immediately" {
     try harness.script.waitForCount(2);
     const retry = (try expectRetry(&harness.log, 1)).?;
     try testing.expectEqual(@as(?i64, null), retry.next_attempt_ms);
-    const started = std.Io.Clock.awake.now(testing.io);
+    const started = std.Io.Clock.awake.now(io);
     try harness.interrupt();
     try harness.log.waitForRunEnds(1);
-    const elapsed_ms = @divTrunc(started.untilNow(testing.io, .awake).nanoseconds, std.time.ns_per_ms);
+    const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
     try testing.expect(elapsed_ms < 1000);
     _ = try expectRetry(&harness.log, null);
     var saw_interrupted = false;
@@ -17829,10 +18174,11 @@ test "interrupt while retried request is connecting cancels immediately" {
 }
 
 test "retry status clears when reply arrives without replacing tool activity" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    var stating: Stating = .{};
-    stating.go.set(testing.io);
+    var stating: Stating = .{ .io = io };
+    stating.go.set(io);
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.register(.{
         .name = "status",
@@ -17848,13 +18194,13 @@ test "retry status clears when reply arrives without replacing tool activity" {
 
     var allow_reply: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
         .{ .fail = error.Http, .retryable = true, .detail = "SocketUnconnected" },
         .{ .gate = &allow_reply, .text = &.{"recovered"}, .hold = true },
     }, options);
     defer {
-        allow_reply.set(testing.io);
+        allow_reply.set(io);
         harness.script.release();
         harness.deinit();
     }
@@ -17874,7 +18220,7 @@ test "retry status clears when reply arrives without replacing tool activity" {
         };
     }
 
-    allow_reply.set(testing.io);
+    allow_reply.set(io);
     _ = try expectRetry(&harness.log, null);
     try expectActivity(&harness.log, "Reading tests");
 
@@ -17884,13 +18230,14 @@ test "retry status clears when reply arrives without replacing tool activity" {
 }
 
 test "compaction retries transient provider failures" {
+    const io = testing.io;
     var options = testOptions(&.{});
     var small = test_model;
     small.context_window = 1000;
     options.models = (&small)[0..1];
     options.compaction = .{ .auto = false, .reserve = 100, .keep_recent = 1 };
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"a long enough first reply to exceed keep_recent tokens easily"} },
         .{ .text = &.{"second reply"} },
         .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 503: busy" },
@@ -17928,11 +18275,12 @@ test "compaction retries transient provider failures" {
 }
 
 test "after an interrupt, an event waits for the next prompt and comes before it" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{ .{ .text = &.{"slow"}, .wait_for_abort = true }, .{ .text = &.{"next"} } });
+    try harness.init(io, &.{ .{ .text = &.{"slow"}, .wait_for_abort = true }, .{ .text = &.{"next"} } });
     defer harness.deinit();
 
     try harness.submit("go");
@@ -17970,9 +18318,18 @@ test "Doorbell.Queue preserves select order, wakes waiters, enforces capacity, a
         try events.put(io, 'a');
         try requests.put(io, 1);
         try requests.put(io, 2);
-        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 1 }, try doorbell.select(io, queues));
-        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 2 }, try doorbell.select(io, queues));
-        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .events = 'a' }, try doorbell.select(io, queues));
+        try testing.expectEqual(
+            Doorbell.Selected(@TypeOf(queues)){ .requests = 1 },
+            try doorbell.select(io, queues),
+        );
+        try testing.expectEqual(
+            Doorbell.Selected(@TypeOf(queues)){ .requests = 2 },
+            try doorbell.select(io, queues),
+        );
+        try testing.expectEqual(
+            Doorbell.Selected(@TypeOf(queues)){ .events = 'a' },
+            try doorbell.select(io, queues),
+        );
     }
     {
         var doorbell: Doorbell = .{};
@@ -17993,7 +18350,10 @@ test "Doorbell.Queue preserves select order, wakes waiters, enforces capacity, a
         var blocked = try io.concurrent(putLater, .{ &requests, io, &.{12} });
         defer blocked.cancel(io);
         try testing.expectEqual(10, requests.take(io));
-        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 12 }, try doorbell.select(io, queues));
+        try testing.expectEqual(
+            Doorbell.Selected(@TypeOf(queues)){ .requests = 12 },
+            try doorbell.select(io, queues),
+        );
         try requests.put(io, 20);
         requests.close(io);
         try testing.expectError(error.Closed, requests.put(io, 21));
@@ -18004,14 +18364,15 @@ test "Doorbell.Queue preserves select order, wakes waiters, enforces capacity, a
 }
 
 test "attach accept lists filter tool bodies per connection on live messages and replays" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "hello\nworld\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pic.png", .data = "\x89PNG\r\n\x1a\n" });
-    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello\nworld\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pic.png", .data = "\x89PNG\r\n\x1a\n" });
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const txt_path = try std.Io.Dir.path.join(arena, &.{ root_path, "a.txt" });
     const png_path = try std.Io.Dir.path.join(arena, &.{ root_path, "pic.png" });
 
@@ -18026,7 +18387,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
     };
 
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, root_path);
+    try journal.create(io, tmp.dir, session_id, root_path);
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
         .name = "shot",
@@ -18043,7 +18404,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
     options.journal = journal;
     options.registry = &registry;
 
-    var script: Scripted = .init(testing.io, &.{
+    var script: Scripted = .init(io, &.{
         .{
             .calls = &.{
                 toolCall("c-txt", "read", read_txt_args),
@@ -18057,16 +18418,16 @@ test "attach accept lists filter tool bodies per connection on live messages and
     defer script.deinit();
     options.providers = &.{.{ .name = "fake", .provider = script.asProvider() }};
 
-    const core = try Core.init(testing.allocator, testing.io, options);
+    const core = try Core.init(testing.allocator, io, options);
     defer core.deinit();
     try core.start();
 
     // UI A accepts code and images; UI B accepts nothing; Client C subscribes without attaching.
-    var log_a: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var log_a: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log_a.deinit();
-    var log_b: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var log_b: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log_b.deinit();
-    var log_c: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var log_c: EventLog = .{ .io = io, .skip = helpers.isState };
     defer log_c.deinit();
 
     const link_a = try core.connect(log_a.deliveries(), null);
@@ -18123,7 +18484,10 @@ test "attach accept lists filter tool bodies per connection on live messages and
     log_c.collect();
 
     const checkEvents = struct {
-        fn find(events: []const protocol.Message, call_id: []const u8) ?@FieldType(protocol.Message, "tool_result") {
+        fn find(
+            events: []const protocol.Message,
+            call_id: []const u8,
+        ) ?@FieldType(protocol.Message, "tool_result") {
             for (events) |ev| switch (ev) {
                 .tool_result => |res| if (std.mem.eql(u8, res.call_id, call_id)) return res,
                 else => {},
@@ -18159,7 +18523,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
     }
 
     // Replay to a new UI accepting code + image/* preserves code bundles and image bytes from the journal.
-    var replay_a: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var replay_a: EventLog = .{ .io = io, .skip = helpers.isState };
     defer replay_a.deinit();
     const link_ra = try core.connect(replay_a.deliveries(), null);
     defer link_ra.close();
@@ -18184,7 +18548,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
     try testing.expect(checkEvents(replay_a.events.items, "c-png").?.body[0].bundle.get("image/png") != null);
 
     // Replay to an unattached subscriber delivers text/plain only.
-    var replay_c: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var replay_c: EventLog = .{ .io = io, .skip = helpers.isState };
     defer replay_c.deinit();
     const link_rc = try core.connect(replay_c.deliveries(), null);
     defer link_rc.close();
@@ -18205,15 +18569,16 @@ test "attach accept lists filter tool bodies per connection on live messages and
 }
 
 test "replay paginates with before and limit and sets prepend and cursor" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .text = &.{"r1"} },
         .{ .text = &.{"r2"} },
         .{ .text = &.{"r3"} },
@@ -18224,7 +18589,7 @@ test "replay paginates with before and limit and sets prepend and cursor" {
     try harness.run("u2");
     try harness.run("u3");
 
-    var viewer: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var viewer: EventLog = .{ .io = io, .skip = helpers.isState };
     defer viewer.deinit();
     try harness.sendFrom(viewer.deliveries(), .{ .attach = .{} });
     try harness.sendFrom(viewer.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, harness.core.id) });
@@ -18274,6 +18639,7 @@ test "replay paginates with before and limit and sets prepend and cursor" {
 }
 
 test "display tool saves artifacts, runs converters, negotiates per UI, and replays" {
+    const io = testing.io;
     const Renderer = struct {
         fn convert(
             _: ?*anyopaque,
@@ -18293,10 +18659,10 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         }
     };
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -18322,14 +18688,14 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
     options.registry = &reg;
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{ .calls = &.{call} },
         .{ .text = &.{"shown"} },
     }, options);
     defer harness.deinit();
     const core = harness.core;
 
-    var web_log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var web_log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer web_log.deinit();
     const web_link = try core.connect(web_log.deliveries(), null);
     defer web_link.close();
@@ -18341,7 +18707,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) },
     }));
 
-    var tui_log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var tui_log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer tui_log.deinit();
     const tui_link = try core.connect(tui_log.deliveries(), null);
     defer tui_link.close();
@@ -18378,10 +18744,10 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
     try testing.expectEqual(null, tui_disp.parts[0].bundle.get(tools.content.mime_html));
 
     var art_buf: [128]u8 = undefined;
-    _ = try tmp.dir.statFile(testing.io, try std.mem.print(&art_buf, "{s}/artifacts/a1.html", .{core.id}), .{});
-    _ = try tmp.dir.statFile(testing.io, try std.mem.print(&art_buf, "{s}/artifacts/a1.png", .{core.id}), .{});
+    _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.html", .{core.id}), .{});
+    _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.png", .{core.id}), .{});
 
-    var replay_tui: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    var replay_tui: EventLog = .{ .io = io, .skip = helpers.isState };
     defer replay_tui.deinit();
     const rlink = try core.connect(replay_tui.deliveries(), null);
     defer rlink.close();
@@ -18407,10 +18773,11 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
 }
 
 test "concurrent jig.parallel display calls record cleanly without races" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.create(io, tmp.dir, session_id, "/work");
 
     const script =
         \\local results = jig.parallel(
@@ -18445,14 +18812,14 @@ test "concurrent jig.parallel display calls record cleanly without races" {
 
     {
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{ .calls = &.{call} },
             .{ .text = &.{"done"} },
         }, options);
         defer harness.deinit();
         const core = harness.core;
 
-        var viewer: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+        var viewer: EventLog = .{ .io = io, .skip = helpers.isState };
         defer viewer.deinit();
         const link = try core.connect(viewer.deliveries(), null);
         defer link.close();
@@ -18474,13 +18841,14 @@ test "concurrent jig.parallel display calls record cleanly without races" {
     }
 
     var reopened: Journal = undefined;
-    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, session_id, null);
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
     defer loaded.deinit(testing.allocator);
     reopened.close();
     try testing.expect(loaded.history.len >= 3);
 }
 
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {
+    const io = testing.io;
     const DummyTool = struct {
         const tool_actions = [_]tools.Action{
             .{ .name = "stop", .label = "Stop" },
@@ -18508,7 +18876,7 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
     var harness: Harness = undefined;
     var options = testOptions(&.{});
     options.registry = &registry;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     // Session.create must destroy *Session on failure.
@@ -18566,6 +18934,7 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
 }
 
 test "core emits tool_progress for foreground, background, and custom render_progress" {
+    const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
@@ -18612,7 +18981,7 @@ test "core emits tool_progress for foreground, background, and custom render_pro
     options.registry = &registry;
 
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{
                 toolCall("call-fg", "prog", "{}"),
@@ -18623,7 +18992,7 @@ test "core emits tool_progress for foreground, background, and custom render_pro
         .{ .text = &.{"all done"}, .finish = .stop },
     }, options);
     defer {
-        prog_tool.gate.set(testing.io);
+        prog_tool.gate.set(io);
         harness.deinit();
     }
     harness.log.skip = null;
@@ -18632,7 +19001,7 @@ test "core emits tool_progress for foreground, background, and custom render_pro
 
     // Foreground call emits tool_progress with custom display while blocked on gate.
     try harness.log.waitFor(.tool_progress, 1);
-    prog_tool.gate.set(testing.io);
+    prog_tool.gate.set(io);
 
     // Background call emits the second tool_progress with custom display.
     try harness.log.waitFor(.tool_progress, 2);
@@ -18656,8 +19025,9 @@ test "core emits tool_progress for foreground, background, and custom render_pro
 }
 
 test "unsubscribe with the /0 root form stops root events" {
+    const io = testing.io;
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .text = &.{"first"} },
         .{ .text = &.{"second"} },
     });
@@ -18674,6 +19044,7 @@ test "unsubscribe with the /0 root form stops root events" {
 }
 
 test "unseen child notices stay out of root peers and flush to a late child subscriber" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -18682,12 +19053,12 @@ test "unseen child notices stay out of root peers and flush to a late child subs
     const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    var root_peer: EventLog = .{ .io = testing.io };
+    var root_peer: EventLog = .{ .io = io };
     defer root_peer.deinit();
-    var child_peer: EventLog = .{ .io = testing.io };
+    var child_peer: EventLog = .{ .io = io };
     defer child_peer.deinit();
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
@@ -18721,6 +19092,7 @@ test "unseen child notices stay out of root peers and flush to a late child subs
 }
 
 test "message with duplicate recipient numbers sends once" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -18731,7 +19103,7 @@ test "message with duplicate recipient numbers sends once" {
     options.registry = &registry;
     var child_seen: std.Io.Event = .unset;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{
+    try harness.initOptions(io, &.{
         .{
             .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
             .finish = .tool_calls,
@@ -18749,12 +19121,12 @@ test "message with duplicate recipient numbers sends once" {
         .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    defer child_seen.set(testing.io);
+    defer child_seen.set(io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitFor(.agent_start, 1);
-    child_seen.set(testing.io);
+    child_seen.set(io);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
@@ -18772,12 +19144,13 @@ test "message with duplicate recipient numbers sends once" {
 }
 
 test "atomic status transitions and run_start, turn_end, run_end lifecycle events" {
+    const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{
+    try harness.init(io, &.{
         .{ .calls = &.{toolCall("call-1", "missing", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     });
@@ -18827,10 +19200,11 @@ test "atomic status transitions and run_start, turn_end, run_end lifecycle event
 }
 
 test "run_end reports interrupted, failed, and paused reasons" {
+    const io = testing.io;
     // 1. Interrupted
     {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{.{ .text = &.{"working"}, .wait_for_abort = true }});
+        try harness.init(io, &.{.{ .text = &.{"working"}, .wait_for_abort = true }});
         defer harness.deinit();
         harness.log.skip = null;
 
@@ -18849,7 +19223,7 @@ test "run_end reports interrupted, failed, and paused reasons" {
     // 2. Failed (provider error)
     {
         var harness: Harness = undefined;
-        try harness.init(testing.io, &.{.{ .fail = error.Provider }});
+        try harness.init(io, &.{.{ .fail = error.Provider }});
         defer harness.deinit();
         harness.log.skip = null;
 
@@ -18865,11 +19239,11 @@ test "run_end reports interrupted, failed, and paused reasons" {
 
     // 3. Paused (latched restart)
     {
-        var restart: FailingRestart = .{};
+        var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
         var harness: Harness = undefined;
-        try harness.initOptions(testing.io, &.{
+        try harness.initOptions(io, &.{
             .{ .calls = &.{toolCall("call-1", "missing", "{}")}, .finish = .tool_calls, .hold = true },
             .{ .text = &.{"after"} },
         }, options);
@@ -18891,14 +19265,15 @@ test "run_end reports interrupted, failed, and paused reasons" {
 }
 
 test "journalInfo returns a path that frees cleanly under the caller allocator" {
-    var tmp = testing.tmpDir(.{});
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.jsonl", .data = "{}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = "{}\n" });
 
     var options = testOptions(&.{});
     options.session_dir = tmp.dir;
     var harness: Harness = undefined;
-    try harness.initOptions(testing.io, &.{}, options);
+    try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
 
     const info = harness.core.journalInfo(harness.core.id, testing.allocator);
@@ -18958,9 +19333,9 @@ const RandomRequests = struct {
     }
 };
 
-fn answerRandomRequests(_: void, smith: *testing.Smith) anyerror!void {
+fn answerRandomRequests(io: std.Io, smith: *testing.Smith) anyerror!void {
     var harness: Harness = undefined;
-    try harness.init(testing.io, &.{});
+    try harness.init(io, &.{});
     defer harness.deinit();
 
     const random: RandomRequests = .{ .smith = smith, .agent = harness.core.id };
@@ -19000,7 +19375,8 @@ fn answerRandomRequests(_: void, smith: *testing.Smith) anyerror!void {
 }
 
 test "each random request gets exactly one response" {
-    try testing.fuzz({}, answerRandomRequests, .{ .corpus = &.{
+    const io = testing.io;
+    try testing.fuzz(io, answerRandomRequests, .{ .corpus = &.{
         "\x00\x01",
         "\x05\x00\x00\x00\x01\x02",
         "\xff\xff\xff\xff\xff\xff\xff\xff",
