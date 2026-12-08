@@ -81,7 +81,14 @@ Run `mise run lint` before you commit. It runs ziglint, the checks in `lint/` an
 
 ## Docs
 
-Ensure docs (`docs/*.md`), Lua type definitions (`src/lua/jig.lua`), and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content as well as violations of writing style rules.
+Ensure docs (`docs/*.md`, `site/content/*.md`), Lua type definitions (`src/lua/jig.lua`), and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content as well as violations of writing style rules.
+
+## Writing
+
+- Use natural, idiomatic technical English. Avoid faux-plain or telegraphic phrasing.
+- Do not replace standard technical terms (`determine`, `depend`, `become`, `return`, `specify`, `remove`, `request`) with vague everyday monosyllables (`says`, `lives`, `sits`, `goes`, `turns`, `answers`, `names`).
+- Do not compress clauses into stubby nominalizations (`"its start"`, `"a job's end"`, `"the one before"`, `"the page asked for"`). Write "A core's lifetime depends on how it was started", not "A core lives as long as its start says".
+- Avoid anthropomorphic verbs in code comments and docs (`say`, `tell`, `hear`, `know`, `forget`, `give`, `sees`, `cares`, `wants`, `thinks`, `remember`). `mise run lint` enforces these across `src/`, `docs/`, and `site/content/`.
 
 ## Zig
 

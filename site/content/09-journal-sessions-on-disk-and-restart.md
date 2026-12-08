@@ -2,7 +2,7 @@
 
 ## Journal
 
-A journal is an append-only JSONL file that stores one conversation tree. Line 1 is the header, with the session id and the starting directory. Each later line is a record with an id that counts up from 0 and a parent id. The active conversation is the path from the last record back to the root. Record types are `user`, `event`, `assistant`, `tool_result`, `nested_call`, `selection`, `usage`, `compaction`, `cwd`, `title` and `restart`. `nested_call` keeps a call made inside another tool for replay. The model never sees it.
+A journal is an append-only JSONL file that stores one conversation tree. Line 1 is the header, with the session id and the starting directory. Each later line is a record with an id that counts up from 0 and a parent id. The active conversation is the path from the last record back to the root. Record types are `user`, `event`, `assistant`, `tool_result`, `nested_call`, `selection`, `usage`, `compaction`, `cwd`, `title` and `restart`. `nested_call` keeps a call made inside another tool for replay, and is excluded from model requests.
 
 A new session's file appears with its first record, so an empty session leaves no file. Under `--no-session` the journal lives in memory.
 

@@ -12,4 +12,4 @@ Follow one prompt from the UI to the model and back. The next sections explain e
 8. Run streams again with the results. This repeats until a reply holds no calls. Then the `turn_end` hooks run, the turn ends and subscribers get `turn_end`.
 9. If prompts or events wait, the agent takes them in a new turn of the same run. With none, the `before_run_end` hooks run. A hook can return a prompt that continues the run, up to 8 times in a row. Then the `run_end` hooks run, subscribers get `run_end` and the agent goes idle. With no running jobs it is also quiescent.
 
-A UI sees the same turn as a stream of messages to the agent's subscribers: `queued_prompt`, `run_start`, `prompt_start`, `reply_start`, `text_delta`, `tool_call`, `tool_start`, `tool_output`, `tool_result`, `turn_end`, `run_end`, and `status` changes around them. Section 8 lists them all.
+A UI receives the same turn as a stream of messages to the agent's subscribers: `queued_prompt`, `run_start`, `prompt_start`, `reply_start`, `text_delta`, `tool_call`, `tool_start`, `tool_output`, `tool_result`, `turn_end`, `run_end`, and `status` changes around them. Section 8 lists them all.

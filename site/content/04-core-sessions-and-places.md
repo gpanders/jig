@@ -6,10 +6,9 @@ Core (`core/core.zig`) holds the session's shared state. The Loop task owns it. 
 - `id`: the session id, which is the root agent's id and the name of its journal.
 - `session_dir`: where child agent journals go. Null under `--no-session`.
 - `jobs`: the background jobs table.
-- `used` and `last`: the session's token usage per model and its last request.
 - `enterable`: the directories that the user let agents cd to for this session.
 
-Agent ids are `<session id>/<n>`. The root is `<session id>/0`, and the bare session id names it too. Agent numbers and job numbers are separate sequences. On resume, [`Journal.maxAgentNumber`](session/Journal.zig:maxAgentNumber) moves the agent numbers past the saved agents.
+Agent ids are `<session id>/<n>`. The root's canonical id is the bare `<session id>`, and `<session id>/0` is accepted as an alias. Agent numbers and job numbers are separate sequences. On resume, [`Journal.maxAgentNumber`](session/Journal.zig:maxAgentNumber) moves the agent numbers past the saved agents.
 
 ## Place
 
@@ -25,7 +24,8 @@ A `Session` is one agent's conversation. [`Session.create`](core/Session.zig:cre
 - `journal`: the agent's journal. `unrecorded` is set after a write fails.
 - `selection`: the model and the thinking level.
 - `abort`: the agent's own latch.
-- `id` and `number`: the protocol id, and the number that the model sees (0 for the root).
+- `id` and `number`: the protocol id, and the number shown to the model (0 for the root).
+- `used` and `last`: the agent's token usage per model and its last request (guarded by `Core.usage_lock`).
 - `caller`, `call_id`, `depth`: the agent and the call that started a child, and how deep it is.
 - `place` and `left`: the current place, and the places that a cd left. A session keeps them until it ends, because a background command may still use their sandbox limits.
 - `out`: the sink for its messages (section 3).
@@ -40,5 +40,5 @@ A UI moves an agent with `change_dir` while that agent does not run. The new dir
 
 - Each agent has its own cwd, inherited from its parent. A parent's cd leaves running children where they are.
 - A real cd in the session, with no fork on a workspace switch.
-- The core knows nothing about jj or git. Extensions resolve a directory to its project.
+- The core holds no jj or git logic. Extensions resolve a directory to its project.
 - Project config loads only at core start or restart. A cd loads no other project's config.

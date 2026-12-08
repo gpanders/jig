@@ -14,7 +14,7 @@ Three state machines sit inside each other. The Loop owns every agent. Each agen
 
 The Loop waits on a `Doorbell`. [`Doorbell.select`](core/core.zig:Doorbell.select) reads the request inbox before the event queue, so a UI's interrupt never waits behind work. Workers and other tasks post `Core.Event` values to the queue.
 
-`busy()` is true while any agent runs, while the root has queued prompts, while any background job runs, or while any child agent is not quiescent. `restart` answers pending then, and waits for a safe point.
+`busy()` is true while any agent runs, while the root has queued prompts, while any background job runs, or while any child agent is not quiescent. `restart` checks `atSafePoint()` (which allows queued root prompts and flushes them to the journal before exec) and answers pending when work is still active.
 
 ## Agent
 
@@ -59,7 +59,7 @@ The commands, by purpose:
 - Calls: `check`, `call`, `change`.
 - Turn and end: `reset_abort` (before a steered turn), `end_turn`, `notice`, `end`.
 
-[`Run.interrupt`](core/Run.zig:interrupt) ends the run at once only in `waiting_model`. In any other state the run waits for its worker to return. The worker sees the agent's latch and stops early. An interrupt during checking skips to changing. After changing, the calls not yet started are skipped. `record_interrupted` writes the stop to the history and the journal.
+[`Run.interrupt`](core/Run.zig:interrupt) ends the run at once only in `waiting_model`. In any other state the run waits for its worker to return. The worker reads the agent's latch and stops early. An interrupt during checking skips to changing. After changing, the calls not yet started are skipped. `record_interrupted` writes the stop to the history and the journal.
 
 ## Workers and hand-off
 

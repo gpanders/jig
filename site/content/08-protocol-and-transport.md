@@ -6,7 +6,7 @@
 
 Three requests do three jobs:
 
-- `attach` says that a UI is present. An attached UI gets dialogs, option updates and actions, and it may answer dialogs, restart or stop.
+- `attach` registers a UI on the connection. An attached UI receives dialogs, option updates, and actions, and may answer dialogs, restart, or stop.
 - `subscribe` follows one agent's live messages. A connection can hold several subscriptions. A client may subscribe without attaching.
 - `replay` sends the past transcript of any agent, loaded or not, framed by `replay_start` and `replay_end`. With `limit` it sends one page. `before` takes the cursor from an earlier `replay_end` and fetches the page before it. A UI subscribes first and then replays, so it misses nothing in between.
 
@@ -20,7 +20,7 @@ Three requests do three jobs:
 | `submit` | Send a prompt, with optional images, to an agent. `interrupt` set steers the current turn. |
 | `interrupt` | End one agent's run. |
 | `set_model`, `set_thinking`, `set_title` | Change one agent's model, level or title. |
-| `run_action` | Run a core, tool or extension action on one agent, such as `actions.stop`. |
+| `run_action` | Run a core, tool or extension action on one agent, such as `"stop"` (`actions.stop`). |
 | `stop_job` | Stop one background job. |
 | `dialog_reply` | Answer or cancel a dialog. |
 | `change_dir` | Move one agent while it does not run. |
@@ -42,13 +42,13 @@ Three requests do three jobs:
 - Restart: `restart_pending`, `restarting`.
 - UI actions: `run_action`.
 
-Each message travels tagged with the agent whose subscribers get it. A child's calls stay in its own transcript. `tool_call.parent` names the call that started the agent that made it, so a UI can link the two. Prompt messages carry `from`, the sender's agent id, empty for the user.
+Each message travels tagged with the agent whose subscribers receive it. A child's calls stay in its own transcript. `tool_call.parent` names the enclosing call for nested calls (for example, tool calls made inside a `lua` script), while `Agent.call` records the call that spawned a child agent. Prompt messages carry `from`, the sender's agent id, empty for the user.
 
-Every agent has a `status`, sent to its subscribers when it changes, and an `agent_update` with that status to every connection. Usage covers the agent and the agents below it. Each dialog names its agent.
+Every agent has a `status`, sent to its subscribers when it changes, and an `agent_update` sent to every subscribed connection. Usage covers the agent and the agents below it. Each dialog names its agent.
 
 ## Outbox
 
-Each connection has an `Outbox`. The core queues messages with `put` and never waits. A writer task drains the queue to the client. Adjacent deltas of one stream merge in place. Past `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up. The client then gets `resync`, the full state and a fresh replay. Responses, returned prompts, dialogs and subscription ends are never dropped. Past 32 times the limit, the Outbox gives up on the client.
+Each connection has an `Outbox`. The core queues messages with `put` and never waits. A writer task drains the queue to the client. Adjacent deltas of one stream merge in place. Past `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up. The client then receives `resync`, the full state, and a fresh replay. Responses, returned prompts, dialogs and subscription ends are never dropped. Past 32 times the limit, the Outbox closes the client connection.
 
 **Why it is this way**
 

@@ -13,9 +13,9 @@ jig has these built-in tools. The agent and job tools come from `tools/agent.zig
 | `agent/spawn`, `agent/message`, `agent/interrupt` | Start and steer child agents (section 5). |
 | `job/status`, `job/output`, `job/wait`, `job/stop` | Read, wait on or stop background jobs. |
 
-`write` and `edit` keep symlinks and permissions. They refuse special files and files with more than one hard link. jig tracks the files that `read`, `write` and `edit` touch. If one changes on disk, the next tool result or event says so.
+`write` and `edit` keep symlinks and permissions. They refuse special files and files with more than one hard link. jig tracks the files that `read`, `write` and `edit` touch. If one changes on disk, the next tool result or event reports the change.
 
-`together()` decides which calls of a reply run at once: consecutive read-only calls, and consecutive calls of a tool that allows it, at most 16. A tool with actions always runs alone. A tool's `visibility` says where the model sees it: `both`, `direct`, `lua` or `deferred`.
+`together()` decides which calls of a reply run at once: consecutive read-only calls, and consecutive calls of a tool that allows it, at most 16. A tool with actions always runs alone. A tool's `visibility` determines where the model can invoke it: `both`, `direct`, `lua`, or `deferred`.
 
 ## Sandbox
 

@@ -1,11 +1,11 @@
 # 7. Hooks and Lua
 
-`init.lua` registers hooks with `jig.on(event, fn)`. Hooks for one event run in registration order, and each sees the changes of the ones before it.
+`init.lua` registers hooks with `jig.on(event, fn)`. Hooks for one event run in registration order, and each receives the changes made by earlier hooks.
 
-| Event | What it can change |
+| Event | Effect |
 | --- | --- |
-| turn_start | The prompt sections, the tools and the tail events of one turn's request. |
-| turn_end | Nothing. It runs when a turn ends, after the reply and its tool calls. |
+| `turn_start` | Modifies the prompt sections, tools, and tail events for one turn's request. |
+| `turn_end` | Read-only. Runs when a turn ends, after the reply and its tool calls. |
 | `tool_call` | It can return a reason to block the call, or a dialog. |
 | `tool_result` | The text of the result, or whether it is an error. |
 | `run_start` | Nothing. |
@@ -23,7 +23,7 @@ An extension adds its own events with `jig.on("namespace.name", fn)` and fires t
 
 ## Lua host
 
-`lua/extension.zig` hosts one Lua VM. `lua/LuaActor.zig` gives it one owner task. Callers submit requests to its inbox. Each request runs as a coroutine and yields while it waits on background work, so other requests keep running on the VM.
+`lua/extension.zig` hosts one Lua VM, and `lua/LuaActor.zig` owns it from a single task. Callers submit requests to its inbox. Each request runs as a coroutine and yields while it waits on background work, so other requests keep running on the VM.
 
 | Kind of request | Time budget |
 | --- | --- |
@@ -36,7 +36,7 @@ An extension adds its own events with `jig.on("namespace.name", fn)` and fires t
 
 ## The ctx object
 
-A callback's `ctx` says where it runs. Its fields are `now`, `cwd`, `session`, `title`, `model`, `thinking` and `agent`, a read-only view of the calling agent. Its methods:
+A callback's `ctx` holds its runtime context. Its fields are `now`, `cwd`, `session`, `title`, `model`, `thinking` and `agent`, a read-only view of the calling agent. Its methods:
 
 - `set("title" | "activity" | "model" | "thinking", value)` changes the agent of this context.
 - `history`, `usage` and `compact` read the agent's conversation and compact it.
@@ -58,7 +58,7 @@ A context with no agent acts as the user: its sends come from the user, and it m
 - `jig.ui.dialog(questions, fn)` opens a dialog. Every dialog is a list of options, and any option can take typed input.
 - `jig.after` and `jig.every` schedule callbacks that belong to no agent.
 - `jig.exec` runs an argv list, never through a shell. On a timeout it sends SIGTERM to the process group, then SIGKILL 2 s later.
-- `jig.model.chat` makes a one-shot model call.
+- `jig.models.text` makes a one-shot model call.
 
 **Why it is this way**
 

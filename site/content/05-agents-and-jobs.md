@@ -4,31 +4,31 @@ Agents work through a few primitives: spawn, send, wait, interrupt and stop. The
 
 ## The agent tools
 
-The model gets three agent tools and four job tools. Tool names use a namespace. Providers see `agent__spawn`, and the protocol shows `agent/spawn`.
+The model receives three agent tools and four job tools. Tool names use a namespace. Providers use `agent__spawn`, and the protocol uses `agent/spawn`.
 
-| Tool | What it does |
+| Tool | Purpose |
 | --- | --- |
-| `agent/spawn` | Adds a child with a title, an optional definition name and a first message. It answers at once: "started agent N; job M tracks it". |
-| `agent/message` | Sends text to one agent or a list of up to 64. With `interrupt`, it ends the current turn of each running recipient, so it reads the message at once. |
+| `agent/spawn` | Adds a child with a title, an optional definition name and a first message. It returns immediately: "started agent N; job M tracks it". |
+| `agent/message` | Sends text to one agent or a list of up to 64. With `interrupt`, it ends the current turn of each running recipient so it reads the message right away. |
 | `agent/interrupt` | Ends the current run of an agent below the caller. Its jobs keep running. |
 | `job/status`, `job/output`, `job/wait`, `job/stop` | Read, wait on or stop the caller's background jobs. |
 
 1. [`Core.spawn`](core/core.zig:Core.spawn) creates the child's Session and posts `.spawn`.
-2. The Loop's `startChild` checks the limits, adds the Agent and sends `agent_start`.
-3. It answers the tool call at once: "started agent N; job M tracks it". The job tracks the work of the first message.
-4. The caller then sends the first message, as `agent/message` would.
+2. [`Loop.startChild`](core/Loop.zig:startChild) checks the limits, adds the Agent to the tree, and sends `agent_start`.
+3. [`Core.launchChild`](core/core.zig:Core.launchChild) sends the first message (as `agent/message` does) and opens the tracking job.
+4. The tool call returns immediately: "started agent N; job M tracks it".
 
-[`Core.spawn`](core/core.zig:Core.spawn) creates the child's Session, and [`Loop.startChild`](core/Loop.zig:startChild) adds it to the tree and sends `agent_start`. `startChild` refuses while the core stops, when `jig.limits.agents` children exist (default 64) or when memory runs out. `jig.limits.depth` caps nesting (default 2), and `jig.limits.jobs` caps running jobs (default 64). A nil limit means no limit. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
+`startChild` refuses while the core is stopping, when `jig.limits.agents` children exist (default 64), or when memory runs out. `jig.limits.depth` caps nesting (default 2), and `jig.limits.jobs` caps running jobs (default 64). A nil limit means no limit. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
 
 ## Work and ownership jobs
 
 A send to an agent below the sender makes the sender own that work. The Loop keeps one `Core.Work` per sender and recipient, and a job tracks it. A second send while the work is open joins the same job. A send to an agent that is not below the sender, or from the user, creates no work.
 
-When the recipient turns quiescent, `finishWork` completes each work that tracks it. The job ends with the header "agent N finished" and the recipient's last reply, or why its run ended. The owner gets the job's end as an event, capped at 2048 bytes, and `job/output` reads the rest. `job/stop` on such a job stops the recipient. Prompts carry `from`, the sender's agent id, so the recipient and the UIs know who wrote each message.
+When the recipient becomes quiescent, `finishWork` completes each work entry tracking it. The job ends with the header "agent N finished" and the recipient's last reply, or why its run ended. The owner receives the job's completion as an event, capped at 2048 bytes, and `job/output` reads the rest. `job/stop` on such a job stops the recipient. Prompts carry `from`, the sender's agent id, so the recipient and UIs can identify each message's sender.
 
 ## Children stay in the tree
 
-A later message to a quiescent child runs it again. A send from above opens new work with a new job, and its owner hears back once the child's work ends.
+A later message to a quiescent child runs it again. A send from above opens new work with a new job, and its owner receives an event once the child's work ends.
 
 A child never leaves the tree. A quiescent child may unload its history, and the next input loads it again from its journal, so whether it is loaded never changes what it does. On resume, `restoreChildren` adds every saved child back to the tree without its history.
 
@@ -44,7 +44,7 @@ UIs see jobs as `job_start`, `job_end` and `job_remove` messages. A background j
 
 **Why it is this way**
 
-- An agent has three states: running, idle with jobs, and quiescent. The wire carries only running and idle, and UIs say "idle with jobs running" or "idle".
+- An agent has three states: running, idle with jobs, and quiescent. The wire carries only running and idle, and UIs display "idle with jobs running" or "idle".
 - The user and agents use the same operations, and the user is the parent of every root.
 - Spawn, send, wait, interrupt and stop are the primitives. An ended agent is a quiescent one.
 - The sender owns the work it sends to a descendant, as one job per recipient. Waking an agent makes no ancestor own it.
@@ -53,4 +53,4 @@ UIs see jobs as `job_start`, `job_end` and `job_remove` messages. A background j
 - Prompts carry their sender.
 - A background job streams through `tool_output`, with no `job_output` message.
 - `jig.limits.agents` and `jig.limits.jobs` default to 64, and nil means unlimited.
-- Every job end carries a short capped result, and the job tools give the rest.
+- Every job completion event carries a short capped result, and the job tools return the rest.

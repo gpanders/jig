@@ -8,7 +8,7 @@ The TUI (`src/tui/`) uses vaxis. It draws at most 60 frames a second while text 
 
 The screen is a workspace of tabs. Each tab is a tree of splits (`tui/layout.zig`), and each leaf is a pane (`tui/Pane.zig`). A pane shows one agent's feed with its own scroll, selection and prompt box, and sends to that agent. A feed (`tui/Feed.zig`) holds one agent's transcript, queue and status, and every pane on that agent shares it. The workspace saves each session's layout. Replay loads 100 records at a time, and a pane asks for the page before when you reach the top.
 
-Keys belong to the TUI. The `keys` option is a list of `{ key, action, args }` entries, oldest first, and `ui_attach` hooks edit it. Keys support sequences (`ctrl+s>t`) and modes (`transcript/j`). The `thinking` and `tools` options pick hidden, collapsed or expanded views. Themes map the core's semantic roles to colors. Tree-sitter grammars load at runtime on a background thread, and none is built into the binary.
+Keys belong to the TUI. The `keys` option is a list of `{ key, action, args }` entries, oldest first, and `ui_attach` hooks edit it. Keys support sequences (`ctrl+s>t`) and modes (`transcript/j`). The `thinking` option selects `hidden`, `collapsed`, or `expanded` views, and the `tools` option selects `coalesced`, `collapsed`, or `expanded` views. Themes map the core's semantic roles to colors. Tree-sitter grammars load at runtime on a background thread, and none is built into the binary.
 
 ## Web UI and jig web
 
@@ -25,5 +25,3 @@ The web UI is Svelte and TypeScript, built with Vite and pnpm. Like the TUI, it 
 - Svelte, with pnpm for its packages.
 - The core has no themes, only semantic roles.
 - Grammars load at runtime, and none is linked in.
-
-Both UIs have a split tree of panes and tabs. Any pane shows any agent, and each pane has its own prompt box that sends to its agent. The running-jobs view shows only the pane agent's jobs.

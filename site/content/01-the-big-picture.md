@@ -18,7 +18,7 @@ The core and the UIs are separate processes. They speak one JSON-lines protocol.
 
 Each core has a runtime directory named by its session id: `$XDG_RUNTIME_DIR/jig/<session id>`, else `/tmp/jig-<uid>/<session id>`, or `$TMPDIR/jig/<session id>` on macOS. It holds `pid` and `sock`. Any client finds a live core from the session id alone.
 
-A core lives as long as its start says. A core that got a client at startup (the TUI's socket pair, or stdio) ends when its last connection closes. Quitting the TUI stops the cores it started. It never stops a core that another UI still has attached.
+A core's lifetime matches how it started. A core that got a client at startup (the TUI's socket pair, or stdio) ends when its last connection closes. Quitting the TUI stops the cores it started. It never stops a core that another UI still has attached.
 
 ## Layers
 
@@ -30,7 +30,7 @@ A core lives as long as its start says. A core that got a client at startup (the
 | `runtime` | runtime directories, the socket and its peer check | `base`, `protocol` |
 | `providers` | `providers/provider.zig`, the four API shapes, `providers/models.zig`, `providers/catalog.zig`, `providers/auth.zig`, `providers/chain.zig`, the fake provider | `base`, `protocol`, `net`, `runtime` |
 | `sandbox` | `sandbox/sandbox.zig`, `sandbox/shims.zig`, `sandbox/denials.zig` | `base`, `protocol`, `runtime` |
-| `session` | `session/Journal.zig`, `session/Store.zig`, `session/dirs.zig`, `session/list.zig` | the modules above it, except `net` and `sandbox` |
+| `session` | `session/Journal.zig`, `session/Store.zig`, `session/dirs.zig`, `session/list.zig` | `base`, `protocol`, `runtime`, `providers/provider.zig` |
 | `prompt` | `prompt/prompt.zig`, `prompt.md`, context, skills, agent definitions, docs, `prompt/FileCache.zig` | `base`, `protocol`, `runtime`, `providers/models.zig` |
 | `tools` | `tools/registry.zig`, the built-in tools, `tools/job.zig`, `tools/agent.zig`, `tools/mcp.zig`, `tools/lua.zig` | every module above, except `net` |
 | `core` | `core/core.zig`, `core/Loop.zig`, `core/Agent.zig`, `core/Run.zig`, `core/Session.zig`, `core/Place.zig`, `core/Outbox.zig`, `core/connection.zig`, `core/replay.zig`, `core/compaction.zig`, `core/Vars.zig` | every module above, except `net` |
@@ -38,7 +38,7 @@ A core lives as long as its start says. A core that got a client at startup (the
 | `app` | `serve`, `attach`, `child`, `remote`, `commands`, `flags` | everything |
 | `tui`, `web` | the two UIs | `base`, `protocol`, `runtime`, `session/list.zig`, `session/dirs.zig` |
 
-The `lint/` tool checks these rules on every build, tests included. A few file edges are allowed beyond the table: the provider shapes import `tools/tools.zig`, `tools/mcp.zig` imports `net` and `providers/auth.zig`, and `tools/lua.zig` imports parts of `lua`.
+The `lint/` tool checks these rules on every build, tests included. A few file edges are allowed beyond the table: the provider shapes import `tools/tools.zig`, `prompt/prompt.zig` imports `providers/provider.zig` and `tools/tools.zig`, `tools/mcp.zig` imports `net`, and `tools/lua.zig` imports parts of `lua`.
 
 <!-- module-map -->
 
