@@ -12,6 +12,7 @@ bench = "zig build bench"
 fuzz = "zig build test --fuzz"
 lint-approve = "bs build lint-approve"
 review-facts = "bs build review-facts"
+review-feed = "zig build review-feed --"
 evidence = "scripts/evidence.sh"
 web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
 

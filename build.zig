@@ -246,6 +246,18 @@ pub fn build(b: *std.Build) void {
     b.step("review-facts", "Write facts about the source for review").dependOn(&install_review.step);
     const review_tests = b.addTest(.{ .root_module = review_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(review_tests).step);
+
+    const feed_module = b.createModule(.{
+        .root_source_file = b.path("lint/feed.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const run_feed = b.addRunArtifact(b.addExecutable(.{ .name = "review-feed", .root_module = feed_module }));
+    run_feed.setCwd(b.path("."));
+    run_feed.addPassthruArgs();
+    b.step("review-feed", "Add the new commits on master to the what-changed site").dependOn(&run_feed.step);
+    const feed_tests = b.addTest(.{ .root_module = feed_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(feed_tests).step);
 }
 
 fn configureTestRun(
