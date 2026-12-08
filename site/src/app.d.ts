@@ -42,6 +42,12 @@ declare module "$journalWasm?url" {
 
 declare module "cloudflare:workers" {
   export const env: {
-    DIGESTS: { get<T>(key: string, type: "json"): Promise<T | null> };
+    DIGESTS: {
+      get<T>(key: string, type: "json"): Promise<T | null>;
+      put(key: string, value: string): Promise<void>;
+      list(options: { prefix: string; cursor?: string }): Promise<
+        { keys: { name: string }[] } & ({ list_complete: true } | { list_complete: false; cursor: string })
+      >;
+    };
   };
 }

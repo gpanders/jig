@@ -1,0 +1,226 @@
+<script lang="ts">
+  import type { Point, Series } from "#lib/bench.ts";
+  import { commitAt } from "#lib/links.ts";
+
+  type Metric = "instructions" | "allocations" | "bytes" | "peak";
+
+  let { series, metric, format }: { series: Series; metric: Metric; format: (n: number) => string } = $props();
+
+  const width = 320;
+  const height = 110;
+  const pad = { top: 8, right: 8, bottom: 8, left: 8 };
+  const threshold = 0.01;
+
+  const values = $derived(series.points.map((p) => p[metric]));
+  const range = $derived.by(() => {
+    const low = Math.min(...values);
+    const high = Math.max(...values);
+    const span = Math.max(high - low, high * 0.1, 1);
+    const middle = (high + low) / 2;
+    return { low: middle - span * 0.6, high: middle + span * 0.6 };
+  });
+
+  const x = (index: number) =>
+    values.length === 1 ? width / 2 : pad.left + (index / (values.length - 1)) * (width - pad.left - pad.right);
+  const y = (value: number) =>
+    pad.top + (1 - (value - range.low) / (range.high - range.low)) * (height - pad.top - pad.bottom);
+
+  const path = $derived(values.map((v, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(""));
+
+  const change = (index: number) => {
+    if (index === 0) return 0;
+    const before = values[index - 1];
+    return before === 0 ? (values[index] === 0 ? 0 : 1) : (values[index] - before) / before;
+  };
+
+  const jumps = $derived(values.map((_, i) => i).filter((i) => Math.abs(change(i)) >= threshold));
+
+  let active: number | null = $state(null);
+  const shown = $derived(active ?? values.length - 1);
+  const point: Point = $derived(series.points[shown]);
+
+  const first = $derived(values[0]);
+  const last = $derived(values[values.length - 1]);
+  const total = $derived(first === 0 ? 0 : (last - first) / first);
+
+  const percent = (ratio: number) => `${ratio > 0 ? "+" : ratio < 0 ? "−" : ""}${Math.abs(ratio * 100).toFixed(1)}%`;
+
+  function pick(event: PointerEvent) {
+    const svg = event.currentTarget as SVGSVGElement;
+    const box = svg.getBoundingClientRect();
+    const at = ((event.clientX - box.left) / box.width) * width;
+    let best = 0;
+    for (let i = 1; i < values.length; i++) if (Math.abs(x(i) - at) < Math.abs(x(best) - at)) best = i;
+    active = best;
+  }
+
+  function step(event: KeyboardEvent) {
+    const delta = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+    if (delta === 0) return;
+    event.preventDefault();
+    active = Math.min(values.length - 1, Math.max(0, shown + delta));
+  }
+</script>
+
+<figure class="chart">
+  <figcaption>
+    <span class="name">{series.name}</span>
+    <span class="value">{format(last)}</span>
+    {#if values.length > 1}
+      <span class="total" class:worse={total > 0} class:better={total < 0}>{percent(total)} over {values.length} commits</span>
+    {/if}
+  </figcaption>
+  <svg
+    viewBox="0 0 {width} {height}"
+    role="slider"
+    aria-label={series.name}
+    aria-valuemin={0}
+    aria-valuemax={values.length - 1}
+    aria-valuenow={shown}
+    aria-valuetext="{format(values[shown])} at {point.commit.slice(0, 8)}, {point.subject}"
+    tabindex="0"
+    onpointermove={pick}
+    onpointerleave={() => (active = null)}
+    onkeydown={step}
+    onblur={() => (active = null)}
+  >
+    <line class="grid" x1={pad.left} x2={width - pad.right} y1={y(first)} y2={y(first)} />
+    <path d={path} />
+    {#each jumps as i (i)}
+      <circle class="jump" class:worse={change(i) > 0} class:better={change(i) < 0} cx={x(i)} cy={y(values[i])} r="4" />
+    {/each}
+    {#if values.length === 1}
+      <circle class="only" cx={x(0)} cy={y(values[0])} r="4" />
+    {/if}
+    {#if active !== null}
+      <line class="cross" x1={x(shown)} x2={x(shown)} y1={pad.top} y2={height - pad.bottom} />
+      <circle class="focus" cx={x(shown)} cy={y(values[shown])} r="4.5" />
+    {/if}
+  </svg>
+  <p class="readout">
+    <strong>{format(values[shown])}</strong>
+    {#if shown > 0}
+      <span class:worse={change(shown) > 0} class:better={change(shown) < 0}>{percent(change(shown))}</span>
+    {/if}
+    <a href={commitAt(point.commit)}><code>{point.commit.slice(0, 8)}</code></a>
+    <span class="subject">{point.subject}</span>
+  </p>
+</figure>
+
+<style>
+  .chart {
+    margin: 0;
+    padding: 0.75rem 0.9rem 0.6rem;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+    min-width: 0;
+  }
+
+  figcaption {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.6rem;
+  }
+
+  .name {
+    font-weight: 600;
+  }
+
+  .value {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .total {
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin: 0.4rem 0;
+    overflow: visible;
+    cursor: crosshair;
+    touch-action: pan-y;
+  }
+
+  svg:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  path {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .grid {
+    stroke: var(--line);
+    stroke-width: 1;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .cross {
+    stroke: var(--muted);
+    stroke-width: 1;
+    vector-effect: non-scaling-stroke;
+  }
+
+  circle {
+    stroke: var(--panel);
+    stroke-width: 2;
+    vector-effect: non-scaling-stroke;
+  }
+
+  .only,
+  .focus {
+    fill: var(--accent);
+  }
+
+  circle.worse {
+    fill: var(--warn);
+  }
+
+  circle.better {
+    fill: var(--in);
+  }
+
+  .readout {
+    display: flex;
+    gap: 0.5rem;
+    align-items: baseline;
+    margin: 0;
+    font-size: 0.85rem;
+    min-width: 0;
+  }
+
+  .readout strong,
+  .readout span:not(.subject) {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .subject {
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  span.worse::before {
+    content: "▲ ";
+    color: var(--warn);
+  }
+
+  span.better::before {
+    content: "▼ ";
+    color: var(--in);
+  }
+</style>
