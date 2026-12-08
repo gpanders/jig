@@ -1,0 +1,29 @@
+engine: cloudflare
+when:
+  - event: push
+    branch: master
+  - event: manual
+dependencies:
+  - extrepo
+  - ca-certificates
+  - libatomic1
+  - python3-minimal
+secrets:
+  - CLOUDFLARE_ACCOUNT_ID
+  - name: CLOUDFLARE_API_TOKEN
+    hosts: [api.cloudflare.com]
+cache: true
+steps:
+  - name: Install
+    command: |
+      extrepo enable mise
+      apt update
+      apt install -y mise
+      mise install
+  - name: Deploy
+    command: JIG_COMMIT="$TREADLE_COMMIT" mise run site-deploy
+runs_on: standard-3
+treadle:
+  after: [check]
+  cloudflare:
+    timeout: 15m

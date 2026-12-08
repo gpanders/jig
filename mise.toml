@@ -73,3 +73,8 @@ run = ["pnpm run build", "pnpm exec wrangler dev"]
 [tasks.test-site]
 depends = ["site-deps"]
 run = "pnpm --dir site run test"
+
+[tasks.site-deploy]
+depends = ["site-deps", "review-facts"]
+dir = "site"
+run = ["pnpm run build", "pnpm exec wrangler deploy"]

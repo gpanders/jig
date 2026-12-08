@@ -1,5 +1,7 @@
 {
   "name": "jig-docs",
   "compatibility_date": "2026-12-01",
-  "assets": { "binding": "ASSETS" }
+  "assets": { "binding": "ASSETS" },
+  "routes": [{ "pattern": "jig.gpanders.com/docs*", "zone_name": "gpanders.com" }],
+  "workers_dev": false
 }
