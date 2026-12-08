@@ -33,7 +33,7 @@ pub const Client = struct {
     io: Io,
     bridge: *Bridge,
     token: [16]u8,
-    fd: std.posix.fd_t,
+    stream: Io.net.Stream,
     sock_path: []u8,
     session_id: []u8,
     was_spawned: bool,
@@ -61,8 +61,7 @@ pub const Client = struct {
     pub fn release(self: *Client) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const gpa = self.gpa;
-        const file: Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
-        file.close(self.io);
+        self.stream.close(self.io);
         for (self.queue.items[self.queue_head..]) |ev| ev.deinit(gpa);
         self.queue.deinit(gpa);
         if (self.sock_path.len > 0) gpa.free(self.sock_path);
@@ -173,9 +172,8 @@ pub const Client = struct {
         self.write_lock.lockUncancelable(self.io);
         defer self.write_lock.unlock(self.io);
         if (self.closed.load(.acquire)) return false;
-        const file: Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         var buf: [4096]u8 = undefined;
-        var writer = file.writerStreaming(self.io, &buf);
+        var writer = self.stream.writer(self.io, &buf);
         writer.interface.writeAll(json_line) catch return false;
         writer.interface.writeByte('\n') catch return false;
         writer.interface.flush() catch return false;
@@ -183,13 +181,13 @@ pub const Client = struct {
     }
 
     fn shutdownSocket(self: *Client) void {
-        _ = std.c.shutdown(self.fd, std.posix.SHUT.RDWR);
+        // ziglint-ignore: Z026
+        self.stream.shutdown(self.io, .both) catch {};
     }
 
     fn readLoop(self: *Client) void {
-        const file: Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         var buf: [4096]u8 = undefined;
-        var reader = file.readerStreaming(self.io, &buf);
+        var reader = self.stream.reader(self.io, &buf);
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
 
@@ -260,11 +258,7 @@ pub fn connect(self: *Bridge, arena: Allocator, sid: []const u8, target: Cores.T
     const stream = try addr.connect(self.io);
 
     const client = initClient: {
-        const fd = stream.socket.handle;
-        errdefer {
-            const f: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-            f.close(self.io);
-        }
+        errdefer stream.close(self.io);
 
         try connect_tw.check(.live_copy);
         const sock_copy = try self.gpa.dupe(u8, sock_path);
@@ -281,7 +275,7 @@ pub fn connect(self: *Bridge, arena: Allocator, sid: []const u8, target: Cores.T
             .io = self.io,
             .bridge = self,
             .token = std.fmt.bytesToHex(raw_token, .lower),
-            .fd = fd,
+            .stream = stream,
             .sock_path = sock_copy,
             .session_id = sid_copy,
             .was_spawned = target == .spawned,
@@ -444,20 +438,24 @@ fn releaseSnapshot(self: *Bridge, snapshot: []*Client) void {
 const testing = std.testing;
 const helpers = @import("../testing.zig");
 
-test "a browser that reads slowly gets every message from the core" {
-    const io = testing.io;
+fn checkSlowBrowser(io: Io, dir: []const u8) !void {
     var bridge: Bridge = undefined;
     bridge.init(testing.allocator, io, "");
     defer bridge.deinit();
     bridge.stopping.store(true, .release);
-    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var path: [Io.net.UnixAddress.max_len]u8 = undefined;
+    const address = try runtime.unixAddress(try std.mem.print(&path, "{s}/sock", .{dir}));
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const ours = try address.connect(io);
+    const core = try server.accept(io);
     const client = try testing.allocator.create(Client);
     client.* = .{
         .gpa = testing.allocator,
         .io = io,
         .bridge = &bridge,
         .token = @splat('0'),
-        .fd = fds[0],
+        .stream = ours,
         .sock_path = &.{},
         .session_id = &.{},
         .was_spawned = false,
@@ -469,10 +467,9 @@ test "a browser that reads slowly gets every message from the core" {
 
     const count = 64;
     {
-        const core: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
         defer core.close(io);
         var buffer: [256]u8 = undefined;
-        var writer = core.writerStreaming(io, &buffer);
+        var writer = core.writer(io, &buffer);
         for (0..count) |index| try writer.interface.print("{d}\n", .{index});
         try writer.interface.flush();
     }
@@ -484,6 +481,10 @@ test "a browser that reads slowly gets every message from the core" {
         },
         .timeout, .closed => return error.TestUnexpectedResult,
     };
+}
+
+test "a browser that reads slowly gets every message from the core" {
+    try helpers.Sim.onRealAndSimulated(checkSlowBrowser);
 }
 
 test "connect fails cleanly when the bridge is stopping" {

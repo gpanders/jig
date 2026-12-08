@@ -100,7 +100,6 @@
             .{ .path = "tools/bash.zig", .uses = 39 },
             .{ .path = "tools/mcp.zig", .uses = 3 },
             .{ .path = "tui/tui.zig", .uses = 3 },
-            .{ .path = "web/Bridge.zig", .uses = 3 },
             .{ .path = "web/Cores.zig", .uses = 10 },
             .{ .path = "web/web.zig", .uses = 19 },
         },
