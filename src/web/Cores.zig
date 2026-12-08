@@ -633,17 +633,16 @@ pub fn unloadSession(
 fn stopLiveSocket(gpa: Allocator, io: Io, socket_path: []const u8) error{ NotLoaded, Failed }!void {
     const address = runtime.unixAddress(socket_path) catch return error.NotLoaded;
     const stream = address.connect(io) catch return error.NotLoaded;
-    const file: Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
-    defer file.close(io);
+    defer stream.close(io);
 
     var write_buf: [256]u8 = undefined;
-    var writer = file.writerStreaming(io, &write_buf);
+    var writer = stream.writer(io, &write_buf);
     wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .attach = .{ .name = "web" } } }) catch
         return error.Failed;
     writer.interface.flush() catch return error.Failed;
 
     var read_buf: [4096]u8 = undefined;
-    var reader = file.readerStreaming(io, &read_buf);
+    var reader = stream.reader(io, &read_buf);
     var line: Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
     while (true) {
@@ -1177,4 +1176,41 @@ test "Cores.startCore cleans up spawned core when started.append fails" {
     try testing.expectError(error.OutOfMemory, cores.startCore(&.{}, null));
     try start_core_tw.end(.reset);
     try testing.expect(!cores.running());
+}
+
+/// Answers the attach and the stop request of one client on `server`.
+fn serveStop(io: Io, server: *Io.net.Server, stopped: *bool) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var in_buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    var out_buffer: [256]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    for ([_]protocol.Response.Outcome{
+        .{ .result = .{ .attach = .{ .session = .{ .model = "", .cwd = "/" } } } },
+        .{ .result = .stop },
+    }, 1..) |outcome, id| {
+        _ = try reader.interface.takeDelimiterInclusive('\n');
+        try wire.writeMessage(&writer.interface, .{ .response = .{ .id = @intCast(id), .outcome = outcome } });
+        try writer.interface.flush();
+    }
+    stopped.* = true;
+}
+
+fn checkStopLiveSocket(io: Io, dir: []const u8) !void {
+    var buffer: [Io.net.UnixAddress.max_len]u8 = undefined;
+    const path = try std.mem.print(&buffer, "{s}/sock", .{dir});
+    var server = try (try runtime.unixAddress(path)).listen(io, .{});
+    defer server.deinit(io);
+    var stopped = false;
+    var serving = try io.concurrent(serveStop, .{ io, &server, &stopped });
+    defer serving.cancel(io) catch {};
+
+    try stopLiveSocket(testing.allocator, io, path);
+    try serving.await(io);
+    try testing.expect(stopped);
+}
+
+test "stopping a live core sends attach and stop and waits for both responses" {
+    try helpers.Sim.onRealAndSimulated(checkStopLiveSocket);
 }
