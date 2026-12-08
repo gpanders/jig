@@ -1,12 +1,14 @@
 <script lang="ts">
   import { providePane } from "./context.ts";
+  import Dialogs from "./dialog/Dialogs.svelte";
   import Footer from "./footer/Footer.svelte";
+  import type { Tab } from "./layout.ts";
   import PaneHeader from "./PaneHeader.svelte";
   import type { Pane } from "./pane.svelte.ts";
   import { workspace } from "./stream.ts";
   import Transcript from "./transcript/Transcript.svelte";
 
-  let { pane, header }: { pane: Pane; header: boolean } = $props();
+  let { pane, tab, header }: { pane: Pane; tab: Tab; header: boolean } = $props();
 
   // The each blocks that show panes are keyed, so a component keeps its pane.
   // svelte-ignore state_referenced_locally
@@ -23,6 +25,7 @@
 >
   {#if header}<PaneHeader />{/if}
   <Transcript />
+  <Dialogs {tab} />
   <Footer />
 </div>
 

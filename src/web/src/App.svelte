@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import Dialogs from "./dialog/Dialogs.svelte";
   import DirPicker from "./header/DirPicker.svelte";
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
@@ -91,7 +90,6 @@
       </div>
     {/each}
   </div>
-  <Dialogs />
 </div>
 
 <style>

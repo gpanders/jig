@@ -1,25 +1,32 @@
 <script lang="ts">
+  import { usePane } from "../context.ts";
+  import { rootId } from "../ids.ts";
+  import { panesOf, type Tab } from "../layout.ts";
+  import { small } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import Dialog from "./Dialog.svelte";
+  import { dialogsForPane } from "./scope.ts";
 
-  const named = $derived(workspace.connections.size > 1);
-  const open = $derived.by(() => {
-    for (const connection of workspace.connections.values()) {
-      if (connection.dialogs.length > 0) return true;
-    }
-    return false;
+  let { tab }: { tab: Tab } = $props();
+
+  const pane = usePane();
+  const dialogs = $derived.by(() => {
+    if (pane.connection.dialogs.length === 0) return [];
+    const zoomed = tab.zoomed || small.current;
+    const visible = zoomed
+      ? tab.focused === pane.id ? [pane] : []
+      : panesOf(tab.root)
+          .map((id) => workspace.panes.get(id))
+          .filter((candidate): candidate is typeof pane => candidate != null);
+    return dialogsForPane(pane, visible, tab.focused);
   });
 </script>
 
-{#if open}
+{#if dialogs.length > 0}
   <div class="dialogs">
-    {#each workspace.connections.values() as connection (connection)}
-      {@const session = named ? connection.title(connection.root) || connection.root : ""}
-      {#each connection.dialogs as dialog (dialog.id)}
-        {@const asker = connection.asker(dialog.agent)}
-        {@const from = session && asker && asker !== session ? `${session} · ${asker}` : session || asker}
-        <Dialog {dialog} {connection} {from} />
-      {/each}
+    {#each dialogs as dialog (dialog.id)}
+      {@const from = dialog.agent && rootId(dialog.agent) !== rootId(pane.agent) ? pane.connection.asker(dialog.agent) : ""}
+      <Dialog {dialog} connection={pane.connection} {from} />
     {/each}
   </div>
 {/if}

@@ -16,7 +16,7 @@
   {@const pane = workspace.panes.get(node.pane)}
   {#if pane}
     <div class="cell" class:zoomed={zoomed && tab.focused === node.pane} class:focused={tab.focused === node.pane}>
-      <PaneView {pane} {header} />
+      <PaneView {pane} {tab} {header} />
     </div>
   {/if}
 {:else}

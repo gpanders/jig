@@ -137,7 +137,8 @@
   .from { color: var(--muted); font-size: var(--smaller); }
   .dialog {
     flex-shrink: 0;
-    border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px;
+    border: 1px solid var(--warning-dot, var(--warning)); border-radius: 10px; padding: 10px 12px;
+    background: color-mix(in srgb, var(--warning-dot, var(--warning)) 6%, var(--bg));
     display: flex; flex-direction: column; gap: 8px;
   }
   .question { display: flex; flex-direction: column; gap: 6px; }
