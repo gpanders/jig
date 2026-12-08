@@ -68,6 +68,8 @@ pub const Client = struct {
     custom_trust: ?*const tls.TrustStore = null,
     /// Idle connections older than this are closed instead of reused.
     max_idle_age: Io.Duration = .fromSeconds(60),
+    /// Sets the options of each new TCP socket. Null keeps the system defaults.
+    tune_socket: ?*const fn (Io.net.Socket.Handle) void = configureTcpSocket,
 
     trust_mutex: Io.Mutex = .init,
     owned_trust: ?*tls.TrustStore = null,
@@ -174,7 +176,7 @@ pub const Client = struct {
         log.debug("connect host={s} port={d} tls={}", .{ host_name.bytes, port, protocol == .tls });
         var stream = try connectHost(self.io, host_name, port);
         errdefer stream.close(self.io);
-        configureTcpSocket(stream.socket.handle);
+        if (self.tune_socket) |tune| tune(stream.socket.handle);
 
         const conn: *Connection = switch (protocol) {
             .plain => try PlainConn.create(self, host_name, port, stream),
@@ -398,7 +400,7 @@ fn awaitLookup(
 }
 
 /// Enables TCP keepalives and caps outbound retransmit stalls on `fd`.
-fn configureTcpSocket(fd: std.c.fd_t) void {
+fn configureTcpSocket(fd: Io.net.Socket.Handle) void {
     setSockOptInt(fd, std.c.SOL.SOCKET, std.c.SO.KEEPALIVE, 1);
     if (builtin.os.tag.isDarwin()) {
         setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPALIVE, keepalive_idle_s);
@@ -435,18 +437,27 @@ fn probeConnection(conn: *const Connection) ProbeResult {
         const tc: *const TlsConn = @alignCast(@fieldParentPtr("connection", conn));
         if (tc.tls_stream.hasBufferedInput()) return .buffered_data;
     }
-    const fd = conn.stream_reader.stream.socket.handle;
+    const io = conn.client.io;
     var byte: [1]u8 = undefined;
-    while (true) {
-        const rc = std.c.recv(fd, &byte, byte.len, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
-        if (rc == 0) return .eof;
-        if (rc > 0) return .unexpected_data;
-        switch (std.posix.errno(rc)) {
-            .INTR => continue,
-            .AGAIN => return .alive,
-            else => return .socket_error,
-        }
-    }
+    var data: [1][]u8 = .{&byte};
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    batch.addAt(0, .{ .net_read = .{
+        .socket_handle = conn.stream_reader.stream.socket.handle,
+        .data = &data,
+    } });
+    const now: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
+    batch.awaitConcurrent(io, now) catch |err| switch (err) {
+        error.Timeout => {},
+        else => {
+            batch.cancel(io);
+            return .socket_error;
+        },
+    };
+    batch.cancel(io);
+    const completion = batch.next() orelse return .alive;
+    const read = completion.result.net_read catch return .socket_error;
+    return if (read.data_len == 0) .eof else .unexpected_data;
 }
 
 pub const Connection = struct {
