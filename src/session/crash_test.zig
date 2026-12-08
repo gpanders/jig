@@ -11,9 +11,16 @@ const prompts = [_][]const u8{ "one", "two", "three", "four" };
 
 const Start = enum { create, deferred, agent };
 
+const Outcome = struct {
+    /// Records written before the power loss.
+    written: usize,
+    /// Whether every write finished before `ops` disk operations.
+    finished: bool,
+};
+
 /// Writes a journal, loses power after `ops` disk operations, and checks
-/// the journal that is left. Returns the number of records written.
-fn crashWhileWriting(start: Start, seed: u64, ops: u64) !usize {
+/// the journal that is left.
+fn crashWhileWriting(start: Start, seed: u64, ops: u64) !Outcome {
     var world = try mar.World.init(testing.allocator, .{ .seed = seed });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
@@ -48,7 +55,8 @@ fn crashWhileWriting(start: Start, seed: u64, ops: u64) !usize {
             if (!journal.hasFile()) journal.close();
         } else |_| {}
     } else |_| {}
-    if (try sim.control.disk.disarmCrash()) try sim.control.disk.crash();
+    const finished = try sim.control.disk.disarmCrash();
+    if (finished) try sim.control.disk.crash();
     try sim.control.disk.restart();
     try sim.restartProcess(0);
 
@@ -60,7 +68,7 @@ fn crashWhileWriting(start: Start, seed: u64, ops: u64) !usize {
         .agent => again.openAgent(testing.allocator, io, dir, id, 1, null),
     };
     const loaded = opened catch |err| {
-        if (!created) return 0;
+        if (!created) return .{ .written = 0, .finished = finished };
         std.debug.print("{t}, seed {d}, crash after {d} ops: open failed: {t}\n", .{ start, seed, ops, err });
         return err;
     };
@@ -83,13 +91,20 @@ fn crashWhileWriting(start: Start, seed: u64, ops: u64) !usize {
     defer reread.deinit(testing.allocator);
     try testing.expectEqual(text.len, reread.valid_len);
     try testing.expectEqual(messages.len + 1, reread.history.len);
-    return written;
+    return .{ .written = written, .finished = finished };
 }
 
+/// Loses power after each disk operation in turn until the writes finish first.
 fn expectSurvives(start: Start) !void {
     for (0..4) |seed| {
-        for (0..40) |ops| _ = try crashWhileWriting(start, seed, ops);
-        try testing.expectEqual(prompts.len, try crashWhileWriting(start, seed, 1000));
+        var ops: u64 = 0;
+        while (true) : (ops += 1) {
+            try testing.expect(ops < 1000);
+            const outcome = try crashWhileWriting(start, seed, ops);
+            if (!outcome.finished) continue;
+            try testing.expectEqual(prompts.len, outcome.written);
+            break;
+        }
     }
 }
 
