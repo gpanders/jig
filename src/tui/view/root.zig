@@ -1303,6 +1303,11 @@ pub const View = struct {
                 transcript.toggleItem(focused.index);
                 return true;
             },
+            .display => |disp| {
+                if (!disp.expandable()) return false;
+                transcript.toggleItem(focused.index);
+                return true;
+            },
             else => return false,
         }
     }

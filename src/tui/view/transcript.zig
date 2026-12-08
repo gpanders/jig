@@ -162,6 +162,7 @@ fn timeOf(item: *const transcripts.Transcript.Item) ?i64 {
         .assistant => |reply| reply.time,
         .thinking => |thinking| thinking.time,
         .tool => |tool| tool.ended_ms orelse tool.started_ms orelse 0,
+        .display => |disp| disp.time,
         .notice, .compaction, .event => 0,
     };
     return if (time > 0) time else null;
@@ -197,6 +198,19 @@ fn keyOf(
         .event => |event| {
             key.texts = .{ event.source, event.text, event.expanded.text };
             key.open = event.open;
+        },
+        .display => |disp| {
+            key.texts = .{ disp.title, disp.expanded.text, "" };
+            key.open = disp.open;
+            var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hasher, disp.markdown);
+            std.hash.autoHash(&hasher, disp.pictures.len);
+            for (disp.pictures) |pic| {
+                std.hash.autoHash(&hasher, pic.id);
+                std.hash.autoHash(&hasher, pic.width);
+                std.hash.autoHash(&hasher, pic.height);
+            }
+            key.revision = @truncate(hasher.final());
         },
         .tool => |tool| {
             key.texts = .{
@@ -299,6 +313,7 @@ pub const Heights = struct {
             .notice => |*notice| .{ notice.text, true },
             .compaction => .{ "", true },
             .event => |*event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
+            .display => |*disp| .{ if (disp.expanded.text.len > 0) disp.expanded.text else disp.title, disp.open },
             .tool => |*tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
         };
     }
@@ -311,6 +326,11 @@ pub const Heights = struct {
         const rows: u32 = switch (item.*) {
             .thinking => if (open) lines else 1,
             .event => if (!open) 1 else if (item.event.expanded.runs.len > 0) 3 + lines else lines,
+            .display => blk: {
+                if (!open or !item.display.expandable()) break :blk 1;
+                const body_lines: u32 = if (item.display.expanded.text.len > 0) lines else 0;
+                break :blk 3 + body_lines + @as(u32, @intCast(item.display.pictures.len)) * 12;
+            },
             // Open tool bodies render inside a box (2 border rows plus the call row).
             .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
             else => lines,
@@ -325,6 +345,7 @@ pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
         .tool => |*tool| if (view_tool.expandable(tool)) tool.open else null,
         .thinking => |*thinking| thinking.open,
         .event => |*event| if (event.expandable()) event.open else null,
+        .display => |*disp| if (disp.expandable()) disp.open else null,
         else => null,
     };
 }
@@ -766,6 +787,7 @@ const Item = struct {
             .user => |user| user.prompt.time,
             .assistant => |reply| reply.time,
             .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
+            .display => |disp| disp.time,
             .thinking, .notice, .compaction, .event => 0,
         };
         return if (time > 0) time else null;
@@ -1055,6 +1077,60 @@ const Item = struct {
                     arena,
                     try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments.items, .{}, true)),
                     self.visualDepth(),
+                );
+            },
+            .display => |disp| {
+                const heading = if (disp.title.len > 0) disp.title else "Display";
+                const expandable = disp.expandable();
+                const header_segs: []const vaxis.Segment = if (expandable)
+                    try arena.dupe(vaxis.Segment, &.{
+                        .{ .text = heading, .style = self.theme.role(.muted) },
+                        .{
+                            .text = if (disp.open) " \u{25be}" else " \u{25b8}",
+                            .style = self.theme.decoration,
+                        },
+                    })
+                else
+                    try arena.dupe(vaxis.Segment, &.{
+                        .{ .text = heading, .style = self.theme.role(.muted) },
+                    });
+                const header = try view_text.text(arena, header_segs, .{}, true);
+                if (!disp.open or !expandable) {
+                    return try gutters.gutter(arena, null, header);
+                }
+                var children: std.ArrayList(vxfw.Widget) = .empty;
+                for (disp.pictures) |pic| {
+                    const shown = try arena.create(view_picture.Picture);
+                    shown.* = .{ .picture = pic };
+                    try children.append(arena, shown.widget());
+                }
+                if (disp.expanded.text.len > 0) {
+                    const body_widget: ?vxfw.Widget = if (disp.markdown)
+                        try view_markdown.widget(
+                            arena,
+                            disp.expanded.text,
+                            self.theme,
+                            self.transcript.languages,
+                            .{},
+                            .join,
+                            self.sources,
+                        )
+                    else
+                        try view_text.layoutStyled(arena, disp.expanded, disp.tokens, self.theme);
+                    if (body_widget) |bw| try children.append(arena, bw);
+                }
+                if (children.items.len == 0) {
+                    return try gutters.gutter(arena, null, header);
+                }
+                const body_widget = if (children.items.len == 1) children.items[0] else blk: {
+                    const col = try arena.create(view_text.Column);
+                    col.* = .{ .children = children.items };
+                    break :blk col.widget();
+                };
+                return try gutters.gutter(
+                    arena,
+                    null,
+                    try view_tool.framed(arena, self.theme, header, body_widget),
                 );
             },
         }
@@ -2568,6 +2644,53 @@ test "a long line without newlines draws every character" {
         };
         try testing.expectEqual(@as(usize, 20_000), count);
     }
+}
+
+test "display items draw open with pictures and collapse to one header row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+
+    var img = try ui_content.imagePart(arena, tui_images.mime_png, tui_images.test_png, "Chart caption");
+    img.title = "Chart";
+    owned.apply(.{ .display = .{
+        .parts = try ui_content.dupeBody(testing.allocator, &.{img}),
+        .time = 100,
+    } });
+    owned.apply(.{ .display = .{
+        .parts = try ui_content.dupeBody(testing.allocator, &.{.{ .title = "Empty" }}),
+        .time = 101,
+    } });
+
+    const item = try arena.create(Item);
+    item.* = .{ .transcript = &owned, .index = 0, .separator = false };
+    const open_surface = try item.widget().draw(context(arena, 40));
+    try testing.expect(open_surface.size.height > 1);
+    try testing.expectEqual(@as(?bool, true), openState(&owned.items.items[0]));
+    const open_row0 = try rowOf(arena, open_surface, 0);
+    try testing.expect(std.mem.find(u8, open_row0, "Chart \u{25be}") != null);
+
+    owned.toggleItem(0);
+    const closed_surface = try item.widget().draw(context(arena, 40));
+    try testing.expectEqual(@as(u16, 1), closed_surface.size.height);
+    try testing.expectEqual(@as(?bool, false), openState(&owned.items.items[0]));
+    const closed_row0 = try rowOf(arena, closed_surface, 0);
+    try testing.expect(std.mem.find(u8, closed_row0, "Chart \u{25b8}") != null);
+
+    try testing.expectEqual(@as(?bool, null), openState(&owned.items.items[1]));
+    owned.toggleItem(1);
+    try testing.expect(owned.items.items[1].display.open);
+    const empty_item = try arena.create(Item);
+    empty_item.* = .{ .transcript = &owned, .index = 1, .separator = false };
+    const empty_surface = try empty_item.widget().draw(context(arena, 40));
+    try testing.expectEqual(@as(u16, 1), empty_surface.size.height);
+    const empty_row0 = try rowOf(arena, empty_surface, 0);
+    try testing.expect(std.mem.find(u8, empty_row0, "Empty") != null);
+    try testing.expect(std.mem.find(u8, empty_row0, "\u{25be}") == null);
 }
 
 test "long lines that end in spaces stay whole" {

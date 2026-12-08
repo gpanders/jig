@@ -400,7 +400,12 @@ fn richText(
     softwrap: bool,
 ) std.mem.Allocator.Error!vxfw.Widget {
     const rich = try arena.create(vxfw.RichText);
-    rich.* = .{ .text = segments, .base_style = base, .softwrap = softwrap, .width_basis = .parent };
+    rich.* = .{
+        .text = try arena.dupe(vaxis.Segment, segments),
+        .base_style = base,
+        .softwrap = softwrap,
+        .width_basis = .parent,
+    };
     return rich.widget();
 }
 

@@ -346,7 +346,30 @@ pub const Transcript = struct {
                 } });
             },
             .notice => |notice| self.addAside(.{ .notice = notice }),
-            .display => |disp| ui_content.deinitBody(self.gpa, disp.parts),
+            .display => |disp| {
+                const pics = self.pictures(disp.parts) catch &.{};
+                const title_src: []const u8 = for (disp.parts) |part| {
+                    if (part.title) |t| if (t.len > 0) break t;
+                } else "";
+                const title = if (title_src.len > 0) self.gpa.dupe(u8, title_src) catch "" else "";
+                var single_part: [1]ui_content.Part = undefined;
+                const render_parts: ui_content.Body = if (disp.parts.len == 1 and disp.parts[0].title != null) blk: {
+                    single_part[0] = disp.parts[0];
+                    single_part[0].title = null;
+                    break :blk &single_part;
+                } else disp.parts;
+                const rendered = body_view.render(self.gpa, self.languages, render_parts) catch body_view.Rendered{};
+                self.drainSyntaxNotice();
+                ui_content.deinitBody(self.gpa, disp.parts);
+                self.addAside(.{ .display = .{
+                    .title = title,
+                    .expanded = rendered.block,
+                    .tokens = rendered.tokens,
+                    .markdown = rendered.markdown,
+                    .pictures = pics,
+                    .time = disp.time,
+                } });
+            },
             .compaction => |done| self.addAside(.{ .compaction = done }),
             .response,
             .session,
@@ -593,7 +616,7 @@ pub const Transcript = struct {
                         _ = self.items.orderedRemove(i);
                     }
                 },
-                .notice, .compaction, .event => continue,
+                .notice, .compaction, .event, .display => continue,
                 else => break,
             }
         }
@@ -726,7 +749,7 @@ pub const Transcript = struct {
             },
             .notice, .event => {},
             .thinking => if (self.thinking != .hidden) break,
-            .user, .assistant, .compaction => break,
+            .user, .assistant, .compaction, .display => break,
         };
         return last;
     }
@@ -796,6 +819,10 @@ pub const Transcript = struct {
             },
             .event => |*event| if (event.expandable()) {
                 event.open = !event.open;
+                self.generation +%= 1;
+            },
+            .display => |*disp| if (disp.expandable()) {
+                disp.open = !disp.open;
                 self.generation +%= 1;
             },
             else => {},
@@ -1061,6 +1088,20 @@ pub const Transcript = struct {
         }
     };
 
+    pub const Display = struct {
+        title: []const u8 = "",
+        expanded: ui_content.Block = .{},
+        tokens: []const ?syntax.Kind = &.{},
+        markdown: bool = false,
+        pictures: []const images.Picture = &.{},
+        time: i64 = 0,
+        open: bool = true,
+
+        pub fn expandable(self: Display) bool {
+            return self.pictures.len > 0 or self.expanded.text.len > 0;
+        }
+    };
+
     pub const Item = union(enum) {
         user: User,
         assistant: Reply,
@@ -1070,6 +1111,8 @@ pub const Transcript = struct {
         compaction: protocol.Compaction,
         /// Something that happened outside the conversation. The model gets it as an event.
         event: Event,
+        /// User-facing visual or rich content displayed inline in the transcript.
+        display: Display,
 
         pub fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
@@ -1106,6 +1149,12 @@ pub const Transcript = struct {
                     gpa.free(event.text);
                     event.expanded.deinit(gpa);
                     if (event.tokens.len > 0) gpa.free(event.tokens);
+                },
+                .display => |disp| {
+                    if (disp.title.len > 0) gpa.free(disp.title);
+                    disp.expanded.deinit(gpa);
+                    if (disp.tokens.len > 0) gpa.free(disp.tokens);
+                    gpa.free(disp.pictures);
                 },
             }
         }
@@ -1695,6 +1744,38 @@ test "toggling one item leaves the others alone" {
     transcript.toggleItem(1);
     try testing.expectEqualStrings("text", transcript.items.items[1].assistant.text.items);
     transcript.toggleItem(9);
+}
+
+test "display items start open, decode PNG pictures, break coalesced tool groups, and toggle" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "call-1"));
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var img = try ui_content.imagePart(arena_state.allocator(), images.mime_png, images.test_png, "Architecture");
+    img.title = "Diagram";
+    const parts = try ui_content.dupeBody(gpa, &.{img});
+    transcript.apply(.{ .display = .{ .parts = parts, .time = 42 } });
+    transcript.apply(try makeCall(gpa, "call-2"));
+
+    try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
+    const disp = transcript.items.items[1].display;
+    try testing.expect(disp.open);
+    try testing.expectEqualStrings("Diagram", disp.title);
+    try testing.expectEqualStrings("Architecture", disp.expanded.text);
+    try testing.expectEqual(@as(usize, 1), disp.pictures.len);
+    try testing.expectEqualStrings(images.test_png, transcript.images.get(disp.pictures[0].id).?);
+
+    const layout_places = try transcript.places(arena_state.allocator());
+    try testing.expectEqual(@as(?Group, null), layout_places[0].group);
+    try testing.expect(!layout_places[1].hidden);
+
+    transcript.toggleItem(1);
+    try testing.expect(!transcript.items.items[1].display.open);
+    transcript.toggleItem(1);
+    try testing.expect(transcript.items.items[1].display.open);
 }
 
 test "multi-line events toggle manually, single-line events do not, and setTools leaves events alone" {
