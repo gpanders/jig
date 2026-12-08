@@ -5,3 +5,9 @@ declare module "$facts" {
   const facts: Facts;
   export default facts;
 }
+
+declare module "$pages" {
+  import type { Pages } from "#lib/pages.ts";
+  const pages: Pages;
+  export default pages;
+}
