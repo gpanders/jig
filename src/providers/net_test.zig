@@ -117,8 +117,10 @@ fn partitionLater(io: std.Io, network: mar.AnyNetworkControl, at_ms: u64, ms: u6
     _ = try network.partition(&.{server_node}, &.{client_node}, .{ .duration_ns = ms * std.time.ns_per_ms });
 }
 
-/// Streams one reply over a simulated network with `faults` and returns how it ended.
+/// Streams one reply over a simulated network with `faults` and returns how
+/// it ended. The client allocates with `gpa`.
 fn streamOver(
+    gpa: std.mem.Allocator,
     seed: u64,
     faults: Faults,
     recorder: *http.Recorder,
@@ -150,7 +152,7 @@ fn streamOver(
 
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://{f}/chat", .{address});
-    var chat = try http.Http.init(testing.allocator, client_io, .{
+    var chat = try http.Http.init(gpa, client_io, .{
         .url = url,
         .token = "secret",
         .idle_timeout = .fromMilliseconds(idle_timeout_ms),
@@ -173,7 +175,7 @@ fn expectWholeOrHttpError(seed: u64, faults: Faults) !bool {
     var recorder: http.Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
-    const result = try streamOver(seed, faults, &recorder, &diagnostics);
+    const result = try streamOver(testing.allocator, seed, faults, &recorder, &diagnostics);
     const text = recorder.text.items;
     try testing.expect(text.len <= events);
     for (text) |c| try testing.expectEqual('a', c);
@@ -218,7 +220,7 @@ test "a partition longer than the idle timeout ends the reply with a retryable H
         defer recorder.deinit();
         var diagnostics: Diagnostics = .{};
         const faults: Faults = .{ .partition = .{ .at_ms = 550, .ms = idle_timeout_ms * 3 } };
-        try testing.expectError(error.Http, try streamOver(seed, faults, &recorder, &diagnostics));
+        try testing.expectError(error.Http, try streamOver(testing.allocator, seed, faults, &recorder, &diagnostics));
         try testing.expect(diagnostics.retryable);
         try testing.expectEqualStrings("the server sent nothing for 2s", diagnostics.message());
     }
@@ -227,6 +229,7 @@ test "a partition longer than the idle timeout ends the reply with a retryable H
 /// Sends `requests` requests in turn with one client to a server that
 /// answers `replies` requests on each connection and then closes it.
 fn requestKept(
+    gpa: std.mem.Allocator,
     seed: u64,
     replies: usize,
     close: Close,
@@ -247,7 +250,7 @@ fn requestKept(
 
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://{f}/chat", .{address});
-    var chat = try http.Http.init(testing.allocator, client_io, .{ .url = url, .token = "secret" });
+    var chat = try http.Http.init(gpa, client_io, .{ .url = url, .token = "secret" });
     defer chat.deinit();
     chat.client.tune_socket = null;
     const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
@@ -270,7 +273,7 @@ fn requestKept(
 
 test "requests in turn share one connection" {
     var counts: Counts = .{};
-    const results = try requestKept(0, 3, .after_reply, 3, &counts);
+    const results = try requestKept(testing.allocator, 0, 3, .after_reply, 3, &counts);
     defer testing.allocator.free(results);
     for (results) |result| try testing.expectEqual(provider.Finish.stop, try result);
     try testing.expectEqual(1, counts.connections);
@@ -279,7 +282,7 @@ test "requests in turn share one connection" {
 
 test "a pooled connection that the server closed is replaced before the next request" {
     var counts: Counts = .{};
-    const results = try requestKept(0, 1, .after_reply, 3, &counts);
+    const results = try requestKept(testing.allocator, 0, 1, .after_reply, 3, &counts);
     defer testing.allocator.free(results);
     for (results) |result| try testing.expectEqual(provider.Finish.stop, try result);
     try testing.expectEqual(3, counts.connections);
@@ -288,11 +291,57 @@ test "a pooled connection that the server closed is replaced before the next req
 
 test "a request that the server read and dropped fails and is not sent again" {
     var counts: Counts = .{};
-    const results = try requestKept(0, 1, .after_request, 3, &counts);
+    const results = try requestKept(testing.allocator, 0, 1, .after_request, 3, &counts);
     defer testing.allocator.free(results);
     try testing.expectEqual(provider.Finish.stop, try results[0]);
     try testing.expectError(error.Http, results[1]);
     try testing.expectEqual(provider.Finish.stop, try results[2]);
     try testing.expectEqual(2, counts.connections);
     try testing.expectEqual(3, counts.requests);
+}
+
+test "a failed allocation while a reply streams ends the reply with an error and leaks nothing" {
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        try testing.expect(index < 10_000);
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = index });
+        var recorder: http.Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var diagnostics: Diagnostics = .{};
+        const result = streamOver(failing.allocator(), 0, .{}, &recorder, &diagnostics) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        const text = recorder.text.items;
+        for (text) |c| try testing.expectEqual('a', c);
+        if (result) |finish| {
+            try testing.expectEqual(provider.Finish.stop, finish);
+            try testing.expectEqual(events, text.len);
+        } else |_| {}
+        if (!failing.has_induced_failure) {
+            try testing.expectEqual(provider.Finish.stop, try result);
+            break;
+        }
+    }
+}
+
+test "a failed allocation while pooled requests run fails only those requests and leaks nothing" {
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        try testing.expect(index < 10_000);
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = index });
+        var counts: Counts = .{};
+        const results = requestKept(failing.allocator(), 0, 1, .after_request, 3, &counts) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer testing.allocator.free(results);
+        for (results) |result| _ = result catch |err| try testing.expect(err == error.OutOfMemory or err == error.Http);
+        if (!failing.has_induced_failure) {
+            try testing.expectEqual(provider.Finish.stop, try results[0]);
+            try testing.expectError(error.Http, results[1]);
+            try testing.expectEqual(provider.Finish.stop, try results[2]);
+            break;
+        }
+    }
 }
