@@ -16349,7 +16349,7 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     );
     try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[11].notice.kind);
     const first = harness.log.events.items[9].tool_result;
-    try testing.expect(!first.is_error);
+    try testing.expect(first.is_error);
     try testing.expectStringStartsWith(first.body[0].bundle.plain().?, "partial\n");
     try testing.expectStringStartsWith(first.summary.text, "aborted after ");
     const second = harness.log.events.items[10].tool_result;

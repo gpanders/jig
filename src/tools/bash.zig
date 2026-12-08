@@ -58,6 +58,7 @@ pub const Details = struct {
 pub const Output = struct {
     /// The text for the model.
     text: []const u8,
+    is_error: bool = false,
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
     /// The job that the call started, read or stopped.
     job: ?JobView = null,
@@ -1092,6 +1093,7 @@ fn runCommand(
 
     return .{
         .text = shaped.text,
+        .is_error = killed != .none,
         .output = shaped.output,
         .omitted = shaped.omitted,
         .denied = lines,
@@ -1150,7 +1152,7 @@ test "stop action kills command process group and reports it in result" {
     const result = bash(&dir, "echo before; sleep 30 & wait", 60);
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
-    try testing.expect(!result.is_error);
+    try testing.expect(result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "before\n"));
     const elapsed = try expectStatus(result.text, "[stopped by user, elapsed ");
     try testing.expectEqualStrings(
@@ -1575,8 +1577,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
 
     for (&runs, 0..) |*run, index| {
         const interrupt = index >= commands.len;
-        if (run.result.is_error) std.debug.print("run {d} failed: {s}\n", .{ index, run.result.text });
-        try testing.expect(!run.result.is_error);
+        try testing.expect(run.result.is_error);
         const elapsed = try expectStatus(
             run.result.text,
             if (interrupt) "[aborted by user, elapsed " else "[timed out after 1s, killed, elapsed ",

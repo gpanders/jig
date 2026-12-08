@@ -702,7 +702,7 @@ fn executeTool(
 
     const is_error = if (@hasField(@TypeOf(output), "is_error")) output.is_error else false;
     const nested = if (@hasField(@TypeOf(output), "nested")) output.nested else &.{};
-    if (is_error) {
+    if (is_error and !@hasField(@TypeOf(output), "details")) {
         return .{
             .text = output.text,
             .is_error = true,
@@ -725,6 +725,7 @@ fn executeTool(
     const body = withImages(arena, shown.body, images, output.text) catch shown.body;
     return .{
         .text = output.text,
+        .is_error = is_error,
         .images = images,
         .details_json = details_json,
         .summary = shown.summary,
