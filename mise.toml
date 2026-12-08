@@ -51,9 +51,6 @@ run = "zig fmt --check build.zig bench.zig src bench lint test"
 [tasks.check]
 depends = ["test", "lint", "fmt-check"]
 
-[tasks.check-linux]
-run = "scripts/check-linux.sh"
-
 [tasks.web]
 run = "bs build run -- web"
 
