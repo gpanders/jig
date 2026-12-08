@@ -4223,7 +4223,8 @@ pub const Tui = struct {
         };
     }
 
-    /// Opens the command palette listing user-facing TUI, core, tool and extension actions.
+    /// Opens the command palette listing user-facing TUI, core, tool and extension actions,
+    /// sorted alphabetically by label.
     fn openCommandPalette(self: *Tui) !void {
         self.clearPaletteEntries();
         errdefer self.clearPaletteEntries();
@@ -4231,7 +4232,21 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        var items: std.ArrayList(dialogs_ui.Option) = .empty;
+        const Row = struct {
+            option: dialogs_ui.Option,
+            entry: PaletteEntry,
+        };
+        const lessThan = struct {
+            fn call(_: void, a: Row, b: Row) bool {
+                return switch (std.ascii.orderIgnoreCase(a.option.label, b.option.label)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => std.mem.order(u8, a.option.label, b.option.label) == .lt,
+                };
+            }
+        }.call;
+        var rows: std.ArrayList(Row) = .empty;
+        errdefer for (rows.items) |row| row.entry.deinit(self.gpa);
         const ctx = self.hintContext();
 
         for (tui_actions) |spec| {
@@ -4243,35 +4258,49 @@ pub const Tui = struct {
                 "{s}.{s}",
                 .{ tui_options.name, spec.name() },
             ) catch spec.name();
-            try items.append(arena, .{
-                .label = spec.label,
-                .detail = spec.description,
-                .hint = self.keyForAction(full_name) orelse "",
+            try rows.append(arena, .{
+                .option = .{
+                    .label = spec.label,
+                    .detail = spec.description,
+                    .hint = self.keyForAction(full_name) orelse "",
+                },
+                .entry = .{ .tui = spec.name() },
             });
-            try self.palette_entries.append(self.gpa, .{ .tui = spec.name() });
         }
 
         if (self.pane.feed.available) |message| {
             for (message.actions) |action| {
                 const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
-                try items.append(arena, .{
-                    .label = action.label,
-                    .detail = action.description,
-                    .hint = self.keyForAction(action.name) orelse "",
-                });
                 const entry: PaletteEntry = if (is_compact)
                     .compact
                 else
                     .{ .core = try self.gpa.dupe(u8, action.name) };
-                self.palette_entries.append(self.gpa, entry) catch |err| {
+                rows.append(arena, .{
+                    .option = .{
+                        .label = action.label,
+                        .detail = action.description,
+                        .hint = self.keyForAction(action.name) orelse "",
+                    },
+                    .entry = entry,
+                }) catch |err| {
                     entry.deinit(self.gpa);
                     return err;
                 };
             }
         }
 
+        std.mem.sort(Row, rows.items, {}, lessThan);
+
+        const items = try arena.alloc(dialogs_ui.Option, rows.items.len);
+        try self.palette_entries.ensureTotalCapacityPrecise(self.gpa, rows.items.len);
+        for (rows.items, items) |row, *dst| {
+            dst.* = row.option;
+            self.palette_entries.appendAssumeCapacity(row.entry);
+        }
+        rows.clearRetainingCapacity();
+
         try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Commands", .options = items.items }} },
+            .{ .id = 0, .questions = &.{.{ .header = "Commands", .options = items }} },
             .command_palette,
         );
     }
@@ -4441,7 +4470,18 @@ pub const Tui = struct {
                 entry.preview
             else
                 entry.id;
-            item.* = .{ .label = text, .detail = try formatSessionDetail(arena, entry, now_ms, all, current_id) };
+            const is_current = entry.id.len > 0 and std.mem.eql(u8, entry.id, current_id);
+            const hint = if (is_current)
+                "current"
+            else if (entry.live) |state|
+                state.label()
+            else
+                "";
+            item.* = .{
+                .label = text,
+                .detail = try formatSessionDetail(arena, entry, now_ms, all, current_id),
+                .hint = hint,
+            };
         }
         self.sessions_all = all;
         self.dialogs.close(.session_picker, 0);
@@ -6821,12 +6861,16 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
         .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
     }) });
 
-    // Open palette: built-in and extension actions display their own labels directly.
+    // Open palette: built-in and extension actions display alphabetically by label.
     try testing.expect(try tui.handle(palette_key));
     try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
+    const palette_opts = tui.dialogs.top().?.dialog.questions[0].options;
     var saw_compact = false;
     var saw_bg = false;
-    for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
+    for (palette_opts, 0..) |item, i| {
+        if (i > 0) {
+            try testing.expect(std.ascii.orderIgnoreCase(palette_opts[i - 1].label, item.label) != .gt);
+        }
         if (std.mem.eql(u8, item.label, "Compact")) saw_compact = true;
         if (std.mem.eql(u8, item.label, "Run in background")) saw_bg = true;
     }

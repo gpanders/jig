@@ -19,10 +19,12 @@ const Dialog = dialogs.Dialog;
 const Option = dialogs.Option;
 const Question = dialogs.Question;
 
-/// The most options that a modal list shows at once.
+/// The most options that a single-row modal list shows at once.
 const list_rows = 12;
+/// The most options that a two-row modal list shows at once.
+const card_rows = 8;
 /// The widest that a modal dialog draws.
-const max_width = 116;
+const max_width = 96;
 /// The widest that a bottom-docked core dialog draws.
 const max_dock_width = 120;
 
@@ -757,24 +759,26 @@ const Drawer = struct {
         }
 
         const search_surface = try self.modalSearchRow(&state.filter, shown.items.len, options.len, inner);
+        const two_row = hasDetails(options);
+        const item_h: u16 = if (two_row) 2 else 1;
         const show_footer = room >= 6;
         const overhead: u16 = 1 + 1 + if (show_footer) @as(u16, 2) else 0;
-        const max_rows: usize = @max(@min(@as(usize, list_rows), @as(usize, room -| overhead)), 1);
-        const stable_rows: usize = @min(options.len, max_rows);
+        const cap: usize = if (two_row) card_rows else list_rows;
+        const max_items: usize = @max(@min(cap, @as(usize, (room -| overhead) / item_h)), 1);
+        const stable_items: usize = @min(options.len, max_items);
 
         const at = std.mem.findScalar(u32, shown.items, state.selected) orelse 0;
         var first: usize = @min(state.top, shown.items.len);
         if (at < first) first = at;
-        if (at >= first + max_rows) first = at + 1 - max_rows;
-        if (shown.items.len > max_rows and first + max_rows > shown.items.len) {
-            first = shown.items.len - max_rows;
+        if (at >= first + max_items) first = at + 1 - max_items;
+        if (shown.items.len > max_items and first + max_items > shown.items.len) {
+            first = shown.items.len - max_items;
         }
         state.top = @intCast(first);
 
-        const has_scrollbar = shown.items.len > max_rows and inner > 12;
+        const has_scrollbar = shown.items.len > max_items and inner > 12;
         const content_w: u16 = if (has_scrollbar) inner - 2 else inner;
         const hint_col_w = self.modalHintWidth(options, content_w);
-        const label_col = self.modalLabelCol(options, if (hint_col_w > 0) content_w - hint_col_w - 2 else content_w);
 
         var rows: std.ArrayList(vxfw.SubSurface) = .empty;
         const list_top_in_box: u16 = 3;
@@ -788,13 +792,13 @@ const Drawer = struct {
                 .surface = try self.line(none, content_w),
             });
         } else {
-            const end = @min(shown.items.len, first + max_rows);
-            for (shown.items[first..end], 0..) |index, row_idx| {
-                const row_u16: u16 = @intCast(row_idx);
+            const end = @min(shown.items.len, first + max_items);
+            for (shown.items[first..end], 0..) |index, item_idx| {
+                const row_u16: u16 = @intCast(item_idx * item_h);
                 if (self.record_modal) if (self.dialogs) |d| {
                     try d.modal_option_hits.append(d.gpa, .{
                         .row_start = list_top_in_box + row_u16,
-                        .row_end = list_top_in_box + row_u16 + 1,
+                        .row_end = list_top_in_box + row_u16 + item_h,
                         .col_start = 2,
                         .col_end = 2 + content_w,
                         .index = index,
@@ -802,15 +806,15 @@ const Drawer = struct {
                 };
                 try rows.append(arena, .{
                     .origin = .{ .row = row_u16, .col = 0 },
-                    .surface = try self.modalOptionRow(index, filter, content_w, label_col, hint_col_w),
+                    .surface = try self.modalOptionRow(index, filter, content_w, hint_col_w, two_row),
                 });
             }
         }
-        const list_h: u16 = @intCast(@max(stable_rows, 1));
+        const list_h: u16 = @intCast(@max(stable_items, 1) * item_h);
         var list_surface = try self.blank(inner, list_h);
         if (has_scrollbar) {
-            const thumb_h: usize = @max(1, (list_h * list_h) / shown.items.len);
-            const max_scroll = shown.items.len - list_h;
+            const thumb_h: usize = @max(1, (@as(usize, list_h) * max_items) / shown.items.len);
+            const max_scroll = shown.items.len - max_items;
             const thumb_top: usize = if (max_scroll == 0)
                 0
             else
@@ -885,16 +889,11 @@ const Drawer = struct {
         return surface;
     }
 
-    fn modalLabelCol(self: *Drawer, options: []const Option, content_w: u16) u16 {
-        var has_detail = false;
-        var max_label: usize = 0;
+    fn hasDetails(options: []const Option) bool {
         for (options) |opt| {
-            if (opt.detail.len > 0) has_detail = true;
-            max_label = @max(max_label, self.ctx.stringWidth(opt.label));
+            if (opt.detail.len > 0) return true;
         }
-        if (!has_detail) return 0;
-        const cap: usize = @max(content_w / 3, 14);
-        return @intCast(@min(max_label + 2, @min(cap, content_w -| 8)));
+        return false;
     }
 
     fn modalHintWidth(self: *Drawer, options: []const Option, content_w: u16) u16 {
@@ -911,14 +910,15 @@ const Drawer = struct {
         index: u32,
         filter: []const u8,
         width: u16,
-        label_col: u16,
         hint_col_w: u16,
+        two_row: bool,
     ) Allocator.Error!vxfw.Surface {
         const arena = self.ctx.arena;
         const question = self.open.question();
         const state = self.open.state();
         const option = question.options[index];
         const selected = index == state.selected;
+        const item_h: u16 = if (two_row) 2 else 1;
 
         const has_bg = self.theme.selected.bg != .default;
         const row_fill: vaxis.Style = if (!selected)
@@ -963,21 +963,13 @@ const Drawer = struct {
             });
         }
         try appendHighlighted(arena, &left_segs, option.label, filter, label_base, label_match);
-        if (option.detail.len > 0) {
-            const label_w: u16 = @intCast(self.ctx.stringWidth(option.label));
-            const pad_count: usize = if (label_col > label_w) label_col - label_w else 2;
-            const pad_buf = try arena.alloc(u8, pad_count);
-            @memset(pad_buf, ' ');
-            try left_segs.append(arena, .{ .text = pad_buf, .style = row_fill });
-            try appendHighlighted(arena, &left_segs, option.detail, filter, detail_base, detail_match);
-        }
 
-        var surface = try vxfw.Surface.init(arena, self.owner, .{ .width = width, .height = 1 });
+        var surface = try vxfw.Surface.init(arena, self.owner, .{ .width = width, .height = item_h });
         @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_fill });
 
         const left_rich = try arena.create(vxfw.RichText);
         left_rich.* = .{
-            .text = try self.clipEllipsis(left_segs.items, left_w, detail_base),
+            .text = try self.clipEllipsis(left_segs.items, left_w, label_base),
             .softwrap = false,
             .overflow = .clip,
             .width_basis = .parent,
@@ -1018,6 +1010,33 @@ const Drawer = struct {
                 .surface = right_drawn,
             });
         }
+
+        if (two_row and option.detail.len > 0) {
+            var detail_segs: std.ArrayList(vaxis.Segment) = .empty;
+            try detail_segs.append(arena, .{
+                .text = if (question.multiple) "      " else "  ",
+                .style = row_fill,
+            });
+            try appendHighlighted(arena, &detail_segs, option.detail, filter, detail_base, detail_match);
+            const detail_rich = try arena.create(vxfw.RichText);
+            detail_rich.* = .{
+                .text = try self.clipEllipsis(detail_segs.items, width, detail_base),
+                .softwrap = false,
+                .overflow = .clip,
+                .width_basis = .parent,
+            };
+            const detail_drawn = try detail_rich.widget().draw(self.ctx.withConstraints(
+                .{ .width = width, .height = 1 },
+                .{ .width = width, .height = 1 },
+            ));
+            if (selected) {
+                for (detail_drawn.buffer) |*cell| {
+                    if (has_bg) cell.style.bg = self.theme.selected.bg else cell.style.reverse = true;
+                }
+            }
+            try children.append(arena, .{ .origin = .{ .row = 1, .col = 0 }, .surface = detail_drawn });
+        }
+
         surface.children = children.items;
         return surface;
     }
@@ -2326,7 +2345,7 @@ test "select filter supports readline editing, cursor placement, padding and bol
 
     var found_bold_e = false;
     for (0..flat.size.width) |col| {
-        const cell = flat.readCell(@intCast(col), 3);
+        const cell = flat.readCell(@intCast(col), 4);
         if (std.mem.eql(u8, cell.char.grapheme, "e") and cell.style.bold) found_bold_e = true;
     }
     try testing.expect(found_bold_e);
@@ -2397,11 +2416,13 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
 
     const opt_row = try surfaceRowText(ctx.arena, flat, 3);
     try testing.expect(std.mem.find(u8, opt_row, "Switch model") != null);
-    try testing.expect(std.mem.find(u8, opt_row, "Choose the active model") != null);
     try testing.expect(std.mem.find(u8, opt_row, "ctrl+m") != null);
+    const detail_row = try surfaceRowText(ctx.arena, flat, 4);
+    try testing.expect(std.mem.find(u8, detail_row, "Choose the active model") != null);
 
     for (2..flat.size.width - 2) |col| {
         try testing.expectEqual(nord.selected.bg, flat.readCell(@intCast(col), 3).style.bg);
+        try testing.expectEqual(nord.selected.bg, flat.readCell(@intCast(col), 4).style.bg);
     }
 
     const footer_row = try surfaceRowText(ctx.arena, flat, flat.size.height - 2);
@@ -2413,6 +2434,7 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     const box_top: u16 = @intCast(reset[0].origin.row);
     const box_left: u16 = @intCast(reset[0].origin.col);
     try testing.expect(set.hoverModal(box_top + 4, box_left + 4));
+    try testing.expect(set.hoverModal(box_top + 5, box_left + 4));
     try testing.expect(!set.hoverModal(0, 0));
 
     try testing.expect(set.handleModalWheel(false));
@@ -2420,8 +2442,8 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     try testing.expect(set.handleModalWheel(true));
     try testing.expectEqual(@as(u32, 0), set.open.items[0].asked[0].selected);
 
-    const clicked = try set.handleModalClick(box_top + 4, box_left + 4);
-    try testing.expectEqual(@as(u32, 1), picked(clicked));
+    const clicked_detail = try set.handleModalClick(box_top + 6, box_left + 4);
+    try testing.expectEqual(@as(u32, 1), picked(clicked_detail));
 
     try set.show(try owned(fruit), .model_picker);
     _ = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
