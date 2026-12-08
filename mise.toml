@@ -80,6 +80,11 @@ run = "node protocol/record.ts"
 depends = ["site-deps", "review-facts", "wasm"]
 run = "pnpm --dir site run test"
 
+# Runs each benchmark under Cachegrind and writes the counts for JIG_COMMIT to zig-out/bench.json.
+[tasks.bench-record]
+depends = ["web-deps"]
+run = ["zig build install-bench -Dcpu=baseline", "zig-out/bin/bench --record ${JIG_COMMIT:-HEAD} > zig-out/bench.json"]
+
 [tasks.site-deploy]
 depends = ["site-deps", "review-facts", "wasm"]
 dir = "site"

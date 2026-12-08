@@ -1,0 +1,38 @@
+engine: cloudflare
+when:
+  - event: push
+    branch: master
+  - event: manual
+dependencies:
+  - extrepo
+  - ca-certificates
+  - git
+  - libatomic1
+  - python3-minimal
+  - valgrind
+secrets:
+  - CLOUDFLARE_ACCOUNT_ID
+  - name: CLOUDFLARE_API_TOKEN
+    hosts: [api.cloudflare.com]
+cache: true
+steps:
+  - name: Install
+    command: |
+      extrepo enable mise
+      apt update
+      apt install -y mise
+      mise install
+  - name: Record
+    command: |
+      git clone --quiet --bare --filter=tree:0 --single-branch --branch master https://tangled.org/gpanders.com/jig /tmp/jig.git
+      GIT_DIR=/tmp/jig.git JIG_COMMIT="$TREADLE_COMMIT" mise run bench-record
+  - name: Store
+    command: |
+      mise run site-deps
+      cd site
+      mise exec -- pnpm exec wrangler kv key put --binding DIGESTS --remote "bench:$TREADLE_COMMIT" --path ../zig-out/bench.json
+runs_on: standard-3
+treadle:
+  after: [check]
+  cloudflare:
+    timeout: 30m

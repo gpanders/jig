@@ -65,6 +65,7 @@ Run `mise run lint` before you commit. It runs ziglint, the checks in `lint/` an
 
 - `mise run bench` runs every benchmark in `bench/`. Run some of them with `-Dfilter="<text>"`.
 - A benchmark is a release build unless you pass `-Doptimize` or `--release`. It prints the CPU time of one iteration and what one iteration allocated. The task uses `zig build` because `bs` builds a debug-mode binary.
+- `zig build bench -- --json` prints each result as a line of JSON. `--once` runs each benchmark once without timing, for Cachegrind. On Linux, `mise run bench-record` runs each benchmark under Cachegrind and writes the counts as a JSON record to `zig-out/bench.json`. The site's benchmarks page plots these records. CI stores a record for each commit on master.
 - `zig build bench -- --write-session STATE CWD MB` writes a synthetic session of about MB megabytes for the project in CWD. Run jig on it with `XDG_STATE_HOME=STATE`.
 - `node bench/web.mjs JIG STATE CWD SESSION` times the web UI's replay of a session in headless Chromium.
 - Tests that bound memory use `CountingAllocator` (`src/base/CountingAllocator.zig`), as the tests named "holds at most" do.

@@ -6,7 +6,8 @@
 //!
 //! `--json` prints each row as one line of JSON. `--once` runs each benchmark
 //! once, without timing, so that Cachegrind can count its instructions (see
-//! `bench/harness.zig`).
+//! `bench/harness.zig`). `--record REV` runs each benchmark under Cachegrind
+//! and prints the counts for commit REV (see `bench/record.zig`).
 //!
 //! `--write-session STATE CWD MB` runs no benchmark. It writes a synthetic
 //! session of about MB megabytes for the project in CWD, under the state
@@ -17,6 +18,7 @@ const std = @import("std");
 const bench_harness = @import("bench/harness.zig");
 const workloads = @import("bench/workloads.zig");
 const replay = @import("bench/replay.zig");
+const record = @import("bench/record.zig");
 const session = @import("bench/session.zig");
 const session_dirs = @import("src/session/dirs.zig");
 
@@ -71,6 +73,13 @@ pub fn main(init: std.process.Init) !void {
             json = true;
         } else if (std.mem.eql(u8, arg, "--once")) {
             mode = .once;
+        } else if (std.mem.eql(u8, arg, "--record")) {
+            index += 1;
+            if (index == argv.len) return error.MissingRevision;
+            var names: [entries.len][]const u8 = undefined;
+            for (entries, &names) |entry, *name_slot| name_slot.* = entry.name;
+            try record.record(arena, init.io, out, &names, argv[index]);
+            return out.flush();
         } else if (std.mem.eql(u8, arg, "--write-session")) {
             if (index + 3 >= argv.len) return error.MissingArgument;
             const megabytes = try std.fmt.parseInt(usize, argv[index + 3], 10);
