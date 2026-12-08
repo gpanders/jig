@@ -3856,7 +3856,6 @@ const Harness = struct {
         self.script.released.reset();
     }
 
-    /// Submits a prompt and waits until the core answers.
     /// The run state of the agent `id`, as the loop holds it now.
     fn inspect(self: *Harness, id: []const u8) Loop.Inspect {
         var seen: Loop.Inspect = .{ .agent = id };
@@ -3865,7 +3864,6 @@ const Harness = struct {
         return seen;
     }
 
-    /// Waits until the root agent has no run.
     /// Waits until the core unloaded the agent `id`, when `wanted` holds.
     /// Returns whether it is unloaded.
     fn waitUnloaded(self: *Harness, id: []const u8, wanted: bool) !bool {
@@ -3882,9 +3880,10 @@ const Harness = struct {
         }
     }
 
-    fn waitIdle(self: *Harness) !void {
+    /// Waits until the agent `id` has no run.
+    fn waitIdle(self: *Harness, id: []const u8) !void {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(10));
-        while (self.inspect(self.core.id).running) {
+        while (self.inspect(id).running) {
             if (!std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) return error.Timeout;
             try self.io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -5385,7 +5384,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.sendFrom(second.deliveries(), try harness.rootPrompt("first"));
     try second.waitFor(.response, 2);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try testing.expectEqual(0, second.count(.text_delta));
     try testing.expectEqual(0, second.count(.prompt_start));
 
@@ -10529,7 +10528,7 @@ fn promptQuiescentChild(unload: Core.Unload) !PromptedChild {
     try testing.expectEqual(.ok, try harness.roundTrip(prompt));
     try harness.script.waitForCount(5);
     try harness.waitQuiescent(id);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try sub.waitFor(.run_end, 2);
     try late.waitFor(.run_end, 1);
     result.subscriber_replays = sub.count(.replay_start) + late.count(.replay_start);
@@ -10593,7 +10592,7 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
             .prompt = "parent",
         },
         .{ .text = &.{"parent waiting"}, .prompt = "parent" },
-        .{ .text = &.{"grand first"}, .prompt = "grand" },
+        .{ .text = &.{"grand first"}, .hold = true, .prompt = "grand" },
         .{ .gate = &parent_finish, .text = &.{"parent finishing"}, .prompt = "parent" },
         .{ .text = &.{"grand second"}, .prompt = "grand" },
         .{ .text = &.{"root done"}, .prompt = "go" },
@@ -10606,6 +10605,9 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
+    try harness.script.waitForCount(5);
+    try harness.waitIdle(try arena.print("{s}/1", .{harness.core.id}));
+    harness.script.release();
     const grandchild_id = try arena.print("{s}/2", .{harness.core.id});
     try harness.waitQuiescent(grandchild_id);
     try harness.script.waitForCount(6);
@@ -11266,7 +11268,7 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
     root_ended.set(testing.io);
     try harness.script.waitForCount(5);
     try harness.waitQuiescent("20260102T030405-0123abcd/1");
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const again = harness.script.answered(2).?.messages;
     const sent: provider.Prompt = .{ .text = "second", .from = harness.core.id };
@@ -12175,7 +12177,7 @@ fn messageQuiescentChild(unload: Core.Unload) !void {
 
     try harness.submit("start");
     try harness.script.waitForCount(8);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     var saw_prior_reply = false;
     for (harness.script.answered(6).?.messages) |msg| {
@@ -12269,7 +12271,7 @@ fn messageLines(unload: Core.Unload) !void {
         gate.set(testing.io);
     }
     try harness.script.waitForCount(7);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const woken = harness.script.answered(3).?.messages;
     try testing.expectEqualDeep(
@@ -12361,7 +12363,7 @@ fn messagesJoin(unload: Core.Unload) !void {
     try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.script.waitForCount(6);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const results = harness.script.answered(3).?.messages;
     try testing.expectEqualStrings("job 1 tracks agent 1", results[results.len - 2].tool_result.text);
@@ -12458,7 +12460,7 @@ fn messageOwnership(unload: Core.Unload) !void {
         gate.set(testing.io);
     }
     try harness.script.waitForCount(14);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const sent = harness.script.answered(8).?.messages;
     try testing.expectEqualStrings("job 4 tracks agent 3\nsent to agent 2", sent[sent.len - 1].tool_result.text);
@@ -12545,11 +12547,11 @@ fn operationPermissions(unload: Core.Unload) !void {
         gate.set(testing.io);
     }
     try harness.script.waitForCount(10);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     const sent = harness.core.sendFrom(arena, harness.core.id, &.{3}, "again", false);
     try testing.expectEqualStrings("job 4 tracks agent 3", sent.text);
     try harness.script.waitForCount(12);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const s0 = UnloadDir.sid;
     const s1 = UnloadDir.sid ++ "/1";
@@ -12677,7 +12679,7 @@ test "agent__message with interrupt steers a running child agent" {
     try harness.script.waitForStep(2);
     child_asked.set(testing.io);
     try harness.script.waitForCount(6);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     try testing.expect(!try failedCall(&harness.log, "m"));
     const steered = harness.script.answered(3).?.messages;
@@ -13093,7 +13095,7 @@ fn interruptReturns(unload: Core.Unload) !void {
     const waited = waiting.await(testing.io);
     try testing.expectStringStartsWith(waited.text, "agent 1 finished\n\nworking");
     try harness.script.waitForCount(4);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try testing.expectEqual(4, harness.script.count());
 }
 
@@ -13242,7 +13244,7 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
     try harness.script.waitForStep(1);
     gate.set(testing.io);
     try harness.script.waitForCount(4);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try testing.expect(try harness.waitUnloaded(child_id, true));
 
     const entries = (try harness.core.readHistory(arena, child_id, null, false)).?;
@@ -13254,7 +13256,7 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
     const sent = harness.core.sendFrom(arena, UnloadDir.sid, &.{1}, "again", false);
     try testing.expect(!sent.is_error);
     try harness.script.waitForCount(6);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try testing.expect(try harness.waitUnloaded(child_id, true));
     try testing.expect(!harness.core.sessionWith(child_id).?.unrecorded.load(.acquire));
 }
@@ -13280,7 +13282,7 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .prompt = "go" },
-        .{ .fail = error.Provider, .detail = "boom", .prompt = "first" },
+        .{ .fail = error.Provider, .detail = "boom", .hold = true, .prompt = "first" },
         .{ .text = &.{"saw fail"}, .prompt = "go" },
         .{ .text = &.{"recovered"}, .prompt = "first" },
         .{ .text = &.{"saw ok"}, .prompt = "go" },
@@ -13289,9 +13291,9 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
     harness.log.skip = helpers.isActionState;
     kinds.spawner = harness.core.spawner();
 
-    try harness.submit("go");
+    try harness.runAndWake("go");
     try harness.script.waitForCount(4);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     var abort: Latch = .{};
     const first_wait = harness.core.waitFrom(arena, null, 1, &abort);
@@ -13305,7 +13307,7 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
         sent.details_json,
     );
     try harness.script.waitForCount(6);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const second_wait = harness.core.waitFrom(arena, null, 1, &abort);
     try testing.expect(!second_wait.is_error);
@@ -13366,7 +13368,7 @@ test "an interrupted agent becomes quiescent after its remaining background job 
     try harness.script.waitForStep(0);
     _ = harness.core.interruptFrom(arena, null, 0, null);
     turn_gate.set(testing.io);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     // Background job is still running, so agent is idle (not quiescent).
     try testing.expect(!harness.inspect(harness.core.id).quiescent);
 
@@ -13434,7 +13436,7 @@ test "a message reaches a running child agent, a message to an unknown number fa
     try harness.script.waitForCount(5);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const step3 = harness.script.answered(3).?.messages;
     var sent: ?provider.ToolResult = null;
@@ -13506,7 +13508,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
     } }));
     harness.script.release();
     try harness.script.waitForCount(6);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     for (harness.script.answered(1).?.messages[1..]) |msg| try testing.expect(msg != .user);
     const second = harness.script.answered(4).?.messages;
@@ -13564,7 +13566,7 @@ test "a child agent's message to its parent runs the parent with the prompt and 
     try harness.script.waitForStep(4);
     root_prompted.set(testing.io);
     try harness.script.waitForCount(6);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     const asked = harness.script.answered(3).?.messages;
     try testing.expectEqualStrings("sent to agent 0", asked[asked.len - 1].tool_result.text);
@@ -13901,7 +13903,7 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
 
     try harness.submit("go");
     try harness.script.waitForCount(2);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try harness.log.waitForState("s", .idle);
     try testing.expectEqual(
         Answered.ok,
@@ -14066,7 +14068,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     try harness.submit("go");
     try second.waitFor(.job_end, 3);
     try second.waitFor(.event, 3);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try harness.sendFrom(second.deliveries(), .detach);
     try second.waitFor(.response, 3);
 
@@ -14534,7 +14536,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
         try harness.script.waitForStep(1);
         gates[1].set(testing.io);
         try harness.script.waitForCount(7);
-        try harness.waitIdle();
+        try harness.waitIdle(harness.core.id);
     }
 
     var listing: EventLog = .{ .io = testing.io };
@@ -14588,7 +14590,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
     } };
     try testing.expectEqual(.ok, try harness.roundTrip(prompt));
     try harness.script.waitForCount(1);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     const messages = harness.script.answered(0).?.messages;
     try testing.expectEqualStrings("deep", messages[messages.len - 2].assistant.text);
     try testing.expectEqualStrings("more", messages[messages.len - 1].user.text);
@@ -14628,7 +14630,7 @@ fn messageFromSender(unload: Core.Unload) !void {
                 .prompt = "go",
             },
             .{ .text = &.{"waiting"}, .prompt = "go" },
-            .{ .text = &.{"looked"}, .prompt = "look" },
+            .{ .text = &.{"looked"}, .hold = true, .prompt = "look" },
             .{
                 .calls = &.{toolCall("m", "agent__message", "{\"to\":1,\"text\":\"again\"}")},
                 .finish = .tool_calls,
@@ -14639,9 +14641,9 @@ fn messageFromSender(unload: Core.Unload) !void {
         }, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        try harness.submit("go");
+        try harness.runAndWake("go");
         try harness.script.waitForCount(6);
-        try harness.waitIdle();
+        try harness.waitIdle(harness.core.id);
 
         const messages = harness.script.answered(5).?.messages;
         try testing.expectEqualDeep(provider.Prompt{ .text = "again", .from = sid }, messages[messages.len - 1].user);
@@ -15792,7 +15794,7 @@ test "subscribing after a detached interrupt delivers the notice once and return
     try harness.send(.detach);
     try harness.log.waitFor(.response, 3);
     try harness.interrupt();
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
 
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.subscribeFrom(second.deliveries());
@@ -15938,7 +15940,7 @@ test "stop cancels open dialogs and waits for the functions of actions" {
     stopping.await(testing.io);
     stopped = true;
 
-    harness.log.collect();
+    try harness.log.waitFor(.event, 1);
     try testing.expectEqual(1, harness.log.count(.event));
     try testing.expectEqual(1, received.replies.items.len);
     try testing.expectEqual(open, received.replies.items[0].id);
@@ -18667,7 +18669,7 @@ test "unsubscribe with the /0 root form stops root events" {
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .unsubscribe = root_zero }));
     try harness.submit("two");
     try harness.script.waitForCount(2);
-    try harness.waitIdle();
+    try harness.waitIdle(harness.core.id);
     try testing.expectEqual(1, harness.log.runEnds());
 }
 
