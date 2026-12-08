@@ -12,8 +12,20 @@ test("an agent's status gives its sidebar state and activity", () => {
   });
   assert.deepEqual(liveOf({ ...idle, run: { started_ms: 1 }, blocked: "permission" }), {
     state: "blocked",
-    activity: null,
+    activity: "Waiting for permission",
   });
+  assert.deepEqual(
+    liveOf({
+      ...idle,
+      run: { started_ms: 1 },
+      activity: { text: "Reading", progress: null },
+      blocked: "question",
+    }),
+    {
+      state: "blocked",
+      activity: "Waiting for answer",
+    },
+  );
   assert.deepEqual(liveOf({ ...idle, failure: "overloaded" }), { state: "error", activity: "overloaded" });
 });
 

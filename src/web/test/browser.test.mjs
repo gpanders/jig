@@ -3,7 +3,7 @@
 // browser auto-detection.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
@@ -163,6 +163,27 @@ before(async () => {
   if (skip) return;
   // macOS limits a socket's path to 104 bytes, which its temporary directory nearly fills.
   root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "jw-"));
+  const configDir = join(root, "config", "jig");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(
+    join(configDir, "init.lua"),
+    [
+      "jig.tool {",
+      '  name = "question",',
+      '  description = "Ask a test question",',
+      '  parameters = { type = "object", properties = {} },',
+      "  execute = function()",
+      "    local answer = jig.ui.dialog({",
+      '      header = "Choice",',
+      '      text = "Pick a side?",',
+      '      options = { { label = "Left" }, { label = "Right" } },',
+      "    }):wait()",
+      '    return answer or "cancelled"',
+      "  end,",
+      "}",
+      "",
+    ].join("\n"),
+  );
   const env = {
     ...process.env,
     HOME: root,
@@ -171,7 +192,7 @@ before(async () => {
     XDG_STATE_HOME: join(root, "state"),
     XDG_CONFIG_HOME: join(root, "config"),
   };
-  web = spawn(jig, ["web", "--port", "0", "--token-file", join(root, "token"), "--", "--no-init", "--model", "fake"], {
+  web = spawn(jig, ["web", "--port", "0", "--token-file", join(root, "token"), "--", "--model", "fake"], {
     cwd: root,
     env,
     detached: true,
@@ -451,4 +472,57 @@ test("display tool renders an isolated sandboxed iframe with synced theme vars a
   assert.ok(info.height >= 280);
   assert.equal(info.hasBgVar, true);
   assert.equal(info.sameOriginBlocked, true);
+});
+
+test("blocked session dialog stays on its own tab while highlighting tab bar and sidebar", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "ping")`);
+  await until(`paneText(0).includes("pong")`);
+  const firstSession = await evaluate(`location.hash.slice(1)`);
+
+  // Open a second tab with a new session.
+  await evaluate(`document.querySelector('header button[aria-label="New tab"]').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
+  await evaluate(`document.querySelector('aside button[aria-label="New session"]').click()`);
+  await until(`location.hash.slice(1) && location.hash.slice(1) !== ${JSON.stringify(firstSession)} && document.body.innerText.includes("Ready")`);
+  const blockedSession = await evaluate(`location.hash.slice(1)`);
+
+  // Trigger a question dialog on Tab 2.
+  await evaluate(`send(1, "question")`);
+  await until(`paneAt(1)?.querySelector(".dialog")`);
+
+  // Switch back to Tab 1 and verify Tab 1 has no dialog while Tab 2 and the sidebar highlight blocked state.
+  await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].getAttribute("aria-selected") === "true"`);
+  await until(`document.querySelector('.session-row.blocked button[data-session=${JSON.stringify(blockedSession)}]')`);
+
+  const state = await evaluate(`(() => {
+    const tabItems = [...document.querySelectorAll('[role="tablist"] .tab')];
+    const row = document.querySelector('.session-row.blocked button[data-session=${JSON.stringify(blockedSession)}]')?.closest(".session-row");
+    return {
+      tab1Dialogs: paneAt(0)?.querySelectorAll(".dialog").length ?? -1,
+      tab2Dialogs: paneAt(1)?.querySelectorAll(".dialog").length ?? -1,
+      tab1Blocked: tabItems[0]?.classList.contains("blocked") ?? false,
+      tab2Blocked: tabItems[1]?.classList.contains("blocked") ?? false,
+      tab2HasBlockedDot: Boolean(tabItems[1]?.querySelector(".blocked-dot")),
+      tab2HasRunningDot: Boolean(tabItems[1]?.querySelector(".running")),
+      sidebarHasBlockedDot: Boolean(row?.querySelector(".live.blocked")),
+      sidebarActivity: row?.querySelector(".activity.blocked")?.textContent?.trim() ?? "",
+    };
+  })()`);
+  assert.equal(state.tab1Dialogs, 0);
+  assert.equal(state.tab2Dialogs, 1);
+  assert.equal(state.tab1Blocked, false);
+  assert.equal(state.tab2Blocked, true);
+  assert.equal(state.tab2HasBlockedDot, true);
+  assert.equal(state.tab2HasRunningDot, false);
+  assert.equal(state.sidebarHasBlockedDot, true);
+  assert.equal(state.sidebarActivity, "Waiting for answer");
+
+  // Switch to Tab 2, answer the dialog, and verify the blocked indicators clear.
+  await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+  await evaluate(`[...paneAt(1).querySelectorAll(".dialog button")].find((b) => b.textContent.trim() === "Left").click()`);
+  await until(`!paneAt(1)?.querySelector(".dialog")`);
+  await until(`!document.querySelectorAll('[role="tablist"] .tab')[1]?.classList.contains("blocked")`);
 });

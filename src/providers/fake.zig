@@ -51,6 +51,9 @@ pub const Fake = struct {
         if (std.mem.eql(u8, prompt, "display")) {
             return displayCall(out);
         }
+        if (std.mem.eql(u8, prompt, "question")) {
+            return questionCall(out);
+        }
         if (std.mem.eql(u8, prompt, "agent")) {
             return startAgent(out);
         }
@@ -185,6 +188,15 @@ pub const Fake = struct {
             .name = "display",
             .args_json = "{\"title\":\"Demo Card\",\"mime\":\"text/html\"," ++
                 "\"content\":\"<div style='height:280px'>Hello artifact</div>\",\"caption\":\"Demo\"}",
+        });
+        return .tool_calls;
+    }
+
+    fn questionCall(out: provider.StreamSink) provider.StreamError!provider.Finish {
+        out.toolCall(.{
+            .id = "call-question",
+            .name = "question",
+            .args_json = "{}",
         });
         return .tool_calls;
     }

@@ -56,6 +56,7 @@ export const sidebar = $state({
   open: false,
   list: [] as SessionEntry[],
   live: {} as Record<string, LiveStatus>,
+  liveOverrides: {} as Record<string, LiveStatus>,
   cwd: "",
   current: "",
   viewing: null as string | null,
@@ -209,7 +210,7 @@ export async function searchSessions(query: string): Promise<Record<string, stri
 let polling = false;
 
 async function pollStatus() {
-  if (!sidebar.open || document.hidden || polling) return;
+  if (document.hidden || polling) return;
   polling = true;
   try {
     const response = await fetch(`/status?token=${encodeURIComponent(token)}`).catch(() => null);
@@ -217,7 +218,7 @@ async function pollStatus() {
     const next: Record<string, LiveStatus> = await response.json();
     if (JSON.stringify(next) === JSON.stringify(sidebar.live)) return;
     sidebar.live = next;
-    if (sidebar.list.some((entry) => !entry.live !== !(entry.id in next))) listSessions();
+    if (sidebar.open && sidebar.list.some((entry) => !entry.live !== !(entry.id in next))) listSessions();
   } finally {
     polling = false;
   }
@@ -310,19 +311,40 @@ const LIVE_PRIORITY: Record<LiveState, number> = {
   idle: 1,
 };
 
-export function entryLive(entry: SessionEntry, liveMap = sidebar.live): LiveStatus | null {
-  return liveMap[entry.id] ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
+export function entryLive(
+  entry: SessionEntry,
+  liveMap = sidebar.live,
+  overrides = sidebar.liveOverrides,
+): LiveStatus | null {
+  return overrides[entry.id] ?? liveMap[entry.id] ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
 }
 
-export function groupLiveState(entries: SessionEntry[], liveMap = sidebar.live): LiveState | null {
+export function groupLiveState(
+  entries: SessionEntry[],
+  liveMap = sidebar.live,
+  overrides = sidebar.liveOverrides,
+): LiveState | null {
   let best: LiveState | null = null;
   let bestScore = 0;
   for (const entry of entries) {
-    const st = entryLive(entry, liveMap)?.state ?? null;
+    const st = entryLive(entry, liveMap, overrides)?.state ?? null;
     if (st && LIVE_PRIORITY[st] > bestScore) {
       best = st;
       bestScore = LIVE_PRIORITY[st];
     }
   }
   return best;
+}
+
+export function hasBlockedSession(
+  liveMap = sidebar.live,
+  overrides = sidebar.liveOverrides,
+): boolean {
+  for (const status of Object.values(overrides)) {
+    if (status.state === "blocked") return true;
+  }
+  for (const [id, status] of Object.entries(liveMap)) {
+    if (!(id in overrides) && status.state === "blocked") return true;
+  }
+  return false;
 }

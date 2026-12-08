@@ -7,9 +7,16 @@ export const liveTitles: Record<LiveState, string> = {
   error: "The last run failed",
 };
 
+export function blockedLabel(reason: Status["blocked"]): string {
+  if (reason === "permission") return "Waiting for permission";
+  if (reason === "question") return "Waiting for answer";
+  if (reason === "auth") return "Waiting for login";
+  return "Waiting for input";
+}
+
 export function liveOf(status: Status): LiveStatus {
   const activity = status.activity?.text ?? null;
-  if (status.blocked) return { state: "blocked", activity };
+  if (status.blocked) return { state: "blocked", activity: blockedLabel(status.blocked) };
   if (status.run) return { state: "working", activity };
   if (status.failure) return { state: "error", activity: status.failure };
   return { state: "idle", activity: null };

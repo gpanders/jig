@@ -61,7 +61,12 @@
   .mark { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex-shrink: 0; }
   .mark.running { background: var(--accent); }
   .mark.jobs { background: var(--added); }
-  .mark.waiting { background: var(--warning); }
+  .mark.waiting {
+    background: var(--warning-dot, var(--warning));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 30%, transparent);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
   .mark.failed { background: var(--error); }
+  .state.waiting { color: var(--warning); font-weight: 500; }
   .state.idle { color: var(--faint); }
 </style>

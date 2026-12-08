@@ -6,6 +6,8 @@
   import SessionInfo from "./header/SessionInfo.svelte";
   import Settings from "./header/Settings.svelte";
   import { rootId } from "./ids.ts";
+  import { blockedLabel } from "./live.ts";
+  import type { LiveStatus } from "./protocol.ts";
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { connectSidebar, narrow, sidebar } from "./sidebar/store.svelte.ts";
   import Split from "./Split.svelte";
@@ -51,6 +53,32 @@
     sidebar.busyAgents = new Set(
       connection ? [...connection.jobs.values()].filter((job) => !job.status).map((job) => rootId(job.agent)) : [],
     );
+  });
+
+  $effect(() => {
+    const overrides: Record<string, LiveStatus> = {};
+    for (const [id, connection] of workspace.connections) {
+      if (!id) continue;
+      let reason: import("./protocol.ts").StatusReason | null = null;
+      for (const feed of connection.feeds.values()) {
+        if (feed.status?.blocked) {
+          reason = feed.status.blocked;
+          break;
+        }
+      }
+      if (!reason) {
+        for (const agent of connection.agents.values()) {
+          if (agent.status.blocked) {
+            reason = agent.status.blocked;
+            break;
+          }
+        }
+      }
+      if (reason || connection.dialogs.length > 0) {
+        overrides[id] = { state: "blocked", activity: blockedLabel(reason) };
+      }
+    }
+    sidebar.liveOverrides = overrides;
   });
 
   $effect(() => {

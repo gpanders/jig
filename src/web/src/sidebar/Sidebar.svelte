@@ -159,7 +159,7 @@
         project,
         label,
         entries: sorted,
-        liveState: groupLiveState(matched, sidebar.live),
+        liveState: groupLiveState(matched, sidebar.live, sidebar.liveOverrides),
         newestId,
         newestMtime,
       });
@@ -178,6 +178,10 @@
     if (!shown.some((entry) => entry.id === sidebar.current)) {
       const active = group.entries.find((entry) => entry.id === sidebar.current);
       if (active) shown.push(active);
+    }
+    for (const entry of group.entries) {
+      if (shown.includes(entry)) continue;
+      if (entryLive(entry, sidebar.live, sidebar.liveOverrides)?.state === "blocked") shown.push(entry);
     }
     return { shown, hidden: group.entries.length - shown.length };
   }
@@ -264,6 +268,7 @@
     type="button"
     class="session agent"
     class:current={row.agent.id === sidebar.viewing}
+    class:blocked={live.state === "blocked"}
     style:padding-left="{8 + 16 * row.depth}px"
     title={row.agent.id}
     onclick={(event) => {
@@ -275,8 +280,8 @@
     <span class="live {live.state}" class:jobs={row.agent.status.state === "idle" && hasJobs} title={stateLabel(agentState(row.agent.status, hasJobs))}></span>
     <span class="text">
       <span class="name">{row.agent.title || row.agent.name}</span>
-      {#if live.activity}
-        <span class="activity" class:error={live.state === "error"}>{live.activity}</span>
+      {#if live.activity || live.state === "blocked"}
+        <span class="activity" class:error={live.state === "error"} class:blocked={live.state === "blocked"}>{live.activity || "Waiting for input"}</span>
       {/if}
     </span>
   </button>
@@ -357,6 +362,7 @@
           <button
             type="button"
             class="project-header"
+            class:blocked={collapsed && group.liveState === "blocked"}
             aria-expanded={!collapsed}
             title={group.project || "Other"}
             onclick={() => toggleProject(group.project)}
@@ -401,7 +407,7 @@
         {#if !collapsed}
           {#each page.shown as entry (entry.id)}
             {@const current = entry.id === sidebar.current}
-            {@const status = entryLive(entry, sidebar.live)}
+            {@const status = entryLive(entry, sidebar.live, sidebar.liveOverrides)}
             {@const ws = workspaceLabel(entry.cwd, group.project)}
             {@const snippet = filterWords.length > 0 ? transcriptHits[entry.id] ?? "" : ""}
             {@const pinnedSession = sidebar.pinnedSessions.has(entry.id)}
@@ -421,7 +427,7 @@
                 <button type="button" class="confirm-no" onclick={() => (confirmingDelete = null)}>Cancel</button>
               </div>
             {:else}
-              <div class="session-row" class:current={current && !sidebar.viewing} class:archived>
+              <div class="session-row" class:current={current && !sidebar.viewing} class:blocked={status?.state === "blocked"} class:archived>
                 <button
                   type="button"
                   class="session"
@@ -434,8 +440,8 @@
                     <span class="name" class:untitled={!entry.title && !entry.preview}
                       >{entry.title || entry.preview || "Untitled"}</span
                     >
-                    {#if status?.activity}
-                      <span class="activity" class:error={status.state === "error"}>{status.activity}</span>
+                    {#if status?.activity || status?.state === "blocked"}
+                      <span class="activity" class:error={status.state === "error"} class:blocked={status.state === "blocked"}>{status.activity || "Waiting for input"}</span>
                     {/if}
                     {#if snippet}
                       <span class="snippet" title={snippet}>{snippet}</span>
@@ -686,6 +692,16 @@
   .session-row { position: relative; display: flex; align-items: center; border-radius: 6px; }
   .session-row:hover { background: var(--hover); }
   .session-row.current { background: var(--hover); }
+  .session-row.blocked,
+  .session.agent.blocked,
+  .project-header.blocked {
+    background: color-mix(in srgb, var(--warning-dot, var(--warning)) 12%, transparent);
+    box-shadow: inset 2px 0 0 var(--warning-dot, var(--warning));
+  }
+  .session-row.blocked:hover,
+  .session-row.blocked.current {
+    background: color-mix(in srgb, var(--warning-dot, var(--warning)) 18%, var(--hover));
+  }
   .session-row.archived { opacity: .6; }
   .session-row .session { flex: 1; min-width: 0; background: transparent; }
   .session-row .session:hover { background: transparent; }
@@ -722,13 +738,18 @@
   .live { width: 7px; height: 7px; border-radius: 50%; background: var(--added); flex-shrink: 0; }
   .live.none { background: transparent; }
   .live.working { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
-  .live.blocked { background: var(--warning); }
+  .live.blocked {
+    background: var(--warning-dot, var(--warning));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 32%, transparent);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
   .live.error { background: var(--error); }
   .text { flex: 1; min-width: 0; }
   .name, .activity, .snippet, .where { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .name.untitled { color: var(--muted); }
   .activity { color: var(--muted); font-size: var(--tiny); }
   .activity.error { color: var(--error); }
+  .activity.blocked { color: var(--warning); font-weight: 500; }
   .snippet { color: var(--muted); font-size: var(--tiny); }
   .where { color: var(--faint); font: var(--tiny)/1.3 var(--mono); }
   .when { color: var(--muted); font-size: var(--tiny); flex-shrink: 0; }

@@ -856,9 +856,17 @@ pub const Live = struct {
     pub const State = enum { working, idle, blocked, @"error" };
 };
 
+fn blockedActivity(reason: protocol.Status.Reason) []const u8 {
+    return switch (reason) {
+        .permission => "Waiting for permission",
+        .question => "Waiting for answer",
+        .auth => "Waiting for login",
+    };
+}
+
 fn liveStateAndActivity(status: protocol.Status) Live {
     const activity: ?[]const u8 = if (status.activity) |act| act.text else null;
-    if (status.blocked != null) return .{ .state = .blocked, .activity = activity };
+    if (status.blocked) |reason| return .{ .state = .blocked, .activity = blockedActivity(reason) };
     if (status.run != null) return .{ .state = .working, .activity = activity };
     if (status.failure) |failure| return .{ .state = .@"error", .activity = failure };
     return .{ .state = .idle, .activity = null };
@@ -978,6 +986,23 @@ fn gitRoot(arena: Allocator, io: Io, at: []const u8) Allocator.Error!?[]const u8
 
 const testing = std.testing;
 const helpers = @import("../testing.zig");
+
+test "web: liveStateAndActivity reports blocked reasons ahead of stale activity" {
+    const question = liveStateAndActivity(.{
+        .run = .{ .started_ms = 1 },
+        .activity = .{ .text = "Reading" },
+        .blocked = .question,
+    });
+    try testing.expectEqual(.blocked, question.state);
+    try testing.expectEqualStrings("Waiting for answer", question.activity.?);
+
+    const permission = liveStateAndActivity(.{
+        .run = .{ .started_ms = 1 },
+        .blocked = .permission,
+    });
+    try testing.expectEqual(.blocked, permission.state);
+    try testing.expectEqualStrings("Waiting for permission", permission.activity.?);
+}
 
 test "web: projectRoot resolves jj workspaces, git worktrees, subdirectories, and non-repos" {
     const gpa = testing.allocator;

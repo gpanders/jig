@@ -1,13 +1,14 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { rootId } from "../ids.ts";
-  import { sidebar } from "../sidebar/store.svelte.ts";
+  import { hasBlockedSession, sidebar } from "../sidebar/store.svelte.ts";
   import { app, small } from "../state.svelte.ts";
   import { showSidebar, view, workspace } from "../stream.ts";
 
   const connection = $derived(workspace.focused?.connection);
   const agent = $derived(workspace.focused?.agent ?? "");
   const title = $derived(connection?.title(agent) ?? "");
+  const anyBlocked = $derived(hasBlockedSession(sidebar.live, sidebar.liveOverrides));
   let input = $state<HTMLInputElement>();
 
   $effect(() => {
@@ -43,8 +44,9 @@
 <header>
   {#if !sidebar.open}
     <button
-      class="icon-button"
-      title="Show sessions"
+      class="icon-button sidebar-toggle"
+      class:blocked={anyBlocked}
+      title={anyBlocked ? "Show sessions (waiting for input)" : "Show sessions"}
       aria-label="Show sessions"
       onclick={(event) => {
         event.stopPropagation();
@@ -52,6 +54,7 @@
       }}
     >
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
+      {#if anyBlocked}<span class="blocked-badge" aria-hidden="true"></span>{/if}
     </button>
   {/if}
   {#if connection && agent !== connection.root}
@@ -112,6 +115,13 @@
 <style>
   header { display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-size: var(--small); }
   header > * { white-space: nowrap; }
+  .sidebar-toggle { position: relative; }
+  .blocked-badge {
+    position: absolute; top: 2px; right: 2px; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--warning-dot, var(--warning));
+    box-shadow: 0 0 0 2px var(--bg);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
   .grow { flex: 1; }
   .title {
     border: 1px solid transparent; font-weight: 600; padding: 2px 6px;
