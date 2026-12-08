@@ -697,7 +697,7 @@ pub const View = struct {
             const first_line = prompt.text[0 .. std.mem.findScalar(u8, prompt.text, '\n') orelse prompt.text.len];
             if (idx == 0 and self.queued_hint.len > 0) {
                 const left = try ctx.arena.dupe(row_view.Span, &.{
-                    .{ .text = "  \u{21b3} ", .resolved = self.theme.queued },
+                    .{ .text = "\u{21b3} ", .resolved = self.theme.queued },
                     .{ .text = sender, .resolved = self.theme.queued },
                     .{ .text = first_line, .resolved = self.theme.queued },
                 });
@@ -1867,6 +1867,7 @@ test "a queued prompt shows its first line and its sending agent behind a mark i
     try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
     draw_state.view.queued = &.{ .{ .text = "first\nmore" }, .{ .text = "second", .from = "s/2" } };
+    draw_state.view.queued_hint = "alt+up edit";
 
     try draw_state.redraw();
 
@@ -1875,8 +1876,12 @@ test "a queued prompt shows its first line and its sending agent behind a mark i
         line += 1;
     }
     try testing.expect(line + 1 < 10);
+    const first = try draw_state.fixture.row(line, arena);
+    try testing.expect(std.mem.find(u8, first, "alt+up edit") != null);
     const second = try draw_state.fixture.row(line + 1, arena);
     try testing.expect(std.mem.startsWith(u8, second, "\u{21b3} agent 2: second "));
+    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line).fg);
+    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 1).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line + 1).fg);
 }
