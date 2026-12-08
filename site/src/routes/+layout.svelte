@@ -1,13 +1,14 @@
 <script lang="ts">
+  import { resolve } from "$app/paths";
   import { commit, repo } from "#lib/repo.ts";
 
   let { children } = $props();
 </script>
 
 <header>
-  <a class="title" href="./">jig</a>
+  <a class="title" href={resolve("/")}>jig</a>
   <span class="built">
-    built at <a href="{repo}/commit/{commit}"><code>{commit.slice(0, 8)}</code></a>
+    built at <a href={commit === "master" ? `${repo}/tree/master` : `${repo}/commit/${commit}`}><code>{commit.slice(0, 8)}</code></a>
     · <a href="{repo}/tree/master">master</a>
   </span>
 </header>

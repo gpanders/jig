@@ -13,7 +13,7 @@ export type Context = {
 };
 
 const sourceRef = /^([\w/]+\.zig)(?::([\w.]+))?$/;
-const sectionRef = /\bsection (\d+)\b/g;
+const sectionRef = /\bsection (\d+)\b/gi;
 
 const escapeHtml = (text: string) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -65,6 +65,7 @@ export function symbolLine(text: string, name: string): number {
  */
 export function renderPage(markdown: string, context: Context): Rendered {
   let title = "";
+  let inLink = false;
   const sourceUrl = (text: string) => {
     const ref = sourceRef.exec(text);
     if (!ref) return undefined;
@@ -83,17 +84,26 @@ export function renderPage(markdown: string, context: Context): Rendered {
     renderer: {
       codespan({ text }: Tokens.Codespan) {
         const code = `<code>${escapeHtml(text)}</code>`;
+        if (inLink) return code;
         const url = sourceUrl(text);
         return url === undefined ? code : `<a href="${escapeHtml(url)}">${code}</a>`;
       },
       link({ href, tokens }: Tokens.Link) {
         const url = sourceUrl(href);
-        if (url === undefined) return false;
-        return `<a href="${escapeHtml(url)}">${this.parser.parseInline(tokens)}</a>`;
+        const wasInLink = inLink;
+        inLink = true;
+        try {
+          const body = this.parser.parseInline(tokens);
+          const target = url ?? href;
+          return `<a href="${escapeHtml(target)}">${body}</a>`;
+        } finally {
+          inLink = wasInLink;
+        }
       },
       text(token: Tokens.Text | Tokens.Escape) {
         if ("tokens" in token && token.tokens) return this.parser.parseInline(token.tokens);
         const html = "escaped" in token && token.escaped ? token.text : escapeHtml(token.text);
+        if (inLink) return html;
         return html.replace(sectionRef, (match, number: string) => {
           const href = context.section(Number(number));
           if (href === undefined) throw new Error(`${match}: no such section`);

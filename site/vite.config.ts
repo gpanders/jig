@@ -12,7 +12,14 @@ function currentCommit() {
   try {
     return execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
   } catch {
-    return "master";
+    try {
+      return execFileSync("jj", ["log", "-r", "@-", "-T", "commit_id", "--no-graph", "--limit", "1"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      return "master";
+    }
   }
 }
 

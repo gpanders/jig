@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { loadPages, renderPage, symbolLine } from "../pages.ts";
 
@@ -69,9 +69,16 @@ test("a qualified symbol is declared inside the named container", () => {
 });
 
 test("a section reference links to that section's page", () => {
-  const { html } = renderPage("The core trims it (section 9).", context);
+  const { html } = renderPage("The core trims it (section 9). Section 9 has the details.", context);
   assert.match(html, /\(<a href="\/docs\/journal">section 9<\/a>\)/);
+  assert.match(html, /<a href="\/docs\/journal">Section 9<\/a> has the details\./);
   assert.throws(() => renderPage("See section 15.", context), /section 15/);
+});
+
+test("links do not emit nested anchors for code spans or section references", () => {
+  const { html } = renderPage("[`core/Loop.zig` in section 9](core/Loop.zig:advanceAgent)", context);
+  assert.equal((html.match(/<a /g) ?? []).length, 1);
+  assert.match(html, /<a href="https:\/\/code\/core\/Loop\.zig#L3"><code>core\/Loop\.zig<\/code> in section 9<\/a>/);
 });
 
 test("the title is the first heading, and headings get ids", () => {
@@ -99,4 +106,16 @@ test("pages load in section order, with the intro apart and links between sectio
   } finally {
     rmSync(dir, { recursive: true });
   }
+});
+
+test("the guide pages resolve every file, symbol, and section link against src", () => {
+  const source = resolve(import.meta.dirname, "../../src");
+  const pages = loadPages(resolve(import.meta.dirname, "../content"), "/docs", {
+    read: (path) => {
+      const file = resolve(source, path);
+      return existsSync(file) ? readFileSync(file, "utf8") : undefined;
+    },
+    blob: (path, line) => `https://code/${path}${line ? `#L${line}` : ""}`,
+  });
+  assert.ok(pages.sections.length > 0);
 });

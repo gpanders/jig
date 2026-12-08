@@ -26,7 +26,7 @@
   });
 
   const byName = $derived(new Map(map.modules.map((m) => [m.name, m])));
-  const largest = $derived(Math.max(...map.modules.map((m) => m.lines)));
+  const largest = $derived(Math.max(1, ...map.modules.map((m) => m.lines)));
 
   let hovered = $state<string | null>(null);
   let selected = $state<string | null>(null);
@@ -187,7 +187,7 @@
           {#each incoming as e (e.from)}
             <li>
               <button onclick={() => (selected = e.from)}>{e.from}</button>
-              <span class:warn={e.kind === "exception"}>{e.imports}</span>
+              <span class:warn={e.kind === "exception"}>{e.imports}{e.kind === "exception" ? " · named files only" : ""}</span>
             </li>
           {/each}
         </ul>
@@ -199,14 +199,15 @@
       {/if}
 
       <h3>Files</h3>
+      {@const maxFileLines = Math.max(1, module.files[0]?.lines ?? 1)}
       <ul class="files">
         {#each module.files as file (file.path)}
           <li>
             <a href={blob(file.path)}>{file.path.slice(module.name.length + 1)}</a>
             <span
               class="bar"
-              style:--source={(file.lines - file.tests) / module.files[0].lines}
-              style:--share={file.lines / module.files[0].lines}
+              style:--source={(file.lines - file.tests) / maxFileLines}
+              style:--share={file.lines / maxFileLines}
             ></span>
             <span class="count">{file.lines.toLocaleString()}</span>
           </li>
