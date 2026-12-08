@@ -1,16 +1,44 @@
-// Drives the built web UI in headless Chromium against `jig web` with the
-// fake model. Set JIG to the jig executable and CHROMIUM to the browser's
-// executable when they are not at their default paths.
+// Drives the built web UI in headless Chrome/Chromium against `jig web` with the
+// fake model. Set JIG to the jig executable and CHROMIUM or CHROME to override
+// browser auto-detection.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 
+function isExecutable(filePath) {
+  try {
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findBrowser() {
+  const override = process.env.CHROMIUM || process.env.CHROME;
+  if (override) return isExecutable(override) ? override : null;
+  const candidates = [];
+  if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    );
+  }
+  const names = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const name of names) candidates.push(join(dir, name));
+  }
+  return candidates.find(isExecutable) ?? null;
+}
+
 const jig = resolve(process.env.JIG ?? new URL("../../../zig-out/bin/jig", import.meta.url).pathname);
-const chromium = process.env.CHROMIUM ?? "/Applications/Chromium.app/Contents/MacOS/Chromium";
-const skip = !existsSync(jig) ? `no jig at ${jig}` : !existsSync(chromium) ? `no Chromium at ${chromium}` : false;
+const chromium = findBrowser();
+const skip = !existsSync(jig) ? `no jig at ${jig}` : !chromium ? "no Chromium or Chrome executable found" : false;
 
 class Devtools {
   constructor(url) {
@@ -400,4 +428,27 @@ test("session info button opens a dialog with session details", { skip }, async 
   assert.ok(text.includes("1 prompts"));
   await evaluate(`document.querySelector('dialog.session-info button[aria-label="Close session info"]').click()`);
   await until(`!document.querySelector('dialog.session-info[open]')`);
+});
+
+test("display tool renders an isolated sandboxed iframe with synced theme vars and auto height", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "display")`);
+  await until(`document.querySelector("details.display[open] iframe.artifact-frame")`);
+  await until(`parseInt(document.querySelector("details.display iframe.artifact-frame").style.height, 10) >= 280`);
+
+  const info = await evaluate(`(() => {
+    const frame = document.querySelector("details.display iframe.artifact-frame");
+    return {
+      title: document.querySelector("details.display .display-title")?.textContent?.trim(),
+      sandbox: frame.getAttribute("sandbox"),
+      height: parseInt(frame.style.height, 10),
+      hasBgVar: frame.srcdoc.includes("--bg:"),
+      sameOriginBlocked: frame.contentDocument === null,
+    };
+  })()`);
+  assert.equal(info.title, "Demo Card");
+  assert.equal(info.sandbox, "allow-scripts");
+  assert.ok(info.height >= 280);
+  assert.equal(info.hasBgVar, true);
+  assert.equal(info.sameOriginBlocked, true);
 });

@@ -48,6 +48,9 @@ pub const Fake = struct {
         if (std.mem.eql(u8, prompt, "image")) {
             return self.image(out);
         }
+        if (std.mem.eql(u8, prompt, "display")) {
+            return displayCall(out);
+        }
         if (std.mem.eql(u8, prompt, "agent")) {
             return startAgent(out);
         }
@@ -174,6 +177,16 @@ pub const Fake = struct {
     fn replyText(out: provider.StreamSink, text: []const u8) provider.Finish {
         out.textDelta(text);
         return .stop;
+    }
+
+    fn displayCall(out: provider.StreamSink) provider.StreamError!provider.Finish {
+        out.toolCall(.{
+            .id = "call-display",
+            .name = "display",
+            .args_json = "{\"title\":\"Demo Card\",\"mime\":\"text/html\"," ++
+                "\"content\":\"<div style='height:280px'>Hello artifact</div>\",\"caption\":\"Demo\"}",
+        });
+        return .tool_calls;
     }
 
     fn sleepCall(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
