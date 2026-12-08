@@ -51,6 +51,8 @@ pub const Theme = struct {
     notice_error: vaxis.Style,
     notice_warning: vaxis.Style,
     notice_info: vaxis.Style,
+    /// The border of chrome regions: dialogs, popups, and pane splits.
+    border: vaxis.Style,
     /// The border of the prompt.
     editor_border: vaxis.Style,
     /// The spinner of an activity, over the style around it.
@@ -162,6 +164,7 @@ pub const default: Theme = .{
     .notice_error = .{ .fg = color(1) },
     .notice_warning = .{ .fg = color(3) },
     .notice_info = .{ .dim = true },
+    .border = .{ .dim = true },
     .editor_border = .{ .fg = color(5) },
     .spinner = .{},
     .footer = .{ .fg = color(4) },

@@ -289,8 +289,10 @@ pub const View = struct {
     job_rows: []const JobRow = &.{},
     job_click: ?JobClick = null,
     job_hover: ?JobHover = null,
-    /// A dialog or the next-key popup covers the pane.
+    /// A modal dialog or the next-key popup covers the pane.
     overlaid: bool = false,
+    /// A docked core dialog replaces the editor area at the bottom of the screen.
+    hide_editor: bool = false,
     /// The row above the jobs rows, where the next-key popup ends.
     hints_bottom: u16 = 0,
     /// The segments of the top and the bottom border of the prompt.
@@ -614,19 +616,27 @@ pub const View = struct {
         const size = ctx.max.size();
         // The screen is cleared before each frame, so the root needs no buffer.
         var surface: vxfw.Surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
-        if (size.height < 4 or size.width < 2) {
+        if (size.width < 2 or (!self.hide_editor and size.height < 4) or size.height < 1) {
             return surface;
         }
 
-        const prompt_rows: u16 = @intCast(
-            @min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3),
-        );
-        self.prompt.rows = prompt_rows;
-        const bottom_row = size.height - 1;
-        const prompt_row = bottom_row - prompt_rows;
-        const top_row = prompt_row - 1;
-        // One empty row separates the editor top border from the jobs slot or content above it.
-        const above_editor = top_row - 1;
+        var prompt_rows: u16 = 0;
+        var bottom_row: u16 = 0;
+        var prompt_row: u16 = 0;
+        var top_row: u16 = 0;
+        var above_editor: u16 = size.height -| 1;
+        if (!self.hide_editor) {
+            prompt_rows = @intCast(
+                @min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3),
+            );
+            self.prompt.rows = prompt_rows;
+            bottom_row = size.height - 1;
+            prompt_row = bottom_row - prompt_rows;
+            top_row = prompt_row - 1;
+            above_editor = top_row - 1;
+        } else {
+            self.prompt.rows = 0;
+        }
         const jobs_rows: u16 = @intCast(@min(self.job_rows.len, above_editor));
         const jobs_top = above_editor - jobs_rows;
         const above_jobs = if (jobs_rows > 0 and jobs_top > 0) jobs_top - 1 else jobs_top;
@@ -773,18 +783,20 @@ pub const View = struct {
                 }
             }
         }
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = top_row, .col = 0 },
-            .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[0], border),
-        });
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = prompt_row, .col = 0 },
-            .surface = try self.prompt.draw(rowContext(ctx, size.width, prompt_rows)),
-        });
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = bottom_row, .col = 0 },
-            .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[1], border),
-        });
+        if (!self.hide_editor) {
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = top_row, .col = 0 },
+                .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[0], border),
+            });
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = prompt_row, .col = 0 },
+                .surface = try self.prompt.draw(rowContext(ctx, size.width, prompt_rows)),
+            });
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = bottom_row, .col = 0 },
+                .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[1], border),
+            });
+        }
         self.hints_bottom = above_jobs;
         surface.children = children.items;
         return surface;
@@ -2657,6 +2669,60 @@ test "dialogs draw on a narrow screen" {
     };
     for (shown) |dialog| try set.show(try dialog.dupe(testing.allocator), .core);
     try draw_state.redraw();
+}
+
+test "a docked core dialog sits above the footer, hides the editor, and leaves the transcript visible" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 24, 60);
+    defer draw_state.deinit();
+    draw_state.assistant("Important context above the question");
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{"footer bar"}});
+    try draw_state.editor.insert("hidden draft");
+
+    var set: dialog_view.Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    draw_state.screen.dialogs = &set;
+    const block: content.Block = try .init(testing.allocator, &.{.{ .text = "Choose an option:" }});
+    defer block.deinit(testing.allocator);
+    try set.show(try (dialogs_ui.Dialog{
+        .id = 1,
+        .questions = &.{.{
+            .header = "Choice",
+            .text = block,
+            .options = &.{
+                .{ .label = "Alpha", .detail = "First option with full wrapped detail text" },
+                .{ .label = "Beta", .detail = "Second option" },
+            },
+        }},
+    }).dupe(testing.allocator), .core);
+
+    try draw_state.redraw();
+
+    var context_row: ?u16 = null;
+    var dialog_top: ?u16 = null;
+    var footer_row: ?u16 = null;
+    var saw_draft = false;
+    var saw_detail_end = false;
+    for (0..24) |idx| {
+        const y: u16 = @intCast(idx);
+        const line = try draw_state.fixture.row(y, arena);
+        if (std.mem.find(u8, line, "Important context") != null) context_row = y;
+        if (std.mem.find(u8, line, "? Choice") != null) dialog_top = y;
+        if (std.mem.find(u8, line, "footer bar") != null) footer_row = y;
+        if (std.mem.find(u8, line, "hidden draft") != null) saw_draft = true;
+        if (std.mem.find(u8, line, "detail text") != null) saw_detail_end = true;
+    }
+    try testing.expect(context_row != null);
+    try testing.expect(dialog_top != null);
+    try testing.expect(footer_row != null);
+    try testing.expect(context_row.? < dialog_top.?);
+    try testing.expect(dialog_top.? < footer_row.?);
+    try testing.expect(!saw_draft);
+    try testing.expect(saw_detail_end);
 }
 
 test "a screen with more than 65535 cells draws" {

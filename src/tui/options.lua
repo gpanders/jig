@@ -97,6 +97,7 @@
 ---@field notice_error jig.ui.TuiStyle?
 ---@field notice_warning jig.ui.TuiStyle?
 ---@field notice_info jig.ui.TuiStyle?
+---@field border jig.ui.TuiStyle?
 ---@field editor_border jig.ui.TuiStyle?
 ---@field spinner jig.ui.TuiStyle?
 ---@field footer jig.ui.TuiStyle?

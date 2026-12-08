@@ -204,10 +204,10 @@ pub fn animate(self: *Screen, interval_ms: ?u16) ?vxfw.Tick {
     return vxfw.Tick.in(self.io, ms, self.animation.widget()).tick;
 }
 
-/// Whether a dialog or the next-key popup covers the panes.
+/// Whether a modal dialog or the next-key popup covers the panes.
 fn overlaid(self: *const Screen) bool {
-    const dialog_open = if (self.dialogs) |set| !set.isEmpty() else false;
-    return dialog_open or self.key_hints.len > 0;
+    const modal_open = if (self.dialogs) |set| set.hasModal() else false;
+    return modal_open or self.key_hints.len > 0;
 }
 
 fn drawTabBar(self: *Screen, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
@@ -239,6 +239,19 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     const pane_rows = bounds.height;
     const footer_height = size.height - pane_rows;
 
+    var docked: ?vxfw.Surface = null;
+    if (self.dialogs) |set| {
+        const max_dock_h: u16 = @min(@max(bounds.height / 2, 8), bounds.height -| 2);
+        docked = try set.drawDocked(ctx, self.widget(), &self.theme, self.look.cursor, bounds.width, max_dock_h);
+    }
+    const dock_height: u16 = if (docked) |d| d.size.height else 0;
+    const pane_bounds: layout.Rect = .{
+        .x = bounds.x,
+        .y = bounds.y,
+        .width = bounds.width,
+        .height = bounds.height -| dock_height,
+    };
+
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
     if (self.tabs.len > 1) {
         const bar = try self.drawTabBar(ctx, size.width);
@@ -247,7 +260,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     var hints_bottom: u16 = 0;
     var now_ms: i64 = 0;
     for (self.panes) |pane| {
-        const rect = clip(pane.rect, bounds);
+        const rect = clip(pane.rect, pane_bounds);
         const bar_rows: u16 = @intFromBool(pane.bar != null and rect.height > 0);
         if (pane.bar) |bar| if (bar_rows > 0) {
             var style = self.theme.footer;
@@ -263,20 +276,35 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
             });
         };
         const view = pane.view;
-        var pane_ctx = ctx.withConstraints(
-            .{ .width = rect.width, .height = rect.height - bar_rows },
-            .{ .width = rect.width, .height = rect.height - bar_rows },
-        );
-        pane_ctx.arena = view.arena.allocator();
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = rect.y + bar_rows, .col = rect.x },
-            .surface = try view.draw(pane_ctx),
-        });
+        view.hide_editor = dock_height > 0;
+        const view_h = rect.height -| bar_rows;
+        if (view_h > 0 and rect.width > 0) {
+            var pane_ctx = ctx.withConstraints(
+                .{ .width = rect.width, .height = view_h },
+                .{ .width = rect.width, .height = view_h },
+            );
+            pane_ctx.arena = view.arena.allocator();
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = rect.y + bar_rows, .col = rect.x },
+                .surface = try view.draw(pane_ctx),
+            });
+        }
         if (pane.focused) {
             hints_bottom = rect.y +| bar_rows +| view.hints_bottom;
             now_ms = view.builder.now_ms;
         }
     }
+    if (docked) |d| if (dock_height > 0) {
+        const dock_origin: vxfw.Point = .{
+            .row = pane_bounds.height,
+            .col = (size.width -| d.size.width) / 2,
+        };
+        if (self.dialogs) |set| set.setDockOrigin(dock_origin);
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = @intCast(dock_origin.row), .col = @intCast(dock_origin.col) },
+            .surface = d,
+        });
+    };
     for (0..footer_height) |index| {
         try children.append(ctx.arena, .{
             .origin = .{ .row = @intCast(pane_rows + index), .col = 0 },
@@ -299,7 +327,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     }
     if (self.dialogs) |set| try children.appendSlice(
         ctx.arena,
-        try set.draw(ctx, self.widget(), &self.theme, self.look.cursor, size),
+        try set.drawModals(ctx, self.widget(), &self.theme, self.look.cursor, size),
     );
     surface.children = children.items;
     return surface;
@@ -352,7 +380,7 @@ fn drawKeyHints(
     const box_w = @min(total_width, @max(total_inner, title_w + 2) + 4);
     const box_h: u16 = @intCast(rows + 2);
     var box = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = box_w, .height = box_h });
-    const border_style = self.theme.editor_border;
+    const border_style = self.theme.border;
     @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
     writePopupBorders(&box, ctx, self.key_hints_prefix, border_style, self.theme.role(.hint));
     const inner_max = box_w - 2;

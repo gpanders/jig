@@ -1231,9 +1231,7 @@ pub const Tui = struct {
                 }
             },
             .mouse => |mouse| switch (mouse.button) {
-                // TODO: make scroll size/rate configurable
-                // A dialog has no use for the wheel, and the transcript is hidden under it.
-                .wheel_up, .wheel_down => |button| if (self.dialogs.isEmpty()) {
+                .wheel_up, .wheel_down => |button| if (!self.dialogs.hasModal()) {
                     const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
                     const pane = try self.paneAt(mouse) orelse self.pane;
                     const going = if (self.wheel) |wheel|
@@ -1255,6 +1253,23 @@ pub const Tui = struct {
                 },
                 else => {
                     if (mouse.type == .press and mouse.button == .left and try self.clickTabBar(mouse)) return true;
+                    if (mouse.type == .press and mouse.button == .left and mouse.row >= 0 and mouse.col >= 0) {
+                        switch (try self.dialogs.handleClick(@intCast(mouse.row), @intCast(mouse.col))) {
+                            .none, .ignored => {},
+                            .handled => {
+                                self.dirty = true;
+                                self.urgent_frame = true;
+                                return true;
+                            },
+                            .toggle_sessions_scope => {},
+                            .answered => |answered| {
+                                _ = try self.answer(answered);
+                                self.dirty = true;
+                                self.urgent_frame = true;
+                                return true;
+                            },
+                        }
+                    }
                     if (mouse.type == .press) {
                         if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
                     }
@@ -2853,7 +2868,7 @@ pub const Tui = struct {
     /// then it bubbles back out until one consumes it. An open dialog takes
     /// every mouse event.
     fn route(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (!self.dialogs.isEmpty() or mouse.row < 0 or mouse.col < 0) {
+        if (self.dialogs.hasModal() or mouse.row < 0 or mouse.col < 0) {
             return;
         }
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
@@ -2861,7 +2876,10 @@ pub const Tui = struct {
         try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         self.ctx.consume_event = false;
         self.ctx.redraw = false;
-        self.next_shape = .default;
+        self.next_shape = if (self.dialogs.hoverDocked(@intCast(mouse.row), @intCast(mouse.col)))
+            .pointer
+        else
+            .default;
         var prev_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
         if (mouse.type == .motion) {
             for (self.workspace.panes.items) |pane| {
@@ -5974,7 +5992,7 @@ test "an open dialog takes keys, replies to the core and closes itself" {
     var found = false;
     for (0..16) |row| {
         const text = try screen.row(@intCast(row), arena_state.allocator());
-        found = found or std.mem.find(u8, text, "╭─ Pick ") != null;
+        found = found or std.mem.find(u8, text, "\u{2500} ? Pick ") != null;
     }
     try testing.expect(found);
 
@@ -5995,13 +6013,13 @@ test "an open dialog takes keys, replies to the core and closes itself" {
     try testing.expectEqualStrings("draft!", tui.pane.editor.slice());
 }
 
-test "an open dialog takes a paste, clicks and prompt keys without changing the hidden prompt" {
+test "docked core dialogs keep transcript mouse active while modal pickers block it" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
-    try appendTool(tui);
+    for (0..20) |_| try appendTool(tui);
 
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("x") }));
     try readTerminal(tui, &.{"\x1b[200~one\rtwo\x1b[201~"});
@@ -6013,21 +6031,28 @@ test "an open dialog takes a paste, clicks and prompt keys without changing the 
     try harness.expectSubmitted(&.{});
 
     var screen: Fixture = undefined;
-    try screen.init(12, 40);
+    try screen.init(20, 50);
     defer screen.deinit();
     try tui.draw(screen.win);
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .wheel_up, .mods = .{}, .type = .press } }),
+    );
+    try testing.expect(!tui.pane.view.follow);
+
+    try tui.dialogs.show(try (dialogs_ui.Dialog{
+        .id = 9,
+        .questions = &.{.{ .header = "Model", .options = &.{.{ .label = "a" }} }},
+    }).dupe(testing.allocator), .model_picker);
+    try tui.draw(screen.win);
+    const modal_scroll = tui.pane.view.bars.scroll_view.scroll;
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .wheel_down, .mods = .{}, .type = .press } }),
+    );
+    try testing.expectEqualDeep(modal_scroll, tui.pane.view.bars.scroll_view.scroll);
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }),
     );
     try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
-    const scroll = tui.pane.view.bars.scroll_view.scroll;
-    for ([_]vaxis.Mouse.Button{ .wheel_up, .wheel_down }) |button| {
-        try testing.expect(
-            try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = button, .mods = .{}, .type = .press } }),
-        );
-    }
-    try testing.expectEqualDeep(scroll, tui.pane.view.bars.scroll_view.scroll);
-    try testing.expect(tui.pane.view.follow);
 }
 
 test "open modal dialogs block global bindings except allowlisted TUI actions" {

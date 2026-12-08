@@ -19,10 +19,12 @@ const Dialog = dialogs.Dialog;
 const Option = dialogs.Option;
 const Question = dialogs.Question;
 
-/// The most options that a list shows at once.
+/// The most options that a modal list shows at once.
 const list_rows = 10;
-/// The widest that a dialog draws.
+/// The widest that a modal dialog draws.
 const max_width = 80;
+/// The widest that a bottom-docked core dialog draws.
+const max_dock_width = 120;
 
 /// Who answers a dialog.
 pub const Source = enum {
@@ -161,6 +163,24 @@ pub const Dialogs = struct {
     open: std.ArrayList(Open) = .empty,
     /// Holds the reply of the last answer.
     replies: std.heap.ArenaAllocator,
+    dock_origin: vxfw.Point = .{ .row = 0, .col = 0 },
+    dock_size: vxfw.Size = .{ .width = 0, .height = 0 },
+    tab_hits: std.ArrayList(Hit) = .empty,
+    option_hits: std.ArrayList(Hit) = .empty,
+
+    /// Interactive hit region recorded in coordinates local to the last drawn
+    /// docked dialog surface.
+    pub const Hit = struct {
+        row_start: u16,
+        row_end: u16,
+        col_start: u16,
+        col_end: u16,
+        index: u32,
+
+        fn contains(self: Hit, row: u16, col: u16) bool {
+            return row >= self.row_start and row < self.row_end and col >= self.col_start and col < self.col_end;
+        }
+    };
 
     pub fn init(gpa: Allocator) Dialogs {
         return .{ .gpa = gpa, .replies = .init(gpa) };
@@ -169,6 +189,8 @@ pub const Dialogs = struct {
     pub fn deinit(self: *Dialogs) void {
         for (self.open.items) |*open| open.deinit(self.gpa);
         self.open.deinit(self.gpa);
+        self.tab_hits.deinit(self.gpa);
+        self.option_hits.deinit(self.gpa);
         self.replies.deinit();
         self.* = undefined;
     }
@@ -233,6 +255,22 @@ pub const Dialogs = struct {
     pub fn top(self: *const Dialogs) ?*Open {
         if (self.open.items.len == 0) return null;
         return &self.open.items[self.open.items.len - 1];
+    }
+
+    /// Whether any non-core modal picker dialog is open.
+    pub fn hasModal(self: *const Dialogs) bool {
+        for (self.open.items) |open| if (open.source != .core) return true;
+        return false;
+    }
+
+    /// The topmost core dialog that docks at the bottom of the screen.
+    pub fn topDocked(self: *const Dialogs) ?*Open {
+        var index = self.open.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.open.items[index].source == .core) return &self.open.items[index];
+        }
+        return null;
     }
 
     pub fn handleKey(self: *Dialogs, key: vaxis.Key) !Outcome {
@@ -385,8 +423,93 @@ pub const Dialogs = struct {
         }
     }
 
-    /// The surfaces of the dialogs over a screen of `size`, oldest first.
-    pub fn draw(
+    /// Records the screen origin where the last docked surface was placed.
+    pub fn setDockOrigin(self: *Dialogs, origin: vxfw.Point) void {
+        self.dock_origin = origin;
+    }
+
+    /// Whether screen coordinates `(row, col)` lie over a clickable tab or
+    /// option row in the docked core dialog.
+    pub fn hoverDocked(self: *const Dialogs, row: u16, col: u16) bool {
+        if (self.hasModal() or self.dock_size.height == 0) return false;
+        if (row < self.dock_origin.row or row >= self.dock_origin.row +| self.dock_size.height) return false;
+        if (col < self.dock_origin.col or col >= self.dock_origin.col +| self.dock_size.width) return false;
+        const local_row = row - self.dock_origin.row;
+        const local_col = col - self.dock_origin.col;
+        for (self.tab_hits.items) |hit| if (hit.contains(local_row, local_col)) return true;
+        for (self.option_hits.items) |hit| if (hit.contains(local_row, local_col)) return true;
+        return false;
+    }
+
+    /// Handles a left-click at screen coordinates `(row, col)` against the
+    /// docked core dialog's tabs and option rows.
+    pub fn handleClick(self: *Dialogs, row: u16, col: u16) !Outcome {
+        _ = self.replies.reset(.retain_capacity);
+        if (self.hasModal() or self.dock_size.height == 0) return .none;
+        self.open.lockPointers();
+        defer self.open.unlockPointers();
+        const open = self.topDocked() orelse return .none;
+        if (row < self.dock_origin.row or row >= self.dock_origin.row +| self.dock_size.height) return .none;
+        if (col < self.dock_origin.col or col >= self.dock_origin.col +| self.dock_size.width) return .none;
+        const local_row = row - self.dock_origin.row;
+        const local_col = col - self.dock_origin.col;
+
+        for (self.tab_hits.items) |hit| {
+            if (!hit.contains(local_row, local_col)) continue;
+            if (hit.index < open.asked.len) open.current = hit.index;
+            return .handled;
+        }
+        const question = open.question();
+        const asked = open.state();
+        for (self.option_hits.items) |hit| {
+            if (!hit.contains(local_row, local_col)) continue;
+            if (hit.index >= question.options.len) continue;
+            asked.selected = hit.index;
+            if (question.options[hit.index].input != null) return .handled;
+            if (question.multiple) {
+                asked.chosen[hit.index] = !asked.chosen[hit.index];
+                return .handled;
+            }
+            asked.chooseSelected();
+            return self.advance(open);
+        }
+        return .handled;
+    }
+
+    /// Draws the topmost docked core dialog for a region of `width` by
+    /// `max_height` cells, or null when no core dialog is open.
+    pub fn drawDocked(
+        self: *Dialogs,
+        ctx: vxfw.DrawContext,
+        owner: vxfw.Widget,
+        theme: *const Theme,
+        cursor_shape: vaxis.Cell.CursorShape,
+        width: u16,
+        max_height: u16,
+    ) Allocator.Error!?vxfw.Surface {
+        self.tab_hits.clearRetainingCapacity();
+        self.option_hits.clearRetainingCapacity();
+        self.dock_size = .{ .width = 0, .height = 0 };
+        if (width < 2 or max_height < 3) return null;
+        self.open.lockPointers();
+        defer self.open.unlockPointers();
+        const open = self.topDocked() orelse return null;
+        const is_top = &self.open.items[self.open.items.len - 1] == open;
+        var drawer: Drawer = .{
+            .ctx = ctx,
+            .owner = owner,
+            .theme = theme,
+            .open = open,
+            .cursor = if (is_top) cursor_shape else null,
+            .dialogs = self,
+        };
+        const surface = try drawer.dockedDialog(width, max_height);
+        self.dock_size = surface.size;
+        return surface;
+    }
+
+    /// The surfaces of modal (non-core) dialogs over a screen of `size`, oldest first.
+    pub fn drawModals(
         self: *Dialogs,
         ctx: vxfw.DrawContext,
         owner: vxfw.Widget,
@@ -397,8 +520,9 @@ pub const Dialogs = struct {
         if (size.width < 2 or size.height == 0) return &.{};
         self.open.lockPointers();
         defer self.open.unlockPointers();
-        const children = try ctx.arena.alloc(vxfw.SubSurface, self.open.items.len);
-        for (self.open.items, children, 0..) |*open, *child, index| {
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        for (self.open.items, 0..) |*open, index| {
+            if (open.source == .core) continue;
             const width: u16 = @max(@min(size.width -| 2, max_width), @min(size.width, 10));
             const most: u16 = @max(size.height -| 2, 1);
             var drawer: Drawer = .{
@@ -409,12 +533,12 @@ pub const Dialogs = struct {
                 .cursor = if (index + 1 == self.open.items.len) cursor_shape else null,
             };
             const surface = try drawer.dialog(width, most);
-            child.* = .{
+            try children.append(ctx.arena, .{
                 .origin = .{ .row = (size.height -| surface.size.height) / 2, .col = (size.width -| width) / 2 },
                 .surface = surface,
-            };
+            });
         }
-        return children;
+        return children.items;
     }
 };
 
@@ -472,6 +596,7 @@ const Drawer = struct {
     theme: *const Theme,
     open: *Open,
     cursor: ?vaxis.Cell.CursorShape = null,
+    dialogs: ?*Dialogs = null,
 
     fn dialog(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
         const inner = width -| 4;
@@ -506,6 +631,432 @@ const Drawer = struct {
             try parts.append(self.ctx.arena, try self.list(inner, room -| used));
         }
         return self.box(title, try self.stack(parts.items, inner), width);
+    }
+
+    fn dockedDialog(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const content_w: u16 = @max(@min(width, max_dock_width), @min(width, 10));
+        const content_col: u16 = (width -| content_w) / 2;
+        const pad_col: u16 = if (content_w > 4) content_col + 2 else content_col;
+        const inner: u16 = if (content_w > 4) content_w - 4 else content_w;
+        const open = self.open;
+        const question = open.question();
+        const base_title = if (open.asked.len > 1)
+            try arena.print("? Question {d}/{d}", .{ open.current + 1, open.asked.len })
+        else if (question.header.len > 0)
+            try arena.print("? {s}", .{question.header})
+        else
+            "? Question";
+        const title = if (open.label.len == 0)
+            base_title
+        else
+            try arena.print("{s} \u{00b7} {s}", .{ open.label, base_title });
+
+        const top_rule = try self.topRule(title, width, pad_col);
+        const room = height -| 2;
+        if (inner == 0 or room == 0) {
+            var surface = try self.blank(width, @min(height, 2));
+            surface.children = try arena.dupe(vxfw.SubSurface, &.{
+                .{ .origin = .{ .row = 0, .col = 0 }, .surface = top_rule },
+            });
+            return surface;
+        }
+
+        const show_hint = room >= 3;
+        const hint_reserve: u16 = if (show_hint) 2 else 0;
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = top_rule });
+        var row: u16 = 2;
+        var used: u16 = 0;
+
+        if (open.asked.len > 1 and room > used + hint_reserve + 1) {
+            const headers = try self.dockedTabs(inner, row, pad_col);
+            try children.append(arena, .{ .origin = .{ .row = row, .col = pad_col }, .surface = headers });
+            row += headers.size.height + 1;
+            used += headers.size.height + 1;
+        }
+        if (question.text.text.len > 0 and room > used + hint_reserve) {
+            const avail = room -| used -| hint_reserve;
+            const q_max: u16 = if (question.options.len == 0) avail else @max(avail / 2, @min(avail, 3));
+            const text = try self.paragraph(question.text, inner, q_max);
+            try children.append(arena, .{ .origin = .{ .row = row, .col = pad_col }, .surface = text });
+            row += text.size.height + 1;
+            used += text.size.height + 1;
+        }
+        const opt_room = room -| used -| hint_reserve;
+        if (isField(question)) {
+            if (opt_room > 0) {
+                const input = question.options[0].input.?;
+                const field_surf = try self.wrappedField(
+                    &open.state().texts[0],
+                    input.placeholder,
+                    inner,
+                    @min(opt_room, 6),
+                );
+                try children.append(arena, .{ .origin = .{ .row = row, .col = pad_col }, .surface = field_surf });
+                row += field_surf.size.height + 1;
+            }
+        } else if (question.options.len > 0 and opt_room > 0) {
+            const list_surface = if (isFilterable(question))
+                try self.listAt(inner, opt_room, row, pad_col)
+            else
+                try self.dockedList(inner, opt_room, row, pad_col);
+            try children.append(arena, .{ .origin = .{ .row = row, .col = pad_col }, .surface = list_surface });
+            row += list_surface.size.height + 1;
+        }
+        if (show_hint) {
+            const hint = try self.hintLine(inner);
+            try children.append(arena, .{ .origin = .{ .row = row, .col = pad_col }, .surface = hint });
+            row += hint.size.height;
+        }
+        const total_h: u16 = @min(row + 1, height);
+        var surface = try self.blank(width, @max(total_h, 2));
+        surface.children = children.items;
+        return surface;
+    }
+
+    fn topRule(self: *Drawer, title: []const u8, width: u16, title_col: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        var surface = try vxfw.Surface.init(arena, self.owner, .{ .width = width, .height = 1 });
+        for (0..width) |col| {
+            surface.writeCell(@intCast(col), 0, .{
+                .char = .{ .grapheme = "\u{2500}", .width = 1 },
+                .style = self.theme.border,
+            });
+        }
+        if (title.len > 0 and width > title_col + 4) {
+            const label = try arena.print(" {s} ", .{title});
+            const room: u16 = @intCast(@min(self.ctx.stringWidth(label), width - title_col - 2));
+            const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = self.theme.strong }});
+            const drawn = try self.line(seg, room);
+            surface.children = try arena.dupe(vxfw.SubSurface, &.{
+                .{ .origin = .{ .row = 0, .col = title_col }, .surface = drawn },
+            });
+        }
+        return surface;
+    }
+
+    fn dockedTabs(self: *Drawer, width: u16, row_origin: u16, col_origin: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        var segments: std.ArrayList(vaxis.Segment) = .empty;
+        var col: u16 = 0;
+        for (self.open.dialog.questions, self.open.asked, 0..) |question, asked, index| {
+            if (index > 0) {
+                try segments.append(arena, .{ .text = "  " });
+                col += 2;
+            }
+            const name = if (question.header.len > 0) question.header else try arena.print("{d}", .{index + 1});
+            const active = index == self.open.current;
+            const style: vaxis.Style = if (active) self.theme.selected else .{};
+            const check_style: vaxis.Style = if (active)
+                themes.merge(self.theme.selected, .{ .fg = self.theme.done.fg })
+            else
+                self.theme.done;
+            const mark = if (asked.done) "\u{2713} " else "";
+            const full_label = try arena.print(" {s}{s} ", .{ mark, name });
+            const label_w: u16 = @intCast(@min(self.ctx.stringWidth(full_label), width -| col));
+            if (self.dialogs) |d| if (label_w > 0) {
+                try d.tab_hits.append(d.gpa, .{
+                    .row_start = row_origin,
+                    .row_end = row_origin + 1,
+                    .col_start = col_origin + col,
+                    .col_end = col_origin + col + label_w,
+                    .index = @intCast(index),
+                });
+            };
+            if (asked.done) {
+                try segments.append(arena, .{ .text = " ", .style = style });
+                try segments.append(arena, .{ .text = "\u{2713} ", .style = check_style });
+                try segments.append(arena, .{ .text = try arena.print("{s} ", .{name}), .style = style });
+            } else {
+                try segments.append(arena, .{ .text = full_label, .style = style });
+            }
+            col +|= label_w;
+        }
+        return self.line(segments.items, width);
+    }
+
+    fn hintLine(self: *Drawer, width: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const open = self.open;
+        const question = open.question();
+        const state = open.state();
+        const tabs_hint = if (open.asked.len > 1) " \u{00b7} \u{2190}/\u{2192} tabs" else "";
+        const text = if (question.options.len == 0)
+            "Enter continue \u{00b7} Esc cancel"
+        else if (isField(question))
+            "Enter confirm \u{00b7} Esc cancel"
+        else if (question.options[state.selected].input != null)
+            "Type answer \u{00b7} \u{2191}/\u{2193} move \u{00b7} Enter confirm \u{00b7} Esc cancel"
+        else if (question.multiple)
+            try arena.print(
+                "\u{2191}/\u{2193} move \u{00b7} Space toggle{s} \u{00b7} Enter confirm \u{00b7} Esc cancel",
+                .{tabs_hint},
+            )
+        else blk: {
+            const max_num = @min(question.options.len, 9);
+            if (max_num > 1) {
+                break :blk try arena.print(
+                    "\u{2191}/\u{2193} move \u{00b7} 1-{d} pick{s} \u{00b7} Enter confirm \u{00b7} Esc cancel",
+                    .{ max_num, tabs_hint },
+                );
+            }
+            break :blk try arena.print(
+                "\u{2191}/\u{2193} move{s} \u{00b7} Enter confirm \u{00b7} Esc cancel",
+                .{tabs_hint},
+            );
+        };
+        const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = self.theme.role(.hint) }});
+        return self.line(seg, width);
+    }
+
+    fn dockedList(
+        self: *Drawer,
+        width: u16,
+        height: u16,
+        row_origin: u16,
+        col_origin: u16,
+    ) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const question = self.open.question();
+        const options = question.options;
+        const state = self.open.state();
+        const items = try arena.alloc(vxfw.Surface, options.len);
+        var total_height: usize = 0;
+        for (0..options.len) |index| {
+            items[index] = try self.dockedOptionRow(@intCast(index), width, height);
+            total_height += items[index].size.height;
+        }
+        const gap: u16 = if (options.len > 1 and total_height + options.len - 1 <= height) 1 else 0;
+
+        var first: usize = @min(state.top, options.len -| 1);
+        if (state.selected < first) first = state.selected;
+        while (first < state.selected) {
+            var span: usize = 0;
+            for (first..state.selected + 1) |idx| {
+                if (idx > first) span += gap;
+                span += items[idx].size.height;
+            }
+            if (span <= height) break;
+            first += 1;
+        }
+        state.top = @intCast(first);
+
+        var rows: std.ArrayList(vxfw.SubSurface) = .empty;
+        var row: u16 = 0;
+        for (first..options.len) |idx| {
+            const extra: u16 = if (idx > first) gap else 0;
+            const item = items[idx];
+            if (idx > first and row + extra + item.size.height > height) break;
+            row += extra;
+            const item_h: u16 = @min(item.size.height, height -| row);
+            if (self.dialogs) |d| if (item_h > 0) {
+                try d.option_hits.append(d.gpa, .{
+                    .row_start = row_origin + row,
+                    .row_end = row_origin + row + item_h,
+                    .col_start = col_origin,
+                    .col_end = col_origin + width,
+                    .index = @intCast(idx),
+                });
+            };
+            try rows.append(arena, .{ .origin = .{ .row = row, .col = 0 }, .surface = item });
+            row = @min(row + item.size.height, height);
+            if (row >= height) break;
+        }
+        var surface = try self.blank(width, @max(row, 1));
+        surface.children = rows.items;
+        return surface;
+    }
+
+    fn dockedOptionRow(self: *Drawer, index: u32, width: u16, max_height: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const question = self.open.question();
+        const state = self.open.state();
+        const option = question.options[index];
+        const selected = index == state.selected;
+        const mark: vaxis.Style = if (selected) self.theme.selected else .{};
+        const num_style: vaxis.Style = if (selected) self.theme.role(.accent) else self.theme.role(.muted);
+
+        var prefix_segs: std.ArrayList(vaxis.Segment) = .empty;
+        try prefix_segs.append(arena, .{
+            .text = if (selected) "\u{203a} " else "  ",
+            .style = self.theme.role(.accent),
+        });
+        if (index < 9) {
+            try prefix_segs.append(arena, .{ .text = try arena.print("{d}. ", .{index + 1}), .style = num_style });
+        }
+        if (question.multiple) {
+            try prefix_segs.append(arena, .{ .text = if (state.chosen[index]) "[x] " else "[ ] ", .style = mark });
+        }
+        const prefix_w = self.segmentsWidth(prefix_segs.items);
+
+        var head_surface: vxfw.Surface = undefined;
+        if (option.input) |input| {
+            var lead_segs: std.ArrayList(vaxis.Segment) = .empty;
+            try lead_segs.appendSlice(arena, prefix_segs.items);
+            try lead_segs.append(arena, .{ .text = option.label, .style = mark });
+            try lead_segs.append(arena, .{ .text = ":", .style = mark });
+            try lead_segs.append(arena, .{ .text = " " });
+            const lead_w = self.segmentsWidth(lead_segs.items);
+            const editor = &state.texts[index];
+            const input_rows_max: u16 = @min(@max(max_height, 1), 6);
+            if (width > lead_w + 10) {
+                const editor_w = width - lead_w;
+                const lead_surf = try self.line(lead_segs.items, lead_w);
+                const field_surf = try self.wrappedFieldCursor(
+                    editor,
+                    input.placeholder,
+                    editor_w,
+                    input_rows_max,
+                    selected,
+                );
+                var combined = try self.blank(width, field_surf.size.height);
+                combined.children = try arena.dupe(vxfw.SubSurface, &.{
+                    .{ .origin = .{ .row = 0, .col = 0 }, .surface = lead_surf },
+                    .{ .origin = .{ .row = 0, .col = @intCast(lead_w) }, .surface = field_surf },
+                });
+                head_surface = combined;
+            } else {
+                const lead_surf = try self.line(lead_segs.items, width);
+                const field_w = if (width > prefix_w + 4) width - prefix_w else width;
+                const field_col = width - field_w;
+                const field_surf = try self.wrappedFieldCursor(
+                    editor,
+                    input.placeholder,
+                    field_w,
+                    @max(input_rows_max -| 1, 1),
+                    selected,
+                );
+                var combined = try self.blank(width, 1 + field_surf.size.height);
+                combined.children = try arena.dupe(vxfw.SubSurface, &.{
+                    .{ .origin = .{ .row = 0, .col = 0 }, .surface = lead_surf },
+                    .{ .origin = .{ .row = 1, .col = @intCast(field_col) }, .surface = field_surf },
+                });
+                head_surface = combined;
+            }
+        } else if (width <= prefix_w + 4) {
+            var segs: std.ArrayList(vaxis.Segment) = .empty;
+            try segs.appendSlice(arena, prefix_segs.items);
+            try segs.append(arena, .{ .text = option.label, .style = mark });
+            head_surface = try self.line(segs.items, width);
+        } else {
+            const label_w = width - prefix_w;
+            const label_surf = try self.wrappedText(option.label, mark, label_w, @max(max_height, 1));
+            const prefix_surf = try self.line(prefix_segs.items, prefix_w);
+            var combined = try self.blank(width, label_surf.size.height);
+            combined.children = try arena.dupe(vxfw.SubSurface, &.{
+                .{ .origin = .{ .row = 0, .col = 0 }, .surface = prefix_surf },
+                .{ .origin = .{ .row = 0, .col = @intCast(prefix_w) }, .surface = label_surf },
+            });
+            head_surface = combined;
+        }
+
+        if (option.detail.len == 0 or head_surface.size.height >= max_height) {
+            return head_surface;
+        }
+        const detail_col: u16 = if (width > prefix_w + 6) prefix_w else 0;
+        const detail_w = width - detail_col;
+        const detail_max = @max(max_height -| head_surface.size.height, 1);
+        const detail_surf = try self.wrappedText(option.detail, self.theme.role(.muted), detail_w, detail_max);
+        const total_h = head_surface.size.height + detail_surf.size.height;
+        var out = try self.blank(width, total_h);
+        out.children = try arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = head_surface },
+            .{
+                .origin = .{ .row = @intCast(head_surface.size.height), .col = @intCast(detail_col) },
+                .surface = detail_surf,
+            },
+        });
+        out.cursor = head_surface.cursor;
+        return out;
+    }
+
+    fn wrappedField(
+        self: *Drawer,
+        editor: *editors.Editor,
+        placeholder: []const u8,
+        width: u16,
+        max_rows: u16,
+    ) Allocator.Error!vxfw.Surface {
+        return self.wrappedFieldCursor(editor, placeholder, width, max_rows, true);
+    }
+
+    fn wrappedFieldCursor(
+        self: *Drawer,
+        editor: *editors.Editor,
+        placeholder: []const u8,
+        width: u16,
+        max_rows: u16,
+        show_cursor: bool,
+    ) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const value = editor.slice();
+        if (value.len == 0) {
+            const segs = if (placeholder.len > 0)
+                try arena.dupe(vaxis.Segment, &.{.{ .text = placeholder, .style = self.theme.role(.muted) }})
+            else
+                &.{};
+            var surface = try self.line(segs, width);
+            if (show_cursor) if (self.cursor) |shape| {
+                surface.cursor = .{ .row = 0, .col = 0, .shape = shape };
+            };
+            return surface;
+        }
+        const rows = try editor.rows(arena, @max(width, 1));
+        const limit: usize = @max(max_rows, 1);
+        const cursor_row = editors.rowOf(rows, editor.cursor);
+        if (cursor_row < editor.scroll) editor.scroll = cursor_row;
+        if (cursor_row >= editor.scroll + limit) editor.scroll = cursor_row + 1 - limit;
+        const visible = @min(rows.len, limit);
+        if (editor.scroll > rows.len -| visible) editor.scroll = rows.len -| visible;
+
+        var surface = try self.blank(width, @intCast(@max(visible, 1)));
+        for (0..visible) |r| {
+            const idx = editor.scroll + r;
+            const line_text = value[rows[idx].start..rows[idx].end];
+            var col: u16 = 0;
+            var iter = self.ctx.graphemeIterator(line_text);
+            while (iter.next()) |grapheme| {
+                const bytes = grapheme.bytes(line_text);
+                const cell_w: u16 = @intCast(self.ctx.stringWidth(bytes));
+                if (col + cell_w > width) break;
+                surface.writeCell(col, @intCast(r), .{
+                    .char = .{ .grapheme = bytes, .width = @intCast(cell_w) },
+                });
+                col += cell_w;
+            }
+        }
+        if (show_cursor) if (self.cursor) |shape| {
+            if (cursor_row >= editor.scroll and cursor_row < editor.scroll + visible) {
+                const line_row = rows[cursor_row];
+                const col = self.cursorCol(value[line_row.start..editor.cursor], width -| 1);
+                surface.cursor = .{ .row = @intCast(cursor_row - editor.scroll), .col = col, .shape = shape };
+            }
+        };
+        return surface;
+    }
+
+    fn wrappedText(
+        self: *Drawer,
+        text: []const u8,
+        style: vaxis.Style,
+        width: u16,
+        max_height: u16,
+    ) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = style }});
+        const rich = try arena.create(vxfw.RichText);
+        rich.* = .{ .text = segments, .softwrap = true, .width_basis = .parent };
+        const drawn = try rich.widget().draw(self.ctx.withConstraints(
+            .{ .width = width, .height = 0 },
+            .{ .width = width, .height = @max(max_height, 1) },
+        ));
+        var surface = try self.blank(width, @max(drawn.size.height, 1));
+        surface.children = try arena.dupe(
+            vxfw.SubSurface,
+            &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = drawn }},
+        );
+        return surface;
     }
 
     /// `parts` from top to bottom, with a blank row between each.
@@ -607,7 +1158,7 @@ const Drawer = struct {
         const arena = self.ctx.arena;
         const rows = child.size.height + 2;
         var surface = try self.blank(width, rows);
-        view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.decoration);
+        view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.border);
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 1, .col = 2 }, .surface = child });
         if (title.len > 0 and width > 6) {
@@ -679,6 +1230,16 @@ const Drawer = struct {
     }
 
     fn list(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
+        return self.listAt(width, height, 0, 0);
+    }
+
+    fn listAt(
+        self: *Drawer,
+        width: u16,
+        height: u16,
+        row_origin: u16,
+        col_origin: u16,
+    ) Allocator.Error!vxfw.Surface {
         const arena = self.ctx.arena;
         const question = self.open.question();
         const options = question.options;
@@ -716,6 +1277,15 @@ const Drawer = struct {
             row += 1;
         }
         for (shown.items[first..@min(shown.items.len, first + room)]) |index| {
+            if (self.dialogs) |d| {
+                try d.option_hits.append(d.gpa, .{
+                    .row_start = row_origin + row,
+                    .row_end = row_origin + row + 1,
+                    .col_start = col_origin,
+                    .col_end = col_origin + width,
+                    .index = index,
+                });
+            }
             try rows.append(arena, .{
                 .origin = .{ .row = row, .col = 0 },
                 .surface = try self.optionRow(index, filter, width),
@@ -806,7 +1376,8 @@ fn drawAll(set: *Dialogs, width: u16, height: u16) !void {
         .max = .{ .width = width, .height = height },
         .cell_size = .{},
     };
-    _ = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = width, .height = height });
+    _ = try set.drawDocked(ctx, owner, &themes.default, .beam_blink, width, @max(height / 2, @min(height, 8)));
+    _ = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = width, .height = height });
 }
 
 const fruit: Dialog = .{ .id = 7, .questions = &.{.{
@@ -853,13 +1424,13 @@ test "a dialog's label shows before its header in the title" {
         .max = .{ .width = 40, .height = 12 },
         .cell_size = .{},
     };
-    const drawn = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
-    const title = drawn[0].surface.children[1].surface.children[0].surface;
+    const drawn = (try set.drawDocked(ctx, owner, &themes.default, .beam_blink, 40, 12)).?;
+    const title = drawn.children[0].surface.children[0].surface.children[0].surface;
     var text: std.ArrayList(u8) = .empty;
     for (0..title.size.width) |col| {
         try text.appendSlice(ctx.arena, title.readCell(@intCast(col), 0).char.grapheme);
     }
-    try testing.expectEqualStrings(" look · Fruit ", text.items);
+    try testing.expectEqualStrings(" look \u{00b7} ? Fruit ", text.items);
 }
 
 test "a pasted line wider than the screen draws clipped and keeps its whole text" {
@@ -1021,11 +1592,183 @@ test "close removes only the dialog of its source" {
     defer set.deinit();
     try set.show(try owned(fruit), .core);
     try set.show(try owned(fruit), .model_picker);
+    try testing.expect(set.hasModal());
+    try testing.expect(set.topDocked() != null);
     set.close(.core, 8);
     set.close(.core, 7);
     try testing.expectEqual(Source.model_picker, set.focused().?.source);
+    try testing.expect(set.topDocked() == null);
     set.pop();
     try testing.expect(set.isEmpty());
+    try testing.expect(!set.hasModal());
+}
+
+fn flattenText(arena: Allocator, root: vxfw.Surface) ![]u8 {
+    var grid = try arena.alloc([]const u8, @as(usize, root.size.width) * root.size.height);
+    @memset(grid, " ");
+    const Node = struct { surf: vxfw.Surface, row: u16, col: u16 };
+    var stack: std.ArrayList(Node) = .empty;
+    try stack.append(arena, .{ .surf = root, .row = 0, .col = 0 });
+    while (stack.items.len > 0) {
+        const node = stack.orderedRemove(0);
+        for (node.surf.buffer, 0..) |cell, idx| {
+            const w: usize = @max(node.surf.size.width, 1);
+            const r = node.row + @as(u16, @intCast(idx / w));
+            const c = node.col + @as(u16, @intCast(idx % w));
+            if (r < root.size.height and c < root.size.width and cell.char.grapheme.len > 0) {
+                grid[@as(usize, r) * root.size.width + c] = cell.char.grapheme;
+            }
+        }
+        for (node.surf.children) |child| {
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .row = node.row + @as(u16, @intCast(child.origin.row)),
+                .col = node.col + @as(u16, @intCast(child.origin.col)),
+            });
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (0..root.size.height) |r| {
+        if (r > 0) try out.append(arena, '\n');
+        for (0..root.size.width) |c| {
+            try out.appendSlice(arena, grid[r * root.size.width + c]);
+        }
+    }
+    return out.items;
+}
+
+test "docked core dialogs wrap option descriptions, show shortcuts and hints, and use dialog theme slots" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    const block: content.Block = try .init(
+        testing.allocator,
+        &.{.{ .text = "Which layout should core questions use?" }},
+    );
+    defer block.deinit(testing.allocator);
+    try set.show(try owned(.{ .id = 11, .questions = &.{.{
+        .header = "Layout",
+        .text = block,
+        .options = &.{
+            .{
+                .label = "Docked panel",
+                .detail = "Keeps the full transcript visible and scrollable above while you read context and decide.",
+            },
+            .{
+                .label = "Other",
+                .input = .{ .placeholder = "Type an answer" },
+            },
+        },
+    }} }), .core);
+
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 60, .height = 20 },
+        .cell_size = .{},
+    };
+    var custom = themes.default;
+    const border_fg: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
+    custom.border = .{ .fg = border_fg };
+
+    const docked = (try set.drawDocked(ctx, owner, &custom, .beam_blink, 60, 18)).?;
+    const modals = try set.drawModals(ctx, owner, &custom, .beam_blink, .{ .width = 60, .height = 20 });
+    try testing.expectEqual(@as(usize, 0), modals.len);
+    try testing.expectEqual(border_fg, docked.children[0].surface.buffer[0].style.fg);
+
+    const text = try flattenText(arena, docked);
+    try testing.expect(std.mem.find(u8, text, "\u{256d}") == null);
+    try testing.expect(std.mem.find(u8, text, "\u{2570}") == null);
+    try testing.expect(std.mem.find(u8, text, "\u{2502}") == null);
+    try testing.expect(std.mem.find(u8, text, "? Layout") != null);
+    try testing.expect(std.mem.find(u8, text, "1. Docked panel") != null);
+    try testing.expect(std.mem.find(u8, text, "scrollable") != null);
+    try testing.expect(std.mem.find(u8, text, "above while") != null);
+    try testing.expect(std.mem.find(u8, text, "context and decide.") != null);
+    try testing.expect(std.mem.find(u8, text, "1-2 pick") != null);
+    try testing.expect(std.mem.find(u8, text, "Esc cancel") != null);
+
+    set.setDockOrigin(.{ .row = 10, .col = 0 });
+    const opt2 = set.option_hits.items[1];
+    try testing.expect(set.hoverDocked(10 + opt2.row_start, opt2.col_start + 1));
+    try testing.expect(!set.hoverDocked(1, 2));
+    try testing.expectEqual(
+        Outcome.handled,
+        try set.handleClick(10 + opt2.row_start, opt2.col_start + 1),
+    );
+    try testing.expectEqual(@as(u32, 1), set.open.items[0].state().selected);
+    const long_note =
+        "This is a long custom answer that must wrap cleanly across multiple lines " ++
+        "so every word stays visible.";
+    for (long_note) |ch| {
+        const buf = [_]u8{ch};
+        _ = try press(&set, typed(&buf));
+    }
+    const after_type = (try set.drawDocked(ctx, owner, &custom, .beam_blink, 60, 18)).?;
+    const typed_text = try flattenText(arena, after_type);
+    try testing.expect(std.mem.find(u8, typed_text, "every word") != null);
+    try testing.expect(std.mem.find(u8, typed_text, "stays visible.") != null);
+
+    const opt1 = set.option_hits.items[0];
+    const clicked = try set.handleClick(10 + opt1.row_start, opt1.col_start + 1);
+    try testing.expectEqual(@as(u32, 0), picked(clicked));
+}
+
+test "clicking docked tabs switches questions and clicking multi-select options toggles them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(.{ .id = 12, .questions = &.{
+        .{ .header = "One", .options = &.{ .{ .label = "A" }, .{ .label = "B" } } },
+        .{ .header = "Two", .options = &.{ .{ .label = "X" }, .{ .label = "Y" } }, .multiple = true },
+    } }), .core);
+
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 60, .height = 20 },
+        .cell_size = .{},
+    };
+    _ = try set.drawDocked(ctx, owner, &themes.default, .beam_blink, 60, 16);
+    set.setDockOrigin(.{ .row = 5, .col = 0 });
+    try testing.expectEqual(@as(usize, 2), set.tab_hits.items.len);
+
+    const tab2 = set.tab_hits.items[1];
+    try testing.expect(set.hoverDocked(5 + tab2.row_start, tab2.col_start + 1));
+    try testing.expectEqual(Outcome.handled, try set.handleClick(5 + tab2.row_start, tab2.col_start + 1));
+    try testing.expectEqual(@as(u32, 1), set.open.items[0].current);
+
+    set.open.items[0].asked[0].done = true;
+    var custom = themes.default;
+    const done_fg: vaxis.Color = .{ .rgb = .{ 0xa3, 0xbe, 0x8c } };
+    custom.done = .{ .fg = done_fg };
+    const redrawn = (try set.drawDocked(ctx, owner, &custom, .beam_blink, 60, 16)).?;
+    var saw_green_check = false;
+    const tab1 = set.tab_hits.items[0];
+    const tabs_surf = redrawn.children[1].surface.children[0].surface;
+    for (0..tabs_surf.size.width) |c| {
+        const cell = tabs_surf.readCell(@intCast(c), 0);
+        if (std.mem.eql(u8, cell.char.grapheme, "\u{2713}") and cell.style.fg.eql(done_fg)) {
+            saw_green_check = true;
+        }
+    }
+    try testing.expect(tab1.col_end > tab1.col_start);
+    try testing.expect(saw_green_check);
+
+    const opt_y = set.option_hits.items[1];
+    try testing.expectEqual(Outcome.handled, try set.handleClick(5 + opt_y.row_start, opt_y.col_start + 1));
+    try testing.expect(set.open.items[0].state().chosen[1]);
+    try testing.expectEqual(Outcome.none, try set.handleClick(1, 2));
 }
 
 test "a dialog that is already open from its source stays as it is" {
@@ -1079,7 +1822,7 @@ test "select filter supports readline editing, cursor placement, padding and bol
         .max = .{ .width = 40, .height = 12 },
         .cell_size = .{},
     };
-    const drawn = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
+    const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
     const body = drawn[0].surface.children[0].surface.children[0].surface;
     const filter_row = body.children[0];
     const item_row = body.children[1];
@@ -1101,7 +1844,7 @@ test "select filter supports readline editing, cursor placement, padding and bol
     var custom = themes.default;
     const title_fg: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
     custom.strong = .{ .fg = title_fg };
-    const styled = try set.draw(ctx, owner, &custom, .beam_blink, .{ .width = 40, .height = 12 });
+    const styled = try set.drawModals(ctx, owner, &custom, .beam_blink, .{ .width = 40, .height = 12 });
     const title_surface = styled[0].surface.children[1].surface.children[0].surface;
     try testing.expectEqual(title_fg, title_surface.readCell(1, 0).style.fg);
     try testing.expect(!title_surface.readCell(1, 0).style.bold);
