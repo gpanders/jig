@@ -257,6 +257,8 @@ pub const Agent = struct {
     /// The tool calls of its current run, or of its last run when it is idle.
     /// A call that another call makes is not counted.
     calls: u32 = 0,
+    /// Unix milliseconds when the agent was last active. 0 when unknown.
+    active_ms: i64 = 0,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);

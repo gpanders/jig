@@ -4123,30 +4123,108 @@ pub const Tui = struct {
         return true;
     }
 
+    fn shortAgentId(arena: std.mem.Allocator, session_id: []const u8, id: []const u8) ![]const u8 {
+        if (session_id.len > 0) {
+            if (std.mem.eql(u8, id, session_id)) return "root";
+            if (std.mem.startsWith(u8, id, session_id) and
+                id.len > session_id.len + 1 and
+                id[session_id.len] == '/')
+            {
+                const suffix = id[session_id.len + 1 ..];
+                if (std.mem.eql(u8, suffix, "0")) return "root";
+                return try arena.print("#{s}", .{suffix});
+            }
+        }
+        return id;
+    }
+
     fn openAgentPicker(self: *Tui) !void {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const session_id = self.rootId();
+        const current_agent = self.agentOf(self.pane.feed);
+
+        const Entry = struct {
+            agent: protocol.Agent,
+            tier: u8,
+            active_ms: i64,
+            order: usize,
+        };
+        const lessThan = struct {
+            fn call(_: void, a: Entry, b: Entry) bool {
+                if (a.tier != b.tier) return a.tier < b.tier;
+                if (a.active_ms != b.active_ms) return a.active_ms > b.active_ms;
+                return a.order < b.order;
+            }
+        }.call;
+
+        const entries = try arena.alloc(Entry, self.agents.items.len);
+        for (self.agents.items, entries, 0..) |agent, *dst, order| {
+            const tier: u8 = if (agent.status.blocked != null)
+                0
+            else if (agent.status.state == .running)
+                1
+            else if (self.hasRunningJobs(agent.id))
+                2
+            else
+                3;
+            const active_ms: i64 = if (agent.active_ms > 0)
+                agent.active_ms
+            else if (agent.status.run) |active_run|
+                active_run.started_ms
+            else
+                0;
+            dst.* = .{ .agent = agent, .tier = tier, .active_ms = active_ms, .order = order };
+        }
+        std.mem.sort(Entry, entries, {}, lessThan);
+
         var ids_buf: std.ArrayList([]const u8) = .empty;
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
-        for (self.agents.items) |agent| {
+        for (entries) |entry| {
+            const agent = entry.agent;
             try ids_buf.append(arena, agent.id);
-            var detail: std.Io.Writer.Allocating = .init(arena);
-            try detail.writer.print("{s} {s}", .{ agent.name, agent.id });
-            const state = if (agent.status.blocked != null)
-                "waiting on a dialog"
+            const short_id = try shortAgentId(arena, session_id, agent.id);
+            const is_current = std.mem.eql(u8, agent.id, current_agent);
+            const state_badge = if (agent.status.blocked != null)
+                "waiting"
+            else if (agent.status.state == .running)
+                "running"
+            else if (entry.tier == 2)
+                "jobs"
+            else if (agent.status.failure != null)
+                "failed"
             else
-                stateLabel(agent.status.state, self.hasRunningJobs(agent.id));
-            try detail.writer.print(" · {s}", .{state});
-            if (agent.status.activity) |activity| try detail.writer.print(" · {s}", .{activity.text});
-            if (agent.status.failure) |failure| try detail.writer.print(" · failed: {s}", .{failure});
+                "idle";
+            const hint = if (is_current)
+                if (std.mem.eql(u8, state_badge, "idle"))
+                    "current"
+                else
+                    try arena.print("{s} \u{00b7} current", .{state_badge})
+            else
+                state_badge;
+
+            var detail: std.Io.Writer.Allocating = .init(arena);
+            try detail.writer.writeAll(short_id);
+            if (agent.name.len > 0) try detail.writer.print(" \u{00b7} {s}", .{agent.name});
+            if (agent.status.activity) |activity| {
+                try detail.writer.print(" \u{00b7} {s}", .{activity.text});
+            } else if (agent.status.failure) |failure| {
+                try detail.writer.print(" \u{00b7} failed: {s}", .{failure});
+            }
+            if (entry.tier == 3 and entry.active_ms > 0) {
+                var age_buf: [32]u8 = undefined;
+                try detail.writer.print(" \u{00b7} {s}", .{formatRelativeAge(&age_buf, now_ms, entry.active_ms)});
+            }
+
             const label = if (agent.title.len > 0)
                 agent.title
             else if (agent.name.len > 0)
                 agent.name
             else
-                agent.id;
-            try items.append(arena, .{ .label = label, .detail = detail.written() });
+                short_id;
+            try items.append(arena, .{ .label = label, .detail = detail.written(), .hint = hint });
         }
         const ids = try owned.dupe(self.gpa, ids_buf.items);
         errdefer owned.deinit(self.gpa, ids);
@@ -6314,27 +6392,30 @@ test "Switch agent lists agents and switches the focused pane's feed" {
         .name = try dupe("default"),
         .title = try dupe("main"),
         .cwd = try dupe(""),
+        .active_ms = 1_000,
     } });
     try harness.apply(.{ .agent_start = .{
-        .id = try dupe("a"),
+        .id = try dupe("s/1"),
         .call = try dupe("x"),
         .parent = try dupe("s"),
         .name = try dupe("default"),
         .title = try dupe("look"),
         .cwd = try dupe("/work"),
+        .active_ms = 5_000,
     } });
     try harness.apply(.{ .agent_start = .{
-        .id = try dupe("a/b"),
-        .call = try dupe("a/y"),
-        .parent = try dupe("a"),
+        .id = try dupe("s/2"),
+        .call = try dupe("s/1/y"),
+        .parent = try dupe("s/1"),
         .name = try dupe("reviewer"),
         .title = try dupe("check the diff"),
         .cwd = try dupe("/work"),
         .status = .{
             .state = .running,
-            .run = .{ .started_ms = 1 },
+            .run = .{ .started_ms = 2_000 },
             .activity = .{ .text = try dupe("Reading src") },
         },
+        .active_ms = 2_000,
     } });
 
     // Open a split pane (on root), then switch that pane to "check the diff".
@@ -6347,20 +6428,23 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
     const items = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqual(3, items.len);
-    try testing.expectEqualStrings("main", items[0].label);
-    try testing.expectEqualStrings("default s · idle", items[0].detail);
+    try testing.expectEqualStrings("check the diff", items[0].label);
+    try testing.expectEqualStrings("#2 \u{00b7} reviewer \u{00b7} Reading src", items[0].detail);
+    try testing.expectEqualStrings("running", items[0].hint);
     try testing.expectEqualStrings("look", items[1].label);
-    try testing.expectEqualStrings("default a · idle", items[1].detail);
-    try testing.expectEqualStrings("check the diff", items[2].label);
-    try testing.expectEqualStrings("reviewer a/b · running · Reading src", items[2].detail);
+    try testing.expect(std.mem.startsWith(u8, items[1].detail, "#1 \u{00b7} default \u{00b7} "));
+    try testing.expectEqualStrings("idle", items[1].hint);
+    try testing.expectEqualStrings("main", items[2].label);
+    try testing.expect(std.mem.startsWith(u8, items[2].detail, "root \u{00b7} default \u{00b7} "));
+    try testing.expectEqualStrings("current", items[2].hint);
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.dialogs.isEmpty());
     try testing.expectEqual(2, tui.workspace.panes.items.len);
-    try testing.expectEqualStrings("a/b", tui.agentOf(tui.pane.feed));
-    try testing.expectEqualStrings("a/b", lastMethod(&harness).replay.agent);
+    try testing.expectEqualStrings("s/2", tui.agentOf(tui.pane.feed));
+    try testing.expectEqualStrings("s/2", lastMethod(&harness).replay.agent);
 
-    // Switching back to "main" unsubscribes from "a/b" and reuses root's feed.
+    // Switching back to "main" unsubscribes from "s/2" and reuses root's feed.
     try testing.expect(try tui.handle(ctrl('s')));
     try harness.key('a');
     try typeFilter(tui, "main");
@@ -6368,7 +6452,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try testing.expect(tui.pane != root);
     try testing.expectEqual(root.feed, tui.pane.feed);
     try testing.expectEqual(2, tui.workspace.panes.items.len);
-    try testing.expectEqualStrings("a/b", lastMethod(&harness).unsubscribe);
+    try testing.expectEqualStrings("s/2", lastMethod(&harness).unsubscribe);
 }
 
 test "two panes on one agent show the same messages and keep their own draft and scroll" {

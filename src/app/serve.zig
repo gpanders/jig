@@ -1025,6 +1025,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .cwd = options.cwd,
         .session_id = options.session_id,
         .title = if (options.earlier.*) |loaded_session| loaded_session.title orelse "" else "",
+        .last_active_ms = if (options.earlier.*) |loaded_session| loaded_session.last_time_ms else 0,
         .places = options.places,
         .journal = options.journal,
         .session_dir = options.session_dir,

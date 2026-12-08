@@ -95,6 +95,8 @@ caller: ?[]const u8 = null,
 call_id: []const u8 = "",
 /// How many agents sit above the session's agent. The root session is at 0.
 depth: u32 = 0,
+/// Unix milliseconds when this session was last active, loaded from its journal.
+last_active_ms: i64 = 0,
 /// A child agent session's last problem, for its result.
 problem: std.ArrayList(u8) = .empty,
 /// Whether the UI shows nothing of the session.
@@ -220,6 +222,7 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     }
     self.number = options.number;
     self.loaded = false;
+    self.last_active_ms = options.loaded.last_time_ms;
     self.used = try meter.cloneUsed(gpa, options.loaded.used);
     if (options.loaded.last_request) |last| {
         const window = window: {

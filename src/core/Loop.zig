@@ -1094,6 +1094,7 @@ pub const Node = struct {
     return_to: ?u32 = null,
     hook_prompts: Core.Prompts = .{},
     run_started_ms: ?i64 = null,
+    active_ms: i64 = 0,
     calls: u32 = 0,
     compacting: bool = false,
     manual_compact: bool = false,
@@ -1165,6 +1166,7 @@ pub const Node = struct {
             .call_actions = &session.call_actions,
             .parent = parent,
             .journal = if (parent == null) null else session.journal,
+            .active_ms = session.last_active_ms,
         };
     }
 
@@ -1187,6 +1189,7 @@ pub const Node = struct {
             .cwd = self.cwd,
             .status = self.statusView(),
             .calls = self.calls,
+            .active_ms = self.active_ms,
         };
         const core = self.loop.core;
         const selected = core.selectionWith(self.id) orelse return agent;
@@ -4046,6 +4049,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.* = .init(self, session, parent);
     child.title = child_title;
     child.cwd = child_cwd;
+    child.active_ms = std.Io.Clock.real.now(core.io).toMilliseconds();
     session.out = child.directSink();
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.free(child.title);
@@ -4267,7 +4271,9 @@ fn startActivity(self: *Loop, agent: *Node) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     if (agent.run_started_ms == null) {
-        agent.run_started_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
+        const now_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
+        agent.run_started_ms = now_ms;
+        agent.active_ms = now_ms;
         agent.calls = 0;
     }
     self.publish();
@@ -4289,6 +4295,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.run_started_ms = null;
+    agent.active_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
     agent.return_to = null;
     const reason: protocol.RunEnd.Reason = if (agent.machine.paused_for_restart)
         .paused

@@ -412,6 +412,8 @@ pub const Loaded = struct {
     last_request: ?Request,
     /// The id of the last record. Null when the file has no record.
     leaf: ?u32,
+    /// The newest record timestamp in Unix milliseconds, or 0 when unknown.
+    last_time_ms: i64 = 0,
     /// Whether the latest restart record asked the next core to resume the run.
     resume_run: bool = false,
     /// How many bytes of the text are whole lines.
@@ -1269,6 +1271,7 @@ fn parseLinearReader(
     var last_request_model: ?[]u8 = null;
     errdefer if (last_request_model) |m| gpa.free(m);
     var last_request_usage: provider.Usage = .{};
+    var last_time_ms: i64 = 0;
     var resume_run = false;
 
     var trailing_assistant: ?usize = null;
@@ -1305,6 +1308,7 @@ fn parseLinearReader(
                 return err;
             };
             header_id = try gpa.dupe(u8, head.id);
+            last_time_ms = @max(last_time_ms, head.time);
             if (load_meta and head.cwd.len > 0) header_cwd = try gpa.dupe(u8, head.cwd);
             if (load_meta) {
                 meta = try deep.dupe(gpa, AgentMeta{
@@ -1345,6 +1349,7 @@ fn parseLinearReader(
                     .images = record.images,
                 };
                 try appendOwned(gpa, &history, record.id, .{ .user = prompt });
+                last_time_ms = @max(last_time_ms, record.time);
                 resume_run = false;
                 trailing_assistant = null;
                 trailing_answered = 0;
@@ -1373,6 +1378,7 @@ fn parseLinearReader(
                     .tool_calls = calls,
                     .state = raw.state,
                 } });
+                last_time_ms = @max(last_time_ms, raw.time);
                 resume_run = false;
                 trailing_assistant = history.len - 1;
                 trailing_answered = 0;
@@ -1407,6 +1413,7 @@ fn parseLinearReader(
                     .text = model.text,
                     .images = model.images,
                 } });
+                last_time_ms = @max(last_time_ms, raw.time);
                 resume_run = false;
             },
             .nested_call, .display => {
@@ -1559,6 +1566,7 @@ fn parseLinearReader(
             .title = renamed_title,
             .used = used,
             .leaf = leaf,
+            .last_time_ms = last_time_ms,
             .resume_run = resume_run,
             .valid_len = valid_len,
         },
@@ -1579,7 +1587,22 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     var moved: ?Cwd = null;
     var renamed: ?Title = null;
     var resume_run = false;
+    var last_time_ms: i64 = 0;
     for (file.path) |entry| {
+        const entry_time: i64 = switch (entry) {
+            .user => |r| r.time,
+            .assistant => |r| r.time,
+            .tool_result => |r| r.time,
+            .compaction => |r| r.time,
+            .event => |r| r.time,
+            .selection => |r| r.time,
+            .cwd => |r| r.time,
+            .title => |r| r.time,
+            .restart => |r| r.time,
+            .usage => |r| r.time,
+            .nested_call, .display => 0,
+        };
+        last_time_ms = @max(last_time_ms, entry_time);
         if (try recordToMessage(arena, entry)) |item| {
             try appendOwned(gpa, &history, item.id, item.message);
             resume_run = false;
@@ -1634,6 +1657,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
         .title = title,
         .used = used,
         .leaf = file.leaf,
+        .last_time_ms = last_time_ms,
         .resume_run = resume_run,
         .valid_len = file.valid_len,
     };

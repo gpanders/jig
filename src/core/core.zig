@@ -407,6 +407,8 @@ pub const Core = struct {
         session_id: []const u8 = "",
         /// The root agent's initial title. Copied by `init`.
         title: []const u8 = "",
+        /// Unix milliseconds when the root session was last active.
+        last_active_ms: i64 = 0,
         /// The core got its first client when it started, so it ends once
         /// no client is left.
         ends_alone: bool = false,
@@ -655,6 +657,7 @@ pub const Core = struct {
             .core = self,
             .id = sid,
             .title = root_title,
+            .last_active_ms = options.last_active_ms,
             .place = &self.first_place,
             .history = options.history.toMultiArrayList(),
             .next_id = Session.nextId(options.history, options.journal),
@@ -15451,10 +15454,12 @@ test "after a restart, the child agents of the session's files are in the tree, 
         try harness.sendFrom(listing.deliveries(), .{ .attach = .{} });
         try listing.waitFor(.response, 1);
         const listed = try arena.dupe(protocol.Agent, listing.events.items[0].response.outcome.result.attach.agents);
-        for (listed) |*agent| {
+        for (listed, 0..) |*agent, idx| {
             try testing.expectEqual(.idle, agent.status.state);
+            if (idx > 0) try testing.expect(agent.active_ms > 0);
             agent.status = .{};
             agent.model = "";
+            agent.active_ms = 0;
         }
         try testing.expectEqualDeep(&[_]protocol.Agent{
             .{ .id = sid, .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work", .model = "" },

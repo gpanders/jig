@@ -649,11 +649,29 @@ fn matches(options: []const Option, filter: []const u8, index: u32) bool {
     return any_token or true;
 }
 
+fn matchRank(option: Option, trimmed: []const u8) u8 {
+    if (std.ascii.eqlIgnoreCase(option.label, trimmed)) return 0;
+    if (std.ascii.startsWithIgnoreCase(option.label, trimmed)) return 1;
+    if (std.ascii.findIgnoreCase(option.label, trimmed) != null) return 2;
+    return 3;
+}
+
 fn firstMatch(options: []const Option, filter: []const u8) ?u32 {
+    const trimmed = std.mem.trim(u8, filter, " \t");
+    var best: ?u32 = null;
+    var best_rank: u8 = 4;
     for (0..options.len) |index| {
-        if (matches(options, filter, @intCast(index))) return @intCast(index);
+        const idx: u32 = @intCast(index);
+        if (!matches(options, filter, idx)) continue;
+        if (trimmed.len == 0) return idx;
+        const rank = matchRank(options[index], trimmed);
+        if (rank < best_rank) {
+            best = idx;
+            best_rank = rank;
+            if (rank == 0) return idx;
+        }
     }
-    return null;
+    return best;
 }
 
 /// The next matching option after or before `from`, wrapping around.
