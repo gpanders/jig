@@ -236,25 +236,34 @@ fn entryOrder(_: void, a: Entry, b: Entry) bool {
     return std.mem.order(u8, a.id, b.id) == .gt;
 }
 
-const probe_timeout_ms: c_int = 250;
+const probe_timeout_ms = 250;
 
 /// Connects to `socket_path`, sends a single `status` request, and returns the
 /// parsed `SessionInfo`. Returns null if the core is unreachable or slow.
 pub fn probeSocket(gpa: Allocator, io: Io, socket_path: []const u8) ?protocol.SessionInfo {
     const address = runtime.unixAddress(socket_path) catch return null;
     const stream = address.connect(io) catch return null;
-    const file: Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
-    defer file.close(io);
+    defer stream.close(io);
+    var timer = io.concurrent(hangUpLate, .{ io, stream }) catch return null;
+    defer timer.cancel(io);
+    return askStatus(gpa, io, stream);
+}
 
-    if (!setSocketTimeout(file.handle, probe_timeout_ms)) return null;
+/// Shuts `stream` down after the probe timeout, which ends a read that waits on it.
+fn hangUpLate(io: Io, stream: Io.net.Stream) void {
+    io.sleep(.fromMilliseconds(probe_timeout_ms), .awake) catch return;
+    // ziglint-ignore: Z026
+    stream.shutdown(io, .both) catch {};
+}
 
+fn askStatus(gpa: Allocator, io: Io, stream: Io.net.Stream) ?protocol.SessionInfo {
     var write_buf: [128]u8 = undefined;
-    var writer = file.writerStreaming(io, &write_buf);
+    var writer = stream.writer(io, &write_buf);
     wire.writeRequest(&writer.interface, .{ .id = 0, .method = .status }) catch return null;
     writer.interface.flush() catch return null;
 
     var read_buf: [4096]u8 = undefined;
-    var reader = file.readerStreaming(io, &read_buf);
+    var reader = stream.reader(io, &read_buf);
     var line: Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
     _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(64 * 1024)) catch return null;
@@ -287,24 +296,59 @@ fn probeMethod(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(protocol.Re
     return if (id == 0) .status else null;
 }
 
-fn setSocketTimeout(fd: std.posix.fd_t, ms: c_int) bool {
-    const tv: std.posix.timeval = .{
-        .sec = @divTrunc(ms, 1000),
-        .usec = @rem(ms, 1000) * 1000,
-    };
-    const rcv = std.c.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        @ptrCast(&tv),
-        @sizeOf(std.posix.timeval),
-    );
-    const snd = std.c.setsockopt(
-        fd,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.SNDTIMEO,
-        @ptrCast(&tv),
-        @sizeOf(std.posix.timeval),
-    );
-    return rcv == 0 and snd == 0;
+const testing = std.testing;
+const helpers = @import("../testing.zig");
+
+/// Answers one `status` request on `server` with a session id, or holds the
+/// connection without an answer until canceled.
+fn serveStatus(io: Io, server: *Io.net.Server, answers: bool) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var in_buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    _ = try reader.interface.takeDelimiterInclusive('\n');
+    if (!answers) {
+        try io.sleep(.fromSeconds(60), .awake);
+        return;
+    }
+    var out_buffer: [256]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    const outcome: protocol.Response.Outcome = .{ .result = .{ .status = .{ .id = "s1" } } };
+    try wire.writeMessage(&writer.interface, .{ .response = .{ .id = 0, .outcome = outcome } });
+    try writer.interface.flush();
+}
+
+fn checkProbe(io: Io, dir: []const u8) !void {
+    var buffer: [Io.net.UnixAddress.max_len]u8 = undefined;
+    const path = try std.mem.print(&buffer, "{s}/sock", .{dir});
+    var server = try (try runtime.unixAddress(path)).listen(io, .{});
+    defer server.deinit(io);
+    var serving = try io.concurrent(serveStatus, .{ io, &server, true });
+    defer serving.cancel(io) catch {};
+
+    const info = probeSocket(testing.allocator, io, path) orelse return error.TestUnexpectedResult;
+    defer info.deinit(testing.allocator);
+    try testing.expectEqualStrings("s1", info.id);
+}
+
+test "a probe returns the status of a core that answers" {
+    try helpers.Sim.onRealAndSimulated(checkProbe);
+}
+
+test "a probe of a core that does not answer gives up after its timeout" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
+    try Io.Dir.cwd().createDirPath(io, "run");
+    var server = try (try runtime.unixAddress("run/sock")).listen(io, .{});
+    defer server.deinit(io);
+    var serving = try io.concurrent(serveStatus, .{ io, &server, false });
+    defer serving.cancel(io) catch {};
+
+    const start = Io.Clock.awake.now(io);
+    try testing.expectEqual(null, probeSocket(testing.allocator, io, "run/sock"));
+    const waited = start.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+    try testing.expect(waited >= probe_timeout_ms);
+    try testing.expect(waited < 2 * probe_timeout_ms);
 }
