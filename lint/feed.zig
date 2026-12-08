@@ -1,6 +1,5 @@
-//! Writes the "what changed" site: a page for each digest of new commits,
-//! an index of the digests, an Atom feed and `feed.json`, which the next
-//! run reads to find the commits that are new.
+//! Writes the "what changed" site: a digest page for new commits, a digest
+//! index, an Atom feed, and `feed.json` for tracking seen commits across runs.
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,7 +21,7 @@ pub const Commit = struct {
     files: []const File,
 };
 
-/// The commits of one run, newest first.
+/// Commits from one run, newest first.
 pub const Digest = struct {
     id: []const u8,
     commits: []const Commit,
@@ -46,7 +45,7 @@ const template =
     \\++ ",\"date\":" ++ json(author.timestamp().utc().format("%Y-%m-%dT%H:%M:%SZ"))
     \\++ ",\"subject\":" ++ json(description.first_line())
     \\++ ",\"files\":[" ++ self.diff().stat().files().map(|f|
-    \\  "{\"path\":" ++ json(f.path().display())
+    \\  "{\"path\":" ++ json(f.path())
     \\  ++ ",\"added\":" ++ f.lines_added()
     \\  ++ ",\"removed\":" ++ f.lines_removed() ++ "}").join(",")
     \\++ "]}\n"
@@ -83,9 +82,17 @@ pub fn main(init: std.process.Init) !void {
         else => fatal("feed.json: {t}", .{err}),
     };
     const log = try std.process.run(arena, io, .{
-        .argv = &.{ "jj", "log", "--no-graph", "--ignore-working-copy", "-r", try revset(arena, old), "-T", template },
+        .argv = &.{
+            "jj", "log",                  "--color=never", "--no-graph", "--ignore-working-copy",
+            "-r", try revset(arena, old), "-T",            template,
+        },
+        .stdout_limit = .limited(64 << 20),
+        .stderr_limit = .limited(1 << 20),
     });
-    if (!std.meta.eql(log.term, std.process.Child.Term{ .exited = 0 })) fatal("jj log: {s}", .{log.stderr});
+    if (!std.meta.eql(log.term, std.process.Child.Term{ .exited = 0 })) {
+        if (log.stderr.len > 0) fatal("jj log ({any}): {s}", .{ log.term, log.stderr });
+        fatal("jj log failed ({any})", .{log.term});
+    }
     const commits = try parseCommits(arena, log.stdout);
     if (commits.len == 0) {
         std.log.info("no new commits", .{});
@@ -117,7 +124,7 @@ fn fatal(comptime format: []const u8, args: anytype) noreturn {
     std.process.exit(2);
 }
 
-/// Returns the module of a repository path: the directory under `src/`,
+/// Returns a repository path's module: the directory under `src/`,
 /// else the top directory, else "root".
 pub fn moduleOf(path: []const u8) []const u8 {
     const top_end = std.mem.findScalar(u8, path, '/') orelse return "root";
@@ -145,7 +152,7 @@ fn stringLessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// Returns the modules the commits change, sorted by name.
+/// Returns the modules changed by `commits`, sorted by name.
 pub fn modules(arena: Allocator, commits: []const Commit) Allocator.Error![]const Module {
     var found: std.array_hash_map.String(Module) = .empty;
     for (commits) |commit| {
@@ -171,11 +178,13 @@ fn moduleLessThan(_: void, a: Module, b: Module) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-/// Returns the jj revset of the commits on master after the feed's newest
-/// commit, or of the latest commits on master when the feed is empty.
+/// Returns the jj revset for master commits after the feed's newest commit,
+/// or recent master commits when the feed has no commits.
 pub fn revset(arena: Allocator, feed: Feed) Allocator.Error![]const u8 {
-    if (feed.digests.len == 0) return "ancestors(master, 30) ~ root()";
-    return arena.print("{s}..master", .{feed.digests[0].commits[0].change});
+    for (feed.digests) |digest| {
+        if (digest.commits.len > 0) return arena.print("{s}..master", .{digest.commits[0].change});
+    }
+    return "ancestors(master, 30) ~ root()";
 }
 
 /// Parses one JSON commit on each line.
@@ -186,9 +195,18 @@ pub fn parseCommits(arena: Allocator, text: []const u8) ![]const Commit {
     return commits.items;
 }
 
-/// Returns the date and the short change ID of the newest commit.
+/// Returns the newest commit's date and short change ID.
 pub fn digestId(arena: Allocator, commits: []const Commit) Allocator.Error![]const u8 {
-    return arena.print("{s}-{s}", .{ commits[0].date[0..10], commits[0].change[0..8] });
+    if (commits.len == 0) return "empty";
+    return arena.print("{s}-{s}", .{ datePrefix(commits[0].date), shortChange(commits[0].change) });
+}
+
+fn datePrefix(text: []const u8) []const u8 {
+    return text[0..@min(text.len, 10)];
+}
+
+fn shortChange(text: []const u8) []const u8 {
+    return text[0..@min(text.len, 8)];
 }
 
 fn noun(count: usize) []const u8 {
@@ -213,21 +231,46 @@ fn escape(text: []const u8) Escaped {
     return .{ .text = text };
 }
 
+const UrlPath = struct {
+    text: []const u8,
+
+    pub fn format(path: UrlPath, writer: *Io.Writer) Io.Writer.Error!void {
+        for (path.text) |byte| {
+            const safe = std.ascii.isAlphanumeric(byte) or switch (byte) {
+                '/', '-', '.', '_', '~' => true,
+                else => false,
+            };
+            if (safe) {
+                try writer.writeByte(byte);
+            } else {
+                try writer.print("%{X:0>2}", .{byte});
+            }
+        }
+    }
+};
+
+fn urlPath(text: []const u8) UrlPath {
+    return .{ .text = text };
+}
+
 fn writeSummary(writer: *Io.Writer, arena: Allocator, commits: []const Commit) !void {
-    try writer.print("{d} {s} in ", .{ commits.len, noun(commits.len) });
-    for (try modules(arena, commits), 0..) |module, index| {
+    const mods = try modules(arena, commits);
+    try writer.print("{d} {s}", .{ commits.len, noun(commits.len) });
+    if (mods.len == 0) return;
+    try writer.writeAll(" in ");
+    for (mods, 0..) |module, index| {
         try writer.print("{s}{f}", .{ if (index == 0) "" else ", ", escape(module.name) });
     }
 }
 
-/// Writes the HTML page of one digest.
+/// Writes one digest's HTML page.
 pub fn writeDigest(writer: *Io.Writer, arena: Allocator, digest: Digest) !void {
     const count = digest.commits.len;
-    const date = digest.id[0..10];
+    const date = datePrefix(digest.id);
     try writer.writeAll(head);
-    try writer.print("<title>jig: {d} {s} on {s}</title>\n", .{ count, noun(count), date });
-    try writer.print("<p><a href=\"../\">All changes</a></p>\n<h1>{d} {s} on {s}</h1>\n", .{
-        count, noun(count), date,
+    try writer.print("<title>jig: {d} {s} on {f}</title>\n", .{ count, noun(count), escape(date) });
+    try writer.print("<p><a href=\"../\">All changes</a></p>\n<h1>{d} {s} on {f}</h1>\n", .{
+        count, noun(count), escape(date),
     });
     try writer.writeAll("<p>Show a module: <button data-module=\"\">all</button>\n");
     for (try modules(arena, digest.commits)) |module| {
@@ -242,21 +285,21 @@ pub fn writeDigest(writer: *Io.Writer, arena: Allocator, digest: Digest) !void {
     for (digest.commits) |commit| {
         try writer.writeAll("<li class=\"commit\" data-modules=\" ");
         for (try commitModules(arena, commit)) |name| try writer.print("{f} ", .{escape(name)});
-        try writer.print("\"><details><summary><a href=\"{s}/commit/{s}\">{f}</a> {s}</summary>\n<ul>\n", .{
-            repo_url, commit.commit, escape(commit.subject), commit.date[0..10],
+        try writer.print("\"><details><summary><a href=\"{s}/commit/{f}\">{f}</a> {f}</summary>\n<ul>\n", .{
+            repo_url, urlPath(commit.commit), escape(commit.subject), escape(datePrefix(commit.date)),
         });
         for (commit.files) |file| {
-            try writer.print("<li><a href=\"{s}/blob/{s}/{f}\">{f}</a> +{d} -{d}</li>\n", .{
-                repo_url, commit.commit, escape(file.path), escape(file.path), file.added, file.removed,
+            try writer.print("<li><a href=\"{s}/blob/{f}/{f}\">{f}</a> +{d} -{d}</li>\n", .{
+                repo_url, urlPath(commit.commit), urlPath(file.path), escape(file.path), file.added, file.removed,
             });
         }
 
         try writer.writeAll("</ul>\n</details></li>\n");
     }
 
-    try writer.writeAll("</ol>\n<script>\n");
-    try writer.print("localStorage.setItem(\"seen:{s}\", \"1\")\n", .{digest.id});
+    try writer.print("</ol>\n<script data-id=\"{f}\">\n", .{escape(digest.id)});
     try writer.writeAll(
+        \\localStorage.setItem("seen:" + document.currentScript.dataset.id, "1")
         \\for (const button of document.querySelectorAll("button[data-module]")) {
         \\  button.onclick = () => {
         \\    const name = button.dataset.module
@@ -270,7 +313,7 @@ pub fn writeDigest(writer: *Io.Writer, arena: Allocator, digest: Digest) !void {
     );
 }
 
-/// Writes the HTML index of the digests.
+/// Writes the digest index HTML page.
 pub fn writeIndex(writer: *Io.Writer, arena: Allocator, feed: Feed) !void {
     try writer.writeAll(head);
     try writer.writeAll(
@@ -281,8 +324,8 @@ pub fn writeIndex(writer: *Io.Writer, arena: Allocator, feed: Feed) !void {
         \\
     );
     for (feed.digests) |digest| {
-        try writer.print("<li data-id=\"{s}\"><a href=\"d/{s}.html\">{s}</a>: ", .{
-            digest.id, digest.id, digest.id[0..10],
+        try writer.print("<li data-id=\"{f}\"><a href=\"d/{f}.html\">{f}</a>: ", .{
+            escape(digest.id), urlPath(digest.id), escape(datePrefix(digest.id)),
         });
         try writeSummary(writer, arena, digest.commits);
         try writer.writeAll("</li>\n");
@@ -301,26 +344,30 @@ pub fn writeIndex(writer: *Io.Writer, arena: Allocator, feed: Feed) !void {
 
 /// Writes the digests as an Atom feed.
 pub fn writeAtom(writer: *Io.Writer, arena: Allocator, feed: Feed) !void {
+    const latest_date: []const u8 = for (feed.digests) |digest| {
+        if (digest.commits.len > 0) break digest.commits[0].date;
+    } else "";
     try writer.print(
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<feed xmlns="http://www.w3.org/2005/Atom">
         \\<title>What changed in jig</title>
         \\<id>{s}</id>
-        \\<updated>{s}</updated>
+        \\<updated>{f}</updated>
         \\<author><name>jig</name></author>
         \\<link href="index.html"/>
         \\
-    , .{ repo_url, feed.digests[0].commits[0].date });
+    , .{ repo_url, escape(latest_date) });
     for (feed.digests) |digest| {
+        const entry_date = if (digest.commits.len > 0) digest.commits[0].date else "";
         try writer.writeAll("<entry>\n<title>");
         try writeSummary(writer, arena, digest.commits);
         try writer.print(
             \\</title>
-            \\<id>{s}#{s}</id>
-            \\<updated>{s}</updated>
-            \\<link href="d/{s}.html"/>
+            \\<id>{s}#{f}</id>
+            \\<updated>{f}</updated>
+            \\<link href="d/{f}.html"/>
             \\<summary>
-        , .{ repo_url, digest.id, digest.commits[0].date, digest.id });
+        , .{ repo_url, escape(digest.id), escape(entry_date), urlPath(digest.id) });
         for (digest.commits, 0..) |commit, index| {
             try writer.print("{s}{f}", .{ if (index == 0) "" else "\n", escape(commit.subject) });
         }
@@ -415,7 +462,8 @@ test "a digest page links each commit and file and escapes the text" {
         "<a href=\"" ++ repo_url ++ "/commit/eab7721d\">Report &lt;slow&gt; frames</a>",
         "<a href=\"" ++ repo_url ++ "/blob/cf01b10c/lint/review.zig\">lint/review.zig</a> +185 -0",
         "Write facts &amp; links",
-        "localStorage.setItem(\"seen:2026-12-08-tkmsvmkp\", \"1\")",
+        "<script data-id=\"2026-12-08-tkmsvmkp\">",
+        "localStorage.setItem(\"seen:\" + document.currentScript.dataset.id, \"1\")",
     };
     for (expected) |text| {
         if (std.mem.find(u8, page, text) == null) {
@@ -461,4 +509,41 @@ test "the Atom feed has an entry for each digest" {
         \\</feed>
         \\
     , out.written());
+}
+
+test "digest rendering escapes special characters, encodes URL paths, and handles empty commits" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const special: Digest = .{
+        .id = "bad\"</script>",
+        .commits = &.{.{
+            .change = "abc",
+            .commit = "123",
+            .date = "2026",
+            .subject = "empty",
+            .files = &.{.{ .path = "docs/a #1?x%20.md", .added = 1, .removed = 0 }},
+        }},
+    };
+    var page: Io.Writer.Allocating = .init(arena.allocator());
+    try writeDigest(&page.writer, arena.allocator(), special);
+    try testing.expect(std.mem.find(u8, page.written(), "<script data-id=\"bad&quot;&lt;/script&gt;\">") != null);
+    try testing.expect(std.mem.find(u8, page.written(), "/blob/123/docs/a%20%231%3Fx%2520.md\">") != null);
+
+    const no_files: Digest = .{
+        .id = "2026-12-08-empty",
+        .commits = &.{.{
+            .change = "abcdefgh",
+            .commit = "1234",
+            .date = "2026-12-08T00:00:00Z",
+            .subject = "Empty commit",
+            .files = &.{},
+        }},
+    };
+    var idx: Io.Writer.Allocating = .init(arena.allocator());
+    try writeIndex(&idx.writer, arena.allocator(), .{ .digests = &.{no_files} });
+    try testing.expect(std.mem.find(u8, idx.written(), "1 commit</li>") != null);
+
+    var empty_atom: Io.Writer.Allocating = .init(arena.allocator());
+    try writeAtom(&empty_atom.writer, arena.allocator(), .{});
+    try testing.expect(std.mem.find(u8, empty_atom.written(), "<updated></updated>") != null);
 }

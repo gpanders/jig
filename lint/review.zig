@@ -88,12 +88,19 @@ pub fn files(arena: Allocator, sources: []const Source) Allocator.Error![]const 
         if (text.len > 0 and text[text.len - 1] != '\n') lines += 1;
 
         var tests: u32 = 0;
+        var prev_last: ?usize = null;
         for (ast.rootDecls()) |decl| {
             if (ast.nodeTag(decl) != .test_decl) continue;
             const first = ast.tokenStart(ast.firstToken(decl));
             const last = ast.tokenStart(ast.lastToken(decl));
-            tests += @intCast(std.mem.countScalar(u8, text[first..last], '\n') + 1);
+            const same_line = if (prev_last) |prev|
+                std.mem.findScalar(u8, text[prev..first], '\n') == null
+            else
+                false;
+            tests += @intCast(std.mem.countScalar(u8, text[first..last], '\n') + @intFromBool(!same_line));
+            prev_last = last;
         }
+        std.debug.assert(tests <= lines);
 
         file.* = .{ .path = source.path, .lines = lines, .tests = tests };
     }
@@ -247,6 +254,7 @@ test "each source file is listed by path with its line count and its test lines"
         \\}
         \\
         \\test {}
+        \\test {} test {}
         \\
     ;
     const sources: []const Source = &.{
@@ -263,6 +271,6 @@ test "each source file is listed by path with its line count and its test lines"
     try testing.expectEqual(0, listed[1].lines);
     try testing.expectEqual(0, listed[1].tests);
     try testing.expectEqualStrings("tui/tui.zig", listed[2].path);
-    try testing.expectEqual(7, listed[2].lines);
-    try testing.expectEqual(4, listed[2].tests);
+    try testing.expectEqual(8, listed[2].lines);
+    try testing.expectEqual(5, listed[2].tests);
 }

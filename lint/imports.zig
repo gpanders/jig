@@ -89,14 +89,14 @@ fn checkFile(
         try findings.append(arena, .{
             .code = code,
             .path = shown,
-            .line = import.line,
+            .line = ast.tokenLocation(0, import.token).line + 1,
             .message = try arena.print("{s}/ may not import {s}", .{ from.name, import.path }),
         });
     }
 }
 
 const Import = struct {
-    line: usize,
+    token: Ast.TokenIndex,
     path: []const u8,
 };
 
@@ -111,7 +111,7 @@ fn importsOf(arena: Allocator, path: []const u8, ast: Ast) Allocator.Error![]con
         const target = literal[1 .. literal.len - 1];
         if (!std.mem.endsWith(u8, target, ".zig")) continue;
         const resolved = try resolve(arena, path, target) orelse continue;
-        try found.append(arena, .{ .line = ast.tokenLocation(0, @intCast(index)).line + 1, .path = resolved });
+        try found.append(arena, .{ .token = @intCast(index), .path = resolved });
     }
 
     return found.items;

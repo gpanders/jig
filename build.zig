@@ -236,7 +236,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_review = b.addRunArtifact(b.addExecutable(.{ .name = "review", .root_module = review_module }));
     run_review.setCwd(b.path("."));
-    run_review.addArg("lint/config.zon");
+    run_review.addFileArg(b.path("lint/config.zon"));
+    addFileInputs(b, run_review, "src");
     const review_dir = run_review.addOutputDirectoryArg2("review", .{});
     const install_review = b.addInstallDirectory(.{
         .source_dir = review_dir,
