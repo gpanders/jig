@@ -1,12 +1,24 @@
 <script lang="ts">
   import { resolve } from "$app/paths";
+  import { page } from "$app/state";
   import { commit, repo } from "#lib/repo.ts";
+
+  const links = [
+    { href: resolve("/"), label: "Guide", match: (id: string) => id === "/" || id === "/[slug]" },
+    { href: resolve("/map"), label: "Module map", match: (id: string) => id === "/map" },
+    { href: resolve("/changes"), label: "Changes", match: (id: string) => id.startsWith("/changes") },
+  ];
 
   let { children } = $props();
 </script>
 
 <header>
   <a class="title" href={resolve("/")}>jig</a>
+  <nav>
+    {#each links as link (link.href)}
+      <a href={link.href} aria-current={link.match(page.route.id ?? "") ? "page" : undefined}>{link.label}</a>
+    {/each}
+  </nav>
   <span class="built">
     built at <a href={commit === "master" ? `${repo}/tree/master` : `${repo}/commit/${commit}`}><code>{commit.slice(0, 8)}</code></a>
     · <a href="{repo}/tree/master">master</a>
@@ -68,6 +80,10 @@
     font-size: 0.9em;
   }
 
+  :global(.prose) {
+    overflow-wrap: break-word;
+  }
+
   :global(.prose h1) {
     font-size: 1.7rem;
     letter-spacing: -0.02em;
@@ -85,6 +101,8 @@
   }
 
   :global(.prose table) {
+    display: block;
+    overflow-x: auto;
     border-collapse: collapse;
     margin: 1rem 0;
     font-size: 0.9rem;
@@ -115,9 +133,9 @@
 
   header {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
-    justify-content: space-between;
-    gap: 1rem;
+    gap: 0.5rem 1.5rem;
     max-width: 72rem;
     margin: 0 auto;
     padding: 1.25rem 1.5rem 0;
@@ -130,14 +148,50 @@
     letter-spacing: -0.01em;
   }
 
+  header nav {
+    display: flex;
+    gap: 1.25rem;
+    flex: 1;
+  }
+
+  header nav a {
+    color: var(--muted);
+  }
+
+  header nav a[aria-current="page"] {
+    color: var(--fg);
+    font-weight: 600;
+  }
+
   .built {
     color: var(--muted);
     font-size: 0.85rem;
   }
 
+
+
   main {
     max-width: 72rem;
     margin: 0 auto;
     padding: 1rem 1.5rem 3rem;
+  }
+
+  @media (max-width: 600px) {
+    header {
+      padding: 1rem 1rem 0;
+    }
+
+    header nav {
+      order: 1;
+      flex-basis: 100%;
+    }
+
+    .built {
+      margin-left: auto;
+    }
+
+    main {
+      padding: 1rem 1rem 3rem;
+    }
   }
 </style>

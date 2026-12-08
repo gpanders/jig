@@ -30,12 +30,23 @@
   .digests {
     list-style: none;
     padding: 0;
-    line-height: 2;
+    line-height: 1.6;
+  }
+
+  .digests li {
+    margin-bottom: 0.6rem;
   }
 
   .count,
   .subject {
     color: var(--muted);
     margin-left: 0.75rem;
+  }
+
+  @media (max-width: 600px) {
+    .subject {
+      display: block;
+      margin-left: 0;
+    }
   }
 </style>

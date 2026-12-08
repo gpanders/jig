@@ -21,7 +21,7 @@
 </svelte:head>
 
 <div class="page">
-  <nav>
+  {#snippet contents()}
     <ol>
       {#each pages.sections as s (s.slug)}
         <li class:current={s.slug === section.slug}>
@@ -29,7 +29,13 @@
         </li>
       {/each}
     </ol>
-  </nav>
+  {/snippet}
+
+  <nav class="side">{@render contents()}</nav>
+  <details class="toc">
+    <summary>Contents</summary>
+    {@render contents()}
+  </details>
 
   <article class="prose">
     {#each parts as part, i (i)}
@@ -54,27 +60,43 @@
     align-items: start;
   }
 
-  nav {
+  .side {
     position: sticky;
     top: 1rem;
     font-size: 0.88rem;
   }
 
-  nav ol {
+  .toc {
+    display: none;
+    font-size: 0.95rem;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 0.5rem;
+  }
+
+  .toc summary {
+    cursor: pointer;
+    color: var(--muted);
+  }
+
+  .toc ol {
+    margin-top: 0.5rem;
+  }
+
+  ol {
     list-style: none;
     margin: 0;
     padding: 0;
   }
 
-  nav li {
+  li {
     padding: 0.2rem 0;
   }
 
-  nav a {
+  li a {
     color: var(--muted);
   }
 
-  nav .current a {
+  .current a {
     color: var(--fg);
     font-weight: 600;
   }
@@ -94,11 +116,16 @@
 
   @media (max-width: 900px) {
     .page {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1rem;
     }
 
-    nav {
-      position: static;
+    .side {
+      display: none;
+    }
+
+    .toc {
+      display: block;
     }
   }
 </style>
