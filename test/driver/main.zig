@@ -7,7 +7,7 @@ const vaxis = @import("vaxis");
 const paths = Io.Dir.path;
 
 const usage = "usage: driver JIG DIR start | send JSON | settle [SECONDS] | state | " ++
-    "screen [COLSxROWS] | trace JSON | stop";
+    "screen [COLSxROWS [TEXT]] | trace JSON | stop";
 const wait_step: Io.Duration = .fromMilliseconds(20);
 const start_timeout: Io.Duration = .fromSeconds(10);
 const screen_quiet: Io.Duration = .fromMilliseconds(300);
@@ -53,9 +53,10 @@ pub fn main(init: std.process.Init) !void {
             break :blk state(arena, io, dir) catch |err| fatal("state: {t}", .{err});
         },
         .screen => blk: {
-            if (rest.len > 1) fatal(usage, .{});
-            const size = if (rest.len == 1) parseSize(rest[0]) orelse fatal(usage, .{}) else default_size;
-            break :blk screen(arena, io, dir, jig, size) catch |err| fatal("screen: {t}", .{err});
+            if (rest.len > 2) fatal(usage, .{});
+            const size = if (rest.len >= 1) parseSize(rest[0]) orelse fatal(usage, .{}) else default_size;
+            const until = if (rest.len == 2) rest[1] else null;
+            break :blk screen(arena, io, dir, jig, size, until) catch |err| fatal("screen: {t}", .{err});
         },
         .trace => blk: {
             if (rest.len != 1) fatal(usage, .{});
@@ -184,7 +185,14 @@ fn state(arena: Allocator, io: Io, dir: []const u8) ![]const u8 {
     return out.written();
 }
 
-fn screen(arena: Allocator, io: Io, dir: []const u8, jig: []const u8, size: vaxis.Winsize) ![]const u8 {
+fn screen(
+    arena: Allocator,
+    io: Io,
+    dir: []const u8,
+    jig: []const u8,
+    size: vaxis.Winsize,
+    until: ?[]const u8,
+) ![]const u8 {
     const cwd = Io.Dir.cwd();
     const socket = try cwd.realPathFileAlloc(io, try socketPath(arena, io, dir), arena);
     const root = try cwd.realPathFileAlloc(io, dir, arena);
@@ -214,12 +222,19 @@ fn screen(arena: Allocator, io: Io, dir: []const u8, jig: []const u8, size: vaxi
             else => {},
         };
         if (changed) |at| {
-            if (at.untilNow(io, .awake).nanoseconds > screen_quiet.nanoseconds) break;
+            if (at.untilNow(io, .awake).nanoseconds > screen_quiet.nanoseconds) {
+                const text = try render(arena, io, &terminal);
+                const wanted = until orelse return text;
+                if (std.mem.find(u8, text, wanted) != null) return text;
+                changed = null;
+            }
         }
         if (began.untilNow(io, .awake).nanoseconds > start_timeout.nanoseconds) return error.Timeout;
         try io.sleep(wait_step, .awake);
     }
+}
 
+fn render(arena: Allocator, io: Io, terminal: *vaxis.widgets.Terminal) ![]const u8 {
     try terminal.back_mutex.lock(io);
     defer terminal.back_mutex.unlock(io);
     const shown = terminal.back_screen;
@@ -473,7 +488,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
         try testing.expectError(error.NotTraced, trace(arena, io, dir, submit));
     }
 
-    const shown = try screen(arena, io, dir, driver_options.jig_exe, parseSize("60x20").?);
+    const shown = try screen(arena, io, dir, driver_options.jig_exe, parseSize("60x20").?, "pong");
     try testing.expect(std.mem.find(u8, shown, "ping") != null);
     try testing.expect(std.mem.find(u8, shown, "pong") != null);
 

@@ -26,8 +26,9 @@ rm -rf /tmp/check
   deadline, for example when a dialog waits for an answer.
 - `state` prints `{"agents":[{"agent":...,"messages":[...]}]}`. Each
   message is a protocol message from a replay of that agent.
-- `screen [COLSxROWS]` attaches the TUI to the core in a pseudo-terminal,
-  waits until the screen stops changing, and prints it as text. The
+- `screen [COLSxROWS [TEXT]]` attaches the TUI to the core in a
+  pseudo-terminal, waits until the screen stops changing, and prints it
+  as text. With TEXT, it also waits until the screen shows TEXT. The
   default size is 80x24.
 - `trace JSON` sends one request like `send`, records the core with
   Instruments until the agents settle, and prints the count and duration
