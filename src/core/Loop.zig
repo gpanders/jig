@@ -873,6 +873,15 @@ const Calls = struct {
         return null;
     }
 
+    /// The running call of `agent` matching `call_id`, or its newest running call when `call_id` is null.
+    fn target(self: *const Calls, agent: *const Node, call_id: ?[]const u8) ?Running {
+        const wanted = call_id orelse return self.newest(agent);
+        for (self.running.items) |entry| {
+            if (entry.agent == agent and std.mem.eql(u8, entry.id, wanted)) return entry;
+        }
+        return null;
+    }
+
     /// Adds `call` of `agent` to the calls that have not started.
     fn addPending(
         self: *Calls,
@@ -1072,6 +1081,8 @@ pub const Node = struct {
     cwd: []u8 = &.{},
     /// Ends its run.
     abort: *Latch,
+    /// Per-call stop and detach controls for its running batch.
+    call_controls: *Session.CallControls,
     /// The actions for its running call.
     call_actions: *tools.Actions,
     /// The agent that started it. Null for the root.
@@ -1150,6 +1161,7 @@ pub const Node = struct {
             .call = session.call_id,
             .name = if (session.agent) |definition| definition.name else agents.default.name,
             .abort = &session.abort,
+            .call_controls = &session.call_controls,
             .call_actions = &session.call_actions,
             .parent = parent,
             .journal = if (parent == null) null else session.journal,
@@ -2401,13 +2413,46 @@ fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, ar
         if (self.selectionOf(agent).isNone()) return false;
         return self.startCompact(agent, args_json);
     }
-    const call = self.calls.newest(agent) orelse return false;
-    for (call.actions, 0..) |action, index| {
+    var args_arena: std.heap.ArenaAllocator = .init(core.gpa);
+    defer args_arena.deinit();
+    const target_id = parseCallId(args_arena.allocator(), args_json);
+    const call = self.calls.target(agent, target_id) orelse return false;
+    if (std.mem.eql(u8, name, actions.tool_stop.name)) {
+        for (call.actions) |action| {
+            if (std.mem.eql(u8, action.name, actions.tool_stop.name)) {
+                return agent.call_controls.stop(core.io, call.id);
+            }
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, name, actions.tool_background.name)) {
+        for (call.actions) |action| {
+            if (std.mem.eql(u8, action.name, actions.tool_background.name)) {
+                return agent.call_controls.background(core.io, call.id);
+            }
+        }
+        return false;
+    }
+    var custom_index: u8 = 0;
+    for (call.actions) |action| {
+        const is_generic = std.mem.eql(u8, action.name, actions.tool_stop.name) or
+            std.mem.eql(u8, action.name, actions.tool_background.name);
+        if (is_generic) continue;
+        defer custom_index += 1;
         if (!std.mem.eql(u8, name, action.name) and !protocol.isToolName(name, action.name)) continue;
-        const put = agent.call_actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
+        const put = agent.call_actions.putUncancelable(core.io, &.{custom_index}, 0) catch 0;
         return put == 1;
     }
     return false;
+}
+
+fn parseCallId(arena: Allocator, args_json: []const u8) ?[]const u8 {
+    if (args_json.len == 0) return null;
+    const Target = struct { call_id: ?[]const u8 = null };
+    const parsed = std.json.parseFromSliceLeaky(Target, arena, args_json, .{ .ignore_unknown_fields = true }) catch
+        return null;
+    const id = parsed.call_id orelse return null;
+    return if (id.len > 0) id else null;
 }
 
 fn rootAgent(self: *const Loop) *Node {
@@ -4531,6 +4576,8 @@ fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event
         // before tool_start publishes this call's actions, so no new action is dropped.
         var stale: [4]u8 = undefined;
         _ = session.call_actions.getUncancelable(core.io, &stale, 0) catch 0;
+        // ziglint-ignore: Z026
+        session.call_controls.prepare(session, batch) catch {};
         for (batch.calls, batch.results) |call, outcome| {
             if (outcome.state != .allowed) continue;
             // ziglint-ignore: Z026
@@ -4567,7 +4614,10 @@ fn stepEnded(agent: *Node) Run.Event {
     var batch = session.batch.?;
     switch (batch.step) {
         .check => return .checked,
-        .run => return .ran,
+        .run => {
+            session.call_controls.clear(session.core.gpa, session.core.io, &session.abort);
+            return .ran;
+        },
         .change => {},
     }
     session.batch = null;
@@ -5106,6 +5156,7 @@ test "the root takes no heap memory" {
         .session = null,
         .id = "",
         .abort = &test_abort,
+        .call_controls = undefined,
         .call_actions = undefined,
     };
     var tree: Tree = undefined;
@@ -5120,6 +5171,7 @@ test "agents keep the order that they started in" {
         .session = null,
         .id = "",
         .abort = &test_abort,
+        .call_controls = undefined,
         .call_actions = undefined,
     });
     var tree: Tree = undefined;
@@ -5136,6 +5188,7 @@ test "a full inline list reports running out of memory" {
         .session = null,
         .id = "",
         .abort = &test_abort,
+        .call_controls = undefined,
         .call_actions = undefined,
     });
     var tree: Tree = undefined;

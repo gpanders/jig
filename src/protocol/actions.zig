@@ -13,7 +13,7 @@ pub const Ended = @import("Ended.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Available = struct {
-    /// Action name (e.g. `interrupt` or `bash.background`).
+    /// Action name (e.g. `interrupt` or `tool.background`).
     name: []const u8,
     /// Human-readable label (e.g. `Run in background`).
     label: []const u8,
@@ -170,6 +170,18 @@ pub const compact: Available = .{
     .name = "compact",
     .label = "Compact",
     .description = "Summarize earlier conversation",
+};
+/// Stops a running foreground tool call without aborting the turn.
+pub const tool_stop: Available = .{
+    .name = "tool.stop",
+    .label = "Stop",
+    .description = "Stop the running tool call",
+};
+/// Moves a running foreground tool call to a background job.
+pub const tool_background: Available = .{
+    .name = "tool.background",
+    .label = "Run in background",
+    .description = "Move the running tool call to the background",
 };
 
 /// Dispatches the functions of extension actions asynchronously.

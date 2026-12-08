@@ -57,7 +57,7 @@ pub const ToolResult = struct {
     progress: []const u8 = "",
     progress_display: ui_content.Block = .{},
     agent_line: []const u8 = "",
-    action_hint: []const u8 = "",
+    action_hints: []const ActionHint = &.{},
     job_running: bool = false,
     job_status: ?protocol.Job.Status = null,
     job_code: ?u32 = null,
@@ -71,6 +71,12 @@ pub const ToolResult = struct {
 
     /// Bytes of streaming output kept after trimming; trims on a line boundary once `output` exceeds twice this.
     const max_kept = 50 * 1024;
+
+    pub const ActionHint = struct {
+        name: []const u8,
+        label: []const u8,
+        key: []const u8 = "",
+    };
 
     /// Effective display state combining tool call state and background job lifecycle.
     pub const VisualState = enum {
@@ -149,9 +155,25 @@ pub const Transcript = struct {
     images: images.Images = .{},
     /// The prompt whose sender a click asked to show.
     opened: ?usize = null,
+    tool_action_click: ?ToolActionClick = null,
+    tool_action_hover: ?ToolActionHover = null,
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
     generation: u64 = 0,
+
+    pub const ToolActionClick = struct {
+        call_id: []const u8,
+        action: []const u8,
+    };
+
+    pub const ToolActionHover = struct {
+        index: usize,
+        action_index: usize,
+
+        pub fn eql(self: ToolActionHover, other: ToolActionHover) bool {
+            return self.index == other.index and self.action_index == other.action_index;
+        }
+    };
 
     pub fn init(gpa: std.mem.Allocator) Transcript {
         return .{ .gpa = gpa };
@@ -186,6 +208,8 @@ pub const Transcript = struct {
             }
         }
         self.items.shrinkRetainingCapacity(kept);
+        self.tool_action_click = null;
+        self.tool_action_hover = null;
         for (self.held.items) |item| {
             if (mode == .keep_notices and item == .notice) {
                 self.items.append(self.gpa, item) catch item.deinit(self.gpa);
@@ -305,10 +329,8 @@ pub const Transcript = struct {
                     const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
                     freeActions(self.gpa, tool.actions);
                     tool.actions = &.{};
-                    if (tool.action_hint.len > 0) {
-                        self.gpa.free(tool.action_hint);
-                        tool.action_hint = "";
-                    }
+                    freeActionHints(self.gpa, tool.action_hints);
+                    tool.action_hints = &.{};
                     if (!tool.job_running) {
                         tool.output.clearAndFree(self.gpa);
                         self.clearToolProgress(tool);
@@ -909,21 +931,47 @@ pub const Transcript = struct {
         self.generation +%= 1;
     }
 
-    pub fn setActionHint(self: *Transcript, call_id: ?[]const u8, text: []const u8) !void {
-        self.items.lockPointers();
-        defer self.items.unlockPointers();
-        for (self.items.items) |*item| {
-            if (item.* != .tool) continue;
-            const tool = &item.tool;
-            const target = if (call_id) |id| std.mem.eql(u8, tool.id, id) else false;
-            const wanted = if (target) text else "";
-            if (std.mem.eql(u8, tool.action_hint, wanted)) continue;
-            const copy: []const u8 = if (wanted.len > 0) try self.gpa.dupe(u8, wanted) else "";
-            if (tool.action_hint.len > 0) self.gpa.free(tool.action_hint);
-            tool.action_hint = copy;
-            tool.revision +%= 1;
-            self.generation +%= 1;
+    pub fn takeToolActionClick(self: *Transcript) ?ToolActionClick {
+        const click = self.tool_action_click orelse return null;
+        self.tool_action_click = null;
+        return click;
+    }
+
+    pub fn setToolActionHover(self: *Transcript, next: ?ToolActionHover) bool {
+        const same = if (self.tool_action_hover) |prev|
+            if (next) |cur| prev.eql(cur) else false
+        else
+            next == null;
+        if (same) return false;
+        if (self.tool_action_hover) |prev| {
+            if (prev.index < self.items.items.len and self.items.items[prev.index] == .tool) {
+                self.items.items[prev.index].tool.revision +%= 1;
+            }
         }
+        self.tool_action_hover = next;
+        if (next) |cur| {
+            if (cur.index < self.items.items.len and self.items.items[cur.index] == .tool) {
+                self.items.items[cur.index].tool.revision +%= 1;
+            }
+        }
+        self.generation +%= 1;
+        return true;
+    }
+
+    pub fn setActionHints(self: *Transcript, index: usize, hints: []const ToolResult.ActionHint) !void {
+        if (index >= self.items.items.len or self.items.items[index] != .tool) return;
+        const tool = &self.items.items[index].tool;
+        if (sameActionHints(tool.action_hints, hints)) return;
+        const copy = try dupeActionHints(self.gpa, hints);
+        freeActionHints(self.gpa, tool.action_hints);
+        tool.action_hints = copy;
+        if (self.tool_action_hover) |hover| {
+            if (hover.index == index and hover.action_index >= copy.len) {
+                self.tool_action_hover = null;
+            }
+        }
+        tool.revision +%= 1;
+        self.generation +%= 1;
     }
 
     pub fn setJobProgress(self: *Transcript, call_id: []const u8, text: []const u8, display: ui_content.Block) void {
@@ -1138,7 +1186,7 @@ pub const Transcript = struct {
                     tool.progress_display.deinit(gpa);
                     if (tool.tokens.len > 0) gpa.free(tool.tokens);
                     if (tool.agent_line.len > 0) gpa.free(tool.agent_line);
-                    if (tool.action_hint.len > 0) gpa.free(tool.action_hint);
+                    freeActionHints(gpa, tool.action_hints);
                     gpa.free(tool.pictures);
                     gpa.free(tool.output.allocatedSlice());
                 },
@@ -1167,6 +1215,52 @@ fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.Action) void {
         gpa.free(action.label);
     }
     gpa.free(actions);
+}
+
+fn freeActionHints(gpa: std.mem.Allocator, hints: []const ToolResult.ActionHint) void {
+    for (hints) |hint| {
+        gpa.free(hint.name);
+        gpa.free(hint.label);
+        if (hint.key.len > 0) gpa.free(hint.key);
+    }
+    gpa.free(hints);
+}
+
+fn sameActionHints(a: []const ToolResult.ActionHint, b: []const ToolResult.ActionHint) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left.name, right.name)) return false;
+        if (!std.mem.eql(u8, left.label, right.label)) return false;
+        if (!std.mem.eql(u8, left.key, right.key)) return false;
+    }
+    return true;
+}
+
+fn dupeActionHints(
+    gpa: std.mem.Allocator,
+    hints: []const ToolResult.ActionHint,
+) std.mem.Allocator.Error![]const ToolResult.ActionHint {
+    if (hints.len == 0) return &.{};
+    const out = try gpa.alloc(ToolResult.ActionHint, hints.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |hint| {
+            gpa.free(hint.name);
+            gpa.free(hint.label);
+            if (hint.key.len > 0) gpa.free(hint.key);
+        }
+        gpa.free(out);
+    }
+    for (hints, out) |hint, *dst| {
+        const name = try gpa.dupe(u8, hint.name);
+        errdefer gpa.free(name);
+        const label = try gpa.dupe(u8, hint.label);
+        errdefer gpa.free(label);
+        const key: []const u8 = if (hint.key.len > 0) try gpa.dupe(u8, hint.key) else "";
+        dst.* = .{ .name = name, .label = label, .key = key };
+        built += 1;
+    }
+    return out;
 }
 
 const testing = std.testing;

@@ -8,6 +8,7 @@ const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const Latch = @import("../base/Latch.zig");
+const owned = @import("../base/owned.zig");
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
 
@@ -609,6 +610,134 @@ pub const Jobs = struct {
         });
     }
 
+    /// Runs `tool` in the foreground while allowing `ctx.detach` to move the
+    /// in-flight call into a background job without restarting it.
+    pub fn runDetachable(
+        self: *Jobs,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const tools.Tool,
+        args_json: []const u8,
+    ) tools.Result {
+        const detach = ctx.detach orelse return tool.execute(tool, ctx, arena, args_json);
+        const state = self.gpa.create(DetachState) catch return tools.fail(arena, "out of memory", .{});
+        const started = Io.Clock.awake.now(self.io);
+        state.init(self.gpa, self.io, tool, ctx, args_json) catch {
+            self.gpa.destroy(state);
+            return tools.fail(arena, "out of memory", .{});
+        };
+        var handed = false;
+        defer if (!handed) state.destroy();
+
+        state.worker = self.io.concurrent(DetachState.exec, .{state}) catch {
+            return tool.execute(tool, ctx, arena, args_json);
+        };
+        state.has_worker = true;
+
+        var actions_forwarder: ?Io.Future(void) = if (ctx.actions) |fg_actions|
+            self.io.concurrent(DetachState.forwardActions, .{ self.io, fg_actions, &state.actions }) catch null
+        else
+            null;
+        defer if (actions_forwarder) |*fwd| fwd.cancel(self.io);
+
+        var wake: Io.Event = .unset;
+        var done_listener: Latch.Listener = .{ .event = &wake };
+        var abort_listener: Latch.Listener = .{ .event = &wake };
+        var detach_listener: Latch.Listener = .{ .event = &wake };
+        state.done.listen(self.io, &done_listener);
+        defer state.done.unlisten(self.io, &done_listener);
+        ctx.abort.listen(self.io, &abort_listener);
+        defer ctx.abort.unlisten(self.io, &abort_listener);
+        detach.listen(self.io, &detach_listener);
+        defer detach.unlisten(self.io, &detach_listener);
+
+        var detach_failed = false;
+        while (!state.done.isSet()) {
+            if (ctx.abort.isSet()) {
+                if (ctx.stopped) |stopped| if (stopped.isSet()) state.stopped.set(self.io);
+                state.abort.set(self.io);
+            }
+            if (detach.isSet() and !detach_failed and !ctx.abort.isSet()) {
+                const moved = self.attachRunning(state, ctx, arena, tool, started);
+                if (moved) |result| {
+                    handed = true;
+                    return result;
+                } else |err| switch (err) {
+                    error.TooManyJobs => {
+                        detach_failed = true;
+                        if (ctx.notify) |notify| {
+                            notify.send(
+                                notify.ctx,
+                                .warning,
+                                "cannot move call to background: maximum running jobs reached",
+                            );
+                        }
+                    },
+                    else => {
+                        detach_failed = true;
+                    },
+                }
+            }
+            wake.reset();
+            if (state.done.isSet()) break;
+            if (ctx.abort.isSet() and !state.abort.isSet()) continue;
+            if (detach.isSet() and !detach_failed and !ctx.abort.isSet()) continue;
+            wake.waitUncancelable(self.io);
+        }
+
+        state.worker.await(self.io);
+        state.has_worker = false;
+        if (ctx.seen) |target_seen| {
+            if (state.local_seen) |*local_seen| {
+                // ziglint-ignore: Z026
+                target_seen.merge(self.io, local_seen) catch {};
+            }
+        }
+        const raw = state.result orelse return tools.fail(arena, "out of memory", .{});
+        return owned.dupe(arena, raw) catch tools.fail(arena, "out of memory", .{});
+    }
+
+    fn attachRunning(
+        self: *Jobs,
+        state: *DetachState,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const tools.Tool,
+        started: Io.Timestamp,
+    ) Error!tools.Result {
+        state.endForeground();
+        state.mutex.lockUncancelable(self.io);
+        const seen_copy = try self.gpa.dupe(u8, state.seen.items);
+        const total = state.total;
+        state.mutex.unlock(self.io);
+        defer self.gpa.free(seen_copy);
+
+        const id = try self.startTask(ctx.metadata.agent_id orelse "", .{
+            .tool = tool.name,
+            .label = if (ctx.call_summary.len > 0) ctx.call_summary else tool.name,
+            .call_id = ctx.call_id,
+            .started = started,
+            .seen = seen_copy,
+            .total = total,
+            .state = state,
+            .run = DetachState.finishInJob,
+            .deinit = DetachState.deinitFromJob,
+        });
+        const elapsed_ns: u64 = @intCast(@max(started.untilNow(self.io, .awake).nanoseconds, 0));
+        const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
+        const text = arena.print(
+            "[moved job {d} ({s}) to the background after {d:.2}s; check or stop it with the job__* tools]",
+            .{ id, tool.name, seconds },
+        ) catch return error.OutOfMemory;
+        const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";
+        const summary = content.role(arena, arena.print("job {d}", .{id}) catch "", .muted) catch &.{};
+        return .{
+            .text = text,
+            .details_json = details_json,
+            .summary = summary,
+        };
+    }
+
     /// Starts a generic background task for `agent_id`, returning its job id.
     /// On error, `task.state` is not freed (the caller retains ownership).
     pub fn startTask(self: *Jobs, agent_id: []const u8, task: Task) Error!u32 {
@@ -1153,6 +1282,403 @@ const CallState = struct {
         const self: *CallState = @ptrCast(@alignCast(raw));
         self.arena.deinit();
         gpa.destroy(self);
+    }
+};
+
+const DetachState = struct {
+    gpa: Allocator,
+    io: Io,
+    call: CallState,
+    local_seen: ?tools.Seen = null,
+    actions_buf: [4]u8 = undefined,
+    actions: tools.Actions = undefined,
+    has_actions: bool = false,
+    abort: Latch = .{},
+    stopped: Latch = .{},
+    done: Latch = .{},
+    worker: Io.Future(void) = undefined,
+    has_worker: bool = false,
+    result: ?tools.Result = null,
+    mutex: Io.Mutex = .init,
+    fg_alive: bool = true,
+    fg_active: u32 = 0,
+    fg_idle: Io.Event = .is_set,
+    fg_output: ?tools.Output = null,
+    fg_progress: ?tools.Progress = null,
+    fg_nested: ?tools.Nested = null,
+    fg_notify: ?tools.Notify = null,
+    fg_activity: ?tools.Activity = null,
+    fg_display: ?tools.Display = null,
+    fg_cd: ?tools.Cd = null,
+    job: ?*Job = null,
+    seen: std.ArrayList(u8) = .empty,
+    pending_after_snapshot: std.ArrayList(u8) = .empty,
+    total: u64 = 0,
+    snapshotted: bool = false,
+
+    fn init(
+        self: *DetachState,
+        gpa: Allocator,
+        io: Io,
+        tool: *const tools.Tool,
+        ctx: tools.Context,
+        args_json: []const u8,
+    ) Allocator.Error!void {
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .call = .{
+                .arena = .init(gpa),
+                .tool = tool,
+                .ctx = undefined,
+                .args_json = "",
+            },
+            .fg_output = ctx.output,
+            .fg_progress = ctx.progress,
+            .fg_nested = ctx.nested,
+            .fg_notify = ctx.notify,
+            .fg_activity = ctx.activity,
+            .fg_display = ctx.display,
+            .fg_cd = ctx.cd,
+        };
+        errdefer self.call.arena.deinit();
+        try snapshotCall(io, &self.call, ctx, args_json);
+        self.call.ctx.background = false;
+        self.call.ctx.background_mode = ctx.background_mode;
+        self.call.ctx.abort = &self.abort;
+        self.call.ctx.stopped = &self.stopped;
+        if (ctx.actions != null) {
+            self.actions = .init(&self.actions_buf);
+            self.has_actions = true;
+            self.call.ctx.actions = &self.actions;
+        }
+        self.call.ctx.output = .{ .ctx = self, .send = sendOutput };
+        self.call.ctx.progress = .{ .ctx = self, .set = sendProgress };
+        if (ctx.nested != null or !self.call.ctx.hidden) {
+            self.call.ctx.nested = .{
+                .ctx = self,
+                .on_call = sendNestedCall,
+                .on_start = sendNestedStart,
+                .on_result = sendNestedResult,
+            };
+        }
+        if (ctx.notify != null) self.call.ctx.notify = .{ .ctx = self, .send = sendNotify };
+        if (ctx.activity != null) self.call.ctx.activity = .{ .ctx = self, .set = setActivity };
+        if (ctx.display != null) self.call.ctx.display = .{ .ctx = self, .emit = emitDisplay };
+        if (ctx.cd != null) self.call.ctx.cd = .{ .ctx = self, .change = changeCd };
+        if (ctx.seen) |given_seen| {
+            const cwd = try self.call.arena.allocator().dupe(u8, given_seen.cwd);
+            self.local_seen = .init(gpa, cwd);
+            self.call.ctx.seen = &self.local_seen.?;
+        }
+        if (self.call.ctx.tools != null and self.call.allowed.len > 0) {
+            self.call.ctx.tools.?.ctx = &self.call;
+            self.call.ctx.tools.?.allows = CallState.allows;
+        }
+    }
+
+    fn destroy(self: *DetachState) void {
+        if (self.has_worker) {
+            self.abort.set(self.io);
+            self.worker.await(self.io);
+            self.has_worker = false;
+        }
+        if (self.local_seen) |*local| local.deinit();
+        self.seen.deinit(self.gpa);
+        self.pending_after_snapshot.deinit(self.gpa);
+        self.call.arena.deinit();
+        self.gpa.destroy(self);
+    }
+
+    fn deinitFromJob(_: Allocator, _: Io, raw: *anyopaque) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        self.destroy();
+    }
+
+    fn exec(self: *DetachState) void {
+        self.result = self.call.tool.execute(
+            self.call.tool,
+            self.call.ctx,
+            self.call.arena.allocator(),
+            self.call.args_json,
+        );
+        self.done.set(self.io);
+    }
+
+    fn endForeground(self: *DetachState) void {
+        if (self.has_actions) self.actions.close(self.io);
+        self.mutex.lockUncancelable(self.io);
+        self.fg_alive = false;
+        self.snapshotted = true;
+        while (self.fg_active > 0) {
+            self.mutex.unlock(self.io);
+            self.fg_idle.waitUncancelable(self.io);
+            self.mutex.lockUncancelable(self.io);
+        }
+        self.fg_output = null;
+        self.fg_progress = null;
+        self.fg_nested = null;
+        self.fg_notify = null;
+        self.fg_activity = null;
+        self.fg_display = null;
+        self.fg_cd = null;
+        self.mutex.unlock(self.io);
+    }
+
+    fn forwardActions(io: Io, src: *tools.Actions, dst: *tools.Actions) void {
+        while (true) {
+            const index = src.getOne(io) catch return;
+            dst.putOne(io, index) catch return;
+        }
+    }
+
+    fn enterForeground(self: *DetachState) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.fg_alive) return false;
+        self.fg_active += 1;
+        self.fg_idle.reset();
+        return true;
+    }
+
+    fn leaveForeground(self: *DetachState) void {
+        self.mutex.lockUncancelable(self.io);
+        self.fg_active -= 1;
+        if (self.fg_active == 0) self.fg_idle.set(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn finishInJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        self.mutex.lockUncancelable(self.io);
+        self.job = handle.job;
+        const buffered = self.pending_after_snapshot.toOwnedSlice(self.gpa) catch &.{};
+        self.mutex.unlock(self.io);
+        defer if (buffered.len > 0) self.gpa.free(buffered);
+        if (buffered.len > 0) Job.sendOutput(handle.job, self.call.ctx.call_id, buffered);
+
+        var wake: Io.Event = .unset;
+        var done_listener: Latch.Listener = .{ .event = &wake };
+        var abort_listener: Latch.Listener = .{ .event = &wake };
+        self.done.listen(self.io, &done_listener);
+        defer self.done.unlisten(self.io, &done_listener);
+        handle.abort().listen(self.io, &abort_listener);
+        defer handle.abort().unlisten(self.io, &abort_listener);
+
+        while (!self.done.isSet()) {
+            if (handle.abort().isSet()) self.abort.set(self.io);
+            wake.reset();
+            if (self.done.isSet()) break;
+            if (handle.abort().isSet() and !self.abort.isSet()) continue;
+            wake.waitUncancelable(self.io);
+        }
+
+        if (self.has_worker) {
+            self.worker.await(self.io);
+            self.has_worker = false;
+        }
+        const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
+        const status: Jobs.Status = if (handle.abort().isSet())
+            .stopped
+        else if (res.is_error)
+            .failed
+        else
+            .completed;
+        return .{ .status = status, .text = res.text, .body = res.body };
+    }
+
+    fn sendOutput(raw: *anyopaque, call_id: []const u8, text: []const u8) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        self.mutex.lockUncancelable(self.io);
+        if (self.job) |job| {
+            self.mutex.unlock(self.io);
+            Job.sendOutput(job, call_id, text);
+            return;
+        }
+        if (self.snapshotted) {
+            // ziglint-ignore: Z026
+            self.pending_after_snapshot.appendSlice(self.gpa, text) catch {};
+            self.mutex.unlock(self.io);
+            return;
+        }
+        self.total += text.len;
+        appendKept(&self.seen, self.gpa, text);
+        if (!self.fg_alive) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        const fg = self.fg_output;
+        if (fg != null) {
+            self.fg_active += 1;
+            self.fg_idle.reset();
+        }
+        self.mutex.unlock(self.io);
+        if (fg) |output| {
+            defer self.leaveForeground();
+            output.send(output.ctx, call_id, text);
+        }
+    }
+
+    fn sendProgress(
+        raw: *anyopaque,
+        call_id: []const u8,
+        tool_name: []const u8,
+        summary: []const u8,
+        text: []const u8,
+    ) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        self.mutex.lockUncancelable(self.io);
+        if (self.job) |job| {
+            self.mutex.unlock(self.io);
+            Job.sendProgress(job, call_id, tool_name, summary, text);
+            return;
+        }
+        if (!self.fg_alive) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        const fg = self.fg_progress;
+        if (fg != null) {
+            self.fg_active += 1;
+            self.fg_idle.reset();
+        }
+        self.mutex.unlock(self.io);
+        if (fg) |progress| {
+            defer self.leaveForeground();
+            progress.set(progress.ctx, call_id, tool_name, summary, text);
+        }
+    }
+
+    fn sendNestedCall(
+        raw: *anyopaque,
+        call_id: []const u8,
+        parent_call_id: []const u8,
+        name: []const u8,
+        rendered: tools.RenderedCall,
+    ) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        self.mutex.lockUncancelable(self.io);
+        if (self.job) |job| {
+            self.mutex.unlock(self.io);
+            if (!self.call.ctx.hidden) Job.sendNestedCall(job, call_id, parent_call_id, name, rendered);
+            return;
+        }
+        if (!self.fg_alive) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        const fg = self.fg_nested;
+        if (fg != null) {
+            self.fg_active += 1;
+            self.fg_idle.reset();
+        }
+        self.mutex.unlock(self.io);
+        if (fg) |nested| {
+            defer self.leaveForeground();
+            nested.on_call(nested.ctx, call_id, parent_call_id, name, rendered);
+        }
+    }
+
+    fn sendNestedStart(raw: *anyopaque, call_id: []const u8, started_ms: i64, actions: []const tools.Action) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        self.mutex.lockUncancelable(self.io);
+        if (self.job) |job| {
+            self.mutex.unlock(self.io);
+            if (!self.call.ctx.hidden) Job.sendNestedStart(job, call_id, started_ms, actions);
+            return;
+        }
+        if (!self.fg_alive) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        const fg = self.fg_nested;
+        if (fg != null) {
+            self.fg_active += 1;
+            self.fg_idle.reset();
+        }
+        self.mutex.unlock(self.io);
+        if (fg) |nested| {
+            defer self.leaveForeground();
+            nested.on_start(nested.ctx, call_id, started_ms, actions);
+        }
+    }
+
+    fn sendNestedResult(
+        raw: *anyopaque,
+        call_id: []const u8,
+        result: tools.Result,
+        time: i64,
+        elapsed_ms: ?u64,
+    ) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        self.mutex.lockUncancelable(self.io);
+        if (self.job) |job| {
+            self.mutex.unlock(self.io);
+            if (!self.call.ctx.hidden) Job.sendNestedResult(job, call_id, result, time, elapsed_ms);
+            return;
+        }
+        if (!self.fg_alive) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        const fg = self.fg_nested;
+        if (fg != null) {
+            self.fg_active += 1;
+            self.fg_idle.reset();
+        }
+        self.mutex.unlock(self.io);
+        if (fg) |nested| {
+            defer self.leaveForeground();
+            nested.on_result(nested.ctx, call_id, result, time, elapsed_ms);
+        }
+    }
+
+    fn sendNotify(raw: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        if (!self.enterForeground()) return;
+        defer self.leaveForeground();
+        if (self.fg_notify) |notify| notify.send(notify.ctx, level, text);
+    }
+
+    fn setActivity(raw: *anyopaque, text: []const u8) void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        if (!self.enterForeground()) return;
+        defer self.leaveForeground();
+        if (self.fg_activity) |activity| activity.set(activity.ctx, text);
+    }
+
+    fn emitDisplay(raw: *anyopaque, item: tools.Display.Item) anyerror!void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        if (!self.enterForeground()) return error.Unavailable;
+        defer self.leaveForeground();
+        const display = self.fg_display orelse return error.Unavailable;
+        return display.emit(display.ctx, item);
+    }
+
+    fn changeCd(raw: *anyopaque, cwd: []const u8) anyerror!void {
+        const self: *DetachState = @ptrCast(@alignCast(raw));
+        if (!self.enterForeground()) return error.Unavailable;
+        defer self.leaveForeground();
+        const cd = self.fg_cd orelse return error.Unavailable;
+        return cd.change(cd.ctx, cwd);
+    }
+
+    fn appendKept(kept: *std.ArrayList(u8), gpa: Allocator, text: []const u8) void {
+        if (text.len == 0) return;
+        if (text.len >= max_kept) {
+            kept.clearRetainingCapacity();
+            // ziglint-ignore: Z026
+            kept.appendSlice(gpa, text[text.len - max_kept ..]) catch {};
+            return;
+        }
+        const over = kept.items.len + text.len -| max_kept;
+        if (over > 0) {
+            const remain = kept.items.len - over;
+            @memmove(kept.items[0..remain], kept.items[over..]);
+            kept.items.len = remain;
+        }
+        // ziglint-ignore: Z026
+        kept.appendSlice(gpa, text) catch {};
     }
 };
 
@@ -2520,4 +3046,225 @@ test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on comp
     try testing.expect((try jobs.wait(arena, "a", id3, 5000, &abort)) != null);
     jobs.setMaxRunning(null);
     try testing.expect(jobs.hasCapacity());
+}
+
+test "Jobs.runDetachable returns the foreground result directly without creating a job" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const FastTool = struct {
+        fn exec(_: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            ctx.show("hello\n");
+            return .{
+                .text = "done",
+                .details_json = "{\"ok\":true}",
+                .summary = tools.content.text(a, "summary") catch &.{},
+                .body = tools.content.markdownBody(a, "body") catch &.{},
+            };
+        }
+
+        const tool: tools.Tool = .{
+            .name = "fast",
+            .description = "returns immediately",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = exec,
+        };
+    };
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    var detach: Latch = .{};
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        gpa: Allocator,
+
+        const Self = @This();
+
+        fn send(raw: *anyopaque, _: []const u8, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            // ziglint-ignore: Z026
+            self.buf.appendSlice(self.gpa, text) catch {};
+        }
+    };
+    var cap: Capture = .{ .gpa = testing.allocator };
+    defer cap.buf.deinit(testing.allocator);
+
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .environ = .empty,
+        .abort = &abort,
+        .detach = &detach,
+        .jobs = &jobs,
+        .output = .{ .ctx = &cap, .send = Capture.send },
+        .metadata = .{ .agent_id = "s" },
+    };
+
+    const result = jobs.runDetachable(ctx, arena, &FastTool.tool, "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("done", result.text);
+    try testing.expectEqualStrings("{\"ok\":true}", result.details_json);
+    try testing.expectEqualStrings("hello\n", cap.buf.items);
+    try testing.expectEqual(@as(usize, 0), (try jobs.list(arena, "s")).len);
+}
+
+test "Jobs.runDetachable moves a running tool to a background job with its output so far" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const State = struct {
+        started: Io.Event = .unset,
+        release: Io.Event = .unset,
+    };
+    var state: State = .{};
+    const SlowTool = struct {
+        fn exec(self_tool: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            const st: *State = @ptrCast(@alignCast(self_tool.ctx.?));
+            ctx.show("before\n");
+            st.started.set(ctx.io);
+            st.release.waitUncancelable(ctx.io);
+            ctx.show("after\n");
+            return tools.plainResult(a, "finished in background", false);
+        }
+    };
+    const tool: tools.Tool = .{
+        .name = "slow",
+        .description = "waits for release",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .ctx = &state,
+        .execute = SlowTool.exec,
+    };
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    var detach: Latch = .{};
+    const Trigger = struct {
+        fn run(io: Io, st: *State, d: *Latch) void {
+            st.started.waitUncancelable(io);
+            d.set(io);
+        }
+    };
+    var trigger = try testing.io.concurrent(Trigger.run, .{ testing.io, &state, &detach });
+    defer trigger.await(testing.io);
+
+    const ephemeral_summary = try testing.allocator.dupe(u8, "slow run");
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .environ = .empty,
+        .abort = &abort,
+        .detach = &detach,
+        .jobs = &jobs,
+        .call_id = "c1",
+        .call_summary = ephemeral_summary,
+        .metadata = .{ .agent_id = "s" },
+    };
+
+    const moved = jobs.runDetachable(ctx, arena, &tool, "{}");
+    testing.allocator.free(ephemeral_summary);
+    try testing.expect(!moved.is_error);
+    try testing.expect(std.mem.find(u8, moved.text, "job 1") != null);
+
+    state.release.set(testing.io);
+    const waited = (try jobs.wait(arena, "s", 1, 5000, &abort)).?;
+    try testing.expectEqual(Jobs.Status.completed, waited.report.status.?);
+    try testing.expect(std.mem.find(u8, waited.report.text, "after\n") != null);
+    try testing.expect(std.mem.find(u8, waited.report.text, "finished in background") != null);
+}
+
+test "Jobs.runDetachable stops a running tool before detach and after detach" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const WaitState = struct {
+        started: Io.Event = .unset,
+    };
+    const WaitTool = struct {
+        fn exec(self_tool: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            const st: *WaitState = @ptrCast(@alignCast(self_tool.ctx.?));
+            st.started.set(ctx.io);
+            _ = ctx.abort.wait(ctx.io, .none);
+            return tools.plainResult(a, "stopped", true);
+        }
+    };
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+
+    {
+        var st: WaitState = .{};
+        const tool: tools.Tool = .{
+            .name = "waiter",
+            .description = "waits for abort",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .ctx = &st,
+            .execute = WaitTool.exec,
+        };
+        var abort: Latch = .{};
+        var detach: Latch = .{};
+        const Stopper = struct {
+            fn run(io: Io, s: *WaitState, a: *Latch) void {
+                s.started.waitUncancelable(io);
+                a.set(io);
+            }
+        };
+        var stopper = try testing.io.concurrent(Stopper.run, .{ testing.io, &st, &abort });
+        defer stopper.await(testing.io);
+        const ctx: tools.Context = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .abort = &abort,
+            .detach = &detach,
+            .jobs = &jobs,
+            .metadata = .{ .agent_id = "s" },
+        };
+        const res = jobs.runDetachable(ctx, arena, &tool, "{}");
+        try testing.expect(res.is_error);
+        try testing.expectEqualStrings("stopped", res.text);
+        try testing.expectEqual(@as(usize, 0), (try jobs.list(arena, "s")).len);
+    }
+
+    {
+        var st: WaitState = .{};
+        const tool: tools.Tool = .{
+            .name = "waiter",
+            .description = "waits for abort",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .ctx = &st,
+            .execute = WaitTool.exec,
+        };
+        var abort: Latch = .{};
+        var detach: Latch = .{};
+        const Detacher = struct {
+            fn run(io: Io, s: *WaitState, d: *Latch) void {
+                s.started.waitUncancelable(io);
+                d.set(io);
+            }
+        };
+        var detacher = try testing.io.concurrent(Detacher.run, .{ testing.io, &st, &detach });
+        defer detacher.await(testing.io);
+        const ctx: tools.Context = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .abort = &abort,
+            .detach = &detach,
+            .jobs = &jobs,
+            .metadata = .{ .agent_id = "s" },
+        };
+        const res = jobs.runDetachable(ctx, arena, &tool, "{}");
+        try testing.expect(!res.is_error);
+        try testing.expectEqual(Jobs.StopResult.stopped, jobs.stop("s", 1));
+        const waited = (try jobs.wait(arena, "s", 1, 5000, &abort)).?;
+        try testing.expectEqual(Jobs.Status.stopped, waited.report.status.?);
+    }
 }

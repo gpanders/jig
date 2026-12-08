@@ -8,7 +8,7 @@
         .{ .path = "core/Loop.zig", .lines = 11 },
         .{ .path = "core/Outbox.zig", .lines = 1 },
         .{ .path = "core/Run.zig", .lines = 9 },
-        .{ .path = "core/Session.zig", .lines = 10 },
+        .{ .path = "core/Session.zig", .lines = 9 },
         .{ .path = "core/compaction.zig", .lines = 2 },
         .{ .path = "core/core.zig", .lines = 92 },
         .{ .path = "core/replay.zig", .lines = 4 },

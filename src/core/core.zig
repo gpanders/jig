@@ -7986,8 +7986,10 @@ test "registered tool runs and sends its result to UI and model" {
     const started = harness.log.events.items[5].tool_start;
     try testing.expectEqualStrings("call-1", started.call_id);
     try testing.expect(started.started_ms > 1_700_000_000_000);
-    try testing.expectEqualStrings("echo.stop", started.actions[0].name);
-    try testing.expectEqualStrings("Stop", started.actions[0].label);
+    try testing.expectEqualStrings("tool.stop", started.actions[0].name);
+    try testing.expectEqualStrings("tool.background", started.actions[1].name);
+    try testing.expectEqualStrings("echo.stop", started.actions[2].name);
+    try testing.expectEqualStrings("Stop", started.actions[2].label);
     try testing.expect(!harness.log.events.items[6].tool_result.is_error);
     try expectMessages(&.{
         .{ .user = .{ .text = "go" } },
@@ -8069,7 +8071,11 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
                     try testing.expectEqualStrings("ns/echo", call.name);
                     shown_calls += 1;
                 },
-                .tool_start => |started| try testing.expectEqualStrings("ns/echo.stop", started.actions[0].name),
+                .tool_start => |started| {
+                    try testing.expectEqualStrings("tool.stop", started.actions[0].name);
+                    try testing.expectEqualStrings("tool.background", started.actions[1].name);
+                    try testing.expectEqualStrings("ns/echo.stop", started.actions[2].name);
+                },
                 .job_start => |job| {
                     try testing.expectEqualStrings("ns/echo", job.tool);
                     shown_jobs += 1;
@@ -8192,11 +8198,20 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
 
         try harness.submit("go");
         try harness.log.waitFor(.tool_start, 1);
-        try expectActions(&harness, &.{ "waiter.stop", "waiter.background", "interrupt", "stop" });
+        try expectActions(&harness, &.{
+            "tool.stop",
+            "tool.background",
+            "waiter.stop",
+            "waiter.background",
+            "interrupt",
+            "stop",
+        });
         const list = try harness.core.actionList(arena, "");
-        try testing.expectEqualStrings("waiter.stop", list[0].name);
-        try testing.expectEqualStrings("run in background", list[1].label);
-        try testing.expectEqualStrings("interrupt", list[2].name);
+        try testing.expectEqualStrings("tool.stop", list[0].name);
+        try testing.expectEqualStrings("tool.background", list[1].name);
+        try testing.expectEqualStrings("waiter.stop", list[2].name);
+        try testing.expectEqualStrings("run in background", list[3].label);
+        try testing.expectEqualStrings("interrupt", list[4].name);
 
         try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui.quit", "")));
         try testing.expect(!harness.core.trigger("", "waiter.fly"));
@@ -8253,7 +8268,10 @@ test "a child agent lists and triggers the actions of its running call" {
         try harness.submit("go");
         for (0..5_000) |_| {
             const list = try harness.core.actionList(arena, "s/1");
-            if (list.len > 0 and std.mem.eql(u8, list[0].name, "waiter.stop")) break;
+            const found = for (list) |item| {
+                if (std.mem.eql(u8, item.name, "waiter.stop")) break true;
+            } else false;
+            if (found) break;
             try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         } else return error.Timeout;
         for (try harness.core.actionList(arena, "")) |hint| {
@@ -19911,6 +19929,126 @@ test "core emits tool_progress for foreground, background, and custom render_pro
         try testing.expect(saw_fg);
         try testing.expect(saw_bg);
         try harness.log.waitForRunEnds(1);
+    }
+}
+
+test "tool.stop and tool.background work generically for running tools and respect background = .never" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+
+        const SlowBg = struct {
+            started: std.Io.Event = .unset,
+            release: std.Io.Event = .unset,
+
+            const Self = @This();
+
+            fn exec(tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+                const st: *Self = @ptrCast(@alignCast(tool.ctx.?));
+                st.started.set(ctx.io);
+                st.release.waitUncancelable(ctx.io);
+                return tools.plainResult(a, "bg done", false);
+            }
+        };
+        const SlowNever = struct {
+            started: std.Io.Event = .unset,
+
+            const Self = @This();
+
+            fn exec(tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+                const st: *Self = @ptrCast(@alignCast(tool.ctx.?));
+                st.started.set(ctx.io);
+                _ = ctx.abort.wait(ctx.io, .none);
+                return tools.plainResult(a, "never stopped", true);
+            }
+        };
+
+        var slow_bg: SlowBg = .{};
+        var slow_never: SlowNever = .{};
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.register(.{
+            .name = "slow_bg",
+            .description = "backgroundable slow tool",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .background = .allowed,
+            .ctx = &slow_bg,
+            .execute = SlowBg.exec,
+        });
+        try builder.register(.{
+            .name = "slow_never",
+            .description = "non-backgroundable slow tool",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .background = .never,
+            .ctx = &slow_never,
+            .execute = SlowNever.exec,
+        });
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{toolCall("c-bg", "slow_bg", "{}")}, .finish = .tool_calls },
+            .{ .calls = &.{toolCall("c-never", "slow_never", "{}")}, .finish = .tool_calls },
+            .{ .text = &.{"finished"}, .finish = .stop },
+        }, options);
+        defer {
+            slow_bg.release.set(io);
+            harness.deinit();
+        }
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitFor(.tool_start, 1);
+        slow_bg.started.waitUncancelable(io);
+
+        var saw_bg_start = false;
+        for (harness.log.events.items) |ev| {
+            if (ev != .tool_start) continue;
+            if (std.mem.eql(u8, ev.tool_start.call_id, "c-bg")) {
+                try testing.expectEqual(@as(usize, 2), ev.tool_start.actions.len);
+                try testing.expectEqualStrings("tool.stop", ev.tool_start.actions[0].name);
+                try testing.expectEqualStrings("tool.background", ev.tool_start.actions[1].name);
+                saw_bg_start = true;
+            }
+        }
+        try testing.expect(saw_bg_start);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "tool.background"),
+        } }));
+        try harness.log.waitFor(.job_start, 1);
+
+        try harness.log.waitFor(.tool_start, 2);
+        slow_never.started.waitUncancelable(io);
+
+        var saw_never_start = false;
+        for (harness.log.events.items) |ev| {
+            if (ev != .tool_start) continue;
+            if (std.mem.eql(u8, ev.tool_start.call_id, "c-never")) {
+                try testing.expectEqual(@as(usize, 1), ev.tool_start.actions.len);
+                try testing.expectEqualStrings("tool.stop", ev.tool_start.actions[0].name);
+                saw_never_start = true;
+            }
+        }
+        try testing.expect(saw_never_start);
+
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "tool.background"),
+        } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "tool.stop"),
+        } }));
+
+        try harness.log.waitForRunEnds(1);
+        slow_bg.release.set(io);
+        try harness.log.waitFor(.job_end, 1);
     }
 }
 

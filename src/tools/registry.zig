@@ -333,6 +333,9 @@ pub const Registry = struct {
             }
         }
         if (run_bg) return startGenericJob(ctx, arena, tool, run_args);
+        if (ctx.detach != null and effective_bg != .never and !tool.handles_detach) {
+            if (ctx.jobs) |jobs| return jobs.runDetachable(ctx, arena, tool, run_args);
+        }
         return tool.execute(tool, ctx, arena, run_args);
     }
 

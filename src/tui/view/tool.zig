@@ -54,7 +54,13 @@ pub fn widget(
     options: Options,
 ) std.mem.Allocator.Error!vxfw.Widget {
     const header = try arena.create(Header);
-    header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms, .children = options.children };
+    header.* = .{
+        .tool = tool,
+        .theme = theme,
+        .now_ms = now_ms,
+        .children = options.children,
+        .place = options.place,
+    };
     var body: std.ArrayList(vxfw.Widget) = .empty;
     if (tool.open) {
         const call = try arena.create(OpenCall);
@@ -383,6 +389,72 @@ const Toggle = struct {
     }
 };
 
+const ActionKind = enum { stop, background, other };
+
+fn actionKind(name: []const u8) ActionKind {
+    if (std.mem.eql(u8, name, "tool.stop") or std.mem.endsWith(u8, name, ".stop")) return .stop;
+    if (std.mem.eql(u8, name, "tool.background") or std.mem.endsWith(u8, name, ".background")) return .background;
+    return .other;
+}
+
+const ActionButton = struct {
+    place: Place,
+    action_index: usize,
+
+    fn widget(self: *const ActionButton) vxfw.Widget {
+        return .{
+            .userdata = @constCast(self),
+            .drawFn = typeErasedDrawFn,
+            .eventHandler = typeErasedEventHandler,
+        };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const ActionButton = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.widget());
+    }
+
+    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *const ActionButton = @ptrCast(@alignCast(ptr));
+        switch (event) {
+            .mouse_leave => {
+                if (self.place.transcript.tool_action_hover) |prev| {
+                    if (prev.index == self.place.index and prev.action_index == self.action_index) {
+                        if (self.place.transcript.setToolActionHover(null)) ctx.redraw = true;
+                    }
+                }
+            },
+            .mouse => |mouse| {
+                try ctx.setMouseShape(.pointer);
+                if (self.place.transcript.setToolActionHover(.{
+                    .index = self.place.index,
+                    .action_index = self.action_index,
+                })) {
+                    ctx.redraw = true;
+                }
+                if (mouse.button != .left) return ctx.consumeEvent();
+                if (mouse.type == .press) return ctx.consumeEvent();
+                if (mouse.type == .release) {
+                    const transcript = self.place.transcript;
+                    if (self.place.index < transcript.items.items.len and
+                        transcript.items.items[self.place.index] == .tool)
+                    {
+                        const tool = &transcript.items.items[self.place.index].tool;
+                        if (self.action_index < tool.action_hints.len) {
+                            transcript.tool_action_click = .{
+                                .call_id = tool.id,
+                                .action = tool.action_hints[self.action_index].name,
+                            };
+                        }
+                    }
+                    ctx.consumeAndRedraw();
+                }
+            },
+            else => {},
+        }
+    }
+};
+
 /// Draws an expanded body inside a box. Bodies taller than `rows` scroll from
 /// `scroll` with an inner scrollbar unless expanded to full height. When `call`
 /// fits in half of `rows`, it stays pinned at the top while only the result
@@ -678,6 +750,7 @@ const Header = struct {
     theme: *const Theme,
     now_ms: i64,
     children: u32 = 0,
+    place: ?Place = null,
     /// Expand-all toggle icon for tall open bodies and whether all rows are shown.
     icon: ?struct { full: bool, place: ?Place } = null,
 
@@ -709,6 +782,12 @@ const Header = struct {
         for (segments.items) |segment| used += ctx.stringWidth(segment.text);
 
         var summary_segments: std.ArrayList(vaxis.Segment) = .empty;
+        const ActionHit = struct {
+            offset: usize,
+            width: usize,
+            action_index: usize,
+        };
+        var action_hits: std.ArrayList(ActionHit) = .empty;
         if (tool.state == .running) {
             if (tool.agent_line.len == 0) {
                 if (tool.progress_display.text.len > 0) {
@@ -724,13 +803,47 @@ const Header = struct {
                 }
             }
             try appendAgentLine(arena, &summary_segments, tool, theme);
-            if (tool.action_hint.len > 0) {
+            for (tool.action_hints, 0..) |hint, action_index| {
                 if (summary_segments.items.len > 0) {
                     try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
                 }
-                try summary_segments.append(arena, .{
-                    .text = tool.action_hint,
-                    .style = theme.role(.hint),
+                var offset: usize = 0;
+                for (summary_segments.items) |seg| offset += ctx.stringWidth(seg.text);
+                const kind = actionKind(hint.name);
+                const hovered = if (self.place) |place|
+                    if (place.transcript.tool_action_hover) |hover|
+                        hover.index == place.index and hover.action_index == action_index
+                    else
+                        false
+                else
+                    false;
+                const style: vaxis.Style = if (hovered) switch (kind) {
+                    .stop => blk: {
+                        var err_style = theme.role(.err);
+                        err_style.bold = true;
+                        break :blk err_style;
+                    },
+                    .background, .other => theme.focus,
+                } else theme.role(.hint);
+                const chip_text: []const u8 = switch (kind) {
+                    .stop => if (hint.key.len > 0)
+                        try arena.print("\u{25a0} {s}", .{hint.key})
+                    else
+                        "\u{25a0}",
+                    .background => if (hint.key.len > 0)
+                        try arena.print("\u{2198} {s}", .{hint.key})
+                    else
+                        "\u{2198}",
+                    .other => if (hint.key.len > 0)
+                        try arena.print("{s} {s}", .{ hint.key, hint.label })
+                    else
+                        hint.label,
+                };
+                try summary_segments.append(arena, .{ .text = chip_text, .style = style });
+                try action_hits.append(arena, .{
+                    .offset = offset,
+                    .width = ctx.stringWidth(chip_text),
+                    .action_index = action_index,
                 });
             }
             if (tool.started_ms) |started_ms| {
@@ -875,7 +988,9 @@ const Header = struct {
         var icon_col: usize = 0;
         for (segments.items) |segment| icon_col += ctx.stringWidth(segment.text);
 
-        if (summary_width > 0 and used + call_width + 2 + summary_width <= width) {
+        const drew_summary = summary_width > 0 and used + call_width + 2 + summary_width <= width;
+        const summary_col: usize = icon_col + 2;
+        if (drew_summary) {
             try segments.append(arena, .{ .text = "  " });
             try segments.appendSlice(arena, summary);
         }
@@ -885,14 +1000,17 @@ const Header = struct {
         const row = try rich.widget().draw(
             ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }),
         );
-        const found = self.icon orelse return row;
-        const place = found.place orelse return row;
-        if (icon_col == 0 or icon_col > width) return row;
-        const toggle = try arena.create(Toggle);
-        toggle.* = .{ .place = place };
-        const children = try arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = 0, .col = 0 }, .surface = row },
-            .{
+        const toggle_place = if (self.icon) |found| found.place else null;
+        const has_toggle = toggle_place != null and icon_col > 0 and icon_col <= width;
+        const has_actions = drew_summary and self.place != null and action_hits.items.len > 0;
+        if (!has_toggle and !has_actions) return row;
+
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = row });
+        if (has_toggle) {
+            const toggle = try arena.create(Toggle);
+            toggle.* = .{ .place = toggle_place.? };
+            try children.append(arena, .{
                 .origin = .{ .row = 0, .col = @intCast(icon_col - 1) },
                 .surface = .{
                     .size = .{ .width = 1, .height = 1 },
@@ -900,9 +1018,28 @@ const Header = struct {
                     .buffer = &.{},
                     .children = &.{},
                 },
-            },
-        });
-        return .{ .size = row.size, .widget = self.widget(), .buffer = &.{}, .children = children };
+            });
+        }
+        if (has_actions) {
+            const place = self.place.?;
+            for (action_hits.items) |hit| {
+                const start_col = summary_col + hit.offset;
+                if (hit.width == 0 or start_col >= width) continue;
+                const hit_width: u16 = @intCast(@min(hit.width, width - start_col));
+                const btn = try arena.create(ActionButton);
+                btn.* = .{ .place = place, .action_index = hit.action_index };
+                try children.append(arena, .{
+                    .origin = .{ .row = 0, .col = @intCast(start_col) },
+                    .surface = .{
+                        .size = .{ .width = hit_width, .height = 1 },
+                        .widget = btn.widget(),
+                        .buffer = &.{},
+                        .children = &.{},
+                    },
+                });
+            }
+        }
+        return .{ .size = row.size, .widget = self.widget(), .buffer = &.{}, .children = children.items };
     }
 };
 
@@ -1122,6 +1259,57 @@ test "a running call shows how long it has run, in place of the summary" {
     }
     const surface = try running.draw(arena, 30);
     try testing.expect(cellAt(surface, 17, 0).?.style.dim);
+}
+
+test "a running call renders stop and background icons and records action clicks" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var transcript: transcripts.Transcript = .init(testing.allocator);
+    defer transcript.deinit();
+    transcript.apply(.{ .tool_call = .{
+        .id = try testing.allocator.dupe(u8, "c1"),
+        .name = try testing.allocator.dupe(u8, "lua"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "run task" }}),
+    } });
+    transcript.apply(.{ .tool_start = .{
+        .call_id = try testing.allocator.dupe(u8, "c1"),
+        .started_ms = 10_000,
+        .actions = &.{},
+    } });
+    try transcript.setActionHints(0, &.{
+        .{ .name = "tool.stop", .label = "Stop", .key = "alt+x" },
+        .{ .name = "tool.background", .label = "Run in background", .key = "alt+b" },
+    });
+
+    const drawn = try (try widget(
+        arena,
+        &transcript.items.items[0].tool,
+        &themes.default,
+        13_000,
+        .{ .place = .{ .transcript = &transcript, .index = 0 } },
+    )).draw(context(arena).withConstraints(.{ .width = 60, .height = 1 }, .{ .width = 60, .height = 1 }));
+
+    const row = try rowText(arena, drawn, 0);
+    try testing.expectEqualStrings(
+        "lua  run task  \u{25a0} alt+x \u{b7} \u{2198} alt+b \u{b7} 3s",
+        row,
+    );
+    try testing.expectEqual(@as(usize, 3), drawn.children.len);
+
+    var ev_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty };
+    try drawn.children[2].surface.widget.handleEvent(&ev_ctx, .{ .mouse = .{
+        .col = 0,
+        .row = 0,
+        .button = .left,
+        .type = .release,
+        .mods = .{},
+    } });
+    const clicked = transcript.takeToolActionClick() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("c1", clicked.call_id);
+    try testing.expectEqualStrings("tool.background", clicked.action);
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {

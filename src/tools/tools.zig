@@ -47,6 +47,10 @@ pub const Context = struct {
     /// The environment of child processes.
     environ: std.process.Environ,
     abort: *Latch,
+    /// Set when this call is stopped individually via `tool.stop` (in addition to `abort`).
+    stopped: ?*const Latch = null,
+    /// Set when the user requests moving this running foreground call to a background job.
+    detach: ?*Latch = null,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
     notify: ?Notify = null,
@@ -213,7 +217,20 @@ pub const Context = struct {
         inline for (comptime std.meta.tags(std.meta.FieldEnum(Context))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
-                .detail, .notify, .activity, .actions, .cd, .display, .seen, .nested, .output, .progress, .job => null,
+                .detail,
+                .notify,
+                .activity,
+                .actions,
+                .stopped,
+                .detach,
+                .cd,
+                .display,
+                .seen,
+                .nested,
+                .output,
+                .progress,
+                .job,
+                => null,
                 .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .lua_runtime, .tools => @field(self, name),
                 .background => true,
                 .background_mode => .tool_default,
@@ -492,6 +509,9 @@ pub const Tool = struct {
     concurrent: bool = false,
     /// Whether calls of this tool may run as background jobs.
     background: Background = .allowed,
+    /// Whether this tool handles `Context.detach` directly instead of wrapping
+    /// foreground execution in a detachable background task.
+    handles_detach: bool = false,
     /// Where this tool is offered to the model.
     visibility: Visibility = .both,
     /// Optional summary of the tool's namespace (the prefix before `__`).
@@ -581,6 +601,10 @@ fn Builtin(comptime module: type) type {
                 module.definition.background
             else
                 .allowed,
+            .handles_detach = if (@hasField(@TypeOf(module.definition), "handles_detach"))
+                module.definition.handles_detach
+            else
+                false,
             .visibility = if (@hasField(@TypeOf(module.definition), "visibility"))
                 module.definition.visibility
             else
@@ -981,6 +1005,8 @@ pub const TestDir = struct {
     arena_state: std.heap.ArenaAllocator,
     root: []const u8,
     abort: Latch = .{},
+    stopped: ?*const Latch = null,
+    detach: ?*Latch = null,
     sandbox: ?*const sandbox.Sandbox = null,
     actions: ?*Actions = null,
     jobs: ?*Jobs = null,
@@ -1053,6 +1079,8 @@ pub const TestDir = struct {
             .gpa = testing.allocator,
             .environ = self.environ,
             .abort = &self.abort,
+            .stopped = self.stopped,
+            .detach = self.detach,
             .sandbox = self.sandbox,
             .actions = self.actions,
             .jobs = self.jobs,

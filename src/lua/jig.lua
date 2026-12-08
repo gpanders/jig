@@ -49,7 +49,7 @@ jig = {}
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent) and its jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
----@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core, tool, and extension actions available to this agent: `interrupt` while a run is active, `stop` while the agent runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, running tool actions under the tool's name (such as `ctx.actions.bash.background`), and actions registered with `jig.action`. Nil when the context has no agent.
+---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core, tool, and extension actions available to this agent: `interrupt` while a run is active, `stop` while the agent runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, `tool.stop` and `tool.background` while a tool runs, custom running tool actions under the tool's name, and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
 ---@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
@@ -617,7 +617,7 @@ function jig.ui.dialog(questions, fn) end
 function jig.ui.action(name, args) end
 
 ---@class jig.Action Currently available action.
----@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.
+---@field name string Such as `"interrupt"`, `"tool.background"`, or `"<tool>.<action>"` for a custom tool action.
 ---@field label string Human-readable label.
 ---@field description? string Optional longer description shown in UI action pickers.
 ---@field trigger? fun(): boolean Runs the action for the context's agent. Returns false if it can no longer run. Only present in `ctx.actions`.
@@ -676,7 +676,7 @@ jig.platform.arch = ""
 ---@field annotations jig.ToolAnnotations Semantic hints about the tool's effects.
 
 ---@class jig.ToolAction
----@field name string Such as "background". Bound as the tool's name, a dot and this, such as "bash.background".
+---@field name string Such as "pause". Bound as the tool's name, a dot and this, such as "mytool.pause".
 ---@field label string Human-readable label, such as "run in background".
 
 ---Registered tools (built-in and custom) keyed by name, or nil if missing.

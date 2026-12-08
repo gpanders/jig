@@ -983,6 +983,8 @@ pub const Tui = struct {
     fn isActionHint(self: *const Tui, action: protocol.Available) bool {
         if (action.source != .core) return false;
         if (std.mem.eql(u8, action.name, actions.interrupt.name)) return false;
+        if (std.mem.eql(u8, action.name, actions.tool_stop.name) or
+            std.mem.eql(u8, action.name, actions.tool_background.name)) return true;
         return self.keyForAction(action.name) != null;
     }
 
@@ -1025,8 +1027,7 @@ pub const Tui = struct {
     }
 
     fn syncToolActionHints(self: *Tui, feed: *Feed) !void {
-        var active_id: ?[]const u8 = null;
-        var active_actions: []const protocol.Action = &.{};
+        var newest_idx: ?usize = null;
         var idx = feed.transcript.items.items.len;
         while (idx > 0) {
             idx -= 1;
@@ -1034,27 +1035,46 @@ pub const Tui = struct {
             if (item.* != .tool) continue;
             const tool = &item.tool;
             if (tool.state == .running and tool.actions.len > 0) {
-                active_id = tool.id;
-                active_actions = tool.actions;
+                newest_idx = idx;
+                break;
+            }
+        }
+        var has_tool_stop = false;
+        for (feed.hints) |hint| {
+            if (hint.source == .core and std.mem.eql(u8, hint.name, actions.tool_stop.name)) {
+                has_tool_stop = true;
                 break;
             }
         }
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var out: std.Io.Writer.Allocating = .init(arena);
-        if (active_id != null) {
-            for (active_actions) |tool_action| {
+        const generation = feed.transcript.generation;
+        for (feed.transcript.items.items, 0..) |*item, item_idx| {
+            if (item.* != .tool) continue;
+            const tool = &item.tool;
+            if (tool.state != .running or tool.actions.len == 0) {
+                try feed.transcript.setActionHints(item_idx, &.{});
+                continue;
+            }
+            const is_newest = newest_idx != null and newest_idx.? == item_idx;
+            var built: std.ArrayList(transcripts.ToolResult.ActionHint) = .empty;
+            for (tool.actions) |tool_action| {
+                const is_generic_stop = std.mem.eql(u8, tool_action.name, actions.tool_stop.name);
+                const is_generic_bg = std.mem.eql(u8, tool_action.name, actions.tool_background.name);
                 const advertised = for (feed.hints) |hint| {
                     if (hint.source == .core and std.mem.eql(u8, hint.name, tool_action.name)) break hint;
-                } else continue;
-                const key = self.keyForAction(advertised.name) orelse continue;
-                out.writer.writeAll(if (out.written().len == 0) "" else " \u{b7} ") catch return error.OutOfMemory;
-                out.writer.print("{s} {s}", .{ key, advertised.label }) catch return error.OutOfMemory;
+                } else null;
+                if (advertised) |hint| {
+                    const key: []const u8 = if (is_newest) (self.keyForAction(hint.name) orelse "") else "";
+                    if (!is_generic_stop and !is_generic_bg and key.len == 0) continue;
+                    try built.append(arena, .{ .name = hint.name, .label = hint.label, .key = key });
+                } else if (!is_newest and has_tool_stop and (is_generic_stop or is_generic_bg)) {
+                    try built.append(arena, .{ .name = tool_action.name, .label = tool_action.label, .key = "" });
+                }
             }
+            try feed.transcript.setActionHints(item_idx, built.items);
         }
-        const generation = feed.transcript.generation;
-        try feed.transcript.setActionHint(active_id, out.written());
         if (feed.transcript.generation == generation) return;
         self.screen.last = null;
         self.dropFrames(feed);
@@ -2925,26 +2945,37 @@ pub const Tui = struct {
         }
         try self.runCommands();
         var chrome_changed = false;
-        for (self.workspace.panes.items) |pane| if (pane.view.job_click) |job_click| {
-            pane.view.job_click = null;
-            switch (job_click) {
-                .toggle => {
-                    pane.jobs_expanded = !pane.jobs_expanded;
-                    chrome_changed = true;
-                },
-                .open => |id| {
-                    const owned_id = try self.gpa.dupe(u8, id);
-                    defer self.gpa.free(owned_id);
-                    try self.openJob(pane, owned_id);
-                    chrome_changed = true;
-                },
-                .stop => |id| {
-                    const owned_id = try self.gpa.dupe(u8, id);
-                    defer self.gpa.free(owned_id);
-                    try self.stopJob(owned_id);
-                },
+        for (self.workspace.panes.items) |pane| {
+            if (pane.feed.transcript.takeToolActionClick()) |action_click| {
+                const args_json = try std.json.Stringify.valueAlloc(
+                    self.gpa,
+                    .{ .call_id = action_click.call_id },
+                    .{},
+                );
+                defer self.gpa.free(args_json);
+                try self.runCoreActionFor(pane.feed, action_click.action, args_json);
             }
-        };
+            if (pane.view.job_click) |job_click| {
+                pane.view.job_click = null;
+                switch (job_click) {
+                    .toggle => {
+                        pane.jobs_expanded = !pane.jobs_expanded;
+                        chrome_changed = true;
+                    },
+                    .open => |id| {
+                        const owned_id = try self.gpa.dupe(u8, id);
+                        defer self.gpa.free(owned_id);
+                        try self.openJob(pane, owned_id);
+                        chrome_changed = true;
+                    },
+                    .stop => |id| {
+                        const owned_id = try self.gpa.dupe(u8, id);
+                        defer self.gpa.free(owned_id);
+                        try self.stopJob(owned_id);
+                    },
+                }
+            }
+        }
         if (chrome_changed) {
             try self.showChrome();
             try self.animate();
@@ -4100,9 +4131,13 @@ pub const Tui = struct {
     }
 
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
+        return self.runCoreActionFor(self.pane.feed, name, args_json);
+    }
+
+    fn runCoreActionFor(self: *Tui, feed: *Feed, name: []const u8, args_json: []const u8) !void {
         const sent = send: {
             if (!self.canRequest()) break :send false;
-            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
+            const agent = try self.gpa.dupe(u8, self.agentOf(feed));
             errdefer self.gpa.free(agent);
             const owned_name = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned_name);
@@ -6738,7 +6773,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .medium } });
     try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
         actions.compact,
-        .{ .name = "bash.background", .label = "Run in background" },
+        .{ .name = "tool.background", .label = "Run in background" },
         .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
     }) });
 
@@ -7167,8 +7202,8 @@ test "action hints show inline on running tools, queued prompts, and background 
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
     const tool_actions = try testing.allocator.alloc(protocol.Action, 2);
-    tool_actions[0] = .{ .name = try dupe("bash.stop"), .label = try dupe("Stop") };
-    tool_actions[1] = .{ .name = try dupe("bash.background"), .label = try dupe("Run in background") };
+    tool_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    tool_actions[1] = .{ .name = try dupe("tool.background"), .label = try dupe("Run in background") };
     try harness.apply(.{ .tool_start = .{
         .call_id = try dupe("c1"),
         .started_ms = 1000,
@@ -7177,25 +7212,50 @@ test "action hints show inline on running tools, queued prompts, and background 
 
     try harness.allow(&.{"interrupt"});
     try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
-    try testing.expectEqualStrings("", harness.tui.pane.feed.transcript.items.items[0].tool.action_hint);
+    try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
 
-    try harness.allow(&.{ "bash.stop", "interrupt" });
+    try harness.allow(&.{ "tool.stop", "interrupt" });
     try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
-    try testing.expectEqualStrings(
-        "alt+x bash.stop",
-        harness.tui.pane.feed.transcript.items.items[0].tool.action_hint,
-    );
+    const first_hints = harness.tui.pane.feed.transcript.items.items[0].tool.action_hints;
+    try testing.expectEqual(@as(usize, 1), first_hints.len);
+    try testing.expectEqualStrings("tool.stop", first_hints[0].name);
+    try testing.expectEqualStrings("alt+x", first_hints[0].key);
 
-    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
-    try testing.expectEqualStrings(
-        "alt+x bash.stop",
-        harness.tui.pane.feed.transcript.items.items[0].tool.action_hint,
-    );
+    try harness.allow(&.{ "tool.stop", "tool.background", "interrupt" });
+    try testing.expectEqual(@as(usize, 1), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
     try harness.applyUntilTick();
-    try testing.expectEqualStrings(
-        "alt+x bash.stop \u{b7} alt+b bash.background",
-        harness.tui.pane.feed.transcript.items.items[0].tool.action_hint,
-    );
+    const both_hints = harness.tui.pane.feed.transcript.items.items[0].tool.action_hints;
+    try testing.expectEqual(@as(usize, 2), both_hints.len);
+    try testing.expectEqualStrings("tool.stop", both_hints[0].name);
+    try testing.expectEqualStrings("alt+x", both_hints[0].key);
+    try testing.expectEqualStrings("tool.background", both_hints[1].name);
+    try testing.expectEqualStrings("alt+b", both_hints[1].key);
+
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c2"),
+        .name = try dupe("read"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "slow.txt" }}),
+    } });
+    const second_actions = try testing.allocator.alloc(protocol.Action, 1);
+    second_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    try harness.apply(.{ .tool_start = .{
+        .call_id = try dupe("c2"),
+        .started_ms = 1100,
+        .actions = second_actions,
+    } });
+    try testing.expectEqual(@as(usize, 2), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
+    try testing.expectEqualStrings("", harness.tui.pane.feed.transcript.items.items[0].tool.action_hints[0].key);
+    try testing.expectEqual(@as(usize, 1), harness.tui.pane.feed.transcript.items.items[1].tool.action_hints.len);
+    try testing.expectEqualStrings("alt+x", harness.tui.pane.feed.transcript.items.items[1].tool.action_hints[0].key);
+
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("c2"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "ok" }}),
+        .is_error = false,
+        .time = 1500,
+        .elapsed_ms = 400,
+    } });
+    try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items[1].tool.action_hints.len);
 
     try harness.apply(.{ .queued_prompt = .{ .text = try dupe("next task") } });
     try harness.allow(&.{ "recall", "send_now", "interrupt" });
@@ -7213,7 +7273,7 @@ test "action hints show inline on running tools, queued prompts, and background 
         .time = 2000,
         .elapsed_ms = 1000,
     } });
-    try testing.expectEqualStrings("", harness.tui.pane.feed.transcript.items.items[0].tool.action_hint);
+    try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
 
     try harness.apply(.{ .job_start = .{
         .id = try dupe("s/1"),
@@ -9771,14 +9831,14 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     try testing.expect(try harness.tui.handle(stop_key));
     try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
 
-    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
+    try harness.allow(&.{ "tool.stop", "tool.background", "interrupt" });
     try testing.expect(try harness.tui.handle(background_key));
     try harness.respond(.ok);
     try testing.expect(try harness.tui.handle(stop_key));
     try harness.respond(.{ .err = .unknown_action });
     try testing.expectEqualStrings("one Xtwo", harness.tui.pane.editor.slice());
     try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "bash.background", "bash.stop" }),
+        @as([]const []const u8, &.{ "tool.background", "tool.stop" }),
         try harness.ran(arena_state.allocator()),
     );
     try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items.len);

@@ -27,10 +27,7 @@ pub const definition = .{
     },
     .Args = Args,
     .execute = execute,
-    .actions = &[_]tools.Action{
-        .{ .name = "stop", .label = "Stop" },
-        .{ .name = "background", .label = "Run in background" },
-    },
+    .handles_detach = true,
 };
 
 /// Seconds that a command runs when the call sets no timeout.
@@ -161,8 +158,8 @@ pub const JobView = struct {
 
 pub const Killed = enum(u8) { none, timed_out, aborted, stopped };
 
-fn nextAction(actions: *tools.Actions, io: std.Io) (error{Closed} || std.Io.Cancelable)!u8 {
-    return actions.getOne(io);
+fn waitForDetach(io: std.Io, detach: *Latch) bool {
+    return detach.wait(io, .none);
 }
 
 /// The end of the command output: at least the last `max_output_bytes`.
@@ -226,8 +223,10 @@ const Tail = struct {
 
 pub const Spilled = OutputFile.Spilled;
 
-fn waitForStop(io: std.Io, abort: *Latch, timeout: std.Io.Timeout) Killed {
-    return if (abort.wait(io, timeout)) .aborted else .timed_out;
+fn waitForStop(io: std.Io, abort: *Latch, stopped: ?*const Latch, timeout: std.Io.Timeout) Killed {
+    if (!abort.wait(io, timeout)) return .timed_out;
+    if (stopped) |flag| if (flag.isSet()) return .stopped;
+    return .aborted;
 }
 
 /// Removes terminal escape sequences: CSI, OSC and the other ESC sequences.
@@ -910,7 +909,7 @@ fn runCommand(
         exited: std.process.Child.WaitError!std.process.Child.Term,
         stop: Killed,
         grace: std.Io.Cancelable!void,
-        action: (error{Closed} || std.Io.Cancelable)!u8,
+        detach: bool,
     };
     var done_buffer: [5]Done = undefined;
     var select: std.Io.Select(Done) = .init(ctx.io, &done_buffer);
@@ -933,10 +932,10 @@ fn runCommand(
         }
     };
     try select.concurrent(.output, Tail.fill, .{ &tail, ctx.io, stdout });
-    try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, timeout });
+    try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, ctx.stopped, timeout });
     try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.io });
     waiting = true;
-    if (ctx.actions) |actions| try select.concurrent(.action, nextAction, .{ actions, ctx.io });
+    if (ctx.detach) |detach| if (ctx.jobs != null) try select.concurrent(.detach, waitForDetach, .{ ctx.io, detach });
 
     // A background job can hold the pipe open after the command exits, so the
     // read ends a short time after the exit, or at a stop.
@@ -960,21 +959,7 @@ fn runCommand(
                 graced = true;
             },
             .grace => graced = true,
-            .action => |got| {
-                const index = got catch continue;
-                const name = if (index < definition.actions.len)
-                    definition.actions[index].name
-                else
-                    "";
-                if (std.mem.eql(u8, name, "stop") and exited == null) {
-                    killed = .stopped;
-                    killGroup(pid);
-                } else if (std.mem.eql(u8, name, "background") and exited == null and ctx.jobs != null) {
-                    break;
-                } else {
-                    try select.concurrent(.action, nextAction, .{ ctx.actions.?, ctx.io });
-                }
-            },
+            .detach => |moved| if (moved and exited == null and ctx.jobs != null) break,
         }
     }
 
@@ -1125,29 +1110,27 @@ fn abortWhenStarted(dir: *tools.TestDir) void {
     dir.abort.set(io);
 }
 
-fn actionAfter(io: std.Io, actions: *tools.Actions, index: u8, ms: u64) void {
+fn stopAfter(io: std.Io, stopped: *Latch, abort: *Latch, ms: u64) void {
     // ziglint-ignore: Z026
     std.Io.sleep(io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
-    // ziglint-ignore: Z026
-    actions.putOneUncancelable(io, index) catch {};
+    stopped.set(io);
+    abort.set(io);
 }
 
-fn actionIndex(name: []const u8) u8 {
-    for (definition.actions, 0..) |action, index| {
-        if (std.mem.eql(u8, action.name, name)) return @intCast(index);
-    }
-    unreachable;
+fn detachAfter(io: std.Io, detach: *Latch, ms: u64) void {
+    // ziglint-ignore: Z026
+    std.Io.sleep(io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    detach.set(io);
 }
 
 test "stop action kills command process group and reports it in result" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
-    var buffer: [4]u8 = undefined;
-    var actions: tools.Actions = .init(&buffer);
-    dir.actions = &actions;
+    var stopped: Latch = .{};
+    dir.stopped = &stopped;
 
     const start = std.Io.Clock.awake.now(testing.io);
-    var stopper = try testing.io.concurrent(actionAfter, .{ testing.io, &actions, actionIndex("stop"), 300 });
+    var stopper = try testing.io.concurrent(stopAfter, .{ testing.io, &stopped, &dir.abort, 300 });
     defer stopper.await(testing.io);
     const result = bash(&dir, "echo before; sleep 30 & wait", 60);
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
@@ -1994,9 +1977,8 @@ test "failed job startup reaps the command without publishing a job" {
     vtable.childKill = Reap.kill;
     var ctx = dir.context();
     ctx.io.vtable = &vtable;
-    var buffer: [1]u8 = undefined;
-    var actions: tools.Actions = .init(&buffer);
-    ctx.actions = &actions;
+    var detach: Latch = .{};
+    ctx.detach = &detach;
 
     var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
     defer threaded.deinit();
@@ -2004,7 +1986,7 @@ test "failed job startup reaps the command without publishing a job" {
     defer jobs.deinit();
     ctx.jobs = &jobs;
     Reap.pid = null;
-    try actions.putOne(ctx.io, actionIndex("background"));
+    detach.set(ctx.io);
     const result = runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60);
     try testing.expectError(error.ConcurrencyUnavailable, result);
     try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
@@ -2138,11 +2120,10 @@ test "the background action moves a running command into a job, with the output 
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     dir.jobs = &jobs;
-    var buffer: [4]u8 = undefined;
-    var actions: tools.Actions = .init(&buffer);
-    dir.actions = &actions;
+    var detach: Latch = .{};
+    dir.detach = &detach;
 
-    var mover = try testing.io.concurrent(actionAfter, .{ testing.io, &actions, actionIndex("background"), 200 });
+    var mover = try testing.io.concurrent(detachAfter, .{ testing.io, &detach, 200 });
     defer mover.await(testing.io);
     const start = std.Io.Clock.awake.now(testing.io);
     const moved = bash(&dir, "printf 'a\\n\\342\\202'; sleep 0.8; printf '\\254b\\n'", 30);
@@ -2168,14 +2149,13 @@ test "a command in the background keeps all of its long output in a file" {
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     dir.jobs = &jobs;
-    var buffer: [4]u8 = undefined;
-    var actions: tools.Actions = .init(&buffer);
-    dir.actions = &actions;
+    var detach: Latch = .{};
+    dir.detach = &detach;
     try spillTo(&dir);
 
     const Trigger = struct {
         io: std.Io,
-        actions: *tools.Actions,
+        detach: *Latch,
         seen: usize = 0,
         sent: bool = false,
 
@@ -2186,12 +2166,11 @@ test "a command in the background keeps all of its long output in a file" {
             self.seen += text.len;
             if (!self.sent and self.seen > tools.max_output_bytes) {
                 self.sent = true;
-                // ziglint-ignore: Z026
-                self.actions.putOneUncancelable(self.io, actionIndex("background")) catch {};
+                self.detach.set(self.io);
             }
         }
     };
-    var trigger: Trigger = .{ .io = testing.io, .actions = &actions };
+    var trigger: Trigger = .{ .io = testing.io, .detach = &detach };
     dir.output = .{ .ctx = &trigger, .send = Trigger.send };
     const moved = bash(&dir, "seq 1 20000; while [ ! -f go ]; do sleep 0.02; done; seq 20001 40000", 30);
     dir.output = null;

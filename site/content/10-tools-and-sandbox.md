@@ -7,7 +7,7 @@ jig includes the following built-in tools (with agent and job tools implemented 
 | `read` | Read a text file or an image. |
 | `write` | Create or replace a file atomically. |
 | `edit` | Apply exact text replacements atomically. |
-| `bash` | Run a command with `bash -c` while streaming output. Actions: `bash.stop`, `bash.background`. |
+| `bash` | Run a command with `bash -c` while streaming output. |
 | `cd` | Change the calling agent's working directory. |
 | `display` | Show a file or inline visual (image, SVG, HTML, Markdown, or text) to the user in the transcript without sending it back to the model. |
 | `lua` | Execute Lua in a fresh sandboxed VM with access to other tools (`jig.tools`, `jig.parallel`). |

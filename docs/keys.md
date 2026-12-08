@@ -127,7 +127,7 @@ See [Compaction](configuration.md#compaction).
 
 ### Tool actions
 
-A running tool can expose actions named `<tool>.<action>`, such as `bash.stop` (`alt+x`) and `bash.background` (`alt+b`).
+Every running foreground tool call exposes `tool.stop` (`alt+x`). Running calls whose tool allows background execution (`background` other than `"never"`) also expose `tool.background` (`alt+b`). A custom tool can expose additional actions named `<tool>.<action>`.
 
 ### Extension actions
 
@@ -162,7 +162,7 @@ end)
 
 ```lua
 jig.on("turn_end", function(ctx)
-  local background = ctx.actions.bash and ctx.actions.bash.background
+  local background = ctx.actions.tool and ctx.actions.tool.background
   if background then
     print(background.label)
     background.trigger()

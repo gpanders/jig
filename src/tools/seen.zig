@@ -50,6 +50,22 @@ pub const Seen = struct {
         try self.record(io, path, stat);
     }
 
+    /// Copies every recorded file version from `other` into `self`.
+    pub fn merge(self: *Seen, io: std.Io, other: *const Seen) Allocator.Error!void {
+        if (other.files.count() == 0) return;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        for (other.files.keys(), other.files.values()) |path, version| {
+            const key = try self.gpa.dupe(u8, path);
+            const entry = self.files.getOrPut(self.gpa, key) catch |err| {
+                self.gpa.free(key);
+                return err;
+            };
+            if (entry.found_existing) self.gpa.free(key);
+            entry.value_ptr.* = version;
+        }
+    }
+
     /// Removes the files that changed or are gone since they were recorded.
     /// Returns a note for the model that names them, or null when none did.
     pub fn check(self: *Seen, arena: Allocator, io: std.Io) Allocator.Error!?[]const u8 {

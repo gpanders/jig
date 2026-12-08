@@ -28,11 +28,12 @@ fn checkAddress(self: *Latch) void {
 /// multi-event or futex wait in `Io.Batch` would remove the need for
 /// listener fan-out.
 pub const Listener = struct {
-    event: *std.Io.Event,
+    event: ?*std.Io.Event = null,
+    latch: ?*Latch = null,
     node: std.DoublyLinkedList.Node = .{},
 };
 
-/// Sets `listener.event` when the signal is set, or immediately if already
+/// Sets `listener`'s target when the signal is set, or immediately if already
 /// set. Call `unlisten` before `listener` goes out of scope.
 pub fn listen(self: *const Latch, io: std.Io, listener: *Listener) void {
     std.debug.assert(listener.node.prev == null);
@@ -43,7 +44,10 @@ pub fn listen(self: *const Latch, io: std.Io, listener: *Listener) void {
     defer latch.lock.unlock(io);
     latch.checkAddress();
     latch.listeners.append(&listener.node);
-    if (latch.event.isSet()) listener.event.set(io);
+    if (latch.event.isSet()) {
+        if (listener.event) |ev| ev.set(io);
+        if (listener.latch) |child| child.set(io);
+    }
 }
 
 pub fn unlisten(self: *const Latch, io: std.Io, listener: *Listener) void {
@@ -64,7 +68,8 @@ pub fn set(self: *Latch, io: std.Io) void {
     var next = self.listeners.first;
     while (next) |node| : (next = node.next) {
         const listener: *Listener = @fieldParentPtr("node", node);
-        listener.event.set(io);
+        if (listener.event) |ev| ev.set(io);
+        if (listener.latch) |child| child.set(io);
     }
 }
 

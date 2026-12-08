@@ -80,6 +80,8 @@ available: []actions.Available = &.{},
 core_actions: usize = 0,
 /// Ends the session's run.
 abort: Latch = .{},
+/// Per-call stop and detach signals for the currently running batch.
+call_controls: CallControls = .{},
 /// The actions that the loop passes to the running call.
 call_actions: tools.Actions = undefined,
 call_actions_buffer: [4]u8 = undefined,
@@ -313,6 +315,7 @@ pub fn destroy(self: *Session) void {
 
 pub fn deinit(self: *Session) void {
     const gpa = self.core.gpa;
+    self.call_controls.clear(gpa, self.core.io, &self.abort);
     Journal.deinitHistory(gpa, &self.history);
     actions.freeList(gpa, self.available);
     self.problem.deinit(gpa);
@@ -1807,6 +1810,7 @@ pub const Batch = struct {
     }
 
     pub fn deinit(self: *Batch) void {
+        self.session.call_controls.clear(self.session.core.gpa, self.session.core.io, &self.session.abort);
         for (self.results) |*outcome| outcome.arena.deinit();
         self.session.core.gpa.free(self.results);
         self.* = undefined;
@@ -1885,7 +1889,7 @@ fn stepCall(self: *Session, batch: *const Batch, outcome: *Batch.Outcome, call: 
             else => return,
         },
         .run => switch (outcome.state) {
-            .allowed => self.runCall(batch, arena, call),
+            .allowed => self.runCall(batch, outcome, arena, call),
             else => return,
         },
         .change => switch (outcome.state) {
@@ -1914,14 +1918,127 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
     return .allowed;
 }
 
-fn runCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: ToolCall) !Batch.State {
+pub const CallControl = struct {
+    wire_id: []u8,
+    can_background: bool,
+    abort: Latch = .{},
+    stopped: Latch = .{},
+    detach: Latch = .{},
+    parent_listener: Latch.Listener = .{},
+    listening: bool = false,
+    done: std.atomic.Value(bool) = .init(false),
+};
+
+pub const CallControls = struct {
+    lock: std.Io.Mutex = .init,
+    items: []CallControl = &.{},
+
+    pub fn prepare(self: *CallControls, session: *Session, batch: *const Batch) std.mem.Allocator.Error!void {
+        const core = session.core;
+        const gpa = core.gpa;
+        self.clear(gpa, core.io, &session.abort);
+        const list = try gpa.alloc(CallControl, batch.calls.len);
+        var built: usize = 0;
+        errdefer {
+            for (list[0..built]) |*item| {
+                if (item.listening) session.abort.unlisten(core.io, &item.parent_listener);
+                gpa.free(item.wire_id);
+            }
+            gpa.free(list);
+        }
+        for (batch.calls, batch.results, list) |call, outcome, *item| {
+            const wire_id = try session.wireId(call.id);
+            const tool = core.registry.find(call.name);
+            const can_bg = if (tool) |found| found.background != .never else false;
+            item.* = .{
+                .wire_id = wire_id,
+                .can_background = can_bg,
+                .done = .init(outcome.state != .allowed),
+            };
+            built += 1;
+        }
+        for (list) |*item| {
+            if (item.done.load(.acquire)) continue;
+            item.parent_listener = .{ .latch = &item.abort };
+            session.abort.listen(core.io, &item.parent_listener);
+            item.listening = true;
+        }
+        self.lock.lockUncancelable(core.io);
+        self.items = list;
+        self.lock.unlock(core.io);
+    }
+
+    pub fn clear(self: *CallControls, gpa: std.mem.Allocator, io: std.Io, session_abort: *const Latch) void {
+        self.lock.lockUncancelable(io);
+        const old = self.items;
+        self.items = &.{};
+        self.lock.unlock(io);
+        if (old.len == 0) return;
+        for (old) |*item| {
+            if (item.listening) session_abort.unlisten(io, &item.parent_listener);
+            gpa.free(item.wire_id);
+        }
+        gpa.free(old);
+    }
+
+    pub fn stop(self: *CallControls, io: std.Io, target_wire_id: ?[]const u8) bool {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const target = self.findLocked(target_wire_id) orelse return false;
+        target.stopped.set(io);
+        target.abort.set(io);
+        return true;
+    }
+
+    pub fn background(self: *CallControls, io: std.Io, target_wire_id: ?[]const u8) bool {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const target = self.findLocked(target_wire_id) orelse return false;
+        if (!target.can_background) return false;
+        target.detach.set(io);
+        return true;
+    }
+
+    fn findLocked(self: *CallControls, target_wire_id: ?[]const u8) ?*CallControl {
+        if (target_wire_id) |wanted| {
+            for (self.items) |*item| {
+                if (!item.done.load(.acquire) and std.mem.eql(u8, item.wire_id, wanted)) return item;
+            }
+            return null;
+        }
+        var idx = self.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (!self.items[idx].done.load(.acquire)) return &self.items[idx];
+        }
+        return null;
+    }
+};
+
+fn runCall(
+    self: *Session,
+    batch: *const Batch,
+    outcome: *Batch.Outcome,
+    arena: std.mem.Allocator,
+    call: ToolCall,
+) !Batch.State {
     const span = trace.begin("agent.tool");
     defer span.end();
     const core = self.core;
     const queue: ?*tools.Actions = if (batch.calls.len == 1) &self.call_actions else null;
-    const ctx = try self.callContext(batch, arena, call, queue);
-    // The user can interrupt after the checks.
-    if (ctx.abort.isSet()) return .allowed;
+    var ctx = try self.callContext(batch, arena, call, queue);
+    const index: usize = @divExact(@intFromPtr(outcome) - @intFromPtr(batch.results.ptr), @sizeOf(Batch.Outcome));
+    const control: ?*CallControl = if (index < self.call_controls.items.len) &self.call_controls.items[index] else null;
+    defer if (control) |ctrl| ctrl.done.store(true, .release);
+    if (control) |ctrl| {
+        ctx.abort = &ctrl.abort;
+        ctx.stopped = &ctrl.stopped;
+        if (ctrl.can_background) ctx.detach = &ctrl.detach;
+    }
+    if (self.abort.isSet()) return .allowed;
+    if (control) |ctrl| if (ctrl.stopped.isSet()) {
+        return .{ .ran = tools.plainResult(arena, "[stopped by user]", true) };
+    };
     const found = core.registry.find(call.name);
     const result = Registry.execute(ctx, arena, call.name, found, call.args_json);
     if (result.is_error and self.restart_interrupted.load(.acquire)) {
@@ -1971,17 +2088,33 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     const gpa = core.gpa;
     const tool = core.registry.find(call.name);
     const declared: []const tools.Action = if (tool) |found| found.actions else &.{};
-    const offered = try gpa.alloc(tools.Action, declared.len);
+    const can_bg = if (tool) |found| found.background != .never else false;
+    const generic_count: usize = 1 + @as(usize, @intFromBool(can_bg));
+    const offered = try gpa.alloc(tools.Action, generic_count + declared.len);
     var done: usize = 0;
     errdefer {
         for (offered[0..done]) |action| deep.deinit(gpa, action);
         gpa.free(offered);
     }
-    for (declared, offered) |source, *action| {
+    {
+        try send_start_tw.check(.action_name);
+        const name = try gpa.dupe(u8, actions.tool_stop.name);
+        errdefer gpa.free(name);
+        offered[done] = .{ .name = name, .label = try gpa.dupe(u8, actions.tool_stop.label) };
+        done += 1;
+    }
+    if (can_bg) {
+        try send_start_tw.check(.action_name);
+        const name = try gpa.dupe(u8, actions.tool_background.name);
+        errdefer gpa.free(name);
+        offered[done] = .{ .name = name, .label = try gpa.dupe(u8, actions.tool_background.label) };
+        done += 1;
+    }
+    for (declared) |source| {
         try send_start_tw.check(.action_name);
         const name = try gpa.print("{s}.{s}", .{ call.name, source.name });
         errdefer gpa.free(name);
-        action.* = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
+        offered[done] = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
         done += 1;
     }
     try send_start_tw.check(.wire_id);
