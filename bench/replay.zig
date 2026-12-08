@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const vaxis = @import("vaxis");
+const bench_options = @import("bench_options");
 
 const harness = @import("harness.zig");
 const session = @import("session.zig");
@@ -15,7 +16,6 @@ const Result = harness.Result;
 const Allocator = std.mem.Allocator;
 
 const fixture_dir = "zig-out/bench-replay";
-const grammars = "zig-out/share/jig/grammars";
 const rows = 50;
 const cols = 160;
 
@@ -45,11 +45,14 @@ fn tui(h: *Harness, bytes: usize) !Result {
     }
     try session.write(h.setup, h.io, dir, bytes);
     const text = try dir.readFileAlloc(h.io, session.id ++ Journal.extension, arena, .unlimited);
-    const grammar_path = try cwd.realPathFileAlloc(h.io, grammars, arena);
     var ctx: Context = .{
         .h = h,
         .file = try Journal.read(arena, text),
-        .options = try std.json.Stringify.valueAlloc(arena, .{ .syntax = .{ .grammars = .{grammar_path} } }, .{}),
+        .options = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .syntax = .{ .grammars = .{bench_options.grammars_dir} } },
+            .{},
+        ),
     };
     return h.measure(&ctx, tuiRun);
 }

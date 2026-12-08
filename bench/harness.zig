@@ -7,10 +7,17 @@
 //! Time is CPU time of the process, not wall time. CPU time leaves out the
 //! time that other work kept the process off a CPU. Of the samples, the
 //! fastest is reported, because other work disturbs it least.
+//!
+//! In `once` mode, the harness runs a benchmark one time to warm it up, then
+//! one more time between Cachegrind's start and stop requests. Under
+//! `valgrind --tool=cachegrind --instr-at-start=no`, Cachegrind counts only
+//! the second run.
 
 const std = @import("std");
 
 const CountingAllocator = @import("../src/base/CountingAllocator.zig");
+
+const cachegrind = std.valgrind.cachegrind;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -23,12 +30,14 @@ const sample_ns = 20 * std.time.ns_per_ms;
 /// The most iterations that calibration tries before it accepts a short sample.
 const iteration_max = 1 << 12;
 
+pub const Mode = enum { sample, once };
+
 pub const Result = struct {
     iterations: u64,
-    /// CPU time of one iteration, in the fastest sample.
-    cpu_ns_min: u64,
-    /// CPU time of one iteration, in the middle sample.
-    cpu_ns_median: u64,
+    /// CPU time of one iteration, in the fastest sample. Null in `once` mode.
+    cpu_ns_min: ?u64,
+    /// CPU time of one iteration, in the middle sample. Null in `once` mode.
+    cpu_ns_median: ?u64,
     allocations: u64,
     frees: u64,
     bytes: u64,
@@ -41,9 +50,10 @@ pub const Harness = struct {
     counting: CountingAllocator,
     /// For fixtures, so that their memory is not part of a measurement.
     setup: Allocator,
+    mode: Mode,
 
-    pub fn init(child: Allocator, io: Io) Harness {
-        return .{ .io = io, .counting = .init(child), .setup = child };
+    pub fn init(child: Allocator, io: Io, mode: Mode) Harness {
+        return .{ .io = io, .counting = .init(child), .setup = child, .mode = mode };
     }
 
     pub fn allocator(self: *Harness) Allocator {
@@ -57,6 +67,8 @@ pub const Harness = struct {
         ctx: anytype,
         comptime run: fn (@TypeOf(ctx)) anyerror!void,
     ) !Result {
+        if (self.mode == .once) return self.measureOnce(ctx, run);
+
         var iterations: u64 = 1;
         var took = try self.time(ctx, run, iterations);
         while (took < sample_ns and iterations < iteration_max) {
@@ -77,6 +89,29 @@ pub const Harness = struct {
             .iterations = iterations,
             .cpu_ns_min = fastest / iterations,
             .cpu_ns_median = durations[sample_count / 2] / iterations,
+            .allocations = counts.allocations,
+            .frees = counts.frees,
+            .bytes = counts.bytes,
+            .peak = counts.peak,
+        };
+    }
+
+    fn measureOnce(
+        self: *Harness,
+        ctx: anytype,
+        comptime run: fn (@TypeOf(ctx)) anyerror!void,
+    ) !Result {
+        try run(ctx);
+        self.counting.reset();
+        cachegrind.startInstrumentation();
+        const outcome = run(ctx);
+        cachegrind.stopInstrumentation();
+        try outcome;
+        const counts = self.counting.counts();
+        return .{
+            .iterations = 1,
+            .cpu_ns_min = null,
+            .cpu_ns_median = null,
             .allocations = counts.allocations,
             .frees = counts.frees,
             .bytes = counts.bytes,
@@ -111,12 +146,14 @@ pub fn printHeader(writer: *Io.Writer) !void {
 
 pub fn printRow(writer: *Io.Writer, row: Row) !void {
     const result = row.result;
-    try writer.print("{s:<32} {d:>8} {d:>13.2} {d:>13.2}", .{
-        row.name,
-        result.iterations,
-        @as(f64, @floatFromInt(result.cpu_ns_min)) / 1000,
-        @as(f64, @floatFromInt(result.cpu_ns_median)) / 1000,
-    });
+    try writer.print("{s:<32} {d:>8}", .{ row.name, result.iterations });
+    for ([_]?u64{ result.cpu_ns_min, result.cpu_ns_median }) |cpu_ns| {
+        if (cpu_ns) |ns| {
+            try writer.print(" {d:>13.2}", .{@as(f64, @floatFromInt(ns)) / 1000});
+        } else {
+            try writer.print(" {s:>13}", .{"-"});
+        }
+    }
     try writer.print(" {d:>10} {d:>11} {d:>12} {d:>12}", .{
         result.allocations,
         result.frees,
@@ -124,5 +161,21 @@ pub fn printRow(writer: *Io.Writer, row: Row) !void {
         result.peak,
     });
     if (result.allocations != result.frees) try writer.writeAll("  LEAK");
+    try writer.writeByte('\n');
+}
+
+/// Prints `row` as one line of JSON. A null field is left out.
+pub fn printJson(writer: *Io.Writer, row: Row) !void {
+    const result = row.result;
+    try std.json.Stringify.value(.{
+        .name = row.name,
+        .iterations = result.iterations,
+        .cpu_ns_min = result.cpu_ns_min,
+        .cpu_ns_median = result.cpu_ns_median,
+        .allocations = result.allocations,
+        .frees = result.frees,
+        .bytes = result.bytes,
+        .peak = result.peak,
+    }, .{ .emit_null_optional_fields = false }, writer);
     try writer.writeByte('\n');
 }

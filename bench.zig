@@ -2,7 +2,11 @@
 //! then what it allocated.
 //!
 //! `zig build bench` runs every benchmark. `--filter text` runs the ones whose
-//! name holds `text`.
+//! name holds `text`. `--name text` runs the one whose name is `text`.
+//!
+//! `--json` prints each row as one line of JSON. `--once` runs each benchmark
+//! once, without timing, so that Cachegrind can count its instructions (see
+//! `bench/harness.zig`).
 //!
 //! `--write-session STATE CWD MB` runs no benchmark. It writes a synthetic
 //! session of about MB megabytes for the project in CWD, under the state
@@ -49,6 +53,9 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
     var filter: []const u8 = "";
+    var name: ?[]const u8 = null;
+    var json = false;
+    var mode: bench_harness.Mode = .sample;
     var index: usize = 1;
     while (index < argv.len) : (index += 1) {
         const arg = argv[index];
@@ -56,6 +63,14 @@ pub fn main(init: std.process.Init) !void {
             index += 1;
             if (index == argv.len) return error.MissingFilter;
             filter = argv[index];
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            index += 1;
+            if (index == argv.len) return error.MissingName;
+            name = argv[index];
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+        } else if (std.mem.eql(u8, arg, "--once")) {
+            mode = .once;
         } else if (std.mem.eql(u8, arg, "--write-session")) {
             if (index + 3 >= argv.len) return error.MissingArgument;
             const megabytes = try std.fmt.parseInt(usize, argv[index + 3], 10);
@@ -70,12 +85,17 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var bench: bench_harness.Harness = .init(init.gpa, init.io);
-    try bench_harness.printHeader(out);
+    var bench: bench_harness.Harness = .init(init.gpa, init.io, mode);
+    if (!json) try bench_harness.printHeader(out);
+    var ran = false;
     for (entries) |entry| {
         if (filter.len > 0 and std.mem.find(u8, entry.name, filter) == null) continue;
-        const result = try entry.run(&bench);
-        try bench_harness.printRow(out, .{ .name = entry.name, .result = result });
+        if (name) |wanted| if (!std.mem.eql(u8, entry.name, wanted)) continue;
+        const row: bench_harness.Row = .{ .name = entry.name, .result = try entry.run(&bench) };
+        if (json) try bench_harness.printJson(out, row) else try bench_harness.printRow(out, row);
         try out.flush();
+        ran = true;
     }
+
+    if (name != null and !ran) return error.UnknownBenchmark;
 }

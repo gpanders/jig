@@ -162,8 +162,16 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("bench.zig"),
         .target = target,
         .optimize = bench_optimize,
+        .valgrind = target.result.os.tag == .linux,
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
+    const bench_options = b.addOptions();
+    if (test_grammars) |staged| {
+        bench_options.addOptionPathUntracked("grammars_dir", staged.getDirectory());
+    } else {
+        bench_options.addOption([]const u8, "grammars_dir", "");
+    }
+    bench_module.addImport("bench_options", bench_options.createModule());
     const bench_lua = if (bench_optimize == optimize) lua_library else addLua(b, lua, target, bench_optimize);
     const bench_mbedtls = if (bench_optimize == optimize) mbedtls_build else addMbedtls(b, target, bench_optimize);
     const bench_ts = if (bench_optimize == optimize) ts_build else addTreeSitter(b, target, bench_optimize);
@@ -177,6 +185,7 @@ pub fn build(b: *std.Build) void {
     }
     run_bench.addPassthruArgs();
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
+    b.step("install-bench", "Install the benchmark executable").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
 
     const lint_module = b.createModule(.{
         .root_source_file = b.path("lint/main.zig"),
