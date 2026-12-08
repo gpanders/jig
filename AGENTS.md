@@ -109,7 +109,7 @@ scripts/profile.py samples jig.trace
 scripts/profile.py callers jig.trace Transcript.places
 ```
 
-A build with `-Dtrace` also emits signposts: a span for each frame, request, tool call, and Lua call marked with `trace.begin`. The same recording holds them. Run `scripts/profile.py spans jig.trace` to print the count and duration of each span. Add a `trace.begin` span where sampling cannot show the cost, such as a wait or a single slow frame. A build without `-Dtrace` compiles out all trace code.
+A build with `-Dtrace` also emits signposts: a span for each frame, request, tool call, and Lua call marked with `trace.begin`. The same recording holds them. Run `scripts/profile.py spans jig.trace` to print the count and duration of each span. Run `scripts/profile.py frames jig.trace` to print the TUI frames over 8 ms and the spans in the worst five. Add a `trace.begin` span where sampling cannot show the cost, such as a wait or a single slow frame. A build without `-Dtrace` compiles out all trace code.
 
 To profile jig startup, record all processes with `--all-processes` instead of `--attach` and start jig while the recording runs. Set `JIG_PIDS` to the target process IDs shown by `profile.py samples` to exclude other jig processes.
 
