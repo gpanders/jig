@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import adapter from "@sveltejs/adapter-cloudflare";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig, type Plugin } from "vite";
 import { readCommits } from "./commits.ts";
+import { explore, layout, Machine } from "./src/lib/machine.ts";
 import { loadPages } from "./pages.ts";
 import { blobAt, repo } from "./src/lib/links.ts";
 
@@ -27,6 +28,7 @@ function currentCommit() {
 const base = "/docs";
 const commit = currentCommit();
 const facts = resolve(process.env.JIG_FACTS ?? "../zig-out/review/facts.json");
+const wasm = resolve(facts, "../agent.wasm");
 const content = resolve("content");
 const source = resolve("../src");
 
@@ -69,8 +71,31 @@ function commits(): Plugin {
   };
 }
 
+function machine(): Plugin {
+  const id = "$machine";
+  const resolved = `\0${id}`;
+  return {
+    name: "jig-machine",
+    resolveId: (name) => (name === id ? resolved : undefined),
+    load(name) {
+      if (name !== resolved) return;
+      this.addWatchFile(wasm);
+      const running = new Machine(new WebAssembly.Module(readFileSync(wasm)));
+      const graph = explore(running, 2000);
+      const chart = { graph, layout: layout(graph, running.states), events: running.events };
+      return `export default ${JSON.stringify(chart)};`;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [pages(), commits(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }), paths: { base } })],
+  plugins: [pages(), commits(), machine(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }), paths: { base } })],
   define: { __COMMIT__: JSON.stringify(commit) },
-  resolve: { alias: { $facts: facts } },
+  resolve: {
+    alias: [
+      { find: "$facts", replacement: facts },
+      { find: /^\$agentWasm/, replacement: wasm },
+    ],
+  },
+  server: { fs: { allow: [".", dirname(wasm)] } },
 });

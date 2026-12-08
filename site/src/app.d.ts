@@ -18,6 +18,17 @@ declare module "$commits" {
   export default commits;
 }
 
+declare module "$machine" {
+  import type { Graph, Layout } from "#lib/machine.ts";
+  const machine: { graph: Graph; layout: Layout; events: string[] };
+  export default machine;
+}
+
+declare module "$agentWasm?url" {
+  const url: string;
+  export default url;
+}
+
 declare module "cloudflare:workers" {
   export const env: {
     DIGESTS: { get<T>(key: string, type: "json"): Promise<T | null> };

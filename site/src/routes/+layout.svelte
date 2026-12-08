@@ -6,6 +6,7 @@
   const links = [
     { href: resolve("/"), label: "Guide", match: (id: string) => id === "/" || id === "/[slug]" },
     { href: resolve("/map"), label: "Module map", match: (id: string) => id === "/map" },
+    { href: resolve("/machine"), label: "State machine", match: (id: string) => id === "/machine" },
     { href: resolve("/changes"), label: "Changes", match: (id: string) => id.startsWith("/changes") },
   ];
 
@@ -167,8 +168,6 @@
     color: var(--muted);
     font-size: 0.85rem;
   }
-
-
 
   main {
     max-width: 72rem;
