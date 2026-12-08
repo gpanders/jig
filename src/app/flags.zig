@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const noSigpipe = @import("child.zig").noSigpipe;
+const streamOf = @import("child.zig").streamOf;
 const helpers = @import("../testing.zig");
 const protocol = @import("../protocol/protocol.zig");
 const session_dirs = @import("../session/dirs.zig");
@@ -206,14 +206,19 @@ pub const Attach = struct {
 
     const listen_timeout_ms = 5000;
 
-    pub fn connect(self: Attach, io: std.Io) !std.Io.File {
-        const file: std.Io.File = switch (self.address) {
-            .fd => |fd| .{ .handle = fd, .flags = .{ .nonblocking = false } },
-            .unix => |path| blk: {
+    pub fn connect(self: Attach, io: std.Io) !std.Io.net.Stream {
+        switch (self.address) {
+            .fd => |fd| {
+                if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
+                    return error.BadFileDescriptor;
+                }
+                return streamOf(fd);
+            },
+            .unix => |path| {
                 const address = try runtime.unixAddress(path);
                 const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(listen_timeout_ms));
                 while (true) {
-                    const stream = address.connect(io) catch |err| switch (err) {
+                    return address.connect(io) catch |err| switch (err) {
                         error.FileNotFound, error.ConnectionRefused => {
                             if (std.Io.Clock.awake.now(io).compare(.gt, deadline)) return err;
                             try std.Io.sleep(io, .fromMilliseconds(20), .awake);
@@ -221,17 +226,10 @@ pub const Attach = struct {
                         },
                         else => return err,
                     };
-                    break :blk .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
                 }
             },
             .session => return error.UnknownAddress,
-        };
-        if (std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
-            if (self.address == .unix) file.close(io);
-            return error.BadFileDescriptor;
         }
-        noSigpipe(file.handle);
-        return file;
     }
 };
 

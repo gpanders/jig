@@ -81,7 +81,7 @@
         .namespaces = .{ "posix", "c" },
         .baseline = .{
             .{ .path = "app/attach.zig", .uses = 13 },
-            .{ .path = "app/child.zig", .uses = 32 },
+            .{ .path = "app/child.zig", .uses = 30 },
             .{ .path = "app/commands.zig", .uses = 4 },
             .{ .path = "app/flags.zig", .uses = 3 },
             .{ .path = "base/log.zig", .uses = 7 },

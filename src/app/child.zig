@@ -27,12 +27,12 @@ pub const Child = struct {
     process_lock: Io.Mutex = .init,
     stopping: bool = false,
     /// The client's end of the connection.
-    connection: Io.File,
+    connection: Io.net.Stream,
     stderr: ?Io.File,
     /// The file that the core writes its problems to, if any.
     log: ?[]const u8,
-    in: Io.File.Reader,
-    out: Io.File.Writer,
+    in: Io.net.Stream.Reader,
+    out: Io.net.Stream.Writer,
     in_buffer: [4096]u8,
     out_buffer: [4096]u8,
     end: remote.ClientEnd,
@@ -89,7 +89,7 @@ pub const Child = struct {
         const stderr = process.stderr.?;
         process.stderr = null;
         errdefer killNow(&process, io);
-        try self.connect(gpa, io, process, ours, stderr, log, client, ended);
+        try self.connect(gpa, io, process, streamOf(ours.handle), stderr, log, client, ended);
         return self;
     }
 
@@ -99,7 +99,7 @@ pub const Child = struct {
     pub fn adopt(
         gpa: Allocator,
         io: Io,
-        connection: Io.File,
+        connection: Io.net.Stream,
         log: ?[]const u8,
         client: protocol.Sink(protocol.Delivery, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
@@ -148,7 +148,7 @@ pub const Child = struct {
         gpa: Allocator,
         io: Io,
         process: std.process.Child,
-        connection: Io.File,
+        connection: Io.net.Stream,
         stderr: ?Io.File,
         log: ?[]const u8,
         client: protocol.Sink(protocol.Delivery, .blocking),
@@ -172,8 +172,8 @@ pub const Child = struct {
             .listening = undefined,
             .reading = undefined,
         };
-        self.in = connection.readerStreaming(io, &self.in_buffer);
-        self.out = connection.writerStreaming(io, &self.out_buffer);
+        self.in = connection.reader(io, &self.in_buffer);
+        self.out = connection.writer(io, &self.out_buffer);
         self.end = .{ .gpa = gpa, .io = io, .out = &self.out.interface };
         var listening = false;
         errdefer {
@@ -242,8 +242,8 @@ pub const Child = struct {
 
     /// Closes the write half of the core socket while keeping reads open.
     fn hangUp(self: *Child) void {
-        // std.Io.File cannot shut down one direction of a socket; use std once it can.
-        _ = std.c.shutdown(self.connection.handle, std.c.SHUT.WR);
+        // ziglint-ignore: Z026
+        self.connection.shutdown(self.io, .send) catch {};
     }
 
     fn reap(self: *Child) void {
@@ -350,6 +350,11 @@ pub fn noSigpipe(fd: std.c.fd_t) void {
     }
 }
 
+/// A stream on the connected socket `handle`.
+pub fn streamOf(handle: Io.net.Socket.Handle) Io.net.Stream {
+    return .{ .socket = .{ .handle = handle, .address = .{ .ip4 = .loopback(0) } } };
+}
+
 /// The two ends of a connected Unix stream socket, closed on exec.
 fn socketPair() ![2]Io.File {
     // std.Io.net.Socket.createPair has no Unix family; use std once it does.
@@ -448,6 +453,7 @@ const Tail = struct {
 
 const testing = std.testing;
 const helpers = @import("../testing.zig");
+const wire = @import("../protocol/wire.zig");
 const Messages = helpers.EventLog(Message);
 
 /// The root agent's id, from the last attach response in `messages`.
@@ -1285,7 +1291,14 @@ test "adopted core answers requests and stop reaps its PID" {
     defer if (!claimed) killNow(&process, testing.io);
     const pid = process.id.?;
     ours_owned = false;
-    const child = try Child.adopt(testing.allocator, testing.io, ours, null, messages.deliveries(), ending.sink());
+    const child = try Child.adopt(
+        testing.allocator,
+        testing.io,
+        streamOf(ours.handle),
+        null,
+        messages.deliveries(),
+        ending.sink(),
+    );
     var stopped = false;
     defer if (!stopped) child.stop();
     child.claim(0);
@@ -1301,6 +1314,48 @@ test "adopted core answers requests and stop reaps its PID" {
     stopped = true;
     child.stop();
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(0)));
+}
+
+/// Answers the attach request of one client on `server` and reads until the
+/// client hangs up.
+fn serveAttach(io: Io, server: *Io.net.Server) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var in_buffer: [256]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    _ = try reader.interface.takeDelimiterInclusive('\n');
+    var out_buffer: [256]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = .{
+        .session = .{ .id = "s1", .model = "", .cwd = "/" },
+    } } };
+    try wire.writeMessage(&writer.interface, .{ .response = .{ .id = 0, .outcome = outcome } });
+    try writer.interface.flush();
+    _ = try reader.interface.discardRemaining();
+}
+
+fn checkAdopt(io: Io, dir: []const u8) !void {
+    var path: [Io.net.UnixAddress.max_len]u8 = undefined;
+    const address = try runtime.unixAddress(try std.mem.print(&path, "{s}/sock", .{dir}));
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    var serving = try io.concurrent(serveAttach, .{ io, &server });
+    defer serving.cancel(io) catch {};
+    var messages: Messages = .{ .io = io, .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+
+    const stream = try address.connect(io);
+    const child = try Child.adopt(testing.allocator, io, stream, null, messages.deliveries(), ending.sink());
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expectEqualStrings("s1", try rootId(&messages));
+    child.stop();
+    try serving.await(io);
+}
+
+test "an adopted core on a Unix socket answers and sees the client hang up on stop" {
+    try helpers.Sim.onRealAndSimulated(checkAdopt);
 }
 
 test "a core that writes its problems to a log file reports them when it ends" {

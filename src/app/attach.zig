@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Core = @import("../core/core.zig").Core;
 const Child = @import("child.zig").Child;
+const streamOf = @import("child.zig").streamOf;
 const helpers = @import("../testing.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Registry = @import("../tools/registry.zig").Registry;
@@ -202,7 +203,6 @@ const SessionPool = struct {
     fn adoptBackground(self: *SessionPool, own_log: ?[]const u8, saved_slot: KeptSlot) !*SessionSlot {
         if (saved_slot.fd < 3) return error.InvalidFd;
         _ = std.c.fcntl(saved_slot.fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
-        const file: std.Io.File = .{ .handle = saved_slot.fd, .flags = .{ .nonblocking = false } };
         const slot = try SessionSlot.create(self.gpa, self.io, self.ui, saved_slot.socket);
         errdefer slot.deinitFields();
         if (saved_slot.id.len > 0) {
@@ -214,7 +214,7 @@ const SessionPool = struct {
         slot.child = try Child.adopt(
             self.gpa,
             self.io,
-            file,
+            streamOf(saved_slot.fd),
             own_log,
             slot.deliverySink(),
             slot.endSink(),
@@ -233,25 +233,25 @@ const SessionPool = struct {
         var saved_slots: std.ArrayList(KeptSlot) = .empty;
         var files: std.ArrayList(std.Io.File) = .empty;
         if (active.socket == null) {
-            try files.append(arena, active.child.connection);
+            try files.append(arena, fileOf(active.child.connection));
         }
         for (self.slots.items) |slot| {
             if (slot == active or slot.isEnded()) continue;
             const pid: u32 = if (slot.child.process.id) |id| @intCast(id) else 0;
             try saved_slots.append(arena, .{
-                .fd = slot.child.connection.handle,
+                .fd = slot.child.connection.socket.handle,
                 .pid = pid,
                 .id = slot.id,
                 .cwd = slot.cwd,
                 .socket = slot.socket,
             });
-            try files.append(arena, slot.child.connection);
+            try files.append(arena, fileOf(slot.child.connection));
         }
         return .{ .slots = saved_slots.items, .files = files.items };
     }
 
     const SlotSource = union(enum) {
-        adopt: struct { connection: std.Io.File, socket: ?[]const u8, claim_parent: ?[]const u8 = null },
+        adopt: struct { connection: std.Io.net.Stream, socket: ?[]const u8, claim_parent: ?[]const u8 = null },
         spawn: struct {
             argv: []const []const u8,
             cwd: std.process.Child.Cwd,
@@ -310,7 +310,12 @@ const SessionPool = struct {
     }
 };
 
-fn connectUnixSocket(io: std.Io, path: []const u8) ?std.Io.File {
+/// The file of `stream`, which a new process inherits.
+fn fileOf(stream: std.Io.net.Stream) std.Io.File {
+    return .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+}
+
+fn connectUnixSocket(io: std.Io, path: []const u8) ?std.Io.net.Stream {
     const attach: flags.Attach = .{ .address = .{ .unix = path }, .args = &.{} };
     return attach.connect(io) catch null;
 }
@@ -376,7 +381,7 @@ pub fn runUi(
     try ui.open(init.environ_map);
     defer ui.close();
 
-    const active_fd: ?std.posix.fd_t = if (adopted) |found| found.connection.handle else null;
+    const active_fd: ?std.posix.fd_t = if (adopted) |found| found.connection.socket.handle else null;
     for (kept_slots) |saved_slot| {
         if (active_fd != null and saved_slot.fd == active_fd.?) continue;
         // ziglint-ignore: Z026
@@ -422,7 +427,7 @@ pub fn runUi(
                 const address: flags.Attach.Address = if (active.socket) |path|
                     .{ .unix = path }
                 else
-                    .{ .fd = active.child.connection.handle };
+                    .{ .fd = active.child.connection.socket.handle };
                 const argv = try flags.uiArgs(arena, exe, address, ui_args);
                 const next_cwd = try sessionCwd(arena, ui.session);
                 var next_env = try init.environ_map.clone(arena);
@@ -618,7 +623,7 @@ pub fn liveCore(
 }
 
 pub const Adopted = struct {
-    connection: std.Io.File,
+    connection: std.Io.net.Stream,
     socket: ?[]const u8,
 };
 
@@ -1019,7 +1024,7 @@ test "SessionPool keeps background core alive across adopt and reaps its PID" {
     const preserved = try pool.collectKeptSlots(arena, active_slot);
     try testing.expectEqual(@as(usize, 1), preserved.slots.len);
     try testing.expectEqual(@as(usize, 2), preserved.files.len);
-    try testing.expectEqual(bg_slot.child.connection.handle, preserved.slots[0].fd);
+    try testing.expectEqual(bg_slot.child.connection.socket.handle, preserved.slots[0].fd);
     try testing.expectEqual(@as(u32, @intCast(bg_pid)), preserved.slots[0].pid);
     try testing.expectEqualStrings("20261202T190000-abcdef01", preserved.slots[0].id);
     try testing.expectEqualStrings(tmp.path(), preserved.slots[0].cwd);
