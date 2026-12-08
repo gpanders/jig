@@ -26,6 +26,11 @@ pub const Peer = struct {
         self.outbox.put(agent, message, budget);
     }
 
+    /// Notes that a message of kind `tag` for the client was lost.
+    pub fn lose(self: Peer, tag: std.meta.Tag(protocol.Message)) void {
+        self.outbox.lose(tag);
+    }
+
     /// Asks for `marked` once the messages sent before now went to the client.
     pub fn mark(self: Peer) void {
         self.outbox.mark();

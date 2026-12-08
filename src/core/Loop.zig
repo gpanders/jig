@@ -388,6 +388,15 @@ const Clients = struct {
         self.sendOrKeep(gpa, audience, message);
     }
 
+    /// Notes that a message of kind `tag` of the agent `agent` was lost for
+    /// each client that `send` would send it to.
+    fn lose(self: *Clients, agent: []const u8, tag: std.meta.Tag(protocol.Message)) void {
+        if (self.only) |peer| return peer.lose(tag);
+        for (self.subscriptions.items) |subscription| {
+            if (!forAgent(tag) or std.mem.eql(u8, subscription.agent, agent)) subscription.peer.lose(tag);
+        }
+    }
+
     /// Sends `message` to the subscribers of `agent` only.
     fn sendToAgent(self: *Clients, gpa: Allocator, agent: []const u8, message: protocol.Message) void {
         if (self.only) |peer| return self.sendOnly(gpa, peer, self.only_agent, message);
@@ -538,7 +547,10 @@ const Clients = struct {
             for (self.subscriptions.items) |subscription| {
                 if (!std.mem.eql(u8, subscription.agent, audience.transcript)) continue;
                 sent = true;
-                const copy = self.cloneFiltered(gpa, subscription.peer, message) catch continue;
+                const copy = self.cloneFiltered(gpa, subscription.peer, message) catch {
+                    subscription.peer.lose(message);
+                    continue;
+                };
                 subscription.peer.sendFor(subscription.agent, copy, self.budget);
             }
         }
@@ -625,14 +637,16 @@ const Clients = struct {
 
     /// Sends a copy of `message` to `last.*` and makes `peer` the last client.
     fn sendBefore(self: *Clients, gpa: Allocator, last: *?Target, target: Target, message: protocol.Message) void {
-        if (last.*) |before| before.send(self.cloneFiltered(gpa, before.peer, message) catch return, self.budget);
-        last.* = target;
+        defer last.* = target;
+        const before = last.* orelse return;
+        const copy = self.cloneFiltered(gpa, before.peer, message) catch return before.peer.lose(message);
+        before.send(copy, self.budget);
     }
 
     /// Whether `message` belongs to an agent's transcript, which only its
     /// subscribers get.
-    fn forAgent(message: protocol.Message) bool {
-        return switch (message) {
+    fn forAgent(tag: std.meta.Tag(protocol.Message)) bool {
+        return switch (tag) {
             .replay_start,
             .replay_end,
             .user_message,
@@ -1666,11 +1680,11 @@ fn resync(self: *Loop, serial: u32) void {
     self.send(.resync);
     self.greet(ui);
     self.sendSession();
-    if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
+    if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
     self.announce(self.core.id, self.selection());
     if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
         if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
-    } else |_| {};
+    } else |_| self.lose(self.rootAgent(), .vars);
 }
 
 fn resyncSubscriber(self: *Loop, serial: u32) void {
@@ -1776,10 +1790,10 @@ fn dispatchRenderProgress(self: *Loop, task: Core.RenderProgress) void {
     self.workers.start(core.io, Core.renderProgressWorker, .{ core, task }) catch {
         defer task.deinit(core.gpa);
         const target = self.agentWith(task.agent) orelse return;
-        const cid = core.gpa.dupe(u8, task.call_id) catch return;
+        const cid = core.gpa.dupe(u8, task.call_id) catch return self.lose(target, .tool_progress);
         const txt = core.gpa.dupe(u8, task.text) catch {
             core.gpa.free(cid);
-            return;
+            return self.lose(target, .tool_progress);
         };
         self.received(target, .{ .tool_progress = .{ .call_id = cid, .text = txt } });
     };
@@ -1814,10 +1828,10 @@ fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
     }
     defer updated.deinit(self.core.gpa);
     const target = self.agentWith(updated.agent) orelse return;
-    const cid = self.core.gpa.dupe(u8, updated.call_id) catch return;
+    const cid = self.core.gpa.dupe(u8, updated.call_id) catch return self.lose(target, .tool_progress);
     const txt = self.core.gpa.print("{f}", .{std.unicode.fmtUtf8(updated.text)}) catch {
         self.core.gpa.free(cid);
-        return;
+        return self.lose(target, .tool_progress);
     };
     self.received(target, .{ .tool_progress = .{ .call_id = cid, .text = txt } });
 }
@@ -1825,7 +1839,7 @@ fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
 fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Status.Retry) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = retry;
-    self.sendTo(agent, .{ .status = self.status(agent) catch return });
+    self.sendTo(agent, .{ .status = self.status(agent) catch return self.lose(agent, .status) });
 }
 
 /// Updates `agent.reported` and returns whether it changed.
@@ -1850,8 +1864,8 @@ fn showActivity(self: *Loop, agent: *Node) void {
 }
 
 fn sendStatus(self: *Loop, agent: *Node) void {
-    self.sendTo(agent, .{ .status = self.status(agent) catch return });
-    self.send(.{ .agent_update = wire.own(protocol.Agent, self.core.gpa, agent.describe()) catch return });
+    self.sendTo(agent, .{ .status = self.status(agent) catch return self.lose(agent, .status) });
+    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
 }
 
 /// Sends the status of each agent whose open dialogs changed why it is blocked.
@@ -2107,7 +2121,7 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
 
 fn countCall(self: *Loop, agent: *Node) void {
     agent.calls += 1;
-    self.send(.{ .agent_update = wire.own(protocol.Agent, self.core.gpa, agent.describe()) catch return });
+    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
 }
 
 fn sendUsageAbove(self: *Loop, agent: *const Node) void {
@@ -2263,18 +2277,20 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
     const custom = self.custom_actions;
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
-    const custom_avail = arena_state.allocator().alloc(actions.Available, custom.len) catch return;
+    const custom_avail = arena_state.allocator().alloc(actions.Available, custom.len) catch {
+        return self.lose(agent, .actions);
+    };
     for (custom, custom_avail) |entry, *dst| dst.* = entry.available;
     const published = agent.published;
     if (!force and published.len == builtin.len + custom_avail.len and
         actions.sameList(builtin, published[0..builtin.len]) and
         actions.sameList(custom_avail, published[builtin.len..])) return;
 
-    const copy = actions.copyConcat(core.gpa, builtin, custom_avail) catch return;
+    const copy = actions.copyConcat(core.gpa, builtin, custom_avail) catch return self.lose(agent, .actions);
     {
         const shared = actions.copyList(core.gpa, copy) catch {
             actions.freeList(core.gpa, copy);
-            return;
+            return self.lose(agent, .actions);
         };
         core.status_lock.lockUncancelable(core.io);
         defer core.status_lock.unlock(core.io);
@@ -2290,7 +2306,7 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
 }
 
 fn sendActions(self: *Loop, agent: *const Node) void {
-    const copy = actions.copyList(self.core.gpa, agent.published) catch return;
+    const copy = actions.copyList(self.core.gpa, agent.published) catch return self.lose(agent, .actions);
     self.sendTo(agent, .{ .actions = copy });
 }
 
@@ -2495,9 +2511,13 @@ fn dispatchUiAction(
     for (self.clients.uis.items) |ui| {
         if (target_serial) |serial| if (ui.peer.serial != serial) continue;
         if (!std.mem.eql(u8, ui.name, ui_name) or !ui.hasAction(action_name)) continue;
-        const owned_name = gpa.dupe(u8, action_name) catch continue;
+        const owned_name = gpa.dupe(u8, action_name) catch {
+            ui.peer.lose(.run_action);
+            continue;
+        };
         const owned_args = gpa.dupe(u8, args_json) catch {
             gpa.free(owned_name);
+            ui.peer.lose(.run_action);
             continue;
         };
         ui.peer.send(.{ .run_action = .{ .name = owned_name, .args = .{ .text = owned_args } } }, .exempt);
@@ -2860,7 +2880,10 @@ fn broadcastUis(self: *Loop, message: protocol.Message, except_serial: ?u32) voi
     defer self.clients.uis.unlockPointers();
     for (self.clients.uis.items) |ui| {
         if (except_serial != null and ui.peer.serial == except_serial.?) continue;
-        const copy = wire.own(protocol.Message, gpa, message) catch continue;
+        const copy = wire.own(protocol.Message, gpa, message) catch {
+            ui.peer.lose(message);
+            continue;
+        };
         ui.peer.send(copy, .exempt);
     }
 }
@@ -2965,7 +2988,7 @@ fn replaceModels(
             ) catch "the model is not known any more",
         );
     }
-    if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
+    if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
     {
         self.tree.list.lockPointers();
         defer self.tree.list.unlockPointers();
@@ -3014,7 +3037,7 @@ fn syncCwd(self: *Loop, agent: *Node) void {
     const latest = (self.core.cwdOf(agent.id, gpa) catch return) orelse return;
     gpa.free(agent.cwd);
     agent.cwd = latest;
-    self.send(.{ .agent_update = wire.own(protocol.Agent, gpa, agent.describe()) catch return });
+    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
     if (agent.parent == null) self.sendSession();
 }
 
@@ -3026,7 +3049,7 @@ fn syncTitle(self: *Loop, agent: *Node) void {
     gpa.free(agent.title);
     agent.title = latest;
     if (agent.session) |session| session.flushTitle();
-    self.send(.{ .agent_update = wire.own(protocol.Agent, gpa, agent.describe()) catch return });
+    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
 }
 
 fn pick(
@@ -3050,12 +3073,15 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     if (selected.isNone()) return;
     const gpa = self.core.gpa;
     const entry = &self.core.models[selected.model];
-    const id = gpa.dupe(u8, agent) catch return;
-    const model = gpa.dupe(u8, self.core.full_names[selected.model]) catch return gpa.free(id);
+    const id = gpa.dupe(u8, agent) catch return self.clients.lose(agent, .selection);
+    const model = gpa.dupe(u8, self.core.full_names[selected.model]) catch {
+        gpa.free(id);
+        return self.clients.lose(agent, .selection);
+    };
     const level = if (models.reasons(entry)) selected.level else null;
     self.send(.{ .selection = .{ .agent = id, .model = model, .level = level } });
     const node = self.agentWith(agent) orelse return;
-    self.send(.{ .agent_update = wire.own(protocol.Agent, gpa, node.describe()) catch return });
+    self.sendCopy(self.rootAgent(), .agent_update, node.describe());
 }
 
 /// Replays `agent`'s history (bounded by `before` and `limit`) and, when
@@ -3078,7 +3104,10 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
         agent.queued.lockPointers();
         defer agent.queued.unlockPointers();
         for (agent.queued.items) |prompt| {
-            const copy = prompt.dupe(gpa) catch continue;
+            const copy = prompt.dupe(gpa) catch {
+                self.lose(self.rootAgent(), .queued_prompt);
+                continue;
+            };
             self.send(.{ .queued_prompt = .{ .text = copy.text, .from = copy.from, .images = copy.images } });
         }
     }
@@ -3090,24 +3119,27 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
                 @FieldType(protocol.Message, "event"),
                 gpa,
                 .{ .source = pending.event.source, .text = pending.event.text, .body = pending.body },
-            ) catch continue;
+            ) catch {
+                self.lose(self.rootAgent(), .event);
+                continue;
+            };
             self.send(.{ .event = copy });
         }
     }
     const streaming = &agent.streaming;
     if (streaming.time) |time| self.send(.{ .reply_start = .{ .time = time } });
     if (streaming.thinking.items.len > 0) {
-        self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
+        self.sendCopy(self.rootAgent(), .thinking_delta, streaming.thinking.items);
     }
     if (streaming.text.items.len > 0) {
-        self.send(.{ .text_delta = gpa.dupe(u8, streaming.text.items) catch return });
+        self.sendCopy(self.rootAgent(), .text_delta, streaming.text.items);
     }
     {
         streaming.calls.lockPointers();
         defer streaming.calls.unlockPointers();
         for (streaming.calls.items) |call| {
             const shown = call.tool_call;
-            self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+            self.sendCopy(self.rootAgent(), .tool_call, shown);
         }
     }
     {
@@ -3116,7 +3148,7 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
         for (self.calls.detached.items) |entry| {
             if (entry.agent != agent) continue;
             const shown = entry.nested_call.tool_call;
-            self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+            self.sendCopy(self.rootAgent(), .tool_call, shown);
         }
     }
     {
@@ -3126,7 +3158,7 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
             if (pending.agent != agent) continue;
             const nested = pending.nested_call orelse continue;
             const shown = nested.tool_call;
-            self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+            self.sendCopy(self.rootAgent(), .tool_call, shown);
         }
     }
     {
@@ -3136,17 +3168,17 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
             if (call.agent != agent) continue;
             if (call.nested_call) |nested| {
                 const shown = nested.tool_call;
-                self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+                self.sendCopy(self.rootAgent(), .tool_call, shown);
             }
             const start: @FieldType(protocol.Message, "tool_start") = .{
                 .call_id = call.id,
                 .started_ms = call.started_ms,
                 .actions = call.actions,
             };
-            self.send(.{ .tool_start = wire.own(@TypeOf(start), gpa, start) catch return });
+            self.sendCopy(self.rootAgent(), .tool_start, start);
             if (call.output.items.len == 0) continue;
             const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.tail() };
-            self.send(.{ .tool_output = wire.own(@TypeOf(output), gpa, output) catch return });
+            self.sendCopy(self.rootAgent(), .tool_output, output);
         }
     }
     self.replayJobOutputs(agent);
@@ -3159,9 +3191,13 @@ fn replayJobOutputs(self: *Loop, agent: *const Node) void {
     const tails = self.core.jobs.runningOutputs(tail_arena.allocator(), agent.id, tools.max_output_bytes) catch &.{};
     for (tails) |entry| {
         if (entry.call_id.len == 0) continue;
-        const call_id = gpa.dupe(u8, entry.call_id) catch continue;
+        const call_id = gpa.dupe(u8, entry.call_id) catch {
+            self.lose(self.rootAgent(), .tool_output);
+            continue;
+        };
         const text = gpa.print("{f}", .{std.unicode.fmtUtf8(entry.text)}) catch {
             gpa.free(call_id);
+            self.lose(self.rootAgent(), .tool_output);
             continue;
         };
         self.send(.{ .tool_output = .{ .call_id = call_id, .text = text } });
@@ -3290,7 +3326,7 @@ fn greet(self: *Loop, ui: Peer) void {
     if (self.describeJobs(self.clients.acceptOf(ui.serial))) |list| {
         defer gpa.free(list);
         for (list) |job| self.send(.{ .job_start = job });
-    } else |_| {}
+    } else |_| self.lose(self.rootAgent(), .job_start);
     self.sendEvents(ui);
 }
 
@@ -3350,7 +3386,7 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     if (self.restart_pending and self.restart_reason_len > 0) {
         if (gpa.dupe(u8, self.restart_reason_buf[0..self.restart_reason_len])) |copy| {
             pending.peer.send(.{ .restart_pending = copy }, .exempt);
-        } else |_| {}
+        } else |_| pending.peer.lose(.restart_pending);
     }
     if (self.clients.isSubscriber(pending.peer.serial)) {
         self.sendUiNotes(pending.peer);
@@ -3388,14 +3424,13 @@ fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes")) Allocato
 /// that wait for it: the core's problems, those that came while no client
 /// subscribed, and the notes of its attach.
 fn welcome(self: *Loop, peer: Peer) void {
-    const gpa = self.core.gpa;
     const before = self.clients.focus(peer, null);
     defer self.clients.unfocus(before);
     {
         self.open_dialogs.open.lockPointers();
         defer self.open_dialogs.open.unlockPointers();
         for (self.open_dialogs.open.items) |open| {
-            self.send(.{ .dialog_open = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue });
+            self.sendCopy(self.rootAgent(), .dialog_open, open.dialog);
         }
     }
     self.sendEvents(peer);
@@ -3489,7 +3524,7 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
         for (self.core.jobs.markNotified(given.job_id, &removed)) |id| {
             if (gpa.print("{s}/{d}", .{ self.core.id, id })) |wire_id| {
                 self.send(.{ .job_remove = wire_id });
-            } else |_| {}
+            } else |_| self.lose(self.rootAgent(), .job_remove);
         }
     }
     const pending: PendingEvent = .{ .event = given.event, .body = given.body };
@@ -3509,7 +3544,7 @@ fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     if (pending.event.dupe(gpa)) |shown| {
         const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
         self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
-    } else |_| {}
+    } else |_| self.lose(agent, .event);
     if (self.stopping) return pending.deinit(gpa);
     agent.events.append(gpa, pending) catch {
         pending.deinit(gpa);
@@ -4187,7 +4222,10 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         .show_prompts => {
             agent.hook_prompts.time = self.clock();
             for (agent.hook_prompts.items()) |prompt| {
-                const shown = core.gpa.dupe(u8, prompt.text) catch continue;
+                const shown = core.gpa.dupe(u8, prompt.text) catch {
+                    self.lose(agent, .user_message);
+                    continue;
+                };
                 self.received(agent, .{ .user_message = .{ .text = shown, .time = agent.hook_prompts.time } });
             }
         },
@@ -4641,7 +4679,7 @@ fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
     appended catch return false;
     if (prompt.dupe(gpa)) |copy| {
         self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from, .images = copy.images } });
-    } else |_| {}
+    } else |_| self.lose(agent, .queued_prompt);
     if (agent.isActive() or agent.machine.pausing) self.publish();
     return true;
 }
@@ -4660,7 +4698,10 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
         agent.queued.shrinkRetainingCapacity(agent.queued.items.len - count);
     }
     for (taken.items()) |prompt| {
-        const copy = prompt.dupe(self.core.gpa) catch continue;
+        const copy = prompt.dupe(self.core.gpa) catch {
+            self.lose(agent, .prompt_start);
+            continue;
+        };
         self.sendTo(agent, .{ .prompt_start = .{
             .text = copy.text,
             .from = copy.from,
@@ -4788,7 +4829,10 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
     }
     agent.queued.shrinkRetainingCapacity(kept);
     for (agent.queued.items) |prompt| {
-        const copy = prompt.dupe(gpa) catch continue;
+        const copy = prompt.dupe(gpa) catch {
+            self.lose(agent, .queued_prompt);
+            continue;
+        };
         self.sendTo(agent, .{ .queued_prompt = .{ .text = copy.text, .from = copy.from, .images = copy.images } });
     }
 }
@@ -4809,10 +4853,10 @@ fn failMessage(self: *Loop, reply: Reply, code: protocol.Response.Error.Code, me
 
 fn sendSession(self: *Loop) void {
     const gpa = self.core.gpa;
-    const id = gpa.dupe(u8, self.core.id) catch return;
+    const id = gpa.dupe(u8, self.core.id) catch return self.lose(self.rootAgent(), .session);
     const cwd = self.core.rootCwd(gpa) catch {
         gpa.free(id);
-        return;
+        return self.lose(self.rootAgent(), .session);
     };
     self.send(.{ .session = .{ .id = id, .cwd = cwd } });
 }
@@ -4873,6 +4917,17 @@ fn sendTo(self: *Loop, agent: *const Node, message: protocol.Message) void {
     self.clients.send(self.core.gpa, agent.id, message);
 }
 
+/// Sends a copy of `value` as a message of kind `tag` for `agent`.
+fn sendCopy(self: *Loop, agent: *const Node, comptime tag: std.meta.Tag(protocol.Message), value: anytype) void {
+    const copy = wire.own(@TypeOf(value), self.core.gpa, value) catch return self.lose(agent, tag);
+    self.sendTo(agent, @unionInit(protocol.Message, @tagName(tag), copy));
+}
+
+/// Notes that a message of kind `tag` for `agent` was lost.
+fn lose(self: *Loop, agent: *const Node, tag: std.meta.Tag(protocol.Message)) void {
+    self.clients.lose(agent.id, tag);
+}
+
 fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
     self.clients.respond(self.core.gpa, reply, outcome);
 }
@@ -4899,7 +4954,6 @@ fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
 /// welcomes `peer` first and sends the tree's state unless `peer` is
 /// attached or attaching.
 fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
-    const gpa = self.core.gpa;
     if (fresh) self.welcome(peer);
     const before = self.clients.focus(peer, agent.id);
     defer self.clients.unfocus(before);
@@ -4909,11 +4963,11 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
             self.tree.list.lockPointers();
             defer self.tree.list.unlockPointers();
             for (self.tree.all()) |each| {
-                self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
+                self.sendCopy(self.rootAgent(), .agent_start, each.describe());
             }
         }
     }
-    if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| {}
+    if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| self.lose(self.rootAgent(), .status);
     if (self.core.usageReport(agent.id)) |report| self.send(.{ .usage = report });
     self.sendActions(agent);
     if (!fresh) self.sendUnseenTo(peer, agent.id);
@@ -4951,14 +5005,17 @@ fn agentFile(self: *Loop, id: []const u8) ?std.Io.File {
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
-    const copy = self.core.gpa.dupe(u8, text) catch return;
+    const copy = self.core.gpa.dupe(u8, text) catch return self.lose(self.rootAgent(), .notice);
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }
 
 fn sendNoticeTo(self: *Loop, agent: *const Node, kind: Notice.Kind, text: []const u8) void {
     const gpa = self.core.gpa;
-    const copy = gpa.dupe(u8, text) catch return;
-    const about = listOf(gpa, agent.id) catch return gpa.free(copy);
+    const copy = gpa.dupe(u8, text) catch return self.lose(agent, .notice);
+    const about = listOf(gpa, agent.id) catch {
+        gpa.free(copy);
+        return self.lose(agent, .notice);
+    };
     self.sendTo(agent, .{ .notice = .{ .kind = kind, .text = copy, .agents = about } });
 }
 

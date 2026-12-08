@@ -3691,19 +3691,37 @@ const Harness = struct {
 
     /// Starts with `options` and the scripted provider.
     fn initOptions(self: *Harness, io: std.Io, steps: []const Scripted.Step, base: Core.Options) !void {
+        return self.initAllocating(testing.allocator, io, steps, base);
+    }
+
+    /// Starts a core that allocates with `gpa`.
+    fn initAllocating(
+        self: *Harness,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        steps: []const Scripted.Step,
+        base: Core.Options,
+    ) !void {
         self.io = io;
         self.log = .{ .io = io, .skip = helpers.isState };
+        errdefer self.log.deinit();
         self.script = .init(io, steps);
+        errdefer self.script.deinit();
         self.next_id = 0;
         self.links = .empty;
         var options = base;
         options.providers = &.{named(self.script.asProvider())};
-        self.core = try Core.init(testing.allocator, io, options);
+        self.core = try Core.init(gpa, io, options);
+        errdefer self.core.deinit();
+        errdefer self.closeLinks();
         try self.core.start();
         try self.send(.{ .attach = .{} });
         try self.subscribeFrom(self.log.deliveries());
         // The attach response is the first message; its own test checks it.
         try self.log.waitFor(.replay_end, 1);
+        for (self.log.events.items) |event| {
+            if (event == .response and event.response.outcome == .err) return error.Refused;
+        }
         for (self.log.events.items) |event| event.deinit(testing.allocator);
         self.log.events.clearRetainingCapacity();
         self.log.clearAgents();
@@ -3731,9 +3749,24 @@ const Harness = struct {
         }
     }
 
-    /// The connection of `sink`, opened on first use.
+    /// The connection of `sink`, opened on first use. The waits of the
+    /// harness log end when the core closes its connection.
     fn link(self: *Harness, sink: DeliverySink) !*connection.Connection {
-        return self.linkWith(sink, null);
+        const hangup: ?connection.Hangup = if (sink.eql(self.log.deliveries()))
+            .{ .ctx = &self.log, .run = hangUpLog }
+        else
+            null;
+        return self.linkWith(sink, hangup);
+    }
+
+    fn hangUpLog(ctx: *anyopaque) void {
+        const log: *EventLog = @ptrCast(@alignCast(ctx));
+        log.hangUp();
+    }
+
+    fn closeLinks(self: *Harness) void {
+        for (self.links.items) |open| open.close();
+        self.links.deinit(testing.allocator);
     }
 
     /// The connection of `sink`, opened with `hangup` on first use.
@@ -3771,8 +3804,7 @@ const Harness = struct {
     fn deinit(self: *Harness) void {
         // A failed test must not leave the core task in a held step.
         self.script.release();
-        for (self.links.items) |open| open.close();
-        self.links.deinit(testing.allocator);
+        self.closeLinks();
         self.core.deinit();
         self.script.deinit();
         self.log.deinit();
@@ -4098,6 +4130,29 @@ test "a submitted prompt queues, starts, and streams text while active" {
     try testing.expect(active_started.? >= before);
     try testing.expectEqual(null, lastStatus(&harness.log).?.run);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
+}
+
+test "a failed allocation during a prompt ends the run or closes the connection and leaks nothing" {
+    const steps: []const Scripted.Step = &.{.{ .text = &.{ "po", "ng" } }};
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        try testing.expect(index < 10_000);
+        var time: helpers.VirtualTime = undefined;
+        const io = try time.init();
+        defer time.deinit();
+        var failing: helpers.FailOnce = .{ .child = testing.allocator, .fail_index = index };
+        var harness: Harness = undefined;
+        harness.initAllocating(failing.allocator(), io, steps, testOptions(&.{})) catch |err| {
+            if (err == error.Timeout) return err;
+            continue;
+        };
+        defer harness.deinit();
+        harness.run("ping") catch |err| switch (err) {
+            error.HungUp => continue,
+            else => return err,
+        };
+        if (!failing.failed) break;
+    }
 }
 
 test "a submitted prompt keeps its images for the model, the queue, and the replay" {

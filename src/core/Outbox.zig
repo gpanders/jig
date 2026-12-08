@@ -10,6 +10,8 @@
 //! A `resync` message marks the client current again.
 //! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
 //! frees it all and sets `gave_up`, so a client that never reads stays bounded.
+//! A message that cannot be queued, or that `lose` reports lost, makes the
+//! client stale when it is droppable. Otherwise it sets `gave_up` the same way.
 
 const std = @import("std");
 
@@ -129,6 +131,24 @@ pub fn put(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) 
     if (self.queue(agent, shown, budget) == .gave_up) self.report.deliver(.gave_up);
 }
 
+/// Notes that a message of kind `tag` for the client was lost. The client
+/// is then stale if it can miss such a message. Otherwise the outbox
+/// abandons the client and reports `gave_up`.
+pub fn lose(self: *Outbox, tag: std.meta.Tag(Message)) void {
+    const gave_up = gave_up: {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (self.gave_up or self.closed) return;
+        if (canDrop(tag)) {
+            self.markMissed();
+            return;
+        }
+        self.abandon();
+        break :gave_up true;
+    };
+    if (gave_up) self.report.deliver(.gave_up);
+}
+
 /// Asks the writer for `marked` once the messages queued before now went to
 /// the client. An outbox that gave up reports no mark.
 pub fn mark(self: *Outbox) void {
@@ -140,7 +160,9 @@ pub fn mark(self: *Outbox) void {
     self.changed.signal(self.io);
 }
 
-fn queue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) enum { queued, gave_up } {
+const Queued = enum { queued, gave_up };
+
+fn queue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) Queued {
     const full = sizeOf(message);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -150,34 +172,43 @@ fn queue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) en
         return .queued;
     }
     if (self.queued + full > @as(u64, self.limit_bytes) * hard_factor) {
-        for (self.entries.items) |*entry| entry.deinit(self.gpa);
-        self.entries.clearRetainingCapacity();
-        self.bytes = 0;
-        self.queued = 0;
-        self.marked = false;
-        self.gave_up = true;
+        self.abandon();
         message.deinit(self.gpa);
         return .gave_up;
     }
     if (message == .resync) self.sync = .current;
-    self.enqueue(agent, message, budget, full);
-    return .queued;
+    return self.enqueue(agent, message, budget, full);
 }
 
-fn enqueue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, full: u32) void {
+/// Frees the queued messages and every later one, and sets `gave_up`.
+fn abandon(self: *Outbox) void {
+    for (self.entries.items) |*entry| entry.deinit(self.gpa);
+    self.entries.clearRetainingCapacity();
+    self.bytes = 0;
+    self.queued = 0;
+    self.marked = false;
+    self.gave_up = true;
+}
+
+fn enqueue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, full: u32) Queued {
     const droppable = budget == .limited and canDrop(message);
-    if (droppable and self.sync != .current) return message.deinit(self.gpa);
+    if (droppable and self.sync != .current) {
+        message.deinit(self.gpa);
+        return .queued;
+    }
     const size: u32 = if (budget == .limited) full else 0;
     if (self.limit_bytes -| self.bytes < size) {
         const dropped = self.dropAll();
         if (dropped > 0 or droppable) self.markMissed();
-        if (droppable) return message.deinit(self.gpa);
+        if (droppable) {
+            message.deinit(self.gpa);
+            return .queued;
+        }
     }
     defer self.changed.signal(self.io);
-    if (self.join(agent, message, budget, size, full)) return;
+    if (self.join(agent, message, budget, size, full)) return .queued;
     const owned = if (agent) |name| self.gpa.dupe(u8, name) catch {
-        if (droppable) self.markMissed();
-        return message.deinit(self.gpa);
+        return self.lost(message, droppable);
     } else null;
     self.entries.append(self.gpa, .{
         .message = message,
@@ -187,11 +218,23 @@ fn enqueue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, 
         .size = full,
     }) catch {
         if (owned) |name| self.gpa.free(name);
-        if (droppable) self.markMissed();
-        return message.deinit(self.gpa);
+        return self.lost(message, droppable);
     };
     self.bytes +|= size;
     self.queued += full;
+    return .queued;
+}
+
+/// Frees `message`, which could not be queued, and marks the client stale
+/// or abandons it.
+fn lost(self: *Outbox, message: Message, droppable: bool) Queued {
+    message.deinit(self.gpa);
+    if (droppable) {
+        self.markMissed();
+        return .queued;
+    }
+    self.abandon();
+    return .gave_up;
 }
 
 /// Closes the outbox so the writer drains remaining messages and returns.
@@ -250,7 +293,7 @@ fn next(self: *Outbox, batch: *std.ArrayList(Entry)) Next {
             return .{ .batch = self.marked };
         }
         if (self.closed) return .end;
-        if (self.sync == .lost) {
+        if (self.sync == .lost and !self.gave_up) {
             self.sync = .asked;
             return .stale;
         }
@@ -336,8 +379,8 @@ fn textOf(message: *Message) ?*[]const u8 {
 
 /// Responses, returned prompts, dialog and agent messages cannot be reconstructed
 /// during resync.
-fn canDrop(message: Message) bool {
-    return switch (message) {
+fn canDrop(tag: std.meta.Tag(Message)) bool {
+    return switch (tag) {
         .response,
         .prompts_returned,
         .dialog_open,
@@ -550,6 +593,80 @@ test "a client that refuses a message is reported gone once" {
     outbox.write();
     outbox.destroy();
     try testing.expectEqualSlices(News, &.{.gone}, reports.news.items);
+}
+
+/// Creates an outbox whose allocations fail from now on.
+fn createFailing(failing: *testing.FailingAllocator, log: *EventLog, reports: *Reports) !*Outbox {
+    failing.* = .init(testing.allocator, .{});
+    const outbox: *Outbox = try .create(failing.allocator(), testing.io, log.deliveries(), 1 << 16, reports.report());
+    failing.fail_index = failing.alloc_index;
+    return outbox;
+}
+
+test "a message that the client can miss and that cannot be queued makes the client stale" {
+    var log: EventLog = .{ .io = testing.io };
+    defer log.deinit();
+    var reports: Reports = .{};
+    defer reports.deinit();
+    var failing: testing.FailingAllocator = undefined;
+    const outbox = try createFailing(&failing, &log, &reports);
+    defer outbox.destroy();
+    var writer = try testing.io.concurrent(write, .{outbox});
+    defer {
+        outbox.close();
+        writer.await(testing.io);
+    }
+    outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
+    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
+}
+
+test "a message that the client needs and that cannot be queued abandons the client" {
+    var log: EventLog = .{ .io = testing.io };
+    defer log.deinit();
+    var reports: Reports = .{};
+    defer reports.deinit();
+    var failing: testing.FailingAllocator = undefined;
+    const outbox = try createFailing(&failing, &log, &reports);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
+    outbox.put(null, .{ .replay_end = .{} }, .limited);
+    outbox.close();
+    outbox.write();
+    outbox.destroy();
+
+    try testing.expect(failing.has_induced_failure);
+    log.collect();
+    try testing.expectEqual(0, log.events.items.len);
+    try testing.expectEqualSlices(News, &.{.gave_up}, reports.news.items);
+}
+
+test "a lost message makes the client stale when it can miss it and abandons it otherwise" {
+    var log: EventLog = .{ .io = testing.io };
+    defer log.deinit();
+    var reports: Reports = .{};
+    defer reports.deinit();
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
+    defer outbox.destroy();
+    var writer = try testing.io.concurrent(write, .{outbox});
+    var joined = false;
+    defer if (!joined) {
+        outbox.close();
+        writer.await(testing.io);
+    };
+    outbox.lose(.text_delta);
+    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    outbox.lose(.response);
+    outbox.lose(.text_delta);
+    outbox.put(null, .{ .replay_end = .{} }, .limited);
+    outbox.close();
+    writer.await(testing.io);
+    joined = true;
+
+    try testing.expectEqualSlices(News, &.{ .stale, .gave_up }, reports.news.items);
+    log.collect();
+    try testing.expectEqual(0, log.events.items.len);
 }
 
 test "a mark is reported once the messages before it went to the client" {

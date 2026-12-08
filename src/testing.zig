@@ -14,6 +14,49 @@ const test_options = @import("test_options");
 /// Directory of compiled tree-sitter test grammars, or empty when built with `-Dtree-sitter=false`.
 pub const grammars_dir = test_options.grammars_dir;
 
+/// An allocator that fails only the allocation at `fail_index`. Later
+/// allocations succeed, so code that ignores the failure keeps running.
+pub const FailOnce = struct {
+    child: std.mem.Allocator,
+    fail_index: usize,
+    index: usize = 0,
+    failed: bool = false,
+
+    pub fn allocator(self: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        defer self.index += 1;
+        if (self.index == self.fail_index) {
+            self.failed = true;
+            return null;
+        }
+        return self.child.rawAlloc(len, alignment, ret);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, len, ret);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, len, ret);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret);
+    }
+};
+
 /// A simulated world in which time passes only while every task waits.
 /// Its clocks start at a fixed time and advance in steps of 1 ms.
 pub const VirtualTime = struct {
@@ -295,8 +338,23 @@ pub fn EventLog(comptime T: type) type {
         skip: ?*const fn (event: T) bool = null,
         /// Whether the last status had a run.
         running: bool = false,
+        /// Whether the other end closed the log's connection.
+        hung_up: bool = false,
 
         pub const Tag = std.meta.Tag(T);
+
+        pub const WaitError = error{ Timeout, HungUp };
+
+        /// Marks the log's connection closed. Each wait then returns
+        /// `error.HungUp`.
+        pub fn hangUp(self: *Self) void {
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.hung_up = true;
+            }
+            self.arrived.set(self.io);
+        }
 
         pub fn deinit(self: *Self) void {
             self.collect();
@@ -329,23 +387,23 @@ pub fn EventLog(comptime T: type) type {
         }
 
         /// Waits until `wanted` events with `tag` have arrived in total.
-        pub fn waitFor(self: *Self, tag: Tag, wanted: usize) error{Timeout}!void {
+        pub fn waitFor(self: *Self, tag: Tag, wanted: usize) WaitError!void {
             return self.waitUntil(tag, wanted);
         }
 
         /// Waits until `wanted` events have arrived in total.
-        pub fn waitForLen(self: *Self, wanted: usize) error{Timeout}!void {
+        pub fn waitForLen(self: *Self, wanted: usize) WaitError!void {
             return self.waitUntil(null, wanted);
         }
 
         /// Waits until `wanted` runs have ended in total.
-        pub fn waitForRunEnds(self: *Self, wanted: usize) error{Timeout}!void {
+        pub fn waitForRunEnds(self: *Self, wanted: usize) WaitError!void {
             return self.waitUntil(.run_ends, wanted);
         }
 
         const StateQuery = struct { id: []const u8, state: protocol.Status.State };
 
-        pub fn waitForState(self: *Self, id: []const u8, state: protocol.Status.State) error{Timeout}!void {
+        pub fn waitForState(self: *Self, id: []const u8, state: protocol.Status.State) WaitError!void {
             return self.waitUntil(StateQuery{ .id = id, .state = state }, 1);
         }
 
@@ -378,7 +436,7 @@ pub fn EventLog(comptime T: type) type {
 
         /// Counts events with a tag, all events for null, or run ends for
         /// `.run_ends`.
-        fn waitUntil(self: *Self, query: anytype, wanted: usize) error{Timeout}!void {
+        fn waitUntil(self: *Self, query: anytype, wanted: usize) WaitError!void {
             const deadline = event_timeout.toDeadline(self.io);
             while (true) {
                 // Reset before collecting so an event that arrives after the collect is not missed.
@@ -396,6 +454,7 @@ pub fn EventLog(comptime T: type) type {
                 if (have >= wanted) {
                     return;
                 }
+                if (self.isHungUp()) return error.HungUp;
                 self.arrived.waitTimeout(self.io, deadline) catch |err| switch (err) {
                     // A spurious wakeup also reports a timeout.
                     error.Timeout => if (deadline.toDurationFromNow(self.io)) |left| {
@@ -406,6 +465,12 @@ pub fn EventLog(comptime T: type) type {
                     error.Canceled => unreachable,
                 };
             }
+        }
+
+        fn isHungUp(self: *Self) bool {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.hung_up;
         }
 
         pub fn count(self: *const Self, tag: Tag) usize {
