@@ -7200,19 +7200,23 @@ test "action hints show inline on running tools, queued prompts, and background 
 test "a footer that shows the time since the run started counts up each second" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    var time: helpers.VirtualTime = undefined;
+    const io = try time.init();
+    defer time.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io);
+    try harness.init(io);
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.events);
 
     try harness.setOptions("{\"footer\":[[\"${run.started|elapsed}\"]]}");
-    const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    const now = std.Io.Clock.real.now(io).toMilliseconds();
     try harness.apply(.{ .status = .{ .run = .{ .started_ms = now - 800 } } });
     try testing.expectEqualStrings(
         "0s",
         try row_view.plain(arena_state.allocator(), harness.tui.screen.footer_rows[0][0]),
     );
     try harness.applyUntilTick();
+    try testing.expectEqual(200, std.Io.Clock.real.now(io).toMilliseconds() - now);
     try testing.expectEqualStrings(
         "1s",
         try row_view.plain(arena_state.allocator(), harness.tui.screen.footer_rows[0][0]),
@@ -7220,8 +7224,11 @@ test "a footer that shows the time since the run started counts up each second" 
 }
 
 test "spinners redraw at the fastest active interval and stop when none show" {
+    var time: helpers.VirtualTime = undefined;
+    const io = try time.init();
+    defer time.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io);
+    try harness.init(io);
     defer harness.deinit();
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
     try harness.tui.timers.start(&harness.tui.events);
@@ -7233,7 +7240,9 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
     try harness.setOptions("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}");
     try testing.expectEqual(@as(?u16, 50), animation.interval_ms);
+    const before = std.Io.Clock.awake.now(io);
     try harness.applyUntilTick();
+    try testing.expectEqual(50, before.untilNow(io, .awake).toMilliseconds());
     try harness.setOptions("{\"editor\":{}}");
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
@@ -7259,7 +7268,6 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     );
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
-    // Default static background mark does not spin when idle; a spinning background mark does.
     try harness.endRun();
     try harness.apply(.{ .job_start = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
@@ -7273,14 +7281,17 @@ test "spinners redraw at the fastest active interval and stop when none show" {
 }
 
 test "a running call in a closed group schedules a redraw at the 200 ms reveal delay" {
+    var time: helpers.VirtualTime = undefined;
+    const io = try time.init();
+    defer time.deinit();
     var harness: Harness = undefined;
-    try harness.init(testing.io);
+    try harness.init(io);
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.events);
     const gpa = testing.allocator;
 
     try harness.setOptions("{\"marks\":{\"running\":\"*\"}}");
-    const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    const now = std.Io.Clock.real.now(io).toMilliseconds();
     try harness.apply(.{ .status = .{ .run = .{ .started_ms = now } } });
     try harness.apply(.{
         .tool_call = .{
@@ -7315,7 +7326,8 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
     harness.tui.ctx.redraw = false;
     try harness.applyUntilTick();
     try testing.expect(harness.tui.ctx.redraw);
-    const after = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    const after = std.Io.Clock.real.now(io).toMilliseconds();
+    try testing.expectEqual(40, after - now);
     try testing.expectEqual(@as(?i64, null), harness.tui.pane.feed.transcript.nextGroupRevealAt(after));
 }
 

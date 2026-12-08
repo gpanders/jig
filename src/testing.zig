@@ -8,10 +8,29 @@ const protocol = @import("protocol/protocol.zig");
 const provider = @import("providers/provider.zig");
 const Latch = @import("base/Latch.zig");
 
+const mar = @import("marionette");
 const test_options = @import("test_options");
 
 /// Directory of compiled tree-sitter test grammars, or empty when built with `-Dtree-sitter=false`.
 pub const grammars_dir = test_options.grammars_dir;
+
+/// A simulated world in which time passes only while every task waits.
+/// Its clocks start at a fixed time and advance in steps of 1 ms.
+pub const VirtualTime = struct {
+    world: mar.World,
+
+    /// Starts the world and returns an `Io` that reads and waits on its clocks.
+    pub fn init(self: *VirtualTime) !std.Io {
+        self.world = try .init(std.heap.smp_allocator, .{ .seed = 0, .tick_ns = std.time.ns_per_ms });
+        errdefer self.world.deinit();
+        return (try self.world.simulate(.{})).env.io();
+    }
+
+    pub fn deinit(self: *VirtualTime) void {
+        self.world.deinit();
+        self.* = undefined;
+    }
+};
 
 /// How long a test waits for an event before it fails.
 const event_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
