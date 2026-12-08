@@ -710,16 +710,18 @@ const Header = struct {
 
         var summary_segments: std.ArrayList(vaxis.Segment) = .empty;
         if (tool.state == .running) {
-            if (tool.progress_display.text.len > 0) {
-                try summary_segments.appendSlice(
-                    arena,
-                    try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
-                );
-            } else if (tool.progress.len > 0) {
-                try summary_segments.append(arena, .{
-                    .text = std.mem.sliceTo(tool.progress, '\n'),
-                    .style = theme.role(.muted),
-                });
+            if (tool.agent_line.len == 0) {
+                if (tool.progress_display.text.len > 0) {
+                    try summary_segments.appendSlice(
+                        arena,
+                        try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
+                    );
+                } else if (tool.progress.len > 0) {
+                    try summary_segments.append(arena, .{
+                        .text = std.mem.sliceTo(tool.progress, '\n'),
+                        .style = theme.role(.muted),
+                    });
+                }
             }
             try appendAgentLine(arena, &summary_segments, tool, theme);
             if (tool.action_hint.len > 0) {
@@ -759,22 +761,24 @@ const Header = struct {
             try appendAgentLine(arena, &summary_segments, tool, theme);
         }
         if (tool.job_running) {
-            if (tool.progress_display.text.len > 0) {
-                if (summary_segments.items.len > 0) {
-                    try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+            if (tool.agent_line.len == 0) {
+                if (tool.progress_display.text.len > 0) {
+                    if (summary_segments.items.len > 0) {
+                        try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                    }
+                    try summary_segments.appendSlice(
+                        arena,
+                        try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
+                    );
+                } else if (tool.progress.len > 0) {
+                    if (summary_segments.items.len > 0) {
+                        try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                    }
+                    try summary_segments.append(arena, .{
+                        .text = std.mem.sliceTo(tool.progress, '\n'),
+                        .style = theme.role(.muted),
+                    });
                 }
-                try summary_segments.appendSlice(
-                    arena,
-                    try segmentsOfBase(arena, try oneLine(arena, tool.progress_display), theme, row_style),
-                );
-            } else if (tool.progress.len > 0) {
-                if (summary_segments.items.len > 0) {
-                    try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
-                }
-                try summary_segments.append(arena, .{
-                    .text = std.mem.sliceTo(tool.progress, '\n'),
-                    .style = theme.role(.muted),
-                });
             }
             if (summary_segments.items.len > 0) {
                 try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
@@ -1138,6 +1142,31 @@ test "a call too long for its row ends in an ellipsis and keeps the summary" {
         "\u{2713} bash  cd src\u{2026} \u{25b8}",
         try rowText(arena, try lines.draw(arena, 25), 0),
     );
+}
+
+test "an agent call row does not duplicate progress when agent_line is set" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var agent_call = try TestTool.init(arena, .ok, "reviewer: Audit", &.{}, "", false);
+    agent_call.tool.name = "agent/spawn";
+    agent_call.tool.job_running = true;
+    agent_call.tool.agent_line = "Reading src \u{b7} 3 calls";
+    agent_call.tool.progress = "Reading src";
+
+    const row = try rowText(arena, try agent_call.draw(arena, 80), 0);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, row, "Reading src"));
+    try testing.expect(std.mem.find(u8, row, "3 calls") != null);
+    try testing.expect(std.mem.find(u8, row, "background") != null);
+
+    var plain_bg = try TestTool.init(arena, .ok, "build", &.{}, "", false);
+    plain_bg.tool.job_running = true;
+    plain_bg.tool.progress = "Compiling 4/10";
+    const bg_row = try rowText(arena, try plain_bg.draw(arena, 80), 0);
+    try testing.expect(std.mem.find(u8, bg_row, "Compiling 4/10") != null);
+    try testing.expect(std.mem.find(u8, bg_row, "background") != null);
 }
 
 test "an open call shows in a box, with its call in a part above its result, also when it fits" {
