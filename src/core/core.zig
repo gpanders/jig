@@ -4164,9 +4164,10 @@ test "a failed allocation during a prompt ends the run or closes the connection 
     var index: usize = 0;
     while (true) : (index += 1) {
         try testing.expect(index < 10_000);
-        var time: helpers.VirtualTime = undefined;
-        const io = try time.init();
-        defer time.deinit();
+        var sim: helpers.Sim = undefined;
+        try sim.init(.{});
+        defer sim.deinit();
+        const io = sim.io(0);
         var failing: helpers.FailOnce = .{ .child = testing.allocator, .fail_index = index };
         var harness: Harness = undefined;
         harness.initAllocating(failing.allocator(), io, steps, testOptions(&.{})) catch |err| {

@@ -7201,9 +7201,10 @@ test "action hints show inline on running tools, queued prompts, and background 
 test "a footer that shows the time since the run started counts up each second" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var time: helpers.VirtualTime = undefined;
-    const io = try time.init();
-    defer time.deinit();
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
@@ -7225,9 +7226,10 @@ test "a footer that shows the time since the run started counts up each second" 
 }
 
 test "spinners redraw at the fastest active interval and stop when none show" {
-    var time: helpers.VirtualTime = undefined;
-    const io = try time.init();
-    defer time.deinit();
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
@@ -7282,9 +7284,10 @@ test "spinners redraw at the fastest active interval and stop when none show" {
 }
 
 test "a running call in a closed group schedules a redraw at the 200 ms reveal delay" {
-    var time: helpers.VirtualTime = undefined;
-    const io = try time.init();
-    defer time.deinit();
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
