@@ -828,7 +828,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var temp = try helpers.TempDir.init();
+    var temp = try helpers.TempDir.init(testing.io);
     defer temp.cleanup();
     try temp.dir.createDirPath(io, "sessions");
     try temp.dir.createDirPath(io, "work");
@@ -918,7 +918,7 @@ test "logPath wipes the process directory when fresh and keeps it when reused" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const root = tmp.path();
     var env: std.process.Environ.Map = .init(arena);
@@ -977,13 +977,13 @@ test "kept background slots round-trip through JIG_KEEP_SLOTS and are stripped f
 }
 
 test "SessionPool keeps background core alive across adopt and reaps its PID" {
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const env = try tmp.env(arena);
-    const exe = try helpers.builtJig(testing.allocator);
+    const exe = try helpers.builtJig(testing.allocator, testing.io);
     defer testing.allocator.free(exe);
 
     const ui = try tui.Tui.init(testing.allocator, testing.io);

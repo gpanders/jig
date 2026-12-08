@@ -282,7 +282,7 @@ test "the wait script waits on the job it names" {
 test "the image script writes a PNG and reads it" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
     const messages = [_]provider.Message{.{ .user = .{ .text = "image" } }};
-    var tmp: helpers.TempDir = try .init();
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var fake: Fake = .{ .io = testing.io, .cwd = tmp.path() };
     var recorder: Recorder = .{ .gpa = testing.allocator };

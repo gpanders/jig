@@ -982,7 +982,7 @@ const helpers = @import("../testing.zig");
 test "web: projectRoot resolves jj workspaces, git worktrees, subdirectories, and non-repos" {
     const gpa = testing.allocator;
     const io = testing.io;
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -1093,7 +1093,7 @@ test "SpawnedCore.socketPath preserves previous id on dupe failure" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "s1");
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
@@ -1127,7 +1127,7 @@ test "Cores.startCore cleans up spawned core when started.append fails" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "s1");
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });

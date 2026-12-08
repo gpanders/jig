@@ -477,7 +477,7 @@ test "openFile appends across opens and rotates to .1 when over limit" {
         setStderrMode(saved_stderr);
     }
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -525,7 +525,7 @@ test "configureProcess opens default log file and honors stderr mode and JIG_LOG
         setStderrMode(saved_stderr);
     }
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

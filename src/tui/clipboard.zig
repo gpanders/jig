@@ -122,7 +122,7 @@ fn freeImage(image: Image) void {
 }
 
 test "a pasted path of an image file gives the image" {
-    var tmp = try jig_testing.TempDir.init();
+    var tmp = try jig_testing.TempDir.init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a shot.png", .data = test_png });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a\\b.png", .data = test_png });

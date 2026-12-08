@@ -446,13 +446,13 @@ test "initial core gets UI flags while restarted core resumes session and select
 }
 
 test "jig --help prints the usage and an unknown flag fails" {
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const env = try tmp.env(arena);
-    const exe = try helpers.builtJig(arena);
+    const exe = try helpers.builtJig(arena, testing.io);
 
     for ([_][]const []const u8{
         &.{ exe, "--help" },

@@ -100,7 +100,7 @@ const Tree = struct {
     cache: FileCache,
 
     fn init(self: *Tree) !void {
-        self.tmp = try helpers.TempDir.init();
+        self.tmp = try helpers.TempDir.init(testing.io);
         errdefer self.tmp.cleanup();
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();

@@ -5182,7 +5182,7 @@ fn readTerminal(tui: *Tui, reads: []const []const u8) !void {
 
 test "a paste ends when a read splits its end marker" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -5203,7 +5203,7 @@ test "a paste ends when a read splits its end marker" {
 
 test "a lone ESC inside a paste is not text and does not end it" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -5219,7 +5219,7 @@ test "an open paste shows in the prompt before it ends" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -5297,7 +5297,7 @@ const TimerTest = struct {
         self.queue = .init(&self.buf);
         self.timers = .init(testing.allocator, testing.io);
         try self.timers.start(&self.queue);
-        self.watchdog = try .start(&self.queue);
+        self.watchdog = try .start(testing.io, &self.queue);
     }
 
     fn deinit(self: *TimerTest) void {
@@ -5415,10 +5415,10 @@ const Harness = struct {
     /// How many of the sent requests have a response.
     answered: usize,
 
-    fn init(self: *Harness) !void {
+    fn init(self: *Harness, io: std.Io) !void {
         self.sent = .{};
         self.answered = 0;
-        self.tui = try Tui.init(testing.allocator, testing.io);
+        self.tui = try Tui.init(testing.allocator, io);
         self.tui.width = 80;
         self.tui.pane.feed.activity = .{ .timing = .{ .delay_ms = 0 } };
         self.tui.pane.feed.hints_timing = .{ .delay_ms = 0 };
@@ -5535,7 +5535,7 @@ const Harness = struct {
 
     /// Applies queued events up to and including a tick.
     fn applyUntilTick(self: *Harness) !void {
-        var watchdog: Watchdog = try .start(&self.tui.events);
+        var watchdog: Watchdog = try .start(testing.io, &self.tui.events);
         defer watchdog.stop();
         while (true) {
             const event = try self.tui.events.getOne(testing.io);
@@ -5568,7 +5568,7 @@ test "ctrl c interrupts a run, else clears the prompt, else quits" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -5591,7 +5591,7 @@ test "esc interrupts active run and otherwise goes to editor" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     try harness.key(vaxis.Key.escape);
@@ -5605,7 +5605,7 @@ test "esc clears a selection before it interrupts" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.allow(&.{"interrupt"});
     harness.tui.pane.view.selection = .{
@@ -5622,7 +5622,7 @@ test "esc clears a selection before it interrupts" {
 
 test "enter submits, modified enter inserts newline and page/ctrl+o reach view" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -5658,7 +5658,7 @@ test "subscriptions beyond the core's inbox wait for a free slot" {
 
 test "a pane on the root's /0 id shows the root's feed" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -5673,7 +5673,7 @@ test "a pane on the root's /0 id shows the root's feed" {
 
 test "messages for two agents go to their own panes" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -5696,7 +5696,7 @@ test "messages for two agents go to their own panes" {
 
 test "a prompt from another agent names its sender, and a click on the name shows the sender" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -5755,7 +5755,7 @@ test "an agent call row shows its agent's state, activity and calls as they chan
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -5786,7 +5786,7 @@ test "an agent call row shows its agent's state, activity and calls as they chan
 
 test "o in transcript mode opens a pane on the agent of the focused agent call" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -5811,7 +5811,7 @@ test "o in transcript mode opens a pane on the agent of the focused agent call" 
 
 test "a prompt from a child agent's pane is submitted to that agent" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -5825,7 +5825,7 @@ test "a prompt from a child agent's pane is submitted to that agent" {
 
 test "the prompts in the transcript and the queue keep their images" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -5841,11 +5841,11 @@ test "the prompts in the transcript and the queue keep their images" {
 
 test "a pasted image path becomes a marker and its image goes with the prompt" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\n" });
 
@@ -5865,7 +5865,7 @@ test "a pasted image path becomes a marker and its image goes with the prompt" {
 
 test "a draft stays in its pane when the focus moves" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -5884,7 +5884,7 @@ test "alt+enter submits with interrupt when editor has text, and triggers send_n
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -5908,7 +5908,7 @@ test "core bindings replace prior ones and the newest that can run sends its act
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -5949,7 +5949,7 @@ test "an open dialog takes keys, replies to the core and closes itself" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
@@ -5994,7 +5994,7 @@ test "an open dialog takes keys, replies to the core and closes itself" {
 
 test "an open dialog takes a paste, clicks and prompt keys without changing the hidden prompt" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
@@ -6029,7 +6029,7 @@ test "an open dialog takes a paste, clicks and prompt keys without changing the 
 
 test "open modal dialogs block global bindings except allowlisted TUI actions" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try appendTool(tui);
@@ -6057,7 +6057,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
 
 test "a paste goes only to the dialog that had the focus when it started" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
@@ -6090,7 +6090,7 @@ test "a paste goes only to the dialog that had the focus when it started" {
 
 test "ctrl+l opens the model picker, which sets the model it picks" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const gpa = testing.allocator;
@@ -6140,7 +6140,7 @@ const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl
 
 test "Switch agent lists agents and switches the focused pane's feed" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -6226,7 +6226,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
 
 test "two panes on one agent show the same messages and keep their own draft and scroll" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -6260,7 +6260,7 @@ test "two panes on one agent show the same messages and keep their own draft and
 
 test "Close pane unsubscribes from its agent and the last pane stays open" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -6324,7 +6324,7 @@ test "a pane's bar shows whether an idle agent has running jobs, and muted idle 
 /// A harness with session "s", a 24 by 80 terminal and child agents "s/1"
 /// and "s/2".
 fn splitHarness(harness: *Harness) !void {
-    try harness.init();
+    try harness.init(testing.io);
     errdefer harness.deinit();
     harness.tui.height = 24;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -6698,7 +6698,7 @@ test "a click on the tab bar switches tabs" {
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const gpa = testing.allocator;
@@ -6785,7 +6785,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
 
 test "resume session picker shows live status, rejects older-core locks, and switches cores" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -6894,7 +6894,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
 
 test "a core dialog stays open when the core is busy so the user can retry" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("ok") }));
@@ -6927,7 +6927,7 @@ const refusing: protocol.Sink(protocol.Request, .blocking) = .{ .ctx = undefined
 
 test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.events);
 
@@ -6940,7 +6940,7 @@ test "a tick runs its widget and arms the timer the widget asks for" {
 
 test "blocked core send fails on queue close and deinit frees events" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const queue = &harness.tui.events;
     var blocking: std.Io.Event = .unset;
@@ -6969,7 +6969,7 @@ fn sendUntilRefused(
 
 test "draining a full event queue wakes all blocked producers" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const queue = &harness.tui.events;
     const capacity = queue.capacity();
@@ -7010,7 +7010,7 @@ test "draining a full event queue wakes all blocked producers" {
     try second.ready.wait(testing.io);
     try testing.io.sleep(.fromMilliseconds(10), .awake);
 
-    var watchdog: Watchdog = try .start(queue);
+    var watchdog: Watchdog = try .start(testing.io, queue);
     defer watchdog.stop();
 
     var drained_keys: usize = 0;
@@ -7028,7 +7028,7 @@ test "draining a full event queue wakes all blocked producers" {
 
 test "an activity shows and hides at once" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     harness.tui.pane.feed.activity = .{};
 
@@ -7044,7 +7044,7 @@ test "each pane's border shows its own agent's activity" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -7059,7 +7059,7 @@ test "each pane's border shows its own agent's activity" {
 
 test "the footer shows the focused pane's agent with its model, cwd and usage" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setOptions("{\"footer\":[[\"$title\",\"$model\",\"$thinking\",\"$cwd\",\"(↑$usage.input)\"]]}");
@@ -7120,7 +7120,7 @@ fn expectFooter(tui: *const Tui, want: []const []const u8) !void {
 
 test "action hints show inline on running tools, queued prompts, and background jobs without popping up key_hints" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.events);
     harness.tui.pane.feed.hints_timing = .{ .delay_ms = 20 };
@@ -7201,7 +7201,7 @@ test "a footer that shows the time since the run started counts up each second" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.events);
 
@@ -7221,7 +7221,7 @@ test "a footer that shows the time since the run started counts up each second" 
 
 test "spinners redraw at the fastest active interval and stop when none show" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
     try harness.tui.timers.start(&harness.tui.events);
@@ -7274,7 +7274,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
 
 test "a running call in a closed group schedules a redraw at the 200 ms reveal delay" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.events);
     const gpa = testing.allocator;
@@ -7378,7 +7378,7 @@ test "a call that runs in a pane without the focus turns the spinner" {
 
 test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const gpa = testing.allocator;
@@ -7425,7 +7425,7 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
 
 test "a child agent's selection shows in its pane, where ctrl+t steps from its level" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const gpa = testing.allocator;
@@ -7461,7 +7461,7 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
 
 test "a dialog names the agent that asks once the session has child agents" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -7498,7 +7498,7 @@ test "a dialog names the agent that asks once the session has child agents" {
 
 test "a new selection shows as a notice" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try testing.expectEqualStrings("fake", tui.session.?.model);
@@ -7601,7 +7601,7 @@ fn expectChrome(
 
 test "shift tab cycles the thinking display, which starts at the thinking option" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const shift_tab: Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } };
@@ -7624,7 +7624,7 @@ test "shift tab cycles the thinking display, which starts at the thinking option
 
 test "ctrl o cycles the tools display, which starts at the tools option" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -7642,7 +7642,7 @@ test "ctrl o cycles the tools display, which starts at the tools option" {
 
 test "toggle_timestamps flips the timestamps, which start at the timestamps option" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setKeys(&.{
@@ -7661,7 +7661,7 @@ test "toggle_timestamps flips the timestamps, which start at the timestamps opti
 
 test "the divider option sets the pause before a prompt's rule, and 0 turns rules off" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -7674,7 +7674,7 @@ test "the divider option sets the pause before a prompt's rule, and 0 turns rule
 
 test "set_view sets the thinking and tools display, also while a dialog is open" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setKeys(&.{
@@ -7705,7 +7705,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -7778,7 +7778,7 @@ test "a refused prompt goes back to a pane on the agent it was sent to" {
 
 test "a prompt that the core has no room or no model for goes back to the editor with a notice" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -7810,7 +7810,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
 
 test "an interrupt puts the returned prompts before the draft in the editor" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -7840,7 +7840,7 @@ test "the footer option takes the place of the footer of the TUI, and unknown op
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     var screen: Fixture = undefined;
@@ -7864,7 +7864,7 @@ test "the footer shows the values that the core published last" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     var screen: Fixture = undefined;
@@ -7901,7 +7901,7 @@ test "an attach that finds another UI attached ends the TUI" {
 
 test "full inbox refuses interrupt while preserving prompt and detach slot" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.startRun();
@@ -7952,7 +7952,7 @@ test "core exit returns each agent's prompts to a pane on that agent" {
 
 test "core exit shows stderr notice, restores queued prompts and stops spinner" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.startRun();
@@ -8007,7 +8007,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
 
 test "a core that ends during a replay draws again" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     try harness.apply(.{ .replay_start = .{} });
@@ -8018,7 +8018,7 @@ test "a core that ends during a replay draws again" {
 
 test "a core that ends without output is reported without a colon" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe(" \n") }));
@@ -8040,7 +8040,7 @@ test "a core that ends before it answers the attach has failed" {
 
 test "detach stops waiting when the core ends" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     try testing.expect(harness.tui.endSink().send(try dupe("gone")));
@@ -8053,7 +8053,7 @@ const restart_key: Event = .{ .key_press = .{ .codepoint = 'r', .mods = .{ .ctrl
 
 test "ctrl r without shift does not restart" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     try testing.expect(try harness.tui.handle(.{ .key_press = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } }));
@@ -8062,7 +8062,7 @@ test "ctrl r without shift does not restart" {
 
 test "ctrl+shift+r requests restart and exits TUI once answered" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8079,7 +8079,7 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
 
     // Latched restart keeps TUI running, shows status, sends force on second press, and exits on .restarting.
     var latched: Harness = undefined;
-    try latched.init();
+    try latched.init(testing.io);
     defer latched.deinit();
     try testing.expect(try latched.tui.handle(restart_key));
     const first = latched.sent.requests.items[latched.sent.requests.items.len - 1];
@@ -8103,7 +8103,7 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
 
     // If the core dies while a restart is in flight, restart_id clears so the next core accepts requests.
     var dead: Harness = undefined;
-    try dead.init();
+    try dead.init(testing.io);
     defer dead.deinit();
     try testing.expect(try dead.tui.handle(restart_key));
     try testing.expect(!dead.tui.canRequest());
@@ -8113,7 +8113,7 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
 
 test "ctrl z suspends the TUI, which runs on after it and asks nothing of the core" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const sent = harness.sent.requests.items.len;
 
@@ -8126,7 +8126,7 @@ test "ctrl z suspends the TUI, which runs on after it and asks nothing of the co
 
 test "TUI attaches with default options and renders with core-returned options" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const attach = harness.sent.requests.items[0].method.attach;
@@ -8184,7 +8184,7 @@ test "TUI attaches with default options and renders with core-returned options" 
 
 test "refused restart reports reason without exiting TUI" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     const items = &tui.pane.feed.transcript.items;
@@ -8202,7 +8202,7 @@ test "refused restart reports reason without exiting TUI" {
 
 test "an attach response shows the dialogs of the session" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.attach(harness.sent.sink());
@@ -8219,7 +8219,7 @@ test "an attach response shows the dialogs of the session" {
 
 test "a replay takes the place of the queue" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .queued_prompt = .{ .text = try dupe("old") } });
@@ -8234,7 +8234,7 @@ test "a replay takes the place of the queue" {
 
 test "replay_start replaces pre-replay transcript items without dropping notices" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8253,7 +8253,7 @@ test "replay_start replaces pre-replay transcript items without dropping notices
 
 test "subscribe requests a paginated replay and scrolling near the top loads earlier pages without jumping" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8317,7 +8317,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
 
 test "prepend replay preserves queued prompts and live transcript items" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8337,7 +8337,7 @@ test "prepend replay preserves queued prompts and live transcript items" {
 
 test "core ending during a prepend replay frees staged items cleanly" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8351,7 +8351,7 @@ test "core ending during a prepend replay frees staged items cleanly" {
 
 test "streaming deltas pace to 60fps while interactive and non-delta events draw immediately" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8391,7 +8391,7 @@ test "streaming deltas pace to 60fps while interactive and non-delta events draw
 
 test "a resync replay takes the place of the transcript and shows each prompt" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .text_delta = try dupe("old") });
@@ -8419,7 +8419,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
 
 test "a resync clears stale usage from the footer while later usage restores it" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8455,7 +8455,7 @@ test "a resync clears stale usage from the footer while later usage restores it"
 
 test "a replay brings back the prompts that wait and the run that goes on" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.pane.editor.insert("stale");
@@ -8483,7 +8483,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
 
 test "responses match requests by id out of order and ignore unknown ids" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.startRun();
@@ -8504,7 +8504,7 @@ test "responses match requests by id out of order and ignore unknown ids" {
 
 test "a result the UI could not read fails its request" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.pane.editor.insert("a");
@@ -8518,7 +8518,7 @@ test "a result the UI could not read fails its request" {
 
 test "a detach closes dialogs and the next attach clears the transcript" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} }));
@@ -8566,7 +8566,7 @@ test "each session keeps its panes while another session shows" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -8590,7 +8590,7 @@ test "each session keeps its panes while another session shows" {
 
 test "a detach stops the spinner of every pane" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -8607,7 +8607,7 @@ test "a detach stops the spinner of every pane" {
 
 test "detach frees the core messages that arrive before its response" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8627,7 +8627,7 @@ test "detach frees the core messages that arrive before its response" {
 
 test "prompts that come back while a detach waits go to the editor" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
@@ -8668,7 +8668,7 @@ test "prompts that come back while a detach waits go to a pane on their agent" {
 
 test "returned prompts replace a draft that is only whitespace" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8692,7 +8692,7 @@ fn appendTool(tui: *Tui) !void {
 
 test "the TUI tells the terminal whether it works, waits for an answer, failed or finished unseen" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
@@ -8746,7 +8746,7 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
 
 test "a status with a long message goes to the terminal once" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.startRun();
@@ -8812,7 +8812,7 @@ test "formatRetry counts down by ceiling seconds and schedules next tick" {
 
 test "status.retry shows live countdown in view and clears when retry becomes null" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8836,7 +8836,7 @@ test "status.retry shows live countdown in view and clears when retry becomes nu
 
 test "tui.rename_session pre-fills the focused agent's title and sends set_title for it" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -8906,7 +8906,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("sess-1"), .cwd = try dupe("/tmp") } });
@@ -9124,7 +9124,7 @@ test "wheel scrolling and key input preserve selection" {
 
 test "the selection stays on its items when a nested call comes in before them" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try appendTool(tui);
@@ -9158,7 +9158,7 @@ test "the selection stays on its items when a nested call comes in before them" 
 
 test "opening or closing items clears the selection" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try appendTool(tui);
@@ -9495,7 +9495,7 @@ test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -9576,7 +9576,7 @@ test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing"
 
 test "core run_action message executes a TUI action with args" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
 
     try testing.expect(!harness.tui.pane.view.timestamps);
@@ -9593,7 +9593,7 @@ test "core run_action message executes a TUI action with args" {
 }
 
 test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
-    var temp = try helpers.TempDir.init();
+    var temp = try helpers.TempDir.init(testing.io);
     defer temp.cleanup();
     const root = temp.path();
 
@@ -9602,7 +9602,7 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
     try env_map.put("TMPDIR", root);
 
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     tui.env_map = &env_map;
@@ -9707,7 +9707,7 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const stop_key: Event = .{ .key_press = .{ .codepoint = 'x', .mods = .{ .alt = true } } };
     const background_key: Event = .{ .key_press = .{ .codepoint = 'b', .mods = .{ .alt = true } } };
@@ -9749,7 +9749,7 @@ fn selectReply(tui: *Tui, screen: *Fixture) !void {
 
 test "copy_to_prompt quotes the selection at the cursor" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -9784,7 +9784,7 @@ test "copy_to_prompt passes the key to an older binding without a selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.withKey(true, "ctrl+y", "recall", "");
     try harness.allow(&.{"recall"});
@@ -9804,7 +9804,7 @@ test "copy_to_prompt passes the key to an older binding without a selection" {
 
 test "copy_to_prompt expands tabs in quoted text" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -9827,7 +9827,7 @@ test "copy_to_prompt expands tabs in quoted text" {
 
 test "copy_to_prompt with as rendered quotes the text as displayed" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.withKey(false, "ctrl+y", "tui.copy_to_prompt", "{\"as\":\"rendered\"}");
     var screen: Fixture = undefined;
@@ -9841,7 +9841,7 @@ test "copy_to_prompt with as rendered quotes the text as displayed" {
 
 test "copy_to_prompt with unknown arguments says so" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     try harness.withKey(false, "ctrl+y", "tui.copy_to_prompt", "{\"as\":\"renderd\"}");
     var screen: Fixture = undefined;
@@ -9862,7 +9862,7 @@ test "copy_to_prompt with unknown arguments says so" {
 
 test "mouse click after stream_discard before redraw skips stale frame surface" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -9883,7 +9883,7 @@ test "mouse click after stream_discard before redraw skips stale frame surface" 
 
 test "useOptions updates syntax styles and reloads grammar directories" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -9910,7 +9910,7 @@ test "useOptions updates syntax styles and reloads grammar directories" {
 
 test "useOptions reports invalid keys and unknown TUI actions as notices" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -9930,7 +9930,7 @@ test "useOptions reports invalid keys and unknown TUI actions as notices" {
 
 test "useOptions reports unknown modes and supports blocking entries" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -9951,7 +9951,7 @@ test "key sequences match, drop unmatched keys, cancel on esc and obey newest-av
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -10010,7 +10010,7 @@ test "key sequences match, drop unmatched keys, cancel on esc and obey newest-av
 
 test "opening a dialog, resync, or session switch cancels a pending key sequence" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -10041,7 +10041,7 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -10120,7 +10120,7 @@ test "editor bottom border displays pending $keys and active $mode" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -10171,7 +10171,7 @@ test "editor bottom border displays pending $keys and active $mode" {
 
 test "default transcript mode navigates, toggles, scrolls open calls, copies, and survives new items" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -10273,7 +10273,7 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
 
 test "editor keys work via default TUI actions and can be rebound or unbound" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -10317,7 +10317,7 @@ test "editor keys work via default TUI actions and can be rebound or unbound" {
 
 test "pending key sequence shows next-key popup after delay, closes on finish, and can be disabled" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -10383,7 +10383,7 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
 
 test "pressing ? shows active bindings in exclusive modes and pending prefixes, and tui.show_keys toggles globally" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     var screen: Fixture = undefined;
@@ -10493,7 +10493,7 @@ test "each pane's jobs strip lists the jobs that its agent started" {
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -10517,7 +10517,7 @@ test "each pane's jobs strip lists the jobs that its agent started" {
 
 test "a job marks its call row in the transcript of its agent, whichever pane has focus" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -10556,7 +10556,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
@@ -10667,7 +10667,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
 
 test "tool_progress updates foreground tool row and background job strip and clears on finish" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
@@ -10736,7 +10736,7 @@ test "tool_progress updates foreground tool row and background job strip and cle
 
 test "core_ended clears job_rows so redrawing before reattach does not read freed job memory" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
@@ -10760,7 +10760,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
@@ -10821,7 +10821,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
@@ -10917,7 +10917,7 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
     const arena = arena_state.allocator();
 
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
@@ -11013,7 +11013,7 @@ test "Tui.init, submit, and runCoreAction clean up without double free on tripwi
 
 test "useOptions updates look across all live and saved panes without dangling pointers" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
@@ -11040,7 +11040,7 @@ test "useOptions updates look across all live and saved panes without dangling p
 
 test "zoom hides unfocused panes and jobs mode checks the focused pane's agent" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -11075,7 +11075,7 @@ test "zoom hides unfocused panes and jobs mode checks the focused pane's agent" 
 
 test "openAgentPicker falls back to agent name when title is empty" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -11094,7 +11094,7 @@ test "openAgentPicker falls back to agent name when title is empty" {
 
 test "tui.session_info requests session details and shows them in a dialog" {
     var harness: Harness = undefined;
-    try harness.init();
+    try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp/work") } });

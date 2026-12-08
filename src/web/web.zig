@@ -1497,7 +1497,7 @@ test "web: loadToken creates private file and reuses existing value" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const token_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "state", "web-token" });
     var env: std.process.Environ.Map = .init(arena);
@@ -1536,9 +1536,9 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const exe = try helpers.builtJig(arena);
+    const exe = try helpers.builtJig(arena, testing.io);
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const root = tmp.path();
     const rt = try Io.Dir.path.join(arena, &.{ root, "rt" });
@@ -1861,9 +1861,9 @@ test "web: --attach connects by session ID and exits when core stops" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const exe = try helpers.builtJig(arena);
+    const exe = try helpers.builtJig(arena, testing.io);
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const root = tmp.path();
     const rt = try Io.Dir.path.join(arena, &.{ root, "rt" });
@@ -1937,7 +1937,7 @@ test "web: serveDiskAsset serves any file in the directory and rejects path trav
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const ui = try Io.Dir.path.join(arena, &.{ tmp.path(), "ui" });
     try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ ui, "assets" }));
@@ -1990,7 +1990,7 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
     const unix_addr = try runtime.unixAddress(sock_path);
@@ -2087,7 +2087,7 @@ test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-M
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
 
     const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
@@ -2185,7 +2185,7 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
     const unix_addr = try runtime.unixAddress(sock_path);
@@ -2336,7 +2336,7 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sid = "20260101T000000-abcdef01";
     const sess_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), sid });
@@ -2475,7 +2475,7 @@ test "web: /dirs lists matching subdirectories and /open validates cwd" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "beta");
     try tmp.dir.createDirPath(io, "Alpha");
@@ -2611,7 +2611,7 @@ test "web: DELETE /sessions removes unlocked sessions and rejects locked, missin
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sessions_root = try Io.Dir.path.join(arena, &.{ tmp.path(), "sessions" });
     const proj = try Io.Dir.path.join(arena, &.{ tmp.path(), "proj" });
@@ -2676,7 +2676,7 @@ test "web: GET /search requires token and returns matching session snippets" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sessions_root = try Io.Dir.path.join(arena, &.{ tmp.path(), "sessions" });
     const proj = try Io.Dir.path.join(arena, &.{ tmp.path(), "proj" });
@@ -2732,7 +2732,7 @@ test "web: connectEventsClient returns Unavailable while stopping without openin
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sid = "20261204T000000-00000001";
     try tmp.dir.createDirPath(io, sid);

@@ -492,7 +492,7 @@ test "connect fails cleanly when the bridge is stopping" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
     const addr = try runtime.unixAddress(sock_path);
@@ -513,7 +513,7 @@ test "connect cleans up across all tripwire failure points" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
     const addr = try runtime.unixAddress(sock_path);

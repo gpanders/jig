@@ -1360,7 +1360,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     try catalogs.addPending(arena, &loaded, "mock/m1");
     try testing.expect(loaded.models[0].pending);
 
-    var script: helpers.Scripted = .init(&.{});
+    var script: helpers.Scripted = .init(testing.io, &.{});
     defer script.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
@@ -1436,8 +1436,8 @@ const CatalogTest = struct {
         self.catalogs.loaded = &self.loaded;
         const name = if (copy == null) "mock/late" else "mock/s1";
         try self.catalogs.addPending(arena, &self.loaded, name);
-        self.script = .init(&.{});
-        self.log = .{ .skip = helpers.isState };
+        self.script = .init(testing.io, &.{});
+        self.log = .{ .io = testing.io, .skip = helpers.isState };
         self.core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
@@ -1595,7 +1595,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer commands.deinit();
         catalogs.auth_commands = &commands;
 
-        var script: helpers.Scripted = .init(&.{});
+        var script: helpers.Scripted = .init(testing.io, &.{});
         defer script.deinit();
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
@@ -1607,7 +1607,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
             .cwd = "/work",
         });
         defer core.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
         defer log.deinit();
         try core.start();
         defer core.stop();
@@ -1676,7 +1676,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer commands.deinit();
         catalogs.auth_commands = &commands;
 
-        var script: helpers.Scripted = .init(&.{});
+        var script: helpers.Scripted = .init(testing.io, &.{});
         defer script.deinit();
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
@@ -1688,7 +1688,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
             .cwd = "/work",
         });
         defer core.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
         defer log.deinit();
         try core.start();
         defer core.stop();
@@ -1795,7 +1795,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     try ui.pane.editor.insert("tools");
     try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
-        var watchdog: Watchdog(tui.Queue) = try .start(&ui.events);
+        var watchdog: Watchdog(tui.Queue) = try .start(testing.io, &ui.events);
         defer watchdog.stop();
         while (true) {
             _ = try ui.handle(try ui.events.getOne(testing.io));
@@ -1855,7 +1855,7 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
         try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     }
     {
-        var watchdog: Watchdog(tui.Queue) = try .start(&ui.events);
+        var watchdog: Watchdog(tui.Queue) = try .start(testing.io, &ui.events);
         defer watchdog.stop();
         var running = false;
         var ended = false;
@@ -2123,7 +2123,7 @@ test "each place limits write and bash to its own directory when the rules allow
     try environ.put("PATH", "/bin:/usr/bin");
     const runtime_dir: ?runtime.Runtime = if (sandbox.supported)
         try runtime.Runtime.create(testing.allocator, arena, io, &environ, "test-session", .{
-            .program = try helpers.builtJig(arena),
+            .program = try helpers.builtJig(arena, testing.io),
             .name = sandbox.launcher_name,
         })
     else

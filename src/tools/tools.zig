@@ -975,7 +975,7 @@ pub const TestDir = struct {
     registry: Registry,
 
     pub fn init() !TestDir {
-        var tmp = try helpers.TempDir.init();
+        var tmp = try helpers.TempDir.init(testing.io);
         errdefer tmp.cleanup();
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer arena_state.deinit();

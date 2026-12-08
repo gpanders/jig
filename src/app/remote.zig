@@ -452,7 +452,7 @@ test "the core's end gives each request to the core in order" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
@@ -477,7 +477,7 @@ test "a line that is not a request is reported and the next line still arrives" 
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
@@ -497,7 +497,7 @@ test "a request with a readable id but no valid method or params gets an error" 
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
@@ -519,7 +519,7 @@ test "a line longer than the limit is reported and the next line still arrives" 
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
 
     fixture.end.max_line = "{\"id\":1,\"method\":\"interrupt\",\"params\":\"a\"}".len;
@@ -540,7 +540,7 @@ test "a last line that was cut is dropped" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
@@ -646,7 +646,7 @@ test "the client's end forwards messages and stops on unreadable line" {
     defer out.deinit();
     var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
-    var messages: Messages = .{};
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
 
     // The client asked something, so the end can decode the answer to it.
@@ -672,7 +672,7 @@ test "a restart result ends the wait for the requests that the old core did not 
     defer out.deinit();
     var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
-    var messages: Messages = .{};
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     try testing.expect(end.sink().send(.{ .id = 1, .method = .{ .interrupt = try testing.allocator.dupe(u8, "") } }));
     try testing.expect(end.sink().send(.{ .id = 2, .method = .{ .restart = .{} } }));
@@ -703,7 +703,7 @@ test "after the client's end stops reading, it refuses requests before it writes
     defer out.deinit();
     var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
-    var messages: Messages = .{};
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
 
     var in: Io.Reader = .fixed("not a message\n");
@@ -780,7 +780,7 @@ pub const TestLink = struct {
 
     pub fn init(self: *TestLink, steps: []const helpers.Scripted.Step) !void {
         const io = testing.io;
-        self.script = .init(steps);
+        self.script = .init(testing.io, steps);
         self.core = try Core.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
@@ -865,7 +865,7 @@ test "restart followed by trailing input answers busy and continues serving" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
@@ -889,9 +889,9 @@ test "a second client reaches the core through its socket and gets the transcrip
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var messages: Messages = .{};
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
-    var watcher: Messages = .{};
+    var watcher: Messages = .{ .io = testing.io };
     defer watcher.deinit();
     var link: TestLink = undefined;
     try link.init(&.{.{ .text = &.{"pong"} }});
@@ -902,7 +902,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     try messages.waitFor(.response, 1);
     const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.session.id);
 
-    var tmp = try helpers.TempDir.init();
+    var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const dir = tmp.path();
     var socket_ui: SocketUi = .{ .core = link.core };
@@ -943,7 +943,7 @@ test "a second client reaches the core through its socket and gets the transcrip
 }
 
 test "after a restart that the core refuses, the core's end reads on" {
-    var messages: Messages = .{};
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var link: TestLink = undefined;
     try link.init(&.{});
@@ -980,7 +980,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
     var serving = try io.concurrent(CoreEnd.serve, .{ &fixture.end, &in.interface, requests.nonblockingSink() });
     defer _ = serving.cancel(io) catch {};
@@ -1007,7 +1007,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     var log: Io.Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
     var end: CoreEnd = .{ .gpa = testing.allocator, .io = io, .out = &out, .log = &log.writer };
-    var requests: Requests = .{};
+    var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"restart\"}\n");
     var serving = try io.concurrent(CoreEnd.serve, .{ &end, &in, requests.nonblockingSink() });
@@ -1021,7 +1021,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
 
 test "accepted stop closes core remote while refused stop keeps it open" {
     const io = testing.io;
-    var messages: Messages = .{};
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var link: TestLink = undefined;
     try link.init(&.{});
@@ -1045,7 +1045,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
-    var messages: Messages = .{};
+    var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var link: TestLink = undefined;
     try link.init(&.{.{ .text = &.{ "po", "ng" } }});
@@ -1093,7 +1093,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     try tui.pane.editor.insert("ping");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
-        var watchdog: helpers.Watchdog(tuis.Queue) = try .start(&tui.events);
+        var watchdog: helpers.Watchdog(tuis.Queue) = try .start(testing.io, &tui.events);
         defer watchdog.stop();
         var running = false;
         var ended = false;

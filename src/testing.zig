@@ -13,13 +13,12 @@ const test_options = @import("test_options");
 /// Directory of compiled tree-sitter test grammars, or empty when built with `-Dtree-sitter=false`.
 pub const grammars_dir = test_options.grammars_dir;
 
-const io = std.testing.io;
-
 /// How long a test waits for an event before it fails.
 const event_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
 
 /// A provider that plays one step per request and keeps a copy of each request.
 pub const Scripted = struct {
+    io: std.Io,
     arena_state: std.heap.ArenaAllocator,
     steps: []const Step,
     requests: std.ArrayList(Request) = .empty,
@@ -68,8 +67,8 @@ pub const Scripted = struct {
         step: ?usize,
     };
 
-    pub fn init(steps: []const Step) Scripted {
-        return .{ .arena_state = .init(std.testing.allocator), .steps = steps };
+    pub fn init(io: std.Io, steps: []const Step) Scripted {
+        return .{ .io = io, .arena_state = .init(std.testing.allocator), .steps = steps };
     }
 
     pub fn deinit(self: *Scripted) void {
@@ -83,8 +82,8 @@ pub const Scripted = struct {
 
     /// How many requests came so far, from any task.
     pub fn count(self: *Scripted) usize {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         return self.requests.items.len;
     }
 
@@ -92,7 +91,7 @@ pub const Scripted = struct {
     pub fn waitForCount(self: *Scripted, n: usize) !void {
         for (0..10_000) |_| {
             if (self.count() >= n) return;
-            try io.sleep(.fromMilliseconds(1), .awake);
+            try self.io.sleep(.fromMilliseconds(1), .awake);
         }
         return self.timedOut();
     }
@@ -101,15 +100,15 @@ pub const Scripted = struct {
     pub fn waitForStep(self: *Scripted, index: usize) !void {
         for (0..10_000) |_| {
             if (self.answered(index) != null) return;
-            try io.sleep(.fromMilliseconds(1), .awake);
+            try self.io.sleep(.fromMilliseconds(1), .awake);
         }
         return self.timedOut();
     }
 
     /// Prints each request that came, with its step and the last line of its first prompt.
     fn timedOut(self: *Scripted) error{Timeout} {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         std.debug.print("the wait timed out after {d} requests\n", .{self.requests.items.len});
         for (self.requests.items, 0..) |request, index| {
             const first: []const u8 = for (request.messages) |message| switch (message) {
@@ -129,15 +128,15 @@ pub const Scripted = struct {
 
     /// The request that step `index` answered.
     pub fn answered(self: *Scripted, index: usize) ?Request {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         for (self.requests.items) |request| if (request.step == index) return request;
         return null;
     }
 
     /// Lets every step that holds continue.
     pub fn release(self: *Scripted) void {
-        self.released.set(io);
+        self.released.set(self.io);
     }
 
     fn stream(
@@ -148,28 +147,28 @@ pub const Scripted = struct {
         diagnostics: *provider.Diagnostics,
     ) provider.StreamError!provider.Finish {
         const self: *Scripted = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(io);
+        self.lock.lockUncancelable(self.io);
         const index = self.take(request) catch |err| {
-            self.lock.unlock(io);
+            self.lock.unlock(self.io);
             return err;
         };
         self.record(request, index) catch |err| {
-            self.lock.unlock(io);
+            self.lock.unlock(self.io);
             return err;
         };
-        self.lock.unlock(io);
+        self.lock.unlock(self.io);
         const step = self.steps[index orelse return diagnostics.fail("the script has no step for this request", .{})];
-        if (step.gate) |event| event.waitUncancelable(io);
+        if (step.gate) |event| event.waitUncancelable(self.io);
         for (step.thinking) |delta| out.thinkingDelta(delta);
         for (step.text) |delta| out.textDelta(delta);
         for (step.calls) |call| out.toolCall(call);
         if (step.usage) |usage| out.reportUsage(usage);
         if (step.state) |state| out.keepState(state);
         if (step.hold) {
-            self.released.waitUncancelable(io);
+            self.released.waitUncancelable(self.io);
         }
         if (step.wait_for_abort) {
-            _ = abort.wait(io, .none);
+            _ = abort.wait(self.io, .none);
             return error.Aborted;
         }
         diagnostics.print("{s}", .{step.detail});
@@ -264,6 +263,7 @@ pub fn EventLog(comptime T: type) type {
     return struct {
         const Self = @This();
 
+        io: std.Io,
         mutex: std.Io.Mutex = .init,
         incoming: std.ArrayList(T) = .empty,
         events: std.ArrayList(T) = .empty,
@@ -359,7 +359,7 @@ pub fn EventLog(comptime T: type) type {
         /// Counts events with a tag, all events for null, or run ends for
         /// `.run_ends`.
         fn waitUntil(self: *Self, query: anytype, wanted: usize) error{Timeout}!void {
-            const deadline = event_timeout.toDeadline(io);
+            const deadline = event_timeout.toDeadline(self.io);
             while (true) {
                 // Reset before collecting so an event that arrives after the collect is not missed.
                 self.arrived.reset();
@@ -376,9 +376,9 @@ pub fn EventLog(comptime T: type) type {
                 if (have >= wanted) {
                     return;
                 }
-                self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
+                self.arrived.waitTimeout(self.io, deadline) catch |err| switch (err) {
                     // A spurious wakeup also reports a timeout.
-                    error.Timeout => if (deadline.toDurationFromNow(io)) |left| {
+                    error.Timeout => if (deadline.toDurationFromNow(self.io)) |left| {
                         if (left.raw.nanoseconds <= 0) {
                             return error.Timeout;
                         }
@@ -430,8 +430,8 @@ pub fn EventLog(comptime T: type) type {
 
         /// Takes the events that arrived since the last collect.
         pub fn collect(self: *Self) void {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             self.events.appendSlice(std.testing.allocator, self.incoming.items) catch {
                 for (self.incoming.items) |event| event.deinit(std.testing.allocator);
             };
@@ -459,27 +459,27 @@ pub fn EventLog(comptime T: type) type {
 
         /// Takes `event` and `agent`, or neither when it returns false.
         fn keep(self: *Self, event: T, agent: ?[]const u8) bool {
-            self.mutex.lockUncancelable(io);
+            self.mutex.lockUncancelable(self.io);
             const changed = if (T == protocol.Message)
                 event == .status and (event.status.run != null) != self.running
             else
                 false;
             if (changed) self.running = !self.running;
             if (!changed) if (self.skip) |skip| if (skip(event)) {
-                self.mutex.unlock(io);
+                self.mutex.unlock(self.io);
                 event.deinit(std.testing.allocator);
                 if (agent) |name| std.testing.allocator.free(name);
                 return true;
             };
             {
-                defer self.mutex.unlock(io);
+                defer self.mutex.unlock(self.io);
                 self.incoming_agents.append(std.testing.allocator, agent) catch return false;
                 self.incoming.append(std.testing.allocator, event) catch {
                     _ = self.incoming_agents.pop();
                     return false;
                 };
             }
-            self.arrived.set(io);
+            self.arrived.set(self.io);
             return true;
         }
     };
@@ -489,19 +489,20 @@ pub fn EventLog(comptime T: type) type {
 /// does not hang.
 pub fn Watchdog(comptime Queue: type) type {
     return struct {
+        io: std.Io,
         future: std.Io.Future(void),
 
         const Self = @This();
 
-        pub fn start(queue: *Queue) !Self {
-            return .{ .future = try io.concurrent(closeLater, .{queue}) };
+        pub fn start(io: std.Io, queue: *Queue) !Self {
+            return .{ .io = io, .future = try io.concurrent(closeLater, .{ io, queue }) };
         }
 
         pub fn stop(self: *Self) void {
-            self.future.cancel(io);
+            self.future.cancel(self.io);
         }
 
-        fn closeLater(queue: *Queue) void {
+        fn closeLater(io: std.Io, queue: *Queue) void {
             io.sleep(.fromSeconds(10), .awake) catch return;
             queue.close(io);
         }
@@ -514,7 +515,7 @@ pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) provide
 }
 
 /// Path to the installed `jig` binary for tests that spawn it.
-pub fn builtJig(gpa: std.mem.Allocator) ![:0]u8 {
+pub fn builtJig(gpa: std.mem.Allocator, io: std.Io) ![:0]u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(
         io,
         test_options.jig_exe,
@@ -526,13 +527,14 @@ pub fn builtJig(gpa: std.mem.Allocator) ![:0]u8 {
 /// sockets inside it stay well below macOS's 104-byte `sun_path` limit
 /// regardless of checkout depth.
 pub const TempDir = struct {
+    io: std.Io,
     dir: std.Io.Dir,
     path_buf: [256]u8 = undefined,
     path_len: usize = 0,
 
     var next_seq: std.atomic.Value(u64) = .init(0);
 
-    pub fn init() !TempDir {
+    pub fn init(io: std.Io) !TempDir {
         var raw_buf: [64]u8 = undefined;
         const seq = next_seq.fetchAdd(1, .monotonic);
         const raw = std.mem.print(&raw_buf, "/tmp/j-{d}-{d}", .{ std.c.getpid(), seq }) catch unreachable;
@@ -542,7 +544,7 @@ pub const TempDir = struct {
         errdefer std.Io.Dir.cwd().deleteTree(io, raw) catch {};
         var dir = try std.Io.Dir.cwd().openDir(io, raw, .{ .iterate = true });
         errdefer dir.close(io);
-        var self: TempDir = .{ .dir = dir };
+        var self: TempDir = .{ .io = io, .dir = dir };
         self.path_len = try dir.realPath(io, &self.path_buf);
         return self;
     }
@@ -558,7 +560,7 @@ pub const TempDir = struct {
         const root = self.path();
         var environ: std.process.Environ.Map = .init(arena);
         for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME" }) |name| try environ.put(name, root);
-        try self.dir.createDirPath(io, "rt");
+        try self.dir.createDirPath(self.io, "rt");
         const rt = try std.Io.Dir.path.join(arena, &.{ root, "rt" });
         try environ.put("TMPDIR", rt);
         try environ.put("XDG_RUNTIME_DIR", rt);
@@ -568,6 +570,7 @@ pub const TempDir = struct {
     }
 
     pub fn cleanup(self: *TempDir) void {
+        const io = self.io;
         self.dir.close(io);
         // ziglint-ignore: Z026
         std.Io.Dir.cwd().deleteTree(io, self.path()) catch {};
@@ -580,14 +583,14 @@ test "TempDir creates a short canonical directory with isolated runtime env and 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try TempDir.init();
+    var tmp = try TempDir.init(std.testing.io);
     const root = try arena.dupe(u8, tmp.path());
     try std.testing.expect(root.len < 48);
     const environ = try tmp.env(arena);
     try std.testing.expectEqualStrings(root, environ.get("HOME").?);
     try std.testing.expectEqualStrings(environ.get("TMPDIR").?, environ.get("XDG_RUNTIME_DIR").?);
     tmp.cleanup();
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, root, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, root, .{}));
 }
 
 test "a fuzz test without --fuzz runs each corpus input and an empty input" {

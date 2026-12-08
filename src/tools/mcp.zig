@@ -3090,7 +3090,7 @@ test "MCP stdio server with inherited sandbox runs even when its executable is i
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const exe = try helpers.builtJig(arena);
+    const exe = try helpers.builtJig(arena, testing.io);
     const script =
         "while IFS= read -r line; do\n" ++
         "  case \"$line\" in\n" ++

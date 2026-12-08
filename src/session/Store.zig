@@ -299,7 +299,7 @@ const testing = std.testing;
 const TempDir = @import("../testing.zig").TempDir;
 
 test "Store enforces byte quota, sorts keys, and persists atomically across reload" {
-    var tmp: TempDir = try .init();
+    var tmp: TempDir = try .init(testing.io);
     defer tmp.cleanup();
 
     var store: Store = try .init(testing.allocator, testing.io, 128, tmp.dir, "sess-1");
