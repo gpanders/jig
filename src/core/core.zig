@@ -3646,7 +3646,6 @@ test "a UI receives a run's activity, and a UI that subscribes later receives it
         try harness.subscribeFrom(next.deliveries());
         try next.waitFor(.replay_end, 1);
         try expectActivity(&next, null);
-        // The response to a detach is the last message, so none arrives after the log is gone.
         try harness.sendFrom(next.deliveries(), .detach);
         try next.waitFor(.response, 3);
     }
@@ -4785,7 +4784,6 @@ test "a live UI receives a resync when a single oversized message overflows its 
         defer harness.deinit();
         defer gate.set(io);
 
-        // Pause the scripted reply until the live UI's outbox has drained prompt_start and parked.
         try harness.send(try harness.rootPrompt("go"));
         try harness.log.waitFor(.prompt_start, 1);
         try io.sleep(.fromMilliseconds(10), .awake);
@@ -5505,11 +5503,8 @@ test "Core wires luaRuntime end to end across store, models, time, and read-only
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .calls = &.{.{ .id = "c1", .name = "lua", .args_json = args1 }} },
-            // Reply consumed by jig.models.text inside script1.
             .{ .text = &.{"model-reply"} },
-            // Final assistant reply after c1 returns.
             .{ .text = &.{"done1"} },
-            // Turn 2 invokes lua in a fresh VM and loads persisted store helper.
             .{ .calls = &.{.{ .id = "c2", .name = "lua", .args_json = args2 }} },
             .{ .text = &.{"done2"} },
         }, options);
@@ -5518,7 +5513,6 @@ test "Core wires luaRuntime end to end across store, models, time, and read-only
         try harness.run("turn1");
         try harness.run("turn2");
 
-        // Verify tool_result of turn 1 and turn 2.
         var saw_saved = false;
         var saw_reloaded = false;
         for (0..harness.script.requests.items.len) |idx| {
@@ -5851,7 +5845,6 @@ test "clients that subscribe to different agents each get their own transcript" 
             else => {},
         };
 
-        // A UI that replays without a subscription gets no live messages.
         try harness.sendFrom(late.deliveries(), .{
             .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
         });
@@ -5940,12 +5933,9 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
         try sub.waitFor(.tool_result, 1);
         try sub.waitFor(.user_message, 2);
 
-        // Child agent's subscriber gets tool_start and tool_result sent while Loop holds its Session,
-        // plus the before_run_end continuation prompt ("again").
         try testing.expectEqual(1, sub.count(.tool_start));
         try testing.expectEqual(1, sub.count(.tool_result));
         try testing.expectEqual(2, sub.count(.user_message));
-        // Root's subscriber does not get the child agent's continuation prompt.
         try testing.expectEqual(0, harness.log.count(.user_message));
     }
 }
@@ -7186,7 +7176,6 @@ test "latched restart waits for all attached UIs to receive restarting before ex
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
         harness.script.release();
         try harness.log.waitFor(.restarting, 1);
-        // The second UI's valve is still closed, so exec must not run yet.
         try testing.expectError(
             error.Timeout,
             restart.called.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }),
@@ -7453,8 +7442,6 @@ test "idle restart runs hook with selection and reports failure" {
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        // The model that was selected last and the level that the user asked
-        // for, also when no prompt used them.
         _ = try harness.setModel("plain");
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
 
@@ -7463,10 +7450,8 @@ test "idle restart runs hook with selection and reports failure" {
             .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
         );
         try testing.expect(restart.asked);
-        // The full name, because the name alone can be in more than one provider.
         try testing.expectEqualStrings("fake/plain", restart.model.?);
         try testing.expectEqual(protocol.default_level, restart.level.?);
-        // After a restart result no UI is attached.
         try testing.expectEqual(.not_attached, try harness.roundTrip(.{ .restart = .{} }));
         try harness.attachAgain();
         try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
@@ -7499,7 +7484,6 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
         valve.open.set(io);
 
         try restart.called.waitTimeout(io, within);
-        // The restart failed, so the wake starts its run.
         try harness.script.waitForCount(1);
     }
 }
@@ -7878,7 +7862,6 @@ test "the first request holds the system prompt, the prompt and every tool" {
         try harness.run("ping");
 
         const request = harness.request(0);
-        // The base, then the guidelines of the tools of the request.
         try testing.expect(
             std.mem.startsWith(
                 u8,
@@ -8076,7 +8059,6 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
         var shown_jobs: usize = 0;
         var shown_events: usize = 0;
         for (harness.log.events.items) |message| {
-            // Tool results and event text are what the model reads, so they keep its name.
             if (message != .tool_result and message != .event) {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try wire.writeMessage(&out.writer, message);
@@ -8216,7 +8198,6 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
         try testing.expectEqualStrings("run in background", list[1].label);
         try testing.expectEqualStrings("interrupt", list[2].name);
 
-        // An action of a UI and a name the call lacks are no actions of the core.
         try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui.quit", "")));
         try testing.expect(!harness.core.trigger("", "waiter.fly"));
 
@@ -8345,7 +8326,6 @@ test "auto-compaction summarizes history above the token limit before the next r
             .{ .user = .{ .text = "second" } },
         }, harness.request(2).messages);
         try testing.expect(hasCompaction(&harness));
-        // The summary is no reply: its text never goes to clients.
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const shown = try harness.log.text(arena_state.allocator());
@@ -8423,7 +8403,6 @@ test "history entries keep journal record ids across compaction and resume" {
         const compacted_ids = try testing.allocator.dupe(u32, root.history.items(.id));
         defer testing.allocator.free(compacted_ids);
         try testing.expectEqual(4, compacted_ids.len);
-        // Kept assistant reply preserves its pre-compaction record id.
         try testing.expectEqual(first_assistant_id, compacted_ids[1]);
         try testing.expect(compacted_ids[0] > first_assistant_id);
         try testing.expect(compacted_ids[2] > compacted_ids[0]);
@@ -8456,7 +8435,6 @@ test "history entries keep journal record ids across compaction and resume" {
 
         harness.deinit();
 
-        // Reopen the session and verify the ids survive resume and pre-compaction history stays readable.
         const reopened = try testing.allocator.create(Journal);
         const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
         try testing.expectEqualSlices(u32, compacted_ids, loaded.history.items(.id));
@@ -8680,7 +8658,6 @@ test "a dialog reply reaches its handler once and closes the dialog in every UI"
         try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = id, .answer = pick(1) })));
         const submitted = try received.waitFor(1);
         try testing.expectEqualDeep(pick(1), submitted.answer);
-        // A reply closes the dialog in every UI.
         try harness.log.waitFor(.dialog_close, 1);
         try testing.expectEqual(id, lastDialogClose(&harness.log));
         try testing.expectEqual(
@@ -8896,7 +8873,6 @@ test "a root and its child agent read the place of the root's directory" {
         try testing.expectEqual(.ok, try harness.roundTrip(try changeDir(first_id, "../other")));
         try testing.expectEqual(1, places.built);
         try harness.run("in other");
-        // A reply that came before the root's next request would join it.
         try harness.script.waitForCount(4);
         harness.script.release();
         try harness.log.waitForRunEnds(3);
@@ -9430,7 +9406,6 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
         try testing.expectEqual(.ok, try harness.roundTrip(try changeDir("s", "../other")));
         try order.entered.wait(io);
         try harness.submit("go");
-        // Interrupting while the prompt waits must not cut the change_directory hook.
         _ = try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "") });
         order.release.set(io);
         try harness.log.waitForRunEnds(1);
@@ -9611,7 +9586,6 @@ test "run_action invokes core and custom extension actions by name" {
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        // Custom action appears in available actions.
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var saw_custom = false;
@@ -9624,7 +9598,6 @@ test "run_action invokes core and custom extension actions by name" {
         }
         try testing.expect(saw_custom);
 
-        // run_action invokes it with args_json.
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
             .name = try testing.allocator.dupe(u8, "custom.greet"),
@@ -9632,13 +9605,11 @@ test "run_action invokes core and custom extension actions by name" {
         } }));
         try testing.expectEqualStrings("42:{\"who\":\"world\"};", custom.called.items);
 
-        // Unknown action fails with unknown_action.
         try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .run_action = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
             .name = try testing.allocator.dupe(u8, "nope"),
         } }));
 
-        // A custom action appears in actionList (jig.actions) and not in statusActions (editor hints).
         const all_hints = try harness.core.actionList(arena_state.allocator(), "");
         const status_hints = try harness.core.statusActions(arena_state.allocator(), "");
         try testing.expect(hasAction(all_hints, "custom.greet"));
@@ -9741,19 +9712,16 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        // First client is attached as "tui".
         try harness.sendFrom(tui_log.deliveries(), .{ .attach = .{ .name = try testing.allocator.dupe(u8, "tui") } });
         try tui_log.waitFor(.response, 1);
         try harness.subscribeFrom(tui_log.deliveries());
         try tui_log.waitFor(.replay_end, 1);
 
-        // Second client is attached as "web".
         try harness.sendFrom(web_log.deliveries(), .{ .attach = .{ .name = try testing.allocator.dupe(u8, "web") } });
         try web_log.waitFor(.response, 1);
         try harness.subscribeFrom(web_log.deliveries());
         try web_log.waitFor(.replay_end, 1);
 
-        // Third client subscribes without attaching.
         try harness.subscribeFrom(raw_log.deliveries());
         try raw_log.waitFor(.replay_end, 1);
 
@@ -9792,7 +9760,6 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
             }
         }.get;
 
-        // TUI can run tui.only; web gets unknown_action.
         const tui_resp_before = tui_log.count(.response);
         try harness.sendFrom(tui_log.deliveries(), .{ .run_action = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
@@ -9810,8 +9777,6 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
         try web_log.waitFor(.response, web_resp_before + 1);
         try testing.expectEqual(.unknown_action, lastResponse(&web_log).err.code);
 
-        // Changing only the ui scope re-publishes filtered actions to all subscribers.
-        // Wait for the earlier run_action's start/finish action updates to settle first.
         var tui_wait = tui_log.count(.actions);
         while (!hasAvailable(lastActions(&tui_log), "compact")) {
             tui_wait += 1;
@@ -9849,7 +9814,6 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
         try harness.init(io, &.{});
         defer harness.deinit();
 
-        // Attach two TUIs declaring `open_editor` and one web UI without it.
         try harness.sendFrom(tui1.deliveries(), .{ .attach = .{
             .name = try testing.allocator.dupe(u8, "tui"),
             .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "open_editor" }}),
@@ -9867,17 +9831,14 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
         } });
         try web.waitFor(.response, 1);
 
-        // Undeclared action or mismatched UI returns false.
         try testing.expect(!harness.core.runUiAction(null, "tui", "missing", ""));
         try testing.expect(!harness.core.runUiAction(null, "web", "open_editor", ""));
 
-        // Unscoped target broadcasts to both matching TUIs.
         try testing.expect(harness.core.runUiAction(null, "tui", "open_editor", "{\"path\":\"a.lua\"}"));
         try tui1.waitFor(.run_action, 1);
         try tui2.waitFor(.run_action, 1);
         try testing.expectEqual(@as(usize, 0), web.count(.run_action));
 
-        // Peer-targeted call routes only to the first TUI.
         const first_serial = blk: {
             harness.core.status_lock.lockUncancelable(io);
             defer harness.core.status_lock.unlock(io);
@@ -9888,7 +9849,6 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
         };
         try testing.expect(harness.core.runUiAction(first_serial, "tui", "open_editor", "{\"path\":\"b.lua\"}"));
         try tui1.waitFor(.run_action, 2);
-        // Round-trip a status request on tui2 to confirm no second run_action was queued for it.
         try harness.sendFrom(tui2.deliveries(), .status);
         try tui2.waitFor(.response, 2);
         try testing.expectEqual(@as(usize, 1), tui2.count(.run_action));
@@ -9925,8 +9885,6 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
             else => {},
         } else return error.TestUnexpectedResult;
         try testing.expectEqual(open, attached.dialogs[0].id);
-        // The core can take the request before it opens the second dialog;
-        // `attachAgain` replays `open` as the second `.dialog_open`, so `alone` is the third.
         if (attached.dialogs.len == 1) {
             try harness.log.waitFor(.dialog_open, 3);
             try testing.expectEqual(alone, lastDialog(&harness.log));
@@ -10050,7 +10008,6 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
         answer = null;
         var waiting = try io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
         try harness.attachAgain();
-        // A dialog that opens before the attach comes only in its snapshot.
         const snapshot = lastAttach(&harness.log).dialogs;
         try testing.expect(snapshot.len <= 1);
         if (snapshot.len == 0) try harness.log.waitFor(.dialog_open, 3);
@@ -10223,7 +10180,6 @@ test "run hooks mutate requests without changing session prompt, block calls and
         try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[8].notice.text);
         try testing.expectEqual(1, state.ended);
 
-        // The run after a hook failed is a run like any other.
         harness.script.steps = &.{
             .{ .calls = &.{call}, .finish = .tool_calls },
             .{ .text = &.{"done"} },
@@ -10514,7 +10470,6 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
             trace_state.events.items,
         );
 
-        // An interrupted turn still fires turn_end before run_end.
         trace_state.events.clearRetainingCapacity();
         trace_state.fail_turn_end = true;
         harness.script.steps = &.{
@@ -10582,7 +10537,6 @@ test "compaction does not run turn_start or turn_end hooks" {
         try testing.expectEqual(1, counter.starts.load(.seq_cst));
         try testing.expectEqual(1, counter.ends.load(.seq_cst));
 
-        // Auto-compaction runs before turn 2 without firing turn_start or turn_end or appending hook events.
         try harness.run("two");
         try testing.expect(hasCompaction(&harness));
         try testing.expectEqual(3, harness.script.requests.items.len);
@@ -11756,7 +11710,6 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
         kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
-        // A reply that came before the outer agent's next request would join it.
         try harness.script.waitForCount(5);
         harness.script.release();
         try harness.log.waitForRunEnds(2);
@@ -11839,7 +11792,6 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
         var kinds: tools.agent.Agents = .{};
         const registry = try agentRegistry(arena, &kinds);
 
-        // 1) agents = 1 allows one child and refuses the second.
         {
             var options = testOptions(&.{});
             options.registry = &registry;
@@ -11860,7 +11812,6 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
             const second = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
             try testing.expectEqualStrings("not run: maximum agent count reached", second.err);
 
-            // Core.sendFrom also enforces the 64-recipient cap.
             var many: [tools.agent.max_recipients + 1]u32 = undefined;
             @memset(&many, 1);
             const sent = harness.core.sendFrom(arena, null, &many, "ping", false);
@@ -11868,7 +11819,6 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
             try testing.expectEqualStrings("not sent: at most 64 recipients per message", sent.text);
         }
 
-        // 2) jobs = 1 refuses a second concurrent child spawn while the first job is running.
         {
             var gate: std.Io.Event = .unset;
             defer gate.set(io);
@@ -12271,18 +12221,15 @@ test "a root replay during background lua shows the nested agent call and not th
         kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
-        // Wait until the root turn finishes (endRun ran!) AND the child agent has started (held before emitting r1).
         try harness.log.waitForRunEnds(1);
         try harness.log.waitFor(.agent_start, 1);
 
-        // A fresh UI attaches and replays root while background lua + child agent are in flight.
         try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id) });
         try harness.sendFrom(late.deliveries(), .{
             .replay = .{ .agent = try testing.allocator.dupe(u8, session_id) },
         });
         try late.waitFor(.replay_end, 1);
 
-        // Release the held child agent so it emits `read` and finishes.
         harness.script.release();
         try harness.log.waitForRunEnds(2);
         try late.waitForRunEnds(1);
@@ -12378,7 +12325,6 @@ test "a root replay while a detached agent from lua runs shows its nested call a
 
         try harness.submit("go");
         try harness.log.waitFor(.agent_start, 1);
-        // Wait until background lua (and its detached nested agent call l1/1) has finished while child agent 1 is held.
         try harness.log.waitForRunEnds(2);
 
         try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id) });
@@ -12420,7 +12366,6 @@ test "agent prompt includes lua guidance only when lua is enabled" {
         var kinds: tools.agent.Agents = .{};
         const registry = try agentRegistry(arena, &kinds);
 
-        // With lua enabled: agent prompt mentions lua, lua's own prompt does not mention agent.
         {
             var options = testOptions(&.{});
             options.registry = &registry;
@@ -12436,7 +12381,6 @@ test "agent prompt includes lua guidance only when lua is enabled" {
             }
         }
 
-        // Without lua enabled: agent prompt omits the lua guideline.
         {
             var no_lua_kinds: tools.agent.Agents = .{
                 .root_agent = .{ .name = "default", .description = "Default.", .without = &.{"lua"} },
@@ -12531,7 +12475,6 @@ test "parallel child agent calls run concurrently and each reply names its agent
         kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
-        // Both child agents asked before either one answered.
         try harness.script.waitForCount(4);
         try harness.log.waitForRunEnds(1);
         harness.script.release();
@@ -12547,7 +12490,6 @@ test "parallel child agent calls run concurrently and each reply names its agent
             found += 1;
         };
         if (std.mem.endsWith(u8, texts[0], "second")) std.mem.swap([]const u8, &texts[0], &texts[1]);
-        // The two calls start their agents in either order.
         const first_id = texts[0]["agent ".len..][0..1];
         try testing.expect(std.mem.eql(u8, first_id, "1") or std.mem.eql(u8, first_id, "2"));
         const second_id: []const u8 = if (first_id[0] == '1') "2" else "1";
@@ -13564,19 +13506,14 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
 
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
-            // 0
             .{
                 .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
-            // 1
             .{ .text = &.{"waiting"}, .prompt = "go" },
-            // 2: agent 1
             .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
-            // 3
             .{ .calls = &.{toolCall("i", "agent__interrupt", "{\"agent\":1}")}, .finish = .tool_calls, .prompt = "go" },
-            // 4, 5: the root, then woken by job 1 unless the job end joins step 4
             .{ .text = &.{"done"}, .prompt = "go" },
             .{ .text = &.{"noted"}, .prompt = "go" },
         }, options);
@@ -14023,7 +13960,6 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
         try harness.script.waitForStep(2);
         try harness.log.waitForState(UnloadDir.sid, .idle);
 
-        // Queue a prompt on child 1 before step 2 finishes; it must run step 3 without completing job 1 between runs.
         const follow: Request.Method = .{ .submit = .{
             .agent = try testing.allocator.dupe(u8, UnloadDir.sid ++ "/1"),
             .text = try testing.allocator.dupe(u8, "follow up"),
@@ -14146,7 +14082,6 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
         try testing.expectEqualStrings("child reply", entries[1].body.assistant.text);
 
         try harness.core.setTitle(child_id, "renamed while unloaded");
-        // Reload child via a follow-up message and verify the deferred title flushes without marking unrecorded.
         const sent = harness.core.sendFrom(arena, UnloadDir.sid, &.{1}, "again", false);
         try testing.expect(!sent.is_error);
         try harness.script.waitForCount(6);
@@ -14198,7 +14133,6 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
         const first_wait = harness.core.waitFrom(arena, null, 1, &abort);
         try testing.expect(first_wait.is_error);
 
-        // Send a second prompt that succeeds; Session.problem must clear so waitFrom succeeds.
         const sent = harness.core.sendFrom(arena, harness.core.id, &.{1}, "retry", false);
         try testing.expect(!sent.is_error);
         try testing.expectEqualStrings(
@@ -14212,7 +14146,6 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
         try testing.expect(!second_wait.is_error);
         try testing.expect(std.mem.find(u8, second_wait.text, "recovered") != null);
 
-        // Stopping an already-quiescent child must not overwrite its outcome with "stopped".
         const stop_res = harness.core.stopFrom(arena, null, 1);
         try testing.expect(!stop_res.is_error);
         const after_stop = harness.core.waitFrom(arena, null, 1, &abort);
@@ -14274,11 +14207,8 @@ test "an interrupted agent becomes quiescent after its remaining background job 
         _ = harness.core.interruptFrom(arena, null, 0, null);
         turn_gate.set(io);
         try harness.waitIdle(harness.core.id);
-        // Background job is still running, so agent is idle (not quiescent).
         try testing.expect(!harness.inspect(harness.core.id).quiescent);
 
-        // Finish the background job: agent is waiting_for_user so event stays buffered,
-        // and agent must become quiescent instead of staying non-quiescent forever.
         job_gate.set(io);
         try harness.waitQuiescent(harness.core.id);
         try testing.expect(harness.inspect(harness.core.id).quiescent);
@@ -14308,15 +14238,12 @@ test "a message reaches a running child agent, a message to an unknown number fa
         var allow_step2: std.Io.Event = .unset;
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
-            // 0: root starts child agent 1
             .{
                 .calls = &.{toolCall("a1", "agent__spawn", "{\"title\":\"hold\",\"prompt\":\"hold on\"}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
-            // 1: child agent 1 holds while running
             .{ .text = &.{"holding"}, .hold = true, .prompt = "hold on" },
-            // 2: root messages running agent 1 and unknown agent 99
             .{
                 .calls = &.{
                     toolCall("m_run", "agent__message", "{\"to\":1,\"text\":\"still there?\"}"),
@@ -14326,15 +14253,12 @@ test "a message reaches a running child agent, a message to an unknown number fa
                 .gate = &allow_step2,
                 .prompt = "go",
             },
-            // 3: root stops job 1
             .{
                 .calls = &.{toolCall("s1", "job__stop", "{\"id\":1}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
-            // 4: root finishes run 1
             .{ .text = &.{"stopped"}, .prompt = "go" },
-            // 5: root woken when stopped child agent 1 ends
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
@@ -14381,26 +14305,20 @@ test "a message to a running child agent reaches it at its next turn boundary an
         var child_asked: std.Io.Event = .unset;
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
-            // 0
             .{
                 .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
-            // 1: the child's first turn
             .{ .calls = &.{toolCall("e", "echo", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "work" },
-            // 2: the root sends while the child runs
             .{
                 .calls = &.{toolCall("m", "agent__message", "{\"to\":1,\"text\":\"also check b\"}")},
                 .finish = .tool_calls,
                 .gate = &child_asked,
                 .prompt = "go",
             },
-            // 3
             .{ .text = &.{"sent"}, .prompt = "go" },
-            // 4: the child's second turn
             .{ .text = &.{"done"}, .prompt = "work" },
-            // 5: the root, woken by the child's end
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
@@ -14454,24 +14372,19 @@ test "a child agent's message to its parent runs the parent with the prompt and 
         var root_prompted: std.Io.Event = .unset;
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
-            // 0
             .{
                 .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"ask\"}")},
                 .finish = .tool_calls,
                 .prompt = "go",
             },
-            // 1
             .{ .text = &.{"waiting"}, .prompt = "go" },
-            // 2: agent 1 asks the root
             .{
                 .calls = &.{toolCall("m", "agent__message", "{\"to\":0,\"text\":\"which file?\"}")},
                 .finish = .tool_calls,
                 .gate = &root_waits,
                 .prompt = "ask",
             },
-            // 3: after the root's request, so that the end of job 1 wakes the root again
             .{ .text = &.{"asked"}, .gate = &root_prompted, .prompt = "ask" },
-            // 4, 5: the root, run by the prompt and woken by job 1
             .{ .text = &.{"use a.zig"}, .prompt = "go" },
             .{ .text = &.{"noted"}, .prompt = "go" },
         }, options);
@@ -15790,7 +15703,6 @@ test "set_title updates an agent's title for every UI, updates status, persists 
             defer harness.deinit();
             harness.log.skip = helpers.isActionState;
 
-            // Attach a second UI and check that the root agent appears in Attached.agents.
             try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
             try second.waitFor(.response, 1);
             try harness.subscribeFrom(second.deliveries());
@@ -15800,7 +15712,6 @@ test "set_title updates an agent's title for every UI, updates status, persists 
             try testing.expectEqualStrings("", attached.agents[0].parent);
             try testing.expectEqualStrings("", attached.agents[0].title);
 
-            // Unknown agent id fails with .unknown_agent.
             try testing.expectEqual(
                 .unknown_agent,
                 try harness.roundTrip(.{ .set_title = .{
@@ -15809,7 +15720,6 @@ test "set_title updates an agent's title for every UI, updates status, persists 
                 } }),
             );
 
-            // Valid set_title updates every attached UI via agent_update.
             try testing.expectEqual(
                 .ok,
                 try harness.roundTrip(.{ .set_title = .{
@@ -15829,14 +15739,12 @@ test "set_title updates an agent's title for every UI, updates status, persists 
                 try testing.expectEqualStrings("Ship titles", updated.title);
             }
 
-            // Status probe reflects the updated title.
             var probe: EventLog = .{ .io = io };
             defer probe.deinit();
             try harness.sendFrom(probe.deliveries(), .status);
             try probe.waitFor(.response, 1);
             try testing.expectEqualStrings("Ship titles", probe.events.items[0].response.outcome.result.status.title);
 
-            // Clearing title with "" persists and broadcasts empty title.
             try testing.expectEqual(
                 .ok,
                 try harness.roundTrip(.{ .set_title = .{
@@ -15846,7 +15754,6 @@ test "set_title updates an agent's title for every UI, updates status, persists 
             );
             try harness.log.waitFor(.agent_update, 2);
 
-            // Re-set a title, stop core, and reopen journal to verify persistence across resume.
             try testing.expectEqual(
                 .ok,
                 try harness.roundTrip(.{ .set_title = .{
@@ -15905,30 +15812,24 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
         try testing.expectEqual(@as(u64, 15), reply.usage.input);
         try testing.expectEqual(@as(u64, 7), reply.usage.output);
 
-        // Request reached provider with max_output override, system prompt, and no tools.
         try testing.expectEqualStrings("Write a title.", harness.request(0).system);
         try testing.expectEqual(@as(?u32, 32), harness.request(0).max_output);
         try testing.expectEqual(@as(usize, 0), harness.request(0).tools.len);
 
-        // Usage was added to session totals and broadcast to the UI.
         try harness.log.waitFor(.usage, 1);
 
-        // Unknown model returns an error message without calling the provider.
         const unknown = harness.core.chat(arena, .{
             .model = "nope/model",
             .messages = &messages,
         });
         try testing.expectEqualStrings("unknown model nope/model", unknown.err);
 
-        // Without an agent, the request must name a model.
         const agentless = harness.core.chat(arena, .{ .messages = &messages });
         try testing.expectEqualStrings("name a model when no agent asks", agentless.err);
 
-        // Provider error surfaces its diagnostic message.
         const failed = harness.core.chat(arena, .{ .agent = root, .messages = &messages });
         try testing.expectEqualStrings("upstream overloaded", failed.err);
 
-        // Pre-set abort latch aborts immediately.
         var aborted: Latch = .{};
         aborted.set(io);
         const canceled = harness.core.chat(arena, .{
@@ -16122,7 +16023,6 @@ test "allocation failure during a run leaks nothing" {
             defer core.deinit();
 
             const prompt = gpa.dupe(u8, "go") catch continue;
-            // The loop never starts, so the root session stays with the core.
             const root = &core.root;
             root.out = log.sink();
             root.addPrompt(.{ .text = prompt }, 0) catch continue;
@@ -16724,7 +16624,6 @@ test "prompt waits for a pending model and runs once it arrives" {
         defer harness.deinit();
 
         try harness.submit("go");
-        // Another catalog came first.
         const other = [_]models.Entry{ catalog_models[0], catalog_models[1], late_pending };
         try replaceWith(arena, harness.core, &other, "fake/a");
         _ = try lastModels(&harness, arena);
@@ -17071,7 +16970,6 @@ test "notices that come while no client subscribes reach the next client that su
         const notify = harness.core.notifier();
         notify.send(notify.ctx, .err, "the catalog could not be fetched");
         try replaceWith(arena, harness.core, catalog_models[0..1], "fake/a");
-        // The notices are on their way before the next UI asks.
         const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
         while (!std.mem.eql(u8, harness.core.current("").model, "fake/a")) {
             if (!std.Io.Clock.awake.now(io).compare(.lt, deadline)) return error.Timeout;
@@ -17135,13 +17033,11 @@ test "attach reports model catalog and reasoning level, and selection validates 
         try testing.expectEqual(@as(usize, 3), session.models.len);
         try testing.expectEqualStrings("fake/wide", session.models[0].name);
         try testing.expectEqualSlices(protocol.Level, &.{ .off, .low, .high }, session.models[0].levels);
-        // The model without a provider is not there.
         try testing.expectEqualStrings("fake/plain", session.models[1].name);
         try testing.expectEqual(@as(usize, 0), session.models[1].levels.len);
         try testing.expectEqualStrings("fake/narrow", session.models[2].name);
         try testing.expectEqualSlices(protocol.Level, &.{ .low, .medium }, session.models[2].levels);
 
-        // Reattach harness log to exercise agent id validation and root /0 alias.
         try harness.sendFrom(log.deliveries(), .detach);
         try log.waitFor(.response, 2);
         try harness.attachAgain();
@@ -17192,13 +17088,11 @@ test "model and thinking selection clamp levels, preserve requested level, and r
         try expectSelection(&harness, "fake/wide", .off);
         _ = try harness.setThinking(.low);
         try expectSelection(&harness, "fake/wide", .low);
-        // Non-reasoning model stays off while preserving requested level (.low) for later models.
         try testing.expectEqual(.ok, try harness.setModel("fake/plain"));
         try expectSelection(&harness, "fake/plain", null);
         try testing.expectEqual(.ok, try harness.setModel("narrow"));
         try expectSelection(&harness, "fake/narrow", .low);
 
-        // Wide has no medium, so requesting medium selects high; narrow clamps high to medium.
         try testing.expectEqual(.ok, try harness.setModel("wide"));
         _ = try harness.setThinking(.medium);
         try expectSelection(&harness, "fake/wide", .high);
@@ -17224,7 +17118,6 @@ test "external model choice notifies UI and applies to next request" {
         defer harness.deinit();
 
         try harness.core.choose(harness.core.id, "narrow", null);
-        // Seen at once by the one that chose.
         try testing.expectEqualStrings("fake/narrow", harness.core.current("").model);
         try testing.expectEqual(protocol.Level.medium, harness.core.current("").level);
         try harness.log.waitFor(.selection, 1);
@@ -17242,7 +17135,6 @@ test "external model choice notifies UI and applies to next request" {
         try testing.expectEqualStrings("narrow", harness.request(0).model);
         try testing.expectEqual(protocol.Level.low, harness.request(0).level);
 
-        // The level that was chosen comes back with a model that has it.
         _ = try harness.setModel("wide");
         try expectSelection(&harness, "fake/wide", .low);
     }
@@ -17328,7 +17220,6 @@ test "each request reports its usage, what each model used in the session and it
             reports[2].session.map.get("fake/priced").?,
         );
         try testing.expectEqual(@as(u64, 1265), reports[2].context_tokens);
-        // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
         try testing.expectApproxEqAbs(@as(f64, 0.00622), reports[2].cost.usd, 1e-12);
         try testing.expectEqual(0, reports[2].cost.unpriced);
         try testing.expectApproxEqAbs(@as(f64, 0.00622), reports[2].costs.map.get("fake/priced").?, 1e-12);
@@ -17336,7 +17227,6 @@ test "each request reports its usage, what each model used in the session and it
         var status: ui_status.Status = .{ .model = "", .cwd = "" };
         try harness.core.fillUsage(arena, &status);
         try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, status.usage);
-        // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
         try testing.expectApproxEqAbs(@as(f64, 0.00622), status.cost.usd, 1e-12);
         try testing.expectEqual(0, status.cost.unpriced);
         try testing.expectEqualStrings("fake/priced", status.models[0].name);
@@ -17716,7 +17606,6 @@ test "a child agent interrupted during its run_start hooks ends its run" {
 
         try harness.submit("go");
         gate.entered.waitUncancelable(io);
-        // A stop event that came before the root's next request would join it.
         try harness.script.waitForCount(2);
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s/1") }));
         gate.open.set(io);
@@ -17999,9 +17888,7 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         const done: Scripted.Step = .{ .text = &.{"done"}, .prompt = "go" };
         const Case = struct { agent: ?[]const u8, steps: []const Scripted.Step };
         const cases = [_]Case{
-            // A background job ending wakes the root.
             .{ .agent = null, .steps = &goes },
-            // Agent 2's reply wakes agent 1.
             .{ .agent = "s/1", .steps = &(tree ++ looks ++ .{done}) },
         };
         for (cases) |case| {
@@ -18602,7 +18489,6 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        // 1) Stop with custom reason emits that warning notice and records it in history.
         {
             var harness: Harness = undefined;
             try harness.init(io, &.{
@@ -18633,7 +18519,6 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
             }, harness.request(1).messages);
         }
 
-        // 2) Urgent event steers mid-stream without an interrupted notice in the same run.
         {
             var harness: Harness = undefined;
             try harness.init(io, &.{
@@ -18660,7 +18545,6 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
             }, harness.request(1).messages);
         }
 
-        // 3) Urgent event on an idle agent starts a run without immediately steering its own turn.
         {
             var harness: Harness = undefined;
             try harness.init(io, &.{
@@ -18897,8 +18781,6 @@ test "an event during a run reaches the model in the same run, after the result 
         var options = testOptions(&.{});
         options.registry = &registry;
         var harness: Harness = undefined;
-        // The event reaches the loop while the call runs, so it joins the
-        // next request, or, when it comes after that, one more.
         try harness.initOptions(io, &.{
             .{ .calls = &.{toolCall("call-1", "raise", "{}")}, .finish = .tool_calls },
             .{ .text = &.{"done"} },
@@ -18912,7 +18794,6 @@ test "an event during a run reaches the model in the same run, after the result 
         try testing.expect(requests == 2 or requests == 3);
         const sent = harness.request(requests - 1).messages;
         try testing.expectEqualStrings("raised", sent[2].tool_result.text);
-        // The last message is the event: it came after the result, and the model answers it.
         try testing.expectEqualStrings("it happened", eventTag(sent[sent.len - 1]).?);
         try testing.expectEqual(1, harness.log.runEnds());
     }
@@ -19280,7 +19161,6 @@ test "after an interrupt, an event waits for the next prompt and comes before it
         try harness.log.waitForRunEnds(1);
         harness.core.raise("", "bash", "job 1 ended");
         try harness.log.waitFor(.event, 1);
-        // No run starts for it.
         // ziglint-ignore: Z026
         _ = try harness.roundTrip(.status);
         harness.log.collect();
@@ -19421,7 +19301,6 @@ test "attach accept lists filter tool bodies per connection on live messages and
         defer core.deinit();
         try core.start();
 
-        // UI A accepts code and images; UI B accepts nothing; Client C subscribes without attaching.
         var log_a: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log_a.deinit();
         var log_b: EventLog = .{ .io = io, .skip = helpers.isState };
@@ -19495,7 +19374,6 @@ test "attach accept lists filter tool bodies per connection on live messages and
             }
         }.find;
 
-        // Live UI A: gets code for text read, the image alone for shot, image + caption for png read.
         const a_txt = checkEvents(log_a.events.items, "c-txt").?;
         try testing.expect(a_txt.body[0].bundle.code() != null);
         try testing.expectStringStartsWith(a_txt.body[0].bundle.code().?.text, "hello\n");
@@ -19507,7 +19385,6 @@ test "attach accept lists filter tool bodies per connection on live messages and
         try testing.expect(a_png.body[0].bundle.plain() != null);
         try testing.expect(a_png.body[0].bundle.get("image/png") != null);
 
-        // Live UI B (empty accept) and unattached Client C: get text/plain only, including image placeholder.
         for ([_][]const protocol.Message{ log_b.events.items, log_c.events.items }) |events| {
             const txt = checkEvents(events, "c-txt").?;
             try testing.expectEqual(null, txt.body[0].bundle.code());
@@ -19521,7 +19398,6 @@ test "attach accept lists filter tool bodies per connection on live messages and
             try testing.expect(png.body[0].bundle.plain() != null);
         }
 
-        // Replay to a new UI accepting code + image/* preserves code bundles and image bytes from the journal.
         var replay_a: EventLog = .{ .io = io, .skip = helpers.isState };
         defer replay_a.deinit();
         const link_ra = try core.connect(replay_a.deliveries(), null);
@@ -19546,7 +19422,6 @@ test "attach accept lists filter tool bodies per connection on live messages and
         );
         try testing.expect(checkEvents(replay_a.events.items, "c-png").?.body[0].bundle.get("image/png") != null);
 
-        // Replay to an unattached subscriber delivers text/plain only.
         var replay_c: EventLog = .{ .io = io, .skip = helpers.isState };
         defer replay_c.deinit();
         const link_rc = try core.connect(replay_c.deliveries(), null);
@@ -19894,7 +19769,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        // Session.create must destroy *Session on failure.
         {
             defer Session.create_tw.reset();
             Session.create_tw.errorAlways(.append_session, error.OutOfMemory);
@@ -19911,7 +19785,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
             try Session.create_tw.end(.reset);
         }
 
-        // Session.sendStart must free offered slice safely at done == 0, 0 < done < len, and done == len.
         {
             var stream: Session.Stream = .{
                 .session = &harness.core.root,
@@ -19931,7 +19804,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
             try Session.send_start_tw.end(.reset);
         }
 
-        // Core.jobOutput and Core.jobFinished must free partial allocations on OOM.
         {
             defer Core.job_output_tw.reset();
             for (std.meta.tags(Core.job_output_tw.FailPoint)) |point| {
@@ -20018,11 +19890,9 @@ test "core emits tool_progress for foreground, background, and custom render_pro
 
         try harness.submit("go");
 
-        // Foreground call emits tool_progress with custom display while blocked on gate.
         try harness.log.waitFor(.tool_progress, 1);
         prog_tool.gate.set(io);
 
-        // Background call emits the second tool_progress with custom display.
         try harness.log.waitFor(.tool_progress, 2);
         var saw_fg = false;
         var saw_bg = false;
@@ -20103,12 +19973,10 @@ test "unseen child notices stay out of root peers and flush to a late child subs
         harness.core.postNotice("s/1", .warning, "child heads-up");
         _ = try harness.roundTrip(try runAction("none", ""));
 
-        // A new root-only subscriber must not receive s/1's unseen notice.
         try harness.subscribeFrom(root_peer.deliveries());
         try root_peer.waitFor(.status, 1);
         try testing.expectEqual(0, root_peer.count(.notice));
 
-        // Subscribing to s/1 flushes s/1's unseen notice.
         try harness.sendFrom(child_peer.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, "s/1") });
         try child_peer.waitFor(.notice, 1);
         try testing.expectEqualStrings("child heads-up", firstNotice(&child_peer).?);
@@ -20240,7 +20108,6 @@ test "run_end reports interrupted, failed, and paused reasons" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = sim.io(0);
-        // 1. Interrupted
         {
             var harness: Harness = undefined;
             try harness.init(io, &.{.{ .text = &.{"working"}, .wait_for_abort = true }});
@@ -20259,7 +20126,6 @@ test "run_end reports interrupted, failed, and paused reasons" {
             try testing.expectEqual(protocol.RunEnd.Reason.interrupted, reason.?);
         }
 
-        // 2. Failed (provider error)
         {
             var harness: Harness = undefined;
             try harness.init(io, &.{.{ .fail = error.Provider }});
@@ -20276,7 +20142,6 @@ test "run_end reports interrupted, failed, and paused reasons" {
             try testing.expectEqual(protocol.RunEnd.Reason.failed, reason.?);
         }
 
-        // 3. Paused (latched restart)
         {
             var restart: FailingRestart = .{ .io = io };
             var options = testOptions(&.{});
