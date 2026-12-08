@@ -1060,7 +1060,7 @@ const Item = struct {
                     else
                         try view_text.layoutStyled(arena, event.expanded, event.tokens, self.theme);
                     const content_widget = if (body_widget) |body|
-                        try view_tool.framed(arena, self.theme, header, body)
+                        try view_tool.framed(arena, self.theme, header, &.{body})
                     else
                         header;
                     return try nest(
@@ -1098,11 +1098,21 @@ const Item = struct {
                 if (!disp.open or !expandable) {
                     return try gutters.gutter(arena, null, header);
                 }
-                var children: std.ArrayList(vxfw.Widget) = .empty;
-                for (disp.pictures) |pic| {
-                    const shown = try arena.create(view_picture.Picture);
-                    shown.* = .{ .picture = pic };
-                    try children.append(arena, shown.widget());
+                var sections: [2]vxfw.Widget = undefined;
+                var section_count: usize = 0;
+                if (disp.pictures.len > 0) {
+                    var pic_widgets: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, disp.pictures.len);
+                    for (disp.pictures) |pic| {
+                        const shown = try arena.create(view_picture.Picture);
+                        shown.* = .{ .picture = pic };
+                        pic_widgets.appendAssumeCapacity(shown.widget());
+                    }
+                    sections[section_count] = if (pic_widgets.items.len == 1) pic_widgets.items[0] else blk: {
+                        const col = try arena.create(view_text.Column);
+                        col.* = .{ .children = pic_widgets.items };
+                        break :blk col.widget();
+                    };
+                    section_count += 1;
                 }
                 if (disp.expanded.text.len > 0) {
                     const body_widget: ?vxfw.Widget = if (disp.markdown)
@@ -1117,20 +1127,18 @@ const Item = struct {
                         )
                     else
                         try view_text.layoutStyled(arena, disp.expanded, disp.tokens, self.theme);
-                    if (body_widget) |bw| try children.append(arena, bw);
+                    if (body_widget) |bw| {
+                        sections[section_count] = bw;
+                        section_count += 1;
+                    }
                 }
-                if (children.items.len == 0) {
+                if (section_count == 0) {
                     return try gutters.gutter(arena, null, header);
                 }
-                const body_widget = if (children.items.len == 1) children.items[0] else blk: {
-                    const col = try arena.create(view_text.Column);
-                    col.* = .{ .children = children.items };
-                    break :blk col.widget();
-                };
                 return try gutters.gutter(
                     arena,
                     null,
-                    try view_tool.framed(arena, self.theme, header, body_widget),
+                    try view_tool.framed(arena, self.theme, header, sections[0..section_count]),
                 );
             },
         }
@@ -2673,6 +2681,20 @@ test "display items draw open with pictures and collapse to one header row" {
     try testing.expectEqual(@as(?bool, true), openState(&owned.items.items[0]));
     const open_row0 = try rowOf(arena, open_surface, 0);
     try testing.expect(std.mem.find(u8, open_row0, "Chart \u{25be}") != null);
+    var saw_divider = false;
+    var saw_caption = false;
+    for (0..open_surface.size.height) |row| {
+        const text = try rowOf(arena, open_surface, @intCast(row));
+        if (std.mem.find(u8, text, "\u{251c}\u{2500}") != null and std.mem.find(u8, text, "\u{2500}\u{2524}") != null) {
+            saw_divider = true;
+        }
+        if (std.mem.find(u8, text, "Chart caption") != null) {
+            try testing.expect(saw_divider);
+            saw_caption = true;
+        }
+    }
+    try testing.expect(saw_divider);
+    try testing.expect(saw_caption);
 
     owned.toggleItem(0);
     const closed_surface = try item.widget().draw(context(arena, 40));

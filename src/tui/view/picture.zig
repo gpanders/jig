@@ -14,12 +14,14 @@ pub const max_rows = 36;
 const default_cell: vxfw.Size = .{ .width = 10, .height = 20 };
 
 /// The cells that `picture` covers, for cells of `cell` pixels. A picture
-/// shrinks to `columns` and `max_rows` and keeps its shape. It never grows.
+/// fits within `columns` and `max_rows` while keeping its aspect ratio, and
+/// scales up to the cell pixel density on HiDPI terminals.
 pub fn fit(picture: images.Picture, cell_in: vxfw.Size, columns: u16) vxfw.Size {
     const cell = if (cell_in.width == 0 or cell_in.height == 0) default_cell else cell_in;
     const natural_cols = @as(f64, @floatFromInt(picture.width)) / @as(f64, @floatFromInt(cell.width));
     const natural_rows = @as(f64, @floatFromInt(picture.height)) / @as(f64, @floatFromInt(cell.height));
-    const scale = @min(1.0, @as(f64, @floatFromInt(columns)) / natural_cols, max_rows / natural_rows);
+    const dpi_scale = @max(1.0, @as(f64, @floatFromInt(cell.height)) / @as(f64, @floatFromInt(default_cell.height)));
+    const scale = @min(dpi_scale, @as(f64, @floatFromInt(columns)) / natural_cols, max_rows / natural_rows);
     const cols: u16 = @intFromFloat(@max(1.0, @ceil(natural_cols * scale)));
     const rows: u16 = @intFromFloat(@max(1.0, @ceil(natural_rows * scale)));
     return .{ .width = @min(cols, @max(columns, 1)), .height = rows };
@@ -75,6 +77,12 @@ test "a picture keeps its size when it fits, and shrinks to the width or the row
         const picture: images.Picture = .{ .id = 1, .width = case[0], .height = case[1] };
         try testing.expectEqual(case[3], fit(picture, case[2], 40));
     }
+
+    const retina_cell: vxfw.Size = .{ .width = 18, .height = 40 };
+    const screenshot: images.Picture = .{ .id = 2, .width = 1080, .height = 600 };
+    try testing.expectEqual(vxfw.Size{ .width = 120, .height = 30 }, fit(screenshot, retina_cell, 120));
+    const tiny: images.Picture = .{ .id = 3, .width = 2, .height = 3 };
+    try testing.expectEqual(vxfw.Size{ .width = 1, .height = 1 }, fit(tiny, retina_cell, 120));
 }
 
 test "each row of a picture shows its own slice of the image" {
