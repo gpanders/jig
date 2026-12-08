@@ -23,7 +23,6 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [hooks/progress.lua](hooks/progress.lua) | Nudging an agent for a progress note using `ctx.history()` and `event.events`. |
 | [hooks/auto-title.lua](hooks/auto-title.lua) | Generating a session title from the first prompt using `ctx.history()`, `jig.models.text()`, and `ctx.set("title", ...)`. |
 | [hooks/idle-compact.lua](hooks/idle-compact.lua) | Compacting an idle agent when its context exceeds a threshold, using `ctx.usage()`, `ctx.after()`, and `ctx.compact()`. |
-| [hooks/render_display.lua](hooks/render_display.lua) | Converting HTML, SVG, and non-PNG images to PNG for terminal UIs in a `render_display` hook. |
 | [web/](web/README.md) | Documentation for the built-in browser UI (`jig web`) and [web/init.lua](web/init.lua), which registers a command-palette action (`web`) that launches `jig web --attach <session>`. |
 
 Lua code in `init.lua` runs with the user's privileges outside the sandbox. Delegate file and command work to built-in tools through `ctx.tools`, as `strict_bash.lua` does, so the sandbox still applies.

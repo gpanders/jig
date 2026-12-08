@@ -21,7 +21,6 @@ const compaction = @import("compaction.zig");
 const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const HookPrompt = @import("../tools/registry.zig").Prompt;
-const DisplayRender = @import("../tools/registry.zig").DisplayRender;
 const Block = protocol.Block;
 const Notice = protocol.Notice;
 
@@ -1398,16 +1397,21 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
         file: ?[]const u8 = null,
     };
     var rendered: ?RenderedArtifact = null;
-    if (core.registry.hasRenderDisplay() and needsDisplayRender(item.mime)) {
-        const accept = [_][]const u8{"image/png"};
-        var req: DisplayRender = .{
-            .mime = item.mime,
-            .path = disk_path,
-            .data = item.data,
-            .accept = &accept,
-        };
-        core.registry.renderDisplay(arena, self.metadata(), &req, &self.abort, self.notifier());
-        if (req.result) |res| {
+    const display_targets = [_][]const u8{ "image/png", tools.content.mime_markdown };
+    const native_display = std.mem.eql(u8, item.mime, "image/png") or
+        std.mem.eql(u8, item.mime, tools.content.mime_markdown) or
+        std.mem.eql(u8, item.mime, tools.content.mime_plain);
+    if (!native_display and core.registry.hasConverter(item.mime, &display_targets)) {
+        if (core.registry.convert(
+            arena,
+            self.metadata(),
+            item.mime,
+            disk_path,
+            item.data,
+            &display_targets,
+            &self.abort,
+            self.notifier(),
+        )) |res| {
             if (tools.display.isValidMime(res.mime)) {
                 const deriv_data: ?[]const u8 = if (res.path) |raw_path|
                     readRenderOutput(arena, core.io, self.place.cwd, raw_path)
@@ -1425,7 +1429,7 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
                                 if (Journal.writeArtifact(core.io, dir, core.id, deriv_name, bytes)) {
                                     deriv_file = deriv_name;
                                 } else |err| {
-                                    log.warn("cannot cache rendered display artifact {s}: {t}", .{ deriv_name, err });
+                                    log.warn("cannot cache converted display artifact {s}: {t}", .{ deriv_name, err });
                                 }
                             }
                         }
@@ -1518,11 +1522,6 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
 
     self.recordDisplay(&jparts, time);
     self.send(.{ .display = .{ .parts = owned_parts, .time = time } });
-}
-
-fn needsDisplayRender(mime: []const u8) bool {
-    if (std.mem.eql(u8, mime, tools.content.mime_html)) return true;
-    return std.mem.startsWith(u8, mime, "image/") and !std.mem.eql(u8, mime, "image/png");
 }
 
 fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {

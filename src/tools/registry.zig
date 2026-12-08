@@ -56,20 +56,48 @@ pub const Ui = struct {
     options_json: []const u8,
 };
 
-/// Request passed to `render_display` hooks to convert an artifact MIME type
-/// into one accepted by a UI (such as `text/html` or `image/svg+xml` to `image/png`).
-pub const DisplayRender = struct {
-    mime: []const u8,
-    path: ?[]const u8 = null,
-    data: []const u8,
-    accept: []const []const u8,
-    result: ?Result = null,
+/// Converts content from one MIME type into another.
+pub const Converter = struct {
+    name: []const u8,
+    ctx: ?*anyopaque = null,
+    from: []const []const u8,
+    to: []const u8,
+    execute: *const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        run: tools.Context.Metadata,
+        input: Input,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!?Output,
 
-    pub const Result = struct {
+    pub const Input = struct {
+        mime: []const u8,
+        path: ?[]const u8 = null,
+        data: []const u8,
+        to: []const u8,
+    };
+
+    pub const Output = struct {
         mime: []const u8,
         data: []const u8 = "",
         path: ?[]const u8 = null,
     };
+
+    /// Returns whether this converter accepts `source_mime` and produces a MIME
+    /// type accepted by `accept` (or any MIME type when `accept` is empty).
+    pub fn matches(self: *const Converter, source_mime: []const u8, accept: []const []const u8) bool {
+        if (std.mem.eql(u8, self.to, source_mime)) return false;
+        const from_ok = for (self.from) |pattern| {
+            if (tools.content.mimeMatches(pattern, source_mime)) break true;
+        } else false;
+        if (!from_ok) return false;
+        if (accept.len == 0) return true;
+        for (accept) |pattern| {
+            if (tools.content.mimeMatches(pattern, self.to)) return true;
+        }
+        return false;
+    }
 };
 
 /// Lifecycle hook with optional callbacks. Errors emit a notice using
@@ -147,15 +175,6 @@ pub const Hook = struct {
         ui: *Ui,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
-    /// Converts a display artifact into a MIME type accepted by a UI.
-    render_display: ?*const fn (
-        ctx: ?*anyopaque,
-        arena: Allocator,
-        run: tools.Context.Metadata,
-        request: *DisplayRender,
-        abort: ?*const Latch,
-        diagnostics: *Diagnostics,
-    ) anyerror!void = null,
 };
 
 /// Per-call error buffer populated by failing hooks for user notices.
@@ -178,6 +197,7 @@ pub const Diagnostics = struct {
 pub const Registry = struct {
     tools: Tools,
     hooks: []const Hook = &.{},
+    converters: []const Converter = &.{},
     /// Listed after `tools`. Static entries in `tools` take precedence on name collision.
     dynamic: ?Dynamic = null,
 
@@ -513,28 +533,41 @@ pub const Registry = struct {
         return self.has("run_end");
     }
 
-    pub fn hasRenderDisplay(self: *const Registry) bool {
-        return self.has("render_display");
+    pub fn hasConverter(self: *const Registry, source_mime: []const u8, accept: []const []const u8) bool {
+        for (self.converters) |*entry| {
+            if (entry.matches(source_mime, accept)) return true;
+        }
+        return false;
     }
 
-    /// Runs `render_display` hooks in order until one populates `request.result`.
-    pub fn renderDisplay(
+    /// Runs matching converters in registration order until one returns output.
+    pub fn convert(
         self: *const Registry,
         arena: Allocator,
         about: tools.Context.Metadata,
-        request: *DisplayRender,
+        source_mime: []const u8,
+        path: ?[]const u8,
+        data: []const u8,
+        accept: []const []const u8,
         abort: ?*const Latch,
         notify: ?tools.Notify,
-    ) void {
-        for (self.hooks) |hook| {
-            const callback = hook.render_display orelse continue;
+    ) ?Converter.Output {
+        for (self.converters) |*entry| {
+            if (!entry.matches(source_mime, accept)) continue;
             var diagnostics: Diagnostics = .{};
-            callback(hook.ctx, arena, about, request, abort, &diagnostics) catch |err| {
-                failed(notify, hook, "render_display", err, &diagnostics);
+            const input: Converter.Input = .{
+                .mime = source_mime,
+                .path = path,
+                .data = data,
+                .to = entry.to,
+            };
+            const output = entry.execute(entry.ctx, arena, about, input, abort, &diagnostics) catch |err| {
+                converterFailed(notify, entry.*, err, &diagnostics);
                 continue;
             };
-            if (request.result != null) return;
+            if (output) |res| return res;
         }
+        return null;
     }
 
     pub fn runEnd(
@@ -691,12 +724,32 @@ pub const Registry = struct {
         sink.send(sink.ctx, .err, writer.buffered());
     }
 
-    /// Collects tools and hooks (seeded with built-ins). Uses `arena` for
+    fn converterFailed(
+        notify: ?tools.Notify,
+        entry: Converter,
+        err: anyerror,
+        diagnostics: ?*const Diagnostics,
+    ) void {
+        const sink = notify orelse return;
+        var buffer: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        const detail = if (diagnostics) |d| d.message() else "";
+        // ziglint-ignore: Z026
+        writer.print(
+            "the converter {s} failed: {s}",
+            .{ entry.name, if (detail.len > 0) detail else @errorName(err) },
+            // ziglint-ignore: Z026
+        ) catch {};
+        sink.send(sink.ctx, .err, writer.buffered());
+    }
+
+    /// Collects tools, hooks, and converters (seeded with built-ins). Uses `arena` for
     /// storage; registered values must outlive the built `Registry`.
     pub const Builder = struct {
         arena: Allocator,
         tools: Tools = .empty,
         hooks: std.ArrayList(Hook) = .empty,
+        converters: std.ArrayList(Converter) = .empty,
 
         pub fn init(arena: Allocator) Allocator.Error!Builder {
             return .{ .arena = arena, .tools = (try builtin(arena)).tools };
@@ -716,9 +769,17 @@ pub const Registry = struct {
             try self.hooks.append(self.arena, added);
         }
 
+        pub fn converter(self: *Builder, added: Converter) Allocator.Error!void {
+            try self.converters.append(self.arena, added);
+        }
+
         /// Valid until the next registration.
         pub fn registry(self: *const Builder) Registry {
-            return .{ .tools = self.tools, .hooks = self.hooks.items };
+            return .{
+                .tools = self.tools,
+                .hooks = self.hooks.items,
+                .converters = self.converters.items,
+            };
         }
     };
 };

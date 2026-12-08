@@ -12,7 +12,7 @@ const Diagnostics = @import("../tools/registry.zig").Diagnostics;
 const HookCall = @import("../tools/registry.zig").Call;
 const Prompt = @import("../tools/registry.zig").Prompt;
 const Ui = @import("../tools/registry.zig").Ui;
-const DisplayRender = @import("../tools/registry.zig").DisplayRender;
+const Converter = @import("../tools/registry.zig").Converter;
 const system_prompt = @import("../prompt/prompt.zig");
 const Latch = @import("../base/Latch.zig");
 const Pending = @import("../base/pending.zig").Pending;
@@ -18271,22 +18271,23 @@ test "replay paginates with before and limit and sets prepend and cursor" {
     try testing.expect(saw_u1 and saw_u2);
 }
 
-test "display tool saves artifacts, runs render_display, negotiates per UI, and replays" {
+test "display tool saves artifacts, runs converters, negotiates per UI, and replays" {
     const Renderer = struct {
-        fn render(
+        fn convert(
             _: ?*anyopaque,
             arena: std.mem.Allocator,
             _: tools.Context.Metadata,
-            req: *DisplayRender,
+            input: Converter.Input,
             _: ?*const Latch,
             _: *Diagnostics,
-        ) anyerror!void {
-            if (std.mem.eql(u8, req.mime, tools.content.mime_html)) {
-                req.result = .{
-                    .mime = "image/png",
+        ) anyerror!?Converter.Output {
+            if (std.mem.eql(u8, input.mime, tools.content.mime_html)) {
+                return .{
+                    .mime = input.to,
                     .data = try arena.dupe(u8, "\x89PNG\r\n\x1a\nfake"),
                 };
             }
+            return null;
         }
     };
 
@@ -18298,7 +18299,12 @@ test "display tool saves artifacts, runs render_display, negotiates per UI, and 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
-    try builder.hook(.{ .name = "render", .render_display = Renderer.render });
+    try builder.converter(.{
+        .name = "html-to-png",
+        .from = &.{tools.content.mime_html},
+        .to = "image/png",
+        .execute = Renderer.convert,
+    });
     const reg = builder.registry();
 
     const call: ToolCall = .{

@@ -13,7 +13,8 @@
 | `run_end` | Read-only. |
 | `ui_attach` | Modifies the UI's options. |
 | `change_directory` | Read-only. Receives the old and new directories after an agent changes directory. |
-| `render_display` | Converts a `display` artifact into another MIME type (such as `image/png`) by setting `event.result`. The first hook that sets `event.result` wins. |
+
+Extensions register MIME-to-MIME converters during init with `jig.converter { from, to, execute }`. Matching converters run in registration order until one returns converted bytes or a file path.
 
 Run hooks fire for every agent's run, with `ctx` identifying the agent. `run_start` honors that agent's abort latch. `turn_end` and `run_end` ignore the latch and run within the 10 s hook budget. A run continued from a previous run skips `run_start`.
 

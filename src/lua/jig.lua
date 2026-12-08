@@ -206,17 +206,26 @@ function jig.tool(tool) end
 ---@field old string The directory it left, an absolute path.
 ---@field new string The directory it moved to, an absolute path.
 
----@class jig.event.RenderDisplayResult Converted representation returned by a `render_display` hook.
----@field mime string MIME type of the converted output (for example `"image/png"`).
+---@class jig.ConverterInput Input passed to a registered converter's `execute` callback.
+---@field mime string Source MIME type (for example `"text/html"` or `"image/svg+xml"`).
+---@field data string Raw source bytes.
+---@field path? string Path to the source artifact on disk, or `nil` in memory-only (`--no-session`) sessions.
+---@field to string Target MIME type the converter declared in `to`.
+
+---@class jig.ConverterResult Converted representation returned by a converter.
+---@field mime? string Output MIME type (defaults to the converter's `to`).
 ---@field data? string Raw bytes of the converted output (up to 5 MiB). Provide `data` or `path`.
 ---@field path? string Path to a file holding the converted output (up to 5 MiB), resolved relative to the calling agent's working directory. Provide `data` or `path`.
 
----@class jig.event.RenderDisplay Visual conversion request emitted when the `display` tool shows a non-PNG visual artifact (`text/html` or non-PNG `image/*`).
----@field path? string Path to the saved source artifact on disk, or `nil` in memory-only (`--no-session`) sessions.
----@field mime string Source artifact MIME type (for example `"text/html"` or `"image/svg+xml"`).
----@field data string Raw bytes of the source artifact.
----@field accept string[] Target MIME types requested by the core (currently `{ "image/png" }`).
----@field result? jig.event.RenderDisplayResult Set by a hook to supply a converted representation. The first hook that sets `result` wins.
+---@class jig.Converter MIME-to-MIME converter registered with `jig.converter`.
+---@field from string|string[] Source MIME type or pattern(s) this converter accepts (for example `"text/html"`, `"image/*"`, or `{ "text/html", "image/svg+xml" }`).
+---@field to string Concrete target MIME type this converter produces (for example `"image/png"` or `"text/markdown"`).
+---@field execute fun(ctx: jig.Context, input: jig.ConverterInput): (string|jig.ConverterResult)? Runs to convert `input` into `to`. Return raw bytes, `{ data = ... }`, `{ path = ... }`, or `nil` to pass to the next matching converter.
+
+---Registers a MIME type converter. Only available during init.
+---Matching converters run in registration order until one returns a result.
+---@param converter jig.Converter
+function jig.converter(converter) end
 
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
@@ -247,9 +256,6 @@ function jig.tool(tool) end
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---`change_directory` runs after an agent moves to another directory with the
 ---cd tool, or after a UI moves it.
----`render_display` runs when the `display` tool shows an artifact. Set
----`event.result = { mime = ..., data = ... | path = ... }` to provide a
----converted representation (such as PNG for terminal UIs).
 ---@overload fun(event: "turn_start", hook: fun(ctx: jig.Context, event: jig.event.TurnStart))
 ---@overload fun(event: "turn_end", hook: fun(ctx: jig.Context, event: jig.event.TurnEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
@@ -259,9 +265,8 @@ function jig.tool(tool) end
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
----@overload fun(event: "render_display", hook: fun(ctx: jig.Context, event: jig.event.RenderDisplay))
 ---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
----@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"render_display"|string
+---@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|string
 ---@param hook function
 function jig.on(event, hook) end
 

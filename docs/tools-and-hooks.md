@@ -235,7 +235,6 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
-| `render_display` | `mime`, `data`, `path`, `accept`, `result` | Set `event.result` to `{ mime, data \| path }`. |
 
 ### `turn_start` and `turn_end`
 
@@ -361,17 +360,32 @@ jig.on("change_directory", function(ctx, event)
 end)
 ```
 
-### `render_display`
+### Converters (`jig.converter`)
 
-Runs when the `display` tool emits `text/html` or a non-PNG `image/*` artifact. Use it to convert formats that terminal UIs do not render directly (such as `text/html`, `image/svg+xml`, or JPEG/WebP/GIF) into `image/png`. Dispatch stops at the first hook that sets `event.result`.
+Register MIME-to-MIME converters during `init.lua` with `jig.converter`. Jig runs matching converters in registration order when the `display` tool emits an artifact whose MIME type is not already `image/png`, `text/markdown`, or `text/plain` and a converter targets `image/png` or `text/markdown`.
 
-- `event.mime`: MIME type of the source artifact.
-- `event.data`: raw bytes of the source artifact.
-- `event.path`: path to the saved artifact under `<session id>/artifacts/`, or `nil` in `--no-session` mode.
-- `event.accept`: target MIME types requested by the core (currently `{ "image/png" }`).
-- `event.result`: initially `nil`. Set `event.result = { mime = "image/png", data = bytes }` or `{ mime = "image/png", path = "out.png" }` (up to 5 MiB; relative paths resolve against the calling agent's working directory).
+```lua
+jig.converter {
+  from = "image/svg+xml",
+  to = "image/png",
+  execute = function(_, input)
+    if not input.path then return nil end
+    local dir = jig.fs.tempdir("jig-svg-")
+    if not dir then return nil end
+    local out = jig.fs.path.join(dir, "out.png")
+    local res = jig.exec({ "resvg", "--width", "1200", input.path, out }, { timeout = 8 })
+    local bytes = res and res.ok and jig.fs.read(out) or nil
+    jig.fs.remove(dir, { recursive = true })
+    return bytes
+  end,
+}
+```
 
-Jig caches converted artifacts beside the source artifact under `<session id>/artifacts/` and records them in the journal so replaying the session does not re-run the hook. See [examples/hooks/render_display.lua](../examples/hooks/render_display.lua) for a converter using `resvg`, `rsvg-convert`, headless Chromium, `sips`, or `magick`.
+- `from`: a source MIME type or pattern (such as `"text/html"` or `"image/*"`), or a list of them.
+- `to`: concrete output MIME type (such as `"image/png"` or `"text/markdown"`).
+- `execute(ctx, input)`: receives `{ mime, data, path, to }`. Return raw bytes, `{ data = bytes }`, `{ path = out_path }` (up to 5 MiB; relative paths resolve against the calling agent's working directory), or `nil` to pass to the next matching converter.
+
+Jig caches converted artifacts beside the source artifact under `<session id>/artifacts/` and records them in the journal so replaying the session does not re-run the converter.
 
 ### Extension events
 
@@ -408,7 +422,7 @@ A hook that raises an error emits a notice:
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
 - `turn_end` and `run_end` still run to completion within the hook time limit after an interrupt.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, `render_display`, and extension events make no change.
+- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, converters, and extension events make no change.
 
 ## Notices
 

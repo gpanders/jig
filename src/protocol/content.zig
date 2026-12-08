@@ -197,6 +197,15 @@ pub const mime_markdown = "text/markdown";
 pub const mime_html = "text/html";
 pub const mime_svg = "image/svg+xml";
 
+/// Returns whether `pattern` (exact MIME type, `type/*`, or `*/*`) matches `mime`.
+pub fn mimeMatches(pattern: []const u8, mime: []const u8) bool {
+    if (std.mem.eql(u8, pattern, "*/*")) return mime.len > 0;
+    if (std.mem.endsWith(u8, pattern, "/*")) {
+        return std.mem.startsWith(u8, mime, pattern[0 .. pattern.len - 1]);
+    }
+    return std.mem.eql(u8, pattern, mime);
+}
+
 /// Code for `application/vnd.jig.code+json`.
 pub const Code = struct {
     language: []const u8 = "",
