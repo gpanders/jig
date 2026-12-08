@@ -38,6 +38,7 @@
     new Set(map.edges.filter((e) => e.kind !== "unused" && touches(e, active)).flatMap((e) => [e.from, e.to])),
   );
 
+  const percent = (part: number, whole: number) => `${whole === 0 ? 0 : Math.round((100 * part) / whole)}%`;
   const lineCount = (lines: number) => (lines >= 1000 ? `${(lines / 1000).toFixed(1)}k` : `${lines}`);
 
   const ports = $derived.by(() => {
@@ -130,7 +131,7 @@
           role="button"
           tabindex="0"
           aria-pressed={selected === m.name}
-          aria-label="{m.name}, {m.lines} lines"
+          aria-label="{m.name}, {m.lines} lines, {m.tests} in tests"
           onmouseenter={() => (hovered = m.name)}
           onmouseleave={() => (hovered = null)}
           onfocus={() => (hovered = m.name)}
@@ -140,8 +141,11 @@
         >
           <rect width={nodeWidth} height={nodeHeight} rx="8" />
           <rect class="size" x="8" y={nodeHeight - 9} width={((nodeWidth - 16) * m.lines) / largest} height="3" rx="1.5" />
+          <rect class="size source" x="8" y={nodeHeight - 9} width={((nodeWidth - 16) * (m.lines - m.tests)) / largest} height="3" rx="1.5" />
           <text x={nodeWidth / 2} y="20" class="name">{m.name}</text>
-          <text x={nodeWidth / 2} y="33" class="lines">{lineCount(m.lines)} lines</text>
+          <text x={nodeWidth / 2} y="33" class="lines"
+            >{lineCount(m.lines - m.tests)} + <tspan class="tests">{lineCount(m.tests)}</tspan> lines</text
+          >
         </g>
       {/each}
     </svg>
@@ -150,6 +154,8 @@
       {#each kinds as { kind, label } (kind)}
         <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" class="edge {kind}" stroke-width="2" /></svg>{label}</span>
       {/each}
+      <span><span class="key source"></span>source lines</span>
+      <span><span class="key tests"></span>test lines</span>
       <span>Lower rows are the modules others build on.</span>
     </figcaption>
   </figure>
@@ -157,7 +163,11 @@
   <aside>
     {#if module}
       <h2><a href={tree(module.name)}>{module.name}/</a></h2>
-      <p class="stats">{module.lines.toLocaleString()} lines in {module.files.length} files</p>
+      <p class="stats">
+        {module.lines.toLocaleString()} lines in {module.files.length} files:
+        {(module.lines - module.tests).toLocaleString()} source and {module.tests.toLocaleString()} in tests
+        ({percent(module.tests, module.lines)})
+      </p>
 
       {#if outgoing.length}
         <h3><span class="key out"></span>Imports</h3>
@@ -193,7 +203,11 @@
         {#each module.files as file (file.path)}
           <li>
             <a href={blob(file.path)}>{file.path.slice(module.name.length + 1)}</a>
-            <span class="bar" style:--share={file.lines / module.files[0].lines}></span>
+            <span
+              class="bar"
+              style:--source={(file.lines - file.tests) / module.files[0].lines}
+              style:--share={file.lines / module.files[0].lines}
+            ></span>
             <span class="count">{file.lines.toLocaleString()}</span>
           </li>
         {/each}
@@ -204,7 +218,7 @@
         {#each ranked as m (m.name)}
           <li>
             <button onclick={() => (selected = m.name)}>{m.name}</button>
-            <span class="bar" style:--share={m.lines / largest}></span>
+            <span class="bar" style:--source={(m.lines - m.tests) / largest} style:--share={m.lines / largest}></span>
             <span class="count">{m.lines.toLocaleString()}</span>
           </li>
         {/each}
@@ -215,6 +229,7 @@
 
 <style>
   .map {
+    --tests: color-mix(in srgb, var(--accent) 50%, var(--bg));
     display: grid;
     grid-template-columns: minmax(0, 1fr) 20rem;
     gap: 1.5rem;
@@ -284,6 +299,14 @@
     background: var(--in);
   }
 
+  .key.source {
+    background: var(--accent);
+  }
+
+  .key.tests {
+    background: var(--tests);
+  }
+
   .node {
     cursor: pointer;
     outline: none;
@@ -311,8 +334,16 @@
   }
 
   .size {
+    fill: var(--tests);
+  }
+
+  .size.source {
     fill: var(--accent);
-    opacity: 0.55;
+    opacity: 0.8;
+  }
+
+  .lines .tests {
+    fill: color-mix(in srgb, var(--accent) 70%, var(--bg));
   }
 
   text {
@@ -421,8 +452,12 @@
   .bar {
     height: 4px;
     border-radius: 2px;
-    background: linear-gradient(to right, var(--accent) calc(var(--share) * 100%), var(--line) 0);
-    opacity: 0.7;
+    background: linear-gradient(
+      to right,
+      var(--accent) calc(var(--source) * 100%),
+      var(--tests) 0 calc(var(--share) * 100%),
+      var(--line) 0
+    );
   }
 
   .count {

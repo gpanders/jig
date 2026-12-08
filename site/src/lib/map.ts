@@ -7,13 +7,15 @@ export type Facts = {
   files: File[];
 };
 
-export type File = { path: string; lines: number };
+/** A source file. `tests` counts the lines in its test declarations. */
+export type File = { path: string; lines: number; tests: number };
 
 export type Module = {
   name: string;
   row: number;
   column: number;
   lines: number;
+  tests: number;
   files: File[];
   mayImport: string[];
 };
@@ -54,6 +56,7 @@ export function moduleMap(facts: Facts): ModuleMap {
       row,
       column,
       lines: files.reduce((sum, f) => sum + f.lines, 0),
+      tests: files.reduce((sum, f) => sum + f.tests, 0),
       files,
       mayImport: layer.may_import,
     };

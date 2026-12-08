@@ -20,10 +20,10 @@ const facts: Facts = {
     ],
   },
   files: [
-    { path: "base/list.zig", lines: 40 },
-    { path: "base/pending.zig", lines: 60 },
-    { path: "main.zig", lines: 12 },
-    { path: "tools/tools.zig", lines: 300 },
+    { path: "base/list.zig", lines: 40, tests: 10 },
+    { path: "base/pending.zig", lines: 60, tests: 25 },
+    { path: "main.zig", lines: 12, tests: 0 },
+    { path: "tools/tools.zig", lines: 300, tests: 100 },
   ],
 };
 
@@ -54,9 +54,14 @@ test("an edge is used, allowed but unused, or an exception", () => {
   ]);
 });
 
-test("a module lists its files by size and sums their lines", () => {
+test("a module lists its files by size and sums their lines and test lines", () => {
   const byName = Object.fromEntries(moduleMap(facts).modules.map((m) => [m.name, m]));
   assert.equal(byName.base.lines, 100);
-  assert.deepEqual(byName.base.files, [{ path: "base/pending.zig", lines: 60 }, { path: "base/list.zig", lines: 40 }]);
+  assert.equal(byName.base.tests, 35);
+  assert.deepEqual(byName.base.files, [
+    { path: "base/pending.zig", lines: 60, tests: 25 },
+    { path: "base/list.zig", lines: 40, tests: 10 },
+  ]);
   assert.equal(byName.session.lines, 0);
+  assert.equal(byName.session.tests, 0);
 });
