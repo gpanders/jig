@@ -171,8 +171,8 @@
 </section>
 
 <style>
-  :global(main:has(> .explorer:not(.inline))) {
-    max-width: 80rem;
+  :global(body:has(main > .explorer:not(.inline))) {
+    --page-width: 80rem;
   }
 
   .explorer {

@@ -417,8 +417,8 @@
     font-weight: 600;
   }
 
-  :global(main:has(> .machine)) {
-    max-width: 94rem;
+  :global(body:has(main > .machine)) {
+    --page-width: 94rem;
   }
 
   .machine {

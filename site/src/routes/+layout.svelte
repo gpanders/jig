@@ -138,7 +138,7 @@
     flex-wrap: wrap;
     align-items: baseline;
     gap: 0.5rem 1.5rem;
-    max-width: 72rem;
+    max-width: var(--page-width, 72rem);
     margin: 0 auto;
     padding: 1.25rem 1.5rem 0;
   }
@@ -171,7 +171,7 @@
   }
 
   main {
-    max-width: 72rem;
+    max-width: var(--page-width, 72rem);
     margin: 0 auto;
     padding: 1rem 1.5rem 3rem;
   }
