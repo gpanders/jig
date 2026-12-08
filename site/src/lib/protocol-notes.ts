@@ -1,0 +1,113 @@
+/** Plain descriptions of the protocol's requests, keyed by method. */
+export const requests: Record<string, string> = {
+  attach: "Join the session as a UI. The response holds everything the UI needs to draw it: the session, agents, jobs and open dialogs.",
+  detach: "Leave the session as a UI. The connection can stay open.",
+  subscribe: "Start to receive the live messages of one agent: its status, its actions and its transcript as it happens.",
+  unsubscribe: "Stop receiving the live messages of one agent.",
+  replay: "Send the past transcript of one agent, framed by replay_start and replay_end.",
+  submit: "Send a prompt to an agent. It waits in a queue while the agent runs. With interrupt set, it redirects the current run.",
+  interrupt: "End the current run of an agent. Its queued prompts come back to the user.",
+  set_model: "Select the model for an agent.",
+  set_thinking: "Select how much the model reasons for an agent.",
+  set_title: "Set the title of an agent.",
+  run_action: "Run a named action on an agent, such as compact, or stop for a running tool.",
+  stop_job: "Stop a background job.",
+  dialog_reply: "Reply to or cancel a dialog, such as a permission question.",
+  change_dir: "Move an idle agent to another working directory.",
+  sandbox_run: "Ask whether a command in the sandbox may run. The sandbox sends it, not a UI.",
+  restart: "Replace the core with the jig binary on disk and keep the session.",
+  status: "Ask for the session's id, directory and status without joining it.",
+  session_info: "Ask for details of the session: its files, counts and usage.",
+  stop: "End the session. The core exits.",
+};
+
+export type MessageGroup =
+  | "Responses"
+  | "Transcript"
+  | "Tool calls"
+  | "Runs"
+  | "Replay"
+  | "State"
+  | "Agents and jobs"
+  | "Dialogs and UI actions"
+  | "Restart";
+
+/** The order in which the message groups are shown. */
+export const groups: MessageGroup[] = [
+  "Responses",
+  "Transcript",
+  "Tool calls",
+  "Runs",
+  "State",
+  "Agents and jobs",
+  "Dialogs and UI actions",
+  "Replay",
+  "Restart",
+];
+
+/** Plain descriptions of the messages from the core, keyed by method. */
+export const messages: Record<string, { group: MessageGroup; text: string }> = {
+  response: { group: "Responses", text: "The response to one request. It carries the request's id and a result or an error." },
+  replay_start: { group: "Replay", text: "A replay of past transcript begins. The messages until replay_end are history." },
+  replay_end: { group: "Replay", text: "The replay ended. It holds a cursor to ask for older history." },
+  resync: {
+    group: "Replay",
+    text: "The UI fell behind and messages were dropped. The UI clears its view, and the core sends the state again.",
+  },
+  user_message: { group: "Transcript", text: "A prompt from the user or from a hook, as part of the transcript." },
+  queued_prompt: { group: "Transcript", text: "A prompt joined the agent's queue. It runs when the agent is free." },
+  reply_start: { group: "Transcript", text: "The model's reply begins." },
+  text_delta: { group: "Transcript", text: "The next piece of the reply's text, as the model streams it." },
+  thinking_delta: { group: "Transcript", text: "The next piece of the model's reasoning, as it streams." },
+  stream_discard: { group: "Transcript", text: "Take back streamed text from an attempt that failed and is about to be retried." },
+  tool_call: { group: "Tool calls", text: "The model asked for a tool call. It shows the tool and its arguments." },
+  tool_start: { group: "Tool calls", text: "A tool call started to run." },
+  tool_output: { group: "Tool calls", text: "Output that a running tool printed, such as a line from a shell command." },
+  tool_progress: { group: "Tool calls", text: "A one-line progress report from a running tool." },
+  tool_result: { group: "Tool calls", text: "A tool call finished. It holds the result that the model reads." },
+  notice: { group: "Transcript", text: "A line for the user, such as an error or a warning." },
+  compaction: { group: "Transcript", text: "The conversation was summarized to fit the model's context." },
+  event: { group: "Transcript", text: "News for the agent that does not come from the user, such as a finished job." },
+  display: { group: "Transcript", text: "Something to show the user that the model does not read." },
+  session: { group: "State", text: "The session's working directory changed." },
+  selection: { group: "State", text: "An agent's model or reasoning level changed." },
+  models: { group: "State", text: "The list of models that can be selected changed." },
+  usage: { group: "State", text: "The tokens and the cost of the agent's requests so far." },
+  actions: { group: "State", text: "The actions that the agent offers now, such as interrupt during a run. It replaces the list before." },
+  dialog_open: { group: "Dialogs and UI actions", text: "A question for the user opens, such as whether a command may run." },
+  dialog_close: { group: "Dialogs and UI actions", text: "A dialog closed: it was answered, cancelled or ended." },
+  agent_start: { group: "Agents and jobs", text: "A new agent joined the session's tree of agents." },
+  agent_update: { group: "Agents and jobs", text: "An agent's details changed, such as its title or status. Every subscriber gets it." },
+  job_start: { group: "Agents and jobs", text: "A background job started." },
+  job_end: { group: "Agents and jobs", text: "A background job ended." },
+  job_remove: { group: "Agents and jobs", text: "A job was removed from the list of jobs." },
+  vars: { group: "State", text: "Values that extensions published changed." },
+  status: { group: "Runs", text: "The agent's status changed: idle or running, and what it does now." },
+  run_start: { group: "Runs", text: "A run started on the agent." },
+  turn_end: { group: "Runs", text: "One turn ended: a request to the model, its reply and its tool calls." },
+  run_end: { group: "Runs", text: "The run ended. It holds the reason: completed, interrupted, failed, or paused for a restart." },
+  prompt_start: { group: "Transcript", text: "The first prompt in the queue started to run." },
+  prompts_returned: { group: "Transcript", text: "An interrupt took prompts off the queue. The UI puts their text back in the editor." },
+  restart_pending: { group: "Restart", text: "A restart waits for a safe moment, or the wait was cancelled." },
+  restarting: { group: "Restart", text: "The core replaces itself now. UIs attach again on the same connection." },
+  run_action: { group: "Dialogs and UI actions", text: "The core asks the UI to run one of the UI's own actions." },
+};
+
+/** Plain descriptions of the error codes of responses. */
+export const errors: Record<string, string> = {
+  already_attached: "The connection is already attached.",
+  incompatible: "The UI speaks another protocol version than the core.",
+  detached: "The UI left before the attach was done.",
+  not_attached: "Only an attached UI may send this request.",
+  refused: "The core had no room for the prompt.",
+  unknown_model: "No model with this name can be selected.",
+  no_model: "No model can be used yet.",
+  busy: "The core cannot take the request now.",
+  restart_failed: "This core cannot restart.",
+  unknown_action: "No action has this name, it cannot run now, or the dialog is not open.",
+  unknown_agent: "No agent of the session has this id.",
+  unknown_job: "No job of the session has this id.",
+  unsupported: "The method is not offered here.",
+  invalid: "The parameters do not fit the method.",
+  unreadable: "The client could not read the result. The core never sends this code.",
+};

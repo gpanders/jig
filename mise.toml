@@ -72,6 +72,10 @@ depends = ["site-deps", "review-facts", "wasm"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler dev"]
 
+[tasks.protocol-traces]
+dir = "site"
+run = "node protocol/record.ts"
+
 [tasks.test-site]
 depends = ["site-deps", "review-facts", "wasm"]
 run = "pnpm --dir site run test"

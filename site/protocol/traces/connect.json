@@ -1,0 +1,142 @@
+[
+ {
+  "from": "ui",
+  "line": {
+   "id": 1,
+   "method": "attach",
+   "params": {
+    "version": 1,
+    "name": "tui"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 1,
+   "result": {
+    "session": {
+     "id": "20260101T120000-5e55a1d0",
+     "model": "fake/fake",
+     "level": null,
+     "cwd": "/home/ada/project",
+     "models": [
+      {
+       "name": "fake/fake",
+       "levels": [],
+       "cost": null
+      }
+     ],
+     "vars": null
+    },
+    "options": null,
+    "dialogs": [],
+    "agents": [
+     {
+      "id": "20260101T120000-5e55a1d0",
+      "parent": "",
+      "call": "",
+      "name": "default",
+      "title": "",
+      "cwd": "/home/ada/project",
+      "status": {
+       "state": "idle",
+       "run": null,
+       "activity": null,
+       "blocked": null,
+       "retry": null,
+       "failure": null
+      },
+      "model": "fake/fake",
+      "level": null,
+      "calls": 0
+     }
+    ],
+    "jobs": [],
+    "usage": null
+   }
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 2,
+   "method": "subscribe",
+   "params": "20260101T120000-5e55a1d0"
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 2,
+   "result": null
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 3,
+   "method": "replay",
+   "params": {
+    "agent": "20260101T120000-5e55a1d0"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "status",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "state": "idle",
+    "run": null,
+    "activity": null,
+    "blocked": null,
+    "retry": null,
+    "failure": null
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "actions",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": [
+    {
+     "name": "compact",
+     "label": "Compact",
+     "description": "Summarize earlier conversation",
+     "source": "core"
+    }
+   ]
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 3,
+   "result": null
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "replay_start",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "prepend": false
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "replay_end",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "cursor": null
+   }
+  }
+ }
+]

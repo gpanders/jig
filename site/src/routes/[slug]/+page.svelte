@@ -3,15 +3,15 @@
   import facts from "$facts";
   import { resolve } from "$app/paths";
   import ModuleMap from "#lib/ModuleMap.svelte";
+  import ProtocolExplorer from "#lib/ProtocolExplorer.svelte";
   import { moduleMap } from "#lib/map.ts";
 
   let { data } = $props();
 
-  const marker = "<!-- module-map -->";
   const section = $derived(pages.sections[data.index]);
   const previous = $derived(pages.sections[data.index - 1]);
   const next = $derived(pages.sections[data.index + 1]);
-  const parts = $derived(section.html.split(marker));
+  const parts = $derived(section.html.split(/<!-- figure ([a-z-]+) -->/));
   const map = moduleMap(facts);
   const href = (slug: string) => resolve("/[slug]", { slug });
 </script>
@@ -39,9 +39,12 @@
 
   <article class="prose">
     {#each parts as part, i (i)}
-      {@html part}
-      {#if i < parts.length - 1}
+      {#if i % 2 === 0}
+        {@html part}
+      {:else if part === "module-map"}
         <div class="figure"><ModuleMap {map} /></div>
+      {:else if part === "protocol"}
+        <div class="figure"><ProtocolExplorer inline /></div>
       {/if}
     {/each}
 

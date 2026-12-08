@@ -2,6 +2,10 @@
 
 `protocol/wire.zig` frames JSON lines. `protocol/protocol.zig` defines all requests, responses, and unsolicited messages. Clients tag requests with ids. The core answers each request with a matching response and pushes unsolicited messages as events occur. The protocol version stays at `1` while jig is in v0. Namespaced tool names use a slash (`agent/spawn`). The web UI's TypeScript definitions are generated from Zig types (`web/protocol_ts.zig`) so the two stay in sync.
 
+The figure below holds traffic recorded between a UI and a core that runs on a fake model. Requests go from the UI to the core. Responses and messages go from the core to the UI. Select a scenario, step through it, and select a line to read what it means. The [protocol page](protocol) lists every request, message and error.
+
+<!-- figure protocol -->
+
 ## Attach, subscribe, and replay
 
 Three requests serve distinct roles:

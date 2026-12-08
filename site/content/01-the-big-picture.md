@@ -41,7 +41,7 @@ A core's lifetime depends on how it was started. A core started with a client (t
 
 A few files import beyond the table: the provider implementations import `tools/tools.zig`, `prompt/prompt.zig` imports `providers/provider.zig` and `tools/tools.zig`, `tools/mcp.zig` imports `net`, and `tools/lua.zig` imports parts of `lua`.
 
-<!-- module-map -->
+<!-- figure module-map -->
 
 ## Design rules
 

@@ -1,0 +1,356 @@
+[
+ {
+  "from": "ui",
+  "line": {
+   "id": 1,
+   "method": "attach",
+   "params": {
+    "version": 1,
+    "name": "tui"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 1,
+   "result": {
+    "session": {
+     "id": "20260101T120000-5e55a1d0",
+     "model": "fake/fake",
+     "level": null,
+     "cwd": "/home/ada/project",
+     "models": [
+      {
+       "name": "fake/fake",
+       "levels": [],
+       "cost": null
+      }
+     ],
+     "vars": null
+    },
+    "options": null,
+    "dialogs": [],
+    "agents": [
+     {
+      "id": "20260101T120000-5e55a1d0",
+      "parent": "",
+      "call": "",
+      "name": "default",
+      "title": "",
+      "cwd": "/home/ada/project",
+      "status": {
+       "state": "idle",
+       "run": null,
+       "activity": null,
+       "blocked": null,
+       "retry": null,
+       "failure": null
+      },
+      "model": "fake/fake",
+      "level": null,
+      "calls": 0
+     }
+    ],
+    "jobs": [],
+    "usage": null
+   }
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 2,
+   "method": "subscribe",
+   "params": "20260101T120000-5e55a1d0"
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 2,
+   "result": null
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 3,
+   "method": "submit",
+   "params": {
+    "agent": "20260101T120000-5e55a1d0",
+    "text": "ping"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "status",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "state": "idle",
+    "run": null,
+    "activity": null,
+    "blocked": null,
+    "retry": null,
+    "failure": null
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "actions",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": [
+    {
+     "name": "compact",
+     "label": "Compact",
+     "description": "Summarize earlier conversation",
+     "source": "core"
+    }
+   ]
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "queued_prompt",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "text": "ping",
+    "from": "",
+    "images": []
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 3,
+   "result": null
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "actions",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": [
+    {
+     "name": "recall",
+     "label": "Recall queued",
+     "description": "Return queued prompts to the editor",
+     "source": "core"
+    },
+    {
+     "name": "send_now",
+     "label": "Send now",
+     "description": "Interrupt the agent and send queued prompts now",
+     "source": "core"
+    },
+    {
+     "name": "interrupt",
+     "label": "Interrupt",
+     "description": "Stop the active run",
+     "source": "core"
+    },
+    {
+     "name": "stop",
+     "label": "Stop",
+     "description": "Stop the agent and its jobs",
+     "source": "core"
+    }
+   ]
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "status",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "state": "running",
+    "run": {
+     "started_ms": 1767268800000
+    },
+    "activity": {
+     "text": "Working",
+     "progress": null
+    },
+    "blocked": null,
+    "retry": null,
+    "failure": null
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "agent_update",
+   "params": {
+    "id": "20260101T120000-5e55a1d0",
+    "parent": "",
+    "call": "",
+    "name": "default",
+    "title": "",
+    "cwd": "/home/ada/project",
+    "status": {
+     "state": "running",
+     "run": {
+      "started_ms": 1767268800000
+     },
+     "activity": {
+      "text": "Working",
+      "progress": null
+     },
+     "blocked": null,
+     "retry": null,
+     "failure": null
+    },
+    "model": "fake/fake",
+    "level": null,
+    "calls": 0
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "run_start",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "time": 1767268800000
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "prompt_start",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "text": "ping",
+    "from": "",
+    "images": [],
+    "time": 1767268800002
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "actions",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": [
+    {
+     "name": "interrupt",
+     "label": "Interrupt",
+     "description": "Stop the active run",
+     "source": "core"
+    },
+    {
+     "name": "stop",
+     "label": "Stop",
+     "description": "Stop the agent and its jobs",
+     "source": "core"
+    }
+   ]
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "reply_start",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "time": 1767268800006
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "text_delta",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": "pong"
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "turn_end",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "time": 1767268800007
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "actions",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": [
+    {
+     "name": "compact",
+     "label": "Compact",
+     "description": "Summarize earlier conversation",
+     "source": "core"
+    }
+   ]
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "status",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "state": "idle",
+    "run": null,
+    "activity": null,
+    "blocked": null,
+    "retry": null,
+    "failure": null
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "agent_update",
+   "params": {
+    "id": "20260101T120000-5e55a1d0",
+    "parent": "",
+    "call": "",
+    "name": "default",
+    "title": "",
+    "cwd": "/home/ada/project",
+    "status": {
+     "state": "idle",
+     "run": null,
+     "activity": null,
+     "blocked": null,
+     "retry": null,
+     "failure": null
+    },
+    "model": "fake/fake",
+    "level": null,
+    "calls": 0
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "run_end",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "reason": "completed",
+    "time": 1767268800008
+   }
+  }
+ }
+]

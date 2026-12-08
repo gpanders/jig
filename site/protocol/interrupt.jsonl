@@ -1,0 +1,7 @@
+{"method":"attach","params":{"version":1,"name":"tui"}}
+{"method":"subscribe","params":"SESSION"}
+{"method":"submit","params":{"agent":"SESSION","text":"sleep"}}
+{"until":"tool_start"}
+{"method":"submit","params":{"agent":"SESSION","text":"ping"}}
+{"method":"interrupt","params":"SESSION"}
+{"until":"run_end"}

@@ -7,6 +7,7 @@
     { href: resolve("/"), label: "Guide", match: (id: string) => id === "/" || id === "/[slug]" },
     { href: resolve("/map"), label: "Module map", match: (id: string) => id === "/map" },
     { href: resolve("/machine"), label: "State machine", match: (id: string) => id === "/machine" },
+    { href: resolve("/protocol"), label: "Protocol", match: (id: string) => id === "/protocol" },
     { href: resolve("/changes"), label: "Changes", match: (id: string) => id.startsWith("/changes") },
   ];
 
