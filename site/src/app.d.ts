@@ -30,6 +30,11 @@ declare module "$agentWasm?url" {
   export default url;
 }
 
+declare module "$outboxWasm?url" {
+  const url: string;
+  export default url;
+}
+
 declare module "cloudflare:workers" {
   export const env: {
     DIGESTS: { get<T>(key: string, type: "json"): Promise<T | null> };

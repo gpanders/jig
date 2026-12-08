@@ -252,18 +252,24 @@ pub fn build(b: *std.Build) void {
     });
     const review_step = b.step("review-facts", "Write facts about the source for review");
     review_step.dependOn(&install_review.step);
-    const agent_wasm = b.addExecutable(.{
-        .name = "agent",
-        .root_module = b.createModule(.{
+    const wasm_step = b.step("wasm", "Build the WebAssembly modules of the review site");
+    const WasmModule = enum { agent, outbox };
+    for ([_]WasmModule{ .agent, .outbox }) |module| {
+        const wasm_options = b.addOptions();
+        wasm_options.addOption(WasmModule, "module", module);
+        const root = b.createModule(.{
             .root_source_file = b.path("src/wasm.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
             .optimize = .ReleaseSafe,
-        }),
-    });
-    agent_wasm.entry = .disabled;
-    agent_wasm.rdynamic = true;
-    const install_wasm = b.addInstallFileWithDir(agent_wasm.getEmittedBin(), .prefix, "review/agent.wasm");
-    b.step("wasm", "Build the WebAssembly modules of the review site").dependOn(&install_wasm.step);
+            .strip = true,
+        });
+        root.addImport("wasm_options", wasm_options.createModule());
+        const wasm = b.addExecutable(.{ .name = @tagName(module), .root_module = root });
+        wasm.entry = .disabled;
+        wasm.rdynamic = true;
+        const install = b.addInstallFileWithDir(wasm.getEmittedBin(), .prefix, b.fmt("review/{t}.wasm", .{module}));
+        wasm_step.dependOn(&install.step);
+    }
     const review_tests = b.addTest(.{ .root_module = review_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(review_tests).step);
 

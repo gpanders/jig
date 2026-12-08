@@ -95,6 +95,7 @@ export default defineConfig({
     alias: [
       { find: "$facts", replacement: facts },
       { find: /^\$agentWasm/, replacement: wasm },
+      { find: /^\$outboxWasm/, replacement: resolve(facts, "../outbox.wasm") },
     ],
   },
   server: { fs: { allow: [".", dirname(wasm)] } },

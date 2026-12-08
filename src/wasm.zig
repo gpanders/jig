@@ -1,11 +1,16 @@
-//! The root of the WebAssembly modules in `wasm/`.
+//! The root of the WebAssembly modules in `wasm/`. The build selects one.
 
 const std = @import("std");
 
+const options = @import("wasm_options");
 const agent = @import("wasm/agent.zig");
+const outbox = @import("wasm/outbox.zig");
 
 pub const panic = std.debug.no_panic;
 
 comptime {
-    _ = agent;
+    switch (options.module) {
+        .agent => _ = agent,
+        .outbox => _ = outbox,
+    }
 }

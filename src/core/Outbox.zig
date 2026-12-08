@@ -25,7 +25,7 @@ const assert = std.debug.assert;
 
 const Outbox = @This();
 
-const hard_factor = 32;
+pub const hard_factor = 32;
 
 gpa: Allocator,
 io: Io,

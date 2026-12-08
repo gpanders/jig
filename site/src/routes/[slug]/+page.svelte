@@ -5,6 +5,7 @@
   import ModuleMap from "#lib/ModuleMap.svelte";
   import ProtocolExplorer from "#lib/ProtocolExplorer.svelte";
   import TurnFigure from "#lib/TurnFigure.svelte";
+  import OutboxFigure from "#lib/OutboxFigure.svelte";
   import { moduleMap } from "#lib/map.ts";
 
   let { data } = $props();
@@ -48,6 +49,8 @@
         <div class="figure"><ProtocolExplorer inline /></div>
       {:else if part === "turn"}
         <div class="figure"><TurnFigure /></div>
+      {:else if part === "outbox"}
+        <div class="figure"><OutboxFigure /></div>
       {/if}
     {/each}
 
