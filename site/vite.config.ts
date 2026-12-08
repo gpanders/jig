@@ -70,7 +70,7 @@ function commits(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [pages(), commits(), sveltekit({ adapter: adapter(), paths: { base } })],
+  plugins: [pages(), commits(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }), paths: { base } })],
   define: { __COMMIT__: JSON.stringify(commit) },
   resolve: { alias: { $facts: facts } },
 });
