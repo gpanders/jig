@@ -13,11 +13,21 @@ const Config = struct {
 
 pub const Facts = struct {
     imports: Imports,
+    files: []const Facts.File,
 
     pub const Imports = struct {
         layers: []const imports.Module,
         exceptions: []const imports.Edge,
         links: []const imports.Link,
+    };
+
+    pub const File = struct {
+        path: []const u8,
+        lines: u32,
+
+        fn lessThan(_: void, a: File, b: File) bool {
+            return std.mem.lessThan(u8, a.path, b.path);
+        }
     };
 };
 
@@ -49,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
         .layers = config.imports.modules,
         .exceptions = config.imports.edges,
         .links = try imports.links(arena, config.imports, sources),
-    } };
+    }, .files = try files(arena, sources) };
 
     var json: Io.Writer.Allocating = .init(arena);
     try writeJson(&json.writer, facts);
@@ -64,6 +74,20 @@ pub fn main(init: std.process.Init) !void {
 fn fatal(comptime format: []const u8, args: anytype) noreturn {
     std.log.err(format, args);
     std.process.exit(2);
+}
+
+/// Each source file with its number of lines, sorted by path.
+pub fn files(arena: Allocator, sources: []const Source) Allocator.Error![]const Facts.File {
+    const listed = try arena.alloc(Facts.File, sources.len);
+    for (sources, listed) |source, *file| {
+        const text = source.ast.source;
+        var lines: u32 = @intCast(std.mem.countScalar(u8, text, '\n'));
+        if (text.len > 0 and text[text.len - 1] != '\n') lines += 1;
+        file.* = .{ .path = source.path, .lines = lines };
+    }
+
+    std.mem.sort(Facts.File, listed, {}, Facts.File.lessThan);
+    return listed;
 }
 
 /// Writes `facts` as indented JSON with a final newline.
@@ -101,9 +125,12 @@ const test_facts: Facts = .{ .imports = .{
         .{ .from = "tools", .to = "base", .imports = 3 },
         .{ .from = "tui", .to = "base", .imports = 2 },
     },
+}, .files = &.{
+    .{ .path = "base/list.zig", .lines = 40 },
+    .{ .path = "main.zig", .lines = 12 },
 } };
 
-test "the facts are JSON with the layers, exceptions and links in order" {
+test "the facts are JSON with the layers, exceptions, links and files in order" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try writeJson(&out.writer, test_facts);
@@ -147,7 +174,17 @@ test "the facts are JSON with the layers, exceptions and links in order" {
         \\        "imports": 2
         \\      }
         \\    ]
-        \\  }
+        \\  },
+        \\  "files": [
+        \\    {
+        \\      "path": "base/list.zig",
+        \\      "lines": 40
+        \\    },
+        \\    {
+        \\      "path": "main.zig",
+        \\      "lines": 12
+        \\    }
+        \\  ]
         \\}
         \\
     , out.written());
@@ -182,4 +219,23 @@ test "the imports page has a table each for layers, exceptions and links" {
         \\| tui | base | 2 |
         \\
     , out.written());
+}
+
+test "each source file is listed by path with its line count" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sources: []const Source = &.{
+        .{ .path = "tui/tui.zig", .ast = try std.zig.Ast.parse(arena, "const a = 1;\nconst b = 2;\n", .{}) },
+        .{ .path = "base/list.zig", .ast = try std.zig.Ast.parse(arena, "const a = 1;", .{}) },
+        .{ .path = "main.zig", .ast = try std.zig.Ast.parse(arena, "", .{}) },
+    };
+    const listed = try files(arena, sources);
+    try testing.expectEqual(3, listed.len);
+    try testing.expectEqualStrings("base/list.zig", listed[0].path);
+    try testing.expectEqual(1, listed[0].lines);
+    try testing.expectEqualStrings("main.zig", listed[1].path);
+    try testing.expectEqual(0, listed[1].lines);
+    try testing.expectEqualStrings("tui/tui.zig", listed[2].path);
+    try testing.expectEqual(2, listed[2].lines);
 }
