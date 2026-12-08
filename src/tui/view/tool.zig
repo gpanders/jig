@@ -115,23 +115,22 @@ pub const Options = struct {
     sources: bool = false,
 };
 
-/// Draws `header` above `sections` wrapped in the same rounded box used by open
-/// tool calls, separating non-empty sections with a horizontal divider.
+/// Draws `header` above `body` wrapped in the same rounded box used by open tool calls.
 pub fn framed(
     arena: std.mem.Allocator,
     active_theme: *const Theme,
     header: vxfw.Widget,
-    sections: []const vxfw.Widget,
+    body: vxfw.Widget,
 ) std.mem.Allocator.Error!vxfw.Widget {
     const out = try arena.create(Framed);
-    out.* = .{ .theme = active_theme, .header = header, .sections = try arena.dupe(vxfw.Widget, sections) };
+    out.* = .{ .theme = active_theme, .header = header, .body = body };
     return out.widget();
 }
 
 const Framed = struct {
     theme: *const Theme,
     header: vxfw.Widget,
-    sections: []const vxfw.Widget,
+    body: vxfw.Widget,
 
     fn widget(self: *const Framed) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -142,60 +141,46 @@ const Framed = struct {
         const head = try self.header.draw(ctx);
         const width = ctx.max.width orelse head.size.width;
         if (width < 5) {
-            var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, self.sections.len + 1);
-            children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = head });
-            var row: u16 = head.size.height;
-            var max_w: u16 = head.size.width;
-            for (self.sections) |section| {
-                const body = try section.draw(ctx);
-                if (body.size.height == 0) continue;
-                children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = body });
-                row += body.size.height;
-                max_w = @max(max_w, body.size.width);
-            }
+            const body = try self.body.draw(ctx);
+            const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+                .{ .origin = .{ .row = 0, .col = 0 }, .surface = head },
+                .{ .origin = .{ .row = head.size.height, .col = 0 }, .surface = body },
+            });
             return .{
-                .size = .{ .width = max_w, .height = row },
+                .size = .{
+                    .width = @max(head.size.width, body.size.width),
+                    .height = head.size.height + body.size.height,
+                },
                 .widget = self.widget(),
                 .buffer = &.{},
-                .children = children.items,
+                .children = children,
             };
         }
         const inner = width - 4;
-        const inner_ctx = ctx.withConstraints(
+        const body = try self.body.draw(ctx.withConstraints(
             .{ .width = inner, .height = 0 },
             .{ .width = inner, .height = null },
-        );
+        ));
         const style = self.theme.decoration;
-        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 4 + self.sections.len * 4);
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 6);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = head });
-        var row: u16 = head.size.height;
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = row, .col = 0 },
+        const top = head.size.height;
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = top, .col = 0 },
             .surface = try Region.line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
         });
-        row += 1;
-        var drawn_sections: usize = 0;
-        for (self.sections) |section| {
-            const body = try section.draw(inner_ctx);
-            if (body.size.height == 0) continue;
-            if (drawn_sections > 0) {
-                try children.append(ctx.arena, .{
-                    .origin = .{ .row = row, .col = 0 },
-                    .surface = try Region.line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style),
-                });
-                row += 1;
-            }
-            try Region.sides(ctx.arena, &children, width, row, body.size.height, style);
-            try children.append(ctx.arena, .{ .origin = .{ .row = row, .col = 2 }, .surface = body });
-            row += body.size.height;
-            drawn_sections += 1;
+        const body_row = top + 1;
+        if (body.size.height > 0) {
+            try Region.sides(ctx.arena, &children, width, body_row, body.size.height, style);
+            children.appendAssumeCapacity(.{ .origin = .{ .row = body_row, .col = 2 }, .surface = body });
         }
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = row, .col = 0 },
+        const bottom = body_row + body.size.height;
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = bottom, .col = 0 },
             .surface = try Region.line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style),
         });
         return .{
-            .size = .{ .width = width, .height = row + 1 },
+            .size = .{ .width = width, .height = bottom + 1 },
             .widget = self.widget(),
             .buffer = &.{},
             .children = children.items,
