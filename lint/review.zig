@@ -24,6 +24,7 @@ pub const Facts = struct {
     pub const File = struct {
         path: []const u8,
         lines: u32,
+        tests: u32,
 
         fn lessThan(_: void, a: File, b: File) bool {
             return std.mem.lessThan(u8, a.path, b.path);
@@ -76,14 +77,25 @@ fn fatal(comptime format: []const u8, args: anytype) noreturn {
     std.process.exit(2);
 }
 
-/// Each source file with its number of lines, sorted by path.
+/// Each source file with its number of lines and the number of lines in its
+/// top-level test declarations, sorted by path.
 pub fn files(arena: Allocator, sources: []const Source) Allocator.Error![]const Facts.File {
     const listed = try arena.alloc(Facts.File, sources.len);
     for (sources, listed) |source, *file| {
-        const text = source.ast.source;
+        const ast = &source.ast;
+        const text = ast.source;
         var lines: u32 = @intCast(std.mem.countScalar(u8, text, '\n'));
         if (text.len > 0 and text[text.len - 1] != '\n') lines += 1;
-        file.* = .{ .path = source.path, .lines = lines };
+
+        var tests: u32 = 0;
+        for (ast.rootDecls()) |decl| {
+            if (ast.nodeTag(decl) != .test_decl) continue;
+            const first = ast.tokenStart(ast.firstToken(decl));
+            const last = ast.tokenStart(ast.lastToken(decl));
+            tests += @intCast(std.mem.countScalar(u8, text[first..last], '\n') + 1);
+        }
+
+        file.* = .{ .path = source.path, .lines = lines, .tests = tests };
     }
 
     std.mem.sort(Facts.File, listed, {}, Facts.File.lessThan);
@@ -126,8 +138,8 @@ const test_facts: Facts = .{ .imports = .{
         .{ .from = "tui", .to = "base", .imports = 2 },
     },
 }, .files = &.{
-    .{ .path = "base/list.zig", .lines = 40 },
-    .{ .path = "main.zig", .lines = 12 },
+    .{ .path = "base/list.zig", .lines = 40, .tests = 15 },
+    .{ .path = "main.zig", .lines = 12, .tests = 0 },
 } };
 
 test "the facts are JSON with the layers, exceptions, links and files in order" {
@@ -178,11 +190,13 @@ test "the facts are JSON with the layers, exceptions, links and files in order" 
         \\  "files": [
         \\    {
         \\      "path": "base/list.zig",
-        \\      "lines": 40
+        \\      "lines": 40,
+        \\      "tests": 15
         \\    },
         \\    {
         \\      "path": "main.zig",
-        \\      "lines": 12
+        \\      "lines": 12,
+        \\      "tests": 0
         \\    }
         \\  ]
         \\}
@@ -221,12 +235,22 @@ test "the imports page has a table each for layers, exceptions and links" {
     , out.written());
 }
 
-test "each source file is listed by path with its line count" {
+test "each source file is listed by path with its line count and its test lines" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const tested =
+        \\const a = 1;
+        \\
+        \\test "one" {
+        \\    try check(a);
+        \\}
+        \\
+        \\test {}
+        \\
+    ;
     const sources: []const Source = &.{
-        .{ .path = "tui/tui.zig", .ast = try std.zig.Ast.parse(arena, "const a = 1;\nconst b = 2;\n", .{}) },
+        .{ .path = "tui/tui.zig", .ast = try std.zig.Ast.parse(arena, tested, .{}) },
         .{ .path = "base/list.zig", .ast = try std.zig.Ast.parse(arena, "const a = 1;", .{}) },
         .{ .path = "main.zig", .ast = try std.zig.Ast.parse(arena, "", .{}) },
     };
@@ -234,8 +258,11 @@ test "each source file is listed by path with its line count" {
     try testing.expectEqual(3, listed.len);
     try testing.expectEqualStrings("base/list.zig", listed[0].path);
     try testing.expectEqual(1, listed[0].lines);
+    try testing.expectEqual(0, listed[0].tests);
     try testing.expectEqualStrings("main.zig", listed[1].path);
     try testing.expectEqual(0, listed[1].lines);
+    try testing.expectEqual(0, listed[1].tests);
     try testing.expectEqualStrings("tui/tui.zig", listed[2].path);
-    try testing.expectEqual(2, listed[2].lines);
+    try testing.expectEqual(7, listed[2].lines);
+    try testing.expectEqual(4, listed[2].tests);
 }
