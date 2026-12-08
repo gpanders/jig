@@ -99,8 +99,8 @@ const Tree = struct {
     root: []const u8,
     cache: FileCache,
 
-    fn init(self: *Tree) !void {
-        self.tmp = try helpers.TempDir.init(testing.io);
+    fn init(self: *Tree, io: Io) !void {
+        self.tmp = try helpers.TempDir.init(io);
         errdefer self.tmp.cleanup();
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
@@ -108,7 +108,7 @@ const Tree = struct {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         self.root = try self.arena_state.allocator().dupe(
             u8,
-            buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)],
+            buffer[0..try self.tmp.dir.realPath(io, &buffer)],
         );
     }
 
@@ -120,8 +120,8 @@ const Tree = struct {
     }
 
     fn write(self: *Tree, sub: []const u8, text: []const u8) !void {
-        if (Io.Dir.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(testing.io, parent);
-        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = sub, .data = text });
+        if (Io.Dir.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(self.tmp.io, parent);
+        try self.tmp.dir.writeFile(self.tmp.io, .{ .sub_path = sub, .data = text });
     }
 
     fn path(self: *Tree, sub: []const u8) ![]const u8 {
@@ -130,13 +130,13 @@ const Tree = struct {
 
     fn find(self: *Tree, config: []const u8, cwd: []const u8, names: []const []const u8) ![]const File {
         const arena = self.arena_state.allocator();
-        return context.find(arena, testing.io, &self.cache, try self.path(config), try self.path(cwd), names);
+        return context.find(arena, self.tmp.io, &self.cache, try self.path(config), try self.path(cwd), names);
     }
 };
 
 test "context files load from config dir then root to cwd in name order" {
     var tree: Tree = undefined;
-    try tree.init();
+    try tree.init(testing.io);
     defer tree.deinit();
     try tree.write("config/AGENTS.md", "global");
     try tree.write("a/AGENTS.md", "a");
@@ -158,7 +158,7 @@ test "context files load from config dir then root to cwd in name order" {
 
 test "context deduplicates files under config dir and truncates oversized files" {
     var tree: Tree = undefined;
-    try tree.init();
+    try tree.init(testing.io);
     defer tree.deinit();
     const arena = tree.arena_state.allocator();
     try tree.write("config/AGENTS.md", "global");
@@ -177,7 +177,7 @@ test "context deduplicates files under config dir and truncates oversized files"
 
 test "a context file is UTF-8 text, also when it holds other bytes or is cut inside a character" {
     var tree: Tree = undefined;
-    try tree.init();
+    try tree.init(testing.io);
     defer tree.deinit();
     const arena = tree.arena_state.allocator();
     try tree.write("config/AGENTS.md", "a\xffb");
@@ -202,7 +202,7 @@ test "a context file is UTF-8 text, also when it holds other bytes or is cut ins
 
 test "empty or nonexistent relative cwd skips ancestor root probe" {
     var tree: Tree = undefined;
-    try tree.init();
+    try tree.init(testing.io);
     defer tree.deinit();
     const arena = tree.arena_state.allocator();
     // If find() probes "/", it would read /etc/hosts via name "etc/hosts" on POSIX.

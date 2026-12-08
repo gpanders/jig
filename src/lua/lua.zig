@@ -901,14 +901,14 @@ test "a loop without an end stops soon after the interrupt" {
     vm.abort = &abort;
 
     const Setter = struct {
-        fn run(flag: *Latch) void {
-            Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch |err| switch (err) {
+        fn run(io: Io, flag: *Latch) void {
+            Io.sleep(io, .fromMilliseconds(50), .awake) catch |err| switch (err) {
                 error.Canceled => return,
             };
-            flag.set(testing.io);
+            flag.set(io);
         }
     };
-    var setter = try testing.io.concurrent(Setter.run, .{&abort});
+    var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &abort });
     defer setter.await(testing.io);
 
     const started = Io.Timestamp.now(testing.io, .awake);

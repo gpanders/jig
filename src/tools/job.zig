@@ -2054,6 +2054,7 @@ test "an agent keeps at most max_ended_jobs ended jobs and removes read ones fir
         fn deinit(_: Allocator, _: Io, _: *anyopaque) void {}
     };
     const Seen = struct {
+        io: Io,
         mutex: Io.Mutex = .init,
         changed: Io.Condition = .init,
         ended: u32 = 0,
@@ -2063,30 +2064,30 @@ test "an agent keeps at most max_ended_jobs ended jobs and removes read ones fir
 
         fn send(raw: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {
             const self: *Self = @ptrCast(@alignCast(raw));
-            self.mutex.lockUncancelable(testing.io);
-            defer self.mutex.unlock(testing.io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             self.ended += 1;
-            self.changed.broadcast(testing.io);
+            self.changed.broadcast(self.io);
         }
 
         fn remove(raw: *anyopaque, id: u32) void {
             const self: *Self = @ptrCast(@alignCast(raw));
-            self.mutex.lockUncancelable(testing.io);
-            defer self.mutex.unlock(testing.io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             self.removed.append(testing.allocator, id) catch @panic("OOM");
-            self.changed.broadcast(testing.io);
+            self.changed.broadcast(self.io);
         }
 
         fn waitFor(self: *Self, ended: u32, removed: usize) void {
-            self.mutex.lockUncancelable(testing.io);
-            defer self.mutex.unlock(testing.io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             while (self.ended < ended or self.removed.items.len < removed) {
-                self.changed.waitUncancelable(testing.io, &self.mutex);
+                self.changed.waitUncancelable(self.io, &self.mutex);
             }
         }
     };
 
-    var seen: Seen = .{};
+    var seen: Seen = .{ .io = testing.io };
     defer seen.removed.deinit(testing.allocator);
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
@@ -2099,11 +2100,11 @@ test "an agent keeps at most max_ended_jobs ended jobs and removes read ones fir
     var short: Spec = .{ .text = "ok" };
     var blocked: Spec = .{ .release = &release };
     const Start = struct {
-        fn task(spec: *Spec) Jobs.Task {
+        fn task(io: Io, spec: *Spec) Jobs.Task {
             return .{
                 .tool = "t",
                 .label = "t",
-                .started = Io.Clock.awake.now(testing.io),
+                .started = Io.Clock.awake.now(io),
                 .state = spec,
                 .run = Spec.run,
                 .deinit = Spec.deinit,
@@ -2113,25 +2114,25 @@ test "an agent keeps at most max_ended_jobs ended jobs and removes read ones fir
 
     for (1..max_ended_jobs + 1) |id| {
         const spec = if (id == 2) &short else &long;
-        try testing.expectEqual(id, try jobs.startTask("a", Start.task(spec)));
+        try testing.expectEqual(id, try jobs.startTask("a", Start.task(testing.io, spec)));
         seen.waitFor(@intCast(id), 0);
     }
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     _ = (try jobs.read(arena_state.allocator(), "a", 5)).?;
 
-    _ = try jobs.startTask("a", Start.task(&long));
+    _ = try jobs.startTask("a", Start.task(testing.io, &long));
     seen.waitFor(max_ended_jobs + 1, 1);
-    _ = try jobs.startTask("a", Start.task(&long));
+    _ = try jobs.startTask("a", Start.task(testing.io, &long));
     seen.waitFor(max_ended_jobs + 2, 2);
-    _ = try jobs.startTask("a", Start.task(&long));
+    _ = try jobs.startTask("a", Start.task(testing.io, &long));
     seen.waitFor(max_ended_jobs + 3, 3);
     try testing.expectEqualSlices(u32, &.{ 2, 5, 1 }, seen.removed.items);
 
     var last: u32 = 0;
-    for (0..100) |_| last = try jobs.startTask("a", Start.task(&blocked));
+    for (0..100) |_| last = try jobs.startTask("a", Start.task(testing.io, &blocked));
     try testing.expectEqual(100, jobs.runningFor("a"));
-    _ = try jobs.startTask("a", Start.task(&long));
+    _ = try jobs.startTask("a", Start.task(testing.io, &long));
     seen.waitFor(max_ended_jobs + 4, 4);
     try testing.expectEqual(3, seen.removed.items[3]);
     try testing.expectEqual(100, jobs.runningFor("a"));
@@ -2404,8 +2405,8 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
         fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
             const self: *Self = @ptrCast(@alignCast(raw));
             handle.setProgress("step 1\nignored line 2");
-            self.ready.set(testing.io);
-            self.done.waitUncancelable(testing.io);
+            self.ready.set(handle.io());
+            self.done.waitUncancelable(handle.io());
             return .{ .status = .completed };
         }
 
@@ -2478,13 +2479,14 @@ test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on comp
     var release: Io.Event = .unset;
     defer release.set(testing.io);
     const Waiter = struct {
+        io: Io,
         gate: *Io.Event,
 
         const Self = @This();
 
-        fn run(_: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+        fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
             const self: *Self = @ptrCast(@alignCast(raw));
-            self.gate.waitUncancelable(testing.io);
+            self.gate.waitUncancelable(handle.io());
             return .{ .status = .completed };
         }
 
@@ -2494,14 +2496,14 @@ test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on comp
             return .{
                 .tool = "test",
                 .label = "wait",
-                .started = Io.Clock.awake.now(testing.io),
+                .started = Io.Clock.awake.now(self.io),
                 .state = self,
                 .run = run,
                 .deinit = noopDeinit,
             };
         }
     };
-    var waiter: Waiter = .{ .gate = &release };
+    var waiter: Waiter = .{ .io = testing.io, .gate = &release };
     const id1 = try jobs.startTask("a", waiter.task());
     const id2 = try jobs.startTask("a", waiter.task());
     try testing.expect(!jobs.hasCapacity());

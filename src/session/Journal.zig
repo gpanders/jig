@@ -2944,8 +2944,8 @@ fn expectHistory(expected: []const Message, actual: []const Message) !void {
     try testing.expectEqualDeep(expected, actual);
 }
 
-fn readSession(dir: Io.Dir, gpa: Allocator) ![]u8 {
-    return dir.readFileAlloc(testing.io, test_id ++ extension, gpa, .limited(1 << 20));
+fn readSession(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
+    return dir.readFileAlloc(io, test_id ++ extension, gpa, .limited(1 << 20));
 }
 
 test "a session that was written loads with the same history, selection and totals" {
@@ -3087,7 +3087,7 @@ test "reopened session continues appending to one parent chain" {
         _ = try again.user(.{ .text = "two" }, 0);
     }
 
-    const text = try readSession(tmp.dir, testing.allocator);
+    const text = try readSession(testing.allocator, testing.io, tmp.dir);
     defer testing.allocator.free(text);
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
@@ -3114,7 +3114,7 @@ test "compaction replaces earlier messages with summary and subsequent ones repl
     _ = try journal.compaction("about one", 1, 900, 30, "p/m", 12_000);
     _ = try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} }, &.{}, 0);
     {
-        const text = try readSession(tmp.dir, testing.allocator);
+        const text = try readSession(testing.allocator, testing.io, tmp.dir);
         defer testing.allocator.free(text);
         const loaded = try parse(testing.allocator, text);
         defer loaded.deinit(testing.allocator);
@@ -3151,7 +3151,7 @@ test "compaction replaces earlier messages with summary and subsequent ones repl
     _ = try journal.compaction("about all", 0, 400, 10, "p/m", null);
     journal.close();
 
-    const text = try readSession(tmp.dir, testing.allocator);
+    const text = try readSession(testing.allocator, testing.io, tmp.dir);
     defer testing.allocator.free(text);
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
@@ -3275,7 +3275,7 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
         _ = try again.user(.{ .text = "two" }, 0);
     }
 
-    const text = try readSession(tmp.dir, testing.allocator);
+    const text = try readSession(testing.allocator, testing.io, tmp.dir);
     defer testing.allocator.free(text);
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
@@ -3300,7 +3300,7 @@ test "a last line with zeros from a power loss is cut on open, and a NUL byte be
         defer loaded.deinit(testing.allocator);
         defer journal.close();
         try expectHistory(&.{.{ .user = .{ .text = "one" } }}, loaded.history.items(.message));
-        const after = try readSession(tmp.dir, testing.allocator);
+        const after = try readSession(testing.allocator, testing.io, tmp.dir);
         defer testing.allocator.free(after);
         try testing.expectEqualStrings(header ++ prompt, after);
     }
@@ -3349,7 +3349,7 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
         try testing.expectEqual(2, loaded.added);
     }
 
-    const text = try readSession(tmp.dir, testing.allocator);
+    const text = try readSession(testing.allocator, testing.io, tmp.dir);
     defer testing.allocator.free(text);
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
@@ -3402,7 +3402,7 @@ test "invalid complete record fails open with line number without altering file"
         var damage: Damage = .{};
         try testing.expectError(error.Invalid, journal.open(testing.allocator, testing.io, tmp.dir, test_id, &damage));
         try testing.expectEqual(case[0], damage.line);
-        const after = try readSession(tmp.dir, testing.allocator);
+        const after = try readSession(testing.allocator, testing.io, tmp.dir);
         defer testing.allocator.free(after);
         try testing.expectEqualStrings(case[1], after);
     }
@@ -3724,7 +3724,7 @@ test "a prompt keeps its images through the session file" {
     _ = try journal.user(.{ .text = "plain" }, 2);
     journal.close();
 
-    const text = try readSession(tmp.dir, testing.allocator);
+    const text = try readSession(testing.allocator, testing.io, tmp.dir);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "\"text\":\"plain\"}\n") != null);
     const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);

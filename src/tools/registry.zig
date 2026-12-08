@@ -1057,8 +1057,8 @@ const BrokenHook = struct {
 
     /// Allows the call, as the user interrupts it.
     fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
-        const abort: *Latch = @ptrCast(@alignCast(ctx.?));
-        abort.set(testing.io);
+        const dir: *tools.TestDir = @ptrCast(@alignCast(ctx.?));
+        dir.abort.set(dir.tmp.io);
         return null;
     }
 };
@@ -1070,7 +1070,7 @@ test "a call that was interrupted while its hooks ran does not start" {
     var later: TestHook = .{};
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(counted.tool());
-    try builder.hook(.{ .name = "late", .ctx = &dir.abort, .tool_call = BrokenHook.allowLate });
+    try builder.hook(.{ .name = "late", .ctx = &dir, .tool_call = BrokenHook.allowLate });
     try builder.hook(later.hook());
     const result = builder.registry().call(dir.context(), dir.arena(), "count", "{}");
     try testing.expect(result.is_error);

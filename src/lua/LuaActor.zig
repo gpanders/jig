@@ -389,7 +389,7 @@ fn finishRequest(state_or_null: ?State, _: c_int, context: c.lua_KContext) callc
 
 test "a request runs its function and reads what it returns" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var script: Script = .{ .source = "return 40 + 2" };
@@ -401,7 +401,7 @@ test "a request runs its function and reads what it returns" {
 
 test "a request that fails gives its error with a traceback, and the next request runs" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var failing: Script = .{ .source = "local function inner() error('deep') end\ninner()" };
@@ -416,7 +416,7 @@ test "a request that fails gives its error with a traceback, and the next reques
 
 test "a request that runs past its deadline fails, and the next request runs" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var endless: Script = .{ .source = "while true do end", .kind = .render };
@@ -431,7 +431,7 @@ test "a request that runs past its deadline fails, and the next request runs" {
 
 test "a request that is canceled before it starts does not run" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var canceled: Script = .{ .source = "ran = true" };
@@ -446,7 +446,7 @@ test "a request that is canceled before it starts does not run" {
 
 test "a request stops when its abort is set while it runs" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var abort: Latch = .{};
@@ -461,7 +461,7 @@ test "a request stops when its abort is set while it runs" {
 
 test "a request waits for work on another task while other requests run" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var waiting: Script = .{ .source = "return pause() + 1" };
@@ -481,7 +481,7 @@ test "a request waits for work on another task while other requests run" {
 
 test "the time that a request waits does not count toward its deadline" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var waiting: Script = .{ .source = "return pause()", .kind = .render };
@@ -496,7 +496,7 @@ test "the time that a request waits does not count toward its deadline" {
 
 test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var nested: Script = .{ .source = "return coroutine.wrap(function() return pause() end)()" };
@@ -515,7 +515,7 @@ test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
 
 test "a posted request runs while its caller goes on, and tells when it ended" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
     defer t.deinit();
 
     var waiting: Script = .{ .source = "return pause() + 1" };
@@ -534,7 +534,7 @@ test "a posted request runs while its caller goes on, and tells when it ended" {
 
 test "the actor ends once a posted request that waits ended" {
     var t: TestActor = undefined;
-    try t.init();
+    try t.init(testing.io);
 
     var waiting: Script = .{ .source = "return pause()" };
     t.post(&waiting);
@@ -563,17 +563,17 @@ const TestActor = struct {
         }
     };
 
-    fn init(self: *TestActor) !void {
+    fn init(self: *TestActor, io: Io) !void {
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
-        self.vm = try lua.Vm.create(testing.allocator, testing.io, 16 * 1024 * 1024);
+        self.vm = try lua.Vm.create(testing.allocator, io, 16 * 1024 * 1024);
         errdefer self.vm.destroy();
         self.pause = .{};
         self.pause.wait = .{ .ctx = &self.pause, .run = Pause.run };
         c.lua_pushlightuserdata(self.vm.state, self);
         c.lua_pushcclosure(self.vm.state, pauseFunction, 1);
         c.lua_setglobal(self.vm.state, "pause");
-        try self.actor.init(testing.io, self.vm, null);
+        try self.actor.init(io, self.vm, null);
     }
 
     fn deinit(self: *TestActor) void {
@@ -584,8 +584,8 @@ const TestActor = struct {
     }
 
     fn deinitAfter(self: *TestActor, gate: *Io.Event) void {
-        self.actor.inbox.close(testing.io);
-        gate.set(testing.io);
+        self.actor.inbox.close(self.actor.io);
+        gate.set(self.actor.io);
         self.deinit();
     }
 
@@ -601,6 +601,7 @@ const TestActor = struct {
     }
 
     fn prepare(self: *TestActor, script: *Script) void {
+        script.io = self.actor.io;
         script.request.ctx = script;
         script.request.kind = script.kind;
         script.request.arena = self.arena_state.allocator();
@@ -624,10 +625,11 @@ const Script = struct {
     result: ?i64 = null,
     request: Request = .{ .kind = .task, .ctx = undefined, .start = start, .finish = finish, .arena = undefined },
     finished: Io.Event = .unset,
+    io: Io = undefined,
 
     fn ended(request: *Request) void {
         const self: *Script = @fieldParentPtr("request", request);
-        self.finished.set(testing.io);
+        self.finished.set(self.io);
     }
 
     fn start(ctx: *anyopaque, state: State) ?u16 {

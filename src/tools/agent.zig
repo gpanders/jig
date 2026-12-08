@@ -448,11 +448,11 @@ const Sent = struct {
     }
 };
 
-fn sendMessage(sent: *Sent, args_json: []const u8) tools.Result {
+fn sendMessage(io: std.Io, sent: *Sent, args_json: []const u8) tools.Result {
     var set: Agents = .{ .spawner = .{ .ctx = sent, .run = Started.run, .send = Sent.send } };
     const tool = set.messageTool();
     var abort: Latch = .{};
-    return tool.execute(&tool, .{ .io = testing.io, .environ = .empty, .abort = &abort }, sent.arena, args_json);
+    return tool.execute(&tool, .{ .io = io, .environ = .empty, .abort = &abort }, sent.arena, args_json);
 }
 
 test "agent__message sends to a number or a list of numbers" {
@@ -460,12 +460,12 @@ test "agent__message sends to a number or a list of numbers" {
     defer arena_state.deinit();
     var sent: Sent = .{ .arena = arena_state.allocator() };
 
-    try testing.expect(!sendMessage(&sent, "{\"to\":2,\"text\":\"hi\"}").is_error);
+    try testing.expect(!sendMessage(testing.io, &sent, "{\"to\":2,\"text\":\"hi\"}").is_error);
     try testing.expectEqualSlices(u32, &.{2}, sent.to.?);
     try testing.expectEqualStrings("hi", sent.text);
     try testing.expect(!sent.interrupt);
 
-    try testing.expect(!sendMessage(&sent, "{\"to\":[1,3],\"text\":\"hi\",\"interrupt\":true}").is_error);
+    try testing.expect(!sendMessage(testing.io, &sent, "{\"to\":[1,3],\"text\":\"hi\",\"interrupt\":true}").is_error);
     try testing.expectEqualSlices(u32, &.{ 1, 3 }, sent.to.?);
     try testing.expect(sent.interrupt);
 }
@@ -486,7 +486,7 @@ test "agent__message refuses arguments without recipients or text" {
         "{\"to\":2,\"text\":\"\"}",
         "{\"text\":\"hi\"}",
     }) |args| {
-        const result = sendMessage(&sent, args);
+        const result = sendMessage(testing.io, &sent, args);
         try testing.expect(result.is_error);
         try testing.expect(std.mem.startsWith(u8, result.text, "invalid arguments for agent__message"));
     }
@@ -505,7 +505,7 @@ test "agent__message refuses arguments without recipients or text" {
         try over.writer.writeByte('1');
     }
     try over.writer.writeAll("],\"text\":\"hi\"}");
-    const capped = sendMessage(&sent, over.written());
+    const capped = sendMessage(testing.io, &sent, over.written());
     try testing.expect(capped.is_error);
     try testing.expectEqualStrings("not sent: at most 64 recipients per message", capped.text);
     try testing.expectEqual(null, sent.to);

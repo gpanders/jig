@@ -4687,12 +4687,12 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     var abort_ctx = ctx;
     abort_ctx.abort = &abort;
     const Setter = struct {
-        fn run(target: *Latch) void {
-            testing.io.sleep(.fromMilliseconds(30), .awake) catch return;
-            target.set(testing.io);
+        fn run(io: std.Io, target: *Latch) void {
+            io.sleep(.fromMilliseconds(30), .awake) catch return;
+            target.set(io);
         }
     };
-    var setter = try testing.io.concurrent(Setter.run, .{&abort});
+    var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &abort });
     defer setter.cancel(testing.io);
     const interrupted = try execute(abort_ctx, arena, .{
         .script = .{ .value =
@@ -4778,6 +4778,7 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
 
     const FakeModels = struct {
         const Self = @This();
+        io: std.Io,
         calls: std.atomic.Value(u32) = .init(0),
         active: std.atomic.Value(u32) = .init(0),
         peak_active: std.atomic.Value(u32) = .init(0),
@@ -4799,8 +4800,8 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
                 else => "",
             };
             if (std.mem.startsWith(u8, prompt, "par:")) {
-                if (cur >= 2) self.barrier.set(testing.io);
-                self.barrier.waitTimeout(testing.io, .{
+                if (cur >= 2) self.barrier.set(self.io);
+                self.barrier.waitTimeout(self.io, .{
                     .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake },
                 }) catch {}; // ziglint-ignore: Z026
             }
@@ -4833,7 +4834,7 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
         }
     };
 
-    var fake: FakeModels = .{};
+    var fake: FakeModels = .{ .io = testing.io };
     var ctx = dir.context();
     ctx.gpa = testing.allocator;
     ctx.lua.model_calls = 3;

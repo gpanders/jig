@@ -928,15 +928,16 @@ fn walk(arena: Allocator, io: Io, full: []const u8, depth: usize) ![]const u8 {
 const testing = std.testing;
 
 const Fixture = struct {
+    io: Io,
     arena_state: std.heap.ArenaAllocator,
     tmp: testing.TmpDir,
     root: []const u8 = "",
     problems: std.ArrayList([]const u8) = .empty,
 
-    fn init(self: *Fixture) !void {
-        self.* = .{ .arena_state = .init(testing.allocator), .tmp = testing.tmpDir(.{}) };
+    fn init(self: *Fixture, io: Io) !void {
+        self.* = .{ .io = io, .arena_state = .init(testing.allocator), .tmp = testing.tmpDir(.{}) };
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const length = try self.tmp.dir.realPath(testing.io, &buffer);
+        const length = try self.tmp.dir.realPath(io, &buffer);
         self.root = try self.arena().dupe(u8, buffer[0..length]);
     }
 
@@ -957,7 +958,7 @@ const Fixture = struct {
     fn policy(self: *Fixture, specs: []const Spec) !Policy {
         return build(
             self.arena(),
-            testing.io,
+            self.io,
             specs,
             .{ .cwd = self.root, .home = try self.path("home") },
             &self.problems,
@@ -1014,7 +1015,7 @@ test "with no rule a read is allowed and a write is not" {
 
 test "longer fixed prefix wins and deny wins ties over allow" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
     const root = fixture.root;
 
@@ -1051,7 +1052,7 @@ test "longer fixed prefix wins and deny wins ties over allow" {
 
 test "command rules beat base on ties, narrower denies hold and jig rules override both" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
     const home = try fixture.path("home");
     const base: Spec = .{ .write = .{ .allow = &.{"."}, .deny = &.{ "~/**/.jj", "~/.ssh" } } };
@@ -1120,7 +1121,7 @@ test "the profile lets the shims start outside the sandbox and keeps the sandbox
 
 test "a read rule denies a path and a narrower rule opens a part of it" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
 
     const policy = try fixture.policy(&.{.{ .read = .{ .deny = &.{"~/.ssh"}, .allow = &.{"~/.ssh/known_hosts"} } }});
@@ -1131,7 +1132,7 @@ test "a read rule denies a path and a narrower rule opens a part of it" {
 
 test "a pattern through a symbolic link names the real place" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, "real/inner");
     try fixture.tmp.dir.symLink(testing.io, "real", "link", .{ .is_directory = true });
@@ -1144,7 +1145,7 @@ test "a pattern through a symbolic link names the real place" {
 
 test "a pattern that cannot be used is reported and left out" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
 
     const policy = try build(
@@ -1167,7 +1168,7 @@ test "a pattern that cannot be used is reported and left out" {
 
 test "the last network setting wins and the default is open" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
 
     try testing.expectEqual(.open, (try fixture.policy(&.{.{}})).network);
@@ -1177,7 +1178,7 @@ test "the last network setting wins and the default is open" {
 
 test "sandbox passes only allow-listed env vars with additive calls" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
 
     const policy = try fixture.policy(
@@ -1195,7 +1196,7 @@ test "sandbox passes only allow-listed env vars with additive calls" {
 
 test "a sandbox always lets the variables and the writes through that commands cannot work without" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
 
     const policy = try fixture.policy(&.{.{}});
@@ -1220,7 +1221,7 @@ test "a sandbox always lets the variables and the writes through that commands c
 
 test "a closed place of jig stays closed to reads and writes, whatever the rules of the user open" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
     const secret = try fixture.path("state/jig/auth.json");
     const specs = [_]Spec{.{
@@ -1242,7 +1243,7 @@ test "a closed place of jig stays closed to reads and writes, whatever the rules
 
 test "a readable place of jig stays open to reads and closed to writes, whatever the rules of the user say" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
     const output = try fixture.path("state/jig/s/output");
     const specs = [_]Spec{.{
@@ -1264,7 +1265,7 @@ test "a readable place of jig stays open to reads and closed to writes, whatever
 
 test "resolve follows links, also for a path that ends in nothing or in a link to nothing" {
     var fixture: Fixture = undefined;
-    try fixture.init();
+    try fixture.init(testing.io);
     defer fixture.deinit();
     const io = testing.io;
     try fixture.tmp.dir.createDirPath(io, "real/inner");

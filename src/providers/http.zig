@@ -859,9 +859,9 @@ pub const Recorder = struct {
 };
 
 /// A server on a free loopback port. Skips the test in sandboxes that deny binding to a port.
-fn listen() !std.Io.net.Server {
+fn listen(io: std.Io) !std.Io.net.Server {
     const address: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
-    return address.listen(testing.io, .{}) catch |err| switch (err) {
+    return address.listen(io, .{}) catch |err| switch (err) {
         error.Unexpected => error.SkipZigTest,
         else => |e| e,
     };
@@ -869,6 +869,7 @@ fn listen() !std.Io.net.Server {
 
 /// Serves one canned HTTP response on a local port and records the request.
 const TestServer = struct {
+    io: std.Io,
     server: std.Io.net.Server,
     response: []const u8,
     /// Keeps the connection open after the response until `deinit`, or for 10 s at most.
@@ -879,22 +880,22 @@ const TestServer = struct {
     task: std.Io.Future(anyerror!void),
     url_buffer: [64]u8 = undefined,
 
-    fn start(self: *TestServer, response: []const u8, stall: bool) !void {
-        self.* = .{ .server = try listen(), .response = response, .stall = stall, .task = undefined };
-        self.task = try testing.io.concurrent(respond, .{self});
+    fn start(self: *TestServer, io: std.Io, response: []const u8, stall: bool) !void {
+        self.* = .{ .io = io, .server = try listen(io), .response = response, .stall = stall, .task = undefined };
+        self.task = try io.concurrent(respond, .{self});
     }
 
     fn deinit(self: *TestServer) void {
         // ziglint-ignore: Z026
-        self.task.cancel(testing.io) catch {};
-        self.server.deinit(testing.io);
+        self.task.cancel(self.io) catch {};
+        self.server.deinit(self.io);
         self.request.deinit(testing.allocator);
         self.* = undefined;
     }
 
     /// Waits for the response to be sent and returns the request.
     fn received(self: *TestServer) ![]const u8 {
-        try self.task.await(testing.io);
+        try self.task.await(self.io);
         return self.request.items;
     }
 
@@ -907,15 +908,15 @@ const TestServer = struct {
     }
 
     fn respond(self: *TestServer) anyerror!void {
-        const connection = try self.server.accept(testing.io);
-        defer connection.close(testing.io);
+        const connection = try self.server.accept(self.io);
+        defer connection.close(self.io);
         var read_buffer: [4096]u8 = undefined;
-        var reader = connection.reader(testing.io, &read_buffer);
+        var reader = connection.reader(self.io, &read_buffer);
         try readRequest(&reader.interface, &self.request);
-        if (self.abort) |abort| abort.set(testing.io);
-        try reply(connection, self.response);
+        if (self.abort) |abort| abort.set(self.io);
+        try reply(self.io, connection, self.response);
         if (self.stall) {
-            try testing.io.sleep(.fromSeconds(10), .awake);
+            try self.io.sleep(.fromSeconds(10), .awake);
         }
     }
 };
@@ -937,49 +938,51 @@ fn readRequest(reader: *std.Io.Reader, out: *std.ArrayList(u8)) !void {
     try out.appendSlice(testing.allocator, try reader.take(length));
 }
 
-fn reply(connection: std.Io.net.Stream, response: []const u8) !void {
+fn reply(io: std.Io, connection: std.Io.net.Stream, response: []const u8) !void {
     var write_buffer: [4096]u8 = undefined;
-    var writer = connection.writer(testing.io, &write_buffer);
+    var writer = connection.writer(io, &write_buffer);
     try writer.interface.writeAll(response);
     try writer.interface.flush();
 }
 
-fn dropSecondReply(server: *std.Io.net.Server, response: []const u8, requests: *usize) !void {
+fn dropSecondReply(io: std.Io, server: *std.Io.net.Server, response: []const u8, requests: *usize) !void {
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(testing.allocator);
     {
-        const connection = try server.accept(testing.io);
-        defer connection.close(testing.io);
+        const connection = try server.accept(io);
+        defer connection.close(io);
         var read_buffer: [4096]u8 = undefined;
-        var reader = connection.reader(testing.io, &read_buffer);
+        var reader = connection.reader(io, &read_buffer);
         try readRequest(&reader.interface, &request);
         requests.* += 1;
-        try reply(connection, response);
+        try reply(io, connection, response);
         try readRequest(&reader.interface, &request);
         requests.* += 1;
     }
-    try serveResponses(server, &.{}, requests);
+    try serveResponses(io, server, &.{}, requests);
 }
 
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 
 /// Streams one request with a user prompt to `url`.
 fn streamPrompt(
+    io: std.Io,
     recorder: *Recorder,
     url: []const u8,
     abort: *Latch,
     diagnostics: *Diagnostics,
 ) provider.StreamError!provider.Finish {
-    return streamPromptWithin(recorder, .{ .url = url, .token = "secret" }, abort, diagnostics);
+    return streamPromptWithin(io, recorder, .{ .url = url, .token = "secret" }, abort, diagnostics);
 }
 
 fn streamPromptWithin(
+    io: std.Io,
     recorder: *Recorder,
     options: Options,
     abort: *Latch,
     diagnostics: *Diagnostics,
 ) provider.StreamError!provider.Finish {
-    var chat = Http.init(testing.allocator, testing.io, options) catch unreachable;
+    var chat = Http.init(testing.allocator, io, options) catch unreachable;
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
@@ -993,7 +996,7 @@ fn streamPromptWithin(
 
 test "a streamed reply reaches the sink and the request carries the token and the body" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"hi"}}]}
         \\
         \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"bash",
@@ -1011,7 +1014,7 @@ test "a streamed reply reaches the sink and the request carries the token and th
 
     try testing.expectEqual(
         provider.Finish.tool_calls,
-        try streamPrompt(&recorder, server.url(), &abort, &diagnostics),
+        try streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics),
     );
     try testing.expectEqualStrings("hi", recorder.text.items);
     try testing.expectEqualStrings("bash", recorder.calls.items[0].name);
@@ -1032,6 +1035,7 @@ test "a streamed reply reaches the sink and the request carries the token and th
 test "a redirect of a generation request is not followed, so the credential stays with the server" {
     var server: TestServer = undefined;
     try server.start(
+        testing.io,
         "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\n\r\n",
         false,
     );
@@ -1041,14 +1045,14 @@ test "a redirect of a generation request is not followed, so the credential stay
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Provider, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Provider, streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics));
     try testing.expectEqualStrings("HTTP 307: ", diagnostics.message());
     try testing.expectEqual(1, std.mem.count(u8, try server.received(), "POST "));
 }
 
 test "a model that sets a url is asked there" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
         \\
         \\
@@ -1076,7 +1080,7 @@ test "a model that sets a url is asked there" {
 
 test "a request without a token carries no authorization header" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
         \\
         \\
@@ -1087,14 +1091,14 @@ test "a request without a token carries no authorization header" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    _ = try streamPromptWithin(&recorder, .{ .url = server.url(), .token = null }, &abort, &diagnostics);
+    _ = try streamPromptWithin(testing.io, &recorder, .{ .url = server.url(), .token = null }, &abort, &diagnostics);
     try testing.expectEqualStrings("hi", recorder.text.items);
     try testing.expectEqual(null, std.mem.find(u8, try server.received(), "uthorization"));
 }
 
 test "a model of the Anthropic shape is asked with its API version and the token in x-api-key" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\event: message_delta
         \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
         \\
@@ -1132,7 +1136,7 @@ test "a model of the Anthropic shape is asked with its API version and the token
 
 test "a provider header replaces the header of the shape with the same name" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
         \\
         \\data: {"type":"message_stop"}
@@ -1248,7 +1252,7 @@ test "credential header uses provider override, shape default or winning extra h
     };
     inline for (cases) |case| {
         var server: TestServer = undefined;
-        try server.start(stream_head ++ switch (case.shape) {
+        try server.start(testing.io, stream_head ++ switch (case.shape) {
             .chat_completions => "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
             .anthropic_messages => "data: {\"type\":\"message_delta\"," ++
                 "\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
@@ -1287,7 +1291,11 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
     const custom: models.CredentialHeader = .{ .name = "x-gateway-key" };
     {
         var server: TestServer = undefined;
-        try server.start(stream_head ++ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", false);
+        try server.start(
+            testing.io,
+            stream_head ++ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            false,
+        );
         defer server.deinit();
         var pending: auth.Pending = .{
             .provider = "mock",
@@ -1464,7 +1472,7 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
     };
     inline for (cases) |case| {
         var server: TestServer = undefined;
-        try server.start(stream_head ++ case.events, false);
+        try server.start(testing.io, stream_head ++ case.events, false);
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
@@ -1493,7 +1501,7 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
 
 test "the request carries the extra headers" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
         \\
         \\data: [DONE]
@@ -1511,7 +1519,7 @@ test "the request carries the extra headers" {
         .headers = &.{ .{ .name = "x-one", .value = "1" }, .{ .name = "x-two", .value = "2" } },
     };
 
-    _ = try streamPromptWithin(&recorder, options, &abort, &diagnostics);
+    _ = try streamPromptWithin(testing.io, &recorder, options, &abort, &diagnostics);
 
     const request = try server.received();
     try testing.expect(std.mem.find(u8, request, "\r\nx-one: 1\r\n") != null);
@@ -1523,6 +1531,7 @@ test "an error status gives the message from the error body" {
     const body = @embedFile("testdata/error_list.json");
     var server: TestServer = undefined;
     try server.start(
+        testing.io,
         std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body,
         false,
     );
@@ -1532,7 +1541,7 @@ test "an error status gives the message from the error body" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Provider, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Provider, streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics));
     try testing.expect(
         std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model nope"),
     );
@@ -1551,6 +1560,7 @@ test "a refusal of a context that is too long is a context overflow, with the me
     inline for (bodies) |body| {
         var server: TestServer = undefined;
         try server.start(
+            testing.io,
             std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body,
             false,
         );
@@ -1559,14 +1569,17 @@ test "a refusal of a context that is too long is a context overflow, with the me
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        try testing.expectError(error.ContextOverflow, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
+        try testing.expectError(
+            error.ContextOverflow,
+            streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics),
+        );
         try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: "));
     }
 }
 
 test "an abort ends a stream that the server keeps open" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"a"}}]}
         \\
         \\
@@ -1578,14 +1591,14 @@ test "an abort ends a stream that the server keeps open" {
     var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(testing.io);
-    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
     try testing.expectEqualStrings("a", recorder.text.items);
 }
 
 test "an abort stops the events that are already buffered and the calls at the end of the reply" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"a","tool_calls":[{"index":0,"id":"c","function":{"name":"bash",
         \\data: "arguments":"{}"}}]}}]}
         \\
@@ -1599,14 +1612,14 @@ test "an abort stops the events that are already buffered and the calls at the e
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics));
     try testing.expectEqualStrings("a", recorder.text.items);
     try testing.expectEqual(0, recorder.calls.items.len);
 }
 
 test "a reply that is complete does not wait for the rest of a body that stays open" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}
         \\
         \\data: [DONE]
@@ -1622,6 +1635,7 @@ test "a reply that is complete does not wait for the rest of a body that stays o
     try testing.expectEqual(
         provider.Finish.stop,
         try streamPromptWithin(
+            testing.io,
             &recorder,
             .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) },
             &abort,
@@ -1641,6 +1655,7 @@ test "complete reply returns without waiting for an incomplete trailing chunk" {
     inline for (cases) |body| {
         var server: TestServer = undefined;
         try server.start(
+            testing.io,
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n" ++ body,
             true,
         );
@@ -1652,6 +1667,7 @@ test "complete reply returns without waiting for an incomplete trailing chunk" {
         try testing.expectEqual(
             provider.Finish.stop,
             try streamPromptWithin(
+                testing.io,
                 &recorder,
                 .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) },
                 &abort,
@@ -1664,7 +1680,7 @@ test "complete reply returns without waiting for an incomplete trailing chunk" {
 
 test "an aborted stream reports the usage it received" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":12,"completion_tokens":1}}
         \\
         \\
@@ -1675,14 +1691,14 @@ test "an aborted stream reports the usage it received" {
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics));
     try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
     try testing.expectEqual(provider.Usage{ .input = 12, .output = 1 }, recorder.usage.?);
 }
 
 test "a stream that sends nothing for the idle timeout fails with an HTTP error" {
     var server: TestServer = undefined;
-    try server.start(stream_head ++
+    try server.start(testing.io, stream_head ++
         \\data: {"choices":[{"delta":{"content":"a"}}]}
         \\
         \\
@@ -1694,14 +1710,14 @@ test "a stream that sends nothing for the idle timeout fails with an HTTP error"
     var diagnostics: Diagnostics = .{};
 
     const options: Options = .{ .url = server.url(), .token = "secret", .idle_timeout = .fromMilliseconds(100) };
-    try testing.expectError(error.Http, streamPromptWithin(&recorder, options, &abort, &diagnostics));
+    try testing.expectError(error.Http, streamPromptWithin(testing.io, &recorder, options, &abort, &diagnostics));
     try testing.expectEqualStrings("the server sent nothing for 100ms", diagnostics.message());
 }
 
 test "an abort before the response head ends the request without a retry" {
     var server: TestServer = undefined;
     var abort: Latch = .{};
-    try server.start("", true);
+    try server.start(testing.io, "", true);
     server.abort = &abort;
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -1709,7 +1725,7 @@ test "an abort before the response head ends the request without a retry" {
     var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(testing.io);
-    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
 }
 
@@ -1743,7 +1759,7 @@ test "an abort ends a request during a stalled TLS handshake" {
     var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(io);
-    try testing.expectError(error.Aborted, streamPrompt(&recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(testing.io, &recorder, url, &abort, &diagnostics));
     const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
     try testing.expect(elapsed_ms < 1000);
 }
@@ -1760,10 +1776,10 @@ test "a generation request reuses the connection without resending after a lost 
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n",
         .{events.len},
     ) ++ events ++ "\r\n0\r\n\r\n";
-    var server = try listen();
+    var server = try listen(testing.io);
     defer server.deinit(testing.io);
     var requests: usize = 0;
-    var task = try testing.io.concurrent(dropSecondReply, .{ &server, response, &requests });
+    var task = try testing.io.concurrent(dropSecondReply, .{ testing.io, &server, response, &requests });
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
@@ -1788,29 +1804,29 @@ test "a generation request reuses the connection without resending after a lost 
     try testing.expectEqualStrings("hi", recorder.text.items);
 }
 
-fn serveResponses(server: *std.Io.net.Server, responses: []const []const u8, requests: *usize) !void {
+fn serveResponses(io: std.Io, server: *std.Io.net.Server, responses: []const []const u8, requests: *usize) !void {
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(testing.allocator);
     while (true) {
-        const connection = try server.accept(testing.io);
-        defer connection.close(testing.io);
+        const connection = try server.accept(io);
+        defer connection.close(io);
         var read_buffer: [4096]u8 = undefined;
-        var reader = connection.reader(testing.io, &read_buffer);
+        var reader = connection.reader(io, &read_buffer);
         request.clearRetainingCapacity();
         try readRequest(&reader.interface, &request);
         const response = if (requests.* < responses.len) responses[requests.*] else "unexpected request\r\n\r\n";
         requests.* += 1;
-        try reply(connection, response);
+        try reply(io, connection, response);
     }
 }
 
 test "an invalid response head fails without a retry" {
-    var server = try listen();
+    var server = try listen(testing.io);
     defer server.deinit(testing.io);
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     var requests: usize = 0;
-    var task = try testing.io.concurrent(serveResponses, .{ &server, &.{"nonsense\r\n\r\n"}, &requests });
+    var task = try testing.io.concurrent(serveResponses, .{ testing.io, &server, &.{"nonsense\r\n\r\n"}, &requests });
     defer task.cancel(testing.io) catch {};
 
     var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -1818,7 +1834,7 @@ test "an invalid response head fails without a retry" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Http, streamPrompt(&recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Http, streamPrompt(testing.io, &recorder, url, &abort, &diagnostics));
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     try testing.expectEqual(@as(usize, 1), requests);
 }
@@ -1844,10 +1860,10 @@ test "retryAfter parses numeric Retry-After only on 429 and 503" {
 test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sleeping" {
     const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nconnection: close\r\ncontent-length: " ++
         "4\r\n\r\nwait";
-    var server = try listen();
+    var server = try listen(testing.io);
     defer server.deinit(testing.io);
     var requests: usize = 0;
-    var task = try testing.io.concurrent(serveResponses, .{ &server, &.{limited}, &requests });
+    var task = try testing.io.concurrent(serveResponses, .{ testing.io, &server, &.{limited}, &requests });
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
@@ -1855,7 +1871,7 @@ test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sle
     defer recorder.deinit();
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.Provider, streamPrompt(&recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Provider, streamPrompt(testing.io, &recorder, url, &abort, &diagnostics));
     try testing.expect(diagnostics.retryable);
     try testing.expectEqual(@as(?u64, 5000), diagnostics.retry_after_ms);
     try testing.expectEqualStrings("HTTP 429 (retry after 5s): wait", diagnostics.message());
@@ -1865,18 +1881,23 @@ test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sle
 
 /// Serves `responses` sequentially (one per connection) while recording each
 /// incoming request.
-fn serveKept(server: *std.Io.net.Server, responses: []const []const u8, requests: *std.ArrayList([]u8)) !void {
+fn serveKept(
+    io: std.Io,
+    server: *std.Io.net.Server,
+    responses: []const []const u8,
+    requests: *std.ArrayList([]u8),
+) !void {
     while (true) {
-        const connection = try server.accept(testing.io);
-        defer connection.close(testing.io);
+        const connection = try server.accept(io);
+        defer connection.close(io);
         var read_buffer: [4096]u8 = undefined;
-        var reader = connection.reader(testing.io, &read_buffer);
+        var reader = connection.reader(io, &read_buffer);
         var request: std.ArrayList(u8) = .empty;
         defer request.deinit(testing.allocator);
         try readRequest(&reader.interface, &request);
         try requests.append(testing.allocator, try request.toOwnedSlice(testing.allocator));
         const at = requests.items.len - 1;
-        try reply(connection, if (at < responses.len) responses[at] else "unexpected request\r\n\r\n");
+        try reply(io, connection, if (at < responses.len) responses[at] else "unexpected request\r\n\r\n");
     }
 }
 
@@ -1905,14 +1926,17 @@ test "a thread that the server cannot continue is created again, with the beta h
         "\"text\":\"ok\"}}\n\n" ++
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
         "data: {\"type\":\"message_stop\"}\n\n";
-    var server = try listen();
+    var server = try listen(testing.io);
     defer server.deinit(testing.io);
     var requests: std.ArrayList([]u8) = .empty;
     defer {
         for (requests.items) |request| testing.allocator.free(request);
         requests.deinit(testing.allocator);
     }
-    var task = try testing.io.concurrent(serveKept, .{ &server, &.{ created, gone, success, created }, &requests });
+    var task = try testing.io.concurrent(
+        serveKept,
+        .{ testing.io, &server, &.{ created, gone, success, created }, &requests },
+    );
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/messages", .{server.socket.address.getPort()});
@@ -2024,14 +2048,17 @@ test "rejected continuation retries full history once" {
         },
     };
     for (cases) |case| {
-        var server = try listen();
+        var server = try listen(testing.io);
         defer server.deinit(testing.io);
         var requests: std.ArrayList([]u8) = .empty;
         defer {
             for (requests.items) |request| testing.allocator.free(request);
             requests.deinit(testing.allocator);
         }
-        var task = try testing.io.concurrent(serveKept, .{ &server, &.{ stored, case.second, case.third }, &requests });
+        var task = try testing.io.concurrent(
+            serveKept,
+            .{ testing.io, &server, &.{ stored, case.second, case.third }, &requests },
+        );
         defer task.cancel(testing.io) catch {};
         var url_buffer: [64]u8 = undefined;
         const url = try std.mem.print(
@@ -2105,7 +2132,7 @@ test "rejected continuation retries full history once" {
 }
 
 test "a refused connection is an HTTP error with a detail" {
-    var closed = try listen();
+    var closed = try listen(testing.io);
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{closed.socket.address.getPort()});
     closed.deinit(testing.io);
@@ -2115,7 +2142,7 @@ test "a refused connection is an HTTP error with a detail" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Http, streamPrompt(&recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Http, streamPrompt(testing.io, &recorder, url, &abort, &diagnostics));
     try testing.expect(diagnostics.message().len > 0);
     try testing.expect(diagnostics.retryable);
 }
@@ -2189,10 +2216,10 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
         .{ .response = overloaded, .err = error.Provider, .retryable = true, .contains = "model overloaded" },
     };
     for (cases) |case| {
-        var server = try listen();
+        var server = try listen(testing.io);
         defer server.deinit(testing.io);
         var requests: usize = 0;
-        var task = try testing.io.concurrent(serveResponses, .{ &server, &.{case.response}, &requests });
+        var task = try testing.io.concurrent(serveResponses, .{ testing.io, &server, &.{case.response}, &requests });
         defer task.cancel(testing.io) catch {};
         var url_buffer: [64]u8 = undefined;
         const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
@@ -2200,7 +2227,7 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        try testing.expectError(case.err, streamPrompt(&recorder, url, &abort, &diagnostics));
+        try testing.expectError(case.err, streamPrompt(testing.io, &recorder, url, &abort, &diagnostics));
         try testing.expectEqual(case.retryable, diagnostics.retryable);
         try testing.expectEqual(case.retry_after_ms, diagnostics.retry_after_ms);
         try testing.expect(std.mem.find(u8, diagnostics.message(), case.contains) != null);

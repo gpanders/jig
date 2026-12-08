@@ -1656,8 +1656,7 @@ test "http.Client evicts server-closed idle connection before reuse" {
     try testing.expectEqual(@as(u32, 2), accepted);
 }
 
-fn expectTlsCloseNotifyEviction(delayed: bool) !void {
-    const io = testing.io;
+fn expectTlsCloseNotifyEviction(io: Io, delayed: bool) !void {
     var listener = try listenLoopback(io);
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
@@ -1748,11 +1747,11 @@ fn expectTlsCloseNotifyEviction(delayed: bool) !void {
 }
 
 test "http.Client evicts pooled TLS connection after server sends close_notify" {
-    try expectTlsCloseNotifyEviction(false);
+    try expectTlsCloseNotifyEviction(testing.io, false);
 }
 
 test "http.Client evicts pooled TLS connection after delayed close_notify in kernel socket" {
-    try expectTlsCloseNotifyEviction(true);
+    try expectTlsCloseNotifyEviction(testing.io, true);
 }
 
 test "http.Client evicts pooled connections past max_idle_age" {

@@ -552,6 +552,7 @@ test "a tail keeps the end of a long stream" {
 
 /// Keeps the text that a child reports when its core ended.
 const Ending = struct {
+    io: Io,
     happened: Io.Event = .unset,
     text: ?[]const u8 = null,
 
@@ -567,12 +568,12 @@ const Ending = struct {
     fn send(ctx: *anyopaque, text: []const u8) bool {
         const self: *Ending = @ptrCast(@alignCast(ctx));
         self.text = text;
-        self.happened.set(testing.io);
+        self.happened.set(self.io);
         return true;
     }
 
     fn wait(self: *Ending) ![]const u8 {
-        try self.happened.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        try self.happened.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
         return self.text.?;
     }
 };
@@ -580,7 +581,7 @@ const Ending = struct {
 test "a core that does not end after its input closed is killed and reaped once its time is up" {
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -605,13 +606,15 @@ test "a core that does not end after its input closed is killed and reaped once 
 /// An io whose tasks of a group fail to start after `left` of them.
 const LimitedIo = struct {
     var vtable: Io.VTable = undefined;
+    var inner: *const Io.VTable = undefined;
     var left: usize = 0;
 
-    fn io(calls: usize) Io {
-        vtable = testing.io.vtable.*;
+    fn io(base: Io, calls: usize) Io {
+        inner = base.vtable;
+        vtable = base.vtable.*;
         vtable.groupConcurrent = groupConcurrent;
         left = calls;
-        return .{ .userdata = testing.io.userdata, .vtable = &vtable };
+        return .{ .userdata = base.userdata, .vtable = &vtable };
     }
 
     fn groupConcurrent(
@@ -623,19 +626,19 @@ const LimitedIo = struct {
     ) Io.ConcurrentError!void {
         if (left == 0) return error.ConcurrencyUnavailable;
         left -= 1;
-        return testing.io.vtable.groupConcurrent(userdata, group, context, context_alignment, start);
+        return inner.groupConcurrent(userdata, group, context, context_alignment, start);
     }
 };
 
 test "a core whose stop cannot start a timer is killed and reaped at once" {
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     // In `stop`, the wait starts; the timer does not.
     const child = try Child.start(
         testing.allocator,
-        LimitedIo.io(1),
+        LimitedIo.io(testing.io, 1),
         &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" },
         .inherit,
         null,
@@ -653,8 +656,8 @@ test "a core whose stop cannot start a timer is killed and reaped at once" {
 }
 
 /// Kills the process whose id the file at `path` holds.
-fn killListed(dir: Io.Dir, path: []const u8) !void {
-    const text = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(32));
+fn killListed(io: Io, dir: Io.Dir, path: []const u8) !void {
+    const text = try dir.readFileAlloc(io, path, testing.allocator, .limited(32));
     defer testing.allocator.free(text);
     // ziglint-ignore: Z026
     std.posix.kill(try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, "\n"), 10), .KILL) catch {};
@@ -665,7 +668,7 @@ test "exited core reports stderr even while child keeps stderr open" {
     defer tmp.cleanup();
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -678,7 +681,7 @@ test "exited core reports stderr even while child keeps stderr open" {
         ending.sink(),
     );
     defer child.stop();
-    defer killListed(tmp.dir, "pid") catch {};
+    defer killListed(testing.io, tmp.dir, "pid") catch {};
     child.setPatience(.fromMilliseconds(100));
 
     try testing.expectEqualStrings("boom", try ending.wait());
@@ -689,7 +692,7 @@ test "stop gives up on held stdout without reporting an unexpected end" {
     defer tmp.cleanup();
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -701,7 +704,7 @@ test "stop gives up on held stdout without reporting an unexpected end" {
         messages.deliveries(),
         ending.sink(),
     );
-    defer killListed(tmp.dir, "pid") catch {};
+    defer killListed(testing.io, tmp.dir, "pid") catch {};
     child.setPatience(.fromMilliseconds(100));
     const started = Io.Timestamp.now(testing.io, .awake);
 
@@ -720,19 +723,19 @@ const TestCore = struct {
     tmp: helpers.TempDir,
     environ: std.process.Environ.Map = undefined,
     exe: [:0]const u8 = "",
-    messages: Messages = .{ .io = testing.io, .skip = helpers.isState },
-    ending: Ending = .{},
+    messages: Messages = undefined,
+    ending: Ending = undefined,
     child: ?*Child = null,
 
-    fn init(self: *TestCore) !void {
+    fn init(self: *TestCore, io: Io) !void {
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
-        self.tmp = try helpers.TempDir.init(testing.io);
+        self.tmp = try helpers.TempDir.init(io);
         errdefer self.tmp.cleanup();
         self.environ = try self.tmp.env(self.arena());
-        self.exe = try builtJig(testing.io);
-        self.messages = .{ .io = testing.io, .skip = helpers.isState };
-        self.ending = .{};
+        self.exe = try builtJig(io);
+        self.messages = .{ .io = io, .skip = helpers.isState };
+        self.ending = .{ .io = io };
         self.child = null;
     }
 
@@ -741,8 +744,8 @@ const TestCore = struct {
     }
 
     fn writeInit(self: *TestCore, data: []const u8) !void {
-        try self.tmp.dir.createDirPath(testing.io, "jig");
-        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data = data });
+        try self.tmp.dir.createDirPath(self.tmp.io, "jig");
+        try self.tmp.dir.writeFile(self.tmp.io, .{ .sub_path = "jig/init.lua", .data = data });
     }
 
     fn start(self: *TestCore, args: []const []const u8) !void {
@@ -751,7 +754,7 @@ const TestCore = struct {
         @memcpy(argv[1..], args);
         self.child = try Child.start(
             testing.allocator,
-            testing.io,
+            self.tmp.io,
             argv,
             .{ .dir = self.tmp.dir },
             &self.environ,
@@ -789,7 +792,7 @@ const TestCore = struct {
 
 test "the built jig serve --stdio is a core that answers a prompt and ends on stop" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" });
     try tc.attachAndRun("ping");
@@ -811,6 +814,7 @@ test "the built jig serve --stdio is a core that answers a prompt and ends on st
 
 /// A client on a core's socket. Do not move it after `init`.
 const SocketClient = struct {
+    io: Io,
     stream: Io.net.Stream,
     in_buffer: [4096]u8 = undefined,
     out_buffer: [4096]u8 = undefined,
@@ -822,8 +826,7 @@ const SocketClient = struct {
 
     /// Connects to the socket at `path`, which a starting core may not have
     /// made yet, and passes the core's messages to `messages`.
-    fn init(self: *SocketClient, path: []const u8, messages: *Messages) !void {
-        const io = testing.io;
+    fn init(self: *SocketClient, io: Io, path: []const u8, messages: *Messages) !void {
         const address = try runtime.unixAddress(path);
         const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(10));
         const stream = while (true) break address.connect(io) catch |err| switch (err) {
@@ -834,7 +837,7 @@ const SocketClient = struct {
             },
             else => return err,
         };
-        self.* = .{ .stream = stream };
+        self.* = .{ .io = io, .stream = stream };
         self.reader = stream.reader(io, &self.in_buffer);
         self.writer = stream.writer(io, &self.out_buffer);
         self.end = .{ .gpa = testing.allocator, .io = io, .out = &self.writer.interface };
@@ -850,7 +853,7 @@ const SocketClient = struct {
     }
 
     fn deinit(self: *SocketClient) void {
-        const io = testing.io;
+        const io = self.io;
         // ziglint-ignore: Z026
         self.stream.shutdown(io, .both) catch {};
         // ziglint-ignore: Z026
@@ -862,26 +865,26 @@ const SocketClient = struct {
 };
 
 /// The socket path of the core serving session `id`.
-fn socketOf(arena: Allocator, environ: *const std.process.Environ.Map, id: []const u8) ![]const u8 {
-    const root = try runtime.rootPath(arena, testing.io, environ, id);
+fn socketOf(arena: Allocator, io: Io, environ: *const std.process.Environ.Map, id: []const u8) ![]const u8 {
+    const root = try runtime.rootPath(arena, io, environ, id);
     return Io.Dir.path.join(arena, &.{ root, runtime.socket_name });
 }
 
 /// Polls until a live core appears under `environ`'s runtime parent and returns its socket path.
-fn waitForSocket(arena: Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
-    const parent = try runtime.runtimeParent(arena, testing.io, environ);
-    const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+fn waitForSocket(arena: Allocator, io: Io, environ: *const std.process.Environ.Map) ![]const u8 {
+    const parent = try runtime.runtimeParent(arena, io, environ);
+    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
     while (true) {
-        const cores = try runtime.liveCores(arena, testing.io, parent);
+        const cores = try runtime.liveCores(arena, io, parent);
         if (cores.len > 0) return cores[0].socket;
-        if (Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.Timeout;
-        try Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+        if (Io.Clock.awake.now(io).compare(.gt, deadline)) return error.Timeout;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
     }
 }
 
 test "a second client finds a core by its session and gets its transcript through the core's socket" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     const arena = tc.arena();
     var watcher: Messages = .{ .io = testing.io, .skip = helpers.isState };
@@ -893,7 +896,7 @@ test "a second client finds a core by its session and gets its transcript throug
 
     const parent = try runtime.runtimeParent(arena, testing.io, &tc.environ);
     var client: SocketClient = undefined;
-    try client.init((try runtime.liveSocket(arena, testing.io, parent, id)).?, &watcher);
+    try client.init(testing.io, (try runtime.liveSocket(arena, testing.io, parent, id)).?, &watcher);
     defer client.deinit();
     try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
     try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
@@ -906,7 +909,7 @@ test "a second client finds a core by its session and gets its transcript throug
 
 test "a core spawned with a client runs for a UI on its socket after that client hangs up" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     const arena = tc.arena();
     var watcher: Messages = .{ .io = testing.io, .skip = helpers.isState };
@@ -917,7 +920,7 @@ test "a core spawned with a client runs for a UI on its socket after that client
     const id = try arena.dupe(u8, try rootId(&tc.messages));
 
     var client: SocketClient = undefined;
-    try client.init(try socketOf(arena, &tc.environ, id), &watcher);
+    try client.init(testing.io, try socketOf(arena, testing.io, &tc.environ, id), &watcher);
     var connected = true;
     defer if (connected) client.deinit();
     try client.send(.{ .attach = .{} });
@@ -953,7 +956,7 @@ test "Child.disconnect leaves a core running for another attached client" {
     defer messages.deinit();
     var watcher: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer watcher.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -972,7 +975,7 @@ test "Child.disconnect leaves a core running for another attached client" {
     const id = try arena.dupe(u8, try rootId(&messages));
 
     var client: SocketClient = undefined;
-    try client.init(try socketOf(arena, &environ, id), &watcher);
+    try client.init(testing.io, try socketOf(arena, testing.io, &environ, id), &watcher);
     defer client.deinit();
     try client.send(.{ .attach = .{} });
     try watcher.waitFor(.response, 1);
@@ -1016,7 +1019,7 @@ test "the built jig serve runs without a client until a stop" {
     defer first.deinit();
     var second: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer second.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -1029,11 +1032,11 @@ test "the built jig serve runs without a client until a stop" {
         ending.sink(),
     );
     defer child.stop();
-    const path = try waitForSocket(arena, &environ);
+    const path = try waitForSocket(arena, testing.io, &environ);
 
     {
         var client: SocketClient = undefined;
-        try client.init(path, &first);
+        try client.init(testing.io, path, &first);
         defer client.deinit();
         try client.send(.{ .attach = .{} });
         try first.waitFor(.response, 1);
@@ -1041,7 +1044,7 @@ test "the built jig serve runs without a client until a stop" {
         try first.waitFor(.response, 2);
     }
     var client: SocketClient = undefined;
-    try client.init(path, &second);
+    try client.init(testing.io, path, &second);
     defer client.deinit();
     try client.send(.{ .attach = .{} });
     try second.waitFor(.response, 1);
@@ -1053,7 +1056,7 @@ test "the built jig serve runs without a client until a stop" {
 test "a core runs in a new process group" {
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
 
     const child = try Child.start(
@@ -1075,7 +1078,7 @@ extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
 
 test "a core that cannot start reports why" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--session", "nope" });
     try testing.expect(std.mem.startsWith(u8, try tc.ending.wait(), "cannot continue session nope"));
@@ -1127,7 +1130,7 @@ test "the built jig ends when the client hangs up" {
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
 
     const child = try Child.start(
@@ -1171,7 +1174,7 @@ test "resuming a saved session with title and usage exits with no allocator leak
 
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
 
     const child = try Child.start(
@@ -1224,7 +1227,7 @@ test "serve resumes automatically when journal ends with a restart record" {
 
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
 
     const child = try Child.start(
@@ -1270,7 +1273,7 @@ test "adopted core answers requests and stop reaps its PID" {
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
 
     const ours, const theirs = try socketPair();
@@ -1343,7 +1346,7 @@ fn checkAdopt(io: Io, dir: []const u8) !void {
     defer serving.cancel(io) catch {};
     var messages: Messages = .{ .io = io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = io };
     defer ending.deinit();
 
     const stream = try address.connect(io);
@@ -1370,7 +1373,7 @@ test "a core that writes its problems to a log file reports them when it ends" {
     const log = try Io.Dir.path.join(arena, &.{ tmp.path(), "core.log" });
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
 
     const child = try Child.start(
@@ -1404,7 +1407,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
 
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -1448,6 +1451,7 @@ test "a child whose reader cannot start is stopped before start fails" {
     const Limited = struct {
         var left: usize = 0;
         var vtable: Io.VTable = undefined;
+        var inner: Io = undefined;
         var ready: []const u8 = "";
         var failed: Io.Timestamp = undefined;
 
@@ -1461,17 +1465,17 @@ test "a child whose reader cannot start is stopped before start fails" {
         ) Io.ConcurrentError!*Io.AnyFuture {
             if (left == 0) {
                 for (0..5000) |_| {
-                    const pid = Io.Dir.cwd().readFileAlloc(testing.io, ready, testing.allocator, .limited(32)) catch "";
+                    const pid = Io.Dir.cwd().readFileAlloc(inner, ready, testing.allocator, .limited(32)) catch "";
                     defer testing.allocator.free(pid);
                     if (std.mem.endsWith(u8, pid, "\n")) break;
                     // ziglint-ignore: Z026
-                    Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+                    Io.sleep(inner, .fromMilliseconds(1), .awake) catch {};
                 }
-                failed = Io.Clock.awake.now(testing.io);
+                failed = Io.Clock.awake.now(inner);
                 return error.ConcurrencyUnavailable;
             }
             left -= 1;
-            return testing.io.vtable.concurrent(
+            return inner.vtable.concurrent(
                 userdata,
                 result_len,
                 result_alignment,
@@ -1489,6 +1493,7 @@ test "a child whose reader cannot start is stopped before start fails" {
         &.{ buffer[0..try tmp.dir.realPath(testing.io, &buffer)], "ready" },
     );
     defer testing.allocator.free(ready);
+    Limited.inner = testing.io;
     Limited.vtable = testing.io.vtable.*;
     Limited.vtable.concurrent = Limited.concurrent;
     Limited.left = 1;
@@ -1496,7 +1501,7 @@ test "a child whose reader cannot start is stopped before start fails" {
     const io: Io = .{ .userdata = testing.io.userdata, .vtable = &Limited.vtable };
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
 
     try testing.expectError(
@@ -1540,7 +1545,7 @@ test "a core compresses its session file when it ends and a new core goes on wit
     }) |argv| {
         var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
         defer messages.deinit();
-        var ending: Ending = .{};
+        var ending: Ending = .{ .io = testing.io };
         defer ending.deinit();
         const child = try Child.start(
             testing.allocator,
@@ -1590,7 +1595,7 @@ test "a core compresses its session file when it ends and a new core goes on wit
 
 test "the built jig restarts into a new core that goes on with the session and shows it again" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
     const core = tc.child.?.sink();
@@ -1628,7 +1633,7 @@ test "the built jig restarts into a new core that goes on with the session and s
 
 test "built jig reports unusable provider while working with another" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.writeInit(
         \\jig.providers["hosted"] = { url = "https://llm.example/${HOSTED_ACCOUNT}/v1", models = { big = {} } }
@@ -1671,7 +1676,7 @@ test "a core that restarts before the first prompt keeps the model that it start
     }, 0..) |argv, case| {
         var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
         defer messages.deinit();
-        var ending: Ending = .{};
+        var ending: Ending = .{ .io = testing.io };
         defer ending.deinit();
         const child = try Child.start(
             testing.allocator,
@@ -1726,7 +1731,7 @@ test "a core that restarts before the first prompt keeps the model that it start
 
 test "built jig runs init.lua defaults, notices and hooks" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.tmp.dir.createDirPath(testing.io, "jig");
     try tc.tmp.dir.writeFile(testing.io, .{
@@ -1784,7 +1789,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
 
 test "built jig --no-init skips init.lua" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.writeInit("jig.notify('loaded')");
     try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" });
@@ -1794,7 +1799,7 @@ test "built jig --no-init skips init.lua" {
 
 test "the built jig freezes Lua tool and hook registration after init" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.writeInit(
         \\local runs = 0
@@ -1847,7 +1852,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     }) |case| {
         var messages: Messages = .{ .io = testing.io };
         defer messages.deinit();
-        var ending: Ending = .{};
+        var ending: Ending = .{ .io = testing.io };
         defer ending.deinit();
         const child = try Child.start(
             testing.allocator,
@@ -1871,10 +1876,10 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     }
 }
 
-fn expectSigned(arena: Allocator, path: []const u8) !void {
+fn expectSigned(arena: Allocator, io: Io, path: []const u8) !void {
     const checked = try std.process.run(
         arena,
-        testing.io,
+        io,
         .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", path } },
     );
     errdefer std.debug.print("{s}", .{checked.stderr});
@@ -1903,7 +1908,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
 
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -1930,7 +1935,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expectEqual(@as(?u32, @intCast(child.process.id.?)), runtime.readPid(io, root));
 
     try dir.rename("program", dir, "old-program", io);
-    try expectSigned(arena, launcher);
+    try expectSigned(arena, testing.io, launcher);
     try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
     try dir.writeFile(io, .{ .sub_path = marker, .data = "old runtime" });
     const old_launcher = try dir.openFile(io, launcher, .{});
@@ -1953,7 +1958,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const launcher2 = try Io.Dir.path.join(arena, &.{ root2, sandbox.launcher_name });
     try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
     try testing.expect((try dir.statFile(io, launcher2, .{})).inode != signed.inode);
-    try expectSigned(arena, launcher2);
+    try expectSigned(arena, testing.io, launcher2);
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
     try testing.expect(core.send(.{ .id = 3, .method = .{ .restart = .{} } }));
@@ -2027,7 +2032,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
 
     var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
     defer messages.deinit();
-    var ending: Ending = .{};
+    var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
     const child = try Child.start(
         testing.allocator,
@@ -2084,13 +2089,13 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     try testing.expect(std.mem.find(u8, output, "nc=1") != null);
     const sid = try arena.dupe(u8, try rootId(&messages));
     const runtime_dir = try arena.print("{s}/jig/{s}", .{ environ.get("TMPDIR").?, sid });
-    try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime_dir, sandbox.launcher_name }));
-    try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime_dir, "bin/touch" }));
+    try expectSigned(arena, testing.io, try Io.Dir.path.join(arena, &.{ runtime_dir, sandbox.launcher_name }));
+    try expectSigned(arena, testing.io, try Io.Dir.path.join(arena, &.{ runtime_dir, "bin/touch" }));
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.writeInit(
         \\jig.agents.default = { model = "fake" }
@@ -2187,7 +2192,7 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
 
 test "built jig leaves sandbox off by default and includes jig.prompt sections" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     try tc.writeInit(
         \\jig.agents.default = { model = "fake" }
@@ -2219,7 +2224,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
 
 test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     const arena = tc.arena();
     const io = testing.io;
@@ -2266,7 +2271,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
 
 test "built jig includes context files and skills in prompt and warns on duplicate skill" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     const arena = tc.arena();
     const io = testing.io;
@@ -2318,7 +2323,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
 
 test "built jig with --log-file writes structured HTTP and retry logs" {
     var tc: TestCore = undefined;
-    try tc.init();
+    try tc.init(testing.io);
     defer tc.deinit();
     const arena = tc.arena();
     const io = testing.io;

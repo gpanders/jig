@@ -1343,6 +1343,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     const body = "{\"data\":[{\"id\":\"m1\"}]}";
     var server: catalog.TestServer = undefined;
     try server.start(
+        testing.io,
         std.fmt.comptimePrint(
             "HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
             .{ body.len, body },
@@ -1394,6 +1395,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
 }
 
 const CatalogTest = struct {
+    io: std.Io,
     tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
     env: std.process.Environ.Map,
@@ -1409,14 +1411,15 @@ const CatalogTest = struct {
 
     const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
 
-    fn init(self: *CatalogTest, response: []const u8, copy: ?catalog.Cached) !void {
+    fn init(self: *CatalogTest, io: std.Io, response: []const u8, copy: ?catalog.Cached) !void {
+        self.io = io;
         self.tmp = testing.tmpDir(.{});
         self.arena_state = .init(testing.allocator);
         const arena = self.arena_state.allocator();
         self.env = .init(testing.allocator);
-        try self.env.put("XDG_CACHE_HOME", try self.tmp.dir.realPathFileAlloc(testing.io, ".", arena));
-        if (copy) |cached| try catalog.save(arena, testing.io, try catalog.cachePath(arena, &self.env, "mock"), cached);
-        try self.server.start(response);
+        try self.env.put("XDG_CACHE_HOME", try self.tmp.dir.realPathFileAlloc(self.io, ".", arena));
+        if (copy) |cached| try catalog.save(arena, self.io, try catalog.cachePath(arena, &self.env, "mock"), cached);
+        try self.server.start(io, response);
         self.settings = .{
             .providers = try arena.dupe(
                 config.ProviderEntry,
@@ -1427,7 +1430,7 @@ const CatalogTest = struct {
         try self.catalogs.init(
             testing.allocator,
             arena,
-            testing.io,
+            self.io,
             &self.env,
             null,
             &self.settings,
@@ -1439,9 +1442,9 @@ const CatalogTest = struct {
         self.catalogs.loaded = &self.loaded;
         const name = if (copy == null) "mock/late" else "mock/s1";
         try self.catalogs.addPending(arena, &self.loaded, name);
-        self.script = .init(testing.io, &.{});
-        self.log = .{ .io = testing.io, .skip = helpers.isState };
-        self.core = try Core.init(testing.allocator, testing.io, .{
+        self.script = .init(self.io, &.{});
+        self.log = .{ .io = self.io, .skip = helpers.isState };
+        self.core = try Core.init(testing.allocator, self.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
             .registry = &.empty,
@@ -1474,7 +1477,7 @@ const CatalogTest = struct {
 
     fn noticesAfterRun(self: *CatalogTest, count: usize) ![]const []const u8 {
         self.catalogs.run(self.core);
-        if (count == 0) try testing.io.sleep(.fromMilliseconds(50), .awake) else try self.log.waitFor(.notice, count);
+        if (count == 0) try self.io.sleep(.fromMilliseconds(50), .awake) else try self.log.waitFor(.notice, count);
         self.log.collect();
         var texts: std.ArrayList([]const u8) = .empty;
         for (self.log.events.items) |event| if (event == .notice) try texts.append(
@@ -1491,7 +1494,7 @@ const listed_copy: catalog.Cached = .{ .body = "{\"data\":[{\"id\":\"m1\"}]}", .
 test "failed catalog fetch clears pending wait or falls back to cached copy" {
     {
         var t: CatalogTest = undefined;
-        try t.init(failing_head, null);
+        try t.init(testing.io, failing_head, null);
         defer t.deinit();
         const texts = try t.noticesAfterRun(2);
         try testing.expectEqualStrings(
@@ -1503,7 +1506,7 @@ test "failed catalog fetch clears pending wait or falls back to cached copy" {
     }
     {
         var t: CatalogTest = undefined;
-        try t.init(failing_head, listed_copy);
+        try t.init(testing.io, failing_head, listed_copy);
         defer t.deinit();
         const texts = try t.noticesAfterRun(1);
         try testing.expectEqual(1, texts.len);
@@ -1515,7 +1518,7 @@ test "failed catalog fetch clears pending wait or falls back to cached copy" {
 test "a catalog whose body cannot be read, or a 304 without a copy, ends the wait for its model" {
     {
         var t: CatalogTest = undefined;
-        try t.init("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nnot json", null);
+        try t.init(testing.io, "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nnot json", null);
         defer t.deinit();
         const texts = try t.noticesAfterRun(2);
         try testing.expectEqualStrings(
@@ -1525,7 +1528,7 @@ test "a catalog whose body cannot be read, or a 304 without a copy, ends the wai
     }
     {
         var t: CatalogTest = undefined;
-        try t.init("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", null);
+        try t.init(testing.io, "HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", null);
         defer t.deinit();
         const texts = try t.noticesAfterRun(2);
         try testing.expectEqualStrings(
@@ -1538,7 +1541,7 @@ test "a catalog whose body cannot be read, or a 304 without a copy, ends the wai
 
 test "a catalog whose copy is current changes nothing" {
     var t: CatalogTest = undefined;
-    try t.init("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", listed_copy);
+    try t.init(testing.io, "HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", listed_copy);
     defer t.deinit();
     try testing.expectEqual(0, (try t.noticesAfterRun(0)).len);
     try testing.expect(std.mem.find(u8, try t.server.received(), "\r\nif-none-match: \"v1\"\r\n") != null);
@@ -1564,7 +1567,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
             "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
             .{ body.len, body },
         );
-        try server.start(reply);
+        try server.start(testing.io, reply);
         defer server.deinit();
 
         const auth_sources = [_]auth.Source{.{ .provider = "mock", .command = &.{ "printf", "cmd-secret\\n" } }};
@@ -1721,7 +1724,7 @@ test "a catalog keeps at most its first models, with a notice" {
         .{ if (index == 0) "" else ",", index },
     );
     try body.appendSlice(testing.allocator, "]}");
-    try t.init(failing_head, .{ .body = body.items });
+    try t.init(testing.io, failing_head, .{ .body = body.items });
     defer t.deinit();
     try testing.expectEqualStrings(
         "the catalog of mock has more than 4096 models; jig keeps the first 4096",
@@ -1845,8 +1848,8 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     try testing.expectEqual(expected.len, found);
 }
 
-fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]const []const u8 {
-    const ui = try tui.Tui.init(testing.allocator, testing.io);
+fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const u8) ![]const []const u8 {
+    const ui = try tui.Tui.init(testing.allocator, io);
     defer ui.deinit();
     const link = try core.connect(ui.deliveries(), null);
     defer link.close();
@@ -1858,12 +1861,12 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
         try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     }
     {
-        var watchdog: Watchdog(tui.Queue) = try .start(testing.io, &ui.events);
+        var watchdog: Watchdog(tui.Queue) = try .start(io, &ui.events);
         defer watchdog.stop();
         var running = false;
         var ended = false;
         while (!ended) {
-            const event = try ui.events.getOne(testing.io);
+            const event = try ui.events.getOne(io);
             if (prompt == null) {
                 ended = event == .core and event.core.message == .replay_end;
             } else if (event == .core and event.core.message == .status) {
@@ -1911,7 +1914,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         const core = try Core.init(testing.allocator, testing.io, options);
         defer core.deinit();
         try core.start();
-        break :before try shownRows(arena, core, "tools");
+        break :before try shownRows(arena, testing.io, core, "tools");
     };
 
     const reopened = try testing.allocator.create(Journal);
@@ -1923,7 +1926,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
-    const after = try shownRows(arena, core, null);
+    const after = try shownRows(arena, testing.io, core, null);
 
     var filled: usize = 0;
     for (before, after) |want, got| {

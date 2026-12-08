@@ -1436,11 +1436,11 @@ const Draw = struct {
     transcript: transcripts.Transcript,
     editor: editors.Editor,
 
-    fn init(self: *Draw, rows: u16, cols: u16) !void {
+    fn init(self: *Draw, io: std.Io, rows: u16, cols: u16) !void {
         self.transcript = transcripts.Transcript.init(testing.allocator);
         self.editor = editors.Editor.init(testing.allocator);
-        self.view = .init(testing.allocator, testing.io);
-        self.screen = .init(testing.allocator, testing.io);
+        self.view = .init(testing.allocator, io);
+        self.screen = .init(testing.allocator, io);
         self.screen.footer_rows = &.{&.{fake_footer}};
         try self.fixture.init(rows, cols);
     }
@@ -1526,7 +1526,7 @@ test "the marks of a new look replace those drawn before" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 20);
+    try draw_state.init(testing.io, 12, 20);
     defer draw_state.deinit();
     draw_state.user("hi");
     try draw_state.redraw();
@@ -1546,7 +1546,7 @@ test "a prompt is plain behind its bar and a reply has clean prose" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 20);
+    try draw_state.init(testing.io, 12, 20);
     defer draw_state.deinit();
     draw_state.user("hi");
     draw_state.assistant("pong");
@@ -1569,7 +1569,7 @@ test "assistant text is plain and thinking is italic" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 20);
+    try draw_state.init(testing.io, 12, 20);
     defer draw_state.deinit();
     draw_state.assistant("pong");
     draw_state.thinking("hm");
@@ -1590,7 +1590,7 @@ test "the calls of an open group take one row each, dimming completed calls and 
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(24, 34);
+    try draw_state.init(testing.io, 24, 34);
     defer draw_state.deinit();
     draw_state.tool("read", "a.txt", .running, "", "", false);
     draw_state.tool("read", "b.txt", .ok, "2 lines", "", false);
@@ -1616,7 +1616,7 @@ test "the calls of an open group take one row each, dimming completed calls and 
 
 test "a click on a group's row opens the group, and a click on a call opens only that call" {
     var draw_state: Draw = undefined;
-    try draw_state.init(20, 40);
+    try draw_state.init(testing.io, 20, 40);
     defer draw_state.deinit();
     const output = "hi\n[exit code 0, elapsed 1.20s]";
     draw_state.tool("bash", "echo hi", .ok, "1.20s", output, false);
@@ -1699,7 +1699,7 @@ test "a click on a group's row opens the group, and a click on a call opens only
 
 test "hitTest after setLook does not walk cleared memo surfaces" {
     var draw_state: Draw = undefined;
-    try draw_state.init(20, 40);
+    try draw_state.init(testing.io, 20, 40);
     defer draw_state.deinit();
     draw_state.assistant("hello world");
     try draw_state.redraw();
@@ -1720,7 +1720,7 @@ test "a drawn item shows its changes in the next frame" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 40);
+    try draw_state.init(testing.io, 12, 40);
     defer draw_state.deinit();
     draw_state.tool("bash", "echo hi", .ok, "1.23s", "hi", false);
     draw_state.assistant("po");
@@ -1755,7 +1755,7 @@ test "a collapsed call shows its summary and hides the output" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 40);
+    try draw_state.init(testing.io, 12, 40);
     defer draw_state.deinit();
     draw_state.tool("bash", "echo hi", .ok, "1.23s", "hi\n[exit code 0, elapsed 1.23s]", false);
 
@@ -1773,7 +1773,7 @@ test "notices are red for errors and yellow when interrupted" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 20);
+    try draw_state.init(testing.io, 12, 20);
     defer draw_state.deinit();
     draw_state.notice(.err, "bad");
     draw_state.notice(.warning, "stop");
@@ -1791,7 +1791,7 @@ test "retry notice renders wrapped in warning style and clears when null" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 24);
+    try draw_state.init(testing.io, 12, 24);
     defer draw_state.deinit();
     draw_state.view.retry_text = "Retrying (1/3) in 4s: HTTP 502: Bad gateway";
 
@@ -1826,7 +1826,7 @@ test "text wraps by display width and wide characters take two cells" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 11);
+    try draw_state.init(testing.io, 12, 11);
     defer draw_state.deinit();
     draw_state.assistant("\u{4f60}\u{597d}\u{4e16}\u{754c}\u{4f60}\u{597d}");
 
@@ -1864,7 +1864,7 @@ test "a queued prompt shows its first line and its sending agent behind a mark i
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 40);
+    try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
     draw_state.view.queued = &.{ .{ .text = "first\nmore" }, .{ .text = "second", .from = "s/2" } };
 
@@ -1887,7 +1887,7 @@ test "the status rows show borders, the spinner and the footer" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 40);
+    try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
 
@@ -1908,7 +1908,7 @@ test "prompt borders render segments over a rule with spinner frames" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 40);
+    try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
     const working: row_view.Segment = &.{
         .{ .text = " " },
@@ -1941,7 +1941,7 @@ test "an empty footer takes no rows" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 40);
+    try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
     draw_state.screen.footer_rows = &.{};
@@ -1958,7 +1958,7 @@ test "footer distributes one, two or three segments evenly across a row" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 20);
+    try draw_state.init(testing.io, 10, 20);
     defer draw_state.deinit();
 
     draw_state.screen.footer_rows = try footerRows(arena, &.{&.{"left"}});
@@ -1989,7 +1989,7 @@ test "each row of the footer is a row of the screen below the prompt" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 30);
+    try draw_state.init(testing.io, 10, 30);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
     draw_state.screen.footer_rows = try footerRows(arena, &.{ &.{ "one", "two" }, &.{"second"}, &.{} });
@@ -2009,7 +2009,7 @@ test "a window too short for every row of the footer keeps the prompt and shows 
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(5, 20);
+    try draw_state.init(testing.io, 5, 20);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
     draw_state.screen.footer_rows = try footerRows(arena, &.{ &.{"one"}, &.{"two"}, &.{"three"}, &.{"four"} });
@@ -2027,7 +2027,7 @@ test "footer span uses its role style and segments show only their first line" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 20);
+    try draw_state.init(testing.io, 10, 20);
     defer draw_state.deinit();
     const segments = try arena.alloc(row_view.Segment, 2);
     segments[0] = &.{.{ .text = "left\nbelow" }};
@@ -2048,7 +2048,7 @@ test "a footer too narrow for its segments leaves out the last ones and cuts the
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 30);
+    try draw_state.init(testing.io, 10, 30);
     defer draw_state.deinit();
     draw_state.screen.footer_rows = try footerRows(arena, &.{&.{ "fake · /tmp", "↑12k ↓1.2k", "4.3%/1M" }});
 
@@ -2069,7 +2069,7 @@ test "an expanded tool shows every line of its output" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(20, 20);
+    try draw_state.init(testing.io, 20, 20);
     defer draw_state.deinit();
     var output: std.ArrayList(u8) = .empty;
     for (0..5) |line| {
@@ -2097,7 +2097,7 @@ test "an open call shows its expanded call above its output, also while it runs"
 
     for ([_]transcripts.State{ .running, .ok }) |state| {
         var draw_state: Draw = undefined;
-        try draw_state.init(20, 40);
+        try draw_state.init(testing.io, 20, 40);
         defer draw_state.deinit();
         draw_state.tool("bash", "Count to two", state, "", "1\n2", true);
         const items = draw_state.transcript.items.items;
@@ -2125,7 +2125,7 @@ test "a notice wraps across lines" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 20);
+    try draw_state.init(testing.io, 12, 20);
     defer draw_state.deinit();
     draw_state.notice(.err, "a very long error message that will not fit\nand a second line");
 
@@ -2145,7 +2145,7 @@ test "the wheel and the page keys move the view and it follows the bottom again"
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(8, 20);
+    try draw_state.init(testing.io, 8, 20);
     defer draw_state.deinit();
     draw_state.assistant("one");
     draw_state.assistant("two");
@@ -2173,7 +2173,7 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 20);
+    try draw_state.init(testing.io, 10, 20);
     defer draw_state.deinit();
     const thumb = scrollbar_thumb;
     draw_state.assistant("one");
@@ -2210,7 +2210,7 @@ fn thumbRows(draw_state: *Draw) usize {
 
 test "the thumb of the scrollbar keeps its height over items of different heights" {
     var draw_state: Draw = undefined;
-    try draw_state.init(30, 20);
+    try draw_state.init(testing.io, 30, 20);
     defer draw_state.deinit();
     for (0..20) |_| draw_state.assistant("a\nb\nc\nd\ne\nf");
     for (0..20) |_| draw_state.assistant("x");
@@ -2225,7 +2225,7 @@ test "the thumb of the scrollbar keeps its height over items of different height
 
 test "a drag over the transcript selects its text in reverse and copies it on release" {
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 30);
+    try draw_state.init(testing.io, 10, 30);
     defer draw_state.deinit();
     draw_state.assistant("hello world");
     try draw_state.redraw();
@@ -2258,7 +2258,7 @@ test "the text regions of a drawn transcript come in the order of their rows" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var draw_state: Draw = undefined;
-    try draw_state.init(40, 60);
+    try draw_state.init(testing.io, 40, 60);
     defer draw_state.deinit();
     var look = draw_state.view.look;
     look.open_call_rows = 3;
@@ -2296,7 +2296,7 @@ test "the text regions of a drawn transcript come in the order of their rows" {
 
 test "a selection in a scrolled tool call stays with its text while the call scrolls" {
     var draw_state: Draw = undefined;
-    try draw_state.init(14, 30);
+    try draw_state.init(testing.io, 14, 30);
     defer draw_state.deinit();
     var look = draw_state.view.look;
     look.open_call_rows = 3;
@@ -2337,7 +2337,7 @@ test "a selection in a scrolled tool call stays with its text while the call scr
 
 test "a selection from the call of a box into its result copies both" {
     var draw_state: Draw = undefined;
-    try draw_state.init(14, 30);
+    try draw_state.init(testing.io, 14, 30);
     defer draw_state.deinit();
     var look = draw_state.view.look;
     look.open_call_rows = 4;
@@ -2366,7 +2366,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(8, 30);
+    try draw_state.init(testing.io, 8, 30);
     defer draw_state.deinit();
     for (0..12) |index| draw_state.assistant(try arena.print("line {d}", .{index}));
     draw_state.view.scrollUp(100);
@@ -2415,7 +2415,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
 
 test "double click copies word while triple click copies paragraph" {
     var draw_state: Draw = undefined;
-    try draw_state.init(8, 30);
+    try draw_state.init(testing.io, 8, 30);
     defer draw_state.deinit();
     draw_state.assistant("alpha beta gamma");
     try draw_state.redraw();
@@ -2453,7 +2453,7 @@ test "submitting jumps to the newest output" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(8, 20);
+    try draw_state.init(testing.io, 8, 20);
     defer draw_state.deinit();
     draw_state.assistant("one");
     draw_state.assistant("two");
@@ -2473,7 +2473,7 @@ test "the view follows a reply taller than the viewport" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(8, 20);
+    try draw_state.init(testing.io, 8, 20);
     defer draw_state.deinit();
     draw_state.assistant("one");
     // Two spaces end a line in Markdown.
@@ -2503,7 +2503,7 @@ test "a scrolled up view keeps its rows and follows again at the bottom" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(8, 20);
+    try draw_state.init(testing.io, 8, 20);
     defer draw_state.deinit();
     draw_state.assistant("one");
     draw_state.assistant("two");
@@ -2534,7 +2534,7 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 36);
+    try draw_state.init(testing.io, 10, 36);
     defer draw_state.deinit();
     for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| draw_state.assistant(msg);
 
@@ -2594,7 +2594,7 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(20, 20);
+    try draw_state.init(testing.io, 20, 20);
     defer draw_state.deinit();
     for (0..20) |line| {
         try draw_state.editor.insert("l");
@@ -2621,7 +2621,7 @@ test "the prompt wraps by the width method of the screen" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 8);
+    try draw_state.init(testing.io, 10, 8);
     defer draw_state.deinit();
     draw_state.fixture.screen.width_method = .unicode;
     try draw_state.editor.insert("❤️👩‍🚀👩‍🚀a");
@@ -2634,7 +2634,7 @@ test "the prompt wraps by the width method of the screen" {
 
 test "dialogs draw on a narrow screen" {
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 3);
+    try draw_state.init(testing.io, 12, 3);
     defer draw_state.deinit();
     var set: dialog_view.Dialogs = .init(testing.allocator);
     defer set.deinit();
@@ -2660,7 +2660,7 @@ test "a screen with more than 65535 cells draws" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(220, 300);
+    try draw_state.init(testing.io, 220, 300);
     defer draw_state.deinit();
     draw_state.assistant("hello");
 
@@ -2676,7 +2676,7 @@ test "rows that the prompt gives back to the transcript are blank" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 20);
+    try draw_state.init(testing.io, 10, 20);
     defer draw_state.deinit();
     try draw_state.editor.insert("a");
     try draw_state.editor.newline();
@@ -2770,7 +2770,7 @@ test "a row that fills the width at the end of the text moves the cursor to a ne
 
 test "toggleFocused toggles a multi-line event and ignores a single-line event" {
     var draw_state: Draw = undefined;
-    try draw_state.init(10, 40);
+    try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
 
     draw_state.transcript.apply(.{ .event = .{
@@ -2800,7 +2800,7 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(14, 40);
+    try draw_state.init(testing.io, 14, 40);
     defer draw_state.deinit();
     draw_state.assistant("hello");
     const raw_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
@@ -2835,7 +2835,7 @@ test "custom theme applies canvas bg/fg and colors chrome, transcript, selection
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 40);
+    try draw_state.init(testing.io, 12, 40);
     defer draw_state.deinit();
 
     var problem: []const u8 = "";

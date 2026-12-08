@@ -1114,19 +1114,20 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
 
 /// Sets the abort flag of `dir` once the command has created the file `started`.
 fn abortWhenStarted(dir: *tools.TestDir) void {
+    const io = dir.tmp.io;
     for (0..3000) |_| {
-        if (dir.tmp.dir.access(testing.io, "started", .{})) |_| break else |_| {}
+        if (dir.tmp.dir.access(io, "started", .{})) |_| break else |_| {}
         // ziglint-ignore: Z026
-        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch return;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch return;
     }
-    dir.abort.set(testing.io);
+    dir.abort.set(io);
 }
 
-fn actionAfter(actions: *tools.Actions, index: u8, ms: u64) void {
+fn actionAfter(io: std.Io, actions: *tools.Actions, index: u8, ms: u64) void {
     // ziglint-ignore: Z026
-    std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    std.Io.sleep(io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
     // ziglint-ignore: Z026
-    actions.putOneUncancelable(testing.io, index) catch {};
+    actions.putOneUncancelable(io, index) catch {};
 }
 
 fn actionIndex(name: []const u8) u8 {
@@ -1144,7 +1145,7 @@ test "stop action kills command process group and reports it in result" {
     dir.actions = &actions;
 
     const start = std.Io.Clock.awake.now(testing.io);
-    var stopper = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("stop"), 300 });
+    var stopper = try testing.io.concurrent(actionAfter, .{ testing.io, &actions, actionIndex("stop"), 300 });
     defer stopper.await(testing.io);
     const result = bash(&dir, "echo before; sleep 30 & wait", 60);
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
@@ -1520,7 +1521,7 @@ const Stopped = struct {
 
 /// Returns whether `pid` is alive (excluding zombies, which container PID 1 may
 /// never reap).
-fn running(pid: std.posix.pid_t) bool {
+fn running(io: std.Io, pid: std.posix.pid_t) bool {
     std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch return false;
     if (builtin.os.tag != .linux) {
         return true;
@@ -1528,7 +1529,7 @@ fn running(pid: std.posix.pid_t) bool {
     var path_buffer: [32]u8 = undefined;
     var stat_buffer: [512]u8 = undefined;
     const path = std.mem.print(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
-    const stat = std.Io.Dir.cwd().readFile(testing.io, path, &stat_buffer) catch return false;
+    const stat = std.Io.Dir.cwd().readFile(io, path, &stat_buffer) catch return false;
     const state = std.mem.findScalarLast(u8, stat, ')') orelse return true;
     return state + 2 >= stat.len or stat[state + 2] != 'Z';
 }
@@ -1604,7 +1605,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
         var gone = false;
         for (0..40) |_| {
-            if (!running(pid)) {
+            if (!running(testing.io, pid)) {
                 gone = true;
                 break;
             }
@@ -1927,9 +1928,9 @@ test "bash says why a command did not start when the sandbox profile is bad" {
     _ = try expectStatus(result.text, "[exit code 126, elapsed ");
 }
 
-fn sleepMs(ms: u64) void {
+fn sleepMs(io: std.Io, ms: u64) void {
     // ziglint-ignore: Z026
-    std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    std.Io.sleep(io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
 
 test "background bash returns job immediately and streams incremental output" {
@@ -1958,7 +1959,7 @@ test "background bash returns job immediately and streams incremental output" {
         if (jobs.running() == 0) {
             break;
         }
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     const first = dir.call("job__output", .{ .id = 1 });
     try testing.expect(!first.is_error);
@@ -1978,14 +1979,16 @@ test "background bash returns job immediately and streams incremental output" {
 test "failed job startup reaps the command without publishing a job" {
     const Reap = struct {
         threadlocal var pid: ?std.posix.pid_t = null;
+        threadlocal var inner: *const std.Io.VTable = undefined;
 
         fn kill(userdata: ?*anyopaque, child: *std.process.Child) void {
             pid = child.id;
-            testing.io.vtable.childKill(userdata, child);
+            inner.childKill(userdata, child);
         }
     };
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
+    Reap.inner = testing.io.vtable;
     var vtable = testing.io.vtable.*;
     vtable.childKill = Reap.kill;
     var ctx = dir.context();
@@ -2011,6 +2014,7 @@ test "failed job startup reaps the command without publishing a job" {
 
 test "a job finishes when its leader exits but another writer holds the pipe open" {
     const JobEnds = struct {
+        io: std.Io,
         done: std.Io.Event = .unset,
         incomplete: bool = false,
 
@@ -2026,12 +2030,12 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.incomplete = std.mem.find(u8, text, "output may be incomplete") != null;
-            self.done.set(testing.io);
+            self.done.set(self.io);
         }
     };
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
-    var ends: JobEnds = .{};
+    var ends: JobEnds = .{ .io = testing.io };
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     dir.jobs = &jobs;
@@ -2088,7 +2092,7 @@ test "job stop terminates job and marks output as stopped" {
     var out = dir.call("job__output", .{ .id = 1 });
     for (0..1000) |_| {
         if (std.mem.find(u8, out.text, "[job 1 was stopped after") != null) break;
-        sleepMs(10);
+        sleepMs(testing.io, 10);
         out = dir.call("job__output", .{ .id = 1 });
     }
     try testing.expect(std.mem.find(u8, out.text, "[job 1 was stopped after") != null);
@@ -2116,13 +2120,13 @@ test "a bash call runs until its command or job ends" {
     _ = dir.call("bash", .{ .command = "sleep 30", .cwd = dir.root, .background = true });
     for (0..200) |_| {
         if (calls.running(testing.io) == 1) break;
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     try testing.expectEqual(1, calls.running(testing.io));
     _ = dir.call("job__stop", .{ .id = 1 });
     for (0..1000) |_| {
         if (calls.running(testing.io) == 0) break;
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     try testing.expectEqual(0, calls.running(testing.io));
 }
@@ -2137,7 +2141,7 @@ test "the background action moves a running command into a job, with the output 
     var actions: tools.Actions = .init(&buffer);
     dir.actions = &actions;
 
-    var mover = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("background"), 200 });
+    var mover = try testing.io.concurrent(actionAfter, .{ testing.io, &actions, actionIndex("background"), 200 });
     defer mover.await(testing.io);
     const start = std.Io.Clock.awake.now(testing.io);
     const moved = bash(&dir, "printf 'a\\n\\342\\202'; sleep 0.8; printf '\\254b\\n'", 30);
@@ -2150,7 +2154,7 @@ test "the background action moves a running command into a job, with the output 
         if (jobs.running() == 0) {
             break;
         }
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     const out = dir.call("job__output", .{ .id = 1 });
     try testing.expect(std.mem.startsWith(u8, out.text, "\u{20AC}b\n[job 1 ended with exit code 0"));
@@ -2169,6 +2173,7 @@ test "a command in the background keeps all of its long output in a file" {
     try spillTo(&dir);
 
     const Trigger = struct {
+        io: std.Io,
         actions: *tools.Actions,
         seen: usize = 0,
         sent: bool = false,
@@ -2181,11 +2186,11 @@ test "a command in the background keeps all of its long output in a file" {
             if (!self.sent and self.seen > tools.max_output_bytes) {
                 self.sent = true;
                 // ziglint-ignore: Z026
-                self.actions.putOneUncancelable(testing.io, actionIndex("background")) catch {};
+                self.actions.putOneUncancelable(self.io, actionIndex("background")) catch {};
             }
         }
     };
-    var trigger: Trigger = .{ .actions = &actions };
+    var trigger: Trigger = .{ .io = testing.io, .actions = &actions };
     dir.output = .{ .ctx = &trigger, .send = Trigger.send };
     const moved = bash(&dir, "seq 1 20000; while [ ! -f go ]; do sleep 0.02; done; seq 20001 40000", 30);
     dir.output = null;
@@ -2194,7 +2199,7 @@ test "a command in the background keeps all of its long output in a file" {
     _ = try dir.write("go", "");
     for (0..500) |_| {
         if (jobs.running() == 0) break;
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     try testing.expectEqualStrings(try seqText(arena, 40000), try dir.read("session/output/call_1.txt"));
     const out = dir.call("job__output", .{ .id = 1 });
@@ -2207,7 +2212,7 @@ test "a command in the background keeps all of its long output in a file" {
     _ = dir.call("bash", .{ .command = "seq 1 15000", .background = true, .cwd = dir.root });
     for (0..500) |_| {
         if (jobs.running() == 0) break;
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     const expected_path_2 = try std.Io.Dir.path.join(arena, &.{ dir.spill.?.path, "call_2.txt" });
     const expected_note_2 = try arena.print("first 1000 bytes: {s}", .{expected_path_2});
@@ -2258,7 +2263,7 @@ test "background bash handoff spills output after CallState.arena is freed" {
 
     for (0..500) |_| {
         if (jobs.running() == 0) break;
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     const expected_path = try std.Io.Dir.path.join(dir.arena(), &.{ spill_path, "call_handoff.txt" });
     const expected_note = try dir.arena().print("first 1000 bytes: {s}", .{expected_path});
@@ -2270,6 +2275,7 @@ test "background bash handoff spills output after CallState.arena is freed" {
 
 test "a job reads again the start of a character that the output before it ends with" {
     const JobEnds = struct {
+        io: std.Io,
         done: std.Io.Event = .unset,
 
         const Self = @This();
@@ -2283,10 +2289,10 @@ test "a job reads again the start of a character that the output before it ends 
             _: tools.content.Body,
         ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            self.done.set(testing.io);
+            self.done.set(self.io);
         }
     };
-    var ends: JobEnds = .{};
+    var ends: JobEnds = .{ .io = testing.io };
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     jobs.listen(.{ .ctx = &ends, .send = JobEnds.send });
@@ -2367,6 +2373,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const JobEnds = struct {
+        io: std.Io,
         mutex: std.Io.Mutex = .init,
         lines: std.ArrayList([]const u8) = .empty,
 
@@ -2383,12 +2390,12 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
             const self: *Self = @ptrCast(@alignCast(ctx));
             _ = id;
             const copy = testing.allocator.dupe(u8, text) catch return;
-            self.mutex.lockUncancelable(testing.io);
-            defer self.mutex.unlock(testing.io);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
             self.lines.append(testing.allocator, copy) catch testing.allocator.free(copy);
         }
     };
-    var ends: JobEnds = .{};
+    var ends: JobEnds = .{ .io = testing.io };
     defer {
         for (ends.lines.items) |line| testing.allocator.free(line);
         ends.lines.deinit(testing.allocator);
@@ -2409,7 +2416,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
                 }
             } else |_| {}
         }
-        sleepMs(10);
+        sleepMs(testing.io, 10);
     }
     try testing.expectEqual(1, jobs.running());
     jobs.deinit();
@@ -2444,6 +2451,7 @@ test "background bash end events include short output inline and truncate long o
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const Capture = struct {
+        io: std.Io,
         lock: std.Io.Mutex = .init,
         done: std.Io.Event = .unset,
         lines: std.ArrayList([]const u8) = .empty,
@@ -2460,14 +2468,14 @@ test "background bash end events include short output inline and truncate long o
             _: tools.content.Body,
         ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            self.lock.lockUncancelable(testing.io);
-            defer self.lock.unlock(testing.io);
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
             // ziglint-ignore: Z026
             self.lines.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch {};
-            if (self.lines.items.len >= self.expected) self.done.set(testing.io);
+            if (self.lines.items.len >= self.expected) self.done.set(self.io);
         }
     };
-    var cap: Capture = .{ .expected = 2 };
+    var cap: Capture = .{ .io = testing.io, .expected = 2 };
     defer {
         for (cap.lines.items) |line| testing.allocator.free(line);
         cap.lines.deinit(testing.allocator);

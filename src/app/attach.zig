@@ -1038,7 +1038,7 @@ const testing = std.testing;
 
 test "the default TUI options round-trip through ui_attach and expand to the default chrome" {
     var t: extension.TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const options = try tuiOptions(&t, try attachTui(&t));
@@ -1081,7 +1081,7 @@ test "the default TUI options round-trip through ui_attach and expand to the def
 
 test "examples/tui set the footer with cache hit rate and add run time to the editor border" {
     var t: extension.TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.host.setModuleDirs(&.{"examples"});
     try t.loadClean("require(\"tui.footer\") require(\"tui.editor\")");
@@ -1122,7 +1122,7 @@ test "examples/tui set the footer with cache hit rate and add run time to the ed
 
 test "ui_attach hooks can assign a required theme module or tweak single theme slots" {
     var t: extension.TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     _ = try t.dir.write("themes/sample.lua",
@@ -1157,7 +1157,7 @@ test "ui_attach hooks can assign a required theme module or tweak single theme s
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x81, 0xa1, 0xc1 } }, look.theme.syntaxStyle(.keyword).fg);
 
     var partial: extension.TestHost = undefined;
-    try partial.init(.{});
+    try partial.init(testing.io, .{});
     defer partial.deinit();
     try partial.loadClean(
         \\jig.on("ui_attach", function(_, event)

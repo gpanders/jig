@@ -604,8 +604,13 @@ const test_p521_key_pem: [:0]const u8 =
     \\
 ;
 
-fn testHandshake(trust: *const TrustStore, host: []const u8, cert_pem: [:0]const u8, key_pem: [:0]const u8) !void {
-    const io = testing.io;
+fn testHandshake(
+    io: Io,
+    trust: *const TrustStore,
+    host: []const u8,
+    cert_pem: [:0]const u8,
+    key_pem: [:0]const u8,
+) !void {
     const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
@@ -653,8 +658,8 @@ test "Stream verifies P-521 root with P-384 and P-521 leaves and rejects bad cer
     try other_trust.initPem(test_other_root_pem);
     defer other_trust.deinit(testing.allocator);
 
-    try testHandshake(&p521_trust, "localhost", test_p384_leaf_pem, test_p384_key_pem);
-    try testHandshake(&p521_trust, "127.0.0.1", test_p521_leaf_pem, test_p521_key_pem);
+    try testHandshake(testing.io, &p521_trust, "localhost", test_p384_leaf_pem, test_p384_key_pem);
+    try testHandshake(testing.io, &p521_trust, "127.0.0.1", test_p521_leaf_pem, test_p521_key_pem);
 
     const cases = [_]struct { trust: *const TrustStore, host: []const u8, leaf: [:0]const u8, expected: Error }{
         .{
@@ -679,7 +684,7 @@ test "Stream verifies P-521 root with P-384 and P-521 leaves and rejects bad cer
     for (cases) |case| {
         try testing.expectError(
             case.expected,
-            testHandshake(case.trust, case.host, case.leaf, test_p384_key_pem),
+            testHandshake(testing.io, case.trust, case.host, case.leaf, test_p384_key_pem),
         );
     }
 }
@@ -696,7 +701,7 @@ test "TrustStore loads host OS root certificates and extra PEM file" {
     defer trust.deinit(testing.allocator);
     try testing.expect(trust.loaded_count > 1);
 
-    try testHandshake(&trust, "localhost", test_p384_leaf_pem, test_p384_key_pem);
+    try testHandshake(testing.io, &trust, "localhost", test_p384_leaf_pem, test_p384_key_pem);
 }
 
 test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {

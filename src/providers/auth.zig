@@ -1199,17 +1199,19 @@ test "credential file is private, round-trips entries and defaults to empty" {
 }
 
 const Cli = struct {
+    io: Io,
     tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
     path: []const u8,
     out: Io.Writer.Allocating,
     providers: []const config.ProviderEntry,
 
-    fn init(self: *Cli) !void {
+    fn init(self: *Cli, io: Io) !void {
+        self.io = io;
         self.tmp = testing.tmpDir(.{});
         self.arena_state = .init(testing.allocator);
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const root = buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)];
+        const root = buffer[0..try self.tmp.dir.realPath(io, &buffer)];
         self.path = try Io.Dir.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
         self.out = .init(testing.allocator);
         self.providers = &.{};
@@ -1227,7 +1229,7 @@ const Cli = struct {
         var input: Io.Reader = .fixed(typed);
         return command(
             self.arena_state.allocator(),
-            testing.io,
+            self.io,
             self.path,
             self.providers,
             args,
@@ -1253,13 +1255,13 @@ const Cli = struct {
     }
 
     fn stored(self: *Cli) !Store {
-        return load(self.arena_state.allocator(), testing.io, self.path);
+        return load(self.arena_state.allocator(), self.io, self.path);
     }
 };
 
 test "jig auth login stores entered key while preserving other entries" {
     var cli: Cli = undefined;
-    try cli.init();
+    try cli.init(testing.io);
     defer cli.deinit();
 
     try testing.expectEqual(0, try cli.run(&.{ "login", "acme" }, "secret-one\n"));
@@ -1279,7 +1281,7 @@ test "jig auth login stores entered key while preserving other entries" {
 
 test "jig auth login asks once for each var in the provider's url and headers" {
     var cli: Cli = undefined;
-    try cli.init();
+    try cli.init(testing.io);
     defer cli.deinit();
     cli.providers = &.{.{
         .name = "gw",
@@ -1330,7 +1332,7 @@ test "jig auth login asks once for each var in the provider's url and headers" {
 
 test "jig auth logout removes entry and prints usage on bad args" {
     var cli: Cli = undefined;
-    try cli.init();
+    try cli.init(testing.io);
     defer cli.deinit();
 
     _ = try cli.run(&.{ "login", "local" }, "key\n");

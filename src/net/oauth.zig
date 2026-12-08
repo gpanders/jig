@@ -1232,6 +1232,7 @@ test "canonicalResource normalizes URLs and isAllowedEndpoint enforces HTTPS out
 }
 
 const FakeOAuthServer = struct {
+    io: Io,
     server: Io.net.Server,
     task: Io.Future(void),
     clients: Io.Group = .init,
@@ -1249,10 +1250,11 @@ const FakeOAuthServer = struct {
     base_buf: [64]u8 = undefined,
     base_len: usize = 0,
 
-    fn start(self: *FakeOAuthServer) !void {
+    fn start(self: *FakeOAuthServer, io: Io) !void {
         const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
         self.* = .{
-            .server = address.listen(testing.io, .{}) catch |err| switch (err) {
+            .io = io,
+            .server = address.listen(io, .{}) catch |err| switch (err) {
                 error.Unexpected => return error.SkipZigTest,
                 else => |e| return e,
             },
@@ -1264,14 +1266,14 @@ const FakeOAuthServer = struct {
             .{self.server.socket.address.getPort()},
         ) catch unreachable;
         self.base_len = formatted.len;
-        self.task = try testing.io.concurrent(serve, .{self});
+        self.task = try self.io.concurrent(serve, .{self});
     }
 
     fn deinit(self: *FakeOAuthServer) void {
         self.stopped.store(true, .release);
-        self.task.cancel(testing.io);
-        self.clients.cancel(testing.io);
-        self.server.deinit(testing.io);
+        self.task.cancel(self.io);
+        self.clients.cancel(self.io);
+        self.server.deinit(self.io);
         if (self.registered_redirect.len > 0) testing.allocator.free(self.registered_redirect);
         if (self.last_verifier.len > 0) testing.allocator.free(self.last_verifier);
         if (self.last_resource.len > 0) testing.allocator.free(self.last_resource);
@@ -1284,15 +1286,15 @@ const FakeOAuthServer = struct {
 
     fn serve(self: *FakeOAuthServer) void {
         while (!self.stopped.load(.acquire)) {
-            const conn = self.server.accept(testing.io) catch return;
-            self.clients.concurrent(testing.io, handle, .{ self, conn }) catch {
-                conn.close(testing.io);
+            const conn = self.server.accept(self.io) catch return;
+            self.clients.concurrent(self.io, handle, .{ self, conn }) catch {
+                conn.close(self.io);
             };
         }
     }
 
     fn handle(self: *FakeOAuthServer, conn: Io.net.Stream) void {
-        defer conn.close(testing.io);
+        defer conn.close(self.io);
         // ziglint-ignore: Z026
         self.answer(conn) catch {};
     }
@@ -1300,8 +1302,8 @@ const FakeOAuthServer = struct {
     fn answer(self: *FakeOAuthServer, conn: Io.net.Stream) !void {
         var rbuf: [8192]u8 = undefined;
         var wbuf: [8192]u8 = undefined;
-        var reader = conn.reader(testing.io, &rbuf);
-        var writer = conn.writer(testing.io, &wbuf);
+        var reader = conn.reader(self.io, &rbuf);
+        var writer = conn.writer(self.io, &wbuf);
         var http: std.http.Server = .init(&reader.interface, &writer.interface);
         while (!self.stopped.load(.acquire)) {
             var req = http.receiveHead() catch return;
@@ -1343,8 +1345,8 @@ const FakeOAuthServer = struct {
                 const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
                 const redir = doc.object.get("redirect_uris").?.array.items[0].string;
                 {
-                    self.lock.lockUncancelable(testing.io);
-                    defer self.lock.unlock(testing.io);
+                    self.lock.lockUncancelable(self.io);
+                    defer self.lock.unlock(self.io);
                     if (self.registered_redirect.len > 0) testing.allocator.free(self.registered_redirect);
                     self.registered_redirect = try testing.allocator.dupe(u8, redir);
                 }
@@ -1377,8 +1379,8 @@ const FakeOAuthServer = struct {
             if (std.mem.eql(u8, k, "resource")) resource = v;
         }
         {
-            self.lock.lockUncancelable(testing.io);
-            defer self.lock.unlock(testing.io);
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
             if (verifier.len > 0) {
                 if (self.last_verifier.len > 0) testing.allocator.free(self.last_verifier);
                 self.last_verifier = try testing.allocator.dupe(u8, verifier);
@@ -1397,10 +1399,10 @@ const FakeOAuthServer = struct {
                 .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
             );
         } else if (std.mem.eql(u8, grant, "refresh_token")) {
-            self.lock.lockUncancelable(testing.io);
+            self.lock.lockUncancelable(self.io);
             self.refresh_count += 1;
             const count = self.refresh_count;
-            self.lock.unlock(testing.io);
+            self.lock.unlock(self.io);
             const body = if (self.rotate_refresh)
                 try arena.print(
                     "{{\"access_token\":\"acc-{d}\",\"refresh_token\":\"ref-{d}\"," ++
@@ -1433,7 +1435,7 @@ fn sendLoopbackCallback(client: *http_client.Client, url: []const u8) !void {
 
 test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-trip" {
     var fake: FakeOAuthServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
 
     var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
@@ -1459,12 +1461,12 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
     );
     const cb_port = flow.server.socket.address.getPort();
     const Sender = struct {
-        fn send(port: u16, redir: []const u8, full_cb: []const u8) void {
+        fn send(io: Io, port: u16, redir: []const u8, full_cb: []const u8) void {
             const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", port) catch return;
-            var idle = addr.connect(testing.io, .{ .mode = .stream }) catch return;
-            defer idle.close(testing.io);
+            var idle = addr.connect(io, .{ .mode = .stream }) catch return;
+            defer idle.close(io);
 
-            var c: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
+            var c: http_client.Client = .{ .allocator = testing.allocator, .io = io };
             defer c.deinit();
             const prefix_end = std.mem.find(u8, redir, "/callback").?;
             var buf: [256]u8 = undefined;
@@ -1478,7 +1480,7 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
             sendLoopbackCallback(&c, full_cb) catch {};
         }
     };
-    var bg = try testing.io.concurrent(Sender.send, .{ cb_port, flow.redirect_uri, cb_url });
+    var bg = try testing.io.concurrent(Sender.send, .{ testing.io, cb_port, flow.redirect_uri, cb_url });
     defer bg.cancel(testing.io);
 
     const stored = try flow.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics);
@@ -1502,7 +1504,7 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
 
 test "OAuth 2.1 rejects foreign PRM resource, missing S256, and iss mismatch" {
     var fake: FakeOAuthServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
 
     var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
@@ -1555,14 +1557,14 @@ test "OAuth 2.1 rejects foreign PRM resource, missing S256, and iss mismatch" {
         .{ flow.redirect_uri, flow.state },
     );
     const SendOne = struct {
-        fn run(u: []const u8) void {
-            var c: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
+        fn run(io: Io, u: []const u8) void {
+            var c: http_client.Client = .{ .allocator = testing.allocator, .io = io };
             defer c.deinit();
             // ziglint-ignore: Z026
             sendLoopbackCallback(&c, u) catch {};
         }
     };
-    var bg = try testing.io.concurrent(SendOne.run, .{bad_iss});
+    var bg = try testing.io.concurrent(SendOne.run, .{ testing.io, bad_iss });
     defer bg.cancel(testing.io);
     try testing.expectError(error.OAuth, flow.waitAndExchange(arena, 0, .fromSeconds(5), &diagnostics));
     bg.await(testing.io);

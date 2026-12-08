@@ -1184,8 +1184,8 @@ fn isLowerIdent(text: []const u8) bool {
     return true;
 }
 
-fn testLanguages() !Languages {
-    return Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+fn testLanguages(io: Io) !Languages {
+    return Languages.init(testing.allocator, io, &.{helpers.grammars_dir});
 }
 
 fn expectValidRanges(code: []const u8, ranges: []const Range) !void {
@@ -1217,7 +1217,7 @@ fn hasTokenKind(code: []const u8, ranges: []const Range, token: []const u8, kind
 }
 
 test "syntax: bundled grammars highlight expected token kinds" {
-    var languages = try testLanguages();
+    var languages = try testLanguages(testing.io);
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1316,7 +1316,7 @@ test "syntax: bundled grammars highlight expected token kinds" {
 }
 
 test "syntax: grammars load lazily and later overlapping patterns win" {
-    var languages = try testLanguages();
+    var languages = try testLanguages(testing.io);
     defer languages.deinit();
 
     try testing.expectEqual(@as(usize, 0), languages.entries.count());
@@ -1414,7 +1414,7 @@ test "syntax: defaultDir locates share/jig/grammars next to bin/jig" {
 }
 
 test "syntax: #match? and unknown predicates are skipped without failing" {
-    var languages = try testLanguages();
+    var languages = try testLanguages(testing.io);
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1436,7 +1436,7 @@ test "syntax: #match? and unknown predicates are skipped without failing" {
 }
 
 test "syntax: #eq?, #not-eq?, and #any-of? predicates filter captures" {
-    var languages = try testLanguages();
+    var languages = try testLanguages(testing.io);
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

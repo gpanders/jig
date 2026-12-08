@@ -1890,7 +1890,7 @@ const TestHost = extension.TestHost;
 
 test "path helpers join, split and resolve paths relative to cwd" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var environ: std.process.Environ.Map = .init(testing.allocator);
     defer environ.deinit();
@@ -1934,7 +1934,7 @@ test "path helpers join, split and resolve paths relative to cwd" {
 
 test "file helpers read, write, list, remove and return errors as values" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var environ: std.process.Environ.Map = .init(testing.allocator);
     defer environ.deinit();
@@ -1997,7 +1997,7 @@ test "file helpers read, write, list, remove and return errors as values" {
 
 test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode or huge files" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     t.host.cwd = t.dir.root;
     _ = try t.dir.write("mod.lua", "return x or 42");
@@ -2024,7 +2024,7 @@ test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode or 
 
 test "lines gives the lines of a file and closes it when the loop ends" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     t.host.cwd = t.dir.root;
     _ = try t.dir.write("three.txt", "a\n\nc\n");
@@ -2057,7 +2057,7 @@ test "lines gives the lines of a file and closes it when the loop ends" {
 
 test "exec passes stdin, cwd and env and ends its process group on timeout" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var environ: std.process.Environ.Map = .init(testing.allocator);
     defer environ.deinit();
@@ -2123,12 +2123,12 @@ test "exec passes stdin, cwd and env and ends its process group on timeout" {
 
     var abort: Latch = .{};
     const Setter = struct {
-        fn run(target: *Latch) void {
-            testing.io.sleep(.fromMilliseconds(30), .awake) catch return;
-            target.set(testing.io);
+        fn run(io: std.Io, target: *Latch) void {
+            io.sleep(.fromMilliseconds(30), .awake) catch return;
+            target.set(io);
         }
     };
-    var setter = try testing.io.concurrent(Setter.run, .{&abort});
+    var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &abort });
     defer setter.cancel(testing.io);
     try t.loadWith(
         \\local ok, err = jig.exec({ "sleep", "30" }, { timeout = 10 })
@@ -2138,7 +2138,7 @@ test "exec passes stdin, cwd and env and ends its process group on timeout" {
 
 test "exec waits without holding up other Lua code" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var gate: extension.CommandGate = undefined;
     try gate.init(&t);
@@ -2155,7 +2155,7 @@ test "exec waits without holding up other Lua code" {
 
 test "crypto hashes text and makes random ids and bytes" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\local crypto = jig.crypto
@@ -2171,7 +2171,7 @@ test "crypto hashes text and makes random ids and bytes" {
 
 test "time exposes now, monotonic, date, and interruptible sleep" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\local t1 = jig.time.now()
@@ -2200,12 +2200,12 @@ test "time exposes now, monotonic, date, and interruptible sleep" {
 
     var abort: Latch = .{};
     const Setter = struct {
-        fn run(target: *Latch) void {
-            testing.io.sleep(.fromMilliseconds(25), .awake) catch return;
-            target.set(testing.io);
+        fn run(io: std.Io, target: *Latch) void {
+            io.sleep(.fromMilliseconds(25), .awake) catch return;
+            target.set(io);
         }
     };
-    var setter = try testing.io.concurrent(Setter.run, .{&abort});
+    var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &abort });
     defer setter.cancel(testing.io);
     try t.loadWith(
         \\local t0 = jig.time.monotonic()
@@ -2216,7 +2216,7 @@ test "time exposes now, monotonic, date, and interruptible sleep" {
 
 test "time.sleep yields without blocking other Lua callbacks" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\local started = false

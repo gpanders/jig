@@ -408,6 +408,7 @@ const testing = std.testing;
 const helpers = @import("../testing.zig");
 
 const TestCore = struct {
+    io: Io,
     tmp: helpers.TempDir,
     socket_set: *Socket,
     socket: []const u8,
@@ -418,9 +419,10 @@ const TestCore = struct {
     wait: bool = false,
     abandoned: Io.Event = .unset,
 
-    fn init(self: *TestCore, arena: Allocator, ui: ?Ui) !void {
+    fn init(self: *TestCore, arena: Allocator, io: Io, ui: ?Ui) !void {
         self.* = .{
-            .tmp = try helpers.TempDir.init(testing.io),
+            .io = io,
+            .tmp = try helpers.TempDir.init(io),
             .socket_set = undefined,
             .socket = undefined,
             .ui = ui,
@@ -430,7 +432,7 @@ const TestCore = struct {
         self.socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
         self.socket_set = try Socket.listen(
             testing.allocator,
-            testing.io,
+            io,
             root,
             .{ .decider = .{ .ctx = self, .decide = decide }, .ui = self.ui },
         );
@@ -450,19 +452,15 @@ const TestCore = struct {
         _ = self.calls.fetchAdd(1, .acq_rel);
         if (self.wait) {
             while (!abandoned.isSet()) Io.sleep(
-                testing.io,
+                self.io,
                 .fromMilliseconds(1),
                 .awake,
             ) catch return .{ .verdict = .deny };
-            self.abandoned.set(testing.io);
+            self.abandoned.set(self.io);
         }
         return .{ .verdict = .allow, .path = "/bin/true", .env = self.env };
     }
 };
-
-fn sendRaw(arena: Allocator, socket: []const u8, line: []const u8) !?[]const u8 {
-    return sendRawOn(arena, testing.io, socket, line);
-}
 
 fn sendRawOn(arena: Allocator, io: Io, socket: []const u8, line: []const u8) !?[]const u8 {
     const stream = try (try unixAddress(socket)).connect(io);
@@ -497,17 +495,17 @@ test "the socket of the core answers a line of up to 1 MiB and closes on a longe
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var core: TestCore = undefined;
-    try core.init(arena, null);
+    try core.init(arena, testing.io, null);
     defer core.deinit();
 
-    const large = (try sendRaw(arena, core.socket, try checkLine(arena, 200 * 1024))).?;
+    const large = (try sendRawOn(arena, testing.io, core.socket, try checkLine(arena, 200 * 1024))).?;
     try testing.expectEqual(
         .allow,
         (try wire.readMessage(arena, large, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict,
     );
     try testing.expectEqual(200 * 1024, core.args.load(.acquire));
 
-    try testing.expectEqual(null, try sendRaw(arena, core.socket, try checkLine(arena, max_line)));
+    try testing.expectEqual(null, try sendRawOn(arena, testing.io, core.socket, try checkLine(arena, max_line)));
     try testing.expectEqual(1, core.calls.load(.acquire));
 }
 
@@ -516,26 +514,32 @@ test "the socket gives a client that is not a shim to the UI with its first line
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Echo = struct {
-        fn serve(_: *anyopaque, first: []const u8, stream: net.Stream, reader: *net.Stream.Reader) Io.Cancelable!void {
+        fn serve(
+            ctx: *anyopaque,
+            first: []const u8,
+            stream: net.Stream,
+            reader: *net.Stream.Reader,
+        ) Io.Cancelable!void {
+            const core: *TestCore = @ptrCast(@alignCast(ctx));
             var line: [64]u8 = undefined;
             const next = reader.interface.takeDelimiterInclusive('\n') catch return;
             const text = std.mem.print(&line, "{s} {s}", .{ first, next }) catch return;
             var out_buffer: [64]u8 = undefined;
-            var writer = stream.writer(testing.io, &out_buffer);
+            var writer = stream.writer(core.io, &out_buffer);
             writer.interface.writeAll(text) catch return;
             writer.interface.flush() catch return;
         }
     };
     var core: TestCore = undefined;
-    try core.init(arena, .{ .ctx = undefined, .serve = Echo.serve });
+    try core.init(arena, testing.io, .{ .ctx = &core, .serve = Echo.serve });
     defer core.deinit();
 
     const detach = "{\"id\":1,\"method\":\"detach\"}";
     try testing.expectEqualStrings(
         detach ++ " {\"id\":2,\"method\":\"stop\"}",
-        (try sendRaw(arena, core.socket, detach ++ "\n{\"id\":2,\"method\":\"stop\"}\n")).?,
+        (try sendRawOn(arena, testing.io, core.socket, detach ++ "\n{\"id\":2,\"method\":\"stop\"}\n")).?,
     );
-    const checked = (try sendRaw(arena, core.socket, try checkLine(arena, 1))).?;
+    const checked = (try sendRawOn(arena, testing.io, core.socket, try checkLine(arena, 1))).?;
     try testing.expectEqual(
         .allow,
         (try wire.readMessage(arena, checked, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict,
@@ -709,7 +713,7 @@ test "a check whose shim ends or sends more is abandoned" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var core: TestCore = undefined;
-    try core.init(arena, null);
+    try core.init(arena, testing.io, null);
     defer core.deinit();
     core.wait = true;
 
@@ -742,21 +746,22 @@ test "stop ends the checks that wait" {
     const arena = arena_state.allocator();
     const io = testing.io;
     const Waiter = struct {
+        io: Io,
         entered: Io.Event = .unset,
 
         const Self = @This();
 
         fn decide(ctx: *anyopaque, _: Allocator, _: Check, _: *const Abandoned) Allocator.Error!Checked {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            self.entered.set(testing.io);
+            self.entered.set(self.io);
             while (true) {
-                Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {
+                Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {
                     return .{ .verdict = .deny };
                 };
             }
         }
     };
-    var waiter: Waiter = .{};
+    var waiter: Waiter = .{ .io = io };
     var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const decider: Decider = .{ .ctx = &waiter, .decide = Waiter.decide };

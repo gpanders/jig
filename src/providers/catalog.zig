@@ -326,32 +326,33 @@ test "a model that is given wins over a remote one with the same name" {
 /// Serves one canned HTTP response on a local port and records the request.
 /// For tests.
 pub const TestServer = struct {
+    io: Io,
     server: Io.net.Server,
     response: []const u8,
     request: std.ArrayList(u8) = .empty,
     task: Io.Future(anyerror!void),
     url_buffer: [64]u8 = undefined,
 
-    pub fn start(self: *TestServer, response: []const u8) !void {
+    pub fn start(self: *TestServer, io: Io, response: []const u8) !void {
         const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
-        const server = address.listen(testing.io, .{}) catch |err| switch (err) {
+        const server = address.listen(io, .{}) catch |err| switch (err) {
             error.Unexpected => return error.SkipZigTest,
             else => |e| return e,
         };
-        self.* = .{ .server = server, .response = response, .task = undefined };
-        self.task = try testing.io.concurrent(respond, .{self});
+        self.* = .{ .io = io, .server = server, .response = response, .task = undefined };
+        self.task = try io.concurrent(respond, .{self});
     }
 
     pub fn deinit(self: *TestServer) void {
         // ziglint-ignore: Z026
-        self.task.cancel(testing.io) catch {};
-        self.server.deinit(testing.io);
+        self.task.cancel(self.io) catch {};
+        self.server.deinit(self.io);
         self.request.deinit(testing.allocator);
         self.* = undefined;
     }
 
     pub fn received(self: *TestServer) ![]const u8 {
-        try self.task.await(testing.io);
+        try self.task.await(self.io);
         return self.request.items;
     }
 
@@ -364,17 +365,17 @@ pub const TestServer = struct {
     }
 
     fn respond(self: *TestServer) anyerror!void {
-        const connection = try self.server.accept(testing.io);
-        defer connection.close(testing.io);
+        const connection = try self.server.accept(self.io);
+        defer connection.close(self.io);
         var read_buffer: [4096]u8 = undefined;
-        var reader = connection.reader(testing.io, &read_buffer);
+        var reader = connection.reader(self.io, &read_buffer);
         while (true) {
             const line = try reader.interface.takeDelimiterInclusive('\n');
             try self.request.appendSlice(testing.allocator, line);
             if (std.mem.eql(u8, line, "\r\n")) break;
         }
         var write_buffer: [4096]u8 = undefined;
-        var writer = connection.writer(testing.io, &write_buffer);
+        var writer = connection.writer(self.io, &write_buffer);
         try writer.interface.writeAll(self.response);
         try writer.interface.flush();
     }
@@ -403,15 +404,16 @@ fn fetchFrom(
         .headers = &.{.{ .name = "x-list", .value = "all" }},
         .parse = null,
     };
-    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = server.io };
     defer client.deinit();
-    return fetch(&client, arena, testing.io, request, etag, progress, .fromSeconds(5), reason);
+    return fetch(&client, arena, server.io, request, etag, progress, .fromSeconds(5), reason);
 }
 
 test "catalog fetch sends credentials, headers and etag while reporting progress" {
     const body = "{\"data\":[{\"id\":\"a\"}]}";
     var server: TestServer = undefined;
     try server.start(
+        testing.io,
         std.fmt.comptimePrint(
             "HTTP/1.1 200 OK\r\netag: \"v2\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
             .{ body.len, body },
@@ -449,20 +451,20 @@ test "catalog fetch handles 304 not modified and reports failure reasons" {
     var reason: []const u8 = "";
     {
         var server: TestServer = undefined;
-        try server.start("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n");
+        try server.start(testing.io, "HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n");
         defer server.deinit();
         try testing.expectEqual(Fetched.not_modified, try fetchFrom(arena, &server, "\"v1\"", null, &reason));
     }
     {
         var server: TestServer = undefined;
-        try server.start("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        try server.start(testing.io, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
         defer server.deinit();
         try testing.expectError(error.Failed, fetchFrom(arena, &server, null, null, &reason));
         try testing.expectEqualStrings("HTTP 404", reason);
     }
     {
         var server: TestServer = undefined;
-        try server.start("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n");
+        try server.start(testing.io, "HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n");
         defer server.deinit();
         try testing.expectError(error.Failed, fetchFrom(arena, &server, null, null, &reason));
         try testing.expectEqualStrings("HTTP 304 without a copy", reason);
@@ -474,6 +476,7 @@ test "a fetch does not follow a redirect, which would take the credential to ano
     defer arena_state.deinit();
     var server: TestServer = undefined;
     try server.start(
+        testing.io,
         "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\nconnection: " ++
             "close\r\n\r\n",
     );

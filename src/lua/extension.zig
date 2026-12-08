@@ -6539,12 +6539,12 @@ pub const TestHost = struct {
     /// The registry that `call` runs in, with every tool.
     made: registry.Registry = undefined,
 
-    pub fn init(self: *TestHost, options: Options) !void {
+    pub fn init(self: *TestHost, io: Io, options: Options) !void {
         self.arena_state = .init(testing.allocator);
         self.builder = try .init(self.arena_state.allocator());
-        self.host = try Host.create(testing.allocator, testing.io, &self.builder, options);
+        self.host = try Host.create(testing.allocator, io, &self.builder, options);
         self.host.startTimers();
-        self.dir = try tools.TestDir.init(testing.io);
+        self.dir = try tools.TestDir.init(io);
     }
 
     pub fn deinit(self: *TestHost) void {
@@ -6639,16 +6639,16 @@ pub const CommandGate = struct {
 pub fn waitForFile(t: *TestHost, name: []const u8) !void {
     const path = try Io.Dir.path.join(testing.allocator, &.{ t.dir.root, name });
     defer testing.allocator.free(path);
-    const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-    while (Io.Dir.cwd().access(testing.io, path, .{})) |_| break else |_| {
-        if (Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.TestUnexpectedResult;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    const deadline = Io.Clock.awake.now(t.dir.tmp.io).addDuration(.fromSeconds(5));
+    while (Io.Dir.cwd().access(t.dir.tmp.io, path, .{})) |_| break else |_| {
+        if (Io.Clock.awake.now(t.dir.tmp.io).compare(.gt, deadline)) return error.TestUnexpectedResult;
+        try t.dir.tmp.io.sleep(.fromMilliseconds(1), .awake);
     }
 }
 
 test "Lua tool exposes schema, receives table args and returns text" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool {
@@ -6696,7 +6696,7 @@ test "Lua tool exposes schema, receives table args and returns text" {
 
 test "execute returns nil with message/details on soft failure and forwards ctx.tools" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "refuse", execute = function() return nil, "no todo 9", { id = 9 } end }
@@ -6716,7 +6716,7 @@ test "execute returns nil with message/details on soft failure and forwards ctx.
 
 test "execute error returns traceback and leaves VM usable" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\local count = 0
@@ -6739,7 +6739,7 @@ test "execute error returns traceback and leaves VM usable" {
 
 test "init file error reports notice while keeping earlier registrations" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.load(
         \\jig.tool { name = "first", execute = function() return "one" end }
@@ -6760,7 +6760,7 @@ test "init file error reports notice while keeping earlier registrations" {
 
 test "a wrong argument to a jig function is an error that names the function and the field" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const cases = [_][2][]const u8{
         .{ "jig.tool { execute = function() end }", "init.lua:1: jig.tool: name must be a string" },
@@ -6782,7 +6782,7 @@ test "a wrong argument to a jig function is an error that names the function and
 
 test "interrupted Lua tool stops promptly and leaves VM usable" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "spin", execute = function(_, args)
@@ -6791,13 +6791,13 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
         \\end }
     );
     const Setter = struct {
-        fn run(flag: *Latch) void {
+        fn run(io: Io, flag: *Latch) void {
             // ziglint-ignore: Z026
-            Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
-            flag.set(testing.io);
+            Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
+            flag.set(io);
         }
     };
-    var setter = try testing.io.concurrent(Setter.run, .{&t.dir.abort});
+    var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &t.dir.abort });
     const started = Io.Timestamp.now(testing.io, .awake);
     const result = t.call("spin", "{\"forever\":true}");
     setter.await(testing.io);
@@ -6811,7 +6811,7 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
 
 test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
     var t: TestHost = undefined;
-    try t.init(.{ .memory_limit = 512 * 1024 });
+    try t.init(testing.io, .{ .memory_limit = 512 * 1024 });
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "hoard", execute = function(_, args)
@@ -6828,7 +6828,7 @@ test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
 
 test "jig.json round-trips Lua values and JSON text" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\local json = jig.json
@@ -6871,7 +6871,7 @@ const Shown = struct {
 
 test "the output of a tool that a Lua tool runs shows in the call of the Lua tool" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
     try t.loadClean(
@@ -6890,7 +6890,7 @@ test "the output of a tool that a Lua tool runs shows in the call of the Lua too
 
 test "jig.tool extends inherits renderers and plain replacement does not" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
@@ -6925,7 +6925,7 @@ test "jig.tool extends inherits renderers and plain replacement does not" {
 
 test "a Lua tool that returns what ctx.tools gave passes on its images" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const image = try t.dir.write("a.png", "\x89PNG\r\n\x1a\n");
     try t.loadClean(
@@ -6937,7 +6937,7 @@ test "a Lua tool that returns what ctx.tools gave passes on its images" {
 
 test "ctx.tools exposes tool renderers as functions returning spans" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
@@ -6972,7 +6972,7 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
 
 test "ctx.tools own name renders as replaced tool and defaults to raw without renderers" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
@@ -7013,7 +7013,7 @@ test "ctx.tools own name renders as replaced tool and defaults to raw without re
 
 test "ctx.tools in a render function blocks execute and filters to allowed tools" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Native = struct {
         fn allows(_: ?*const anyopaque, name: []const u8) bool {
@@ -7052,7 +7052,7 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
 
 test "replacement Lua tool runs in place of read and calls original via ctx.tools" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
@@ -7087,7 +7087,7 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
 
 test "replacement Lua tool for lua preserves nested call reporting and journal records" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const path = try t.dir.write("note.txt", "hello\n");
     try t.loadClean(
@@ -7151,7 +7151,7 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
 
 test "ctx.tools runs allowed tools through hooks without UI output" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     const Native = struct {
@@ -7201,7 +7201,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
 
 test "ctx.set activity updates agent activity in tools and hooks and clears with nil" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Recorder = struct {
         agent: []const u8 = "",
@@ -7264,7 +7264,7 @@ test "ctx.set activity updates agent activity in tools and hooks and clears with
 
 test "jig.tools returns a fresh schema copy on each access" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\assert(jig.tools.nope == nil)
@@ -7346,7 +7346,7 @@ fn noopTool(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const
 
 test "rendercall and renderresult customize collapsed, open, nil and default tool display" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool {
@@ -7407,7 +7407,7 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
 
 test "a render function that fails shows as a tool without one, with a notice" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "broken", execute = function() return "ok" end, rendercall = function() error("no call")
@@ -7448,12 +7448,12 @@ test "a render function that fails shows as a tool without one, with a notice" {
         \\}
     );
     const Late = struct {
-        fn abort(target: *Latch) void {
-            testing.io.sleep(.fromSeconds(5), .awake) catch return;
-            target.set(testing.io);
+        fn abort(io: Io, target: *Latch) void {
+            io.sleep(.fromSeconds(5), .awake) catch return;
+            target.set(io);
         }
     };
-    var late = try testing.io.concurrent(Late.abort, .{&t.dir.abort});
+    var late = try testing.io.concurrent(Late.abort, .{ testing.io, &t.dir.abort });
     defer late.cancel(testing.io);
     const endless = t.call("endless", "{}");
     try testing.expect(!endless.is_error);
@@ -7463,7 +7463,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
 
 test "rendercall runs while a Lua tool waits in a call of ctx.tools" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Inner = struct {
         var made: registry.Registry = undefined;
@@ -7488,28 +7488,28 @@ test "rendercall runs while a Lua tool waits in a call of ctx.tools" {
 
 test "a render task that is canceled stays canceled" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "shown", execute = function() return "" end, rendercall = function() return "shown" end }
     );
     const made = t.builder.registry();
     const Rendering = struct {
-        fn run(from: *const registry.Registry) Io.Cancelable!void {
+        fn run(io: Io, from: *const registry.Registry) Io.Cancelable!void {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
             // ziglint-ignore: Z026
             _ = from.renderCall(arena_state.allocator(), .{}, "shown", "{}") catch {};
-            try Io.sleep(testing.io, .fromSeconds(5), .awake);
+            try Io.sleep(io, .fromSeconds(5), .awake);
         }
     };
-    var task = try testing.io.concurrent(Rendering.run, .{&made});
+    var task = try testing.io.concurrent(Rendering.run, .{ testing.io, &made });
     try testing.expectError(error.Canceled, task.cancel(testing.io));
 }
 
 test "a Lua tool runs while another waits in a call of ctx.tools, from the task that waits or another" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Native = struct {
         var made: registry.Registry = undefined;
@@ -7541,7 +7541,7 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
 
 test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes meanwhile both finish" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Gate = struct {
         var started: Io.Event = .unset;
@@ -7572,7 +7572,7 @@ test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes 
 
 test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Native = struct {
         var made: registry.Registry = undefined;
@@ -7635,7 +7635,7 @@ const Notices = struct {
 
 test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\started, ended, turns_ended = 0, 0, 0
@@ -7698,7 +7698,7 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
 
 test "ui_attach hooks update default UI options in order and ignore failing hooks" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -7736,7 +7736,7 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
 
 test "a function in UI options fails the ui_attach hook and leaves the options as they were" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -7754,7 +7754,7 @@ test "a function in UI options fails the ui_attach hook and leaves the options a
 
 test "a hook waits for a command while other Lua code runs" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var gate: CommandGate = undefined;
     try gate.init(&t);
@@ -7770,7 +7770,7 @@ test "a hook waits for a command while other Lua code runs" {
 
 test "failing Lua hook reports its location and failed tool_result withholds result" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -7814,7 +7814,7 @@ fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Noti
 
 test "turn_start hooks edit event.prompt and jig.prompt adds sections per request" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.prompt.rules = { "Run the tests." }
@@ -7858,7 +7858,7 @@ test "turn_start hooks edit event.prompt and jig.prompt adds sections per reques
 
 test "turn_start hooks remove or edit tools in event.tools" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.on("turn_start", function(_, event)
@@ -7939,7 +7939,7 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
     };
     for (cases) |case| {
         var t: TestHost = undefined;
-        try t.init(.{});
+        try t.init(testing.io, .{});
         defer t.deinit();
         var notices: Notices = .{};
         defer notices.deinit();
@@ -7955,7 +7955,7 @@ test "turn_start does not parse or encode untouched tool schemas" {
     const CountingAllocator = @import("../base/CountingAllocator.zig");
 
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.on("turn_start", function(_, _) end)
@@ -8009,7 +8009,7 @@ test "turn_start does not parse or encode untouched tool schemas" {
 
 test "lazy turn_start event supports pairs, replacements, nil validation, and post-hook access" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -8090,7 +8090,7 @@ test "lazy turn_start event supports pairs, replacements, nil validation, and po
 
 test "a Lua tool_call hook that fails keeps the call from running" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -8109,15 +8109,15 @@ test "a Lua tool_call hook that fails keeps the call from running" {
     try testing.expectEqualStrings("the hook init.lua:2 failed in tool_call: Lua", notices.lines.items[0].text);
 }
 
-fn interruptAndLeak(tool_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+fn interruptAndLeak(tool_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
     const abort: *Latch = @ptrCast(@alignCast(tool_.ctx.?));
-    abort.set(testing.io);
+    abort.set(ctx.io);
     return tools.plainResult(arena, "partial output sk-1", true);
 }
 
 test "short tool_result hook runs after interrupt while slow hook withholds result" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.on("tool_result", function(_, event)
@@ -8158,7 +8158,7 @@ test "short tool_result hook runs after interrupt while slow hook withholds resu
 
 test "a Lua tool_result hook that catches the interrupt withholds the result" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.on("tool_result", function(_, event)
@@ -8188,7 +8188,7 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
 
 test "jig.notify buffers notices during init and sends immediately once running" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -8217,7 +8217,7 @@ test "jig.notify buffers notices during init and sends immediately once running"
 
 test "jig.providers seeds core defaults and lets Lua add, edit or remove entries" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const defaults: Host.Settings = .{
@@ -8323,7 +8323,7 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
 
 test "provider catalog parse function builds models and survives round trip" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     try t.host.setSettings(.{});
@@ -8404,7 +8404,7 @@ test "provider catalog parse function builds models and survives round trip" {
 
 test "jig.auth seeds core sources and lets Lua add or edit them" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const defaults: Host.Settings = .{ .auth = &.{.{ .provider = "cloud", .env = "CLOUD_TOKEN" }} };
@@ -8447,7 +8447,7 @@ test "jig.auth seeds core sources and lets Lua add or edit them" {
 
 test "ctx.set updates title, model, and thinking for the agent and ctx.title reads it back" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Chooser = struct {
         agent: std.ArrayList(u8) = .empty,
@@ -8544,7 +8544,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
 
 test "unreadable provider or model emits notice and keeps defaults" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const defaults: Host.Settings = .{ .providers = &.{.{ .name = "cloud", .url = "https://cloud.example/v1" }} };
@@ -8586,7 +8586,7 @@ test "unreadable provider or model emits notice and keeps defaults" {
 
 test "jig settings seed defaults and read back init.lua changes" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const defaults: Host.Settings = .{
@@ -8616,7 +8616,7 @@ test "jig settings seed defaults and read back init.lua changes" {
 
 test "jig.compaction reads defaults and per-model overrides" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     try t.host.setSettings(.{});
@@ -8642,7 +8642,7 @@ test "jig.compaction reads defaults and per-model overrides" {
 
 test "jig.mcp sorts servers by name and reports missing url or command field" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     try t.host.setSettings(.{});
@@ -8701,7 +8701,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
 
 test "jig.agents reads agents by name" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
@@ -8749,7 +8749,7 @@ test "jig.agents reads agents by name" {
 
 test "jig.limits reads its defaults and updated limits" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
@@ -8765,7 +8765,7 @@ test "jig.limits reads its defaults and updated limits" {
 
 test "jig.limits treats nil fields and table replacement omissions as unlimited" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
@@ -8787,7 +8787,7 @@ test "jig.limits treats nil fields and table replacement omissions as unlimited"
 
 test "jig.compaction with a field that jig does not know gives a notice and the defaults" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean("jig.compaction.reserv = 5");
@@ -8798,7 +8798,7 @@ test "jig.compaction with a field that jig does not know gives a notice and the 
 
 test "jig.lua reads lua tool limit defaults and overrides" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
@@ -8822,7 +8822,7 @@ test "jig.lua reads lua tool limit defaults and overrides" {
 
 test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.sandbox = {
@@ -8854,7 +8854,7 @@ test "jig.sandbox.commands gives each command its rules or a deny with a reason,
 
 test "a command of the sandbox can ask the user, with or without command rules, or be a function" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.sandbox = {
@@ -8874,7 +8874,7 @@ test "a command of the sandbox can ask the user, with or without command rules, 
 
 test "a function of the sandbox decides each run from its arguments and directory" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.sandbox = {
@@ -8931,7 +8931,7 @@ test "a function of the sandbox decides each run from its arguments and director
 
 test "a function of the sandbox gets the context of the agent whose call runs the command" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Agents = struct {
         const def: agents.Definition = .{ .name = "default", .description = "" };
@@ -8967,7 +8967,7 @@ test "a function of the sandbox gets the context of the agent whose call runs th
 
 test "a function of the sandbox decides while a Lua tool runs the tool that it replaced" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     // As bash does when a command of the sandbox runs: it waits for the decision.
     const Inner = struct {
@@ -9002,7 +9002,7 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
 
 test "unreadable sandbox command emits notice and clears rules" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const wrong = [_]struct { []const u8, []const u8 }{
         .{
@@ -9054,7 +9054,7 @@ test "unreadable sandbox command emits notice and clears rules" {
 
 test "invalid settings fall back to defaults with notices and nil clears lists" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const defaults: Host.Settings = .{
@@ -9083,7 +9083,7 @@ test "invalid settings fall back to defaults with notices and nil clears lists" 
 
 test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const defaults: Host.Settings = .{};
@@ -9100,7 +9100,7 @@ test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.host.setPaths(
         .{
@@ -9126,7 +9126,7 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
 
     // A place that jig cannot find is nil, and the table is there before the core sets it.
     var fresh: TestHost = undefined;
-    try fresh.init(.{});
+    try fresh.init(testing.io, .{});
     defer fresh.deinit();
     try fresh.loadClean("assert(jig.paths and jig.paths.config == nil)");
     try t.host.setPaths(.{ .program = "/usr/bin/jig" });
@@ -9135,7 +9135,7 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
 
 test "jig.platform exposes the compile-time host OS and architecture" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(std.fmt.comptimePrint(
         \\assert(type(jig.platform) == "table")
@@ -9146,7 +9146,7 @@ test "jig.platform exposes the compile-time host OS and architecture" {
 
 test "a Lua tool can have guidelines for the system prompt" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "lookup", prompt = { "Look a word up before you use it.", "Say where it came from." },
@@ -9174,7 +9174,7 @@ test "a Lua tool can have guidelines for the system prompt" {
 
 test "init.lua loads from a file and requires modules from the module directories, the first one winning" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     _ = try t.dir.write("words.lua", "return { greeting = 'hi' }");
     _ = try t.dir.write("pack/init.lua", "return { name = 'pack' }");
@@ -9200,7 +9200,7 @@ test "init.lua loads from a file and requires modules from the module directorie
 }
 
 fn testLoadFile(t: *TestHost, path: []const u8) !void {
-    const source = Io.Dir.cwd().readFileAlloc(testing.io, path, t.dir.arena(), .limited(16 * 1024 * 1024)) catch |err|
+    const source = Io.Dir.cwd().readFileAlloc(t.dir.tmp.io, path, t.dir.arena(), .limited(16 * 1024 * 1024)) catch |err|
         if (err == error.FileNotFound) return else return err;
     const name = try t.dir.arena().printSentinel("@{s}", .{Io.Dir.path.basename(path)}, 0);
     try t.host.loadSource(source, name);
@@ -9208,7 +9208,7 @@ fn testLoadFile(t: *TestHost, path: []const u8) !void {
 
 test "example extensions load and run their tools and hooks" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     // The tests run in the root of the repository.
     try t.host.setModuleDirs(&.{"examples"});
@@ -9325,7 +9325,7 @@ test "example extensions load and run their tools and hooks" {
 
 test "Lua tools declare background mode, run in background as coroutines, and read ctx.jobs" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     _ = try t.dir.write("hello.txt", "world");
     try t.loadClean(
@@ -9409,7 +9409,7 @@ test "Lua tools declare background mode, run in background as coroutines, and re
 
 test "Lua tool sees ctx.background and does not leak background to sub-tool calls" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool {
@@ -9450,7 +9450,7 @@ test "Lua tool sees ctx.background and does not leak background to sub-tool call
 
 test "Lua wrapper replacing bash runs background=true via handoff without timeout and preserves exit code" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const note_path = try t.dir.write("note.txt", "ok\n");
     try t.loadClean(
@@ -9506,7 +9506,7 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
 
 test "Lua tool prompt function builds guidelines from ctx.tools and falls back on error" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool {
@@ -9570,7 +9570,7 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
 
 test "jig.tool extends inherits all omitted fields, supports derived names, and rejects unknown base" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const path = try t.dir.write("note.txt", "hello\n");
@@ -9711,7 +9711,7 @@ const FixedUsage = struct {
 
 test "jig.usage reports session and per-model metrics and zeros before core runs" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\local usage, count = jig.usage(), 0
@@ -9751,7 +9751,7 @@ test "jig.usage reports session and per-model metrics and zeros before core runs
 
 test "callbacks receive context with time, cwd, session and model" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     t.host.cwd = "/start";
     try t.loadClean(
@@ -9795,7 +9795,7 @@ test "callbacks receive context with time, cwd, session and model" {
 
 test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's directory" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     t.host.cwd = t.dir.root;
     const arena = t.dir.arena();
@@ -9820,7 +9820,7 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
 
 test "ctx.agent is a copy of the agent of the call" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool {
@@ -9866,7 +9866,7 @@ test "ctx.agent is a copy of the agent of the call" {
 
 test "custom events run namespaced handlers in order, isolate errors, yield, and respect ctx" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -9973,7 +9973,7 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
 
 test "custom event emit propagates hook timeouts instead of swallowing them" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -9996,7 +9996,7 @@ test "custom event emit propagates hook timeouts instead of swallowing them" {
 
 test "jig.converter matches MIME types, supports data/path/string/fallthrough, and validates specs" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -10102,7 +10102,7 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
 
 test "the example project extension finds the main workspace of jj and the main worktree of git" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     try t.host.setModuleDirs(&.{"examples"});
@@ -10157,7 +10157,7 @@ test "the example project extension finds the main workspace of jj and the main 
 
 test "a change_directory hook gets the old and new directory and the ctx of the agent that moved" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\moves = {}
@@ -10205,7 +10205,7 @@ const FakeActor = struct {
 
 test "assigning a key of jig.var publishes its value" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.load(
@@ -10232,7 +10232,7 @@ test "assigning a key of jig.var publishes its value" {
 
 test "an action that fails gives a notice" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean("jig.action { name = 'unlucky', label = 'Unlucky', execute = function() error('no luck') end }");
     const caller = t.host.caller();
@@ -10246,26 +10246,30 @@ fn callAction(t: *TestHost, function: i32, args_json: []const u8) !void {
 }
 
 fn callActionFrom(t: *TestHost, function: i32, args_json: []const u8, peer: ?u32) !void {
-    var ended: Io.Event = .unset;
+    var ended: EndedEvent = .{ .io = t.dir.tmp.io };
     const caller = t.host.caller();
-    try caller.call(caller.ctx, function, args_json, peer, "", endedBy(&ended));
-    try ended.wait(testing.io);
+    try caller.call(caller.ctx, function, args_json, peer, "", ended.callback());
+    try ended.event.wait(ended.io);
 }
 
-/// Sets `event` once the work ended.
-fn endedBy(event: *Io.Event) Ended {
-    const Set = struct {
-        fn run(ctx: *anyopaque) void {
-            const set: *Io.Event = @ptrCast(@alignCast(ctx));
-            set.set(testing.io);
-        }
-    };
-    return .{ .ctx = event, .run = Set.run };
-}
+/// An event that is set once the work ended.
+const EndedEvent = struct {
+    io: Io,
+    event: Io.Event = .unset,
+
+    fn callback(self: *EndedEvent) Ended {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(ctx: *anyopaque) void {
+        const self: *EndedEvent = @ptrCast(@alignCast(ctx));
+        self.event.set(self.io);
+    }
+};
 
 test "the function of an action runs until it is stopped" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     t.host.cwd = t.dir.root;
     try t.loadClean(
@@ -10273,18 +10277,18 @@ test "the function of an action runs until it is stopped" {
         \\  assert(jig.fs.write('started', '')); while true do end
         \\end }
     );
-    var ended: Io.Event = .unset;
+    var ended: EndedEvent = .{ .io = testing.io };
     const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
     try waitForFile(&t, "started");
     caller.stop(caller.ctx);
-    try ended.wait(testing.io);
+    try ended.event.wait(testing.io);
     try testing.expect(std.mem.find(u8, t.lastNotice(), "interrupted") != null);
 }
 
 test "the function of an action gets the context of the agent that runs it" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const Agents = struct {
         const Self = @This();
@@ -10310,10 +10314,10 @@ test "the function of an action gets the context of the agent that runs it" {
         \\  seen = { id = ctx.agent and ctx.agent.id, cwd = ctx.cwd, model = ctx.model }
         \\end }
     );
-    var ended: Io.Event = .unset;
+    var ended: EndedEvent = .{ .io = testing.io };
     const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", endedBy(&ended));
-    try ended.wait(testing.io);
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", ended.callback());
+    try ended.event.wait(testing.io);
     try t.host.vm.run(
         \\assert(seen.id == "s/2", tostring(seen.id))
         \\assert(seen.cwd == "/work/child", seen.cwd)
@@ -10323,18 +10327,18 @@ test "the function of an action gets the context of the agent that runs it" {
 
 test "the host stops the functions of actions that run when it ends" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
-    var ended: Io.Event = .unset;
+    var ended: EndedEvent = .{ .io = testing.io };
     const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
     t.deinit();
-    try testing.expect(ended.isSet());
+    try testing.expect(ended.event.isSet());
 }
 
 test "an action waits for a command while other Lua code runs" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var gate: CommandGate = undefined;
     try gate.init(&t);
@@ -10351,7 +10355,7 @@ test "an action waits for a command while other Lua code runs" {
 
 test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var fake: FakeActor = .{ .hints = &.{
         .{ .name = "bash.background", .label = "run in background" },
@@ -10392,7 +10396,7 @@ test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
 
 test "jig.action registers, replaces, validates and exposes custom actions" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.loadClean(
@@ -10483,7 +10487,7 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
     defer rec.calls.deinit(testing.allocator);
 
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     t.host.core = .{ .ctx = &rec, .run_ui_action = Recorder.run };
 
@@ -10526,6 +10530,7 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
 
 /// Records the dialogs that a host opens and closes.
 const FakeDialoger = struct {
+    io: Io,
     lock: Io.Mutex = .init,
     arena: std.heap.ArenaAllocator = .init(testing.allocator),
     next: u32 = 1,
@@ -10538,8 +10543,8 @@ const FakeDialoger = struct {
 
     fn open(ctx: *anyopaque, dialog: dialogs.Dialog, _: dialogs.Handler) Allocator.Error!u32 {
         const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var copy = try dialog.dupe(self.arena.allocator());
         copy.id = self.next;
         self.next += 1;
@@ -10549,8 +10554,8 @@ const FakeDialoger = struct {
 
     fn close(ctx: *anyopaque, id: u32) void {
         const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         self.closed.append(self.arena.allocator(), id) catch {}; // ziglint-ignore: Z026
     }
 
@@ -10560,20 +10565,20 @@ const FakeDialoger = struct {
     }
 
     fn last(self: *FakeDialoger) dialogs.Dialog {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         return self.opened.items[self.opened.items.len - 1];
     }
 
     fn openedCount(self: *FakeDialoger) usize {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         return self.opened.items.len;
     }
 
     fn closedContains(self: *FakeDialoger, id: u32) bool {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         return std.mem.findScalar(u32, self.closed.items, id) != null;
     }
 };
@@ -10584,17 +10589,17 @@ fn pickOption(comptime index: u32) dialogs.Answer {
 }
 
 fn deliver(t: *TestHost, reply: dialogs.Reply) void {
-    var ended: Io.Event = .unset;
+    var ended: EndedEvent = .{ .io = t.dir.tmp.io };
     const handler = t.host.dialogHandler();
-    handler.deliver(handler.ctx, reply, endedBy(&ended)) catch return;
-    ended.waitUncancelable(testing.io);
+    handler.deliver(handler.ctx, reply, ended.callback()) catch return;
+    ended.event.waitUncancelable(ended.io);
 }
 
 test "a dialog function waits for a command while other Lua code runs" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     var gate: CommandGate = undefined;
@@ -10615,9 +10620,9 @@ test "a dialog function waits for a command while other Lua code runs" {
 
 test "dialogs preserve non-UTF-8 text and item values" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
 
@@ -10646,9 +10651,9 @@ test "dialogs preserve non-UTF-8 text and item values" {
 
 test "a dialog that jig cannot read is an error that says why" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     const wrong = [_]struct { []const u8, []const u8 }{
@@ -10689,9 +10694,9 @@ test "a dialog that jig cannot read is an error that says why" {
 
 test "the dialogs answer through their function once" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
 
@@ -10743,9 +10748,9 @@ test "the dialogs answer through their function once" {
 
 test "a dialog's function gets the context of the agent that opened the dialog" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     const Agents = struct {
         const def: agents.Definition = .{ .name = "default", .description = "" };
@@ -10771,9 +10776,9 @@ test "a dialog's function gets the context of the agent that opened the dialog" 
 
 test "a tool waits for the answers of its dialogs" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try t.loadClean(
@@ -10828,7 +10833,7 @@ test "a tool waits for the answers of its dialogs" {
 
 test "without a core, a dialog is cancelled at once" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\local picked = "none"
@@ -10839,9 +10844,9 @@ test "without a core, a dialog is cancelled at once" {
 
 test "the dialogs of jig send their semantic shape to the UI" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
 
@@ -10873,9 +10878,9 @@ test "the dialogs of jig send their semantic shape to the UI" {
 
 test "tool_call hook returning a dialog awaits and applies its answer" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try t.loadClean(
@@ -10915,9 +10920,9 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
 
 test "a dialog that a tool_call hook waits for blocks the call once unless it gave the answer to run" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try t.loadClean(
@@ -10990,9 +10995,9 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
 
 test "only a stop of the calling agent ends the wait of a tool_call hook for its dialog" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try t.loadClean(
@@ -11025,9 +11030,9 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
 
 test "a dialog opened from a tool_call hook carries the calling agent id" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try t.loadClean(
@@ -11055,7 +11060,7 @@ test "a dialog opened from a tool_call hook carries the calling agent id" {
 
 test "a tool_call hook that returns a dialog that already ended blocks the call" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\ran = false
@@ -11068,7 +11073,7 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
     );
     // Without a UI, the dialog is cancelled at once.
     try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{}").text);
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{\"close\":true}").text);
@@ -11077,9 +11082,9 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
 
 test "a dialog that a hook cannot wait for is closed and blocks the call" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try t.loadClean(
@@ -11103,7 +11108,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
 
 test "a run hook stops when the agent of its run stops" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     t.host.cwd = t.dir.root;
     try t.loadClean(
@@ -11143,9 +11148,9 @@ test "a run hook stops when the agent of its run stops" {
 
 test "a tool_call hook that catches the interrupt stops before its dialog" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     try t.loadClean(
@@ -11167,7 +11172,7 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
 
 test "an answer that cannot be kept blocks the call" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var answered: Io.Event = .unset;
     try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
@@ -11194,14 +11199,14 @@ test "an answer that cannot be kept blocks the call" {
 
 test "a canceled wait for a dialog's answer stays canceled" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var answered: Io.Event = .unset;
     try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
     const Waiter = struct {
         fn run(host: *Host, answer: *Io.Event, abort: *const Latch) error{Canceled}!void {
             _ = host.awaitDialog(testing.allocator, 7, answer, abort);
-            try testing.io.sleep(.fromSeconds(10), .awake);
+            try host.io.sleep(.fromSeconds(10), .awake);
         }
     };
     var waiting = try testing.io.concurrent(Waiter.run, .{ t.host, &answered, &t.dir.abort });
@@ -11211,26 +11216,26 @@ test "a canceled wait for a dialog's answer stays canceled" {
 
 test "without memory for a dialog reply, the delivery fails and the waiting hook gets a refusal" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     var answered: Io.Event = .unset;
     try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
     const gpa = t.host.gpa;
     var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
-    var ended: Io.Event = .unset;
+    var ended: EndedEvent = .{ .io = testing.io };
     const handler = t.host.dialogHandler();
     t.host.gpa = failing.allocator();
-    const delivered = handler.deliver(handler.ctx, .{ .id = 7, .answer = pickOption(0) }, endedBy(&ended));
+    const delivered = handler.deliver(handler.ctx, .{ .id = 7, .answer = pickOption(0) }, ended.callback());
     t.host.gpa = gpa;
     try testing.expectError(error.OutOfMemory, delivered);
-    try testing.expect(!ended.isSet());
+    try testing.expect(!ended.event.isSet());
     try testing.expect(answered.isSet());
     try testing.expectEqualStrings("out of memory", t.host.awaitDialog(t.dir.arena(), 7, &answered, null).?);
 }
 
 test "wrapper failing after calling wrapped tool stops without re-running" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\runs = {}
@@ -11301,7 +11306,7 @@ test "the type definitions have an entry for every function of jig" {
     // And the table has nothing else: the functions, `json`, `ui`, `fs`, `exec`,
     // `crypto`, `paths`, `platform`, `tools`, `prompt`, `var` and the settings. `sandbox` is nil.
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(std.fmt.comptimePrint(
         \\local count = 0
@@ -11350,7 +11355,7 @@ test "the type definitions have an entry for every function of jig" {
 
 test "jig.models.text asks for the agent of the callback that calls it" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "ask", execute = function()
@@ -11381,7 +11386,7 @@ test "jig.models.text asks for the agent of the callback that calls it" {
 
 test "jig.models.text validates args, returns reply or nil+err, and yields for other hooks" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     // Without a running session, returns nil + error string.
@@ -11413,6 +11418,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
 
     const FakeModel = struct {
         const Self = @This();
+        io: Io,
         entered: Io.Event = .unset,
         release: Io.Event = .unset,
         fail: bool = false,
@@ -11423,8 +11429,8 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.seen_max_output = req.max_output;
             self.seen_thinking = req.thinking;
-            self.entered.set(testing.io);
-            self.release.waitUncancelable(testing.io);
+            self.entered.set(self.io);
+            self.release.waitUncancelable(self.io);
             if (self.fail) return .{ .err = arena.dupe(u8, "rate limited") catch return .oom };
             return .{ .ok = .{
                 .text = arena.dupe(u8, "Short title") catch return .oom,
@@ -11436,7 +11442,7 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
         }
     };
 
-    var fake: FakeModel = .{};
+    var fake: FakeModel = .{ .io = testing.io };
     t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
 
     // Run tool in a concurrent task so we can verify another hook runs while chat is yielded.
@@ -11470,7 +11476,7 @@ test "Lua tool and hook participate in an agent run" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "add", description = "Adds.", execute = function(_, args)
@@ -11555,7 +11561,7 @@ test "Lua tool and hook participate in an agent run" {
 
 test "sandbox command function receives command and call, yields on wait, and stops on abandon" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     const arena = t.dir.arena();
     const ready = try Io.Dir.path.join(arena, &.{ t.dir.root, "ready" });
@@ -11620,10 +11626,10 @@ test "sandbox command function receives command and call, yields on wait, and st
     }
 
     const waitFile = struct {
-        fn wait(path: []const u8) !void {
+        fn wait(io: Io, path: []const u8) !void {
             for (0..300) |_| {
-                if (Io.Dir.cwd().access(testing.io, path, .{})) |_| return else |_| {}
-                try testing.io.sleep(.fromMilliseconds(10), .awake);
+                if (Io.Dir.cwd().access(io, path, .{})) |_| return else |_| {}
+                try io.sleep(.fromMilliseconds(10), .awake);
             }
             return error.TestUnexpectedResult;
         }
@@ -11639,7 +11645,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         "",
         &live,
     });
-    try waitFile(ready);
+    try waitFile(testing.io, ready);
     _ = try t.uiOptions();
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = go, .data = "go" });
     try testing.expectEqualStrings("ok:7", (try waiting.await(testing.io)).?.deny);
@@ -11655,16 +11661,16 @@ test "sandbox command function receives command and call, yields on wait, and st
         "",
         &abandoned,
     });
-    try waitFile(sleep_ready);
+    try waitFile(testing.io, sleep_ready);
     abandoned.set(testing.io);
     try testing.expectEqual(@as(?sandbox.Decision, null), try sleeping.await(testing.io));
 }
 
 test "sandbox command function can return a dialog with or without rules and closes it on abandon" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     const arena = t.dir.arena();
@@ -11701,11 +11707,11 @@ test "sandbox command function can return a dialog with or without rules and clo
     const RunDialog = struct {
         fn waitForWait(host: *Host, id: u32) !void {
             for (0..500) |_| {
-                host.waits_lock.lockUncancelable(testing.io);
+                host.waits_lock.lockUncancelable(host.io);
                 const waiting = host.waits.contains(id);
-                host.waits_lock.unlock(testing.io);
+                host.waits_lock.unlock(host.io);
                 if (waiting) return;
-                try testing.io.sleep(.fromMilliseconds(2), .awake);
+                try host.io.sleep(.fromMilliseconds(2), .awake);
             }
             return error.TestUnexpectedResult;
         }
@@ -11713,7 +11719,7 @@ test "sandbox command function can return a dialog with or without rules and clo
         fn waitOpen(f: *FakeDialoger, before: usize) !u32 {
             for (0..500) |_| {
                 if (f.openedCount() > before) return f.last().id;
-                try testing.io.sleep(.fromMilliseconds(2), .awake);
+                try f.io.sleep(.fromMilliseconds(2), .awake);
             }
             return error.TestUnexpectedResult;
         }
@@ -11726,11 +11732,12 @@ test "sandbox command function can return a dialog with or without rules and clo
             mode: []const u8,
             answer: dialogs.Answer,
         ) !sandbox.Decision {
+            const io = host_test.host.io;
             var live: runtime.Abandoned = .{};
             var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer call_arena.deinit();
             const before = f.openedCount();
-            var task = try testing.io.concurrent(Host.judgeRun, .{
+            var task = try io.concurrent(Host.judgeRun, .{
                 j.ctx,
                 call_arena.allocator(),
                 fn_id,
@@ -11739,11 +11746,11 @@ test "sandbox command function can return a dialog with or without rules and clo
                 &live,
             });
             const id = waitOpen(f, before) catch |err| {
-                _ = try task.await(testing.io);
+                _ = try task.await(io);
                 return err;
             };
             deliver(host_test, .{ .id = id, .answer = answer });
-            const decision = (try task.await(testing.io)).?;
+            const decision = (try task.await(io)).?;
             return switch (decision) {
                 .rules => |rules| .{ .rules = .{ .write = .{ .allow = blk: {
                     const out = try host_test.dir.arena().alloc([]const u8, rules.write.allow.len);
@@ -11812,7 +11819,7 @@ test "sandbox command function can return a dialog with or without rules and clo
 
 test "ctx.history filters by kind and tool, slices by position or id, omits image bytes" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     const Source = struct {
@@ -11922,7 +11929,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
 
 test "ctx.history sees prompt in run_start, pre-compaction entries, and child agent's own history" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.loadClean(
@@ -12052,7 +12059,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
 
 test "turn_start event.events appends ephemeral events to one request without entering history or UI" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.loadClean(
@@ -12158,9 +12165,9 @@ test "turn_start event.events appends ephemeral events to one request without en
 
 test "examples/tools/question.lua asks the user and returns the answers" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
-    var fake: FakeDialoger = .{};
+    var fake: FakeDialoger = .{ .io = testing.io };
     defer fake.deinit();
     t.host.core = fake.coreHooks();
     t.dir.metadata.agent_id = "s/3";
@@ -12227,7 +12234,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
     // 1) Call threshold, thinking does not reset, fires once, text resets and fires again, clean UI/tool results.
     {
         var t: TestHost = undefined;
-        try t.init(.{});
+        try t.init(testing.io, .{});
         defer t.deinit();
         try t.host.setModuleDirs(&.{"examples"});
         try t.loadClean(
@@ -12309,7 +12316,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             }
         };
         var t: TestHost = undefined;
-        try t.init(.{});
+        try t.init(testing.io, .{});
         defer t.deinit();
         t.host.now_ms = &clock;
         try t.host.setModuleDirs(&.{"examples"});
@@ -12388,7 +12395,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
     // 3) Child agents: skipped by default, nudged when children = true.
     for ([_]bool{ false, true }) |allow_sub| {
         var t: TestHost = undefined;
-        try t.init(.{});
+        try t.init(testing.io, .{});
         defer t.deinit();
         try t.host.setModuleDirs(&.{"examples"});
         try t.loadClean(
@@ -12474,6 +12481,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
 test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
     const runCase = struct {
         fn run(
+            io: Io,
             initial_title: []const u8,
             steps: []const helpers.Scripted.Step,
             prompts: []const []const u8,
@@ -12481,7 +12489,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             expected_requests: usize,
         ) !void {
             var t: TestHost = undefined;
-            try t.init(.{});
+            try t.init(io, .{});
             defer t.deinit();
             try t.host.setModuleDirs(&.{"examples"});
             try t.loadClean(
@@ -12489,9 +12497,9 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 \\auto.max_length = 24
             );
             const made = t.builder.registry();
-            var script: helpers.Scripted = .init(testing.io, steps);
+            var script: helpers.Scripted = .init(io, steps);
             defer script.deinit();
-            var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
             defer log.deinit();
             const model: models.Entry = .{
                 .name = "model",
@@ -12500,7 +12508,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 .max_output = 0,
             };
             const sid = "20260102T030405-0123abdd";
-            const core = try Core.init(testing.allocator, testing.io, .{
+            const core = try Core.init(testing.allocator, io, .{
                 .environ = .empty,
                 .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
                 .base_prompt = "system",
@@ -12540,6 +12548,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
 
     // 1) First prompt sets cleaned title (strips quotes, trailing punctuation, caps length); second prompt skips.
     try runCase(
+        testing.io,
         "",
         &.{
             .{ .text = &.{"\"Fix session title persistence.\"\nextra line"} },
@@ -12553,6 +12562,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
 
     // 2) Existing title is left untouched and does not call jig.models.text.
     try runCase(
+        testing.io,
         "User chosen title",
         &.{.{ .text = &.{"done"} }},
         &.{"Do something"},
@@ -12562,6 +12572,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
 
     // 3) Model failure in auto-title leaves no title and lets the prompt run succeed.
     try runCase(
+        testing.io,
         "",
         &.{
             .{ .fail = error.Provider, .detail = "temporary outage" },
@@ -12604,7 +12615,7 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
     defer cap.arena.deinit();
 
     var th: TestHost = undefined;
-    try th.init(.{});
+    try th.init(testing.io, .{});
     defer th.deinit();
     th.host.core = .{ .ctx = &cap, .interrupt = Capture.interrupt };
 
@@ -12654,7 +12665,7 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
 
 test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
         \\turn_done = false
@@ -12719,6 +12730,7 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
 }
 
 const TestNoticeWaiter = struct {
+    io: Io,
     lock: Io.Mutex = .init,
     cond: Io.Condition = .init,
     infos: usize = 0,
@@ -12728,8 +12740,8 @@ const TestNoticeWaiter = struct {
 
     fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *TestNoticeWaiter = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         if (level == .err) {
             self.errors += 1;
             const n = @min(text.len, self.last_err.len);
@@ -12738,43 +12750,43 @@ const TestNoticeWaiter = struct {
         } else {
             self.infos += 1;
         }
-        self.cond.broadcast(testing.io);
+        self.cond.broadcast(self.io);
     }
 
     fn waitInfos(self: *TestNoticeWaiter, target: usize) !void {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         const deadline: Io.Clock.Timestamp = .{
-            .raw = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5)),
+            .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(5)),
             .clock = .awake,
         };
         while (self.infos < target) {
-            try self.cond.waitTimeout(testing.io, &self.lock, .{ .deadline = deadline });
+            try self.cond.waitTimeout(self.io, &self.lock, .{ .deadline = deadline });
         }
     }
 
     fn waitErrors(self: *TestNoticeWaiter, target: usize) !void {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         const deadline: Io.Clock.Timestamp = .{
-            .raw = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5)),
+            .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(5)),
             .clock = .awake,
         };
         while (self.errors < target) {
-            try self.cond.waitTimeout(testing.io, &self.lock, .{ .deadline = deadline });
+            try self.cond.waitTimeout(self.io, &self.lock, .{ .deadline = deadline });
         }
     }
 };
 
 test "jig.after runs its callback once with current ctx.now and no ctx.agent" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     var clock: std.atomic.Value(i64) = .init(1_700_000_000_000);
     t.host.now_ms = &clock;
 
-    var waiter: TestNoticeWaiter = .{};
+    var waiter: TestNoticeWaiter = .{ .io = testing.io };
     t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
 
     try t.loadClean(
@@ -12796,13 +12808,13 @@ test "jig.after runs its callback once with current ctx.now and no ctx.agent" {
 
 test "jig.every repeats until cancel and missed ticks run once" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
     t.host.setTimerClock(&timer_clock);
 
-    var waiter: TestNoticeWaiter = .{};
+    var waiter: TestNoticeWaiter = .{ .io = testing.io };
     t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
 
     try t.loadClean(
@@ -12836,7 +12848,7 @@ test "jig.every repeats until cancel and missed ticks run once" {
 
 test "canceling jig.after before it fires prevents execution" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
@@ -12854,13 +12866,13 @@ test "canceling jig.after before it fires prevents execution" {
 
 test "a timer error reports a notice and jig.every keeps ticking" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
     t.host.setTimerClock(&timer_clock);
 
-    var waiter: TestNoticeWaiter = .{};
+    var waiter: TestNoticeWaiter = .{ .io = testing.io };
     t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
 
     try t.loadClean(
@@ -12886,7 +12898,7 @@ test "a timer error reports a notice and jig.every keeps ticking" {
 
 test "timers reject bad arguments, enforce the active cap, and stop on host destroy" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.loadClean(
@@ -12919,7 +12931,7 @@ test "timers registered before startTimers do not fire until startTimers is call
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
     host.setTimerClock(&timer_clock);
 
-    var waiter: TestNoticeWaiter = .{};
+    var waiter: TestNoticeWaiter = .{ .io = testing.io };
     host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
 
     try host.loadSource(
@@ -12940,13 +12952,13 @@ test "timers registered before startTimers do not fire until startTimers is call
 
 test "ctx.after is absent without an agent and delivers agent context when bound" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
     t.host.setTimerClock(&timer_clock);
 
-    var waiter: TestNoticeWaiter = .{};
+    var waiter: TestNoticeWaiter = .{ .io = testing.io };
     t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
 
     const FakeAgents = struct {
@@ -13036,7 +13048,7 @@ test "ctx.after is absent without an agent and delivers agent context when bound
 
 test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     const TwoTrees = struct {
@@ -13095,7 +13107,7 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
 
 test "ctx.send sends to a number or a list and returns the result or nil and the error" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     const Capture = struct {
@@ -13191,7 +13203,7 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
 
 test "ctx.compact validates options, returns false without an agent, and forwards instructions" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     const Capture = struct {
@@ -13262,7 +13274,7 @@ test "ctx.compact validates options, returns false without an agent, and forward
 
 test "ctx.compact compacts an idle tree with instructions and returns false while busy" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
@@ -13350,7 +13362,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
     // 1) Large idle context compacts after default delay (1800s); a prompt before delay cancels it.
     {
         var t: TestHost = undefined;
-        try t.init(.{});
+        try t.init(testing.io, .{});
         defer t.deinit();
         try t.host.setModuleDirs(&.{"examples"});
 
@@ -13447,7 +13459,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
     // 2) Small context below threshold and subagent run_end never start a compaction timer.
     {
         var t: TestHost = undefined;
-        try t.init(.{});
+        try t.init(testing.io, .{});
         defer t.deinit();
         try t.host.setModuleDirs(&.{"examples"});
 
@@ -13455,6 +13467,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
         t.host.setTimerClock(&timer_clock);
 
         const FakeCore = struct {
+            io: Io,
             compacts: usize = 0,
             compacted: [16]u8 = undefined,
             compacted_len: usize = 0,
@@ -13490,11 +13503,11 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
                 self.compacts += 1;
                 self.compacted_len = @min(agent.len, self.compacted.len);
                 @memcpy(self.compacted[0..self.compacted_len], agent[0..self.compacted_len]);
-                self.done.set(testing.io);
+                self.done.set(self.io);
                 return true;
             }
         };
-        var fake: FakeCore = .{};
+        var fake: FakeCore = .{ .io = testing.io };
         t.host.core = .{
             .ctx = &fake,
             .fill_agent_usage = FakeCore.fillUsage,
@@ -13537,7 +13550,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
 
 test "tool ctx.progress reports live progress, rejects calls after return, and renderprogress inherits via extends" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.loadClean(
@@ -13635,10 +13648,11 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
 
 test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and validate options" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     const StateBox = struct {
+        io: Io,
         gate: Io.Event = .unset,
         waiting: Io.Event = .unset,
         spawn_calls: usize = 0,
@@ -13690,8 +13704,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             _: ?*const Latch,
         ) tools.Result {
             const self: *Self = @ptrCast(@alignCast(raw));
-            self.waiting.set(testing.io);
-            self.gate.waitUncancelable(testing.io);
+            self.waiting.set(self.io);
+            self.gate.waitUncancelable(self.io);
             const txt = arena.print("agent {d} finished\n\ndone", .{number}) catch "done";
             return tools.plainResult(arena, txt, false);
         }
@@ -13704,7 +13718,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
         }
     };
 
-    var box: StateBox = .{};
+    var box: StateBox = .{ .io = testing.io };
     t.host.core = .{
         .ctx = &box,
         .spawn = StateBox.spawn,
@@ -13763,7 +13777,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
     const made = t.builder.registry();
     const Run = struct {
         fn callWait(reg: *const registry.Registry, ctx: tools.Context, state: *StateBox, out: *[]const u8) void {
-            defer state.waiting.set(testing.io);
+            defer state.waiting.set(state.io);
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             const res = reg.call(ctx, arena_state.allocator(), "waiter", "{}");
@@ -13796,9 +13810,9 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
 test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
     const Mode = enum { compose_spawn, agent_start };
     const Runner = struct {
-        fn run(mode: Mode, arena: Allocator) ![]const u8 {
+        fn run(mode: Mode, arena: Allocator, io: Io) ![]const u8 {
             var t: TestHost = undefined;
-            try t.init(.{});
+            try t.init(io, .{});
             defer t.deinit();
 
             try t.loadClean(
@@ -13816,7 +13830,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                 \\})
             );
 
-            var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+            var jobs: tools.Jobs = .init(testing.allocator, io);
             defer jobs.deinit();
             var kinds: tools.agent.Agents = .{};
             try t.builder.register(kinds.tool());
@@ -13849,9 +13863,9 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                 },
             };
 
-            var script: helpers.Scripted = .init(testing.io, steps);
+            var script: helpers.Scripted = .init(io, steps);
             defer script.deinit();
-            var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isActionState };
+            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isActionState };
             defer log.deinit();
             const model: models.Entry = .{
                 .name = "model",
@@ -13860,7 +13874,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                 .context_window = 100_000,
                 .max_output = 0,
             };
-            const core = try Core.init(testing.allocator, testing.io, .{
+            const core = try Core.init(testing.allocator, io, .{
                 .environ = .empty,
                 .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
                 .base_prompt = "system",
@@ -13923,15 +13937,15 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const via_spawn = try Runner.run(.compose_spawn, arena);
-    const via_agent = try Runner.run(.agent_start, arena);
+    const via_spawn = try Runner.run(.compose_spawn, arena, testing.io);
+    const via_agent = try Runner.run(.agent_start, arena, testing.io);
     try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_spawn);
     try testing.expectEqualStrings(via_spawn, via_agent);
 }
 
 test "Lua ctx permissions table, self-wait refusal, hook ownership job, action stop, and depth limit" {
     var t: TestHost = undefined;
-    try t.init(.{});
+    try t.init(testing.io, .{});
     defer t.deinit();
 
     try t.loadClean(

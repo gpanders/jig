@@ -113,27 +113,27 @@ const Prefix = struct {
     tmp: testing.TmpDir,
     root: []const u8,
 
-    fn init(arena: Allocator) !Prefix {
+    fn init(arena: Allocator, io: Io) !Prefix {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        try tmp.dir.createDirPath(testing.io, "bin");
-        try tmp.dir.createDirPath(testing.io, below_prefix ++ "/guide");
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/jig", .data = "" });
+        try tmp.dir.createDirPath(io, "bin");
+        try tmp.dir.createDirPath(io, below_prefix ++ "/guide");
+        try tmp.dir.writeFile(io, .{ .sub_path = "bin/jig", .data = "" });
         try tmp.dir.writeFile(
-            testing.io,
+            io,
             .{ .sub_path = below_prefix ++ "/index.md", .data = "# Docs\n\nSee the Sandbox page.\n" },
         );
         try tmp.dir.writeFile(
-            testing.io,
+            io,
             .{ .sub_path = below_prefix ++ "/sandbox.md", .data = "# Sandbox\n\n  jig.sandbox = {}\nnothing here\n" },
         );
         try tmp.dir.writeFile(
-            testing.io,
+            io,
             .{ .sub_path = below_prefix ++ "/guide/keys.md", .data = "Register an action with jig.action.\n" },
         );
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = below_prefix ++ "/notes.txt", .data = "sandbox\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = below_prefix ++ "/notes.txt", .data = "sandbox\n" });
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        return .{ .tmp = tmp, .root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]) };
+        return .{ .tmp = tmp, .root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(io, &buffer)]) };
     }
 };
 
@@ -141,7 +141,7 @@ test "docs resolve under executable prefix including symlinks or return null if 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var prefix: Prefix = try .init(arena);
+    var prefix: Prefix = try .init(arena, testing.io);
     defer prefix.tmp.cleanup();
 
     const expected = try Io.Dir.path.join(arena, &.{ prefix.root, below_prefix });
@@ -169,7 +169,7 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var prefix: Prefix = try .init(arena);
+    var prefix: Prefix = try .init(arena, testing.io);
     defer prefix.tmp.cleanup();
     const root = try Io.Dir.path.join(arena, &.{ prefix.root, below_prefix });
 

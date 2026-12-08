@@ -509,6 +509,7 @@ test "shim ask entries run only on approval and respect abandonment" {
     try env.put("PATH", dir);
 
     const Fakes = struct {
+        io: Io,
         yes: bool = true,
         questions: std.ArrayList([]const u8) = .empty,
         abandon: ?*runtime.Abandoned = null,
@@ -517,7 +518,7 @@ test "shim ask entries run only on approval and respect abandonment" {
 
         fn ask(ctx: *anyopaque, _: []const u8, question: []const u8, _: []const *const Latch) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.abandon) |flag| flag.set(testing.io);
+            if (self.abandon) |flag| flag.set(self.io);
             self.questions.append(
                 testing.allocator,
                 testing.allocator.dupe(u8, question) catch unreachable,
@@ -525,7 +526,7 @@ test "shim ask entries run only on approval and respect abandonment" {
             return self.yes;
         }
     };
-    var fakes: Fakes = .{};
+    var fakes: Fakes = .{ .io = testing.io };
     defer {
         for (fakes.questions.items) |question| testing.allocator.free(question);
         fakes.questions.deinit(testing.allocator);
@@ -601,6 +602,7 @@ test "an ask prompt ends with its bash call while other entries outlive the call
 
     var calls: sandbox.Calls = .{};
     const Fakes = struct {
+        io: Io,
         calls: *sandbox.Calls,
         asked: usize = 0,
         /// The agent of the last question.
@@ -614,12 +616,12 @@ test "an ask prompt ends with its bash call while other entries outlive the call
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.asked += 1;
             self.agent = agent;
-            if (self.ends) |call| self.calls.end(testing.io, call);
+            if (self.ends) |call| self.calls.end(self.io, call);
             for (ends) |latch| if (latch.isSet()) return false;
             return true;
         }
     };
-    var fakes: Fakes = .{ .calls = &calls };
+    var fakes: Fakes = .{ .io = testing.io, .calls = &calls };
     const base: []const sandbox.Spec = &.{.{}};
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
@@ -791,19 +793,19 @@ test "a shim reports a missing answer" {
     defer server.deinit(io);
 
     const Answer = struct {
-        fn once(listening: *net.Server, line: []const u8) !void {
-            const stream = try listening.accept(testing.io);
-            defer stream.close(testing.io);
+        fn once(server_io: Io, listening: *net.Server, line: []const u8) !void {
+            const stream = try listening.accept(server_io);
+            defer stream.close(server_io);
             var in_buffer: [4096]u8 = undefined;
-            var reader = stream.reader(testing.io, &in_buffer);
+            var reader = stream.reader(server_io, &in_buffer);
             _ = try reader.interface.discardDelimiterInclusive('\n');
             var out_buffer: [4096]u8 = undefined;
-            var writer = stream.writer(testing.io, &out_buffer);
+            var writer = stream.writer(server_io, &out_buffer);
             try writer.interface.writeAll(line);
             try writer.interface.flush();
         }
     };
-    var answering = try io.concurrent(Answer.once, .{ &server, "" });
+    var answering = try io.concurrent(Answer.once, .{ io, &server, "" });
     const asked = query(arena, io, socket, .{ .command = "tool" });
     // ziglint-ignore: Z026
     answering.cancel(io) catch {};

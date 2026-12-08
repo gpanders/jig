@@ -435,10 +435,10 @@ const CoreFixture = struct {
     log: Io.Writer.Allocating,
     end: CoreEnd,
 
-    fn init(self: *CoreFixture) void {
+    fn init(self: *CoreFixture, io: Io) void {
         self.out = .init(testing.allocator);
         self.log = .init(testing.allocator);
-        self.end = .{ .gpa = testing.allocator, .io = testing.io, .out = &self.out.writer, .log = &self.log.writer };
+        self.end = .{ .gpa = testing.allocator, .io = io, .out = &self.out.writer, .log = &self.log.writer };
     }
 
     fn deinit(self: *CoreFixture) void {
@@ -450,7 +450,7 @@ const CoreFixture = struct {
 
 test "the core's end gives each request to the core in order" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -475,7 +475,7 @@ test "the core's end gives each request to the core in order" {
 
 test "a line that is not a request is reported and the next line still arrives" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -495,7 +495,7 @@ test "a line that is not a request is reported and the next line still arrives" 
 
 test "a request with a readable id but no valid method or params gets an error" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -517,7 +517,7 @@ test "a request with a readable id but no valid method or params gets an error" 
 
 test "a line longer than the limit is reported and the next line still arrives" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -538,7 +538,7 @@ test "a line longer than the limit is reported and the next line still arrives" 
 
 test "a last line that was cut is dropped" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -575,7 +575,7 @@ const HangingCore = struct {
 
 test "a hangup ends serving a client whose input stays open" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     const pipe: TestPipe = try .open();
     defer pipe.read.close(testing.io);
@@ -590,7 +590,7 @@ test "a hangup ends serving a client whose input stays open" {
 
 test "refused request frees resources, reports error and closes connection" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
 
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"interrupt\",\"params\":\"s\"}\n");
@@ -604,7 +604,7 @@ test "refused request frees resources, reports error and closes connection" {
 
 test "the core's end writes each message as one line with its agent and frees it" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
 
     const sink = fixture.end.sink();
@@ -759,6 +759,7 @@ pub const TestPipe = struct {
 /// Test rig pairing a running core (scripted provider) with a client's end over
 /// pipes. Do not move after `init`.
 pub const TestLink = struct {
+    io: Io,
     script: helpers.Scripted,
     core: *Core,
     link: ?*Connection = null,
@@ -778,9 +779,9 @@ pub const TestLink = struct {
 
     const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
 
-    pub fn init(self: *TestLink, steps: []const helpers.Scripted.Step) !void {
-        const io = testing.io;
-        self.script = .init(testing.io, steps);
+    pub fn init(self: *TestLink, io: Io, steps: []const helpers.Scripted.Step) !void {
+        self.io = io;
+        self.script = .init(io, steps);
         self.core = try Core.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
@@ -798,7 +799,7 @@ pub const TestLink = struct {
         self.core_log = .init(testing.allocator);
         self.core_end = .{
             .gpa = testing.allocator,
-            .io = testing.io,
+            .io = io,
             .out = &self.core_out.interface,
             .log = &self.core_log.writer,
         };
@@ -814,7 +815,7 @@ pub const TestLink = struct {
         self.client_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
         self.client_end = .{
             .gpa = testing.allocator,
-            .io = testing.io,
+            .io = io,
             .out = &self.client_out.interface,
         };
         self.pumping = null;
@@ -822,7 +823,7 @@ pub const TestLink = struct {
 
     /// Starts the task that reads `client_in` and passes its messages to `client`.
     pub fn pump(self: *TestLink, client: protocol.Sink(protocol.Delivery, .blocking)) !void {
-        self.pumping = try testing.io.concurrent(ClientEnd.pump, .{
+        self.pumping = try self.io.concurrent(ClientEnd.pump, .{
             &self.client_end,
             &self.client_in.interface,
             client,
@@ -833,9 +834,9 @@ pub const TestLink = struct {
     pub fn hangUp(self: *TestLink) ServeError!void {
         var serving = self.serving orelse return;
         self.serving = null;
-        self.to_core.write.close(testing.io);
+        self.to_core.write.close(self.io);
         defer self.closeLink();
-        return serving.await(testing.io);
+        return serving.await(self.io);
     }
 
     fn closeLink(self: *TestLink) void {
@@ -849,12 +850,12 @@ pub const TestLink = struct {
         self.hangUp() catch {};
         self.closeLink();
         self.core.deinit();
-        self.to_client.write.close(testing.io);
+        self.to_client.write.close(self.io);
         // ziglint-ignore: Z026
-        if (self.pumping) |*pumping| pumping.await(testing.io) catch {};
+        if (self.pumping) |*pumping| pumping.await(self.io) catch {};
         self.client_end.deinit();
-        self.to_client.read.close(testing.io);
-        self.to_core.read.close(testing.io);
+        self.to_client.read.close(self.io);
+        self.to_core.read.close(self.io);
         self.core_log.deinit();
         self.script.deinit();
         self.* = undefined;
@@ -863,7 +864,7 @@ pub const TestLink = struct {
 
 test "restart followed by trailing input answers busy and continues serving" {
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -894,7 +895,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     var watcher: Messages = .{ .io = testing.io };
     defer watcher.deinit();
     var link: TestLink = undefined;
-    try link.init(&.{.{ .text = &.{"pong"} }});
+    try link.init(testing.io, &.{.{ .text = &.{"pong"} }});
     defer link.deinit();
     try link.pump(messages.deliveries());
     const core = link.client_end.sink();
@@ -946,7 +947,7 @@ test "after a restart that the core refuses, the core's end reads on" {
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var link: TestLink = undefined;
-    try link.init(&.{});
+    try link.init(testing.io, &.{});
     defer link.deinit();
     try link.pump(messages.deliveries());
 
@@ -978,7 +979,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     var buffer: [64]u8 = undefined;
     var in = pipe.read.readerStreaming(io, &buffer);
     var fixture: CoreFixture = undefined;
-    fixture.init();
+    fixture.init(testing.io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -1024,7 +1025,7 @@ test "accepted stop closes core remote while refused stop keeps it open" {
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var link: TestLink = undefined;
-    try link.init(&.{});
+    try link.init(testing.io, &.{});
     defer link.deinit();
     try link.pump(messages.deliveries());
 
@@ -1048,7 +1049,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var link: TestLink = undefined;
-    try link.init(&.{.{ .text = &.{ "po", "ng" } }});
+    try link.init(testing.io, &.{.{ .text = &.{ "po", "ng" } }});
     defer link.deinit();
     try link.pump(messages.deliveries());
 
@@ -1084,7 +1085,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     const tui = try tuis.Tui.init(testing.allocator, io);
     defer tui.deinit();
     var link: TestLink = undefined;
-    try link.init(&.{.{ .text = &.{ "po", "ng" } }});
+    try link.init(testing.io, &.{.{ .text = &.{ "po", "ng" } }});
     defer link.deinit();
     try link.pump(tui.deliveries());
 

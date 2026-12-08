@@ -5279,8 +5279,8 @@ const RearmingWidget = struct {
     }
 };
 
-fn tickIn(ms: u32, widget: vxfw.Widget) vxfw.Tick {
-    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromMilliseconds(ms));
+fn tickIn(io: std.Io, ms: u32, widget: vxfw.Widget) vxfw.Tick {
+    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(ms));
     return .{ .deadline = deadline, .widget = widget };
 }
 
@@ -5289,27 +5289,29 @@ const Watchdog = helpers.Watchdog(Queue);
 
 /// Started timers that post into their own queue. Do not move it after `init`.
 const TimerTest = struct {
+    io: std.Io,
     buf: [event_queue_capacity]Event = undefined,
     queue: Queue,
     timers: Timers,
     watchdog: Watchdog,
 
-    fn init(self: *TimerTest) !void {
+    fn init(self: *TimerTest, io: std.Io) !void {
+        self.io = io;
         self.queue = .init(&self.buf);
-        self.timers = .init(testing.allocator, testing.io);
+        self.timers = .init(testing.allocator, io);
         try self.timers.start(&self.queue);
-        self.watchdog = try .start(testing.io, &self.queue);
+        self.watchdog = try .start(io, &self.queue);
     }
 
     fn deinit(self: *TimerTest) void {
         self.watchdog.stop();
-        self.queue.close(testing.io);
+        self.queue.close(self.io);
         self.timers.deinit();
         self.* = undefined;
     }
 
     fn expectTick(self: *TimerTest, widget: vxfw.Widget) !void {
-        const event = try self.queue.getOne(testing.io);
+        const event = try self.queue.getOne(self.io);
         try testing.expect(event == .tick and sameTimer(event.tick, widget));
     }
 };
@@ -5317,10 +5319,10 @@ const TimerTest = struct {
 test "a timer posts a tick for its widget when its deadline passes" {
     var widget: RearmingWidget = .{};
     var timers: TimerTest = undefined;
-    try timers.init();
+    try timers.init(testing.io);
     defer timers.deinit();
 
-    try timers.timers.arm(tickIn(10, widget.widget()));
+    try timers.timers.arm(tickIn(testing.io, 10, widget.widget()));
     try timers.expectTick(widget.widget());
 }
 
@@ -5328,12 +5330,12 @@ test "a fired timer does not fire again" {
     var first: RearmingWidget = .{};
     var second: RearmingWidget = .{};
     var timers: TimerTest = undefined;
-    try timers.init();
+    try timers.init(testing.io);
     defer timers.deinit();
 
-    try timers.timers.arm(tickIn(0, first.widget()));
+    try timers.timers.arm(tickIn(testing.io, 0, first.widget()));
     try timers.expectTick(first.widget());
-    try timers.timers.arm(tickIn(20, second.widget()));
+    try timers.timers.arm(tickIn(testing.io, 20, second.widget()));
     try timers.expectTick(second.widget());
 }
 
@@ -5341,11 +5343,11 @@ test "timers fire in deadline order" {
     var late: RearmingWidget = .{};
     var early: RearmingWidget = .{};
     var timers: TimerTest = undefined;
-    try timers.init();
+    try timers.init(testing.io);
     defer timers.deinit();
 
-    try timers.timers.arm(tickIn(40, late.widget()));
-    try timers.timers.arm(tickIn(0, early.widget()));
+    try timers.timers.arm(tickIn(testing.io, 40, late.widget()));
+    try timers.timers.arm(tickIn(testing.io, 0, early.widget()));
     try timers.expectTick(early.widget());
     try timers.expectTick(late.widget());
 }
@@ -5354,12 +5356,12 @@ test "arming a widget again replaces its deadline" {
     var moved: RearmingWidget = .{};
     var other: RearmingWidget = .{};
     var timers: TimerTest = undefined;
-    try timers.init();
+    try timers.init(testing.io);
     defer timers.deinit();
 
-    try timers.timers.arm(tickIn(80, moved.widget()));
-    try timers.timers.arm(tickIn(60_000, moved.widget()));
-    try timers.timers.arm(tickIn(160, other.widget()));
+    try timers.timers.arm(tickIn(testing.io, 80, moved.widget()));
+    try timers.timers.arm(tickIn(testing.io, 60_000, moved.widget()));
+    try timers.timers.arm(tickIn(testing.io, 160, other.widget()));
     try timers.expectTick(other.widget());
 }
 
@@ -5371,11 +5373,11 @@ test "two timers of one widget with different handlers both fire" {
         fn handle(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) anyerror!void {}
     }.handle;
     var timers: TimerTest = undefined;
-    try timers.init();
+    try timers.init(testing.io);
     defer timers.deinit();
 
-    try timers.timers.arm(tickIn(0, first));
-    try timers.timers.arm(tickIn(20, second));
+    try timers.timers.arm(tickIn(testing.io, 0, first));
+    try timers.timers.arm(tickIn(testing.io, 20, second));
     try timers.expectTick(first);
     try timers.expectTick(second);
 }
@@ -5639,7 +5641,7 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
 
 test "subscriptions beyond the core's inbox wait for a free slot" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const tabs = protocol.inbox_capacity;
@@ -6287,7 +6289,7 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
 
 test "a pane's bar names its agent by its id once the core ends" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -6305,7 +6307,7 @@ test "a pane's bar names its agent by its id once the core ends" {
 
 test "a pane's bar shows whether an idle agent has running jobs, and muted idle otherwise" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -6324,8 +6326,8 @@ test "a pane's bar shows whether an idle agent has running jobs, and muted idle 
 
 /// A harness with session "s", a 24 by 80 terminal and child agents "s/1"
 /// and "s/2".
-fn splitHarness(harness: *Harness) !void {
-    try harness.init(testing.io);
+fn splitHarness(io: std.Io, harness: *Harness) !void {
+    try harness.init(io);
     errdefer harness.deinit();
     harness.tui.height = 24;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
@@ -6361,7 +6363,7 @@ fn rectOf(tui: *Tui, pane: *const Pane) !layout.Rect {
 
 test "ctrl+s v opens an agent beside the focused pane and ctrl+s s below it" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6380,7 +6382,7 @@ test "ctrl+s v opens an agent beside the focused pane and ctrl+s s below it" {
 
 test "ctrl+s with a direction or w moves the focus between panes" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6418,7 +6420,7 @@ test "ctrl+s with a direction or w moves the focus between panes" {
 
 test "ctrl+s q closes the focused pane and ctrl+s o closes the others" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6441,7 +6443,7 @@ test "ctrl+s q closes the focused pane and ctrl+s o closes the others" {
 
 test "ctrl+s z shows the focused pane alone until pressed again" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     try splitWith(&harness, 'v', "one");
@@ -6464,7 +6466,7 @@ test "ctrl+s z shows the focused pane alone until pressed again" {
 
 test "a click focuses the pane under the pointer and the wheel scrolls it in place" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6492,7 +6494,7 @@ test "a click focuses the pane under the pointer and the wheel scrolls it in pla
 
 test "a split that leaves a pane too small is refused with a notice" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     tui.width = 30;
@@ -6508,7 +6510,7 @@ test "a split that leaves a pane too small is refused with a notice" {
 
 test "opening a pane leaves every pane open or freed once after an error" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
 
@@ -6549,7 +6551,7 @@ fn prefixed(harness: *Harness, key: u21) !void {
 
 test "ctrl+s c opens an agent in a new tab after the current one" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6570,7 +6572,7 @@ test "ctrl+s c opens an agent in a new tab after the current one" {
 
 test "switching tabs keeps each tab's splits and focus" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6598,7 +6600,7 @@ test "switching tabs keeps each tab's splits and focus" {
 
 test "the same agent in two tabs shares one feed" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     try splitWith(&harness, 'v', "one");
@@ -6612,7 +6614,7 @@ test "the same agent in two tabs shares one feed" {
 
 test "closing a tab's last pane closes the tab and the last pane of the last tab stays" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6633,7 +6635,7 @@ test "closing a tab's last pane closes the tab and the last pane of the last tab
 
 test "ctrl+s x closes the tab and stops only the agents that no other pane shows" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     try splitWith(&harness, 'v', "one");
@@ -6654,7 +6656,7 @@ test "the tab bar shows each tab's number and label and marks a tab while an age
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     try testing.expectEqual(1, (try tui.tabBar(arena)).len);
@@ -6680,7 +6682,7 @@ test "a click on the tab bar switches tabs" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -6792,6 +6794,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
 
     const FakeSessions = struct {
         const Self = @This();
+        io: std.Io,
         saw_all: std.ArrayList(bool) = .empty,
 
         fn list(
@@ -6802,7 +6805,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
         ) anyerror![]session_list.Entry {
             const self: *Self = @ptrCast(@alignCast(ctx));
             try self.saw_all.append(gpa, all);
-            const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
+            const now = std.Io.Clock.real.now(self.io).toMilliseconds();
             if (!all) {
                 const items = try gpa.alloc(session_list.Entry, 2);
                 items[0] = .{
@@ -6846,7 +6849,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
         }
     };
 
-    var fake: FakeSessions = .{};
+    var fake: FakeSessions = .{ .io = testing.io };
     defer fake.saw_all.deinit(testing.allocator);
     tui.sessions = .{ .ctx = &fake, .list = FakeSessions.list };
 
@@ -6945,7 +6948,10 @@ test "blocked core send fails on queue close and deinit frees events" {
     defer harness.deinit();
     const queue = &harness.tui.events;
     var blocking: std.Io.Event = .unset;
-    var flood = try testing.io.concurrent(sendUntilRefused, .{ harness.tui.deliveries(), queue.capacity(), &blocking });
+    var flood = try testing.io.concurrent(
+        sendUntilRefused,
+        .{ testing.io, harness.tui.deliveries(), queue.capacity(), &blocking },
+    );
     defer flood.await(testing.io);
     // What `run` does when it returns.
     defer queue.close(testing.io);
@@ -6953,13 +6959,14 @@ test "blocked core send fails on queue close and deinit frees events" {
 }
 
 fn sendUntilRefused(
+    io: std.Io,
     sink: protocol.Sink(protocol.Delivery, .blocking),
     capacity: usize,
     blocking: *std.Io.Event,
 ) void {
     var sent: usize = 0;
     while (true) {
-        if (sent == capacity) blocking.set(testing.io);
+        if (sent == capacity) blocking.set(io);
         const text = dupe("x") catch return;
         if (!sink.send(.{ .message = .{ .text_delta = text } })) {
             return testing.allocator.free(text);
@@ -6981,23 +6988,26 @@ test "draining a full event queue wakes all blocked producers" {
 
     const Producer = struct {
         const Self = @This();
+        io: std.Io,
         ready: std.Io.Event = .unset,
         done: std.Io.Event = .unset,
         queue: *Queue,
         event: Event,
 
         fn run(self: *Self) void {
-            self.ready.set(testing.io);
-            self.queue.putOne(testing.io, self.event) catch return;
-            self.done.set(testing.io);
+            self.ready.set(self.io);
+            self.queue.putOne(self.io, self.event) catch return;
+            self.done.set(self.io);
         }
     };
 
     var first: Producer = .{
+        .io = testing.io,
         .queue = queue,
         .event = .{ .key_press = .{ .codepoint = 'a' } },
     };
     var second: Producer = .{
+        .io = testing.io,
         .queue = queue,
         .event = .{ .key_press = .{ .codepoint = 'b' } },
     };
@@ -7337,7 +7347,7 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
 
 test "a notice shows in the feeds of the agents it lists, or in every feed" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane.feed;
@@ -7362,7 +7372,7 @@ test "a notice shows in the feeds of the agents it lists, or in every feed" {
 
 test "panes on two agents number their images apart" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -7374,7 +7384,7 @@ test "panes on two agents number their images apart" {
 
 test "a call that runs in a pane without the focus turns the spinner" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -7770,7 +7780,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
 
 test "a refused prompt goes back to a pane on the agent it was sent to" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -7946,7 +7956,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
 
 test "core exit returns each agent's prompts to a pane on that agent" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;
@@ -8554,7 +8564,7 @@ test "a detach closes dialogs and the next attach clears the transcript" {
 /// Detaches `harness` and attaches it again to the session `id`.
 fn reattach(harness: *Harness, id: []const u8) !void {
     const tui = harness.tui;
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
+    try tui.events.putOne(tui.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -8661,7 +8671,7 @@ test "prompts that come back while a detach waits go to the editor" {
 
 test "prompts that come back while a detach waits go to a pane on their agent" {
     var harness: Harness = undefined;
-    try splitHarness(&harness);
+    try splitHarness(testing.io, &harness);
     defer harness.deinit();
     const tui = harness.tui;
     const root = tui.pane;

@@ -1958,6 +1958,7 @@ const testing = std.testing;
 /// Local HTTP MCP server handling `initialize`, SSE `tools/list` and
 /// `tools/call` while recording received requests.
 const FakeServer = struct {
+    io: Io,
     server: Io.net.Server,
     task: Io.Future(void),
     clients: Io.Group = .init,
@@ -1987,10 +1988,11 @@ const FakeServer = struct {
         return self.base_buf[0..self.base_len];
     }
 
-    fn start(self: *FakeServer) !void {
+    fn start(self: *FakeServer, io: Io) !void {
         const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
         self.* = .{
-            .server = address.listen(testing.io, .{}) catch |err| switch (err) {
+            .io = io,
+            .server = address.listen(io, .{}) catch |err| switch (err) {
                 error.Unexpected => return error.SkipZigTest,
                 else => |e| return e,
             },
@@ -1999,14 +2001,14 @@ const FakeServer = struct {
         const port = self.server.socket.address.getPort();
         self.base_len = (std.mem.print(&self.base_buf, "http://127.0.0.1:{d}", .{port}) catch unreachable).len;
         self.url_len = (std.mem.print(&self.url_buffer, "http://127.0.0.1:{d}/mcp", .{port}) catch unreachable).len;
-        self.task = try testing.io.concurrent(serve, .{self});
+        self.task = try self.io.concurrent(serve, .{self});
     }
 
     fn deinit(self: *FakeServer) void {
         self.stopped.store(true, .release);
-        self.task.cancel(testing.io);
-        self.clients.cancel(testing.io);
-        self.server.deinit(testing.io);
+        self.task.cancel(self.io);
+        self.clients.cancel(self.io);
+        self.server.deinit(self.io);
         self.seen.deinit(testing.allocator);
         self.* = undefined;
     }
@@ -2017,15 +2019,15 @@ const FakeServer = struct {
 
     fn serve(self: *FakeServer) void {
         while (!self.stopped.load(.acquire)) {
-            const connection = self.server.accept(testing.io) catch return;
-            self.clients.concurrent(testing.io, handleClient, .{ self, connection }) catch {
-                connection.close(testing.io);
+            const connection = self.server.accept(self.io) catch return;
+            self.clients.concurrent(self.io, handleClient, .{ self, connection }) catch {
+                connection.close(self.io);
             };
         }
     }
 
     fn handleClient(self: *FakeServer, connection: Io.net.Stream) void {
-        defer connection.close(testing.io);
+        defer connection.close(self.io);
         // ziglint-ignore: Z026
         self.answer(connection) catch {};
     }
@@ -2033,8 +2035,8 @@ const FakeServer = struct {
     fn answer(self: *FakeServer, connection: Io.net.Stream) !void {
         var read_buffer: [8192]u8 = undefined;
         var write_buffer: [8192]u8 = undefined;
-        var reader = connection.reader(testing.io, &read_buffer);
-        var writer = connection.writer(testing.io, &write_buffer);
+        var reader = connection.reader(self.io, &read_buffer);
+        var writer = connection.writer(self.io, &write_buffer);
         var http: std.http.Server = .init(&reader.interface, &writer.interface);
         while (!self.stopped.load(.acquire)) {
             var request = http.receiveHead() catch return;
@@ -2065,8 +2067,8 @@ const FakeServer = struct {
                 continue;
             }
             const wanted_tok = blk: {
-                self.lock.lockUncancelable(testing.io);
-                defer self.lock.unlock(testing.io);
+                self.lock.lockUncancelable(self.io);
+                defer self.lock.unlock(self.io);
                 break :blk self.required_token;
             };
             if (wanted_tok) |tok| {
@@ -2094,13 +2096,13 @@ const FakeServer = struct {
             const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
             const method = message.object.get("method").?.string;
             {
-                self.lock.lockUncancelable(testing.io);
-                defer self.lock.unlock(testing.io);
+                self.lock.lockUncancelable(self.io);
+                defer self.lock.unlock(self.io);
                 try self.seen.print(testing.allocator, "{s} {s} {s}\n", .{ method, session, team });
             }
             const live = blk: {
-                self.lock.lockUncancelable(testing.io);
-                defer self.lock.unlock(testing.io);
+                self.lock.lockUncancelable(self.io);
+                defer self.lock.unlock(self.io);
                 const live = try arena.print("s-{d}", .{self.live_session});
                 const stale = self.check_session and !std.mem.eql(u8, session, "-") and
                     !std.mem.eql(u8, session, live);
@@ -2157,7 +2159,7 @@ const FakeServer = struct {
                 const params = message.object.get("params").?.object;
                 const q = params.get("arguments").?.object.get("q").?.string;
                 if (std.mem.eql(u8, q, "wait")) {
-                    try Io.sleep(testing.io, .fromSeconds(10), .awake);
+                    try Io.sleep(self.io, .fromSeconds(10), .awake);
                 }
                 const next_session = if (self.rotate_session)
                     try arena.print("s-{d}", .{self.session_seq.fetchAdd(1, .monotonic)})
@@ -2229,11 +2231,11 @@ const FakeServer = struct {
             if (std.mem.find(u8, raw, "grant_type=refresh_token") != null) {
                 _ = self.refresh_count.fetchAdd(1, .monotonic);
                 const cfg = blk: {
-                    self.lock.lockUncancelable(testing.io);
-                    defer self.lock.unlock(testing.io);
+                    self.lock.lockUncancelable(self.io);
+                    defer self.lock.unlock(self.io);
                     break :blk .{ .reject = self.reject_refresh, .delay_ms = self.refresh_delay_ms };
                 };
-                if (cfg.delay_ms > 0) testing.io.sleep(
+                if (cfg.delay_ms > 0) self.io.sleep(
                     .fromMilliseconds(cfg.delay_ms),
                     .awake,
                 ) catch {}; // ziglint-ignore: Z026
@@ -2267,20 +2269,21 @@ const FakeServer = struct {
     }
 
     fn expireSession(self: *FakeServer) void {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         self.live_session += 1;
         self.check_session = true;
     }
 
     fn requests(self: *FakeServer) []const u8 {
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         return self.seen.items;
     }
 };
 
 const Notices = struct {
+    io: Io,
     lock: Io.Mutex = .init,
     texts: std.ArrayList([]const u8) = .empty,
     changed: Io.Condition = .init,
@@ -2291,29 +2294,29 @@ const Notices = struct {
 
     fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
         const self: *Notices = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         const duped = testing.allocator.dupe(u8, text) catch return;
         self.texts.append(testing.allocator, duped) catch {
             testing.allocator.free(duped);
             return;
         };
-        self.changed.broadcast(testing.io);
+        self.changed.broadcast(self.io);
     }
 
     fn waitForSubstring(self: *Notices, needle: []const u8, start_index: usize) ![]const u8 {
-        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        const deadline = Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         while (true) {
             for (self.texts.items[start_index..]) |item| {
                 if (std.mem.find(u8, item, needle) != null) return item;
             }
-            const now = Io.Clock.awake.now(testing.io);
+            const now = Io.Clock.awake.now(self.io);
             if (now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
             const rem = Io.Duration.fromNanoseconds(deadline.nanoseconds - now.nanoseconds);
             self.changed.waitTimeout(
-                testing.io,
+                self.io,
                 &self.lock,
                 .{ .duration = .{ .raw = rem, .clock = .awake } },
             ) catch |err| switch (err) {
@@ -2337,7 +2340,7 @@ fn settled(servers: *Servers) void {
 
 test "MCP handshake discovers prefixed tools and executes tool calls" {
     var fake: FakeServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -2351,7 +2354,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         .tools = &.{ "search", "drop.all" },
     }}, &env, .{});
     defer servers.deinit();
-    var notices: Notices = .{};
+    var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
     servers.start(notices.notify());
     settled(servers);
@@ -2457,14 +2460,14 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     }
 }
 
-fn unstarted(names: []const []const u8) !*Servers {
+fn unstarted(io: Io, names: []const []const u8) !*Servers {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var configs: [2]Server = undefined;
     for (names, configs[0..names.len]) |name, *made| {
         made.* = .{ .name = name, .transport = .{ .http = .{ .url = "http://127.0.0.1:1/mcp" } } };
     }
-    return Servers.init(testing.allocator, testing.io, configs[0..names.len], &env, .{});
+    return Servers.init(testing.allocator, io, configs[0..names.len], &env, .{});
 }
 
 fn finishConnecting(servers: *Servers) void {
@@ -2473,7 +2476,7 @@ fn finishConnecting(servers: *Servers) void {
 }
 
 test "settle waits until no server is connecting" {
-    const servers = try unstarted(&.{ "one", "two" });
+    const servers = try unstarted(testing.io, &.{ "one", "two" });
     defer servers.deinit();
     var task = try testing.io.concurrent(finishConnecting, .{servers});
     defer task.cancel(testing.io);
@@ -2482,15 +2485,15 @@ test "settle waits until no server is connecting" {
     try testing.expect(!servers.anyConnecting());
 }
 
-fn interrupt(abort: *Latch) void {
-    abort.set(testing.io);
+fn interrupt(io: Io, abort: *Latch) void {
+    abort.set(io);
 }
 
 test "an interrupt ends settle while a server connects" {
-    const servers = try unstarted(&.{"slow"});
+    const servers = try unstarted(testing.io, &.{"slow"});
     defer servers.deinit();
     var abort: Latch = .{};
-    var task = try testing.io.concurrent(interrupt, .{&abort});
+    var task = try testing.io.concurrent(interrupt, .{ testing.io, &abort });
     defer task.cancel(testing.io);
     servers.dynamic().settle(servers, &abort, .fromSeconds(60));
     try testing.expect(servers.anyConnecting());
@@ -2498,7 +2501,7 @@ test "an interrupt ends settle while a server connects" {
 
 test "an interrupt ends a call that waits for its server" {
     var fake: FakeServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -2519,12 +2522,12 @@ test "an interrupt ends a call that waits for its server" {
 
     var abort: Latch = .{};
     const Interrupt = struct {
-        fn after(set: *Latch) void {
-            Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch return;
-            set.set(testing.io);
+        fn after(io: Io, set: *Latch) void {
+            Io.sleep(io, .fromMilliseconds(100), .awake) catch return;
+            set.set(io);
         }
     };
-    var interrupting = try testing.io.concurrent(Interrupt.after, .{&abort});
+    var interrupting = try testing.io.concurrent(Interrupt.after, .{ testing.io, &abort });
     defer interrupting.cancel(testing.io);
     const result = tool.execute(
         tool,
@@ -2550,7 +2553,7 @@ test "unreachable MCP server or unset header env var reports notice with no tool
         },
     }, &env, .{});
     defer servers.deinit();
-    var notices: Notices = .{};
+    var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
     servers.start(notices.notify());
     settled(servers);
@@ -2588,7 +2591,7 @@ test "MCP rejects invalid URLs and headers without leaking secret values" {
         },
     }, &env, .{});
     defer servers.deinit();
-    var notices: Notices = .{};
+    var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
     servers.start(notices.notify());
     settled(servers);
@@ -2609,7 +2612,7 @@ test "MCP rejects invalid URLs and headers without leaking secret values" {
 
 test "MCP tools/list stops on repeated nextCursor" {
     var fake: FakeServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
     fake.repeat_cursor = true;
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -2632,7 +2635,7 @@ test "MCP tools/list stops on repeated nextCursor" {
 
 test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
     var fake: FakeServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
     fake.rotate_session = true;
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -2652,24 +2655,24 @@ test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
     const tool = (try servers.dynamic().list(servers, arena_state.allocator()))[0];
 
     const Runner = struct {
-        fn run(t: *const Tool) void {
+        fn run(io: Io, t: *const Tool) void {
             var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer local_arena.deinit();
             var abort: Latch = .{};
-            const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+            const ctx: tools.Context = .{ .io = io, .environ = .empty, .abort = &abort };
             const res = t.execute(t, ctx, local_arena.allocator(), "{\"q\":\"ok\"}");
             std.debug.assert(!res.is_error);
         }
     };
     var group: Io.Group = .init;
     defer group.cancel(testing.io);
-    for (0..6) |_| group.concurrent(testing.io, Runner.run, .{tool}) catch Runner.run(tool);
+    for (0..6) |_| group.concurrent(testing.io, Runner.run, .{ testing.io, tool }) catch Runner.run(testing.io, tool);
     try group.await(testing.io);
 }
 
 test "MCP starts a new session and retries once when the server answers 404 for the session" {
     var fake: FakeServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -2746,8 +2749,8 @@ fn extractQueryParam(arena: Allocator, url: []const u8, key: []const u8) ![]cons
     return error.MissingParam;
 }
 
-fn hitCallbackUrl(url: []const u8) !void {
-    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
+fn hitCallbackUrl(io: Io, url: []const u8) !void {
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
     const uri = try std.Uri.parse(url);
     var req = try client.request(.GET, uri, .{});
@@ -2760,7 +2763,7 @@ fn hitCallbackUrl(url: []const u8) !void {
 
 test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth notice" {
     var fake: FakeServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
     fake.required_token = "acc-1";
 
@@ -2783,7 +2786,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         .{ .auth_path = auth_path, .login_timeout = .fromSeconds(5) },
     );
     defer servers.deinit();
-    var notices: Notices = .{};
+    var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
     servers.start(notices.notify());
 
@@ -2795,7 +2798,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const redir = try extractQueryParam(arena, auth_url, "redirect_uri");
     const state = try extractQueryParam(arena, auth_url, "state");
     const cb_url = try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir, state, fake.baseUrl() });
-    try hitCallbackUrl(cb_url);
+    try hitCallbackUrl(testing.io, cb_url);
 
     _ = try notices.waitForSubstring("MCP server work connected", 0);
     const listed = try servers.dynamic().list(servers, arena);
@@ -2839,7 +2842,10 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
     const redir2 = try extractQueryParam(arena, url2, "redirect_uri");
     const state2 = try extractQueryParam(arena, url2, "state");
-    try hitCallbackUrl(try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir2, state2, fake.baseUrl() }));
+    try hitCallbackUrl(
+        testing.io,
+        try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir2, state2, fake.baseUrl() }),
+    );
     _ = try notices.waitForSubstring("MCP server work reconnected", notice_count);
     try testing.expect(std.mem.find(u8, fake.requests()[relogin_len..], "initialize - -\n") != null);
 
@@ -2861,7 +2867,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
 
 test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk tokens after refresh_failed" {
     var fake: FakeServer = undefined;
-    try fake.start();
+    try fake.start(testing.io);
     defer fake.deinit();
     fake.required_token = "acc-1";
     fake.refresh_delay_ms = 50;
@@ -2895,9 +2901,9 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     defer servers_a.deinit();
     const servers_b = try Servers.init(testing.allocator, testing.io, &specs, &env, .{ .auth_path = auth_path });
     defer servers_b.deinit();
-    var notices_a: Notices = .{};
+    var notices_a: Notices = .{ .io = testing.io };
     defer notices_a.deinit();
-    var notices_b: Notices = .{};
+    var notices_b: Notices = .{ .io = testing.io };
     defer notices_b.deinit();
     servers_a.start(notices_a.notify());
     servers_b.start(notices_b.notify());
@@ -2914,17 +2920,17 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
         fake.lock.unlock(testing.io);
     }
     const CallRunner = struct {
-        fn run(tool: *const Tool) bool {
+        fn run(io: Io, tool: *const Tool) bool {
             var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer local_arena.deinit();
             var abort: Latch = .{};
-            const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+            const ctx: tools.Context = .{ .io = io, .environ = .empty, .abort = &abort };
             const res = tool.execute(tool, ctx, local_arena.allocator(), "{\"q\":\"sync\"}");
             return !res.is_error and std.mem.eql(u8, res.text, "found sync\n[image left out]");
         }
     };
-    var fut_a = try testing.io.concurrent(CallRunner.run, .{tools_a[0]});
-    var fut_b = try testing.io.concurrent(CallRunner.run, .{tools_b[0]});
+    var fut_a = try testing.io.concurrent(CallRunner.run, .{ testing.io, tools_a[0] });
+    var fut_b = try testing.io.concurrent(CallRunner.run, .{ testing.io, tools_b[0] });
     try testing.expect(fut_a.await(testing.io));
     try testing.expect(fut_b.await(testing.io));
     try testing.expectEqual(@as(u32, 1), fake.refresh_count.load(.monotonic));
@@ -2996,7 +3002,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
         } },
     }}, &env, .{ .shutdown_wait = .fromMilliseconds(200) });
     defer servers.deinit();
-    var notices: Notices = .{};
+    var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
     servers.start(notices.notify());
     settled(servers);
@@ -3026,12 +3032,12 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
     try testing.expect(std.mem.find(u8, after_restart.text, "env=hello42") != null);
 
     const Interrupt = struct {
-        fn after(set: *Latch) void {
-            Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch return;
-            set.set(testing.io);
+        fn after(io: Io, set: *Latch) void {
+            Io.sleep(io, .fromMilliseconds(100), .awake) catch return;
+            set.set(io);
         }
     };
-    var interrupting = try testing.io.concurrent(Interrupt.after, .{&abort});
+    var interrupting = try testing.io.concurrent(Interrupt.after, .{ testing.io, &abort });
     defer interrupting.cancel(testing.io);
     const aborted = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"wait\"}");
     try testing.expect(aborted.is_error);
@@ -3131,7 +3137,7 @@ test "MCP stdio server with inherited sandbox runs even when its executable is i
         } },
     }}, &env, .{ .sandbox = &sb, .shutdown_wait = .fromMilliseconds(200) });
     defer servers.deinit();
-    var notices: Notices = .{};
+    var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
     servers.start(notices.notify());
     settled(servers);

@@ -127,10 +127,10 @@ fn readAll(arena: Allocator, io: Io, file: Io.File, stat: Io.File.Stat) !?[]cons
     return buffer[0 .. file.readPositionalAll(io, buffer, 0) catch return null];
 }
 
-fn setTime(dir: Io.Dir, sub_path: []const u8, time: Io.Timestamp) !void {
-    const file = try dir.openFile(testing.io, sub_path, .{ .mode = .read_write });
-    defer file.close(testing.io);
-    try file.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = time } });
+fn setTime(io: Io, dir: Io.Dir, sub_path: []const u8, time: Io.Timestamp) !void {
+    const file = try dir.openFile(io, sub_path, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = time } });
 }
 
 test "a file is read again only when its inode, its size or its modification time changes" {
@@ -152,11 +152,11 @@ test "a file is read again only when its inode, its size or its modification tim
     try testing.expectEqualStrings(path, first.real);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "two" });
-    try setTime(tmp.dir, "notes", first.stat.mtime);
+    try setTime(testing.io, tmp.dir, "notes", first.stat.mtime);
     try testing.expectEqualStrings("one", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     const second = std.time.ns_per_s;
-    try setTime(tmp.dir, "notes", .{ .nanoseconds = first.stat.mtime.nanoseconds + second });
+    try setTime(testing.io, tmp.dir, "notes", .{ .nanoseconds = first.stat.mtime.nanoseconds + second });
     try testing.expectEqualStrings("two", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "three" });
@@ -164,7 +164,7 @@ test "a file is read again only when its inode, its size or its modification tim
 
     const time = (try tmp.dir.statFile(io, "notes", .{})).mtime;
     try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "seven" });
-    try setTime(tmp.dir, "other", time);
+    try setTime(testing.io, tmp.dir, "other", time);
     try Io.Dir.rename(tmp.dir, "other", tmp.dir, "notes", io);
     try testing.expectEqualStrings("seven", (try cache.get(arena, io, path, readAll)).?.bytes);
 
