@@ -122,8 +122,11 @@ export const group = (label: string) => label.split(" ")[0];
 
 export type Edge = { from: string; to: string; events: string[] };
 
-/** The states reached from a new agent, the events between them and the shortest event path to each state. */
-export type Graph = { nodes: string[]; edges: Edge[]; paths: Record<string, number[]> };
+/**
+ * The states reached from a new agent, the events between them, the shortest
+ * event path to each state and the command groups that the steps returned.
+ */
+export type Graph = { nodes: string[]; edges: Edge[]; paths: Record<string, number[]>; commands: string[] };
 
 /** Limits the counters, so the search stays finite. */
 const bounded = (agent: Agent) =>
@@ -140,6 +143,7 @@ export function explore(machine: Machine, limit: number): Graph {
   const queue = [start];
   const paths: Record<string, number[]> = { [node(machine.agent())]: [] };
   const edges = new Map<string, Edge>();
+  const commands = new Set<string>();
 
   for (let head = 0; head < queue.length; head++) {
     const { bytes, path } = queue[head];
@@ -152,6 +156,7 @@ export function explore(machine: Machine, limit: number): Graph {
       machine.load(bytes);
       const step = machine.step(i);
       if (step === null) continue;
+      for (const command of step.commands) commands.add(group(command));
       const after = JSON.stringify(step.agent);
       if (after === key && step.commands.length === 0) continue;
 
@@ -169,7 +174,7 @@ export function explore(machine: Machine, limit: number): Graph {
   }
 
   machine.reset();
-  return { nodes: Object.keys(paths), edges: [...edges.values()], paths };
+  return { nodes: Object.keys(paths), edges: [...edges.values()], paths, commands: [...commands] };
 }
 
 /** A state's row and its column offset from the centre line. */

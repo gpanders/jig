@@ -1,14 +1,15 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { group, Machine, node, type Agent, type Edge, type Graph, type Layout, type Step } from "./machine.ts";
+  import * as notes from "./notes.ts";
 
   let { graph, layout, module }: { graph: Graph; layout: Layout; module: WebAssembly.Module } = $props();
 
-  const nodeWidth = 150;
-  const nodeHeight = 38;
+  const nodeWidth = 176;
+  const nodeHeight = 44;
   const columnGap = 14;
-  const rowHeight = 58;
-  const side = 120;
+  const rowHeight = 64;
+  const side = 110;
   const padding = 20;
   const width = $derived(side * 2 + layout.width * nodeWidth + (layout.width - 1) * columnGap);
   const height = $derived(padding * 2 + (layout.rows - 1) * rowHeight + nodeHeight);
@@ -26,6 +27,7 @@
   let log = $state<Entry[]>([]);
   let previous = $state<Agent | null>(null);
   let hovered = $state<number | null>(null);
+  let pointed = $state<string | null>(null);
   let version = $state(0);
 
   const current = $derived(node(agent));
@@ -39,6 +41,8 @@
     return option ? node(option.step.agent) : null;
   });
   const reached = $derived(new Set(log.map((e) => e.to)));
+  const described = $derived(pointed ?? current);
+  const last = $derived(log.at(-1));
 
   function refresh() {
     agent = machine.agent();
@@ -207,39 +211,63 @@
           aria-label="Go to {n}"
           onclick={() => visit(n)}
           onkeydown={(e) => (e.key === "Enter" || e.key === " ") && visit(n)}
+          onpointerenter={() => (pointed = n)}
+          onpointerleave={() => (pointed = null)}
+          onfocus={() => (pointed = n)}
+          onblur={() => (pointed = null)}
         >
           <rect x={p.x - nodeWidth / 2} y={p.y} width={nodeWidth} height={nodeHeight} rx="7" />
           {#if lines(n).length > 1}
-            <text class="parent" x={p.x} y={p.y + 15}>{lines(n)[0]}</text>
-            <text x={p.x} y={p.y + 30}>{lines(n)[1]}</text>
+            <text class="parent" x={p.x} y={p.y + 17}>{lines(n)[0]}</text>
+            <text x={p.x} y={p.y + 35}>{lines(n)[1]}</text>
           {:else}
-            <text x={p.x} y={p.y + nodeHeight / 2 + 4}>{lines(n)[0]}</text>
+            <text x={p.x} y={p.y + nodeHeight / 2 + 5}>{lines(n)[0]}</text>
           {/if}
-          <title>{n}: select to replay the shortest path from a new agent</title>
         </g>
       {/each}
     </svg>
     <figcaption>
-      Select a state to replay the shortest event path to it. Edges from the current state are blue. A dashed edge leaves
-      every state in its group.
+      <p class="about" class:pointed={pointed !== null}>
+        <code>{described}</code>
+        {notes.states[described]}
+      </p>
+      <p>
+        Select a state to replay the shortest event path to it. Edges from the current state are blue. A dashed edge leaves
+        every state in its group.
+      </p>
     </figcaption>
   </figure>
 
   <aside>
     <section>
       <h2>State <code>{current}</code></h2>
+      <p class="note">{notes.states[current]}</p>
       <div class="controls">
         <button onclick={undo} disabled={log.length === 0}>Undo</button>
         <button onclick={reset} disabled={log.length === 0}>Reset</button>
         <label><input type="checkbox" checked={agent.has_jobs} onchange={toggleJobs} /> background jobs run</label>
       </div>
-      <dl class="fields">
-        {#each fields(agent) as [key, value] (key)}
-          <dt>{key}</dt>
-          <dd class:changed={changed(key, value)}>{JSON.stringify(value)}</dd>
-        {/each}
-      </dl>
     </section>
+
+    {#if last}
+      <section>
+        <h2>Last step</h2>
+        <p class="note">
+          <code>{last.label}</code>
+          {notes.events[group(last.label)]}
+        </p>
+        {#if last.commands.length}
+          <p class="hint">It returned these commands, which the Loop runs:</p>
+          <ul class="explained">
+            {#each last.commands as command, i (i)}
+              <li><code class="command">{command}</code> {notes.commands[group(command)]}</li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="hint">It returned no commands.</p>
+        {/if}
+      </section>
+    {/if}
 
     <section>
       <h2>Events</h2>
@@ -247,6 +275,7 @@
       {#each grouped as [name, list] (name)}
         <div class="group-events">
           <code class="event-group">{name}</code>
+          <span class="hint">{notes.events[name]}</span>
           <div class="buttons">
             {#each list as option (option.index)}
               {@const to = node(option.step.agent)}
@@ -279,7 +308,7 @@
               {#if entry.from !== entry.to}<span class="move">{short(entry.from)} → {short(entry.to)}</span>{/if}
               {#if entry.commands.length}
                 <div class="commands">
-                  {#each entry.commands as command, j (j)}<code>{command}</code>{/each}
+                  {#each entry.commands as command, j (j)}<code title={notes.commands[group(command)]}>{command}</code>{/each}
                 </div>
               {/if}
             </li>
@@ -287,13 +316,27 @@
         </ol>
       {/if}
     </section>
+
+    <details open>
+      <summary>Counters and flags</summary>
+      <dl class="fields">
+        {#each fields(agent) as [key, value] (key)}
+          <dt>{key}</dt>
+          <dd class:changed={changed(key, value)}>{JSON.stringify(value)}</dd>
+        {/each}
+      </dl>
+    </details>
   </aside>
 </div>
 
 <style>
+  :global(main:has(> .machine)) {
+    max-width: 94rem;
+  }
+
   .machine {
     display: grid;
-    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
     gap: 1.5rem;
     align-items: start;
   }
@@ -307,7 +350,7 @@
   svg {
     width: 100%;
     height: auto;
-    max-height: calc(100vh - 4rem);
+    max-height: calc(100vh - 10rem);
   }
 
   figcaption,
@@ -328,7 +371,7 @@
 
   .group-label {
     fill: var(--muted);
-    font-size: 12px;
+    font-size: 14px;
     font-family: ui-monospace, monospace;
   }
 
@@ -379,7 +422,7 @@
 
   .node text {
     text-anchor: middle;
-    font-size: 12px;
+    font-size: 15px;
     font-family: ui-monospace, monospace;
     fill: var(--fg);
     pointer-events: none;
@@ -391,7 +434,7 @@
   }
 
   .node text.parent {
-    font-size: 10px;
+    font-size: 11px;
     fill: var(--muted);
   }
 
@@ -409,6 +452,48 @@
     outline: none;
     stroke: var(--fg);
     stroke-width: 2;
+  }
+
+  .about {
+    min-height: 3em;
+    color: var(--fg);
+    font-size: 0.95rem;
+    border-left: 3px solid var(--line);
+    padding-left: 0.6rem;
+    transition: border-color 0.2s;
+  }
+
+  .about.pointed {
+    border-left-color: var(--accent);
+  }
+
+  .note {
+    margin: 0 0 0.75rem;
+  }
+
+  .explained {
+    margin: 0;
+    padding-left: 1.1rem;
+    font-size: 0.9rem;
+  }
+
+  .explained li {
+    margin-bottom: 0.3rem;
+  }
+
+  .command {
+    color: var(--in);
+  }
+
+  summary {
+    font-weight: 600;
+    cursor: pointer;
+    margin-bottom: 0.5rem;
+  }
+
+  .group-events .hint {
+    display: block;
+    margin-top: 0.1rem;
   }
 
   aside {

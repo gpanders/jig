@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { explore, layout, Machine, node } from "../src/lib/machine.ts";
+import { explore, group, layout, Machine, node } from "../src/lib/machine.ts";
+import * as notes from "../src/lib/notes.ts";
 
 const module = new WebAssembly.Module(readFileSync(new URL("../../zig-out/review/agent.wasm", import.meta.url)));
 
@@ -46,4 +47,13 @@ test("the search reaches every agent state and places every state it reaches", (
     machine.states.map((s) => placed.places[s]?.row ?? placed.groups.find((g) => g.name === s)?.top),
     [0, 1, 2, placed.rows - 2, placed.rows - 1],
   );
+});
+
+test("the descriptions name exactly the states, events and commands that the search finds", () => {
+  const machine = new Machine(module);
+  const graph = explore(machine, 2000);
+  const names = (described: Record<string, string>) => Object.keys(described).toSorted();
+  assert.deepEqual(names(notes.states), graph.nodes.toSorted());
+  assert.deepEqual(names(notes.events), [...new Set(machine.events.map(group))].toSorted());
+  assert.deepEqual(names(notes.commands), graph.commands.toSorted());
 });
