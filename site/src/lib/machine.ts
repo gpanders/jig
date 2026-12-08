@@ -255,3 +255,49 @@ function layered(nodes: string[], edges: Edge[]): string[][] {
   for (const n of nodes) (layers[depthOf(n)] ??= []).push(n);
   return layers;
 }
+
+/** Progress through a normal run: whether the prompt was sent, and how many replies streamed. */
+export type Play = { prompted: boolean; replies: number };
+
+/** Updates `play` after event `label` was handled. */
+export function record(play: Play, label: string) {
+  if (group(label) === "prompted") play.prompted = true;
+  if (group(label) === "run.streamed.finished") play.replies++;
+}
+
+const reply = (calls: number) =>
+  `run.streamed.finished {reason: ${calls ? "tool_calls" : "stop"}, calls: ${calls}, events_pending: false}`;
+
+/**
+ * Returns the event that continues a normal run: one prompt, a reply with
+ * one tool call, then a reply without calls. Returns null when the run is
+ * over or the agent does not accept the next event.
+ */
+export function normal(machine: Machine, play: Play): number | null {
+  const state = node(machine.agent());
+  const label = ((): string | null => {
+    if (state === "idle") return play.prompted ? null : "prompted 1";
+    if (state === "starting") return "hooks_ran.start";
+    if (state === "before_end") return "hooks_ran.before_end 0";
+    if (state === "ending") return "hooks_ran.end";
+    if (state.startsWith("running.compacting")) return "run.compacted ok";
+    if (state.startsWith("running.ending_turn")) return "run.turn_ended";
+    const labels: Record<string, string> = {
+      "running.waiting_model": "run.model.ready {over_limit: false}",
+      "running.waiting_tools": "run.tools_ready",
+      "running.preparing": "run.prepared",
+      "running.streaming": reply(play.replies === 0 ? 1 : 0),
+      "running.retrying": "run.retried",
+      "running.calling.checking": "run.checked",
+      "running.calling.running": "run.ran",
+      "running.calling.changing": "run.called 1",
+    };
+    return labels[state] ?? null;
+  })();
+  if (label === null) return null;
+  const index = machine.events.indexOf(label);
+  const before = machine.save();
+  const accepted = machine.step(index) !== null;
+  machine.load(before);
+  return accepted ? index : null;
+}

@@ -43,7 +43,7 @@
     This page runs jig's real state machine for one agent, <code>Agent.handle</code>, compiled to WebAssembly. The
     machine does no work itself. It receives an event, changes state and returns <em>commands</em>, such as "send the
     request". The Loop, the part of jig that does the work, runs the commands and sends their results back as new events. Point at a state to read
-    what it means, and press an event button to step the machine. The chart holds the {machine.graph.nodes.length}
+    what it means, and press an event button to step the machine. Press Play to watch a normal run, and inject faults into it to see how the machine responds. The chart holds the {machine.graph.nodes.length}
     states and {machine.graph.edges.filter((e) => e.from !== e.to).length} transitions found by trying every sample
     event in every state reached from a new agent.
   </p>

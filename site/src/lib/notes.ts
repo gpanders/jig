@@ -98,3 +98,17 @@ export const commands: Record<string, string> = {
   "run.notice": "Show the user a notice about the run.",
   "run.end": "The run ended with this outcome.",
 };
+
+/** Plain names of the events that a fault or a user causes, keyed by event label. */
+export const faults: Record<string, string> = {
+  "run.streamed.failed {overflow: false, retryable: true}": "The provider returns a temporary error",
+  "run.streamed.failed {overflow: false, retryable: false}": "The provider rejects the request",
+  "run.streamed.failed {overflow: true, retryable: false}": "The request is too long for the model",
+  "run.streamed.out_of_memory": "Memory runs out while the reply streams",
+  "run.out_of_memory": "Memory runs out in a command of the run",
+  "out_of_memory": "Memory runs out while the input is taken",
+  "run.model.unavailable": "The selected model does not exist",
+  "run.compacted failed": "The summary fails",
+  "interrupt stop": "The user interrupts",
+  stop: "jig stops the agent",
+};

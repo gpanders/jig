@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { explore, group, layout, Machine, node } from "../src/lib/machine.ts";
+import { explore, group, layout, Machine, node, normal, record, type Play } from "../src/lib/machine.ts";
 import * as notes from "../src/lib/notes.ts";
 
 const module = new WebAssembly.Module(readFileSync(new URL("../../zig-out/review/agent.wasm", import.meta.url)));
@@ -56,4 +56,55 @@ test("the descriptions name exactly the states, events and commands that the sea
   assert.deepEqual(names(notes.states), graph.nodes.toSorted());
   assert.deepEqual(names(notes.events), [...new Set(machine.events.map(group))].toSorted());
   assert.deepEqual(names(notes.commands), graph.commands.toSorted());
+});
+
+function playRun(machine: Machine, fault?: { at: string; label: string }) {
+  const play: Play = { prompted: false, replies: 0 };
+  const visited: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    const state = node(machine.agent());
+    visited.push(state);
+    let index = normal(machine, play);
+    if (fault && state === fault.at) {
+      index = machine.events.indexOf(fault.label);
+      fault = undefined;
+    }
+
+    if (index === null) return visited;
+    assert.ok(machine.step(index), `${state}: ${machine.events[index]}`);
+    record(play, machine.events[index]);
+  }
+
+  assert.fail("the run did not end");
+}
+
+test("a normal run makes one tool call, then replies and ends idle", () => {
+  const visited = playRun(new Machine(module));
+  assert.equal(visited.filter((s) => s === "running.streaming").length, 2);
+  assert.ok(visited.includes("running.calling.running"));
+  assert.equal(visited.at(-1), "idle");
+});
+
+test("a temporary stream error is retried and the run still ends with a reply", () => {
+  const visited = playRun(new Machine(module), {
+    at: "running.streaming",
+    label: "run.streamed.failed {overflow: false, retryable: true}",
+  });
+  assert.ok(visited.includes("running.retrying"));
+  assert.ok(visited.includes("running.calling.running"));
+  assert.equal(visited.at(-1), "idle");
+});
+
+test("a request that is too long is compacted and sent again", () => {
+  const visited = playRun(new Machine(module), {
+    at: "running.streaming",
+    label: "run.streamed.failed {overflow: true, retryable: false}",
+  });
+  assert.ok(visited.some((s) => s.startsWith("running.compacting")));
+  assert.equal(visited.at(-1), "idle");
+});
+
+test("every described fault is an event of the machine", () => {
+  const machine = new Machine(module);
+  for (const label of Object.keys(notes.faults)) assert.ok(machine.events.includes(label), label);
 });

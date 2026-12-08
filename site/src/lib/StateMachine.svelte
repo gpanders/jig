@@ -1,6 +1,18 @@
 <script lang="ts">
-  import { untrack } from "svelte";
-  import { group, Machine, node, type Agent, type Edge, type Graph, type Layout, type Step } from "./machine.ts";
+  import { onDestroy, untrack } from "svelte";
+  import {
+    group,
+    Machine,
+    node,
+    normal,
+    record,
+    type Agent,
+    type Edge,
+    type Graph,
+    type Layout,
+    type Play,
+    type Step,
+  } from "./machine.ts";
   import * as notes from "./notes.ts";
 
   let { graph, layout, module }: { graph: Graph; layout: Layout; module: WebAssembly.Module } = $props();
@@ -29,6 +41,9 @@
   let hovered = $state<number | null>(null);
   let pointed = $state<string | null>(null);
   let version = $state(0);
+  let start = $state(0);
+  let playing = $state(false);
+  let timer: ReturnType<typeof setInterval> | undefined;
 
   const current = $derived(node(agent));
   const options = $derived.by(() => {
@@ -43,6 +58,16 @@
   const reached = $derived(new Set(log.map((e) => e.to)));
   const described = $derived(pointed ?? current);
   const last = $derived(log.at(-1));
+  const play = $derived.by(() => {
+    const p: Play = { prompted: false, replies: 0 };
+    for (const entry of log.slice(start)) record(p, entry.label);
+    return p;
+  });
+  const next = $derived.by(() => {
+    void version;
+    return normal(machine, play);
+  });
+  const faults = $derived(options.filter((o) => machine.events[o.index] in notes.faults));
 
   function refresh() {
     agent = machine.agent();
@@ -67,8 +92,30 @@
     refresh();
   }
 
+  function pause() {
+    clearInterval(timer);
+    playing = false;
+  }
+
+  function advance() {
+    if (next === null) return pause();
+    apply(next);
+  }
+
+  function toggle() {
+    if (playing) return pause();
+    if (next === null && current === "idle") start = log.length;
+    playing = true;
+    advance();
+    timer = setInterval(advance, 900);
+  }
+
+  onDestroy(pause);
+
   function reset() {
+    pause();
     machine.reset();
+    start = 0;
     log = [];
     previous = null;
     refresh();
@@ -249,9 +296,34 @@
       </div>
     </section>
 
+    <section>
+      <h2>Play a run</h2>
+      <p class="hint">
+        Play steps through a normal run: a prompt, a reply with one tool call, then a reply without calls. Inject a fault
+        at any point to see how the machine responds. Each fault is a real event to the real machine.
+      </p>
+      <div class="controls">
+        <button onclick={toggle} disabled={!playing && next === null && !(current === "idle" && play.prompted)}>
+          {playing ? "Pause" : current === "idle" && play.prompted ? "Play again" : "Play"}
+        </button>
+        <button onclick={advance} disabled={playing || next === null}>Step</button>
+      </div>
+      <div class="buttons faults">
+        <span class="hint">Inject a fault:</span>
+        {#each faults as option (option.index)}
+          <button class="fault" onclick={() => apply(option.index)} title={machine.events[option.index]}>
+            {notes.faults[machine.events[option.index]]}
+          </button>
+        {:else}
+          <span class="hint">none can happen in this state.</span>
+        {/each}
+      </div>
+    </section>
+
     {#if last}
       <section>
         <h2>Last step</h2>
+        {#if last.label in notes.faults}<p class="fault-name">Fault: {notes.faults[last.label]}</p>{/if}
         <p class="note">
           <code>{last.label}</code>
           {notes.events[group(last.label)]}
@@ -303,7 +375,7 @@
       {:else}
         <ol class="log">
           {#each log as entry, i (i)}
-            <li>
+            <li class:fault={entry.label in notes.faults}>
               <code>{entry.label}</code>
               {#if entry.from !== entry.to}<span class="move">{short(entry.from)} → {short(entry.to)}</span>{/if}
               {#if entry.commands.length}
@@ -330,6 +402,21 @@
 </div>
 
 <style>
+  .faults {
+    margin-top: 0.6rem;
+  }
+
+  button.fault {
+    border-color: var(--warn);
+    color: var(--warn);
+  }
+
+  .fault-name,
+  .log li.fault > code {
+    color: var(--warn);
+    font-weight: 600;
+  }
+
   :global(main:has(> .machine)) {
     max-width: 94rem;
   }
