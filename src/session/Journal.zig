@@ -1969,6 +1969,26 @@ pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
     return highest;
 }
 
+/// Highest numeric artifact id stored under `<session_id>/artifacts/` (matching `a<N>.*`).
+pub fn maxArtifactNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (fileName(&name_buffer, session_id) catch return 0)[0..id_len];
+    var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
+    const path = std.mem.print(&path_buffer, "{s}/artifacts", .{session}) catch return 0;
+    var sub = dir.openDir(io, path, .{ .iterate = true }) catch return 0;
+    defer sub.close(io);
+    var highest: u32 = 0;
+    var iter = sub.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (entry.name.len < 2 or entry.name[0] != 'a') continue;
+        const dot = std.mem.findScalar(u8, entry.name, '.') orelse entry.name.len;
+        const number = std.fmt.parseInt(u32, entry.name[1..dot], 10) catch continue;
+        if (number > highest) highest = number;
+    }
+    return highest;
+}
+
 /// Resumes the session and holds its exclusive lock until `close`.
 /// Returns `error.WouldBlock` if another writer holds the lock.
 /// Repairs only a last line that was cut. When the file is not valid,

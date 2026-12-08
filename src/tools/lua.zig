@@ -3624,14 +3624,14 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
         "jig.tools.job__output",
         "jig.tools.job__wait",
         "jig.tools.job__stop",
+        "jig.tools.display",
     }) |name| {
         try testing.expect(std.mem.find(u8, desc, name) != null);
     }
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    // Keep prompt cost small (< 700 tokens ~= 2800 bytes for the default tool set).
-    try testing.expect(desc.len < 2800);
+    try testing.expect(desc.len < 3000);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {

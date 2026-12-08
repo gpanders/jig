@@ -1105,6 +1105,8 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
+    /// Display records emitted while a worker holds `session`, flushed on `restore`.
+    pending_displays: std.ArrayList(PendingDisplay) = .empty,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
@@ -1113,6 +1115,21 @@ pub const Node = struct {
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
         return self.machine.busy() or self.manual_compact;
+    }
+
+    fn flushDisplays(self: *Node) void {
+        const session = self.session orelse return;
+        const gpa = self.loop.core.gpa;
+        for (self.pending_displays.items) |disp| {
+            session.recordDisplay(disp.parts, disp.time);
+            disp.deinit(gpa);
+        }
+        self.pending_displays.clearRetainingCapacity();
+    }
+
+    fn clearDisplays(self: *Node, gpa: Allocator) void {
+        for (self.pending_displays.items) |disp| disp.deinit(gpa);
+        self.pending_displays.deinit(gpa);
     }
 
     fn currentRunConst(self: *const Node) ?*const Run {
@@ -1214,6 +1231,15 @@ const Streaming = struct {
         self.text.deinit(gpa);
         self.calls.deinit(gpa);
         self.* = undefined;
+    }
+};
+
+const PendingDisplay = struct {
+    parts: []const Journal.Display.Part,
+    time: i64,
+
+    fn deinit(self: PendingDisplay, gpa: Allocator) void {
+        Journal.freeDisplayParts(gpa, self.parts);
     }
 };
 
@@ -1393,6 +1419,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.restoreChildren();
     for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
     defer root_agent.streaming.deinit(core.gpa);
+    defer root_agent.clearDisplays(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
     defer self.restarting_marks.deinit(core.gpa);
     defer {
@@ -1431,6 +1458,24 @@ pub fn main(core: *Core, root: *Session) void {
                     continue;
                 };
                 self.received(target, posted.message);
+            },
+            .display => |disp| {
+                defer core.gpa.free(disp.agent);
+                const target = self.agentWith(disp.agent) orelse {
+                    Journal.freeDisplayParts(core.gpa, disp.parts);
+                    disp.message.deinit(core.gpa);
+                    continue;
+                };
+                if (target.session) |session| {
+                    session.recordDisplay(disp.parts, disp.message.display.time);
+                    Journal.freeDisplayParts(core.gpa, disp.parts);
+                } else {
+                    target.pending_displays.append(core.gpa, .{
+                        .parts = disp.parts,
+                        .time = disp.message.display.time,
+                    }) catch Journal.freeDisplayParts(core.gpa, disp.parts);
+                }
+                self.received(target, disp.message);
             },
             .render_progress => |task| self.dispatchRenderProgress(task),
             .progress_rendered => |maybe_posted| {
@@ -3279,7 +3324,7 @@ fn replayText(
         text,
         before,
         limit,
-        .{ .dir = self.core.session_dir, .session_id = self.core.id },
+        .{ .io = self.core.io, .dir = self.core.session_dir, .session_id = self.core.id },
         Sink{ .loop = self },
     );
 }
@@ -4038,6 +4083,7 @@ fn freeChild(self: *Loop, agent: *Node) void {
     if (agent.failure) |text| gpa.free(text);
     actions.freeList(gpa, agent.published);
     agent.streaming.deinit(gpa);
+    agent.clearDisplays(gpa);
     gpa.free(agent.title);
     gpa.free(agent.cwd);
     agent.session.?.destroy();
@@ -4407,6 +4453,7 @@ fn restore(returned: Returned) void {
     returned.session.out = returned.agent.directSink();
     returned.agent.session = returned.session;
     returned.session.flushTitle();
+    returned.agent.flushDisplays();
 }
 
 fn worker(agent: *Node, session: *Session, command: Run.Command) void {

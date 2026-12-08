@@ -467,6 +467,14 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         \\
         \\- Use cd to work in another directory, such as another workspace of the project, for more than one call.
         \\
+        \\## display
+        \\
+    ++
+        "\n- Use display to show charts, diagrams, interactive HTML visualizations, or image snapshots inline to " ++
+        "the user.\n" ++
+        "- Pass path for existing files on disk (screenshots or images) or content with mime for inline HTML or " ++
+        "SVG.\n" ++
+        "- Displayed content is visible only to the user; use read when you need to inspect an image yourself.\n\n" ++
         \\## edit
         \\
         \\- Read the file first, and copy old from what you read, without the line numbers.

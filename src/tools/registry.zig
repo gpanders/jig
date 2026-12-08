@@ -56,6 +56,22 @@ pub const Ui = struct {
     options_json: []const u8,
 };
 
+/// Request passed to `render_display` hooks to convert an artifact MIME type
+/// into one accepted by a UI (such as `text/html` or `image/svg+xml` to `image/png`).
+pub const DisplayRender = struct {
+    mime: []const u8,
+    path: ?[]const u8 = null,
+    data: []const u8,
+    accept: []const []const u8,
+    result: ?Result = null,
+
+    pub const Result = struct {
+        mime: []const u8,
+        data: []const u8 = "",
+        path: ?[]const u8 = null,
+    };
+};
+
 /// Lifecycle hook with optional callbacks. Errors emit a notice using
 /// `Diagnostics` (omitted for `tool_call` and `tool_result` to avoid leaking
 /// tool data). A failing `tool_call` blocks the call; a failing `tool_result`
@@ -129,6 +145,15 @@ pub const Hook = struct {
         ctx: ?*anyopaque,
         arena: Allocator,
         ui: *Ui,
+        diagnostics: *Diagnostics,
+    ) anyerror!void = null,
+    /// Converts a display artifact into a MIME type accepted by a UI.
+    render_display: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        run: tools.Context.Metadata,
+        request: *DisplayRender,
+        abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
 };
@@ -486,6 +511,30 @@ pub const Registry = struct {
 
     pub fn hasRunEnd(self: *const Registry) bool {
         return self.has("run_end");
+    }
+
+    pub fn hasRenderDisplay(self: *const Registry) bool {
+        return self.has("render_display");
+    }
+
+    /// Runs `render_display` hooks in order until one populates `request.result`.
+    pub fn renderDisplay(
+        self: *const Registry,
+        arena: Allocator,
+        about: tools.Context.Metadata,
+        request: *DisplayRender,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) void {
+        for (self.hooks) |hook| {
+            const callback = hook.render_display orelse continue;
+            var diagnostics: Diagnostics = .{};
+            callback(hook.ctx, arena, about, request, abort, &diagnostics) catch |err| {
+                failed(notify, hook, "render_display", err, &diagnostics);
+                continue;
+            };
+            if (request.result != null) return;
+        }
     }
 
     pub fn runEnd(

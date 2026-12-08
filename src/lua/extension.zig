@@ -5075,6 +5075,7 @@ const events = [_][:0]const u8{
     "run_end",
     "ui_attach",
     "change_directory",
+    "render_display",
 };
 
 var custom_events_key: u8 = 0;
@@ -5164,11 +5165,10 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         null,
         &[_:null][*c]const u8{
             events[0], events[1], events[2], events[3], events[4],
-            events[5], events[6], events[7], events[8],
+            events[5], events[6], events[7], events[8], events[9],
         },
     );
 
-    // The hook has the name of the place that added it.
     const name = hookLocation(state, arena);
     c.lua_settop(state, 2);
 
@@ -5184,7 +5184,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         5 => hook.before_run_end = beforeRunEnd,
         6 => hook.run_end = runEnd,
         7 => hook.ui_attach = attachUi,
-        else => hook.change_directory = changedDirectory,
+        8 => hook.change_directory = changedDirectory,
+        else => hook.render_display = renderDisplay,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
@@ -5691,6 +5692,7 @@ const HookRun = struct {
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
+    display_render: ?*registry.DisplayRender = null,
     reason: ?[]const u8 = null,
     wait: ?u32 = null,
     answered: Io.Event = .unset,
@@ -5967,6 +5969,62 @@ const HookRun = struct {
         setString(state, "old", change.old);
         setString(state, "new", change.new);
         return 2;
+    }
+
+    fn renderDisplayStart(self: *HookRun, state: State) u16 {
+        const req = self.display_render.?;
+        c.lua_createtable(state, 0, 4);
+        setString(state, "mime", req.mime);
+        if (req.path) |p| setString(state, "path", p);
+        setString(state, "data", req.data);
+        c.lua_createtable(state, @intCast(req.accept.len), 0);
+        for (req.accept, 0..) |pattern, idx| {
+            lua.pushString(state, pattern);
+            c.lua_rawseti(state, -2, @intCast(idx + 1));
+        }
+        c.lua_setfield(state, 1, "accept");
+        self.function(state);
+        c.lua_pushvalue(state, 1);
+        return 2;
+    }
+
+    fn renderDisplayFinish(self: *HookRun, state: State, _: c_int) void {
+        const req = self.display_render.?;
+        const kind = c.lua_getfield(state, 1, "result");
+        if (kind == c.LUA_TNIL) return;
+        if (kind != c.LUA_TTABLE) lua.raise(state, "render_display: event.result must be a table", .{});
+        const tbl = c.lua_gettop(state);
+
+        if (c.lua_getfield(state, tbl, "mime") != c.LUA_TSTRING) {
+            lua.raise(state, "render_display: event.result.mime must be a string", .{});
+        }
+        const mime = self.dupe(state, lua.string(state, -1).?);
+        if (mime.len == 0) lua.raise(state, "render_display: event.result.mime must not be empty", .{});
+        c.lua_settop(state, tbl);
+
+        const data_kind = c.lua_getfield(state, tbl, "data");
+        if (data_kind == c.LUA_TSTRING) {
+            const raw = lua.string(state, -1).?;
+            if (raw.len > tools.content.max_image_bytes) {
+                lua.raise(state, "render_display: event.result.data exceeds size limit", .{});
+            }
+            req.result = .{ .mime = mime, .data = self.dupe(state, raw) };
+            return;
+        }
+        if (data_kind != c.LUA_TNIL) {
+            lua.raise(state, "render_display: event.result.data must be a string", .{});
+        }
+        c.lua_settop(state, tbl);
+
+        const path_kind = c.lua_getfield(state, tbl, "path");
+        if (path_kind != c.LUA_TSTRING) {
+            lua.raise(state, "render_display: event.result requires data or path", .{});
+        }
+        const out_path = lua.string(state, -1).?;
+        if (out_path.len == 0) {
+            lua.raise(state, "render_display: event.result.path must not be empty", .{});
+        }
+        req.result = .{ .mime = mime, .path = self.dupe(state, out_path) };
     }
 
     /// Keeps a returned string as the prompt that continues the run.
@@ -6303,6 +6361,25 @@ fn changedDirectory(
         .change_directory = change,
     };
     try run.run(HookRun.changeDirectoryStart, HookRun.emptyFinish);
+}
+
+fn renderDisplay(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    about: tools.Context.Metadata,
+    request: *registry.DisplayRender,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+        .display_render = request,
+    };
+    try run.run(HookRun.renderDisplayStart, HookRun.renderDisplayFinish);
 }
 
 fn notify(state_or_null: ?State) callconv(.c) c_int {
@@ -9848,6 +9925,50 @@ test "custom event emit propagates hook timeouts instead of swallowing them" {
     abort.set(testing.io);
     made.runStart(.{}, &abort, notices.sink());
     try t.host.vm.run("assert(not ran_after)", "=test");
+}
+
+test "render_display hook converts unsupported MIME types via data or path" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    const out_path = try t.dir.write("rendered.png", "\x89PNG\r\n\x1a\nfrom-path");
+
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(testing.allocator);
+    try script.print(testing.allocator,
+        \\jig.on("render_display", function(_, ev)
+        \\  if ev.mime == "text/html" then
+        \\    ev.result = {{ mime = "image/png", data = "\137PNG\r\n\26\nfrom-data" }}
+        \\  elseif ev.mime == "image/svg+xml" then
+        \\    ev.result = {{ mime = "image/png", path = "{s}" }}
+        \\  end
+        \\end)
+    , .{out_path});
+    try t.loadClean(script.items);
+    const made = t.builder.registry();
+    try testing.expect(made.hasRenderDisplay());
+
+    var abort: Latch = .{};
+    const accept = [_][]const u8{"image/png"};
+    var html_req: registry.DisplayRender = .{
+        .mime = "text/html",
+        .data = "<h1>Hi</h1>",
+        .accept = &accept,
+    };
+    made.renderDisplay(t.dir.arena(), .{}, &html_req, &abort, notices.sink());
+    try testing.expectEqualStrings("image/png", html_req.result.?.mime);
+    try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfrom-data", html_req.result.?.data);
+
+    var svg_req: registry.DisplayRender = .{
+        .mime = "image/svg+xml",
+        .data = "<svg/>",
+        .accept = &accept,
+    };
+    made.renderDisplay(t.dir.arena(), .{}, &svg_req, &abort, notices.sink());
+    try testing.expectEqualStrings("image/png", svg_req.result.?.mime);
+    try testing.expectEqualStrings(out_path, svg_req.result.?.path.?);
 }
 
 test "the example project extension finds the main workspace of jj and the main worktree of git" {

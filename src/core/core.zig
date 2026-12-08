@@ -12,6 +12,7 @@ const Diagnostics = @import("../tools/registry.zig").Diagnostics;
 const HookCall = @import("../tools/registry.zig").Call;
 const Prompt = @import("../tools/registry.zig").Prompt;
 const Ui = @import("../tools/registry.zig").Ui;
+const DisplayRender = @import("../tools/registry.zig").DisplayRender;
 const system_prompt = @import("../prompt/prompt.zig");
 const Latch = @import("../base/Latch.zig");
 const Pending = @import("../base/pending.zig").Pending;
@@ -94,6 +95,8 @@ pub const Core = struct {
     spill: ?tools.Context.Spill,
     /// The id that the next child agent gets, unless a file holds it.
     next_agent: std.atomic.Value(u32) = .init(1),
+    /// The id that the next saved display artifact gets.
+    next_artifact: std.atomic.Value(u32) = .init(1),
     /// Guards the `used` and `last` of each session.
     usage_lock: std.Io.Mutex = .init,
     /// The directories, with those below them, that the user let agents cd to
@@ -177,6 +180,18 @@ pub const Core = struct {
         }
     };
 
+    pub const DisplayEvent = struct {
+        agent: []const u8,
+        parts: []const Journal.Display.Part,
+        message: protocol.Message,
+
+        pub fn deinit(self: DisplayEvent, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            Journal.freeDisplayParts(gpa, self.parts);
+            self.message.deinit(gpa);
+        }
+    };
+
     pub const RenderProgress = struct {
         agent: []const u8,
         job_id: ?u32 = null,
@@ -200,6 +215,8 @@ pub const Core = struct {
         agent_message: Loop.AgentMessage,
         /// A message for the subscribers of an agent, from any task.
         posted: JobOutput,
+        /// A display artifact recorded and broadcast on the single-writer loop.
+        display: DisplayEvent,
         /// Renders custom `render_progress` on a worker task without blocking the loop or LuaActor.
         render_progress: RenderProgress,
         /// Completion of a `renderProgressWorker` task (null on OOM; still decrements workers).
@@ -582,6 +599,10 @@ pub const Core = struct {
             std.math.add(u32, Journal.maxAgentNumber(io, dir, sid), 1) catch std.math.maxInt(u32)
         else
             1;
+        const next_artifact: u32 = if (options.session_dir) |dir|
+            std.math.add(u32, Journal.maxArtifactNumber(io, dir, sid), 1) catch std.math.maxInt(u32)
+        else
+            1;
         var store = try Store.init(gpa, io, options.lua.store_bytes, options.session_dir, sid);
         errdefer store.deinit();
         self.* = .{
@@ -589,6 +610,7 @@ pub const Core = struct {
             .io = io,
             .environ = options.environ,
             .next_agent = .init(next_agent),
+            .next_artifact = .init(next_artifact),
             .jobs = active_jobs,
             .owned_jobs = owned_jobs,
             .providers = providers,
@@ -1620,6 +1642,10 @@ pub const Core = struct {
         return true;
     }
 
+    pub fn postDisplay(self: *Core, event: DisplayEvent) bool {
+        return self.postEvent(.{ .display = event });
+    }
+
     fn drainEvents(self: *Core) void {
         while (self.events.take(self.io)) |unread| self.discardEvent(unread);
     }
@@ -1629,6 +1655,7 @@ pub const Core = struct {
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .posted => |out| out.deinit(self.gpa),
+            .display => |disp| disp.deinit(self.gpa),
             .render_progress => |work| work.deinit(self.gpa),
             .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
@@ -18241,6 +18268,207 @@ test "replay paginates with before and limit and sets prepend and cursor" {
     try testing.expect(page2_start.?.prepend);
     try testing.expectEqual(@as(?u64, null), page2_end.?.cursor);
     try testing.expect(saw_u1 and saw_u2);
+}
+
+test "display tool saves artifacts, runs render_display, negotiates per UI, and replays" {
+    const Renderer = struct {
+        fn render(
+            _: ?*anyopaque,
+            arena: std.mem.Allocator,
+            _: tools.Context.Metadata,
+            req: *DisplayRender,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!void {
+            if (std.mem.eql(u8, req.mime, tools.content.mime_html)) {
+                req.result = .{
+                    .mime = "image/png",
+                    .data = try arena.dupe(u8, "\x89PNG\r\n\x1a\nfake"),
+                };
+            }
+        }
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "render", .render_display = Renderer.render });
+    const reg = builder.registry();
+
+    const call: ToolCall = .{
+        .id = "c-disp",
+        .name = "display",
+        .args_json = "{\"title\":\"Chart\",\"mime\":\"text/html\"," ++
+            "\"content\":\"<h1>Chart</h1>\",\"caption\":\"Summary\"}",
+    };
+
+    var options = testOptions(&.{});
+    options.journal = journal;
+    options.session_dir = tmp.dir;
+    options.registry = &reg;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(testing.io, &.{
+        .{ .calls = &.{call} },
+        .{ .text = &.{"shown"} },
+    }, options);
+    defer harness.deinit();
+    const core = harness.core;
+
+    var web_log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    defer web_log.deinit();
+    const web_link = try core.connect(web_log.deliveries(), null);
+    defer web_link.close();
+    const web_accept = try testing.allocator.alloc([]const u8, 1);
+    web_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
+    try testing.expect(web_link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = web_accept } } }));
+    try testing.expect(web_link.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) },
+    }));
+
+    var tui_log: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    defer tui_log.deinit();
+    const tui_link = try core.connect(tui_log.deliveries(), null);
+    defer tui_link.close();
+    const tui_accept = try testing.allocator.alloc([]const u8, 2);
+    tui_accept[0] = try testing.allocator.dupe(u8, "text/*");
+    tui_accept[1] = try testing.allocator.dupe(u8, "image/png");
+    try testing.expect(tui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = tui_accept } } }));
+    try testing.expect(tui_link.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) },
+    }));
+    try web_log.waitFor(.response, 2);
+    try tui_log.waitFor(.response, 2);
+
+    try harness.run("plot");
+    try web_log.waitFor(.display, 1);
+    try tui_log.waitFor(.display, 1);
+    web_log.collect();
+    tui_log.collect();
+
+    const web_disp = for (web_log.events.items) |ev| {
+        if (ev == .display) break ev.display;
+    } else return error.TestExpectedEqual;
+    try testing.expectEqualStrings("Chart", web_disp.parts[0].title.?);
+    try testing.expectEqualStrings("<h1>Chart</h1>", web_disp.parts[0].bundle.get(tools.content.mime_html).?.text);
+    try testing.expectEqualStrings("Summary", web_disp.parts[0].bundle.plain().?);
+    try testing.expectEqual(null, web_disp.parts[0].bundle.get("image/png"));
+
+    const tui_disp = for (tui_log.events.items) |ev| {
+        if (ev == .display) break ev.display;
+    } else return error.TestExpectedEqual;
+    try testing.expect(tui_disp.parts[0].bundle.get("image/png") != null);
+    try testing.expectEqualStrings("Summary", tui_disp.parts[0].bundle.plain().?);
+    try testing.expectEqual(null, tui_disp.parts[0].bundle.get(tools.content.mime_html));
+
+    var art_buf: [128]u8 = undefined;
+    _ = try tmp.dir.statFile(testing.io, try std.mem.print(&art_buf, "{s}/artifacts/a1.html", .{core.id}), .{});
+    _ = try tmp.dir.statFile(testing.io, try std.mem.print(&art_buf, "{s}/artifacts/a1.png", .{core.id}), .{});
+
+    var replay_tui: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+    defer replay_tui.deinit();
+    const rlink = try core.connect(replay_tui.deliveries(), null);
+    defer rlink.close();
+    const raccept = try testing.allocator.alloc([]const u8, 2);
+    raccept[0] = try testing.allocator.dupe(u8, "text/*");
+    raccept[1] = try testing.allocator.dupe(u8, "image/png");
+    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+    try testing.expect(rlink.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) },
+    }));
+    try testing.expect(rlink.requests().send(.{
+        .id = 2,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try replay_tui.waitFor(.replay_end, 1);
+    replay_tui.collect();
+    const replayed = for (replay_tui.events.items) |ev| {
+        if (ev == .display) break ev.display;
+    } else return error.TestExpectedEqual;
+    try testing.expect(replayed.parts[0].bundle.get("image/png") != null);
+    try testing.expectEqualStrings("Summary", replayed.parts[0].bundle.plain().?);
+}
+
+test "concurrent jig.parallel display calls record cleanly without races" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+
+    const script =
+        \\local results = jig.parallel(
+        \\  function() return jig.tools.display({ title = "P1", mime = "text/plain", content = "one" }) end,
+        \\  function() return jig.tools.display({ title = "P2", mime = "text/plain", content = "two" }) end,
+        \\  function() return jig.tools.display({ title = "P3", mime = "text/plain", content = "three" }) end,
+        \\  function() return jig.tools.display({ title = "P4", mime = "text/plain", content = "four" }) end
+        \\)
+        \\return tostring(#results)
+    ;
+    var args_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer args_out.deinit();
+    var js: std.json.Stringify = .{ .writer = &args_out.writer };
+    try js.write(.{ .script = script });
+
+    const call: ToolCall = .{
+        .id = "c-par",
+        .name = "lua",
+        .args_json = args_out.written(),
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    const reg = builder.registry();
+
+    var options = testOptions(&.{});
+    options.session_id = session_id;
+    options.journal = journal;
+    options.session_dir = tmp.dir;
+    options.registry = &reg;
+
+    {
+        var harness: Harness = undefined;
+        try harness.initOptions(testing.io, &.{
+            .{ .calls = &.{call} },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        const core = harness.core;
+
+        var viewer: EventLog = .{ .io = testing.io, .skip = helpers.isState };
+        defer viewer.deinit();
+        const link = try core.connect(viewer.deliveries(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(link.requests().send(.{
+            .id = 1,
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) },
+        }));
+        try viewer.waitFor(.response, 2);
+
+        try harness.run("parallel");
+        try viewer.waitFor(.display, 4);
+        viewer.collect();
+        var display_count: usize = 0;
+        for (viewer.events.items) |ev| {
+            if (ev == .display) display_count += 1;
+        }
+        try testing.expectEqual(@as(usize, 4), display_count);
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+    try testing.expect(loaded.history.len >= 3);
 }
 
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {

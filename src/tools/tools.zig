@@ -10,6 +10,7 @@ pub const edit = @import("edit.zig");
 pub const bash = @import("bash.zig");
 pub const job = @import("job.zig");
 pub const cd = @import("cd.zig");
+pub const display = @import("display.zig");
 pub const lua = @import("lua.zig");
 pub const agent = @import("agent.zig");
 pub const schema = @import("schema.zig");
@@ -71,6 +72,9 @@ pub const Context = struct {
     /// Changes the working directory of the agent that made the call. Null
     /// when the call cannot.
     cd: ?Cd = null,
+    /// Displays user-facing visual or rich content inline in the calling agent's
+    /// transcript. Null when unavailable.
+    display: ?Display = null,
     /// The id of the call. Empty when the caller is not a model.
     call_id: []const u8 = "",
     /// Rendered one-line summary of the call, for background job labels. Empty when none.
@@ -209,7 +213,7 @@ pub const Context = struct {
         inline for (comptime std.meta.tags(std.meta.FieldEnum(Context))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
-                .detail, .notify, .activity, .actions, .cd, .seen, .nested, .output, .progress, .job => null,
+                .detail, .notify, .activity, .actions, .cd, .display, .seen, .nested, .output, .progress, .job => null,
                 .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .lua_runtime, .tools => @field(self, name),
                 .background => true,
                 .background_mode => .tool_default,
@@ -290,6 +294,19 @@ pub const Actions = std.Io.Queue(u8);
 pub const Cd = struct {
     ctx: *anyopaque,
     change: *const fn (ctx: *anyopaque, cwd: []const u8) anyerror!void,
+};
+
+/// Emits a user-facing `display` item on the calling agent's transcript.
+pub const Display = struct {
+    ctx: *anyopaque,
+    emit: *const fn (ctx: *anyopaque, item: Item) anyerror!void,
+
+    pub const Item = struct {
+        title: ?[]const u8 = null,
+        mime: []const u8,
+        data: []const u8,
+        caption: ?[]const u8 = null,
+    };
 };
 
 /// Sets the run's activity text from any task.
@@ -545,7 +562,7 @@ const job_wait = job.wait_tool;
 const job_stop = job.stop_tool;
 
 /// The tool modules. Order sets the schema order.
-pub const modules = .{ read, write, edit, bash, job_status, job_output, job_wait, job_stop, cd, lua };
+pub const modules = .{ read, write, edit, bash, job_status, job_output, job_wait, job_stop, cd, display, lua };
 
 fn Builtin(comptime module: type) type {
     return struct {
@@ -1113,6 +1130,7 @@ test "the definitions name the tools in order" {
         "job__wait",
         "job__stop",
         "cd",
+        "display",
         "lua",
     };
     try testing.expectEqual(names.len, set.count());
