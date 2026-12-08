@@ -32,7 +32,7 @@ Three requests serve distinct roles:
 
 ## Messages
 
-- Transcript: `user_message`, `queued_prompt`, `prompt_start`, `prompts_returned`, `reply_start`, `text_delta`, `thinking_delta`, `stream_discard`, `tool_call`, `tool_start`, `tool_output`, `tool_progress`, `tool_result`, `event`, `notice`, `compaction`.
+- Transcript: `user_message`, `queued_prompt`, `prompt_start`, `prompts_returned`, `reply_start`, `text_delta`, `thinking_delta`, `stream_discard`, `tool_call`, `tool_start`, `tool_output`, `tool_progress`, `tool_result`, `event`, `display`, `notice`, `compaction`.
 - Run lifecycle: `run_start`, `turn_end`, `run_end`.
 - Replay: `replay_start`, `replay_end`, `resync`.
 - State: `session`, `selection`, `models`, `usage`, `actions`, `vars`, `status`.

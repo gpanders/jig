@@ -15,8 +15,8 @@ jig.sandbox = {
 
 ## Platform support
 
-- On macOS, the sandbox restricts `read`, `write`, `edit`, and `bash` commands (file access, environment variables, network access, and per-command rules).
-- On other systems, the sandbox restricts file access for `read`, `write`, and `edit` and filters environment variables (`env.allow`) for `bash`. OS-level command sandboxing, `network`, and `commands` rules do not apply.
+- On macOS, the sandbox restricts `read`, `write`, `edit`, `display` (when reading a `path`), and `bash` commands (file access, environment variables, network access, and per-command rules).
+- On other systems, the sandbox restricts file access for `read`, `write`, `edit`, and `display` (when reading a `path`) and filters environment variables (`env.allow`) for `bash`. OS-level command sandboxing, `network`, and `commands` rules do not apply.
 
 ## Default rules and path matching
 

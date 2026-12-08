@@ -40,6 +40,7 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
 - Paste, drag-and-drop, or attach images from the composer. The images go to the model with the prompt and show in the transcript.
+- Inline `display` items render `text/html` and `image/svg+xml` in sandboxed iframes (`sandbox="allow-scripts"` without `allow-same-origin`) with synced theme variables, auto-sizing height (`Expand` / `Fit`), and `Open` in a sandboxed browser tab. Tool call and result boxes continue highlighting HTML as source code.
 - Each browser tab is a separate UI client, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each browser tab reconnects and attaches to the new core.
 - Reload from Settings or the command palette restarts the active core and reloads `jig web`, then refreshes the page.
@@ -55,7 +56,7 @@ The web UI is a Svelte and TypeScript app in `src/web`. The build installs the p
 - `src/web/src/connection.svelte.ts` holds one session core's state: attach result, models, agent index, jobs, and dialogs. It maintains one subscription and feed per displayed agent and routes each message to the named agent's feed.
 - `src/web/src/pane.svelte.ts` holds a pane's displayed agent, scroll state, prompt, and images. Components get their pane from `usePane()` in `src/web/src/context.ts`.
 - `src/web/src/layout.ts` holds the tabs and each tab's split tree by pane number. `src/web/src/workspace.svelte.ts` holds the panes, layout, and one connection per displayed session, persisting the layout in `sessionStorage`.
-- `src/web/src/transcript/model.svelte.ts` turns an agent's transcript messages into reactive items. Svelte components show them. A replay shows the latest messages first. Older items build when you scroll up.
+- `src/web/src/transcript/model.svelte.ts` turns an agent's transcript messages into reactive items. Svelte components show them (with `src/web/src/transcript/ArtifactFrame.svelte` sandboxing interactive `display` HTML and SVG artifacts). A replay shows the latest messages first. Older items build when you scroll up.
 - `src/web/src/protocol.ts` holds the protocol's TypeScript types. A test generates them from the Zig types. Run `mise run web-types` after a change to the protocol.
 
 ## Vendored libraries

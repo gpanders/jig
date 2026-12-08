@@ -135,7 +135,7 @@ Visibility and fallback rules:
 
 ## Built-in tools
 
-Jig registers thirteen built-in tools before `init.lua` runs:
+Jig registers fourteen built-in tools before `init.lua` runs:
 
 | Tool | Purpose | Actions | `details` fields |
 | --- | --- | --- | --- |
@@ -148,6 +148,7 @@ Jig registers thirteen built-in tools before `init.lua` runs:
 | `job__wait` | Wait until a job ends or `timeout` seconds pass (default 30, max 300), then read it as `job__output` does. | — | Same as `job__output`. |
 | `job__stop` | Stop a running job. Stopping a job that tracks an agent stops that agent and its jobs. | — | `job`, `running`, `killed`. |
 | `cd` | Change the agent's working directory. Later tools, commands, and child agents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
+| `display` | Display a file or inline content (images, SVG, HTML, Markdown, or text up to 5 MiB) directly to the user in the transcript without sending the content back to the model. | — | `mime`, `bytes`, and optional `title`. |
 | `lua` | Run a Lua 5.5 script in a fresh sandboxed VM without `io`, `os`, `require`, or `debug`. Scripts call agent tools via `jig.tools.<name>(args)` (synchronously by default, or pass `background = true` to detach a background job), run concurrent branches with `jig.parallel(f1, f2, ...)`, report live one-line progress with `jig.progress(text)`, use `jig.json`, `jig.time`, `jig.crypto`, `jig.platform`, session-scoped `jig.store`, stateless `jig.models.text`/`list`, `jig.catalog` (`search`, `describe`, `list`), and read-only introspection (`jig.agent`, `jig.agents`, `jig.jobs`, `jig.history`, `jig.usage`, `jig.limits`). `print` streams live while the script runs, and only printed text and non-nil return values go to the model. | — | None. |
 | `agent__spawn` | Start a child agent with a fresh conversation and return at once. The task comes to the child agent as a message from the caller. A job of the caller tracks the child agent. The job ends with the child agent's last reply, which comes back as an event. The `job__*` tools can inspect, wait on, read, or stop the job. The result text is `started agent N; job J tracks it`. | — | `agent`, `number`, `job`. |
 | `agent__message` | Send `text` to other agents in the tree. `to` is an agent number (the root is 0) or a list of up to 64 numbers. The recipient gets the message as a prompt from the sender. A running agent gets it before its next request. A quiescent agent starts a run with its history. With `interrupt = true`, the message ends the current turn of each running recipient. The sender may interrupt only agents below it. A message to an agent below the sender starts a job for the sender. The job ends with the recipient's last reply when the recipient becomes quiescent. The result has one line for each recipient: `job J tracks agent N`, `sent to agent N`, or the reason the message did not go to agent N. The call fails only when no recipient got the message. | — | `recipients` (list of `{ number, agent?, job?, sent, error? }`). |
@@ -234,6 +235,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
+| `render_display` | `mime`, `data`, `path`, `accept`, `result` | Set `event.result` to `{ mime, data \| path }`. |
 
 ### `turn_start` and `turn_end`
 
@@ -359,6 +361,18 @@ jig.on("change_directory", function(ctx, event)
 end)
 ```
 
+### `render_display`
+
+Runs when the `display` tool emits `text/html` or a non-PNG `image/*` artifact. Use it to convert formats that terminal UIs do not render directly (such as `text/html`, `image/svg+xml`, or JPEG/WebP/GIF) into `image/png`. Dispatch stops at the first hook that sets `event.result`.
+
+- `event.mime`: MIME type of the source artifact.
+- `event.data`: raw bytes of the source artifact.
+- `event.path`: path to the saved artifact under `<session id>/artifacts/`, or `nil` in `--no-session` mode.
+- `event.accept`: target MIME types requested by the core (currently `{ "image/png" }`).
+- `event.result`: initially `nil`. Set `event.result = { mime = "image/png", data = bytes }` or `{ mime = "image/png", path = "out.png" }` (up to 5 MiB; relative paths resolve against the calling agent's working directory).
+
+Jig caches converted artifacts beside the source artifact under `<session id>/artifacts/` and records them in the journal so replaying the session does not re-run the hook. See [examples/hooks/render_display.lua](../examples/hooks/render_display.lua) for a converter using `resvg`, `rsvg-convert`, headless Chromium, `sips`, or `magick`.
+
 ### Extension events
 
 Extensions can register and emit their own namespaced events with `jig.on`, `jig.emit`, and `ctx.emit`. No separate declaration step is needed.
@@ -394,7 +408,7 @@ A hook that raises an error emits a notice:
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
 - `turn_end` and `run_end` still run to completion within the hook time limit after an interrupt.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, and extension events make no change.
+- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, `render_display`, and extension events make no change.
 
 ## Notices
 

@@ -184,6 +184,8 @@ In the TUI, these keys work in a dialog:
 
 In a terminal that supports the kitty graphics protocol, such as kitty or Ghostty, an open tool call shows the PNG images in its result below its text. For example, an open `read` call of a PNG file shows the image. An image keeps its size when it fits. A larger image shrinks to the width of the call and to 20 rows. Other terminals show the text of the result only.
 
+Inline `display` items start open in the transcript and toggle open or closed when clicked or focused. When a `display` item includes a PNG image (directly or via a [`render_display`](tools-and-hooks.md#render_display) hook), the TUI renders it inline via the kitty graphics protocol. Otherwise, it falls back to Markdown or plain text.
+
 ## Syntax highlighting
 
 The TUI highlights `read`, `write`, `edit`, `bash`, and `lua` tool bodies (plus code parts from Lua tools) using tree-sitter grammars loaded dynamically at run time.
