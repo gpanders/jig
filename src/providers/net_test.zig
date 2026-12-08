@@ -11,7 +11,8 @@ const Diagnostics = provider.Diagnostics;
 const server_node = 0;
 const client_node = 1;
 const port = 8080;
-const events = 20;
+const events = 30;
+const pause_ms = 100;
 const head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 const event = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
 const end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -43,7 +44,7 @@ fn serve(io: std.Io, server: *std.Io.net.Server) !void {
     try writer.interface.writeAll(head);
     try writer.interface.flush();
     for (0..events) |_| {
-        try io.sleep(.fromMilliseconds(100), .awake);
+        try io.sleep(.fromMilliseconds(pause_ms), .awake);
         try writer.interface.writeAll(event);
         try writer.interface.flush();
     }
@@ -185,7 +186,8 @@ fn expectWholeOrHttpError(seed: u64, faults: Faults) !bool {
     return true;
 }
 
-test "a reply streamed over a network without faults arrives whole" {
+test "a reply that keeps sending runs longer than the idle timeout" {
+    comptime std.debug.assert(events * pause_ms > idle_timeout_ms);
     try testing.expect(try expectWholeOrHttpError(0, .{}));
 }
 

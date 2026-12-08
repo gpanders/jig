@@ -1698,40 +1698,6 @@ test "a stream that sends nothing for the idle timeout fails with an HTTP error"
     try testing.expectEqualStrings("the server sent nothing for 100ms", diagnostics.message());
 }
 
-/// Sends the response head, then an event after each `gap`, then the end of the reply.
-fn servePaced(server: *std.Io.net.Server, events: usize, gap: std.Io.Duration) !void {
-    const connection = try server.accept(testing.io);
-    defer connection.close(testing.io);
-    var read_buffer: [4096]u8 = undefined;
-    var reader = connection.reader(testing.io, &read_buffer);
-    var request: std.ArrayList(u8) = .empty;
-    defer request.deinit(testing.allocator);
-    try readRequest(&reader.interface, &request);
-    try reply(connection, stream_head);
-    for (0..events) |_| {
-        try testing.io.sleep(gap, .awake);
-        try reply(connection, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
-    }
-    try reply(connection, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
-}
-
-test "a stream that keeps sending runs longer than the idle timeout" {
-    var server = try listen();
-    defer server.deinit(testing.io);
-    var url_buffer: [64]u8 = undefined;
-    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
-    var task = try testing.io.concurrent(servePaced, .{ &server, 6, std.Io.Duration.fromMilliseconds(100) });
-    defer task.cancel(testing.io) catch {};
-    var recorder: Recorder = .{ .gpa = testing.allocator };
-    defer recorder.deinit();
-    var abort: Latch = .{};
-    var diagnostics: Diagnostics = .{};
-
-    const options: Options = .{ .url = url, .token = "secret", .idle_timeout = .fromMilliseconds(450) };
-    try testing.expectEqual(provider.Finish.stop, try streamPromptWithin(&recorder, options, &abort, &diagnostics));
-    try testing.expectEqualStrings("aaaaaa", recorder.text.items);
-}
-
 test "an abort before the response head ends the request without a retry" {
     var server: TestServer = undefined;
     var abort: Latch = .{};
