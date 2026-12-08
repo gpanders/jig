@@ -248,7 +248,19 @@ pub fn build(b: *std.Build) void {
         .install_dir = .prefix,
         .install_subdir = "review",
     });
-    b.step("review-facts", "Write facts about the source for review").dependOn(&install_review.step);
+    const review_step = b.step("review-facts", "Write facts about the source for review");
+    review_step.dependOn(&install_review.step);
+    const agent_wasm = b.addExecutable(.{
+        .name = "agent",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    agent_wasm.entry = .disabled;
+    agent_wasm.rdynamic = true;
+    review_step.dependOn(&b.addInstallFileWithDir(agent_wasm.getEmittedBin(), .prefix, "review/agent.wasm").step);
     const review_tests = b.addTest(.{ .root_module = review_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(review_tests).step);
 
