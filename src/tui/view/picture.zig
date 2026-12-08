@@ -8,7 +8,7 @@ const images = @import("../images.zig");
 const vxfw = vaxis.vxfw;
 
 /// The most rows a picture covers.
-pub const max_rows = 20;
+pub const max_rows = 36;
 
 /// The cell size when the terminal does not report one.
 const default_cell: vxfw.Size = .{ .width = 10, .height = 20 };
@@ -67,7 +67,7 @@ test "a picture keeps its size when it fits, and shrinks to the width or the row
     const cases = [_]struct { u16, u16, vxfw.Size, vxfw.Size }{
         .{ 200, 100, cell, .{ .width = 20, .height = 5 } },
         .{ 1000, 100, cell, .{ .width = 40, .height = 2 } },
-        .{ 100, 2000, cell, .{ .width = 2, .height = 20 } },
+        .{ 100, 2000, cell, .{ .width = 4, .height = 36 } },
         .{ 2, 3, cell, .{ .width = 1, .height = 1 } },
         .{ 200, 100, .{}, .{ .width = 20, .height = 5 } },
     };
