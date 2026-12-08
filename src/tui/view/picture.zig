@@ -7,6 +7,9 @@ const images = @import("../images.zig");
 
 const vxfw = vaxis.vxfw;
 
+/// The most columns a picture covers.
+pub const max_cols = 100;
+
 /// The most rows a picture covers.
 pub const max_rows = 36;
 
@@ -14,17 +17,18 @@ pub const max_rows = 36;
 const default_cell: vxfw.Size = .{ .width = 10, .height = 20 };
 
 /// The cells that `picture` covers, for cells of `cell` pixels. A picture
-/// fits within `columns` and `max_rows` while keeping its aspect ratio, and
-/// scales up to the cell pixel density on HiDPI terminals.
+/// fits within `columns`, `max_cols`, and `max_rows` while keeping its aspect
+/// ratio, and scales up to the cell pixel density on HiDPI terminals.
 pub fn fit(picture: images.Picture, cell_in: vxfw.Size, columns: u16) vxfw.Size {
     const cell = if (cell_in.width == 0 or cell_in.height == 0) default_cell else cell_in;
     const natural_cols = @as(f64, @floatFromInt(picture.width)) / @as(f64, @floatFromInt(cell.width));
     const natural_rows = @as(f64, @floatFromInt(picture.height)) / @as(f64, @floatFromInt(cell.height));
     const dpi_scale = @max(1.0, @as(f64, @floatFromInt(cell.height)) / @as(f64, @floatFromInt(default_cell.height)));
-    const scale = @min(dpi_scale, @as(f64, @floatFromInt(columns)) / natural_cols, max_rows / natural_rows);
+    const limit_cols = @max(@min(columns, max_cols), 1);
+    const scale = @min(dpi_scale, @as(f64, @floatFromInt(limit_cols)) / natural_cols, max_rows / natural_rows);
     const cols: u16 = @intFromFloat(@max(1.0, @ceil(natural_cols * scale)));
     const rows: u16 = @intFromFloat(@max(1.0, @ceil(natural_rows * scale)));
-    return .{ .width = @min(cols, @max(columns, 1)), .height = rows };
+    return .{ .width = @min(cols, limit_cols), .height = rows };
 }
 
 pub const Picture = struct {
@@ -80,9 +84,10 @@ test "a picture keeps its size when it fits, and shrinks to the width or the row
 
     const retina_cell: vxfw.Size = .{ .width = 18, .height = 40 };
     const screenshot: images.Picture = .{ .id = 2, .width = 1080, .height = 600 };
-    try testing.expectEqual(vxfw.Size{ .width = 120, .height = 30 }, fit(screenshot, retina_cell, 120));
+    try testing.expectEqual(vxfw.Size{ .width = 80, .height = 20 }, fit(screenshot, retina_cell, 80));
+    try testing.expectEqual(vxfw.Size{ .width = 100, .height = 25 }, fit(screenshot, retina_cell, 200));
     const tiny: images.Picture = .{ .id = 3, .width = 2, .height = 3 };
-    try testing.expectEqual(vxfw.Size{ .width = 1, .height = 1 }, fit(tiny, retina_cell, 120));
+    try testing.expectEqual(vxfw.Size{ .width = 1, .height = 1 }, fit(tiny, retina_cell, 200));
 }
 
 test "each row of a picture shows its own slice of the image" {
