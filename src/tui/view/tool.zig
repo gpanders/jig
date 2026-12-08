@@ -416,41 +416,31 @@ const ActionButton = struct {
 
     fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
         const self: *const ActionButton = @ptrCast(@alignCast(ptr));
-        switch (event) {
-            .mouse_leave => {
-                if (self.place.transcript.tool_action_hover) |prev| {
-                    if (prev.index == self.place.index and prev.action_index == self.action_index) {
-                        if (self.place.transcript.setToolActionHover(null)) ctx.redraw = true;
-                    }
+        const mouse = switch (event) {
+            .mouse => |mouse| mouse,
+            else => return,
+        };
+        try ctx.setMouseShape(.pointer);
+        self.place.transcript.tool_action_hover = .{
+            .index = self.place.index,
+            .action_index = self.action_index,
+        };
+        if (mouse.button != .left) return ctx.consumeEvent();
+        if (mouse.type == .press) return ctx.consumeEvent();
+        if (mouse.type == .release) {
+            const transcript = self.place.transcript;
+            if (self.place.index < transcript.items.items.len and
+                transcript.items.items[self.place.index] == .tool)
+            {
+                const tool = &transcript.items.items[self.place.index].tool;
+                if (self.action_index < tool.action_hints.len) {
+                    transcript.tool_action_click = .{
+                        .call_id = tool.id,
+                        .action = tool.action_hints[self.action_index].name,
+                    };
                 }
-            },
-            .mouse => |mouse| {
-                try ctx.setMouseShape(.pointer);
-                if (self.place.transcript.setToolActionHover(.{
-                    .index = self.place.index,
-                    .action_index = self.action_index,
-                })) {
-                    ctx.redraw = true;
-                }
-                if (mouse.button != .left) return ctx.consumeEvent();
-                if (mouse.type == .press) return ctx.consumeEvent();
-                if (mouse.type == .release) {
-                    const transcript = self.place.transcript;
-                    if (self.place.index < transcript.items.items.len and
-                        transcript.items.items[self.place.index] == .tool)
-                    {
-                        const tool = &transcript.items.items[self.place.index].tool;
-                        if (self.action_index < tool.action_hints.len) {
-                            transcript.tool_action_click = .{
-                                .call_id = tool.id,
-                                .action = tool.action_hints[self.action_index].name,
-                            };
-                        }
-                    }
-                    ctx.consumeAndRedraw();
-                }
-            },
-            else => {},
+            }
+            ctx.consumeAndRedraw();
         }
     }
 };

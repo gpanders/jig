@@ -937,24 +937,22 @@ pub const Transcript = struct {
         return click;
     }
 
+    pub fn bumpToolRevision(self: *Transcript, index: usize) void {
+        if (index < self.items.items.len and self.items.items[index] == .tool) {
+            self.items.items[index].tool.revision +%= 1;
+        }
+        self.generation +%= 1;
+    }
+
     pub fn setToolActionHover(self: *Transcript, next: ?ToolActionHover) bool {
         const same = if (self.tool_action_hover) |prev|
             if (next) |cur| prev.eql(cur) else false
         else
             next == null;
         if (same) return false;
-        if (self.tool_action_hover) |prev| {
-            if (prev.index < self.items.items.len and self.items.items[prev.index] == .tool) {
-                self.items.items[prev.index].tool.revision +%= 1;
-            }
-        }
+        if (self.tool_action_hover) |prev| self.bumpToolRevision(prev.index);
         self.tool_action_hover = next;
-        if (next) |cur| {
-            if (cur.index < self.items.items.len and self.items.items[cur.index] == .tool) {
-                self.items.items[cur.index].tool.revision +%= 1;
-            }
-        }
-        self.generation +%= 1;
+        if (next) |cur| self.bumpToolRevision(cur.index);
         return true;
     }
 
@@ -1210,11 +1208,7 @@ pub const Transcript = struct {
 };
 
 fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.Action) void {
-    for (actions) |action| {
-        gpa.free(action.name);
-        gpa.free(action.label);
-    }
-    gpa.free(actions);
+    owned.deinit(gpa, actions);
 }
 
 fn freeActionHints(gpa: std.mem.Allocator, hints: []const ToolResult.ActionHint) void {

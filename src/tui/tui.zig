@@ -2932,6 +2932,9 @@ pub const Tui = struct {
     fn route(self: *Tui, mouse: vaxis.Mouse) !void {
         if (mouse.row < 0 or mouse.col < 0) return;
         if (self.dialogs.hasModal()) {
+            for (self.workspace.panes.items) |pane| {
+                if (pane.feed.transcript.setToolActionHover(null)) self.dirty = true;
+            }
             self.next_shape = if (self.dialogs.hoverModal(@intCast(mouse.row), @intCast(mouse.col)))
                 .pointer
             else
@@ -2948,23 +2951,47 @@ pub const Tui = struct {
         else
             .default;
         var prev_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
+        var prev_tool_hover: ?struct {
+            feed: *Feed,
+            hover: transcripts.Transcript.ToolActionHover,
+        } = null;
         if (mouse.type == .motion) {
             for (self.workspace.panes.items) |pane| {
                 if (pane.view.job_hover) |hover| prev_hover = .{ .pane = pane, .hover = hover };
                 pane.view.job_hover = null;
+                if (pane.feed.transcript.tool_action_hover) |hover| {
+                    prev_tool_hover = .{ .feed = pane.feed, .hover = hover };
+                }
+                pane.feed.transcript.tool_action_hover = null;
             }
         }
         defer {
             if (mouse.type == .motion) {
                 var next_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
+                var next_tool_hover: ?struct {
+                    feed: *Feed,
+                    hover: transcripts.Transcript.ToolActionHover,
+                } = null;
                 for (self.workspace.panes.items) |pane| {
                     if (pane.view.job_hover) |hover| next_hover = .{ .pane = pane, .hover = hover };
+                    if (pane.feed.transcript.tool_action_hover) |hover| {
+                        next_tool_hover = .{ .feed = pane.feed, .hover = hover };
+                    }
                 }
                 const hover_changed = if (prev_hover) |prev|
                     if (next_hover) |next| prev.pane != next.pane or !prev.hover.eql(next.hover) else true
                 else
                     next_hover != null;
                 if (hover_changed) self.dirty = true;
+                const tool_hover_changed = if (prev_tool_hover) |prev|
+                    if (next_tool_hover) |next| prev.feed != next.feed or !prev.hover.eql(next.hover) else true
+                else
+                    next_tool_hover != null;
+                if (tool_hover_changed) {
+                    if (prev_tool_hover) |prev| prev.feed.transcript.bumpToolRevision(prev.hover.index);
+                    if (next_tool_hover) |next| next.feed.transcript.bumpToolRevision(next.hover.index);
+                    self.dirty = true;
+                }
             }
             if (self.ctx.redraw) self.dirty = true;
             for (self.workspace.panes.items) |pane| {
@@ -11124,6 +11151,96 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
     _ = try tui.handle(.{ .mouse = .{ .col = 74, .row = y0, .button = .left, .mods = .{}, .type = .release } });
     try testing.expect(tui.hasActiveMode("transcript"));
     try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
+}
+
+test "tool action icon hover clears when the pointer moves away" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    var screen: Fixture = undefined;
+    try screen.init(24, 80);
+    defer screen.deinit();
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try content.Block.init(testing.allocator, &.{.{ .text = "sleep 10" }}),
+    } });
+    const actions_slice = try testing.allocator.alloc(protocol.Available, 2);
+    actions_slice[0] = .{
+        .name = try dupe("tool.stop"),
+        .label = try dupe("Stop"),
+        .description = try dupe("Stop"),
+    };
+    actions_slice[1] = .{
+        .name = try dupe("tool.background"),
+        .label = try dupe("Background"),
+        .description = try dupe("Background"),
+    };
+    try harness.apply(.{ .tool_start = .{
+        .call_id = try dupe("c1"),
+        .started_ms = now_ms - 5000,
+        .actions = actions_slice,
+    } });
+    try tui.pane.feed.transcript.setActionHints(0, &.{
+        .{ .name = "tool.stop", .label = "Stop", .key = "alt+x" },
+        .{ .name = "tool.background", .label = "Background", .key = "alt+b" },
+    });
+    try tui.draw(screen.win);
+
+    var icon_y: ?u16 = null;
+    var icon_x: ?u16 = null;
+    for (0..24) |idx| {
+        const y: u16 = @intCast(idx);
+        for (0..80) |col_idx| {
+            const x: u16 = @intCast(col_idx);
+            if (screen.win.readCell(x, y)) |cell| {
+                if (std.mem.eql(u8, cell.char.grapheme, "\u{25a0}")) {
+                    icon_y = y;
+                    icon_x = x;
+                    break;
+                }
+            }
+        }
+        if (icon_y != null) break;
+    }
+    const y0 = icon_y orelse return error.TestUnexpectedResult;
+    const x0 = icon_x orelse return error.TestUnexpectedResult;
+    _ = arena;
+
+    const over: vaxis.Mouse = .{
+        .col = @intCast(x0),
+        .row = @intCast(y0),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    };
+    _ = try tui.handle(.{ .mouse = over });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+    try testing.expectEqual(
+        @as(?transcripts.Transcript.ToolActionHover, .{ .index = 0, .action_index = 0 }),
+        tui.pane.feed.transcript.tool_action_hover,
+    );
+    try tui.draw(screen.win);
+    try testing.expect(screen.win.readCell(x0, y0).?.style.bold);
+
+    tui.dirty = false;
+    const away: vaxis.Mouse = .{ .col = 0, .row = 0, .button = .none, .mods = .{}, .type = .motion };
+    _ = try tui.handle(.{ .mouse = away });
+    try testing.expectEqual(
+        @as(?transcripts.Transcript.ToolActionHover, null),
+        tui.pane.feed.transcript.tool_action_hover,
+    );
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    try testing.expect(!screen.win.readCell(x0, y0).?.style.bold);
 }
 
 test "Tui.init, submit, and runCoreAction clean up without double free on tripwire errors" {
