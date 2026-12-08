@@ -14,6 +14,7 @@
     type Step,
   } from "./machine.ts";
   import * as notes from "./notes.ts";
+  import Icon from "./Icon.svelte";
 
   let { graph, layout, module }: { graph: Graph; layout: Layout; module: WebAssembly.Module } = $props();
 
@@ -85,9 +86,11 @@
   }
 
   function undo() {
+    pause();
     const last = log.pop();
     if (!last) return;
     machine.load(last.bytes);
+    start = Math.min(start, log.length);
     previous = null;
     refresh();
   }
@@ -107,7 +110,7 @@
     if (next === null && current === "idle") start = log.length;
     playing = true;
     advance();
-    timer = setInterval(advance, 900);
+    timer = setInterval(advance, 1500);
   }
 
   onDestroy(pause);
@@ -290,10 +293,13 @@
       <h2>State <code>{current}</code></h2>
       <p class="note">{notes.states[current]}</p>
       <div class="controls">
-        <button onclick={undo} disabled={log.length === 0}>Undo</button>
         <button onclick={reset} disabled={log.length === 0}>Reset</button>
-        <label><input type="checkbox" checked={agent.has_jobs} onchange={toggleJobs} /> background jobs run</label>
+        <label><input type="checkbox" checked={agent.has_jobs} onchange={toggleJobs} /> A background job still runs</label>
       </div>
+      <p class="hint">
+        The Loop sets this before each event, while a job that the agent started, such as a long shell command, runs.
+        An agent that becomes idle with a job running does not report <code>quiesced</code>.
+      </p>
     </section>
 
     <section>
@@ -303,10 +309,27 @@
         at any point to see how the machine responds. Each fault is a real event to the real machine.
       </p>
       <div class="controls">
-        <button onclick={toggle} disabled={!playing && next === null && !(current === "idle" && play.prompted)}>
-          {playing ? "Pause" : current === "idle" && play.prompted ? "Play again" : "Play"}
+        <button class="icon" onclick={undo} disabled={log.length === 0} title="Step back" aria-label="Step back">
+          <Icon name="back" />
         </button>
-        <button onclick={advance} disabled={playing || next === null}>Step</button>
+        <button
+          class="icon"
+          onclick={toggle}
+          disabled={!playing && next === null && !(current === "idle" && play.prompted)}
+          title={playing ? "Pause" : current === "idle" && play.prompted ? "Play again" : "Play"}
+          aria-label={playing ? "Pause" : current === "idle" && play.prompted ? "Play again" : "Play"}
+        >
+          <Icon name={playing ? "pause" : "play"} />
+        </button>
+        <button
+          class="icon"
+          onclick={advance}
+          disabled={playing || next === null}
+          title="Step forward"
+          aria-label="Step forward"
+        >
+          <Icon name="forward" />
+        </button>
       </div>
       <div class="buttons faults">
         <span class="hint">Inject a fault:</span>
@@ -591,6 +614,13 @@
   h2 {
     font-size: 1rem;
     margin: 0 0 0.5rem;
+  }
+
+  button.icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.4rem 0.7rem;
   }
 
   .controls {

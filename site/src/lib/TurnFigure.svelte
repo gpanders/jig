@@ -4,15 +4,15 @@
   import wasm from "$agentWasm?url";
   import { group, Machine, node, normal, record, type Play } from "./machine.ts";
   import * as notes from "./notes.ts";
+  import Icon from "./Icon.svelte";
 
-  type Entry = { label: string; from: string; to: string; commands: string[] };
+  type Entry = { label: string; to: string; commands: string[]; bytes: Uint8Array };
 
   let machine = $state<Machine | null>(null);
   let failed = $state(false);
   let log = $state<Entry[]>([]);
   let playing = $state(false);
   let timer: ReturnType<typeof setInterval> | undefined;
-  let play: Play = { prompted: false, replies: 0 };
 
   onMount(() => {
     WebAssembly.compileStreaming(fetch(wasm)).then(
@@ -26,15 +26,25 @@
   const last = $derived(log.at(-1));
   const current = $derived(last?.to ?? "idle");
   const done = $derived(log.length > 0 && current === "idle");
+  const play = $derived.by(() => {
+    const p: Play = { prompted: false, replies: 0 };
+    for (const entry of log) record(p, entry.label);
+    return p;
+  });
 
   function step() {
     if (!machine) return;
     const index = normal(machine, play);
     if (index === null) return pause();
-    const from = node(machine.agent());
+    const bytes = machine.save();
     const result = machine.step(index)!;
-    record(play, machine.events[index]);
-    log.push({ label: machine.events[index], from, to: node(result.agent), commands: result.commands });
+    log.push({ label: machine.events[index], to: node(result.agent), commands: result.commands, bytes });
+  }
+
+  function back() {
+    pause();
+    const entry = log.pop();
+    if (entry) machine?.load(entry.bytes);
   }
 
   function pause() {
@@ -45,7 +55,6 @@
   function reset() {
     pause();
     machine?.reset();
-    play = { prompted: false, replies: 0 };
     log = [];
   }
 
@@ -54,7 +63,7 @@
     if (done) reset();
     playing = true;
     step();
-    timer = setInterval(step, 1400);
+    timer = setInterval(step, 1500);
   }
 
   const short = (n: string) => n.replace(/^running\./, "");
@@ -111,14 +120,32 @@
     </div>
 
     <div class="controls">
-      <button onclick={toggle}>{playing ? "Pause" : done ? "Play again" : "Play"}</button>
-      <button onclick={step} disabled={playing || done}>Step</button>
+      <button class="icon" onclick={back} disabled={log.length === 0} title="Step back" aria-label="Step back">
+        <Icon name="back" />
+      </button>
+      <button
+        class="icon"
+        onclick={toggle}
+        title={playing ? "Pause" : done ? "Play again" : "Play"}
+        aria-label={playing ? "Pause" : done ? "Play again" : "Play"}
+      >
+        <Icon name={playing ? "pause" : "play"} />
+      </button>
+      <button
+        class="icon"
+        onclick={step}
+        disabled={playing || done}
+        title="Step forward"
+        aria-label="Step forward"
+      >
+        <Icon name="forward" />
+      </button>
       <button onclick={reset} disabled={log.length === 0}>Reset</button>
       <span class="hint">
         {#if last}
           Step {log.length}: {notes.events[group(last.label)]}
         {:else}
-          Press Play or Step to send the first event: a prompt.
+          Play or step forward to send the first event: a prompt.
         {/if}
       </span>
     </div>
@@ -258,6 +285,12 @@
     border-radius: 6px;
     padding: 0.3rem 0.8rem;
     cursor: pointer;
+  }
+
+  button.icon {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.45rem 0.75rem;
   }
 
   button:disabled {
