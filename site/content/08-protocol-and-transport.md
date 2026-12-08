@@ -52,7 +52,7 @@ Each agent publishes `status` to its subscribers when its state changes and send
 
 ## Outbox
 
-Each connection owns an `Outbox`. The core enqueues messages with `put` without blocking, while a dedicated writer task drains the queue to the client. Consecutive stream deltas merge in place. Above `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up, then sends `resync` followed by full state and a fresh replay. Responses, returned prompts, dialogs, and subscription ends are never dropped. At 32 times the limit, the Outbox closes the client connection.
+Each connection owns an `Outbox`. The core enqueues messages with `put` without blocking, while a dedicated writer task drains the queue to the client. Consecutive stream deltas merge in place. Above `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up, then sends `resync` followed by full state and a fresh replay. Messages that a resync cannot restore are never dropped: responses, returned prompts, dialogs, agent and job updates, restart notices, and UI actions. The state that a resync sends does not count toward the limit. At 32 times the limit, the Outbox closes the client connection.
 
 **Why it is this way**
 
