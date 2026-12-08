@@ -700,6 +700,7 @@ test {
     _ = @import("web/Bridge.zig");
     _ = @import("web/protocol_ts.zig");
     _ = @import("providers/http.zig");
+    _ = @import("providers/net_test.zig");
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");
     _ = @import("tools/tools.zig");

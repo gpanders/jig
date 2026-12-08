@@ -744,7 +744,7 @@ pub fn errorMessage(arena: Allocator, value: std.json.Value) Allocator.Error![]c
 
 const testing = std.testing;
 
-const test_model: models.Entry = .{
+pub const test_model: models.Entry = .{
     .name = "model",
     .id = "org/model",
     .provider = "fake",
