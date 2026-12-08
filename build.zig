@@ -682,5 +682,5 @@ fn mergedQuery(b: *std.Build, dep: *std.Build.Dependency, spec: GrammarSpec) ?st
         cat.addFileArg(extra.path(part.path));
     }
     cat.addFileArg(own);
-    return cat.captureStdOut(.{});
+    return cat.captureStdOut(.{ .basename = b.fmt("{s}.scm", .{spec.name}) });
 }
