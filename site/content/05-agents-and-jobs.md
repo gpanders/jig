@@ -1,6 +1,6 @@
 # 5. Agents and jobs
 
-Agents operate through five primitives: spawn, send, wait, interrupt, and stop. The model, Lua extensions, and the user all invoke the same operations. A user prompt is a send from the user, who sits conceptually above the root agent.
+Agents operate through five primitives: spawn, send, wait, interrupt, and stop. The model, Lua extensions, and the user all invoke the same operations. A user prompt is a send from the user, who acts as the parent of the root agent.
 
 ## The agent tools
 

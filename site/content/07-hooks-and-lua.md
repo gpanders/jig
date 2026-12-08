@@ -13,7 +13,6 @@
 | `run_end` | Read-only. |
 | `ui_attach` | Modifies the UI's options. |
 | `change_directory` | Read-only. Receives the old and new directories after an agent changes directory. |
-| `project` | No longer built in. The example project hook handles the `project.resolve` extension event described below. |
 
 Run hooks fire for every agent's run, with `ctx` identifying the agent. `run_start` honors that agent's abort latch. `turn_end` and `run_end` ignore the latch and run within the 10 s hook budget. A run continued from a previous run skips `run_start`.
 
