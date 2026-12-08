@@ -115,14 +115,12 @@ pub fn set(self: *Store, key: []const u8, value_json: []const u8) SetError!void 
     self.used_bytes = next_used;
 
     self.persistLocked() catch {
-        // Roll back in-memory mutation so state matches disk on persistence failure.
         if (old_value) |prev| {
             self.entries.getPtr(key).?.* = prev;
         } else if (inserted_key) |added| {
             _ = self.entries.remove(added);
             self.gpa.free(added);
         }
-        self.gpa.free(dup_value);
         self.used_bytes = prev_used;
         return error.PersistFailed;
     };
@@ -139,7 +137,6 @@ pub fn delete(self: *Store, key: []const u8) SetError!bool {
     const cost = kv.key.len + kv.value.len;
     self.used_bytes -= cost;
     self.persistLocked() catch {
-        // Restore entry if persistence fails.
         self.entries.putNoClobber(self.gpa, kv.key, kv.value) catch |err| switch (err) {
             error.OutOfMemory => {
                 self.gpa.free(kv.key);
@@ -345,6 +342,26 @@ test "Store enforces byte quota, sorts keys, and persists atomically across relo
     try reloaded.clear();
     try testing.expectEqual(@as(usize, 0), reloaded.usedBytes());
     try testing.expectEqual(@as(usize, 0), (try reloaded.keys(arena, null)).len);
+}
+
+test "a set that fails to persist keeps the previous values and frees the new one" {
+    var tmp: TempDir = try .init(testing.io);
+    defer tmp.cleanup();
+    var store: Store = try .init(testing.allocator, testing.io, 128, tmp.dir, "sess-1");
+    defer store.deinit();
+    try store.set("kept", "1");
+    try tmp.dir.deleteTree(testing.io, "sess-1");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sess-1", .data = "" });
+
+    try testing.expectError(error.PersistFailed, store.set("kept", "2"));
+    try testing.expectError(error.PersistFailed, store.set("added", "3"));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("1", (try store.get(arena, "kept")).?);
+    try testing.expectEqual(null, try store.get(arena, "added"));
+    try testing.expectEqual(5, store.usedBytes());
 }
 
 test "Store handles concurrent readers and writers safely under TSan" {

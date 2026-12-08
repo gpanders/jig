@@ -40,7 +40,7 @@
         .{ .path = "sandbox/sandbox.zig", .lines = 11 },
         .{ .path = "sandbox/shims.zig", .lines = 4 },
         .{ .path = "session/Journal.zig", .lines = 10 },
-        .{ .path = "session/Store.zig", .lines = 4 },
+        .{ .path = "session/Store.zig", .lines = 2 },
         .{ .path = "session/dirs.zig", .lines = 25 },
         .{ .path = "session/list.zig", .lines = 1 },
         .{ .path = "test_runner.zig", .lines = 15 },
