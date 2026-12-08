@@ -11,14 +11,8 @@ const Source = @import("Source.zig");
 
 pub const name = "test_io";
 
-pub const Count = struct {
-    path: []const u8,
-    uses: u32,
-};
-
 pub const Config = struct {
     root: []const u8,
-    baseline: []const Count = &.{},
 };
 
 pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
@@ -58,8 +52,6 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
         try spans.append(arena, .{ .first = ast.firstToken(node), .last = ast.lastToken(node) });
     }
 
-    var uses: u32 = 0;
-    var first: ?Ast.TokenIndex = null;
     for (0..tags.len) |index| {
         const token: Ast.TokenIndex = @intCast(index);
         const field = if (isStdTesting(ast, token))
@@ -71,29 +63,13 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
         if (field >= tags.len or tags[field] != .identifier or !std.mem.eql(u8, ast.tokenSlice(field), "io")) continue;
         if (tags[field - 1] != .period) continue;
         if (within(tests.items, token) and !within(functions.items, token)) continue;
-        uses += 1;
-        if (first == null) first = token;
+        try findings.append(arena, .{
+            .code = "J009",
+            .path = try arena.print("{s}/{s}", .{ config.root, path }),
+            .line = ast.tokenLocation(0, token).line + 1,
+            .message = "std.testing.io outside a test body: pass the Io to the function as a parameter or a field",
+        });
     }
-
-    const allowed = for (config.baseline) |entry| {
-        if (std.mem.eql(u8, entry.path, path)) break entry.uses;
-    } else 0;
-    if (uses == allowed) return;
-
-    const fix = if (uses > allowed)
-        "pass the Io to the function as a parameter or a field"
-    else
-        "lower it in lint/config.zon";
-    try findings.append(arena, .{
-        .code = "J009",
-        .path = try arena.print("{s}/{s}", .{ config.root, path }),
-        .line = if (first) |token| ast.tokenLocation(0, token).line + 1 else 1,
-        .message = try arena.print("{d} uses of std.testing.io outside a test body, the baseline allows {d}: {s}", .{
-            uses,
-            allowed,
-            fix,
-        }),
-    });
 }
 
 /// Whether `std.testing` starts at `token`.
@@ -127,10 +103,7 @@ fn within(spans: []const Span, token: Ast.TokenIndex) bool {
 
 const testing = std.testing;
 
-const test_config: Config = .{
-    .root = "src",
-    .baseline = &.{.{ .path = "core/core.zig", .uses = 3 }},
-};
+const test_config: Config = .{ .root = "src" };
 
 fn found(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const []const u8 {
     var findings: std.ArrayList(Finding) = .empty;
@@ -161,35 +134,14 @@ const sample =
     \\
 ;
 
-test "std.testing.io outside a test body or in any function counts against the baseline" {
+test "each use of std.testing.io outside a test body or in a function is reported" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try testing.expectEqual(0, (try found(arena, "core/core.zig", sample)).len);
-
-    const lines = try found(arena, "tui/tui.zig", sample);
-    try testing.expectEqual(1, lines.len);
-    try testing.expectEqualStrings(
-        "J009: src/tui/tui.zig:3: 3 uses of std.testing.io outside a test body, the baseline allows 0: " ++
-            "pass the Io to the function as a parameter or a field",
-        lines[0],
-    );
-}
-
-test "a file below its baseline is reported so the baseline only goes down" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const lines = try found(arena_state.allocator(), "core/core.zig",
-        \\const std = @import("std");
-        \\fn helper() void {
-        \\    _ = std.testing.io;
-        \\}
-        \\
-    );
-    try testing.expectEqual(1, lines.len);
-    try testing.expectEqualStrings(
-        "J009: src/core/core.zig:3: 1 uses of std.testing.io outside a test body, the baseline allows 3: " ++
-            "lower it in lint/config.zon",
-        lines[0],
-    );
+    const lines = try found(arena_state.allocator(), "tui/tui.zig", sample);
+    const message = "std.testing.io outside a test body: pass the Io to the function as a parameter or a field";
+    try testing.expectEqualDeep(&[_][]const u8{
+        "J009: src/tui/tui.zig:3: " ++ message,
+        "J009: src/tui/tui.zig:5: " ++ message,
+        "J009: src/tui/tui.zig:12: " ++ message,
+    }, lines);
 }

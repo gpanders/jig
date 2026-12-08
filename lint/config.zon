@@ -104,8 +104,5 @@
             .{ .path = "web/web.zig", .uses = 19 },
         },
     },
-    .test_io = .{
-        .root = "src",
-        .baseline = .{},
-    },
+    .test_io = .{ .root = "src" },
 }
