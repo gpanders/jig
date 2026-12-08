@@ -56,7 +56,7 @@ next_id: u32 = 0,
 /// allocated with the core's `gpa`. Null when the session is not recorded.
 journal: ?*Journal = null,
 /// A write to `journal` failed, so the session writes no more to it.
-unrecorded: bool = false,
+unrecorded: std.atomic.Value(bool) = .init(false),
 journaled: ?struct { model: []const u8, wanted: protocol.Level } = null,
 /// The working directory that the journal holds last. Null until the first
 /// request, which takes the directory where the session began.
@@ -258,7 +258,7 @@ pub fn isLoaded(self: *Session) bool {
 /// whose file holds its history.
 pub fn canUnload(self: *const Session) bool {
     const journal = self.journal orelse return false;
-    return self.loaded and self.number > 0 and !self.unrecorded and journal.hasFile() and
+    return self.loaded and self.number > 0 and !self.unrecorded.load(.acquire) and journal.hasFile() and
         self.core.session_dir != null;
 }
 
@@ -343,7 +343,7 @@ pub fn flushTitle(self: *Session) void {
     };
     defer gpa.free(text);
     const file = self.journal orelse return;
-    if (self.unrecorded) return;
+    if (self.unrecorded.load(.acquire)) return;
     self.keep(file.setTitle(text));
 }
 
@@ -363,7 +363,7 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
     };
     self.journal = file;
     if (file) |opened| self.next_id = @max(self.next_id, opened.next_id);
-    self.unrecorded = false;
+    self.unrecorded.store(false, .release);
 }
 
 fn assignId(self: *Session) error{OutOfMemory}!void {
@@ -409,7 +409,7 @@ const max_taken_ids = 1000;
 
 /// The file that the session writes to. Null when it writes to none.
 fn recorder(self: *const Session) ?*Journal {
-    return if (self.unrecorded) null else self.journal;
+    return if (self.unrecorded.load(.acquire)) null else self.journal;
 }
 
 /// Whether the session's agent is the root of its tree.
@@ -529,15 +529,9 @@ pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
 /// file would have a hole, so the session stops writing to it.
 pub fn keep(self: *Session, written: Journal.Error!void) void {
     written catch {
-        self.markUnrecorded();
+        self.unrecorded.store(true, .release);
         self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
     };
-}
-
-fn markUnrecorded(self: *Session) void {
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
-    self.unrecorded = true;
 }
 
 /// Returns the journal record id when `written` succeeded, or assigns the next
@@ -549,7 +543,7 @@ fn recordEntry(self: *Session, written: ?Journal.Error!u32) u32 {
             return id;
         } else |_| {
             if (self.journal) |journal| self.next_id = @max(self.next_id, journal.next_id);
-            self.markUnrecorded();
+            self.unrecorded.store(true, .release);
             self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
         }
     }
@@ -658,12 +652,7 @@ fn snapshotJournalEntries(
     context: bool,
 ) ![]const Journal.Entry {
     const journal = self.journal.?;
-    const unrecorded = blk: {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
-        break :blk self.unrecorded;
-    };
-    if (!unrecorded) {
+    if (!self.unrecorded.load(.acquire)) {
         const text = try journal.snapshot(scratch);
         return Journal.branchEntries(scratch, text, at, context);
     }

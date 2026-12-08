@@ -13255,7 +13255,7 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
     try harness.script.waitForCount(6);
     try harness.waitIdle();
     try testing.expect(try harness.waitUnloaded(child_id, true));
-    try testing.expect(!harness.core.sessionWith(child_id).?.unrecorded);
+    try testing.expect(!harness.core.sessionWith(child_id).?.unrecorded.load(.acquire));
 }
 
 test "stopping a quiescent child preserves its finished wait outcome and a second run clears prior failure" {
