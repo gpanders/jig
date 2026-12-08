@@ -228,6 +228,24 @@ pub fn build(b: *std.Build) void {
     b.step("lint-approve", "Approve the new comments that a person wrote").dependOn(&run_approve.step);
     const approve_tests = b.addTest(.{ .root_module = approve_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(approve_tests).step);
+
+    const review_module = b.createModule(.{
+        .root_source_file = b.path("lint/review.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const run_review = b.addRunArtifact(b.addExecutable(.{ .name = "review", .root_module = review_module }));
+    run_review.setCwd(b.path("."));
+    run_review.addArg("lint/config.zon");
+    const review_dir = run_review.addOutputDirectoryArg2("review", .{});
+    const install_review = b.addInstallDirectory(.{
+        .source_dir = review_dir,
+        .install_dir = .prefix,
+        .install_subdir = "review",
+    });
+    b.step("review-facts", "Write facts about the source for review").dependOn(&install_review.step);
+    const review_tests = b.addTest(.{ .root_module = review_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(review_tests).step);
 }
 
 fn configureTestRun(

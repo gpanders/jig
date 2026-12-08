@@ -17,6 +17,45 @@ pub const Edge = struct {
     to: []const u8,
 };
 
+pub const Link = struct {
+    from: []const u8,
+    to: []const u8,
+    imports: u32,
+
+    fn lessThan(_: void, a: Link, b: Link) bool {
+        return switch (std.mem.order(u8, a.from, b.from)) {
+            .lt => true,
+            .gt => false,
+            .eq => std.mem.lessThan(u8, a.to, b.to),
+        };
+    }
+};
+
+/// The imports between modules, one link for each pair of modules, sorted
+/// by importer and then by imported module. Skipped files, files in no
+/// module and imports within a module are left out.
+pub fn links(arena: Allocator, config: Config, sources: []const Source) Allocator.Error![]const Link {
+    var found: std.ArrayList(Link) = .empty;
+    for (sources) |source| {
+        if (contains(config.skip, source.path)) continue;
+        const from = moduleOf(config, source.path) orelse continue;
+        for (try importsOf(arena, source.path, source.ast)) |import| {
+            if (contains(config.skip, import.path)) continue;
+            const to = moduleOf(config, import.path) orelse continue;
+            if (std.mem.eql(u8, from.name, to.name)) continue;
+            for (found.items) |*link| {
+                if (std.mem.eql(u8, link.from, from.name) and std.mem.eql(u8, link.to, to.name)) {
+                    link.imports += 1;
+                    break;
+                }
+            } else try found.append(arena, .{ .from = from.name, .to = to.name, .imports = 1 });
+        }
+    }
+
+    std.mem.sort(Link, found.items, {}, Link.lessThan);
+    return found.items;
+}
+
 pub const Config = struct {
     root: []const u8,
     skip: []const []const u8 = &.{},
@@ -45,6 +84,24 @@ fn checkFile(
         return;
     };
 
+    for (try importsOf(arena, path, ast)) |import| {
+        if (contains(config.skip, import.path) or allowed(config, path, from, import.path)) continue;
+        try findings.append(arena, .{
+            .code = code,
+            .path = shown,
+            .line = import.line,
+            .message = try arena.print("{s}/ may not import {s}", .{ from.name, import.path }),
+        });
+    }
+}
+
+const Import = struct {
+    line: usize,
+    path: []const u8,
+};
+
+fn importsOf(arena: Allocator, path: []const u8, ast: Ast) Allocator.Error![]const Import {
+    var found: std.ArrayList(Import) = .empty;
     const tags = ast.tokens.items(.tag);
     for (tags, 0..) |tag, index| {
         if (tag != .builtin or index + 2 >= tags.len) continue;
@@ -54,14 +111,10 @@ fn checkFile(
         const target = literal[1 .. literal.len - 1];
         if (!std.mem.endsWith(u8, target, ".zig")) continue;
         const resolved = try resolve(arena, path, target) orelse continue;
-        if (contains(config.skip, resolved) or allowed(config, path, from, resolved)) continue;
-        try findings.append(arena, .{
-            .code = code,
-            .path = shown,
-            .line = ast.tokenLocation(0, @intCast(index)).line + 1,
-            .message = try arena.print("{s}/ may not import {s}", .{ from.name, resolved }),
-        });
+        try found.append(arena, .{ .line = ast.tokenLocation(0, @intCast(index)).line + 1, .path = resolved });
     }
+
+    return found.items;
 }
 
 const code = "J003";
@@ -215,6 +268,29 @@ test "the imports of a skipped file and imports of it are not checked" {
     const arena = arena_state.allocator();
     try testing.expectEqual(0, (try findingsOf(arena, "main.zig", "const tui = @import(\"tui/tui.zig\");\n")).len);
     try testing.expectEqual(0, (try findingsOf(arena, "tui/tui.zig", "const t = @import(\"../testing.zig\");\n")).len);
+}
+
+test "links count the imports from each module to each other module" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]struct { []const u8, [:0]const u8 }{
+        .{ "tui/tui.zig", "const a = @import(\"../base/a.zig\");\nconst l = @import(\"../session/list.zig\");\n" },
+        .{ "tui/view/row.zig", "const a = @import(\"../../base/a.zig\");\nconst t = @import(\"../tui.zig\");\n" },
+        .{ "tools/lua.zig", "const lua = @import(\"../lua/lua.zig\");\nconst s = @import(\"../stray.zig\");\n" },
+        .{ "main.zig", "const tui = @import(\"tui/tui.zig\");\n" },
+        .{ "base/a.zig", "const t = @import(\"../testing.zig\");\n" },
+    };
+    var sources: [files.len]Source = undefined;
+    for (files, &sources) |file, *source| {
+        source.* = .{ .path = file[0], .ast = try Ast.parse(arena, file[1], .{}) };
+    }
+
+    const found = try links(arena, test_config, &sources);
+    try testing.expectEqual(3, found.len);
+    try testing.expectEqualDeep(Link{ .from = "tools", .to = "lua", .imports = 1 }, found[0]);
+    try testing.expectEqualDeep(Link{ .from = "tui", .to = "base", .imports = 2 }, found[1]);
+    try testing.expectEqualDeep(Link{ .from = "tui", .to = "session", .imports = 1 }, found[2]);
 }
 
 test "a file outside every module and an import of one are reported" {
