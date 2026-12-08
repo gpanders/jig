@@ -38,7 +38,7 @@ A core's lifetime depends on how it was started. A core started with a client (t
 | `app` | `serve`, `attach`, `child`, `remote`, `commands`, `flags` | everything |
 | `tui`, `web` | the two UIs | `base`, `protocol`, `runtime`, `session/list.zig`, `session/dirs.zig` |
 
-The `lint/` tool verifies these import rules on every build, including tests. A few specific file edges are allowed beyond the table: the provider implementations import `tools/tools.zig`, `prompt/prompt.zig` imports `providers/provider.zig` and `tools/tools.zig`, `tools/mcp.zig` imports `net`, and `tools/lua.zig` imports parts of `lua`.
+A few files import beyond the table: the provider implementations import `tools/tools.zig`, `prompt/prompt.zig` imports `providers/provider.zig` and `tools/tools.zig`, `tools/mcp.zig` imports `net`, and `tools/lua.zig` imports parts of `lua`.
 
 <!-- module-map -->
 
@@ -50,15 +50,12 @@ The `lint/` tool verifies these import rules on every build, including tests. A 
 - Each agent has its own abort latch. An interrupt stops one agent. A stop halts the agent and all work it owns.
 - Every agent exposes its own status, activity, model selection, usage, and dialogs on the wire. The root agent is only the agent with no parent.
 - One core manages one agent tree. Each agent maintains its own working directory, updated by `cd`.
-- A module may import only the targets allowed by the layer table. `lint` enforces this.
-- Source files avoid inline comments (`//`). Doc comments (`///`) and module comments (`//!`) describe public interfaces and behavior.
+- A module may import only the targets allowed by the layer table.
 
 **Why it is this way**
 
 - One binary and one core-UI protocol keep the core UI-agnostic. Maintaining the web UI alongside the TUI validates that boundary.
-- The Loop decides and workers perform I/O (functional core, imperative shell). Single-owner state and compile-time checks prevent races without locks.
+- The Loop decides and workers perform I/O (functional core, imperative shell). State owned by the Loop needs no locks. The few values that other tasks read, such as the place list and usage, have their own mutexes.
 - One agent tree and one session run per core. A UI switches sessions by detaching from one core and attaching to another.
 - A core's lifetime follows how it was started, without a separate exit flag.
 - All agents share the same implementation. Only their position in the tree differs.
-- Checked import boundaries apply to both production code and tests.
-- Disallowing inline comments keeps source code self-documenting while allowing concise doc comments on public interfaces.

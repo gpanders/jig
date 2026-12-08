@@ -32,5 +32,5 @@ If the core crashes during a saved session, the TUI spawns a replacement core an
 - Restarts stay safe at any point: `ctrl+shift+r` latches and waits for background jobs, while only explicit `force` interrupts active work.
 - Restart state is stored in the journal with a `resume` flag rather than a `--resume` CLI flag.
 - Runtime directories are keyed by session id.
-- Readable project directory names make on-disk session state easy to inspect.
+- Project directories have readable names.
 - Journal formats may evolve without backward-compatibility shims while jig is in v0.

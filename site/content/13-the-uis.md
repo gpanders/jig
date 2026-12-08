@@ -24,4 +24,4 @@ The web UI is a Svelte and TypeScript app built with Vite and pnpm. Like the TUI
 - `jig web` exposes only generic protocol endpoints so custom web UIs can target it too.
 - The web UI uses Svelte with pnpm for dependency management.
 - The core emits semantic roles rather than color themes.
-- Loading tree-sitter grammars at runtime keeps the binary small.
+- Tree-sitter grammars load at runtime. The binary links none.

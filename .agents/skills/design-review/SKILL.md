@@ -75,6 +75,8 @@ design problems in new code.
 - Do not put findings, review notes, task lists, or decision and task
   names or IDs on the pages. Do not mention or link to task
   trackers or planning tools.
+- Describe jig's design only. Do not describe lint rules, code style,
+  comment rules or project tooling.
 - Do not name people. Write "a maintainer" where a person approves
   something.
 - Say "agent". Never say "subagent". Where behavior depends on the
