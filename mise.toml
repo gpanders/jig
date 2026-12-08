@@ -9,7 +9,7 @@ pnpm = "12"
 [tasks]
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
-fuzz = "zig build test --fuzz"
+fuzz = "zig build test --fuzz -Dfuzz"
 lint-approve = "bs build lint-approve"
 review-facts = "bs build review-facts"
 # bs does not support WebAssembly targets.

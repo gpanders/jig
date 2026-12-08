@@ -13,7 +13,8 @@ pub fn build(b: *std.Build) void {
         (optimize == .debug);
     const single_cpu = b.option(bool, "single-cpu", "Run the tests on one CPU (Linux)") orelse false;
     const tsan = b.option(bool, "tsan", "Build tests with ThreadSanitizer") orelse false;
-    const default_shards: usize = if (single_cpu or test_filters.len > 0)
+    const fuzz = b.option(bool, "fuzz", "Build the tests for zig build test --fuzz") orelse false;
+    const default_shards: usize = if (single_cpu or fuzz or test_filters.len > 0)
         1
     else
         @min(@max(std.Thread.getCpuCount() catch 4, 1), 8);
@@ -35,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .sanitize_thread = tsan,
+        .fuzz = if (fuzz) true else null,
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
 
@@ -135,6 +137,7 @@ pub fn build(b: *std.Build) void {
         .root_module = test_module,
         .filters = test_filters,
         .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .server },
+        .use_llvm = if (fuzz) true else null,
     });
     const test_step = b.step("test", "Run tests");
     if (single_cpu) {

@@ -281,6 +281,7 @@ fn startFuzzing(init: std.process.Init.Minimal, server: *std.zig.Server) !void {
         }
     }
 
+    fuzzing = true;
     fuzz_abi.fuzzer_main(n_tests, testing.random_seed, mode, amount_or_instance);
     assert(mode != .forever);
     std.process.exit(0);
@@ -407,6 +408,7 @@ pub fn log(
 }
 
 var is_fuzz_test: bool = undefined;
+var fuzzing = false;
 var fuzz_runner: if (builtin.fuzz) struct {
     indexes: []u32,
     server: *std.zig.Server,
@@ -556,7 +558,7 @@ pub fn fuzz(
         }
     };
 
-    if (builtin.fuzz) {
+    if (builtin.fuzz and fuzzing) {
         const allocator_state = testing.allocator_instance;
         defer testing.allocator_instance = allocator_state;
         global.ctx = context;
