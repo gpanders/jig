@@ -2173,7 +2173,7 @@ pub const Tui = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const tabs = try self.tabBar(arena_state.allocator());
-        const index = Screen.tabAt(tabs, @intCast(mouse.col), self.vx.screen.width_method) orelse return true;
+        const index = Screen.tabAt(tabs, @intCast(mouse.col), self.screen.width_method) orelse return true;
         if (index != self.workspace.tab) try self.showTab(@intCast(index));
         return true;
     }

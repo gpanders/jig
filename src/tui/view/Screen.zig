@@ -35,6 +35,8 @@ last: ?vxfw.Surface = null,
 panes: []const Pane = &.{},
 /// The tabs in the top row. None shows for fewer than two.
 tabs: []const Tab = &.{},
+/// The last drawn frame's width method.
+width_method: vaxis.gwidth.Method = .wcwidth,
 
 /// One next-key entry shown in the pending-sequence popup.
 pub const KeyHint = struct {
@@ -121,6 +123,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     self.last = null;
     _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
     const screen = win.screen;
+    self.width_method = screen.width_method;
     vxfw.DrawContext.init(screen.width_method);
     const covered = self.overlaid();
     var focused = &panes[0];
