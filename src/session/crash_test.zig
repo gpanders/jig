@@ -21,7 +21,7 @@ const Outcome = struct {
 /// Writes a journal, loses power after `ops` disk operations, and checks
 /// the journal that is left.
 fn crashWhileWriting(start: Start, seed: u64, ops: u64) !Outcome {
-    var world = try mar.World.init(testing.allocator, .{ .seed = seed });
+    var world = try mar.World.init(std.heap.smp_allocator, .{ .seed = seed });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
     const io = sim.env.io();

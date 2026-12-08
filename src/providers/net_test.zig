@@ -124,7 +124,7 @@ fn streamOver(
     recorder: *http.Recorder,
     diagnostics: *Diagnostics,
 ) !provider.StreamError!provider.Finish {
-    var world = try mar.World.init(testing.allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
+    var world = try mar.World.init(std.heap.smp_allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
     defer world.deinit();
     const sim = try world.simulate(.{ .network = .{ .nodes = 2 }, .step_budget = 1_000_000 });
     const server_io = (try sim.envForNode(server_node)).io();
@@ -233,7 +233,7 @@ fn requestKept(
     requests: usize,
     counts: *Counts,
 ) ![]provider.StreamError!provider.Finish {
-    var world = try mar.World.init(testing.allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
+    var world = try mar.World.init(std.heap.smp_allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
     defer world.deinit();
     const sim = try world.simulate(.{ .network = .{ .nodes = 2 }, .step_budget = 1_000_000 });
     const server_io = (try sim.envForNode(server_node)).io();
