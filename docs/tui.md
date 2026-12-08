@@ -162,7 +162,7 @@ A theme table has four optional groups:
 - `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` paints the TUI canvas foreground and background; leaving them unset uses the terminal default.
 - `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
 - `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
-- `ui`: `user`, `user_mark`, `assistant_mark`, `thinking`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_done`, `tool_done_name`, `tool_failed`, `tool_failed_name`, `event`, `notice_error`, `notice_warning`, `notice_info`, `editor_border`, `spinner`, `footer`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
+- `ui`: `user`, `user_mark`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_done`, `tool_done_name`, `tool_failed`, `tool_failed_name`, `event`, `notice_error`, `notice_warning`, `notice_info`, `editor_border`, `spinner`, `footer`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
 
 Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`.
 

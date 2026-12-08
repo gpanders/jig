@@ -329,7 +329,7 @@ pub const Heights = struct {
             .display => blk: {
                 if (!open or !item.display.expandable()) break :blk 1;
                 const body_lines: u32 = if (item.display.expanded.text.len > 0) lines else 0;
-                break :blk 3 + body_lines + @as(u32, @intCast(item.display.pictures.len)) * 12;
+                break :blk 4 + body_lines + @as(u32, @intCast(item.display.pictures.len)) * 12;
             },
             // Open tool bodies render inside a box (2 border rows plus the call row).
             .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
@@ -351,7 +351,7 @@ pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
 }
 
 /// Borderless stack for an open display item: header, centered pictures with
-/// one blank row above and below, then optional caption or body text.
+/// one blank row above and below, optional caption or body text, and trailing padding.
 const DisplayStack = struct {
     header: vxfw.Widget,
     pictures: []const vxfw.Widget,
@@ -390,6 +390,7 @@ const DisplayStack = struct {
                 row += surface.size.height;
             }
         }
+        if (drawn_pictures) row += 1;
         return .{
             .size = .{ .width = width, .height = row },
             .widget = self.widget(),
@@ -1154,6 +1155,16 @@ const Item = struct {
                     pic_widgets.appendAssumeCapacity(shown.widget());
                 }
                 const body_widget: ?vxfw.Widget = if (disp.expanded.text.len > 0) blk: {
+                    if (pic_widgets.items.len > 0) {
+                        const caption = try arena.create(vxfw.Text);
+                        caption.* = .{
+                            .text = disp.expanded.text,
+                            .style = self.theme.caption,
+                            .text_align = .center,
+                            .width_basis = .parent,
+                        };
+                        break :blk caption.widget();
+                    }
                     break :blk if (disp.markdown)
                         try view_markdown.widget(
                             arena,
@@ -2721,21 +2732,31 @@ test "display items draw open with pictures and collapse to one header row" {
     var pic_row: ?u16 = null;
     var pic_col: ?u16 = null;
     var caption_row: ?u16 = null;
+    var caption_col: ?usize = null;
     for (0..open_surface.size.height) |row| {
         const text = try rowOf(arena, open_surface, @intCast(row));
         try testing.expect(std.mem.find(u8, text, "\u{256d}") == null);
         try testing.expect(std.mem.find(u8, text, "\u{251c}") == null);
         try testing.expect(std.mem.find(u8, text, "\u{2570}") == null);
-        if (std.mem.find(u8, text, "Chart caption") != null) caption_row = @intCast(row);
+        if (std.mem.find(u8, text, "Chart caption")) |col| {
+            caption_row = @intCast(row);
+            caption_col = col;
+        }
     }
+    var caption_italic = false;
     var stack: std.ArrayList(struct { surf: vxfw.Surface, row: u16, col: u16 }) = .empty;
     try stack.append(arena, .{ .surf = open_surface, .row = 0, .col = 0 });
     while (stack.pop()) |node| {
         for (node.surf.buffer, 0..) |cell, idx| {
+            const w: usize = @max(node.surf.size.width, 1);
+            const r = node.row + @as(u16, @intCast(idx / w));
+            const c = node.col + @as(u16, @intCast(idx % w));
             if (cell.image != null) {
-                const w: usize = @max(node.surf.size.width, 1);
-                pic_row = node.row + @as(u16, @intCast(idx / w));
-                pic_col = node.col + @as(u16, @intCast(idx % w));
+                pic_row = r;
+                pic_col = c;
+            }
+            if (caption_row != null and r == caption_row.? and std.mem.eql(u8, cell.char.grapheme, "C")) {
+                caption_italic = cell.style.italic;
             }
         }
         for (node.surf.children) |child| {
@@ -2749,8 +2770,41 @@ test "display items draw open with pictures and collapse to one header row" {
     try testing.expect(pic_row != null);
     try testing.expect(pic_col.? > 10);
     try testing.expect(caption_row != null);
+    try testing.expect(caption_col.? > 5);
+    try testing.expect(caption_italic);
     try testing.expectEqual(pic_row.? + 2, caption_row.?);
     try testing.expectEqualStrings("", std.mem.trim(u8, try rowOf(arena, open_surface, pic_row.? + 1), " "));
+    try testing.expectEqual(caption_row.? + 2, open_surface.size.height);
+    try testing.expectEqualStrings("", std.mem.trim(u8, try rowOf(arena, open_surface, caption_row.? + 1), " "));
+
+    var custom_theme = view_theme.default;
+    custom_theme.caption = .{ .bold = true };
+    const themed_item = try arena.create(Item);
+    themed_item.* = .{ .transcript = &owned, .index = 0, .separator = false, .theme = &custom_theme };
+    const themed_surface = try themed_item.widget().draw(context(arena, 40));
+    var themed_bold = false;
+    var themed_italic = false;
+    stack.clearRetainingCapacity();
+    try stack.append(arena, .{ .surf = themed_surface, .row = 0, .col = 0 });
+    while (stack.pop()) |node| {
+        for (node.surf.buffer, 0..) |cell, idx| {
+            const w: usize = @max(node.surf.size.width, 1);
+            const r = node.row + @as(u16, @intCast(idx / w));
+            if (r == caption_row.? and std.mem.eql(u8, cell.char.grapheme, "C")) {
+                themed_bold = cell.style.bold;
+                themed_italic = cell.style.italic;
+            }
+        }
+        for (node.surf.children) |child| {
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .row = node.row + @as(u16, @intCast(child.origin.row)),
+                .col = node.col + @as(u16, @intCast(child.origin.col)),
+            });
+        }
+    }
+    try testing.expect(themed_bold);
+    try testing.expect(!themed_italic);
 
     owned.toggleItem(0);
     const closed_surface = try item.widget().draw(context(arena, 40));

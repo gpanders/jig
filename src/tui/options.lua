@@ -81,6 +81,7 @@
 ---@field user_mark jig.ui.TuiStyle?
 ---@field assistant_mark jig.ui.TuiStyle?
 ---@field thinking jig.ui.TuiStyle?
+---@field caption jig.ui.TuiStyle?
 ---@field queued jig.ui.TuiStyle?
 ---@field decoration jig.ui.TuiStyle?
 ---@field running jig.ui.TuiStyle?
