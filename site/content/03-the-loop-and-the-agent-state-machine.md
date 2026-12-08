@@ -32,6 +32,10 @@ Its events are `prompted`, `event_added`, `hooks_ran`, `run` (for the nested `Ru
 
 The [state machine page](machine) runs `Agent.handle` compiled to WebAssembly. It charts the states reached from a new agent and the transitions between them. Each event that the agent accepts in its current state steps it, and the page shows the commands that the event returns.
 
+The figure below runs the same module through one normal run. The Loop sends each event to `Agent.handle`. The agent changes state and returns commands, and the Loop carries them out. The run makes one tool call, then replies without calls.
+
+<!-- figure turn -->
+
 The wire protocol exposes two agent states: `running` (active run or hooks) and `idle`. Internally, the Loop also tracks quiescence: no active run, no running jobs, and no pending input that would start a run. When an agent becomes quiescent, the Loop finishes any tracking work (section 5) and may unload a child's history to save memory. After a user interrupts a run, `waiting_for_user` is set so incoming events wait for the next user prompt instead of restarting the agent automatically.
 
 Events follow the same path for every agent. `wakeAgent` publishes the event to subscribers and queues it. It holds the event while the agent is compacting manually, while a restart is pending, or while the agent has no model. `wakeHeld` releases held events once those conditions clear. Otherwise `advanceAgent` reloads the agent's history if needed and dispatches `event_added`.
