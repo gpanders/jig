@@ -63,12 +63,28 @@ jig.tool {
     if not answers then return nil, "The user did not answer." end
 
     local lines = {}
+    local items = {}
     for i, question in ipairs(args.questions) do
-      local answer = answers[i]
-      if type(answer) == "table" then answer = table.concat(answer, ", ") end
-      lines[#lines + 1] = string.format("%s: %s", question.question, answer)
+      local raw = answers[i]
+      local chosen = {}
+      if type(raw) == "table" then
+        for _, entry in ipairs(raw) do
+          local trimmed = tostring(entry):match("^%s*(.-)%s*$")
+          if trimmed ~= "" then chosen[#chosen + 1] = trimmed end
+        end
+      elseif raw ~= nil then
+        local trimmed = tostring(raw):match("^%s*(.-)%s*$")
+        if trimmed ~= "" then chosen[#chosen + 1] = trimmed end
+      end
+      items[#items + 1] = {
+        header = question.header,
+        question = question.question,
+        answers = chosen,
+      }
+      local prompt = (question.question or ""):gsub(":%s*$", "")
+      lines[#lines + 1] = string.format("%s: %s", prompt, table.concat(chosen, ", "))
     end
-    return table.concat(lines, "\n"), nil, { count = #lines }
+    return table.concat(lines, "\n"), nil, { count = #items, items = items }
   end,
 
   rendercall = function(_, args)
@@ -81,6 +97,23 @@ jig.tool {
 
   renderresult = function(_, result)
     if not result.details then return nil, result.text end
-    return string.format("%d answered", result.details.count), result.text
+    local summary = string.format("%d answered", result.details.count)
+    local items = result.details.items
+    if type(items) ~= "table" or #items == 0 then return summary, result.text end
+
+    local spans = {}
+    for i, item in ipairs(items) do
+      if i > 1 then spans[#spans + 1] = "\n\n" end
+      if item.header and item.header ~= "" then
+        spans[#spans + 1] = { item.header, { bold = true } }
+        spans[#spans + 1] = "  "
+      end
+      spans[#spans + 1] = { item.question or "", { role = "muted" } }
+      for _, ans in ipairs(item.answers or {}) do
+        spans[#spans + 1] = { "\n  \u{203a} ", { role = "accent" } }
+        spans[#spans + 1] = ans
+      end
+    end
+    return summary, spans
   end,
 }
