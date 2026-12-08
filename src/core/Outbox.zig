@@ -431,6 +431,7 @@ const helpers = @import("../testing.zig");
 const EventLog = helpers.EventLog(Message);
 
 const Reports = struct {
+    io: Io,
     lock: Io.Mutex = .init,
     news: std.ArrayList(News) = .empty,
     arrived: Io.Event = .unset,
@@ -446,10 +447,10 @@ const Reports = struct {
 
     fn deliver(ctx: *anyopaque, news: News) void {
         const self: *Reports = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         self.news.append(testing.allocator, news) catch unreachable;
-        self.arrived.set(testing.io);
+        self.arrived.set(self.io);
     }
 };
 
@@ -464,7 +465,7 @@ fn toolOutput(id: []const u8, text: []const u8) Message {
 test "deltas that wait join the delta of their kind before them" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
@@ -492,7 +493,7 @@ test "deltas that wait join the delta of their kind before them" {
 test "deltas of different agents stay apart and each keeps its agent" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
     outbox.put("s", .{ .text_delta = dupe("a") }, .limited);
@@ -516,7 +517,7 @@ test "deltas of different agents stay apart and each keeps its agent" {
 test "an outbox over its limit keeps undroppable messages and reports stale once the client reads" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
@@ -557,7 +558,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
 test "an outbox over its limit keeps the client's state and reports stale only when it drops messages" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 16, reports.report());
     outbox.put(null, .resync, .exempt);
@@ -582,7 +583,7 @@ fn refuse(_: *anyopaque, _: protocol.Delivery) bool {
 }
 
 test "a client that refuses a message is reported gone once" {
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const nowhere: ClientSink = .{ .ctx = undefined, .sendFn = refuse };
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
@@ -598,7 +599,7 @@ test "a client that refuses a message is reported gone once" {
 /// Creates an outbox whose allocations fail from now on.
 fn createFailing(failing: *testing.FailingAllocator, log: *EventLog, reports: *Reports) !*Outbox {
     failing.* = .init(testing.allocator, .{});
-    const outbox: *Outbox = try .create(failing.allocator(), testing.io, log.deliveries(), 1 << 16, reports.report());
+    const outbox: *Outbox = try .create(failing.allocator(), reports.io, log.deliveries(), 1 << 16, reports.report());
     failing.fail_index = failing.alloc_index;
     return outbox;
 }
@@ -606,7 +607,7 @@ fn createFailing(failing: *testing.FailingAllocator, log: *EventLog, reports: *R
 test "a message that the client can miss and that cannot be queued makes the client stale" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     var failing: testing.FailingAllocator = undefined;
     const outbox = try createFailing(&failing, &log, &reports);
@@ -626,7 +627,7 @@ test "a message that the client can miss and that cannot be queued makes the cli
 test "a message that the client needs and that cannot be queued abandons the client" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     var failing: testing.FailingAllocator = undefined;
     const outbox = try createFailing(&failing, &log, &reports);
@@ -645,7 +646,7 @@ test "a message that the client needs and that cannot be queued abandons the cli
 test "a lost message makes the client stale when it can miss it and abandons it otherwise" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
     defer outbox.destroy();
@@ -672,7 +673,7 @@ test "a lost message makes the client stale when it can miss it and abandons it 
 test "a mark is reported once the messages before it went to the client" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
     defer outbox.destroy();
@@ -692,7 +693,7 @@ test "a mark is reported once the messages before it went to the client" {
 test "an outbox gives up on a client once what it cannot drop passes a hard limit" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
@@ -715,7 +716,7 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
 test "an oversized droppable message wakes a waiting writer and reports stale" {
     var log: EventLog = .{ .io = testing.io };
     defer log.deinit();
-    var reports: Reports = .{};
+    var reports: Reports = .{ .io = testing.io };
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();

@@ -5146,14 +5146,14 @@ test "a full inline list reports running out of memory" {
     try testing.expectEqual(8, tree.all().len);
 }
 
-fn work(done: *std.Io.Event) void {
-    done.set(testing.io);
+fn work(io: std.Io, done: *std.Io.Event) void {
+    done.set(io);
 }
 
 test "a worker counts as working until it tells that it ended" {
     var workers: Workers = .{};
     var done: std.Io.Event = .unset;
-    try workers.start(testing.io, work, .{&done});
+    try workers.start(testing.io, work, .{ testing.io, &done });
     var awaited = false;
     defer if (!awaited) workers.await(testing.io);
     try testing.expect(!workers.idle());
