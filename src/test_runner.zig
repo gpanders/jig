@@ -13,6 +13,20 @@ pub const std_options: std.Options = .{
     .logFn = log,
 };
 
+/// Backs `std.testing.allocator`: the page allocator without `remap`.
+/// ThreadSanitizer does not intercept `mremap`, so it would report a race
+/// between two threads that used the same addresses before and after a move.
+/// A block that grows is allocated again and the old pages are unmapped.
+const test_backing: std.mem.Allocator = .{
+    .ptr = undefined,
+    .vtable = &.{
+        .alloc = std.heap.PageAllocator.vtable.alloc,
+        .resize = std.heap.PageAllocator.vtable.resize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = std.heap.PageAllocator.vtable.free,
+    },
+};
+
 // =============================================================================
 // WORKAROUND(zig 0.17): DELETE ONCE ZIG FIXES MACOS STACK-TRACE CANCELLATION
 // =============================================================================
@@ -162,7 +176,7 @@ fn mainServer(init: std.process.Init.Minimal, shard: Shard) !void {
             },
             .run_test => {
                 testing.environ = init.environ;
-                testing.allocator_instance = .init(std.heap.page_allocator, .{
+                testing.allocator_instance = .init(test_backing, .{
                     .canary = 0xc3a701ba,
                     .check_write_after_free = true,
                 });
@@ -292,7 +306,7 @@ fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
     const budget = timing.seconds(init.environ.getPosix("JIG_TEST_BUDGET_S"));
     for (0..count) |local| {
         const test_fn = test_fns[shard.realIndex(local)];
-        testing.allocator_instance = .init(std.heap.page_allocator, .{
+        testing.allocator_instance = .init(test_backing, .{
             .canary = 0xc3a701ba,
             .check_write_after_free = true,
         });
@@ -415,7 +429,7 @@ var fuzz_runner: if (builtin.fuzz) struct {
         fuzz_runner.server.serveU32Message(.fuzz_test_change, i) catch |err| switch (err) {
             error.WriteFailed => panic("failed to write to stdout: {t}", .{stdout_writer.err.?}),
         };
-        testing.allocator_instance = .init(std.heap.page_allocator, .{
+        testing.allocator_instance = .init(test_backing, .{
             .canary = 0xc3a701ba,
             .check_write_after_free = true,
         });
@@ -519,7 +533,7 @@ pub fn fuzz(
 
         fn testOneInput() callconv(.c) bool {
             @disableInstrumentation();
-            testing.allocator_instance = .init(std.heap.page_allocator, .{
+            testing.allocator_instance = .init(test_backing, .{
                 .canary = 0xcacce5e0,
                 .check_write_after_free = true,
             });
