@@ -906,7 +906,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     defer tmp.cleanup();
     const dir = tmp.path();
     var socket_ui: SocketUi = .{ .core = link.core };
-    const socket = try runtime.Socket.listen(testing.allocator, io, dir, null, socket_ui.ui());
+    const socket = try runtime.Socket.listen(testing.allocator, io, dir, .{ .ui = socket_ui.ui() });
     defer socket.destroy();
     const path = try Io.Dir.path.join(arena, &.{ dir, runtime.socket_name });
     const stream = try (try runtime.unixAddress(path)).connect(io);

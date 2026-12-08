@@ -152,13 +152,20 @@ pub const Socket = struct {
     gpa: Allocator,
     io: Io,
     server: net.Server,
-    decider: ?Decider,
-    ui: ?Ui,
+    options: Options,
     accepting: ?Io.Future(void) = null,
     answering: Io.Group = .init,
     stopped: bool = false,
 
-    pub fn listen(gpa: Allocator, io: Io, root: []const u8, decider: ?Decider, ui: ?Ui) !*Socket {
+    pub const Options = struct {
+        decider: ?Decider = null,
+        ui: ?Ui = null,
+        /// Returns whether the client on a connection may use the socket.
+        /// The default admits only clients of the same user.
+        admits: *const fn (net.Socket.Handle) bool = peer.sameUser,
+    };
+
+    pub fn listen(gpa: Allocator, io: Io, root: []const u8, options: Options) !*Socket {
         const path = try Io.Dir.path.join(gpa, &.{ root, socket_name });
         defer gpa.free(path);
         const address = try unixAddress(path);
@@ -168,13 +175,13 @@ pub const Socket = struct {
             // ziglint-ignore: Z026
             Io.Dir.cwd().deleteFile(io, path) catch {};
         }
-        return serve(gpa, io, server, decider, ui);
+        return serve(gpa, io, server, options);
     }
 
-    fn serve(gpa: Allocator, io: Io, server: net.Server, decider: ?Decider, ui: ?Ui) !*Socket {
+    fn serve(gpa: Allocator, io: Io, server: net.Server, options: Options) !*Socket {
         const self = try gpa.create(Socket);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .server = server, .decider = decider, .ui = ui };
+        self.* = .{ .gpa = gpa, .io = io, .server = server, .options = options };
         self.accepting = try io.concurrent(accept, .{self});
         return self;
     }
@@ -198,7 +205,7 @@ pub const Socket = struct {
                 error.Canceled => return,
                 else => continue,
             };
-            if (!peer.sameUser(stream.socket.handle)) {
+            if (!self.options.admits(stream.socket.handle)) {
                 stream.close(self.io);
                 continue;
             }
@@ -217,11 +224,11 @@ pub const Socket = struct {
         var reader = stream.reader(self.io, &in_buffer);
         const line = readLine(arena, &reader.interface) catch return;
         const request = wire.readRequest(arena, line) catch return;
-        if (request.method != .sandbox_run) if (self.ui) |ui| return ui.serve(ui.ctx, line, stream, &reader);
+        if (request.method != .sandbox_run) if (self.options.ui) |ui| return ui.serve(ui.ctx, line, stream, &reader);
         var abandoned: Abandoned = .{};
         const outcome: protocol.Response.Outcome = switch (request.method) {
             .sandbox_run => |check| outcome: {
-                const decider = self.decider orelse break :outcome .{
+                const decider = self.options.decider orelse break :outcome .{
                     .err = .{ .code = .unsupported, .message = "no command of the core has rules" },
                 };
                 var watching = self.io.concurrent(
@@ -425,8 +432,7 @@ const TestCore = struct {
             testing.allocator,
             testing.io,
             root,
-            .{ .ctx = self, .decide = decide },
-            self.ui,
+            .{ .decider = .{ .ctx = self, .decide = decide }, .ui = self.ui },
         );
     }
 
@@ -455,7 +461,10 @@ const TestCore = struct {
 };
 
 fn sendRaw(arena: Allocator, socket: []const u8, line: []const u8) !?[]const u8 {
-    const io = testing.io;
+    return sendRawOn(arena, testing.io, socket, line);
+}
+
+fn sendRawOn(arena: Allocator, io: Io, socket: []const u8, line: []const u8) !?[]const u8 {
     const stream = try (try unixAddress(socket)).connect(io);
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
@@ -533,21 +542,21 @@ test "the socket gives a client that is not a shim to the UI with its first line
     );
 }
 
-test "a check on a socket without command rules is unsupported" {
+fn checkUnsupported(io: Io, root: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init(testing.io);
-    defer tmp.cleanup();
-    const root = tmp.path();
-    const set = try Socket.listen(testing.allocator, io, root, null, null);
+    const set = try Socket.listen(testing.allocator, io, root, .{ .admits = helpers.Sim.admitsAny });
     defer set.destroy();
 
     const socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
-    const answer = (try sendRaw(arena, socket, try checkLine(arena, 1))).?;
+    const answer = (try sendRawOn(arena, io, socket, try checkLine(arena, 1))).?;
     const outcome = (try wire.readMessage(arena, answer, .{ .of = checkOf })).response.outcome;
     try testing.expectEqual(.unsupported, outcome.err.code);
+}
+
+test "a check on a socket without command rules is unsupported" {
+    try helpers.Sim.onRealAndSimulated(checkUnsupported);
 }
 
 test "a live core's socket is found directly by its session id and requires a listening socket" {
@@ -563,14 +572,14 @@ test "a live core's socket is found directly by its session id and requires a li
     const live_dir = try Io.Dir.path.join(arena, &.{ parent, live_id });
     try Io.Dir.cwd().createDirPath(io, live_dir);
     try writePid(io, live_dir, std.c.getpid());
-    const sock = try Socket.listen(testing.allocator, io, live_dir, null, null);
+    const sock = try Socket.listen(testing.allocator, io, live_dir, .{});
     defer sock.destroy();
 
     const stale_id = "20260101T000002-00000002";
     const stale_dir = try Io.Dir.path.join(arena, &.{ parent, stale_id });
     try Io.Dir.cwd().createDirPath(io, stale_dir);
     try writePid(io, stale_dir, std.c.getpid());
-    const stale_sock = try Socket.listen(testing.allocator, io, stale_dir, null, null);
+    const stale_sock = try Socket.listen(testing.allocator, io, stale_dir, .{});
     stale_sock.destroy();
 
     try testing.expectEqualStrings(
@@ -664,7 +673,7 @@ test "Runtime.create refuses to clobber a session directory with a listening soc
 
     const rt = try Runtime.create(testing.allocator, arena, io, &env, "sess-busy", null);
     defer removeRoot(io, rt.root);
-    const sock = try Socket.listen(testing.allocator, io, rt.root, null, null);
+    const sock = try Socket.listen(testing.allocator, io, rt.root, .{});
     defer sock.destroy();
 
     try testing.expectError(
@@ -751,7 +760,7 @@ test "stop ends the checks that wait" {
     var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     const decider: Decider = .{ .ctx = &waiter, .decide = Waiter.decide };
-    const set = try Socket.listen(testing.allocator, io, tmp.path(), decider, null);
+    const set = try Socket.listen(testing.allocator, io, tmp.path(), .{ .decider = decider });
     defer set.destroy();
 
     const stream = try (try unixAddress(try Io.Dir.path.join(arena, &.{ tmp.path(), socket_name }))).connect(io);

@@ -64,6 +64,12 @@ pub fn deinit(self: *Sim) void {
     self.* = undefined;
 }
 
+/// A peer check that admits every client. A simulated socket has no peer
+/// credentials, and every simulated client runs as the user of the test.
+pub fn admitsAny(_: net.Socket.Handle) bool {
+    return true;
+}
+
 /// The `Io` of `node`.
 pub fn io(self: *Sim, node: mar.NodeId) std.Io {
     return .{ .userdata = &self.nodes[node], .vtable = &vtable };
@@ -262,7 +268,7 @@ fn checkRefusals(io_: std.Io, dir: []const u8) !void {
 
 /// Runs `check` in a temporary directory on the real `Io` and in a
 /// directory of a simulated world.
-fn onRealAndSimulated(check: fn (std.Io, []const u8) anyerror!void) !void {
+pub fn onRealAndSimulated(check: fn (std.Io, []const u8) anyerror!void) !void {
     var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     try check(testing.io, tmp.path());

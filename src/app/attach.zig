@@ -877,7 +877,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     try core.start();
 
     var socket_ui: remote.SocketUi = .{ .core = core };
-    var sock = try runtime.Socket.listen(testing.allocator, io, live_dir, null, socket_ui.ui());
+    var sock = try runtime.Socket.listen(testing.allocator, io, live_dir, .{ .ui = socket_ui.ui() });
     defer sock.destroy();
 
     const known = [_]session_list.Known{.{

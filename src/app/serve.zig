@@ -1106,8 +1106,11 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     defer if (options.auth_commands) |commands| commands.stop();
     var socket_ui: remote.SocketUi = .{ .core = core };
     const socket: ?*runtime.Socket = if (options.runtime) |runtime_dir| socket: {
-        const decider = if (options.shim_set) |set| set.decider else null;
-        break :socket runtime.Socket.listen(init.gpa, io, runtime_dir.root, decider, socket_ui.ui()) catch |err| {
+        const listen: runtime.Socket.Options = .{
+            .decider = if (options.shim_set) |set| set.decider else null,
+            .ui = socket_ui.ui(),
+        };
+        break :socket runtime.Socket.listen(init.gpa, io, runtime_dir.root, listen) catch |err| {
             core.sendNotice(.err, try init.arena.allocator().print("other UIs cannot connect: {t}", .{err}));
             break :socket null;
         };
