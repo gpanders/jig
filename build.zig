@@ -260,7 +260,8 @@ pub fn build(b: *std.Build) void {
     });
     agent_wasm.entry = .disabled;
     agent_wasm.rdynamic = true;
-    review_step.dependOn(&b.addInstallFileWithDir(agent_wasm.getEmittedBin(), .prefix, "review/agent.wasm").step);
+    const install_wasm = b.addInstallFileWithDir(agent_wasm.getEmittedBin(), .prefix, "review/agent.wasm");
+    b.step("wasm", "Build the WebAssembly modules of the review site").dependOn(&install_wasm.step);
     const review_tests = b.addTest(.{ .root_module = review_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(review_tests).step);
 

@@ -12,6 +12,8 @@ bench = "zig build bench"
 fuzz = "zig build test --fuzz"
 lint-approve = "bs build lint-approve"
 review-facts = "bs build review-facts"
+# bs does not support WebAssembly targets.
+wasm = "zig build wasm"
 review-feed = "zig build review-feed --"
 evidence = "scripts/evidence.sh"
 web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
@@ -66,15 +68,15 @@ outputs = ["node_modules/.pnpm/lock.yaml"]
 
 # Builds the review site and serves it as its Worker does.
 [tasks.site]
-depends = ["site-deps", "review-facts"]
+depends = ["site-deps", "review-facts", "wasm"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler dev"]
 
 [tasks.test-site]
-depends = ["site-deps", "review-facts"]
+depends = ["site-deps", "review-facts", "wasm"]
 run = "pnpm --dir site run test"
 
 [tasks.site-deploy]
-depends = ["site-deps", "review-facts"]
+depends = ["site-deps", "review-facts", "wasm"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler deploy"]
