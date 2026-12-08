@@ -74,6 +74,18 @@
   <div class="notice {item.level}">{item.text}</div>
 {:else if item.kind === "divider"}
   <div class="divider">{item.text}</div>
+{:else if item.kind === "display"}
+  {@const title = item.parts.find((p) => p.title)?.title ?? "Display"}
+  {@const bodyParts = item.parts.length === 1 && item.parts[0].title ? [{ ...item.parts[0], title: null }] : item.parts}
+  <details class="display" bind:open={item.open}>
+    <summary>
+      <span class="display-title">{title}</span>
+      <Stamp time={item.time} />
+    </summary>
+    <div class="display-body">
+      <Body parts={bodyParts} interactive heading={title} />
+    </div>
+  </details>
 {:else if item.kind === "event"}
   {@const newline = item.text.indexOf("\n")}
   {@const rest = newline >= 0 ? item.text.slice(newline + 1).replace(/^[\r\n]+/, "") : ""}
@@ -128,6 +140,33 @@
   .notice.warning { color: var(--warning); }
   .event { color: var(--hint); font-size: var(--small); overflow-wrap: anywhere; }
   .event > summary { cursor: pointer; }
+  .display {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 8px 12px;
+    background: var(--bg);
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .display > summary {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--small);
+    color: var(--muted);
+    list-style: none;
+  }
+  .display > summary::-webkit-details-marker { display: none; }
+  .display-title { font-weight: 500; color: var(--fg); }
+  .display-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .display-body :global(.block) {
+    display: block;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: var(--code-size)/1.5 var(--mono);
+  }
   .rest { margin-top: 4px; color: var(--muted); white-space: pre-wrap; }
   .rich { margin-top: 4px; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
   .divider { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: var(--smaller); }

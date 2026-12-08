@@ -185,10 +185,11 @@ export type BundleView =
   | { html: string }
   | { block: Block }
   | { image: string; alt: string }
+  | { frame: string; caption: string; kind: "html" | "svg" }
   | { text: string };
 
 /** The representation of a bundle that the UI shows, or null for none. */
-export function bundleView(bundle: Record<string, unknown>): BundleView | null {
+export function bundleView(bundle: Record<string, unknown>, interactive = false): BundleView | null {
   const code = bundle["application/vnd.jig.code+json"] as Code | undefined;
   if (code) {
     const html = codeHtml(code);
@@ -199,7 +200,18 @@ export function bundleView(bundle: Record<string, unknown>): BundleView | null {
   const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
   if (segments) return { block: segments };
   const plain = typeof bundle["text/plain"] === "string" ? bundle["text/plain"] : "";
+  if (interactive) {
+    if (typeof bundle["text/html"] === "string") {
+      return { frame: bundle["text/html"], caption: plain, kind: "html" };
+    }
+    if (typeof bundle["image/svg+xml"] === "string") {
+      return { frame: bundle["image/svg+xml"], caption: plain, kind: "svg" };
+    }
+  }
   for (const [mime, value] of Object.entries(bundle)) {
+    if (mime === "image/svg+xml" && typeof value === "string") {
+      return { image: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`, alt: plain };
+    }
     if (mime.startsWith("image/") && typeof value === "string") return { image: `data:${mime};base64,${value}`, alt: plain };
   }
   for (const [mime, value] of Object.entries(bundle)) {
@@ -212,6 +224,83 @@ export function bundleView(bundle: Record<string, unknown>): BundleView | null {
     if (!mime.startsWith("image/") && typeof value === "string" && value) return { text: value };
   }
   return null;
+}
+
+function escapeAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function insertBeforeLastTag(html: string, closingTag: string, snippet: string): string | null {
+  const idx = html.toLowerCase().lastIndexOf(closingTag);
+  if (idx < 0) return null;
+  return `${html.slice(0, idx)}${snippet}${html.slice(idx)}`;
+}
+
+/** Wraps an HTML or SVG artifact with theme CSS variables and optional ResizeObserver height reporting. */
+export function wrapArtifactDocument(
+  content: string,
+  kind: "html" | "svg",
+  nonce: string,
+  themeVars: Record<string, string> = {},
+  includeBridge = true,
+): string {
+  const cssVars = Object.entries(themeVars)
+    .filter(([k, v]) => (/^--[a-z0-9-]+$/i.test(k) || k === "color-scheme") && v && !/[;<>{}\r\n]|\/\*/.test(v))
+    .map(([k, v]) => `${k}:${v};`)
+    .join("");
+  const baseStyle =
+    `<style data-jig-theme>:root{${cssVars}}html,body{margin:0;padding:0;height:auto;background:var(--bg,transparent);` +
+    `color:var(--fg,inherit);font-family:var(--sans,system-ui,sans-serif);}` +
+    (kind === "svg" ? `body{padding:8px;box-sizing:border-box;}svg{display:block;margin:0 auto;max-width:100%;height:auto;}` : "") +
+    `</style>`;
+  const safeNonce = JSON.stringify(nonce).replace(/</g, "\\u003c");
+  const bridge = includeBridge
+    ? `<script>(function(){var N=${safeNonce};function send(){var b=document.body;` +
+      `var h=b?Math.ceil(Math.max(b.scrollHeight,b.getBoundingClientRect().height)):0;` +
+      `parent.postMessage({type:"jig-artifact-height",nonce:N,height:h},"*");}` +
+      `window.addEventListener("message",function(e){if(!e.data||e.data.nonce!==N||e.data.type!=="jig-artifact-theme")return;` +
+      `var r=document.documentElement;if(!r)return;for(var k in e.data.vars){` +
+      `if(k==="color-scheme")r.style.colorScheme=e.data.vars[k];else r.style.setProperty(k,e.data.vars[k]);}});` +
+      `window.addEventListener("load",send);` +
+      `if(typeof ResizeObserver!=="undefined"&&document.body){var ro=new ResizeObserver(send);ro.observe(document.body);}` +
+      `send();})();<` + `/script>`
+    : "";
+  if (kind === "svg") {
+    return `<!doctype html><html><head><meta charset="utf-8">${baseStyle}</head><body>${content}${bridge}</body></html>`;
+  }
+  const fullDoc = /^\s*(?:<!doctype\b[^>]*>\s*)?<html[\s>]/i.test(content);
+  if (fullDoc) {
+    let doc = content;
+    const headMatch = /^\s*(?:<!doctype\b[^>]*>\s*)?<html\b[^>]*>\s*<head\b[^>]*>/i.exec(doc);
+    if (headMatch) {
+      const insertAt = headMatch[0].length;
+      doc = `${doc.slice(0, insertAt)}${baseStyle}${doc.slice(insertAt)}`;
+    } else {
+      doc = doc.replace(/^(\s*(?:<!doctype\b[^>]*>\s*)?<html\b[^>]*>)/i, (match) => `${match}<head>${baseStyle}</head>`);
+    }
+    if (!bridge) return doc;
+    return insertBeforeLastTag(doc, "</body>", bridge) ?? insertBeforeLastTag(doc, "</html>", bridge) ?? `${doc}${bridge}`;
+  }
+  return `<!doctype html><html><head><meta charset="utf-8">${baseStyle}</head><body>${content}${bridge}</body></html>`;
+}
+
+/** Wraps an artifact in a static host page with a full-viewport sandboxed iframe for opening in a tab. */
+export function wrapStandaloneTabDocument(
+  content: string,
+  kind: "html" | "svg",
+  themeVars: Record<string, string> = {},
+  title = "Artifact",
+): string {
+  const inner = wrapArtifactDocument(content, kind, "", themeVars, false);
+  const safeTitle = escapeAttr(title || "Artifact");
+  return `<!doctype html><html><head><meta charset="utf-8">` +
+    `<title>${safeTitle}</title>` +
+    `<style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;}</style>` +
+    `</head><body><iframe sandbox="allow-scripts" title="${safeTitle}" srcdoc="${escapeAttr(inner)}"></iframe></body></html>`;
 }
 
 // Raw HTML in replies shows as text, and images stay off so a reply cannot

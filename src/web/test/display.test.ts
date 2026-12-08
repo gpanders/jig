@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Display, Transcript } from "../src/transcript/model.svelte.ts";
+
+Object.assign(globalThis, {
+  markdownit: () => {
+    const md = { disable: () => md, render: (s: string) => s, renderer: { rules: {} } };
+    return md;
+  },
+  hljs: {
+    getLanguage: (lang: string) => (lang === "xml" ? {} : undefined),
+    highlight: (code: string) => ({ value: code }),
+  },
+});
+
+const { bundleView, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
+
+const host = { running: () => false, fetch: () => {} };
+
+test("bundleView renders text/html as sandboxed frame only when interactive is true", () => {
+  const bundle = { "text/html": "<h1>Chart</h1>", "text/plain": "Chart summary" };
+
+  const inTool = bundleView(bundle, false);
+  assert.ok(inTool && "html" in inTool);
+  assert.ok(!("frame" in inTool));
+
+  const inDisplay = bundleView(bundle, true);
+  assert.deepEqual(inDisplay, { frame: "<h1>Chart</h1>", caption: "Chart summary", kind: "html" });
+
+  const svgBundle = { "image/svg+xml": "<svg><circle r='5'/></svg>", "text/plain": "Dot" };
+  const svgTool = bundleView(svgBundle, false);
+  assert.ok(svgTool && "image" in svgTool);
+  assert.ok(svgTool.image.startsWith("data:image/svg+xml;charset=utf-8,"));
+
+  const svgDisplay = bundleView(svgBundle, true);
+  assert.deepEqual(svgDisplay, { frame: "<svg><circle r='5'/></svg>", caption: "Dot", kind: "svg" });
+});
+
+test("wrapArtifactDocument handles fragments, full documents, script tags, nonces, and CSS sanitization", () => {
+  const doc = wrapArtifactDocument("<h1>Hi</h1>", "html", "</script><evil>", {
+    "--bg": "#111",
+    "--fg": "#eee",
+    "color-scheme": "dark",
+    "--bad1": "red;}</style><script>evil()</script>",
+    "--bad2": "blue/*unclosed",
+  });
+  assert.ok(doc.includes("--bg:#111;"));
+  assert.ok(doc.includes("color-scheme:dark;"));
+  assert.ok(!doc.includes("evil()"));
+  assert.ok(!doc.includes("--bad2"));
+  assert.ok(doc.includes("\\u003c/script>\\u003cevil>"));
+  assert.ok(doc.includes("jig-artifact-height"));
+  assert.ok(doc.includes("<h1>Hi</h1>"));
+
+  const fragmentWithScriptTags = "<script>const s = '<head></body>'; const x = '$&';</script><div>ok</div>";
+  const fragDoc = wrapArtifactDocument(fragmentWithScriptTags, "html", "n1", {});
+  assert.ok(fragDoc.startsWith("<!doctype html><html><head>"));
+  assert.ok(fragDoc.includes(fragmentWithScriptTags));
+
+  const fullDoc = "<!doctype html><html><head><title>T</title></head><body><script>const x='</body>';</script><p>hi</p></body></html>";
+  const wrappedFull = wrapArtifactDocument(fullDoc, "html", "n2", { "--bg": "#000" });
+  const lastBodyIdx = wrappedFull.lastIndexOf("</body>");
+  const bridgeIdx = wrappedFull.indexOf("jig-artifact-height");
+  assert.ok(bridgeIdx > wrappedFull.indexOf("<p>hi</p>"));
+  assert.ok(bridgeIdx < lastBodyIdx);
+
+  const svgDoc = wrapArtifactDocument("<svg viewBox='0 0 10 10'/>", "svg", "svg-1", {});
+  assert.ok(svgDoc.includes("<body><svg viewBox='0 0 10 10'/>"));
+  assert.ok(svgDoc.includes('"svg-1"'));
+  assert.ok(!svgDoc.includes("display:flex"));
+});
+
+test("wrapStandaloneTabDocument sandboxes the artifact iframe without blocking its scripts via inherited CSP", () => {
+  const tab = wrapStandaloneTabDocument('<script>alert("hi")</script>', "html", { "--bg": "#222" }, 'My "Chart"');
+  assert.ok(!tab.includes("script-src 'none'"));
+  assert.ok(tab.includes('<iframe sandbox="allow-scripts"'));
+  assert.ok(!tab.includes("allow-same-origin"));
+  assert.ok(!tab.includes("jig-artifact-height"));
+  assert.ok(tab.includes("My &quot;Chart&quot;"));
+  assert.ok(tab.includes("&lt;script&gt;alert(&quot;hi&quot;)&lt;/script&gt;"));
+});
+
+test("Transcript handles live and replayed display items and breaks coalesced tool groups", () => {
+  const transcript = new Transcript(host);
+  transcript.handle({
+    method: "tool_call",
+    params: { id: "c1", name: "read", summary: { text: "a.zig" }, body: [] },
+  });
+  transcript.handle({
+    method: "display",
+    params: {
+      parts: [{ title: "Diagram", bundle: { "text/html": "<h1>Diagram</h1>", "text/plain": "Diagram" } }],
+      time: 1234,
+    },
+  });
+  transcript.handle({
+    method: "tool_call",
+    params: { id: "c2", name: "read", summary: { text: "b.zig" }, body: [] },
+  });
+
+  assert.equal(transcript.items.length, 3);
+  assert.equal(transcript.items[0].kind, "tool");
+  assert.ok(transcript.items[1] instanceof Display);
+  assert.equal(transcript.items[1].open, true);
+  assert.equal(transcript.items[1].time, 1234);
+  assert.equal(transcript.items[2].kind, "tool");
+
+  transcript.clear();
+  transcript.handle({ method: "replay_start", params: { prepend: false } });
+  transcript.handle({
+    method: "display",
+    params: { parts: [{ title: "Replayed", bundle: { "text/plain": "Body" } }], time: 5000 },
+  });
+  transcript.handle({ method: "replay_end", params: { cursor: null } });
+  assert.equal(transcript.items.length, 1);
+  assert.ok(transcript.items[0] instanceof Display);
+  assert.equal(transcript.items[0].time, 5000);
+  transcript.dispose();
+});

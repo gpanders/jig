@@ -6,6 +6,7 @@ uucode_generate
 __pycache__/
 *.pyc
 src/web/node_modules/
+src/web/dist/
 site/node_modules/
 site/.svelte-kit/
 site/.wrangler/

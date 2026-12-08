@@ -27,6 +27,12 @@ export class Event {
   constructor(readonly source: string, readonly text: string, readonly body: Part[]) {}
 }
 
+export class Display {
+  readonly kind = "display";
+  open = $state(true);
+  constructor(readonly parts: Part[], readonly time: number) {}
+}
+
 export class Text {
   text = $state("");
   open = $state(app.options.thinking === "expanded");
@@ -69,19 +75,19 @@ export class Group {
   open = $state(app.options.tools !== "coalesced");
 }
 
-export type Item = User | Divider | Notice | Event | Text | Tool | Group;
+export type Item = User | Divider | Notice | Event | Display | Text | Tool | Group;
 
 // The messages that build the transcript. A replay keeps them and builds the
 // newest first, so a long session shows without building all of it.
 const METHODS = new Set<string>([
   "user_message", "reply_start", "thinking_delta", "text_delta", "stream_discard",
-  "tool_call", "tool_start", "tool_output", "tool_progress", "tool_result", "notice", "event", "compaction",
+  "tool_call", "tool_start", "tool_output", "tool_progress", "tool_result", "notice", "event", "display", "compaction",
 ]);
 
 type Built = Extract<Notification, {
   method:
     | "user_message" | "reply_start" | "thinking_delta" | "text_delta" | "stream_discard"
-    | "tool_call" | "tool_start" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "event" | "compaction";
+    | "tool_call" | "tool_start" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "event" | "display" | "compaction";
 }>;
 
 export type TranscriptMessage = Built | Extract<Notification, { method: "replay_start" | "replay_end" }>;
@@ -157,6 +163,11 @@ class Builder {
       case "tool_result": this.result(message.params); break;
       case "notice": this.aside(new Notice(message.params.kind, message.params.text)); break;
       case "event": this.aside(new Event(message.params.source, message.params.text, message.params.body)); break;
+      case "display":
+        this.run = null;
+        this.seen(message.params.time);
+        this.aside(new Display(message.params.parts, message.params.time));
+        break;
       case "compaction":
         this.run = null;
         this.aside(new Divider(formatCompaction(message.params)));
@@ -502,7 +513,7 @@ function chunkReplay(messages: Built[]): Chunk[] {
       start = index;
       latestBefore = latestSeen;
     }
-    if (message.method === "text_delta" || message.method === "compaction") afterText = true;
+    if (message.method === "text_delta" || message.method === "compaction" || message.method === "display") afterText = true;
     else if (message.method === "tool_call" || prompt) afterText = false;
     const time = messageTime(message);
     if (time > 0) latestSeen = Math.max(latestSeen, time);
@@ -514,7 +525,7 @@ function chunkReplay(messages: Built[]): Chunk[] {
 function messageTime(message: Built) {
   switch (message.method) {
     case "tool_start": return message.params.started_ms;
-    case "user_message": case "reply_start": case "tool_result": return message.params.time;
+    case "user_message": case "reply_start": case "tool_result": case "display": return message.params.time;
     default: return 0;
   }
 }
