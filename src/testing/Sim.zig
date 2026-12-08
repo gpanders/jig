@@ -1,6 +1,8 @@
 //! A simulated world for tests: virtual time, a disk, and a network of nodes
 //! that share the disk. A Unix socket is a simulated TCP connection that its
 //! path names, so code that listens and connects by path runs unchanged.
+//! Unlike a real Unix socket, a write to a peer that closed fails only after
+//! the simulated TCP FIN_WAIT_2 timeout of 60 s.
 
 const Sim = @This();
 
@@ -266,6 +268,25 @@ fn checkRefusals(io_: std.Io, dir: []const u8) !void {
     try testing.expectError(error.AddressInUse, address.listen(io_, .{}));
 }
 
+fn checkClosedPeer(io_: std.Io, dir: []const u8) !void {
+    var buffer: [net.UnixAddress.max_len]u8 = undefined;
+    const address = try socketPath(&buffer, dir);
+    var server = try address.listen(io_, .{});
+    defer server.deinit(io_);
+    const client = try address.connect(io_);
+    defer client.close(io_);
+    const accepted = try server.accept(io_);
+    accepted.close(io_);
+
+    var write_buffer: [64]u8 = undefined;
+    var writer = client.writer(io_, &write_buffer);
+    for (0..1000) |_| {
+        writer.interface.writeAll("line\n") catch break;
+        writer.interface.flush() catch break;
+        try io_.sleep(.fromSeconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+}
+
 /// Runs `check` in a temporary directory on the real `Io` and in a
 /// directory of a simulated world.
 pub fn onRealAndSimulated(check: fn (std.Io, []const u8) anyerror!void) !void {
@@ -286,4 +307,8 @@ test "a Unix socket carries bytes both ways" {
 
 test "a Unix socket path with no listener refuses connections and stays in use" {
     try onRealAndSimulated(checkRefusals);
+}
+
+test "a write to a Unix socket whose peer closed fails" {
+    try onRealAndSimulated(checkClosedPeer);
 }
