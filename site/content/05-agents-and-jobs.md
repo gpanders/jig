@@ -1,56 +1,58 @@
 # 5. Agents and jobs
 
-Agents work through a few primitives: spawn, send, wait, interrupt and stop. The model, Lua and the user use the same operations. A user prompt is a send from the user, who sits one level above the root.
+Agents operate through five primitives: spawn, send, wait, interrupt, and stop. The model, Lua extensions, and the user all invoke the same operations. A user prompt is a send from the user, who sits conceptually above the root agent.
 
 ## The agent tools
 
-The model receives three agent tools and four job tools. Tool names use a namespace. Providers use `agent__spawn`, and the protocol uses `agent/spawn`.
+The model receives three agent tools and four job tools. Tool names are namespaced. Providers use `agent__spawn` while the protocol uses `agent/spawn`.
 
 | Tool | Purpose |
 | --- | --- |
-| `agent/spawn` | Adds a child with a title, an optional definition name and a first message. It returns immediately: "started agent N; job M tracks it". |
-| `agent/message` | Sends text to one agent or a list of up to 64. With `interrupt`, it ends the current turn of each running recipient so it reads the message right away. |
-| `agent/interrupt` | Ends the current run of an agent below the caller. Its jobs keep running. |
-| `job/status`, `job/output`, `job/wait`, `job/stop` | Read, wait on or stop the caller's background jobs. |
+| `agent/spawn` | Creates a child agent with a title, optional agent definition name, and initial prompt. Returns immediately: `"started agent N; job M tracks it"`. |
+| `agent/message` | Sends text to one agent or a list of up to 64 agents. Setting `interrupt` ends the current turn of each running recipient so it reads the message right away. |
+| `agent/interrupt` | Ends the current run of a descendant agent without stopping its jobs. |
+| `job/status`, `job/output`, `job/wait`, `job/stop` | Inspect, wait on, or stop the caller's background jobs. |
 
-1. [`Core.spawn`](core/core.zig:Core.spawn) creates the child's Session and posts `.spawn`.
-2. [`Loop.startChild`](core/Loop.zig:startChild) checks the limits, adds the Agent to the tree, and sends `agent_start`.
-3. [`Core.launchChild`](core/core.zig:Core.launchChild) sends the first message (as `agent/message` does) and opens the tracking job.
-4. The tool call returns immediately: "started agent N; job M tracks it".
+Spawning a child follows four steps:
 
-`startChild` refuses while the core is stopping, when `jig.limits.agents` children exist (default 64), or when memory runs out. `jig.limits.depth` caps nesting (default 2), and `jig.limits.jobs` caps running jobs (default 64). A nil limit means no limit. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
+1. [`Core.spawn`](core/core.zig:Core.spawn) creates the child's `Session` and posts `.spawn`.
+2. [`Loop.startChild`](core/Loop.zig:startChild) validates tree limits, registers the agent, and publishes `agent_start`.
+3. [`Core.launchChild`](core/core.zig:Core.launchChild) sends the initial message (as `agent/message` does) and opens the tracking job.
+4. The tool call returns immediately: `"started agent N; job M tracks it"`.
+
+`startChild` rejects spawns while the core is stopping, when `jig.limits.agents` children already exist (default 64), or on allocation failure. `jig.limits.depth` caps nesting depth (default 2). `jig.limits.jobs` caps concurrent running jobs (default 64). A `nil` limit disables the cap. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
 
 ## Work and ownership jobs
 
-A send to an agent below the sender makes the sender own that work. The Loop keeps one `Core.Work` per sender and recipient, and a job tracks it. A second send while the work is open joins the same job. A send to an agent that is not below the sender, or from the user, creates no work.
+Sending a message to a descendant agent makes the sender the owner of that work. The Loop tracks one `Core.Work` record per sender-recipient pair, backed by a job. Sending another message while work is still open joins the existing job. Messages from the user or to non-descendants create no ownership work.
 
-When the recipient becomes quiescent, `finishWork` completes each work entry tracking it. The job ends with the header "agent N finished" and the recipient's last reply, or why its run ended. The owner receives the job's completion as an event, capped at 2048 bytes, and `job/output` reads the rest. `job/stop` on such a job stops the recipient. Prompts carry `from`, the sender's agent id, so the recipient and UIs can identify each message's sender.
+When the recipient becomes quiescent, `finishWork` completes every work record tracking it. The job finishes with the header `"agent N finished"` followed by the recipient's last reply or failure reason. The owner receives a completion event capped at 2048 bytes. `job/output` reads any remaining output. Calling `job/stop` on an ownership job stops the recipient agent. Prompts include `from` (the sender's agent id) so recipients and UIs can identify each sender.
 
 ## Children stay in the tree
 
-A later message to a quiescent child runs it again. A send from above opens new work with a new job, and its owner receives an event once the child's work ends.
+Sending a later message to a quiescent child starts a new run. A message from an ancestor opens a new ownership job whose completion event notifies the sender once the child finishes.
 
-A child never leaves the tree. A quiescent child may unload its history, and the next input loads it again from its journal, so whether it is loaded never changes what it does. On resume, `restoreChildren` adds every saved child back to the tree without its history.
+Children remain in the tree permanently. A quiescent child may unload its conversation history and reload it from disk on its next input without changing behavior. On session resume, `restoreChildren` registers every saved child in the tree without loading its history upfront.
 
 ## Background jobs
 
-`tools/job.zig` keeps one Jobs table per core. `jig.limits.jobs` caps the running jobs (default 64). Each agent keeps at most 16 ended jobs. When it passes that, the oldest job whose result was read goes first, and an unread job only after every read one. Ended jobs need no close.
+`tools/job.zig` maintains one `Jobs` table per core. `jig.limits.jobs` caps running jobs (default 64). Each agent retains at most 16 finished jobs. When that limit is exceeded, the oldest job whose output has been read is evicted first, followed by unread jobs. Finished jobs require no explicit close.
 
-Each tool declares `Tool.background`: always, allowed (the default) or never. An allowed tool gets a `background` boolean in its schema, and the registry strips it before the call. A tool that handles the background itself, such as bash, gets `ctx.background`. Any other tool runs as a generic job on a copy of its call context. `cd`, `edit`, `write`, the job tools and the agent tools never run in the background. Lua tools set `background` in `jig.tool`.
+Each tool sets `Tool.background` to `always`, `allowed` (default), or `never`. Allowed tools receive a `background` boolean in their schema, which the registry strips before invocation. Tools with native background handling (such as `bash`) read `ctx.background`. Other tools run as generic background jobs on a cloned call context. `cd`, `edit`, `write`, job tools, and agent tools never run in the background. Lua tools configure `background` in `jig.tool`.
 
-When a job ends, the core posts an event for the agent that started it: a header line and up to 2048 bytes of the result or of the kept output. `job/output` reads the rest.
+When a background job finishes, the core posts an event to the owning agent containing a header line and up to 2048 bytes of output. `job/output` retrieves the rest.
 
-UIs see jobs as `job_start`, `job_end` and `job_remove` messages. A background job's output streams as `tool_output` of its call. Job ids are strings, `<session id>/<n>`. A UI stops a job with `stop_job`.
+UIs track jobs through `job_start`, `job_end`, and `job_remove` messages. Background job output streams through `tool_output` on the originating tool call. Job ids are strings formatted as `<session id>/<n>`. A UI cancels a job with `stop_job`.
 
 **Why it is this way**
 
-- An agent has three states: running, idle with jobs, and quiescent. The wire carries only running and idle, and UIs display "idle with jobs running" or "idle".
-- The user and agents use the same operations, and the user is the parent of every root.
-- Spawn, send, wait, interrupt and stop are the primitives. An ended agent is a quiescent one.
-- The sender owns the work it sends to a descendant, as one job per recipient. Waking an agent makes no ancestor own it.
-- The model gets `agent/spawn`, `agent/message` and `agent/interrupt`, and no stop tool. `job/stop` covers work an agent owns.
-- The job tool is split into the `job/*` tools, and ended jobs need no close.
-- Prompts carry their sender.
-- A background job streams through `tool_output`, with no `job_output` message.
-- `jig.limits.agents` and `jig.limits.jobs` default to 64, and nil means unlimited.
-- Every job completion event carries a short capped result, and the job tools return the rest.
+- Internally an agent can be running, idle with jobs, or quiescent. The wire protocol exposes only running and idle. UIs display `"idle with jobs running"` or `"idle"`.
+- The user and agents invoke the same operations, with the user acting as the parent of the root agent.
+- Spawn, send, wait, interrupt, and stop form the complete set of primitives. A finished agent is simply quiescent.
+- Sending work to a descendant transfers ownership as one job per recipient. Waking an agent does not make ancestors own it.
+- The model gets `agent/spawn`, `agent/message`, and `agent/interrupt` without a separate stop tool because `job/stop` stops owned descendant work.
+- Job management is split into `job/*` tools and finished jobs require no close call.
+- Prompts carry their sender id.
+- Background jobs stream via `tool_output`, avoiding a separate `job_output` message type.
+- `jig.limits.agents` and `jig.limits.jobs` default to 64, with `nil` meaning unlimited.
+- Job completion events carry a short capped summary while job tools return full output.

@@ -1,29 +1,29 @@
 # 10. Tools and sandbox
 
-jig has these built-in tools. The agent and job tools come from `tools/agent.zig` and `tools/job.zig`.
+jig includes the following built-in tools (with agent and job tools implemented in `tools/agent.zig` and `tools/job.zig`):
 
 | Tool | Purpose |
 | --- | --- |
 | `read` | Read a text file or an image. |
 | `write` | Create or replace a file atomically. |
 | `edit` | Apply exact text replacements atomically. |
-| `bash` | Run a command with `bash -c`. Output streams while it runs. Actions: `bash.stop`, `bash.background`. |
+| `bash` | Run a command with `bash -c` while streaming output. Actions: `bash.stop`, `bash.background`. |
 | `cd` | Change the calling agent's working directory. |
-| `lua` | Run Lua in a throwaway VM that calls other tools (`jig.tools`, `jig.parallel`). Its sandbox allows only the safe parts of the standard library. |
+| `lua` | Execute Lua in a fresh sandboxed VM with access to other tools (`jig.tools`, `jig.parallel`). |
 | `agent/spawn`, `agent/message`, `agent/interrupt` | Start and steer child agents (section 5). |
-| `job/status`, `job/output`, `job/wait`, `job/stop` | Read, wait on or stop background jobs. |
+| `job/status`, `job/output`, `job/wait`, `job/stop` | Inspect, wait on, or stop background jobs. |
 
-`write` and `edit` keep symlinks and permissions. They refuse special files and files with more than one hard link. jig tracks the files that `read`, `write` and `edit` touch. If one changes on disk, the next tool result or event reports the change.
+`write` and `edit` preserve symlinks and permissions. They reject special files and files with multiple hard links. jig tracks every file touched by `read`, `write`, and `edit`. If a tracked file changes on disk externally, the next tool result or event reports the modification.
 
-`together()` decides which calls of a reply run at once: consecutive read-only calls, and consecutive calls of a tool that allows it, at most 16. A tool with actions always runs alone. A tool's `visibility` determines where the model can invoke it: `both`, `direct`, `lua`, or `deferred`.
+`together()` groups consecutive tool calls in a reply that can run concurrently: consecutive read-only calls or consecutive calls to tools that opt into concurrency, capped at 16 per batch. Tools declaring interactive actions always execute alone. A tool's `visibility` field determines how the model can invoke it: `both`, `direct`, `lua`, or `deferred`.
 
 ## Sandbox
 
-The sandbox is off unless `jig.sandbox` is set. Reads are allowed by default. Writes are denied except `/dev/null`. jig's credential file is always denied. On macOS the kernel enforces the sandbox for read, write, edit and bash, with network and per-command rules too. Elsewhere jig checks file access for read, write and edit and filters the environment of bash.
+The sandbox is disabled unless `jig.sandbox` is configured. Reads are permitted by default while writes are denied outside `/dev/null`. Access to jig's credential file is always denied. On macOS, the kernel sandbox enforces rules for `read`, `write`, `edit`, and `bash`, including network and per-command rules. On Linux, jig checks file access for `read`, `write`, and `edit` and filters the environment passed to `bash`.
 
-Shims are copies of the jig binary, one for each command in `jig.sandbox.commands`, placed first on PATH. A shim asks the core over its socket (`sandbox_run`), then runs the real command under its own profile or exits with the reason. An "ask" rule opens a dialog. Each place has its own limits, and a bash call keeps the limits of the place where it started.
+Shims are copies of the jig binary placed first on `PATH`, one per command listed in `jig.sandbox.commands`. A shim queries the core over its socket (`sandbox_run`), then either executes the real binary under its profile or exits with the denial reason. An `"ask"` rule opens an approval dialog. Each `Place` owns its own sandbox limits. A `bash` call retains the limits of the place where it started.
 
 **Why it is this way**
 
-- Consecutive read-only calls run in parallel, and calls that change things run one at a time.
-- Two edits to one file in `jig.parallel` get no lock or warning. The agent is trusted (Greg).
+- Running consecutive read-only calls concurrently speeds up inspection while keeping mutating calls serialized.
+- Concurrent edits to the same file inside `jig.parallel` carry no extra lock or warning. The agent is responsible for coordinating its own parallel calls.

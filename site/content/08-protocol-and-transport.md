@@ -1,34 +1,34 @@
 # 8. Protocol and transport
 
-`protocol/wire.zig` frames JSON lines. `protocol/protocol.zig` defines the requests, responses and messages. A client sends requests with ids. The core answers each with a response and sends messages without requests. The protocol version is 1, and it stays 1 while jig is v0. Namespaced tool names show with a slash, such as `agent/spawn`. The web UI's TypeScript types come from the Zig types (`web/protocol_ts.zig`), so the two cannot drift.
+`protocol/wire.zig` frames JSON lines. `protocol/protocol.zig` defines all requests, responses, and unsolicited messages. Clients tag requests with ids. The core answers each request with a matching response and pushes unsolicited messages as events occur. The protocol version stays at `1` while jig is in v0. Namespaced tool names use a slash (`agent/spawn`). The web UI's TypeScript definitions are generated from Zig types (`web/protocol_ts.zig`) so the two stay in sync.
 
-## Attach, subscribe and replay
+## Attach, subscribe, and replay
 
-Three requests do three jobs:
+Three requests serve distinct roles:
 
-- `attach` registers a UI on the connection. An attached UI receives dialogs, option updates, and actions, and may answer dialogs, restart, or stop.
-- `subscribe` follows one agent's live messages. A connection can hold several subscriptions. A client may subscribe without attaching.
-- `replay` sends the past transcript of any agent, loaded or not, framed by `replay_start` and `replay_end`. With `limit` it sends one page. `before` takes the cursor from an earlier `replay_end` and fetches the page before it. A UI subscribes first and then replays, so it misses nothing in between.
+- `attach` registers a UI on the connection. Attached UIs receive dialogs, option updates, and UI actions. They may answer dialogs, restart the core, or stop the session.
+- `subscribe` streams live messages for one agent. A single connection may hold multiple subscriptions. A client may subscribe without attaching.
+- `replay` sends past transcript records for any agent (loaded or unloaded), framed by `replay_start` and `replay_end`. `limit` requests a single page. `before` passes the cursor from an earlier `replay_end` to fetch older records. UIs subscribe before replaying so no live messages are missed in between.
 
 ## Requests
 
 | Method | Purpose |
 | --- | --- |
-| `attach`, `detach` | Become a UI, or stop. `attach` carries the protocol version, the UI's name, its options, its actions and the MIME types it accepts. |
-| `subscribe`, `unsubscribe` | Follow one agent, by id, or stop. |
-| `replay` | Send a page of an agent's transcript. |
-| `submit` | Send a prompt, with optional images, to an agent. `interrupt` set steers the current turn. |
-| `interrupt` | End one agent's run. |
-| `set_model`, `set_thinking`, `set_title` | Change one agent's model, level or title. |
-| `run_action` | Run a core, tool or extension action on one agent, such as `"stop"` (`actions.stop`). |
+| `attach`, `detach` | Register or unregister as a UI. `attach` includes the protocol version, UI name, options, actions, and accepted MIME types. |
+| `subscribe`, `unsubscribe` | Start or stop following live messages for an agent id. |
+| `replay` | Request one page of an agent's transcript. |
+| `submit` | Send a prompt (with optional images) to an agent. Setting `interrupt` steers the active turn. |
+| `interrupt` | End one agent's active run. |
+| `set_model`, `set_thinking`, `set_title` | Update an agent's model, thinking level, or title. |
+| `run_action` | Invoke a core, tool, or extension action on one agent, such as `"stop"` (`actions.stop`). |
 | `stop_job` | Stop one background job. |
-| `dialog_reply` | Answer or cancel a dialog. |
-| `change_dir` | Move one agent while it does not run. |
-| `sandbox_run` | A shim asks whether a sandboxed command may run. |
-| `restart` | Replace the core with the binary on disk and keep the session (section 9). |
-| `status` | Report the session id, directory, preview and status, without attaching. |
-| `session_info` | Report the details of a session. |
-| `stop` | End the session and the core. |
+| `dialog_reply` | Submit or cancel a dialog response. |
+| `change_dir` | Change an idle agent's working directory. |
+| `sandbox_run` | Query the core from a shim to decide whether a sandboxed command may execute. |
+| `restart` | Replace the core process with the binary on disk while preserving the session (section 9). |
+| `status` | Query the session id, directory, preview, and status without attaching. |
+| `session_info` | Query detailed session metadata. |
+| `stop` | Shut down the session and exit the core. |
 
 ## Messages
 
@@ -42,18 +42,18 @@ Three requests do three jobs:
 - Restart: `restart_pending`, `restarting`.
 - UI actions: `run_action`.
 
-Each message travels tagged with the agent whose subscribers receive it. A child's calls stay in its own transcript. `tool_call.parent` names the enclosing call for nested calls (for example, tool calls made inside a `lua` script), while `Agent.call` records the call that spawned a child agent. Prompt messages carry `from`, the sender's agent id, empty for the user.
+Every message is tagged with the agent whose subscribers receive it. A child agent's tool calls stay in its own transcript. `tool_call.parent` identifies the enclosing call for nested calls (such as tool calls made inside a `lua` script), while `Agent.call` records the tool call that spawned a child agent. Prompt messages carry `from` (the sender's agent id, or empty for the user).
 
-Every agent has a `status`, sent to its subscribers when it changes, and an `agent_update` sent to every subscribed connection. Usage covers the agent and the agents below it. Each dialog names its agent.
+Each agent publishes `status` to its subscribers when its state changes and sends `agent_update` to every subscribed connection. Usage aggregates an agent and its descendants. Every dialog identifies its target agent.
 
 ## Outbox
 
-Each connection has an `Outbox`. The core queues messages with `put` and never waits. A writer task drains the queue to the client. Adjacent deltas of one stream merge in place. Past `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up. The client then receives `resync`, the full state, and a fresh replay. Responses, returned prompts, dialogs and subscription ends are never dropped. Past 32 times the limit, the Outbox closes the client connection.
+Each connection owns an `Outbox`. The core enqueues messages with `put` without blocking, while a dedicated writer task drains the queue to the client. Consecutive stream deltas merge in place. Above `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up, then sends `resync` followed by full state and a fresh replay. Responses, returned prompts, dialogs, and subscription ends are never dropped. At 32 times the limit, the Outbox closes the client connection.
 
 **Why it is this way**
 
-- A slow UI never slows the core. A bounded outbox with merging and resync replaces backpressure.
-- `attach` and `subscribe` stay separate. Events go only to subscribers.
-- The core does no layout. Several transcripts are a UI feature built on subscriptions.
-- UIs reach a core through the socket it already opens for the shims.
-- The protocol stays at version 1 while jig is v0.
+- A slow UI must never block the core. A bounded outbox with delta merging and resync replaces backpressure.
+- Keeping `attach` and `subscribe` separate ensures events flow only to explicit subscribers.
+- The core performs no layout. Multi-transcript views are built entirely on subscriptions.
+- UIs connect over the same Unix socket the core already opens for sandbox shims.
+- The protocol stays at version 1 while jig is in v0.

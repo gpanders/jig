@@ -1,33 +1,33 @@
-# 9. Journal, sessions on disk and restart
+# 9. Journal, sessions on disk, and restart
 
 ## Journal
 
-A journal is an append-only JSONL file that stores one conversation tree. Line 1 is the header, with the session id and the starting directory. Each later line is a record with an id that counts up from 0 and a parent id. The active conversation is the path from the last record back to the root. Record types are `user`, `event`, `assistant`, `tool_result`, `nested_call`, `selection`, `usage`, `compaction`, `cwd`, `title` and `restart`. `nested_call` keeps a call made inside another tool for replay, and is excluded from model requests.
+A journal is an append-only JSONL file storing a conversation tree. Line 1 is the header containing the session id and starting directory. Each subsequent line is a record with an incrementing integer id (starting at 0) and a parent id. The active conversation is the path from the latest record back to the root. Record types are `user`, `event`, `assistant`, `tool_result`, `nested_call`, `selection`, `usage`, `compaction`, `cwd`, `title`, and `restart`. `nested_call` persists a tool call invoked inside another tool for UI replay while excluding it from model requests.
 
-A new session's file appears with its first record, so an empty session leaves no file. Under `--no-session` the journal lives in memory.
+A new session creates its journal file on its first record, so an empty session writes nothing to disk. Under `--no-session`, the journal stays strictly in memory.
 
-Opening a journal streams it line by line. Replay reads the file directly. [`Journal.readFileIndex`](session/Journal.zig:readFileIndex) scans it once with a fixed buffer into the byte offsets of the active branch. `replay.fromFile` then parses only the records of the page asked for, extended back to a turn boundary so results stay with their calls. A long session is never loaded whole for a replay.
+Opening a journal streams it line by line. Replay reads the file directly. [`Journal.readFileIndex`](session/Journal.zig:readFileIndex) scans the file once with a fixed buffer to build byte offsets for the active branch. `replay.fromFile` then parses only the requested page, expanding backward to a turn boundary so tool results stay paired with their calls. Long sessions are never loaded completely into memory for replay.
 
 ## Sessions on disk
 
-Sessions live under `$XDG_STATE_HOME/jig/sessions`, or `~/.local/state/jig/sessions`. Each project gets a directory named after its real path, with every character other than letters, digits, `_`, `.` and `-` turned into `-`. A long name, or one that another path already holds, ends with 16 hex digits of the path's SHA-256. The directory holds a `path` file, the session journals, `<session id>/agents/<n>.jsonl` for child agents and `<session id>/output/` for kept job output. A lock keeps one process writing to a session. For now, `openDir` also renames an old hashed directory to its readable name.
+Sessions are stored under `$XDG_STATE_HOME/jig/sessions` (defaulting to `~/.local/state/jig/sessions`). Each project gets a directory named from its canonical path, replacing characters outside letters, digits, `_`, `.`, and `-` with `-`. Long names, or names colliding with another path, append 16 hex digits of the path's SHA-256 hash. Each project directory holds a `path` file, session journals, `<session id>/agents/<n>.jsonl` for child agents, and `<session id>/output/` for retained job output. A file lock prevents concurrent writers from corrupting a session.
 
-When a core ends, [`Journal.compressSession`](session/Journal.zig:compressSession) trims and compresses its files. Trim drops provider state that no later request can use: replies off the active branch and those before the last compaction. Each journal and output file is then written as `.gz` next to the plain file, which it replaces. Opening a session reads the plain file first, else inflates the `.gz`. On resume, if the saved directory is gone, jig picks the last recorded cwd, then the current directory, then the nearest parent that exists, and moves the session to that project.
+When a core exits, [`Journal.compressSession`](session/Journal.zig:compressSession) trims and compresses its files. Trimming removes provider state that future requests cannot reuse (replies off the active branch or before the latest compaction). Each journal and output file is compressed into a `.gz` file replacing the uncompressed file. Opening a session reads the plain file first, falling back to inflating `.gz`. On resume, if the saved directory no longer exists, jig falls back to the last recorded working directory, then the current directory, then the nearest existing parent, and moves the session to that project directory.
 
 ## Restart
 
-`restart` replaces the core process with the binary on disk and keeps the session. At a safe point the core answers `pending = false` and execs at once. A safe point has no run, no manual compaction and no running job. Otherwise the core latches the restart, sends `restart_pending` with the reason, and execs at the next safe point. `force` interrupts live work instead. Before the exec, the core writes the queued root prompts and waiting root events to the journal, then a `restart` record. When that record has `resume` set, the new core continues the interrupted run.
+`restart` replaces the core process with the binary on disk while preserving the session. At a safe point (no active run, no manual compaction, no running job), the core responds with `pending = false` and execs immediately. Otherwise it latches the restart, broadcasts `restart_pending` with the blocking reason, and execs at the next safe point. Setting `force` interrupts active work instead. Before exec, the core flushes queued root prompts and waiting root events to the journal, followed by a `restart` record. When that record sets `resume`, the new core continues the interrupted run.
 
-The UI detaches and attaches again on the same connection, and the next attach answer comes from the new core. The TUI restarts too, with `jig attach fd://N`, and reloads its init.lua. A `--no-session` session is lost on restart.
+Connected UIs detach and reattach over the same connection, receiving the next attach response from the new core. The TUI restarts via `jig attach fd://N` and reloads its `init.lua`. `--no-session` sessions do not survive a restart.
 
-If the core dies during a saved session, the TUI starts a new core and resumes from the journal. An unfinished call gets "result unknown: the core stopped" and does not run again.
+If the core crashes during a saved session, the TUI spawns a replacement core and resumes from the journal. Any interrupted tool call receives `"result unknown: the core stopped"` and is not re-executed.
 
 **Why it is this way**
 
-- The journal only grows while its core runs. A change appends a record.
-- Replays read journal records. A paginated replay reads an offset index and makes no full copy.
-- A restart is safe at any time, even mid-run. ctrl+shift+r latches it, it waits for background jobs, and only an explicit force interrupts.
-- Restarts go in the journal with a resume flag. There is no `--resume` flag.
+- Appending records keeps journal writes simple and crash-safe while the core runs.
+- Offset-indexed replay avoids loading full session histories into memory.
+- Restarts stay safe at any point: `ctrl+shift+r` latches and waits for background jobs, while only explicit `force` interrupts active work.
+- Restart state is stored in the journal with a `resume` flag rather than a `--resume` CLI flag.
 - Runtime directories are keyed by session id.
-- Session directories have readable names. The rename of old hashed directories goes once Greg has moved his sessions.
-- Journal formats may change, with no backward compatibility code yet (Greg).
+- Readable project directory names make on-disk session state easy to inspect.
+- Journal formats may evolve without backward-compatibility shims while jig is in v0.

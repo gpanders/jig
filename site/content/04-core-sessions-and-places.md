@@ -1,44 +1,44 @@
-# 4. Core, sessions and places
+# 4. Core, sessions, and places
 
-Core (`core/core.zig`) holds the session's shared state. The Loop task owns it. Its main fields:
+`Core` (`core/core.zig`) holds the shared state for one session. The Loop task owns it. Its main fields:
 
-- `root`: the root `Session`. `sessions` lists every live Session.
-- `id`: the session id, which is the root agent's id and the name of its journal.
-- `session_dir`: where child agent journals go. Null under `--no-session`.
+- `root`: the root `Session`. `sessions` lists every live `Session`.
+- `id`: the session id, which also serves as the root agent's canonical id and journal name.
+- `session_dir`: directory for child agent journals (null under `--no-session`).
 - `jobs`: the background jobs table.
-- `enterable`: the directories that the user let agents cd to for this session.
+- `enterable`: directories the user approved for `cd` during this session.
 
-Agent ids are `<session id>/<n>`. The root's canonical id is the bare `<session id>`, and `<session id>/0` is accepted as an alias. Agent numbers and job numbers are separate sequences. On resume, [`Journal.maxAgentNumber`](session/Journal.zig:maxAgentNumber) moves the agent numbers past the saved agents.
+Child agent ids use the form `<session id>/<n>`. The root's canonical id is the bare `<session id>`, with `<session id>/0` accepted as an alias. Agent numbers and job numbers use separate sequences. On resume, [`Journal.maxAgentNumber`](session/Journal.zig:maxAgentNumber) advances the agent counter past existing saved agents.
 
 ## Place
 
-A Place is the state of one working directory, shared by every session in it: the system prompt source, the agent definitions, the problems found while reading them, and the sandbox limits of its tools. `Core.placeFor(cwd)` finds or builds a place and adds a user. `enter` adds a user and `leave` drops one; the last `leave` frees it. `Core.places_lock` guards the list of places and the user counts.
+A `Place` holds the shared state for one working directory: the system prompt source, agent definitions, problems found while loading them, and tool sandbox limits. `Core.placeFor(cwd)` locates or creates a place and increments its reference count. `enter` increments the count and `leave` decrements it. The last `leave` frees the place. `Core.places_lock` guards the place list and reference counts.
 
-Each agent keeps its own model and level. A child takes its definition's selection, or its parent's.
+Each agent tracks its own model and thinking level. A child inherits its agent definition's selection, or falls back to its parent's selection.
 
 ## Session
 
-A `Session` is one agent's conversation. [`Session.create`](core/Session.zig:create) makes one on the heap and `destroy` frees it. Its main fields:
+A `Session` represents one agent's conversation. [`Session.create`](core/Session.zig:create) allocates it on the heap and `destroy` frees it. Its main fields:
 
-- `history`: the messages of the active conversation.
-- `journal`: the agent's journal. `unrecorded` is set after a write fails.
-- `selection`: the model and the thinking level.
-- `abort`: the agent's own latch.
-- `id` and `number`: the protocol id, and the number shown to the model (0 for the root).
-- `used` and `last`: the agent's token usage per model and its last request (guarded by `Core.usage_lock`).
-- `caller`, `call_id`, `depth`: the agent and the call that started a child, and how deep it is.
-- `place` and `left`: the current place, and the places that a cd left. A session keeps them until it ends, because a background command may still use their sandbox limits.
-- `out`: the sink for its messages (section 3).
+- `history`: messages in the active conversation branch.
+- `journal`: the agent's journal (`unrecorded` is set if a write fails).
+- `selection`: the current model and thinking level.
+- `abort`: the agent's abort latch.
+- `id` and `number`: the protocol id and the integer agent number shown to the model (`0` for the root).
+- `used` and `last`: the agent's token usage per model and its last request usage (guarded by `Core.usage_lock`).
+- `caller`, `call_id`, `depth`: the spawning agent, spawning tool call id, and tree depth for a child agent.
+- `place` and `left`: the active place and previous places left by `cd`. A session retains previous places until exit because background commands may still reference their sandbox limits.
+- `out`: the outbound message sink (section 3).
 
 ## Working directories and cd
 
-Each agent has its own working directory. A child agent starts in its caller's place. The `cd` tool moves the calling agent from its next call on. It resolves the real path before the sandbox check. [`Session.moveTo`](core/Session.zig:moveTo) takes the new place and journals a `cwd` record. [`Session.mayEnter`](core/Session.zig:mayEnter) allows the move without a question when the target is inside the working directory, when the sandbox lets the agent write there, or when the user allowed that directory for the session. Otherwise a dialog asks: Yes, Yes for this session, or No.
+Each agent maintains its own working directory. A child agent starts in its caller's place. The `cd` tool changes the calling agent's directory starting from the next tool call. It resolves the real path before running the sandbox check. [`Session.moveTo`](core/Session.zig:moveTo) switches to the new place and writes a `cwd` journal record. [`Session.mayEnter`](core/Session.zig:mayEnter) permits the change without prompting if the target is inside the current working directory, writable under the sandbox, or already approved for the session. Otherwise, a dialog prompts the user: Yes, Yes for this session, or No.
 
-A UI moves an agent with `change_dir` while that agent does not run. The new directory shows in the agent's `agent_update`. The `change_directory` hooks run after each move, and the agent's next run waits until they finish.
+A UI can move an idle agent with `change_dir`. The updated directory appears in `agent_update`. `change_directory` hooks run after each move. The agent's next run waits until they complete.
 
 **Why it is this way**
 
-- Each agent has its own cwd, inherited from its parent. A parent's cd leaves running children where they are.
-- A real cd in the session, with no fork on a workspace switch.
-- The core holds no jj or git logic. Extensions resolve a directory to its project.
-- Project config loads only at core start or restart. A cd loads no other project's config.
+- Each agent has an independent working directory inherited from its parent. Changing a parent's directory does not disrupt running children.
+- `cd` updates the session's working directory directly without forking a new session on workspace switches.
+- The core contains no jj or git logic. Extensions resolve directories to project roots.
+- Project configuration loads only at core startup or restart. `cd` never loads another project's configuration.

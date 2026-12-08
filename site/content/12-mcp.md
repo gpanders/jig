@@ -1,9 +1,9 @@
 # 12. MCP
 
-`tools/mcp.zig` connects to MCP servers over Streamable HTTP or stdio. HTTP servers can use OAuth 2.1 with PKCE (`net/oauth.zig`). The tool `search` on server `work` becomes `work__search`. Each connection moves through `connecting`, `authorizing`, `ready` and `failed`. Servers connect in parallel at startup. A run waits in `waiting_tools` while servers still connect, so the model gets a stable tool list.
+`tools/mcp.zig` connects to MCP servers over Streamable HTTP or stdio. HTTP servers support OAuth 2.1 with PKCE (`net/oauth.zig`). A tool named `search` on server `work` is exposed as `work__search`. Each connection progresses through `connecting`, `authorizing`, `ready`, and `failed`. Servers connect in parallel at startup. A run waits in `waiting_tools` until initial server connections settle so the model receives a stable tool list.
 
-When a server needs a login, jig starts a localhost callback listener and posts a notice with the URL. Prompts do not wait for the login, and that server's calls fail until it finishes. `jig auth login mcp:<server>` does the same from the command line. Credentials go in `auth.json`.
+When a server requires OAuth login, jig opens a localhost callback listener and emits a notice containing the authorization URL. Prompts do not block on login. Calls to that server fail until authorization completes. `jig auth login mcp:<server>` runs the same login flow from the CLI. Credentials are stored in `auth.json`.
 
-A Streamable HTTP server can lose a session. It then answers 404 to the old `Mcp-Session-Id`. jig drops the session, sends a new `initialize` and retries the call once. A second 404 fails the call. After a new login jig also starts a new session, because a server can tie a session to the credentials that opened it.
+If a Streamable HTTP server drops a session, it responds with HTTP 404 to the stale `Mcp-Session-Id`. jig clears the session, sends a fresh `initialize` request, and retries the call once. A second 404 fails the call. After re-authenticating, jig also opens a fresh session in case the server binds sessions to credentials.
 
-jig keeps each MCP tool's annotations on `jig.tools[name]`. Consecutive calls with `readOnlyHint` run together. MCP tools default to `lua` visibility, so the model calls them through the `lua` tool and their schemas stay out of the request.
+jig exposes each MCP tool's annotations on `jig.tools[name]`. Consecutive calls marked with `readOnlyHint` run concurrently. MCP tools default to `lua` visibility so the model invokes them through the `lua` tool without bloating direct tool schemas in every request.

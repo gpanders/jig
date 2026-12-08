@@ -1,27 +1,27 @@
 # 13. The UIs
 
-Both UIs are clients of the same protocol, and neither has special rights. Keys, layout, themes and dialog views belong to each UI. The core sends semantic data and named values.
+Both UIs are regular clients of the same wire protocol with no special privileges. Keybindings, layout, themes, and dialog rendering belong entirely to each UI. The core sends semantic data and named values.
 
 ## TUI
 
-The TUI (`src/tui/`) uses vaxis. It draws at most 60 frames a second while text streams, and at once for input. Images in the transcript show with the kitty graphics protocol, and a prompt can carry pasted PNG, JPEG, GIF or WebP images up to 5 MiB each.
+The TUI (`src/tui/`) renders with vaxis. It caps redraws at 60 frames per second during streaming while rendering input immediately. Transcript images render via the Kitty graphics protocol. Prompts accept pasted PNG, JPEG, GIF, and WebP images up to 5 MiB each.
 
-The screen is a workspace of tabs. Each tab is a tree of splits (`tui/layout.zig`), and each leaf is a pane (`tui/Pane.zig`). A pane shows one agent's feed with its own scroll, selection and prompt box, and sends to that agent. A feed (`tui/Feed.zig`) holds one agent's transcript, queue and status, and every pane on that agent shares it. The workspace saves each session's layout. Replay loads 100 records at a time, and a pane asks for the page before when you reach the top.
+The screen is organized as a workspace of tabs. Each tab holds a split tree (`tui/layout.zig`) whose leaves are panes (`tui/Pane.zig`). Each pane displays one agent's feed with independent scroll, selection, and prompt editor, submitting prompts to that agent. A feed (`tui/Feed.zig`) holds one agent's transcript, queue, and status, shared across any panes viewing that agent. The workspace persists each session's layout. Replay fetches 100 records per page, requesting older pages as the user scrolls to the top.
 
-Keys belong to the TUI. The `keys` option is a list of `{ key, action, args }` entries, oldest first, and `ui_attach` hooks edit it. Keys support sequences (`ctrl+s>t`) and modes (`transcript/j`). The `thinking` option selects `hidden`, `collapsed`, or `expanded` views, and the `tools` option selects `coalesced`, `collapsed`, or `expanded` views. Themes map the core's semantic roles to colors. Tree-sitter grammars load at runtime on a background thread, and none is built into the binary.
+Keybindings belong to the TUI. The `keys` option is an ordered list of `{ key, action, args }` entries editable from `ui_attach` hooks. Bindings support key sequences (`ctrl+s>t`) and modal bindings (`transcript/j`). The `thinking` option selects `hidden`, `collapsed`, or `expanded` views. The `tools` option selects `coalesced`, `collapsed`, or `expanded` views. Themes map core semantic roles to terminal colors. Tree-sitter grammars load dynamically on a background thread rather than being linked into the binary.
 
 ## Web UI and jig web
 
-`jig web` is an HTTP proxy in `web/web.zig`. Each browser connection becomes its own UI client on a core's socket (`web/Bridge.zig`). `web/Cores.zig` starts `jig serve --stdio` cores, finds live ones from runtime directories and keeps a core while a browser still uses it. The proxy speaks the protocol over HTTP: `/events` streams messages as server-sent events and `/rpc` sends one request. Other endpoints list and search sessions, report status and list directories.
+`jig web` runs an HTTP proxy in `web/web.zig`. Each browser connection becomes an independent UI client on a core socket (`web/Bridge.zig`). `web/Cores.zig` spawns `jig serve --stdio` cores, discovers running cores from runtime directories, and keeps a core alive while any browser uses it. The proxy maps the protocol onto HTTP: `/events` streams server-sent events and `/rpc` dispatches requests. Additional endpoints list and search sessions, report status, and list directories.
 
-The web UI is Svelte and TypeScript, built with Vite and pnpm. Like the TUI, it has tabs, a split tree and panes, and each pane follows one agent with its own prompt box. Its sidebar groups sessions by project with their live state, and lists each session's agents. Send and interrupt go to the pane's agent.
+The web UI is a Svelte and TypeScript app built with Vite and pnpm. Like the TUI, it provides tabs, a split tree, and panes where each pane follows one agent with its own prompt box. Its sidebar groups sessions by project with live status indicators and lists every session's agents. Prompts and interrupts target the active pane's agent.
 
 **Why it is this way**
 
-- A UI is anything that speaks the protocol, and the core assumes nothing more.
-- The core does no layout and owns no overlays. Keys and modes belong to each UI.
-- Most TUI features also go to the web UI, to test the UI-agnostic design.
-- `jig web` serves the protocol and nothing UI-specific, and it must support custom web UIs.
-- Svelte, with pnpm for its packages.
-- The core has no themes, only semantic roles.
-- Grammars load at runtime, and none is linked in.
+- Any client that speaks the protocol can act as a UI. The core makes no UI-specific assumptions.
+- Keeping layout, overlays, keys, and modes out of the core preserves UI independence.
+- Implementing features in both the TUI and the web UI continuously tests the UI-agnostic boundary.
+- `jig web` exposes only generic protocol endpoints so custom web UIs can target it too.
+- The web UI uses Svelte with pnpm for dependency management.
+- The core emits semantic roles rather than color themes.
+- Loading tree-sitter grammars at runtime keeps the binary small.
