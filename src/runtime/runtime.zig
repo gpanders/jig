@@ -556,7 +556,7 @@ fn checkUnsupported(io: Io, root: []const u8) !void {
 }
 
 test "a check on a socket without command rules is unsupported" {
-    try helpers.Sim.onRealAndSimulated(checkUnsupported);
+    try helpers.Sim.onRealAndSimulated(testing.io, checkUnsupported);
 }
 
 test "a live core's socket is found directly by its session id and requires a listening socket" {

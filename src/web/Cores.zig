@@ -1212,5 +1212,5 @@ fn checkStopLiveSocket(io: Io, dir: []const u8) !void {
 }
 
 test "stopping a live core sends attach and stop and waits for both responses" {
-    try helpers.Sim.onRealAndSimulated(checkStopLiveSocket);
+    try helpers.Sim.onRealAndSimulated(testing.io, checkStopLiveSocket);
 }

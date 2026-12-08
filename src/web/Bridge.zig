@@ -484,7 +484,7 @@ fn checkSlowBrowser(io: Io, dir: []const u8) !void {
 }
 
 test "a browser that reads slowly gets every message from the core" {
-    try helpers.Sim.onRealAndSimulated(checkSlowBrowser);
+    try helpers.Sim.onRealAndSimulated(testing.io, checkSlowBrowser);
 }
 
 test "connect fails cleanly when the bridge is stopping" {

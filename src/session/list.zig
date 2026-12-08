@@ -332,7 +332,7 @@ fn checkProbe(io: Io, dir: []const u8) !void {
 }
 
 test "a probe returns the status of a core that answers" {
-    try helpers.Sim.onRealAndSimulated(checkProbe);
+    try helpers.Sim.onRealAndSimulated(testing.io, checkProbe);
 }
 
 test "a probe of a core that does not answer gives up after its timeout" {

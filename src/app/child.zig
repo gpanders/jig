@@ -1355,7 +1355,7 @@ fn checkAdopt(io: Io, dir: []const u8) !void {
 }
 
 test "an adopted core on a Unix socket answers and sees the client hang up on stop" {
-    try helpers.Sim.onRealAndSimulated(checkAdopt);
+    try helpers.Sim.onRealAndSimulated(testing.io, checkAdopt);
 }
 
 test "a core that writes its problems to a log file reports them when it ends" {
