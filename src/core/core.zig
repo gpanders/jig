@@ -5104,7 +5104,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const file_path = try dir.write("hello.txt", "from nested read\n");
     const script = try arena.print(
@@ -5270,7 +5270,7 @@ test "tool visibility filters direct tools and turn_start hides removed tools fr
 }
 
 test "lua tool description in provider request includes LuaLS types for offered tools and active limits" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     var options = testOptions(&.{});
@@ -5301,7 +5301,7 @@ test "lua tool description in provider request includes LuaLS types for offered 
 }
 
 test "Core wires luaRuntime end to end across store, models, time, and read-only introspection" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     var options = testOptions(&.{});
@@ -7455,7 +7455,7 @@ test "a tool call runs and its result goes back to the model" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.path("out.txt");
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "hi" }, .{});
@@ -9949,7 +9949,7 @@ test "calls in one reply run in order and each gets its own result" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.path("out.txt");
     const first = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "first" }, .{});
@@ -9997,7 +9997,7 @@ test "a result tells the model which files that it read changed or are gone sinc
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var paths: [4][]const u8 = undefined;
     var reads: [4]ToolCall = undefined;
@@ -10064,7 +10064,7 @@ test "the reply of a child agent tells the parent which files that it read the c
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("a.txt", "old\n");
     const read = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
@@ -11339,7 +11339,7 @@ test "background lua nests its tool calls under the lua call and not its child a
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
@@ -11417,7 +11417,7 @@ test "a root replay during background lua shows the nested agent call and not th
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
@@ -11517,7 +11517,7 @@ test "a root replay while a detached agent from lua runs shows its nested call a
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const file_path = try dir.write("note.txt", "hello\n");
     const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
@@ -11791,7 +11791,7 @@ test "a child agent waits for its background job and gets its end event" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -11856,7 +11856,7 @@ test "an event for a child agent waits while it compacts and starts a run after"
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -11933,7 +11933,7 @@ test "a stopped child agent's background job event is dropped" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -11995,7 +11995,7 @@ test "stop ends an idle child agent waiting on a background job" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -12100,7 +12100,7 @@ fn messageQuiescentChild(unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try dir.tmp.dir.createDirPath(testing.io, "sessions");
     try dir.tmp.dir.createDirPath(testing.io, "work/sub");
@@ -12752,7 +12752,7 @@ fn stopRequest(unload: Core.Unload) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -13161,7 +13161,7 @@ test "interrupting a running agent leaves its running bash job alive" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -13587,7 +13587,7 @@ test "job and agent ids use separate counters and agent ids advance past existin
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     const sid = "20260102T030405-0123abcd";
@@ -13660,7 +13660,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
@@ -13775,7 +13775,7 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const fifos = dir.call("bash", .{ .command = "mkfifo gate0 gate1", .timeout = 10, .cwd = dir.root });
     try testing.expect(!fifos.is_error);
@@ -13871,7 +13871,7 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
@@ -13920,7 +13920,7 @@ test "stop_job stops a running job and validates job ids" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
@@ -14001,7 +14001,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const sub = try dir.write("sub/marker.txt", "ok");
     const sub_dir = std.Io.Dir.path.dirname(sub).?;
@@ -14299,7 +14299,7 @@ test "parallel read calls record known files for stale-edit detection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const a_path = try dir.write("a.txt", "alpha\n");
     const b_path = try dir.write("b.txt", "beta\n");
@@ -14951,7 +14951,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("latin1.txt", "caf\xe9\n");
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
@@ -15140,7 +15140,7 @@ test "truncated and filtered replies answer tool calls without running them" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
 
@@ -15300,7 +15300,7 @@ test "an interrupt that the provider does not report keeps the text and drops th
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
 
@@ -15353,7 +15353,7 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo started", .timeout = 10, .cwd = dir.root }).is_error);
     const slow = try std.json.Stringify.valueAlloc(

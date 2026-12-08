@@ -2689,7 +2689,7 @@ const Registry = registry_mod.Registry;
 const sandbox = @import("../sandbox/sandbox.zig");
 
 test "lua tool captures print output" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const printed = dir.call("lua", .{ .script = "print('hello', 42)\nprint('ab')" });
@@ -2698,7 +2698,7 @@ test "lua tool captures print output" {
 }
 
 test "lua tool exposes only safe libraries and removes io, os, require, debug, dofile, loadfile" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const check = dir.call("lua", .{
@@ -2730,7 +2730,7 @@ test "lua tool exposes only safe libraries and removes io, os, require, debug, d
 }
 
 test "lua tool load refuses binary chunks" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const dumped = dir.call("lua", .{
@@ -2750,7 +2750,7 @@ test "lua tool load refuses binary chunks" {
 }
 
 test "lua tool isolates globals between calls" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const first = dir.call("lua", .{ .script = "leaked = 99\nprint(leaked)" });
@@ -2763,7 +2763,7 @@ test "lua tool isolates globals between calls" {
 }
 
 test "lua tool appends formatted return values after printed output" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const both = dir.call("lua", .{
@@ -2799,7 +2799,7 @@ test "lua tool appends formatted return values after printed output" {
 }
 
 test "lua tool returns (no output) when script prints and returns nothing" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const empty = dir.call("lua", .{ .script = "local x = 1 + 1" });
@@ -2812,7 +2812,7 @@ test "lua tool returns (no output) when script prints and returns nothing" {
 }
 
 test "lua tool error includes prior output and script-only traceback without C frames" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const failed = dir.call("lua", .{
@@ -2839,7 +2839,7 @@ test "lua tool error includes prior output and script-only traceback without C f
 }
 
 test "lua tool reports syntax error with line number and marks error" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const bad = dir.call("lua", .{
@@ -2853,7 +2853,7 @@ test "lua tool reports syntax error with line number and marks error" {
 }
 
 test "lua tool calls agent tools, supports pcall and non-identifier names, and excludes lua" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("sample.txt", "first line\nsecond line\n");
 
@@ -2895,7 +2895,7 @@ test "lua tool calls agent tools, supports pcall and non-identifier names, and e
 }
 
 test "lua tool runs nested calls through tool_call and tool_result hooks" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("note.txt", "hello\n");
 
@@ -2936,7 +2936,7 @@ test "lua tool runs nested calls through tool_call and tool_result hooks" {
 }
 
 test "lua tool enforces sandbox policy on nested tool calls" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const secret = try dir.write("secret/key.txt", "top-secret\n");
 
@@ -2963,7 +2963,7 @@ test "lua tool enforces sandbox policy on nested tool calls" {
 }
 
 test "lua tool rejects tool calls inside a C callback with a clear error" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("a.txt", "x\n");
 
@@ -2981,7 +2981,7 @@ test "lua tool rejects tool calls inside a C callback with a clear error" {
     );
 }
 test "lua tool enforces visibility, blocks forged tool yields, and survives manual coroutine resume" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Fake = struct {
@@ -3035,7 +3035,7 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
 }
 
 test "lua tool parallel handles malformed forged batch yields, shadowed globals, and nested parallel" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "hello\n");
 
@@ -3083,7 +3083,7 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
 }
 
 test "lua tool parallel runs read-only calls concurrently and preserves result order" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Barrier = struct {
@@ -3147,7 +3147,7 @@ test "lua tool parallel runs read-only calls concurrently and preserves result o
 }
 
 test "lua tool parallel isolates function errors and supports multi-step functions" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const p1 = try dir.write("one.txt", "alpha\n");
     const p2 = try dir.write("two.txt", "beta\n");
@@ -3178,7 +3178,7 @@ test "lua tool parallel isolates function errors and supports multi-step functio
 }
 
 test "lua tool parallel runs mutating tools concurrently" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Barrier = struct {
@@ -3230,7 +3230,7 @@ test "lua tool parallel runs mutating tools concurrently" {
 }
 
 test "lua tool stops an endless loop at the time limit and keeps prior output" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const ctx = dir.context();
@@ -3257,7 +3257,7 @@ test "lua tool stops an endless loop at the time limit and keeps prior output" {
 }
 
 test "lua tool enforces memory limit and reports not enough memory" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     var ctx = dir.context();
@@ -3278,7 +3278,7 @@ test "lua tool enforces memory limit and reports not enough memory" {
 }
 
 test "lua tool caps printed output bytes and lines and stops capturing past the cap" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     var ctx = dir.context();
@@ -3325,7 +3325,7 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
 }
 
 test "lua tool fails nested calls past the per-script call limit while letting the script finish" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Counter = struct {
@@ -3370,7 +3370,7 @@ test "lua tool fails nested calls past the per-script call limit while letting t
 }
 
 test "lua tool stops a script waiting on a slow tool call when Esc aborts or timeout expires" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Waiter = struct {
@@ -3452,7 +3452,7 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     try testing.expect(std.mem.find(u8, timed.text, "stopped: time limit") != null);
 }
 test "lua tool bounds shared DAG return formatting and simultaneous byte+line truncation" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     var ctx = dir.context();
@@ -3635,7 +3635,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -3784,7 +3784,7 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
 }
 
 test "nested tool validation errors include expected parameter signature" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -3841,7 +3841,7 @@ test "lua renderCall emits a lua code part with the script lines" {
 }
 
 test "lua tool exposes jig.json encode, decode, array, and null within the VM memory limit" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const round_trip = dir.call("lua", .{
@@ -3902,7 +3902,7 @@ test "lua tool exposes jig.json encode, decode, array, and null within the VM me
 }
 
 test "lua tool runs .always background tools synchronously by default and detaches on explicit background=true" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Probe = struct {
@@ -3990,7 +3990,7 @@ test "lua tool runs .always background tools synchronously by default and detach
 }
 
 test "lua tool streams print live and avoids duplicating output in background jobs" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Gate = struct {
@@ -4098,7 +4098,7 @@ test "lua tool streams print live and avoids duplicating output in background jo
 }
 
 test "lua tool parallel resumes fast coroutines without waiting for slower siblings" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Coord = struct {
@@ -4168,7 +4168,7 @@ test "lua tool parallel resumes fast coroutines without waiting for slower sibli
 }
 
 test "lua tool parallel shares concurrency pool across nested parallel and queues beyond 16 calls" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Tracker = struct {
@@ -4272,7 +4272,7 @@ test "lua tool parallel shares concurrency pool across nested parallel and queue
 }
 
 test "lua tool parallel aborts and joins in-flight workers on timeout and parent abort" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Blocker = struct {
@@ -4377,7 +4377,7 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
 }
 
 test "lua tool keeps parent call_id on child calls when no nested reporter is attached" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const Probe = struct {
@@ -4414,7 +4414,7 @@ test "lua tool keeps parent call_id on child calls when no nested reporter is at
 }
 
 test "lua tool timeout argument overrides default, allows large or zero values, and rejects negative" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -4456,7 +4456,7 @@ test "lua tool timeout argument overrides default, allows large or zero values, 
 }
 
 test "lua tool jig.progress reports live progress, clears on nil, and ignores nested tool progress" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -4532,7 +4532,7 @@ test "lua tool jig.progress reports live progress, clears on nil, and ignores ne
 test "lua tool rejects non-finite or negative timeouts, guards backtracking patterns, and bounds host scratch" {
     const CountingAllocator = @import("../base/CountingAllocator.zig");
 
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -4633,7 +4633,7 @@ test "lua tool rejects non-finite or negative timeouts, guards backtracking patt
 }
 
 test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel interruptible sleep" {
-    var dir: tools.TestDir = try .init();
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -4707,7 +4707,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
 }
 
 test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
-    var dir: tools.TestDir = try .init();
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -4772,7 +4772,7 @@ test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
 }
 
 test "lua tool supports jig.models.text and jig.models.list including parallel calls and budget cap" {
-    var dir: tools.TestDir = try .init();
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -4879,7 +4879,7 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
 }
 
 test "lua tool exposes read-only introspection and withholds host capabilities" {
-    var dir: tools.TestDir = try .init();
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 

@@ -1771,7 +1771,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     var fake: fake_provider.Fake = .{ .io = testing.io, .cwd = dir.root };
@@ -1887,7 +1887,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var state = testing.tmpDir(.{});
     defer state.cleanup();
@@ -1935,10 +1935,10 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
 
 test "sandbox seals launcher and checks command rules even without shims" {
     if (!sandbox.supported) return error.SkipZigTest;
-    var temp = try tools.TestDir.init();
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
     defer temp.deinit();
     const arena = temp.arena();
-    const io = testing.io;
     const program = try temp.write("program", "launcher");
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("TMPDIR", temp.root);
@@ -1978,10 +1978,10 @@ test "sandbox seals launcher and checks command rules even without shims" {
 }
 
 test "sandbox allows reading sessions_root at base rank so user rules can override it" {
-    var temp = try tools.TestDir.init();
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
     defer temp.deinit();
     const arena = temp.arena();
-    const io = testing.io;
     try temp.tmp.dir.createDirPath(io, "sessions/proj/active/output");
     try temp.tmp.dir.createDirPath(io, "sessions/other");
     const root = try std.Io.Dir.path.join(arena, &.{ temp.root, "sessions" });
@@ -2014,10 +2014,10 @@ test "sandbox allows reading sessions_root at base rank so user rules can overri
 }
 
 test "resolveShims collects resolved executable paths for shimmed commands and skips writable ones" {
-    var temp = try tools.TestDir.init();
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
     defer temp.deinit();
     const arena = temp.arena();
-    const io = testing.io;
     for ([_][]const u8{ "ro1", "ro2", "rw" }) |dir| try temp.tmp.dir.createDirPath(io, dir);
     for ([_][]const u8{ "ro1/target", "ro2/allowed_cmd", "ro1/denied_cmd", "rw/writable_cmd" }) |sub| {
         try temp.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "", .flags = .{ .permissions = .executable_file } });
@@ -2055,10 +2055,10 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
 }
 
 test "loadSettings runs init.lua with jig.paths available" {
-    var temp = try tools.TestDir.init();
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
     defer temp.deinit();
     const arena = temp.arena();
-    const io = testing.io;
     _ = try temp.write("cfg/jig/init.lua",
         \\assert(type(jig.paths.config) == "string")
         \\jig.mcp["work"] = { url = "https://mcp.example.com/mcp" }
@@ -2081,7 +2081,7 @@ test "loadSettings runs init.lua with jig.paths available" {
 }
 
 test "without init.lua the settings hold the built-in providers" {
-    var temp = try tools.TestDir.init();
+    var temp = try tools.TestDir.init(testing.io);
     defer temp.deinit();
     const arena = temp.arena();
     var env: std.process.Environ.Map = .init(arena);
@@ -2095,7 +2095,7 @@ test "without init.lua the settings hold the built-in providers" {
 }
 
 test "loadSettings writes init.lua errors" {
-    var temp = try tools.TestDir.init();
+    var temp = try tools.TestDir.init(testing.io);
     defer temp.deinit();
     const arena = temp.arena();
     _ = try temp.write("cfg/jig/init.lua",
@@ -2112,10 +2112,10 @@ test "loadSettings writes init.lua errors" {
 }
 
 test "each place limits write and bash to its own directory when the rules allow writes in \".\"" {
-    var temp = try tools.TestDir.init();
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
     defer temp.deinit();
     const arena = temp.arena();
-    const io = testing.io;
     try temp.tmp.dir.createDirPath(io, "a");
     try temp.tmp.dir.createDirPath(io, "b");
     const dir_a = try temp.path("a");
@@ -2189,9 +2189,9 @@ test "each place limits write and bash to its own directory when the rules allow
 }
 
 test "a place has the problems, skills, agents and default model of its directory" {
-    var temp = try tools.TestDir.init();
-    defer temp.deinit();
     const io = testing.io;
+    var temp = try tools.TestDir.init(io);
+    defer temp.deinit();
     const dir_a = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_a" });
     const dir_b = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_b" });
     try temp.tmp.dir.createDirPath(io, "proj_a");

@@ -991,13 +991,12 @@ pub const TestDir = struct {
     /// The built-in tools.
     registry: Registry,
 
-    pub fn init() !TestDir {
-        var tmp = try helpers.TempDir.init(testing.io);
+    pub fn init(io: std.Io) !TestDir {
+        var tmp = try helpers.TempDir.init(io);
         errdefer tmp.cleanup();
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer arena_state.deinit();
 
-        // The arena is filled after it is in place in this struct.
         var dir: TestDir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{}, .registry = undefined };
         dir.root = try dir.arena_state.allocator().dupe(u8, tmp.path());
         dir.registry = try .builtin(dir.arena_state.allocator());
@@ -1021,21 +1020,21 @@ pub const TestDir = struct {
     /// Path relative to the process working directory.
     pub fn relative(self: *TestDir, sub: []const u8) ![]const u8 {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = cwd_buf[0..try std.Io.Dir.cwd().realPath(io_for_tests, &cwd_buf)];
+        const cwd = cwd_buf[0..try std.Io.Dir.cwd().realPath(self.tmp.io, &cwd_buf)];
         const target = try self.path(sub);
         return std.Io.Dir.path.relativeAllocPosix(self.arena(), cwd, cwd, target);
     }
 
     pub fn write(self: *TestDir, sub: []const u8, data: []const u8) ![]const u8 {
         if (std.Io.Dir.path.dirname(sub)) |parent| {
-            try self.tmp.dir.createDirPath(io_for_tests, parent);
+            try self.tmp.dir.createDirPath(self.tmp.io, parent);
         }
-        try self.tmp.dir.writeFile(io_for_tests, .{ .sub_path = sub, .data = data });
+        try self.tmp.dir.writeFile(self.tmp.io, .{ .sub_path = sub, .data = data });
         return self.path(sub);
     }
 
     pub fn read(self: *TestDir, sub: []const u8) ![]u8 {
-        return self.tmp.dir.readFileAlloc(io_for_tests, sub, self.arena(), .limited(1 << 22));
+        return self.tmp.dir.readFileAlloc(self.tmp.io, sub, self.arena(), .limited(1 << 22));
     }
 
     pub fn call(self: *TestDir, name: []const u8, args: anytype) Result {
@@ -1049,7 +1048,7 @@ pub const TestDir = struct {
 
     pub fn context(self: *TestDir) Context {
         return .{
-            .io = io_for_tests,
+            .io = self.tmp.io,
             .gpa = testing.allocator,
             .environ = self.environ,
             .abort = &self.abort,
@@ -1245,7 +1244,7 @@ test "Context.snapshot clears turn-scoped callbacks and survives freeing caller-
 }
 
 test "bad calls are error results" {
-    var dir = try TestDir.init();
+    var dir = try TestDir.init(testing.io);
     defer dir.deinit();
 
     const unknown = dir.callJson("nope", "{}");
@@ -1288,7 +1287,7 @@ test "bad calls are error results" {
 }
 
 test "read, write and edit accept paths relative to the working directory" {
-    var dir = try TestDir.init();
+    var dir = try TestDir.init(testing.io);
     defer dir.deinit();
     const relative = try dir.relative("rel.txt");
 
@@ -1306,18 +1305,18 @@ test "read, write and edit accept paths relative to the working directory" {
 }
 
 test "read, write and edit refuse a path that the sandbox closes, also through a link" {
-    var dir = try TestDir.init();
+    var dir = try TestDir.init(testing.io);
     defer dir.deinit();
     _ = try dir.write("open/a.txt", "abc");
     _ = try dir.write("closed/b.txt", "abc");
     _ = try dir.write("secret/c.txt", "abc");
-    try dir.tmp.dir.symLink(io_for_tests, "../closed", "open/link", .{ .is_directory = true });
-    try dir.tmp.dir.symLink(io_for_tests, "../closed/new.txt", "open/dangling", .{});
+    try dir.tmp.dir.symLink(testing.io, "../closed", "open/link", .{ .is_directory = true });
+    try dir.tmp.dir.symLink(testing.io, "../closed/new.txt", "open/dangling", .{});
 
     var problems: std.ArrayList([]const u8) = .empty;
     const limits: sandbox.Sandbox = .{
         .cwd = dir.root,
-        .policy = try sandbox.build(dir.arena(), io_for_tests, &.{.{
+        .policy = try sandbox.build(dir.arena(), testing.io, &.{.{
             .write = .{ .allow = &.{"open"} },
             .read = .{ .deny = &.{"secret"} },
         }}, .{ .cwd = dir.root }, &problems),
@@ -1349,7 +1348,7 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
     }
     try testing.expectError(
         error.FileNotFound,
-        dir.tmp.dir.statFile(io_for_tests, "closed/new.txt", .{}),
+        dir.tmp.dir.statFile(testing.io, "closed/new.txt", .{}),
     );
 
     const edited = dir.call("edit", .{ .path = try dir.path("open/link/b.txt"), .edits = edits });
@@ -1374,12 +1373,10 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
     );
 }
 
-const io_for_tests = std.testing.io;
-
 test "write and edit replace a file in one step and keep its permissions and a symlink to it" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
     const io = testing.io;
+    var dir = try TestDir.init(io);
+    defer dir.deinit();
     _ = try dir.write("f.txt", "old");
     try dir.tmp.dir.setFilePermissions(io, "f.txt", .fromMode(0o751), .{});
     try dir.tmp.dir.symLink(io, "f.txt", "link.txt", .{});
@@ -1440,7 +1437,7 @@ test "write and edit replace a file in one step and keep its permissions and a s
 }
 
 test "write creates no directory that a later .. in the path cancels" {
-    var dir = try TestDir.init();
+    var dir = try TestDir.init(testing.io);
     defer dir.deinit();
     try dir.tmp.dir.createDir(testing.io, "a", .default_dir);
 
@@ -1452,13 +1449,13 @@ test "write creates no directory that a later .. in the path cancels" {
 }
 
 test "write makes no parent directory that the sandbox closes, also when it opens the file" {
-    var dir = try TestDir.init();
+    var dir = try TestDir.init(testing.io);
     defer dir.deinit();
-    try dir.tmp.dir.createDir(io_for_tests, "open", .default_dir);
+    try dir.tmp.dir.createDir(testing.io, "open", .default_dir);
     var problems: std.ArrayList([]const u8) = .empty;
     const limits: sandbox.Sandbox = .{
         .cwd = dir.root,
-        .policy = try sandbox.build(dir.arena(), io_for_tests, &.{.{
+        .policy = try sandbox.build(dir.arena(), testing.io, &.{.{
             .write = .{ .allow = &.{ "open", "open/closed/f.txt" }, .deny = &.{"open/closed"} },
         }}, .{ .cwd = dir.root }, &problems),
     };
@@ -1471,14 +1468,14 @@ test "write makes no parent directory that the sandbox closes, also when it open
     );
     try testing.expectError(
         error.FileNotFound,
-        dir.tmp.dir.statFile(io_for_tests, "open/closed", .{}),
+        dir.tmp.dir.statFile(testing.io, "open/closed", .{}),
     );
 }
 
 test "write and edit refuse a path or a link target that ends with a separator" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
     const io = testing.io;
+    var dir = try TestDir.init(io);
+    defer dir.deinit();
     _ = try dir.write("f.txt", "old");
     try dir.tmp.dir.symLink(io, "f.txt/", "slash.txt", .{});
     const edits = &.{.{ .old = "old", .new = "new" }};
@@ -1493,9 +1490,9 @@ test "write and edit refuse a path or a link target that ends with a separator" 
 }
 
 test "write and edit reject non-regular, read-only or hard-linked files unchanged" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
     const io = testing.io;
+    var dir = try TestDir.init(io);
+    defer dir.deinit();
     try testing.expect(!dir.call("bash", .{
         .command = "mkfifo pipe",
         .timeout = @as(u32, 10),
@@ -1649,7 +1646,7 @@ test {
 }
 
 test "the file tools and bash resolve relative paths from the agent's cwd" {
-    var dir = try TestDir.init();
+    var dir = try TestDir.init(testing.io);
     defer dir.deinit();
     _ = try dir.write("sub/keep.txt", "x");
     dir.metadata.cwd = dir.root;
@@ -1670,7 +1667,7 @@ test "the file tools and bash resolve relative paths from the agent's cwd" {
 }
 
 test "Context.resolve expands leading tilde from HOME" {
-    var dir = try TestDir.init();
+    var dir = try TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 

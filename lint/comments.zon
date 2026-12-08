@@ -56,7 +56,7 @@
         .{ .path = "tools/registry.zig", .lines = 9 },
         .{ .path = "tools/schema.zig", .lines = 2 },
         .{ .path = "tools/seen.zig", .lines = 1 },
-        .{ .path = "tools/tools.zig", .lines = 12 },
+        .{ .path = "tools/tools.zig", .lines = 11 },
         .{ .path = "tools/write.zig", .lines = 1 },
         .{ .path = "tui/chrome.zig", .lines = 6 },
         .{ .path = "tui/clipboard.zig", .lines = 2 },

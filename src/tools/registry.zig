@@ -811,7 +811,7 @@ fn shout(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []c
 }
 
 test "the built-in registry has all built-in tools and runs them" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("a.txt", "hello\n");
 
@@ -828,7 +828,7 @@ test "the built-in registry has all built-in tools and runs them" {
 }
 
 test "a registered tool is listed after the built-in ones and runs" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(
@@ -849,7 +849,7 @@ test "a registered tool is listed after the built-in ones and runs" {
 }
 
 test "renderCall renders contentMediaType string arguments as MIME parts and rest as JSON" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(.{
@@ -926,7 +926,7 @@ fn countingRead(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_js
 }
 
 test "a tool that replaces read keeps its place, runs in its stead and can run the tool it replaced" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("a.txt", "hello\n");
     const args = try dir.arena().print("{{\"path\":\"{s}\"}}", .{path});
@@ -1064,7 +1064,7 @@ const BrokenHook = struct {
 };
 
 test "a call that was interrupted while its hooks ran does not start" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var counted: BrokenHook = .{};
     var later: TestHook = .{};
@@ -1079,7 +1079,7 @@ test "a call that was interrupted while its hooks ran does not start" {
 }
 
 test "a hook changes the prompt of a request, blocks a call, changes a result and runs when a run ends" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var state: TestHook = .{};
     var builder: Registry.Builder = try .init(dir.arena());
@@ -1119,7 +1119,7 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
 }
 
 test "hooks run in registration order while failing request/end hooks emit notices" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -1169,7 +1169,7 @@ test "hooks run in registration order while failing request/end hooks emit notic
 }
 
 test "failing tool_call hook blocks call while failing tool_result withholds result" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
@@ -1227,7 +1227,7 @@ const Coming = struct {
 };
 
 test "dynamic tools append after static tools without shadowing existing names" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const remote: Tool = .{
         .name = "work__search",

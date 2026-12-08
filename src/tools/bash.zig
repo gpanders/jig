@@ -1137,7 +1137,7 @@ fn actionIndex(name: []const u8) u8 {
 }
 
 test "stop action kills command process group and reports it in result" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var buffer: [4]u8 = undefined;
     var actions: tools.Actions = .init(&buffer);
@@ -1169,7 +1169,7 @@ fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
 }
 
 test "a command gets the session, the model and the thinking level of its call" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var environ: std.process.Environ.Map = .init(testing.allocator);
     defer environ.deinit();
@@ -1208,7 +1208,7 @@ const Shown = struct {
 };
 
 test "bash shows the whole lines of its output while it runs, cleaned as its result is" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var shown: Shown = .{};
     defer shown.text.deinit(testing.allocator);
@@ -1239,7 +1239,7 @@ fn seqText(arena: std.mem.Allocator, count: usize) ![]const u8 {
 }
 
 test "bash keeps all of a long output in a file that its text names" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     try spillTo(&dir);
@@ -1273,7 +1273,7 @@ test "bash keeps all of a long output in a file that its text names" {
 }
 
 test "the file of a long output keeps its first bytes up to a cap" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     try spillTo(&dir);
@@ -1292,7 +1292,7 @@ test "the file of a long output keeps its first bytes up to a cap" {
 }
 
 test "a file of a long output that fails leaves the text without a file" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try spillTo(&dir);
     _ = try dir.write("session", "a file, not a directory");
@@ -1304,7 +1304,7 @@ test "a file of a long output that fails leaves the text without a file" {
 }
 
 test "bash shows all of a long output while it runs" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var shown: Shown = .{};
     defer shown.text.deinit(testing.allocator);
@@ -1317,7 +1317,7 @@ test "bash shows all of a long output while it runs" {
 }
 
 test "bash reports a zero exit code and shows the output without its status line when expanded" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "echo hi", 10);
@@ -1332,7 +1332,7 @@ test "bash reports a zero exit code and shows the output without its status line
 }
 
 test "bash returns soon after the command exits while a background job keeps the output open" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const started = std.Io.Clock.awake.now(testing.io);
@@ -1345,7 +1345,7 @@ test "bash returns soon after the command exits while a background job keeps the
 }
 
 test "bash reports a non-zero exit code as a normal result" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "exit 3", 10);
@@ -1360,7 +1360,7 @@ test "bash reports a non-zero exit code as a normal result" {
 }
 
 test "bash merges stderr into the output in order, including a syntax error on the first line" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const merged = bash(&dir, "echo out; echo err 1>&2; echo out2", 10);
@@ -1372,7 +1372,7 @@ test "bash merges stderr into the output in order, including a syntax error on t
 }
 
 test "bash runs the command in a new session with no terminal" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "python3 -c 'import os; print(os.getsid(0))'; echo $$; exec 3</dev/tty || exit 9", 10);
@@ -1383,7 +1383,7 @@ test "bash runs the command in a new session with no terminal" {
 }
 
 test "bash removes terminal escape sequences from the output" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(
@@ -1397,7 +1397,7 @@ test "bash removes terminal escape sequences from the output" {
 }
 
 test "bash keeps the last lines of a long output and says how much it dropped" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "seq 1 3000", 20);
@@ -1430,7 +1430,7 @@ test "a bash result shows its output from the data of the call, not from its tex
 }
 
 test "bash keeps a tail of one long line without newlines and says how much it dropped" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "awk 'BEGIN{for(i=0;i<200000;i++)printf \"x\"}'", 20);
@@ -1444,7 +1444,7 @@ test "bash keeps a tail of one long line without newlines and says how much it d
 }
 
 test "bash keeps only the text after the last carriage return of each line" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "printf 'a\\rb\\r\\nprogress 10%%\\rprogress 100%%\\nend\\n'", 10);
@@ -1452,7 +1452,7 @@ test "bash keeps only the text after the last carriage return of each line" {
 }
 
 test "bash reports a command killed by a signal as 128 plus the signal" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "kill -TERM $$", 10);
@@ -1461,7 +1461,7 @@ test "bash reports a command killed by a signal as 128 plus the signal" {
 }
 
 test "bash runs in the requested cwd" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const sub = try dir.path("sub");
     _ = try dir.write("sub/keep.txt", "x");
@@ -1472,7 +1472,7 @@ test "bash runs in the requested cwd" {
 }
 
 test "bash reports a missing cwd as an error" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const missing = try dir.path("nope");
 
@@ -1485,7 +1485,7 @@ test "bash reports a missing cwd as an error" {
 }
 
 test "bash accepts a cwd relative to the working directory" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     _ = try dir.write("sub/keep.txt", "x");
     const relative = try dir.relative("sub");
@@ -1496,7 +1496,7 @@ test "bash accepts a cwd relative to the working directory" {
 }
 
 test "bash elapsed time is measured" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = bash(&dir, "sleep 0.15", 10);
@@ -1545,7 +1545,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
     var ready: usize = 0;
     defer for (runs[0..ready]) |*each| each.dir.deinit();
     for (&runs) |*each| {
-        each.* = .{ .dir = try tools.TestDir.init() };
+        each.* = .{ .dir = try tools.TestDir.init(testing.io) };
         ready += 1;
     }
 
@@ -1759,10 +1759,10 @@ test "bash runs its command inside the sandbox" {
     if (!sandbox.supported) {
         return error.SkipZigTest;
     }
-    var dir = try tools.TestDir.init();
+    const io = testing.io;
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const arena = dir.arena();
-    const io = testing.io;
     const exe = try helpers.builtJig(arena, testing.io);
     _ = try dir.write("open/fixed/keep.txt", "kept");
     _ = try dir.write("closed/keep.txt", "kept");
@@ -1814,10 +1814,10 @@ test "bash result reports sandbox denials and which command is allowed" {
     if (!sandbox.supported) {
         return error.SkipZigTest;
     }
-    var dir = try tools.TestDir.init();
+    const io = testing.io;
+    var dir = try tools.TestDir.init(io);
     defer dir.deinit();
     const arena = dir.arena();
-    const io = testing.io;
     const exe = try helpers.builtJig(arena, testing.io);
     _ = try dir.write("secret/s.txt", "x");
 
@@ -1909,7 +1909,7 @@ test "bash says why a command did not start when the sandbox profile is bad" {
     if (!sandbox.supported) {
         return error.SkipZigTest;
     }
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const exe = try helpers.builtJig(arena, testing.io);
@@ -1933,7 +1933,7 @@ fn sleepMs(ms: u64) void {
 }
 
 test "background bash returns job immediately and streams incremental output" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
@@ -1984,7 +1984,7 @@ test "failed job startup reaps the command without publishing a job" {
             testing.io.vtable.childKill(userdata, child);
         }
     };
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var vtable = testing.io.vtable.*;
     vtable.childKill = Reap.kill;
@@ -2029,7 +2029,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
             self.done.set(testing.io);
         }
     };
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var ends: JobEnds = .{};
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -2073,7 +2073,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
 }
 
 test "job stop terminates job and marks output as stopped" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
@@ -2096,7 +2096,7 @@ test "job stop terminates job and marks output as stopped" {
 }
 
 test "a bash call runs until its command or job ends" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
@@ -2128,7 +2128,7 @@ test "a bash call runs until its command or job ends" {
 }
 
 test "the background action moves a running command into a job, with the output so far" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
@@ -2157,7 +2157,7 @@ test "the background action moves a running command into a job, with the output 
 }
 
 test "a command in the background keeps all of its long output in a file" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -2221,7 +2221,7 @@ test "a command in the background keeps all of its long output in a file" {
 }
 
 test "background bash handoff spills output after CallState.arena is freed" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
@@ -2326,7 +2326,7 @@ test "a job reads again the start of a character that the output before it ends 
 }
 
 test "bash requires only command and defaults to working directory" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const result = dir.callJson("bash", "{\"command\":\"pwd\"}");
@@ -2338,7 +2338,7 @@ test "bash requires only command and defaults to working directory" {
 }
 
 test "bash and job__output validate arguments and require a Jobs instance" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "bash", "{\"cwd\":\".\",\"timeout\":5}", "invalid arguments for bash: missing command" },
@@ -2364,7 +2364,7 @@ test "bash and job__output validate arguments and require a Jobs instance" {
 }
 
 test "Jobs.deinit kills running jobs and reports each completion once" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const JobEnds = struct {
         mutex: std.Io.Mutex = .init,
@@ -2441,7 +2441,7 @@ test "bash renderCall emits a bash code part and keeps cwd and background notes 
 }
 
 test "background bash end events include short output inline and truncate long output" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const Capture = struct {
         lock: std.Io.Mutex = .init,

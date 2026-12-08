@@ -96,7 +96,7 @@ pub const Seen = struct {
 };
 
 test "the note names the changed files in path order, whatever order they were read in" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(std.testing.io);
     defer dir.deinit();
     var seen: Seen = .init(std.testing.allocator, dir.root);
     defer seen.deinit();

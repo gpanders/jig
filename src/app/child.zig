@@ -1883,10 +1883,10 @@ fn expectSigned(arena: Allocator, path: []const u8) !void {
 
 test "the built jig pins the signed launcher without shims and replaces it on restart" {
     if (!sandbox.supported) return error.SkipZigTest;
-    var temp = try tools.TestDir.init();
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
     defer temp.deinit();
     const arena = temp.arena();
-    const io = testing.io;
     const dir = temp.tmp.dir;
     const built = try builtJig(testing.io);
     defer testing.allocator.free(built);
@@ -1979,10 +1979,10 @@ test "the built jig pins the signed launcher without shims and replaces it on re
 
 test "the built jig refuses to start a sandbox without a pinned launcher" {
     if (!sandbox.supported) return error.SkipZigTest;
-    var temp = try tools.TestDir.init();
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
     defer temp.deinit();
     const arena = temp.arena();
-    const io = testing.io;
     const dir = temp.tmp.dir;
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);

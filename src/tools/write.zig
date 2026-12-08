@@ -103,7 +103,7 @@ fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !
 const testing = std.testing;
 
 test "write creates parents, follows parent symlinks, overwrites and rejects dirs" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.path("a/b/c.txt");
 
@@ -130,7 +130,7 @@ test "write creates parents, follows parent symlinks, overwrites and rejects dir
 }
 
 test "write displays written content when open or error on failure" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.path("a.txt");

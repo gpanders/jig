@@ -259,7 +259,7 @@ fn takeLine(in: *std.Io.Reader, line: Line) error{ReadFailed}!void {
 const testing = std.testing;
 
 test "read returns the lines with their numbers" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("hello.txt", "one\ntwo\nthree\n");
 
@@ -278,7 +278,7 @@ test "read returns the lines with their numbers" {
 }
 
 test "read returns limit lines from offset and says where to continue" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "a\nbb\nccc\ndddd\neeeee\n");
 
@@ -305,7 +305,7 @@ test "read returns limit lines from offset and says where to continue" {
 }
 
 test "read returns a last line without a newline" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "hello\nworld");
 
@@ -322,7 +322,7 @@ test "read returns a last line without a newline" {
 }
 
 test "read says when a file is empty" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "");
 
@@ -339,7 +339,7 @@ test "read says when a file is empty" {
 }
 
 test "read returns 2000 lines by default" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     var content: std.ArrayList(u8) = .empty;
     for (1..2501) |i| try content.print(dir.arena(), "L{d}\n", .{i});
@@ -355,7 +355,7 @@ test "read returns 2000 lines by default" {
 }
 
 test "read output capped in bytes names the line to continue from" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const row: [99]u8 = @splat('y');
     var content: std.ArrayList(u8) = .empty;
@@ -374,7 +374,7 @@ test "read output capped in bytes names the line to continue from" {
 }
 
 test "read cuts a line longer than the output cap at a character boundary" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     // The cap falls inside a two-byte character.
     const long = try dir.arena().alloc(u8, 2 * tools.max_output_bytes);
@@ -395,7 +395,7 @@ test "read cuts a line longer than the output cap at a character boundary" {
 }
 
 test "read cuts a last line without a line to continue from" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const long = try dir.arena().alloc(u8, 2 * tools.max_output_bytes);
     @memset(long, 'x');
@@ -416,7 +416,7 @@ test "read cuts a last line without a line to continue from" {
 }
 
 test "read output stays within the cap with long line numbers" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const empty: [1_000_000]u8 = @splat('\n');
     const long: [2 * tools.max_output_bytes]u8 = @splat('x');
@@ -429,7 +429,7 @@ test "read output stays within the cap with long line numbers" {
 }
 
 test "read returns lines past the end of a file larger than the edit limit" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const row: [1023]u8 = @splat('r');
     const rows = tools.max_file_bytes / 1024 + 2;
@@ -446,7 +446,7 @@ test "read returns lines past the end of a file larger than the edit limit" {
 }
 
 test "read fails for an offset past the end of the file" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "a\nb\nc\n");
 
@@ -459,7 +459,7 @@ test "read fails for an offset past the end of the file" {
 }
 
 test "read fails for a missing file" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.path("missing.txt");
 
@@ -470,7 +470,7 @@ test "read fails for a missing file" {
 }
 
 test "read fails for a binary file" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("bin.dat", "abc\x00def\n");
 
@@ -480,7 +480,7 @@ test "read fails for a binary file" {
 }
 
 test "a journal stores the lines, notes and images of a read result once" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const text_path = try dir.write("f.txt", "a\nbb\nccc\n");
     const empty_path = try dir.write("empty.txt", "");
@@ -493,7 +493,7 @@ test "a journal stores the lines, notes and images of a read result once" {
 }
 
 test "read detects images by content and returns type and size text" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", "image/png" },
@@ -527,7 +527,7 @@ test "read detects images by content and returns type and size text" {
 }
 
 test "read fails for an image larger than a model takes" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const big = try dir.arena().alloc(u8, max_image_bytes + 1);
     @memset(big, 0);
@@ -541,7 +541,7 @@ test "read fails for an image larger than a model takes" {
 }
 
 test "read fails for a file that is not a regular file" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     try testing.expect(
         !dir.call("bash", .{ .command = "mkfifo pipe", .timeout = @as(u32, 10), .cwd = dir.root }).is_error,
@@ -555,7 +555,7 @@ test "read fails for a file that is not a regular file" {
 }
 
 test "read shows line numbers aligned and muted once expanded" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n");
 
@@ -638,7 +638,7 @@ pub fn renderResult(
 }
 
 test "read emits language hints for extensioned files and extensionless basenames" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
     const lua_path = try dir.write("init.lua", "local x = 1\nreturn x\n");

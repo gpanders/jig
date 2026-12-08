@@ -6544,7 +6544,7 @@ pub const TestHost = struct {
         self.builder = try .init(self.arena_state.allocator());
         self.host = try Host.create(testing.allocator, testing.io, &self.builder, options);
         self.host.startTimers();
-        self.dir = try tools.TestDir.init();
+        self.dir = try tools.TestDir.init(testing.io);
     }
 
     pub fn deinit(self: *TestHost) void {

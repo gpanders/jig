@@ -406,7 +406,7 @@ fn formatNotFoundError(
 const testing = std.testing;
 
 test "edit replaces text that occurs once" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "hello world");
 
@@ -444,7 +444,7 @@ fn diffText(arena: std.mem.Allocator, result: tools.Result) ![]const u8 {
 }
 
 test "the edit result counts the changed lines and shows them in a hunk with three lines of context" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.write("f.txt", try numbered(arena, 20));
@@ -473,7 +473,7 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
 }
 
 test "nearby edits share a hunk while distant edits get separate hunks" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.write("f.txt", try numbered(arena, 40));
@@ -496,7 +496,7 @@ test "nearby edits share a hunk while distant edits get separate hunks" {
 }
 
 test "an edit at an end of the file has less context" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.write("f.txt", std.mem.trimEnd(u8, try numbered(arena, 10), "\n"));
@@ -512,7 +512,7 @@ test "an edit at an end of the file has less context" {
 }
 
 test "an edit whose old text holds the lines around one change shows only that change" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.write("f.txt", "a\r\nb\r\nc\r\nd\r\ne\r\n");
@@ -527,7 +527,7 @@ test "an edit whose old text holds the lines around one change shows only that c
 }
 
 test "deleting a line's trailing newline merges with the next line in the hunk and updates line numbers" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.write("m.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
@@ -557,7 +557,7 @@ test "deleting a line's trailing newline merges with the next line in the hunk a
 }
 
 test "edits match the original file, so two edits can swap text" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "abcdef");
 
@@ -571,7 +571,7 @@ test "edits match the original file, so two edits can swap text" {
 }
 
 test "edit rejects old text that is missing or occurs more than once and writes nothing" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "aaa b");
 
@@ -589,7 +589,7 @@ test "edit rejects old text that is missing or occurs more than once and writes 
 }
 
 test "edit diagnostics report duplicate line numbers, whitespace hints, and similar-line hints" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write(
         "f.txt",
@@ -625,7 +625,7 @@ test "edit diagnostics report duplicate line numbers, whitespace hints, and simi
 }
 
 test "edit rejects overlapping edits" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "abcdef");
 
@@ -640,7 +640,7 @@ test "edit rejects overlapping edits" {
 }
 
 test "edit and write name the path they cannot open" {
-    var dir = try tools.TestDir.init();
+    var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const missing = try dir.path("missing.txt");
     const under_file = try dir.path("f.txt/a.txt");
