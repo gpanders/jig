@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const owned = @import("../base/owned.zig");
+const tripwire = @import("../base/tripwire.zig");
 const protocol = @import("../protocol/protocol.zig");
 const ui_content = @import("../protocol/content.zig");
 const syntax = @import("text/syntax.zig");
@@ -144,6 +145,20 @@ pub const Transcript = struct {
     /// Events and notices that came while the text at the end grew. They
     /// show when the next item starts or the run ends, so a reply is not cut.
     held: std.ArrayList(Item) = .empty,
+    /// Memory pool storing the `ToolResult` entries referenced by `items`.
+    tool_pool: std.heap.MemoryPool(ToolResult) = .empty,
+    /// The tool calls in `items` by call id.
+    tools_by_id: std.StringHashMapUnmanaged(*ToolResult) = .empty,
+    /// Running tool calls and calls with a running background job.
+    running_tools: std.ArrayList(*ToolResult) = .empty,
+    /// Number of tool calls currently stored in `items`.
+    tool_count: usize = 0,
+    /// True while staging messages for a prepended replay page.
+    prepending: bool = false,
+    prepend_tail: std.ArrayList(Item) = .empty,
+    prepend_held: std.ArrayList(Item) = .empty,
+    prepend_running: std.ArrayList(*ToolResult) = .empty,
+    prepend_tool_count: usize = 0,
     /// Optional syntax highlighter owned by the TUI.
     languages: ?*syntax.Languages = null,
     /// The time of the latest `reply_start`, in Unix milliseconds. The
@@ -175,17 +190,104 @@ pub const Transcript = struct {
         }
     };
 
+    pub const insert_tool_tw = tripwire.Module(enum {
+        items,
+        index,
+        running,
+        pool,
+    }, std.mem.Allocator.Error);
+
+    pub const finish_prepend_tw = tripwire.Module(enum {
+        items,
+        index,
+        running,
+    }, std.mem.Allocator.Error);
+
     pub fn init(gpa: std.mem.Allocator) Transcript {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Transcript) void {
+        self.discardPrepend();
         for (self.items.items) |item| item.deinit(self.gpa);
         self.items.deinit(self.gpa);
         for (self.held.items) |item| item.deinit(self.gpa);
         self.held.deinit(self.gpa);
+        self.tools_by_id.deinit(self.gpa);
+        self.running_tools.deinit(self.gpa);
+        self.tool_pool.deinit(self.gpa);
         self.images.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    /// Saves current items while staging an earlier prepended replay page.
+    pub fn beginPrepend(self: *Transcript) void {
+        self.discardPrepend();
+        self.prepend_tail = self.items;
+        self.prepend_held = self.held;
+        self.prepend_running = self.running_tools;
+        self.prepend_tool_count = self.tool_count;
+        self.items = .empty;
+        self.held = .empty;
+        self.running_tools = .empty;
+        self.tool_count = 0;
+        self.tools_by_id.clearRetainingCapacity();
+        self.running = false;
+        self.open_kind = null;
+        self.prepending = true;
+    }
+
+    /// Joins the staged prepended page ahead of the saved tail and returns the
+    /// number of prepended items. On allocation failure, discards the saved tail.
+    pub fn finishPrepend(self: *Transcript, running: bool) std.mem.Allocator.Error!usize {
+        self.prepending = false;
+        self.release();
+        const added = self.items.items.len;
+        errdefer self.discardPrepend();
+        try finish_prepend_tw.check(.items);
+        try self.items.ensureUnusedCapacity(self.gpa, self.prepend_tail.items.len);
+        try finish_prepend_tw.check(.index);
+        try self.tools_by_id.ensureUnusedCapacity(self.gpa, @intCast(self.prepend_tool_count));
+        try finish_prepend_tw.check(.running);
+        try self.running_tools.ensureTotalCapacity(self.gpa, self.tool_count + self.prepend_tool_count);
+
+        self.items.appendSliceAssumeCapacity(self.prepend_tail.items);
+        for (self.prepend_tail.items) |item| switch (item) {
+            .tool => |tool| {
+                const entry = self.tools_by_id.getOrPutAssumeCapacity(tool.id);
+                entry.key_ptr.* = tool.id;
+                entry.value_ptr.* = tool;
+            },
+            else => {},
+        };
+        self.running_tools.appendSliceAssumeCapacity(self.prepend_running.items);
+        self.tool_count += self.prepend_tool_count;
+        self.prepend_tool_count = 0;
+        self.prepend_tail.deinit(self.gpa);
+        self.prepend_tail = .empty;
+        self.prepend_running.deinit(self.gpa);
+        self.prepend_running = .empty;
+        self.held = self.prepend_held;
+        self.prepend_held = .empty;
+        self.running = running;
+        if (self.tool_action_hover) |*hover| hover.index += added;
+        if (self.opened) |*opened| opened.* += added;
+        self.generation +%= 1;
+        return added;
+    }
+
+    /// Discards items saved during an unfinished prepended replay page.
+    pub fn discardPrepend(self: *Transcript) void {
+        for (self.prepend_tail.items) |item| self.dropItem(item);
+        self.prepend_tail.deinit(self.gpa);
+        self.prepend_tail = .empty;
+        for (self.prepend_held.items) |item| self.dropItem(item);
+        self.prepend_held.deinit(self.gpa);
+        self.prepend_held = .empty;
+        self.prepend_running.deinit(self.gpa);
+        self.prepend_running = .empty;
+        self.prepend_tool_count = 0;
+        self.prepending = false;
     }
 
     /// Removes every item.
@@ -198,6 +300,7 @@ pub const Transcript = struct {
     }
 
     fn clearWith(self: *Transcript, mode: enum { all, keep_notices }) void {
+        self.discardPrepend();
         var kept: usize = 0;
         for (self.items.items) |item| {
             if (mode == .keep_notices and item == .notice) {
@@ -208,6 +311,10 @@ pub const Transcript = struct {
             }
         }
         self.items.shrinkRetainingCapacity(kept);
+        self.tools_by_id.clearRetainingCapacity();
+        self.running_tools.clearRetainingCapacity();
+        self.tool_count = 0;
+        _ = self.tool_pool.reset(self.gpa, .retain_capacity);
         self.tool_action_click = null;
         self.tool_action_hover = null;
         for (self.held.items) |item| {
@@ -282,7 +389,7 @@ pub const Transcript = struct {
                 }
                 const pos = if (nested) placed else self.items.items.len;
                 const rendered = body_view.render(self.gpa, null, call.body) catch body_view.Rendered{};
-                self.items.insert(self.gpa, pos, .{ .tool = .{
+                self.insertTool(pos, .{
                     .id = call.id,
                     .parent = call.parent,
                     .name = call.name,
@@ -292,12 +399,12 @@ pub const Transcript = struct {
                     .call_markdown = rendered.markdown,
                     .open = self.tools == .expanded,
                     .scroll = std.math.maxInt(u32),
-                    .call_source = self.toHighlight(call.body),
-                } }) catch {
+                }) catch {
                     rendered.deinit(self.gpa);
                     event.deinit(self.gpa);
                     return;
                 };
+                self.items.items[pos].tool.call_source = self.toHighlight(call.body);
             },
             .tool_start => |start| {
                 const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
@@ -305,55 +412,55 @@ pub const Transcript = struct {
                 freeActions(self.gpa, tool.actions);
                 tool.started_ms = start.started_ms;
                 tool.actions = start.actions;
+                self.moveRunningToBack(tool);
             },
             .tool_output => |output| {
                 defer event.deinit(self.gpa);
-                self.items.lockPointers();
-                defer self.items.unlockPointers();
                 const tool = self.findToolResult(output.call_id) orelse return;
                 if (tool.state != .running and !tool.job_running) return;
                 self.appendToolOutput(tool, output.text);
             },
             .tool_progress => |prog| {
                 defer event.deinit(self.gpa);
-                self.items.lockPointers();
-                defer self.items.unlockPointers();
                 const tool = self.findToolResult(prog.call_id) orelse return;
                 if (tool.state != .running and !tool.job_running) return;
                 self.setToolProgress(tool, prog.text, prog.display);
             },
             .tool_result => |result| {
-                {
-                    self.items.lockPointers();
-                    defer self.items.unlockPointers();
-                    const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
-                    freeActions(self.gpa, tool.actions);
-                    tool.actions = &.{};
-                    freeActionHints(self.gpa, tool.action_hints);
-                    tool.action_hints = &.{};
-                    if (!tool.job_running) {
-                        tool.output.clearAndFree(self.gpa);
-                        self.clearToolProgress(tool);
+                const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
+                freeActions(self.gpa, tool.actions);
+                tool.actions = &.{};
+                freeActionHints(self.gpa, tool.action_hints);
+                tool.action_hints = &.{};
+                if (!self.prepending) if (self.tool_action_hover) |hover| {
+                    const items = self.items.items;
+                    if (hover.index < items.len and items[hover.index] == .tool and items[hover.index].tool == tool) {
+                        self.tool_action_hover = null;
                     }
-                    tool.revision +%= 1;
-                    tool.scroll = 0;
-                    self.gpa.free(result.call_id);
-                    tool.summary.deinit(self.gpa);
-                    tool.expanded.deinit(self.gpa);
-                    if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
-                    tool.state = if (result.is_error) .failed else .ok;
-                    tool.ended_ms = result.time;
-                    tool.elapsed_ms = result.elapsed_ms;
-                    tool.summary = result.summary;
-                    const rendered = body_view.render(self.gpa, null, result.body) catch body_view.Rendered{};
-                    self.gpa.free(tool.pictures);
-                    tool.pictures = self.pictures(result.body) catch &.{};
-                    ui_content.deinitBody(self.gpa, tool.source);
-                    tool.source = self.toHighlight(result.body);
-                    tool.expanded = rendered.block;
-                    tool.tokens = rendered.tokens;
-                    tool.markdown = rendered.markdown;
+                };
+                if (!tool.job_running) {
+                    tool.output.clearAndFree(self.gpa);
+                    self.clearToolProgress(tool);
                 }
+                tool.revision +%= 1;
+                tool.scroll = 0;
+                self.gpa.free(result.call_id);
+                tool.summary.deinit(self.gpa);
+                tool.expanded.deinit(self.gpa);
+                if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+                tool.state = if (result.is_error) .failed else .ok;
+                if (!isRunning(tool)) self.removeRunning(tool);
+                tool.ended_ms = result.time;
+                tool.elapsed_ms = result.elapsed_ms;
+                tool.summary = result.summary;
+                const rendered = body_view.render(self.gpa, null, result.body) catch body_view.Rendered{};
+                self.gpa.free(tool.pictures);
+                tool.pictures = self.pictures(result.body) catch &.{};
+                ui_content.deinitBody(self.gpa, tool.source);
+                tool.source = self.toHighlight(result.body);
+                tool.expanded = rendered.block;
+                tool.tokens = rendered.tokens;
+                tool.markdown = rendered.markdown;
             },
             .event => |happened| {
                 const rendered = body_view.render(self.gpa, self.languages, happened.body) catch body_view.Rendered{};
@@ -478,16 +585,9 @@ pub const Transcript = struct {
     fn placeOf(self: *const Transcript, parent: ?[]const u8) usize {
         const items = self.items.items;
         const id = parent orelse return items.len;
-        var index = items.len;
-        while (index > 0) {
-            index -= 1;
-            switch (items[index]) {
-                .tool => |tool| if (std.mem.eql(u8, tool.id, id)) break,
-                else => {},
-            }
-        } else return items.len;
-        const start = index;
-        index += 1;
+        const parent_tool = self.tools_by_id.get(id) orelse return items.len;
+        const start = self.indexOfTool(parent_tool) orelse return items.len;
+        var index = start + 1;
         while (index < items.len) : (index += 1) switch (items[index]) {
             .tool => |tool| {
                 const p = tool.parent orelse break;
@@ -513,7 +613,7 @@ pub const Transcript = struct {
     /// Highlights the bodies of the call at `index` that wait for it. The
     /// items keep their place, so a view can call it while it draws.
     pub fn highlight(self: *Transcript, index: usize) void {
-        const tool = &self.items.items[index].tool;
+        const tool = self.items.items[index].tool;
         const waiting = if (self.languages) |langs| langs.hasLoading() else false;
         if (tool.call_source.len > 0) {
             const rendered = body_view.render(self.gpa, self.languages, tool.call_source) catch return;
@@ -689,7 +789,7 @@ pub const Transcript = struct {
         self.tools = tools;
         self.generation +%= 1;
         for (self.items.items) |*item| switch (item.*) {
-            .tool => |*tool| {
+            .tool => |tool| {
                 tool.open = tools == .expanded;
                 if (tools == .coalesced) tool.group_open = false;
             },
@@ -712,7 +812,7 @@ pub const Transcript = struct {
         var group: ?Group = null;
         for (items, out, rows, 0..) |*item, *place, *row, index| {
             const tool = switch (item.*) {
-                .tool => |*tool| tool,
+                .tool => |tool| tool,
                 .thinking => {
                     place.hidden = self.thinking == .hidden;
                     continue;
@@ -722,7 +822,7 @@ pub const Transcript = struct {
             if (tool.parent) |parent| {
                 row.* = .{ .depth = 0, .shown = true };
                 if (seen.get(parent)) |at| {
-                    const above = &items[at].tool;
+                    const above = items[at].tool;
                     row.* = .{ .depth = rows[at].depth +| 1, .shown = rows[at].shown and above.open };
                     out[at].children += 1;
                 }
@@ -751,7 +851,7 @@ pub const Transcript = struct {
         var index: usize = 0;
         while (index < items.len) : (index += 1) {
             const head = switch (items[index]) {
-                .tool => |*tool| if (groupable(tool)) tool else continue,
+                .tool => |tool| if (groupable(tool)) tool else continue,
                 else => continue,
             };
             const last = self.groupEnd(index);
@@ -765,7 +865,7 @@ pub const Transcript = struct {
         var last = index;
         var next = index + 1;
         while (next < items.len) : (next += 1) switch (items[next]) {
-            .tool => |*tool| if (tool.parent == null) {
+            .tool => |tool| if (tool.parent == null) {
                 if (tool.visualState() == .failed) break;
                 last = next;
             },
@@ -780,44 +880,78 @@ pub const Transcript = struct {
 
     pub fn nextGroupRevealAt(self: *const Transcript, now_ms: i64) ?i64 {
         if (self.tools != .coalesced) return null;
-        const items = self.items.items;
         var earliest: ?i64 = null;
-        var index: usize = 0;
-        while (index < items.len) : (index += 1) {
-            const head = switch (items[index]) {
-                .tool => |*tool| if (groupable(tool)) tool else continue,
-                else => continue,
-            };
-            const last = self.groupEnd(index);
-            if (last > index and !head.group_open) {
-                var shown = false;
-                var waiting: ?i64 = null;
-                for (items[index .. last + 1]) |entry| switch (entry) {
-                    .tool => |tool| if (tool.parent == null and tool.state == .running) {
-                        const started = tool.started_ms orelse continue;
-                        const reveal = started + running_delay_ms;
-                        if (now_ms >= reveal) {
-                            shown = true;
-                            break;
-                        }
-                        waiting = @min(waiting orelse reveal, reveal);
-                    },
-                    else => {},
-                };
-                if (!shown) if (waiting) |at| {
-                    earliest = @min(earliest orelse at, at);
-                };
-            }
-            index = last;
+        for (self.running_tools.items) |tool| {
+            if (tool.parent != null or tool.state != .running) continue;
+            const started = tool.started_ms orelse continue;
+            if (now_ms >= started +| running_delay_ms) continue;
+            const index = self.indexOfTool(tool) orelse continue;
+            const at = self.groupRevealAt(self.groupHead(index), now_ms) orelse continue;
+            earliest = @min(earliest orelse at, at);
         }
         return earliest;
+    }
+
+    /// Returns the time at which the closed group at `head` shows its running
+    /// calls. Returns null if the group shows them now or is not closed.
+    fn groupRevealAt(self: *const Transcript, head: usize, now_ms: i64) ?i64 {
+        const items = self.items.items;
+        std.debug.assert(head < items.len);
+        std.debug.assert(items[head] == .tool);
+        const last = self.groupEnd(head);
+        if (last == head or items[head].tool.group_open) return null;
+        var waiting: ?i64 = null;
+        for (items[head .. last + 1]) |entry| switch (entry) {
+            .tool => |tool| if (tool.parent == null and tool.state == .running) {
+                const started = tool.started_ms orelse continue;
+                const reveal = started +| running_delay_ms;
+                if (now_ms >= reveal) return null;
+                waiting = @min(waiting orelse reveal, reveal);
+            },
+            else => {},
+        };
+        return waiting;
+    }
+
+    /// Returns the index of the first call in the group containing `index`.
+    fn groupHead(self: *const Transcript, index: usize) usize {
+        const items = self.items.items;
+        std.debug.assert(index < items.len);
+        std.debug.assert(items[index] == .tool);
+        var head = index;
+        var at = index;
+        while (at > 0) {
+            at -= 1;
+            switch (items[at]) {
+                .tool => |tool| if (tool.parent == null) {
+                    if (tool.visualState() == .failed) break;
+                    head = at;
+                },
+                .notice, .event => {},
+                .thinking => if (self.thinking != .hidden) break,
+                .user, .assistant, .compaction, .display => break,
+            }
+        }
+        return head;
+    }
+
+    fn indexOfTool(self: *const Transcript, tool: *const ToolResult) ?usize {
+        var index = self.items.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.items.items[index]) {
+                .tool => |item| if (item == tool) return index,
+                else => {},
+            }
+        }
+        return null;
     }
 
     /// Opens or closes the group of calls that the call at `index` heads.
     pub fn toggleGroup(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) return;
         switch (self.items.items[index]) {
-            .tool => |*tool| {
+            .tool => |tool| {
                 tool.group_open = !tool.group_open;
                 self.generation +%= 1;
             },
@@ -831,7 +965,7 @@ pub const Transcript = struct {
             return;
         }
         switch (self.items.items[index]) {
-            .tool => |*tool| {
+            .tool => |tool| {
                 tool.open = !tool.open;
                 self.generation +%= 1;
             },
@@ -855,7 +989,7 @@ pub const Transcript = struct {
     pub fn toggleFull(self: *Transcript, index: usize) bool {
         if (index >= self.items.items.len) return false;
         switch (self.items.items[index]) {
-            .tool => |*tool| {
+            .tool => |tool| {
                 tool.full = !tool.full;
                 self.generation +%= 1;
                 return true;
@@ -881,20 +1015,16 @@ pub const Transcript = struct {
         result: ui_content.Body,
     ) void {
         if (call_id.len == 0) return;
-        const rendered = blk: {
-            self.items.lockPointers();
-            defer self.items.unlockPointers();
-            const tool = self.findToolResult(call_id) orelse return;
-            tool.job_running = status == null;
-            tool.job_status = status;
-            tool.job_code = code;
-            const has_body = status != null and result.len > 0;
-            if (has_body) self.setJobBody(tool, result);
-            tool.revision +%= 1;
-            self.generation +%= 1;
-            break :blk has_body;
-        };
-        if (rendered) self.drainSyntaxNotice();
+        const tool = self.findToolResult(call_id) orelse return;
+        tool.job_running = status == null;
+        tool.job_status = status;
+        tool.job_code = code;
+        if (isRunning(tool)) self.addRunning(tool) else self.removeRunning(tool);
+        const has_body = status != null and result.len > 0;
+        if (has_body) self.setJobBody(tool, result);
+        tool.revision +%= 1;
+        self.generation +%= 1;
+        if (has_body) self.drainSyntaxNotice();
     }
 
     fn setToolProgress(self: *Transcript, tool: *ToolResult, text: []const u8, display: ui_content.Block) void {
@@ -920,8 +1050,6 @@ pub const Transcript = struct {
     }
 
     pub fn setAgentLine(self: *Transcript, call_id: []const u8, text: []const u8) !void {
-        self.items.lockPointers();
-        defer self.items.unlockPointers();
         const tool = self.findToolResult(call_id) orelse return;
         if (std.mem.eql(u8, tool.agent_line, text)) return;
         const copy = try self.gpa.dupe(u8, text);
@@ -956,26 +1084,22 @@ pub const Transcript = struct {
         return true;
     }
 
-    pub fn setActionHints(self: *Transcript, index: usize, hints: []const ToolResult.ActionHint) !void {
-        if (index >= self.items.items.len or self.items.items[index] != .tool) return;
-        const tool = &self.items.items[index].tool;
+    pub fn setActionHints(self: *Transcript, tool: *ToolResult, hints: []const ToolResult.ActionHint) !void {
         if (sameActionHints(tool.action_hints, hints)) return;
         const copy = try dupeActionHints(self.gpa, hints);
         freeActionHints(self.gpa, tool.action_hints);
         tool.action_hints = copy;
-        if (self.tool_action_hover) |hover| {
-            if (hover.index == index and hover.action_index >= copy.len) {
-                self.tool_action_hover = null;
-            }
-        }
+        if (!self.prepending) if (self.tool_action_hover) |hover| {
+            const items = self.items.items;
+            const hovered = hover.index < items.len and items[hover.index] == .tool and items[hover.index].tool == tool;
+            if (hovered and hover.action_index >= copy.len) self.tool_action_hover = null;
+        };
         tool.revision +%= 1;
         self.generation +%= 1;
     }
 
     pub fn setJobProgress(self: *Transcript, call_id: []const u8, text: []const u8, display: ui_content.Block) void {
         if (call_id.len == 0) return;
-        self.items.lockPointers();
-        defer self.items.unlockPointers();
         const tool = self.findToolResult(call_id) orelse return;
         if (!tool.job_running) return;
         self.setToolProgress(tool, text, display);
@@ -991,25 +1115,21 @@ pub const Transcript = struct {
         result: ui_content.Body,
     ) void {
         if (call_id.len == 0) return;
-        const rendered = blk: {
-            self.items.lockPointers();
-            defer self.items.unlockPointers();
-            const tool = self.findToolResult(call_id) orelse return;
-            tool.job_running = false;
-            tool.job_status = status;
-            tool.job_code = code;
-            if (result.len > 0) {
-                self.setJobBody(tool, result);
-            } else if (tool.output.items.len > 0) {
-                self.setJobPlain(tool, tool.output.items);
-            }
-            tool.output.clearAndFree(self.gpa);
-            self.clearToolProgress(tool);
-            tool.revision +%= 1;
-            self.generation +%= 1;
-            break :blk result.len > 0;
-        };
-        if (rendered) self.drainSyntaxNotice();
+        const tool = self.findToolResult(call_id) orelse return;
+        tool.job_running = false;
+        tool.job_status = status;
+        tool.job_code = code;
+        if (!isRunning(tool)) self.removeRunning(tool);
+        if (result.len > 0) {
+            self.setJobBody(tool, result);
+        } else if (tool.output.items.len > 0) {
+            self.setJobPlain(tool, tool.output.items);
+        }
+        tool.output.clearAndFree(self.gpa);
+        self.clearToolProgress(tool);
+        tool.revision +%= 1;
+        self.generation +%= 1;
+        if (result.len > 0) self.drainSyntaxNotice();
     }
 
     fn setJobBody(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
@@ -1038,56 +1158,102 @@ pub const Transcript = struct {
     /// and the call row itself, and returns its item index.
     pub fn openCall(self: *Transcript, call_id: []const u8) ?usize {
         if (call_id.len == 0) return null;
-        var found: ?usize = null;
-        var index = self.items.items.len;
-        while (index > 0) {
-            index -= 1;
-            switch (self.items.items[index]) {
-                .tool => |*tool| if (std.mem.eql(u8, tool.id, call_id)) {
-                    tool.open = true;
-                    self.generation +%= 1;
-                    found = index;
-                    break;
-                },
-                else => {},
-            }
+        const tool = self.tools_by_id.get(call_id) orelse return null;
+        const target = self.indexOfTool(tool) orelse return null;
+        tool.open = true;
+        if (groupable(tool)) {
+            const head = self.groupHead(target);
+            self.items.items[head].tool.group_open = true;
         }
-        const target = found orelse return null;
-        if (self.items.items[target] == .tool and groupable(&self.items.items[target].tool)) {
-            var head = target;
-            while (head > 0) : (head -= 1) {
-                if (self.items.items[head - 1] != .tool or !groupable(&self.items.items[head - 1].tool)) break;
-            }
-            if (self.items.items[head] == .tool) self.items.items[head].tool.group_open = true;
-        }
+        self.generation +%= 1;
         return target;
     }
 
     pub fn hasCall(self: *const Transcript, call_id: []const u8) bool {
-        if (call_id.len == 0) return false;
-        var index = self.items.items.len;
-        while (index > 0) {
-            index -= 1;
-            switch (self.items.items[index]) {
-                .tool => |tool| if (std.mem.eql(u8, tool.id, call_id)) return true,
-                else => {},
-            }
-        }
-        return false;
+        return call_id.len > 0 and self.tools_by_id.contains(call_id);
     }
 
     fn findToolResult(self: *Transcript, call_id: []const u8) ?*ToolResult {
-        var index = self.items.items.len;
-        while (index > 0) {
-            index -= 1;
-            switch (self.items.items[index]) {
-                .tool => |*tool| if (std.mem.eql(u8, tool.id, call_id)) {
-                    return tool;
-                },
-                else => {},
-            }
+        return self.tools_by_id.get(call_id);
+    }
+
+    /// Adds a tool call at `pos` in `items`. The transcript takes ownership
+    /// of the call's data.
+    pub fn insertTool(self: *Transcript, pos: usize, tool: ToolResult) std.mem.Allocator.Error!void {
+        std.debug.assert(pos <= self.items.items.len);
+        try insert_tool_tw.check(.items);
+        try self.items.ensureUnusedCapacity(self.gpa, 1);
+        try insert_tool_tw.check(.index);
+        try self.tools_by_id.ensureUnusedCapacity(self.gpa, 1);
+        try insert_tool_tw.check(.running);
+        try self.running_tools.ensureTotalCapacity(self.gpa, self.tool_count + 1);
+        try insert_tool_tw.check(.pool);
+        const record = try self.tool_pool.create(self.gpa);
+        record.* = tool;
+        const entry = self.tools_by_id.getOrPutAssumeCapacity(record.id);
+        entry.key_ptr.* = record.id;
+        entry.value_ptr.* = record;
+        if (isRunning(record)) self.running_tools.appendAssumeCapacity(record);
+        self.items.insertAssumeCapacity(pos, .{ .tool = record });
+        self.tool_count += 1;
+        if (!self.prepending) {
+            if (self.tool_action_hover) |*hover| if (pos <= hover.index) {
+                hover.index += 1;
+            };
+            if (self.opened) |*opened| if (pos <= opened.*) {
+                opened.* += 1;
+            };
         }
-        return null;
+        self.generation +%= 1;
+    }
+
+    /// Adds a tool call at the end of `items`.
+    pub fn appendTool(self: *Transcript, tool: ToolResult) std.mem.Allocator.Error!void {
+        return self.insertTool(self.items.items.len, tool);
+    }
+
+    /// Returns the running tool calls and the calls with a running background
+    /// job. Active foreground calls are ordered by `tool_start` arrival.
+    pub fn runningTools(self: *const Transcript) []const *ToolResult {
+        return self.running_tools.items;
+    }
+
+    /// Removes `item` from the transcript's indexes and frees its resources.
+    fn dropItem(self: *Transcript, item: Item) void {
+        switch (item) {
+            .tool => |tool| {
+                if (self.tools_by_id.get(tool.id)) |found| {
+                    if (found == tool) _ = self.tools_by_id.remove(tool.id);
+                }
+                self.removeRunning(tool);
+                item.deinit(self.gpa);
+                self.tool_pool.destroy(tool);
+            },
+            else => item.deinit(self.gpa),
+        }
+    }
+
+    fn isRunning(tool: *const ToolResult) bool {
+        return tool.state == .running or tool.job_running;
+    }
+
+    fn addRunning(self: *Transcript, tool: *ToolResult) void {
+        if (std.mem.findScalar(*ToolResult, self.running_tools.items, tool) != null) return;
+        std.debug.assert(self.running_tools.items.len < self.running_tools.capacity);
+        self.running_tools.appendAssumeCapacity(tool);
+    }
+
+    fn removeRunning(self: *Transcript, tool: *ToolResult) void {
+        if (std.mem.findScalar(*ToolResult, self.running_tools.items, tool)) |index| {
+            _ = self.running_tools.orderedRemove(index);
+        }
+    }
+
+    fn moveRunningToBack(self: *Transcript, tool: *ToolResult) void {
+        const index = std.mem.findScalar(*ToolResult, self.running_tools.items, tool) orelse return;
+        if (index + 1 == self.running_tools.items.len) return;
+        _ = self.running_tools.orderedRemove(index);
+        self.running_tools.appendAssumeCapacity(tool);
     }
 
     pub const Thinking = struct {
@@ -1152,7 +1318,7 @@ pub const Transcript = struct {
         user: User,
         assistant: Reply,
         thinking: Thinking,
-        tool: ToolResult,
+        tool: *ToolResult,
         notice: protocol.Notice,
         compaction: protocol.Compaction,
         /// Something that happened outside the conversation. The model gets it as an event.
@@ -1160,7 +1326,7 @@ pub const Transcript = struct {
         /// User-facing visual or rich content displayed inline in the transcript.
         display: Display,
 
-        pub fn deinit(self: Item, gpa: std.mem.Allocator) void {
+        fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
                 .user => |user| {
                     owned.deinit(gpa, user.prompt);
@@ -1405,6 +1571,36 @@ test "nested calls go after their parent call while other items append at the en
     try testing.expectEqualStrings("b", items[3].tool.id);
     try testing.expectEqualStrings("x/1", items[4].tool.id);
     try testing.expectEqualStrings("done", items[5].assistant.text.items);
+}
+
+fn expectRunning(transcript: *const Transcript, ids: []const []const u8) !void {
+    const running = transcript.runningTools();
+    try testing.expectEqual(ids.len, running.len);
+    for (running, ids) |tool, id| try testing.expectEqualStrings(id, tool.id);
+}
+
+test "the transcript lists running calls and calls with a running background job" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "a"));
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "text") });
+    transcript.apply(try makeCall(gpa, "b"));
+    transcript.apply(try nestedCall(gpa, "a/1", "a"));
+    try expectRunning(&transcript, &.{ "a", "b", "a/1" });
+
+    transcript.apply(try makeResult(gpa, "a", "done", "", false));
+    try expectRunning(&transcript, &.{ "b", "a/1" });
+
+    transcript.startJob("b", null, null, &.{});
+    transcript.apply(try makeResult(gpa, "b", "started", "", false));
+    try expectRunning(&transcript, &.{ "b", "a/1" });
+    transcript.endJob("b", .completed, 0, &.{});
+    try expectRunning(&transcript, &.{"a/1"});
+
+    transcript.clear();
+    try expectRunning(&transcript, &.{});
 }
 
 fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !protocol.Message {
@@ -1657,7 +1853,7 @@ test "the output of a running call grows until its result, which shows from its 
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
-    const tool = &transcript.items.items[0].tool;
+    const tool = transcript.items.items[0].tool;
     try testing.expectEqual(std.math.maxInt(u32), tool.scroll);
     transcript.apply(try makeOutput(gpa, "call-1", "one\n"));
     transcript.apply(try makeOutput(gpa, "call-1", "bad \xff\n"));
@@ -1940,4 +2136,111 @@ test "syntax notice during job updates does not invalidate tool pointer" {
     }};
     transcript.endJob("call-2", .completed, 0, job_body_2);
     try testing.expectEqualStrings("job-end-body", transcript.findToolResult("call-2").?.expanded.text);
+}
+
+test "tool_call OOM at every insertTool tripwire point frees call.body without double-free or leak" {
+    const gpa = testing.allocator;
+    for (std.enums.values(Transcript.insert_tool_tw.FailPoint)) |point| {
+        defer Transcript.insert_tool_tw.reset();
+        var transcript = Transcript.init(gpa);
+        defer transcript.deinit();
+
+        Transcript.insert_tool_tw.errorAlways(point, error.OutOfMemory);
+        const entries = try gpa.alloc(ui_content.Bundle.Entry, 1);
+        entries[0] = .{
+            .mime = try gpa.dupe(u8, ui_content.mime_plain),
+            .value = .{ .text = try gpa.dupe(u8, "const x = 1;") },
+        };
+        const body = try gpa.alloc(ui_content.Part, 1);
+        body[0] = .{ .bundle = .{ .entries = entries } };
+        transcript.apply(.{ .tool_call = .{
+            .id = try gpa.dupe(u8, "call-oom"),
+            .name = try gpa.dupe(u8, "edit"),
+            .summary = try .init(gpa, &.{.{ .text = "edit" }}),
+            .body = body,
+        } });
+        try Transcript.insert_tool_tw.end(.reset);
+        try testing.expectEqual(0, transcript.items.items.len);
+        try testing.expect(!transcript.hasCall("call-oom"));
+        try testing.expectEqual(0, transcript.runningTools().len);
+    }
+}
+
+test "finishPrepend OOM at every tripwire point discards staged tail without leaks" {
+    const gpa = testing.allocator;
+    for (std.enums.values(Transcript.finish_prepend_tw.FailPoint)) |point| {
+        defer Transcript.finish_prepend_tw.reset();
+        var transcript = Transcript.init(gpa);
+        defer transcript.deinit();
+
+        transcript.apply(try makeCall(gpa, "live-1"));
+        transcript.beginPrepend();
+        transcript.apply(try makeCall(gpa, "old-1"));
+
+        Transcript.finish_prepend_tw.errorAlways(point, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, transcript.finishPrepend(true));
+        try Transcript.finish_prepend_tw.end(.reset);
+        try testing.expect(!transcript.prepending);
+        try testing.expect(transcript.hasCall("old-1"));
+        try testing.expect(!transcript.hasCall("live-1"));
+        try testing.expectEqual(1, transcript.runningTools().len);
+        try testing.expectEqualStrings("old-1", transcript.runningTools()[0].id);
+    }
+}
+
+test "prepend replay preserves running_tools order, newest-wins tools_by_id, and shifts hover" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "shared"));
+    transcript.apply(try makeResult(gpa, "shared", "new-result", "new-result", false));
+    transcript.apply(try makeCall(gpa, "live"));
+    transcript.tool_action_hover = .{ .index = 1, .action_index = 0 };
+
+    transcript.beginPrepend();
+    transcript.apply(try makeCall(gpa, "old-unfinished"));
+    transcript.apply(try makeCall(gpa, "shared"));
+    transcript.apply(try makeResult(gpa, "shared", "old-result", "old-result", false));
+
+    const added = try transcript.finishPrepend(true);
+    try testing.expectEqual(2, added);
+    try testing.expectEqual(4, transcript.items.items.len);
+    try testing.expectEqualStrings("new-result", transcript.findToolResult("shared").?.summary.text);
+    try testing.expectEqual(2, transcript.runningTools().len);
+    try testing.expectEqualStrings("old-unfinished", transcript.runningTools()[0].id);
+    try testing.expectEqualStrings("live", transcript.runningTools()[1].id);
+    try testing.expectEqual(@as(?usize, 3), if (transcript.tool_action_hover) |h| h.index else null);
+}
+
+test "nextGroupRevealAt respects failed group splits, notices, nested calls, and hidden thinking" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "c1"));
+    transcript.apply(try makeResult(gpa, "c1", "fail", "fail", true));
+    transcript.apply(try makeCall(gpa, "c2"));
+    transcript.apply(try makeResult(gpa, "c2", "ok", "ok", false));
+    transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "note") } });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hmm") });
+    transcript.apply(try makeCall(gpa, "c3"));
+    transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "c3"), .started_ms = 1000, .actions = &.{} } });
+    transcript.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "nested"),
+        .parent = try gpa.dupe(u8, "c3"),
+        .name = try gpa.dupe(u8, "read"),
+        .summary = try .init(gpa, &.{.{ .text = "nested" }}),
+    } });
+    transcript.apply(.{ .tool_start = .{
+        .call_id = try gpa.dupe(u8, "nested"),
+        .started_ms = 1050,
+        .actions = &.{},
+    } });
+
+    try testing.expectEqual(@as(?i64, 1000 + Transcript.running_delay_ms), transcript.nextGroupRevealAt(1010));
+    try testing.expectEqual(@as(?i64, null), transcript.nextGroupRevealAt(1000 + Transcript.running_delay_ms));
+
+    transcript.thinking = .collapsed;
+    try testing.expectEqual(@as(?i64, null), transcript.nextGroupRevealAt(1010));
 }

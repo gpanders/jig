@@ -314,7 +314,7 @@ pub const Heights = struct {
             .compaction => .{ "", true },
             .event => |*event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
             .display => |*disp| .{ if (disp.expanded.text.len > 0) disp.expanded.text else disp.title, disp.open },
-            .tool => |*tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
+            .tool => |tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
         };
     }
 
@@ -342,7 +342,7 @@ pub const Heights = struct {
 /// Whether `item` is open. Null for an item that does not open and close.
 pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
     return switch (item.*) {
-        .tool => |*tool| if (view_tool.expandable(tool)) tool.open else null,
+        .tool => |tool| if (view_tool.expandable(tool)) tool.open else null,
         .thinking => |*thinking| thinking.open,
         .event => |*event| if (event.expandable()) event.open else null,
         .display => |*disp| if (disp.expandable()) disp.open else null,
@@ -922,7 +922,7 @@ const Item = struct {
         surface: vxfw.Surface,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const tool = switch (self.item().*) {
-            .tool => |*tool| tool,
+            .tool => |tool| tool,
             else => return surface,
         };
         if (surface.size.height == 0) return surface;
@@ -1050,7 +1050,7 @@ const Item = struct {
                     try view_text.text(arena, segments, style, true),
                 );
             },
-            .tool => |*shown| {
+            .tool => |shown| {
                 const tool = if (self.one_line and shown.open) closed: {
                     const copy = try arena.create(transcripts.ToolResult);
                     copy.* = shown.*;
@@ -1468,14 +1468,14 @@ test "rowEndCol finds the exclusive end column of non-blank cells across child s
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .state = .ok,
         .name = try testing.allocator.dupe(u8, "bash"),
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
         .summary = try .init(testing.allocator, &.{.{ .text = "0.01s" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
-    } });
+    });
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try item.widget().draw(context(arena, 40));
     try testing.expectEqual(@as(u16, 21), rowEndCol(surface, 0));
@@ -1693,12 +1693,12 @@ test "tool calls in a row have no blank row between them" {
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) } },
     );
-    for (0..2) |_| try transcript.items.append(testing.allocator, .{ .tool = .{
+    for (0..2) |_| try transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
-    } });
+    });
     try transcript.items.append(
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) } },
@@ -1724,13 +1724,13 @@ fn namedCall(
     name: []const u8,
     state: transcripts.State,
 ) !void {
-    try transcript.items.append(gpa, .{ .tool = .{
+    try transcript.appendTool(.{
         .id = try gpa.dupe(u8, id),
         .name = try gpa.dupe(u8, name),
         .state = state,
         .call = try .init(gpa, &.{.{ .text = id }}),
         .expanded = try .init(gpa, &.{.{ .text = "out" }}),
-    } });
+    });
 }
 
 /// The heights of the items' surfaces at a width of 40.
@@ -2060,14 +2060,14 @@ test "a memoized item is laid out again only when it changes" {
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) } },
     );
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
         .summary = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
-    } });
+    });
 
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
@@ -2096,14 +2096,14 @@ test "a memoized item is laid out again only when it changes" {
 test "the estimate of an open call counts at most its limit, unless it shows all its rows" {
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "seq 10" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" }}),
         .open = true,
-    } });
+    });
     var heights: Heights = .init(testing.allocator);
     defer heights.deinit();
     // The separator and the row of the call, then its body in a box.
@@ -2120,14 +2120,14 @@ test "scrolling an open call lays out its row again and not its body" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "seq 10" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" }}),
         .open = true,
-    } });
+    });
 
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
@@ -2155,19 +2155,19 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     var owned = transcripts.Transcript.init(gpa);
     defer owned.deinit();
     owned.setTools(.collapsed);
-    try owned.items.append(gpa, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try gpa.dupe(u8, "p"),
         .name = try gpa.dupe(u8, "lua"),
         .state = .ok,
         .call = try .init(gpa, &.{.{ .text = "run()" }}),
-    } });
-    try owned.items.append(gpa, .{ .tool = .{
+    });
+    try owned.appendTool(.{
         .id = try gpa.dupe(u8, "p/1"),
         .parent = try gpa.dupe(u8, "p"),
         .name = try gpa.dupe(u8, "read"),
         .state = .ok,
         .call = try .init(gpa, &.{.{ .text = "a.txt" }}),
-    } });
+    });
 
     var memo: Memo = .init(gpa);
     defer memo.deinit();
@@ -2185,13 +2185,13 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
         std.mem.trimEnd(u8, try rowOf(arena, try parent_one.widget().draw(context(arena, 40)), 0), " "),
     );
 
-    try owned.items.append(gpa, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try gpa.dupe(u8, "p/2"),
         .parent = try gpa.dupe(u8, "p"),
         .name = try gpa.dupe(u8, "read"),
         .state = .ok,
         .call = try .init(gpa, &.{.{ .text = "b.txt" }}),
-    } });
+    });
     const second_places = try owned.places(arena);
     const parent_two: Item = .{
         .transcript = &owned,
@@ -2206,12 +2206,12 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     );
 
     // Inside an open coalesced group, the head parent call keeps its nested call count.
-    try owned.items.append(gpa, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try gpa.dupe(u8, "q"),
         .name = try gpa.dupe(u8, "read"),
         .state = .ok,
         .call = try .init(gpa, &.{.{ .text = "c.txt" }}),
-    } });
+    });
     owned.setTools(.coalesced);
     owned.toggleGroup(0);
     const group_places = try owned.places(arena);
@@ -2320,13 +2320,13 @@ test "running tool call relays once per second without extra work between" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .running,
         .started_ms = 0,
         .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
-    } });
+    });
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
     var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .now_ms = 10_000 };
@@ -2350,12 +2350,12 @@ test "running call updates spinner mark without re-laying out its body" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .running,
         .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
-    } });
+    });
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
     var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
@@ -2641,7 +2641,7 @@ test "a long reply and an expanded long tool result draw every line" {
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) } },
     );
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
@@ -2652,7 +2652,7 @@ test "a long reply and an expanded long tool result draw every line" {
             testing.allocator,
             &.{ .{ .text = text.items[0..1000] }, .{ .text = text.items[1000..] } },
         ),
-    } });
+    });
 
     const reply = try arena.create(Item);
     reply.* = .{ .transcript = &owned, .index = 0, .separator = false };
@@ -2929,7 +2929,7 @@ test "a call highlights its body the first time it shows open" {
         .summary = .{ .text = "lua" },
         .body = &body,
     }) });
-    const call = &owned.items.items[0].tool;
+    const call = owned.items.items[0].tool;
 
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();

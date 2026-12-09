@@ -1027,17 +1027,10 @@ pub const Tui = struct {
     }
 
     fn syncToolActionHints(self: *Tui, feed: *Feed) !void {
-        var newest_idx: ?usize = null;
-        var idx = feed.transcript.items.items.len;
-        while (idx > 0) {
-            idx -= 1;
-            const item = &feed.transcript.items.items[idx];
-            if (item.* != .tool) continue;
-            const tool = &item.tool;
-            if (tool.state == .running and tool.actions.len > 0) {
-                newest_idx = idx;
-                break;
-            }
+        const running = feed.transcript.runningTools();
+        var newest: ?*const transcripts.ToolResult = null;
+        for (running) |tool| {
+            if (tool.state == .running and tool.actions.len > 0) newest = tool;
         }
         var has_tool_stop = false;
         for (feed.hints) |hint| {
@@ -1050,14 +1043,12 @@ pub const Tui = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const generation = feed.transcript.generation;
-        for (feed.transcript.items.items, 0..) |*item, item_idx| {
-            if (item.* != .tool) continue;
-            const tool = &item.tool;
+        for (running) |tool| {
             if (tool.state != .running or tool.actions.len == 0) {
-                try feed.transcript.setActionHints(item_idx, &.{});
+                try feed.transcript.setActionHints(tool, &.{});
                 continue;
             }
-            const is_newest = newest_idx != null and newest_idx.? == item_idx;
+            const is_newest = newest == tool;
             var built: std.ArrayList(transcripts.ToolResult.ActionHint) = .empty;
             for (tool.actions) |tool_action| {
                 const is_generic_stop = std.mem.eql(u8, tool_action.name, actions.tool_stop.name);
@@ -1073,7 +1064,7 @@ pub const Tui = struct {
                     try built.append(arena, .{ .name = tool_action.name, .label = tool_action.label, .key = "" });
                 }
             }
-            try feed.transcript.setActionHints(item_idx, built.items);
+            try feed.transcript.setActionHints(tool, built.items);
         }
         if (feed.transcript.generation == generation) return;
         self.screen.last = null;
@@ -1418,7 +1409,7 @@ pub const Tui = struct {
                         feed.replaying = false;
                         feed.replay_cursor = re.cursor;
                         feed.loading_replay_id = null;
-                        if (feed.prepending) {
+                        if (feed.transcript.prepending) {
                             try self.finishPrepend(feed);
                         } else {
                             self.syncTranscriptJobs(feed);
@@ -1526,7 +1517,7 @@ pub const Tui = struct {
                         self.dropFrames(feed);
                         const id = call.id.ptr;
                         feed.transcript.apply(update);
-                        if (!feed.prepending) {
+                        if (!feed.transcript.prepending) {
                             const items = feed.transcript.items.items;
                             var at = items.len;
                             while (at > 0) {
@@ -1609,7 +1600,7 @@ pub const Tui = struct {
             .core_ended => |output| {
                 self.cancelPendingKeys();
                 for (self.workspace.panes.items) |pane| {
-                    pane.feed.discardPrepend(self.gpa);
+                    pane.feed.transcript.discardPrepend();
                     pane.feed.replaying = false;
                     pane.feed.replay_cursor = null;
                     pane.feed.loading_replay_id = null;
@@ -1791,7 +1782,7 @@ pub const Tui = struct {
     }
 
     fn resetTranscript(self: *Tui, feed: *Feed, mode: enum { all, keep_notices }) void {
-        feed.discardPrepend(self.gpa);
+        feed.transcript.discardPrepend();
         feed.replaying = false;
         feed.replay_cursor = null;
         feed.loading_replay_id = null;
@@ -1882,31 +1873,12 @@ pub const Tui = struct {
     }
 
     fn beginPrepend(self: *Tui, feed: *Feed) void {
-        feed.discardPrepend(self.gpa);
-        feed.prepend_tail = feed.transcript.items;
-        feed.prepend_held = feed.transcript.held;
-        feed.transcript.items = .empty;
-        feed.transcript.held = .empty;
-        feed.transcript.running = false;
-        feed.transcript.open_kind = null;
-        feed.prepending = true;
+        _ = self;
+        feed.transcript.beginPrepend();
     }
 
     fn finishPrepend(self: *Tui, feed: *Feed) !void {
-        feed.prepending = false;
-        feed.transcript.release();
-        const added = feed.transcript.items.items.len;
-        feed.transcript.items.ensureUnusedCapacity(self.gpa, feed.prepend_tail.items.len) catch |err| {
-            feed.discardPrepend(self.gpa);
-            return err;
-        };
-        feed.transcript.items.appendSliceAssumeCapacity(feed.prepend_tail.items);
-        feed.prepend_tail.deinit(self.gpa);
-        feed.prepend_tail = .empty;
-        feed.transcript.held = feed.prepend_held;
-        feed.prepend_held = .empty;
-        feed.transcript.running = feed.status.run != null;
-        feed.transcript.generation +%= 1;
+        const added = try feed.transcript.finishPrepend(feed.status.run != null);
         for (self.workspace.panes.items) |pane| {
             if (pane.feed == feed) pane.view.prepended(added);
         }
@@ -1949,7 +1921,7 @@ pub const Tui = struct {
             pane.view.retry_text = null;
         }
         for (self.workspace.feeds.items) |feed| {
-            feed.discardPrepend(self.gpa);
+            feed.transcript.discardPrepend();
             feed.replaying = false;
             feed.replay_cursor = null;
             feed.loading_replay_id = null;
@@ -2438,6 +2410,7 @@ pub const Tui = struct {
         const made = try arena.alloc(chrome.Row, footer_rows.len);
         for (footer_rows, made) |row, *segments| segments.* = try chrome.expandRow(arena, row, status);
         self.screen.footer_rows = made;
+        for (self.workspace.feeds.items) |feed| try self.syncToolActionHints(feed);
         const editor = self.options.editor orelse tui_options.default_editor;
         for (self.workspace.panes.items) |pane| {
             var shown = if (pane.feed == self.pane.feed) status else try self.feedStatus(arena, pane.feed);
@@ -2446,7 +2419,6 @@ pub const Tui = struct {
                 try chrome.expandRow(arena, editor.top, shown),
                 try chrome.expandRow(arena, editor.bottom, shown),
             };
-            try self.syncToolActionHints(pane.feed);
             pane.view.queued_hint = try self.formatQueuedHints(arena, pane.feed);
             pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
             pane.bar = try self.paneBar(arena, pane.feed, status.now_ms, &changes_at);
@@ -2758,25 +2730,20 @@ pub const Tui = struct {
         const view = &pane.view;
         for (view.borders) |row| fastest = fastestIn(row, fastest);
         for (view.job_rows) |row| fastest = fastestIn(row.segments, fastest);
-        const items = pane.feed.transcript.items.items;
+        const running = pane.feed.transcript.runningTools();
         if (view.look.background.interval_ms) |bg_ms| {
-            for (items) |item| switch (item) {
-                .tool => |tool| if (tool.visualState() == .background) {
-                    fastest = @min(bg_ms, fastest orelse bg_ms);
-                    break;
-                },
-                else => {},
-            };
+            for (running) |tool| {
+                if (tool.visualState() != .background) continue;
+                fastest = @min(bg_ms, fastest orelse bg_ms);
+                break;
+            }
         }
-        // Outside a run, a call that still shows as running is stale.
         if (pane.feed.status.run == null) return fastest;
-        for (items) |item| switch (item) {
-            .tool => |tool| if (tool.state == .running) {
-                const ms = view.look.running.interval_ms;
-                return @min(ms, fastest orelse ms);
-            },
-            else => {},
-        };
+        for (running) |tool| {
+            if (tool.state != .running) continue;
+            const ms = view.look.running.interval_ms;
+            return @min(ms, fastest orelse ms);
+        }
         return fastest;
     }
 
@@ -8439,7 +8406,7 @@ test "a replay updates running tools' action hints only on replay_end" {
         .started_ms = 1000,
         .actions = tool_actions,
     } });
-    const tool = &harness.tui.pane.feed.transcript.items.items[0].tool;
+    const tool = harness.tui.pane.feed.transcript.items.items[0].tool;
     try testing.expectEqual(0, tool.action_hints.len);
 
     try harness.apply(.{ .replay_end = .{} });
@@ -8455,9 +8422,40 @@ test "resync mid-replay clears replaying and restores chrome updates" {
     try harness.apply(.{ .replay_start = .{} });
     try testing.expect(harness.tui.pane.feed.replaying);
 
-    try harness.apply(.resync);
+    try harness.apply(.{ .resync = {} });
     try testing.expect(!harness.tui.pane.feed.replaying);
     try testing.expect(harness.tui.needsFrame());
+}
+
+test "tool action hints follow tool_start order across sibling and nested calls" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try harness.allow(&.{ "tool.stop", "interrupt" });
+
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "first" }}),
+    } });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c2"),
+        .name = try dupe("bash"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "second" }}),
+    } });
+
+    const a2 = try testing.allocator.alloc(protocol.Action, 1);
+    a2[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    try harness.apply(.{ .tool_start = .{ .call_id = try dupe("c2"), .started_ms = 1000, .actions = a2 } });
+
+    const a1 = try testing.allocator.alloc(protocol.Action, 1);
+    a1[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    try harness.apply(.{ .tool_start = .{ .call_id = try dupe("c1"), .started_ms = 1100, .actions = a1 } });
+
+    const c1 = harness.tui.pane.feed.transcript.items.items[0].tool;
+    const c2 = harness.tui.pane.feed.transcript.items.items[1].tool;
+    try testing.expect(c1.action_hints.len == 1 and c1.action_hints[0].key.len > 0);
+    try testing.expect(c2.action_hints.len == 1 and c2.action_hints[0].key.len == 0);
 }
 
 test "replay_start replaces pre-replay transcript items without dropping notices" {
@@ -8570,11 +8568,18 @@ test "core ending during a prepend replay frees staged items cleanly" {
     const tui = harness.tui;
 
     try harness.apply(.{ .user_message = .{ .text = try dupe("existing"), .time = 20 } });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
+    } });
     try harness.apply(.{ .replay_start = .{ .prepend = true } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("partial earlier"), .time = 10 } });
 
     try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
     try testing.expect(tui.needsFrame());
+    try testing.expectEqual(0, tui.pane.feed.transcript.runningTools().len);
+    try testing.expect(tui.pane.feed.transcript.tools_by_id.get("c1") == null);
 }
 
 test "streaming deltas pace to 60fps while interactive and non-delta events draw immediately" {
@@ -8908,14 +8913,14 @@ test "returned prompts replace a draft that is only whitespace" {
 }
 
 fn appendTool(tui: *Tui) !void {
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .state = .ok,
         .name = try testing.allocator.dupe(u8, "bash"),
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
         .summary = try .init(testing.allocator, &.{.{ .text = "0.01s" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
-    } });
+    });
 }
 
 test "the TUI tells the terminal whether it works, waits for an answer, failed or finished unseen" {
@@ -9316,13 +9321,13 @@ test "a drag with ctrl held gives each tool call it moves over the state that th
 }
 
 fn appendCall(tui: *Tui, id: []const u8, name: []const u8, call: []const u8) !void {
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, id),
         .state = .ok,
         .name = try testing.allocator.dupe(u8, name),
         .call = try .init(testing.allocator, &.{.{ .text = call }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
-    } });
+    });
 }
 
 test "wheel scrolling and key input preserve selection" {
@@ -9638,14 +9643,14 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) } },
     );
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "seq 10" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" }}),
         .open = true,
-    } });
+    });
     var screen: Fixture = undefined;
     try screen.init(13, 40);
     defer screen.deinit();
@@ -9697,7 +9702,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
 
     // A running call follows the end of its output. A turn up stops that, and a
     // turn down to the end follows the end again.
-    const tool = &tui.pane.feed.transcript.items.items[1].tool;
+    const tool = tui.pane.feed.transcript.items.items[1].tool;
     tool.state = .running;
     tool.output = .fromOwnedSlice(try testing.allocator.dupe(u8, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
     tool.scroll = std.math.maxInt(u32);
@@ -9907,14 +9912,14 @@ test "clicking open call icon toggles between full output and row limit" {
     look.open_call_rows = 4;
     tui.pane.view.setLook(look);
     tui.screen.setLook(look);
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "seq 6" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6" }}),
         .open = true,
-    } });
+    });
     var screen: Fixture = undefined;
     try screen.init(16, 40);
     defer screen.deinit();
@@ -10412,19 +10417,19 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     });
     var big_body: std.ArrayList(u8) = .empty;
     for (0..30) |i| try big_body.print(testing.allocator, "line {d}\n", .{i});
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, "c1"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .call = .{},
         .state = .ok,
         .expanded = .{ .text = try big_body.toOwnedSlice(testing.allocator) },
-    } });
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
+    });
+    try tui.pane.feed.transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, "c2"),
         .name = try testing.allocator.dupe(u8, "read"),
         .call = .{},
         .state = .ok,
-    } });
+    });
     try tui.pane.feed.transcript.items.append(testing.allocator, .{ .assistant = .{
         .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "All **done**")),
     } });
@@ -11236,7 +11241,7 @@ test "tool action icon hover clears when the pointer moves away" {
         .started_ms = now_ms - 5000,
         .actions = actions_slice,
     } });
-    try tui.pane.feed.transcript.setActionHints(0, &.{
+    try tui.pane.feed.transcript.setActionHints(tui.pane.feed.transcript.items.items[0].tool, &.{
         .{ .name = "tool.stop", .label = "Stop", .key = "alt+x" },
         .{ .name = "tool.background", .label = "Background", .key = "alt+b" },
     });

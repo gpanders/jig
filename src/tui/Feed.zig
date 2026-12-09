@@ -40,12 +40,6 @@ replaying: bool = false,
 replay_cursor: ?u64 = null,
 /// Request id of an in-flight earlier replay page, or null when idle.
 loading_replay_id: ?protocol.RequestId = null,
-/// True while staging messages for a prepended replay page.
-prepending: bool = false,
-/// Existing transcript items saved while staging a prepended page.
-prepend_tail: std.ArrayList(transcripts.Transcript.Item) = .empty,
-/// Existing held asides saved while staging a prepended page.
-prepend_held: std.ArrayList(transcripts.Transcript.Item) = .empty,
 
 /// Allocates a feed with `gpa`. `destroy` frees it.
 pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allocator.Error!*Feed {
@@ -56,7 +50,6 @@ pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allo
 }
 
 pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
-    self.discardPrepend(gpa);
     if (self.agent.len > 0) gpa.free(self.agent);
     self.transcript.deinit();
     self.uploads.deinit(gpa);
@@ -68,17 +61,6 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     if (self.available) |message| message.deinit(gpa);
     actions.freeList(gpa, self.hints);
     gpa.destroy(self);
-}
-
-/// Drops the items saved for a prepended replay page.
-pub fn discardPrepend(self: *Feed, gpa: std.mem.Allocator) void {
-    for (self.prepend_tail.items) |*item| item.deinit(gpa);
-    self.prepend_tail.deinit(gpa);
-    self.prepend_tail = .empty;
-    for (self.prepend_held.items) |*item| item.deinit(gpa);
-    self.prepend_held.deinit(gpa);
-    self.prepend_held = .empty;
-    self.prepending = false;
 }
 
 pub fn freeQueued(gpa: std.mem.Allocator, prompt: protocol.QueuedPrompt) void {

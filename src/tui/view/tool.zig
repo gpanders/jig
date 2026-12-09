@@ -432,7 +432,7 @@ const ActionButton = struct {
             if (self.place.index < transcript.items.items.len and
                 transcript.items.items[self.place.index] == .tool)
             {
-                const tool = &transcript.items.items[self.place.index].tool;
+                const tool = transcript.items.items[self.place.index].tool;
                 if (self.action_index < tool.action_hints.len) {
                     transcript.tool_action_click = .{
                         .call_id = tool.id,
@@ -492,7 +492,7 @@ const Region = struct {
         const items = place.transcript.items.items;
         if (place.index >= items.len) return;
         const tool = switch (items[place.index]) {
-            .tool => |*tool| tool,
+            .tool => |tool| tool,
             else => return,
         };
         if (self.max == 0) return;
@@ -1269,14 +1269,14 @@ test "a running call renders stop and background icons and records action clicks
         .started_ms = 10_000,
         .actions = &.{},
     } });
-    try transcript.setActionHints(0, &.{
+    try transcript.setActionHints(transcript.items.items[0].tool, &.{
         .{ .name = "tool.stop", .label = "Stop", .key = "alt+x" },
         .{ .name = "tool.background", .label = "Run in background", .key = "alt+b" },
     });
 
     const drawn = try (try widget(
         arena,
-        &transcript.items.items[0].tool,
+        transcript.items.items[0].tool,
         &themes.default,
         13_000,
         .{ .place = .{ .transcript = &transcript, .index = 0 } },

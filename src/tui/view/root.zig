@@ -1368,7 +1368,7 @@ pub const View = struct {
         const focused = self.focus orelse return false;
         if (focused.group or focused.index >= transcript.items.items.len) return false;
         const tool = switch (transcript.items.items[focused.index]) {
-            .tool => |*tool| if (tool.open) tool else return false,
+            .tool => |tool| if (tool.open) tool else return false,
             else => return false,
         };
         var max_scroll: ?u32 = null;
@@ -1520,7 +1520,7 @@ const Draw = struct {
             .expanded = content.Block.init(testing.allocator, &.{.{ .text = expanded }}) catch unreachable,
             .open = open,
         };
-        self.transcript.items.append(testing.allocator, .{ .tool = item }) catch unreachable;
+        self.transcript.appendTool(item) catch unreachable;
     }
 
     fn notice(self: *Draw, kind: protocol.Notice.Kind, text: []const u8) void {
@@ -2360,7 +2360,7 @@ test "a selection from the call of a box into its result copies both" {
     look.open_call_rows = 4;
     draw_state.setLook(look);
     draw_state.tool("bash", "seq 6", .ok, "", "1\n2\n3\n4\n5\n6", true);
-    const tool = &draw_state.transcript.items.items[0].tool;
+    const tool = draw_state.transcript.items.items[0].tool;
     tool.call_expanded = try .init(testing.allocator, &.{.{ .text = "cd src\nseq 6" }});
     try draw_state.redraw();
 
