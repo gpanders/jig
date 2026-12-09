@@ -32,6 +32,19 @@ const iteration_max = 1 << 12;
 
 pub const Mode = enum { sample, once };
 
+pub const Benchmark = struct {
+    name: []const u8,
+    run: *const fn (*Harness) anyerror!Result,
+};
+
+/// Benchmarks of one operation at different sizes or settings.
+pub const Family = struct {
+    name: []const u8,
+    /// One or two plain sentences.
+    description: []const u8,
+    benchmarks: []const Benchmark,
+};
+
 pub const Result = struct {
     iterations: u64,
     /// CPU time of one iteration, in the fastest sample. Null in `once` mode.
@@ -135,6 +148,7 @@ pub const Harness = struct {
 /// The row of the table that one benchmark prints.
 pub const Row = struct {
     name: []const u8,
+    family: *const Family,
     result: Result,
 };
 
@@ -142,6 +156,11 @@ pub fn printHeader(writer: *Io.Writer) !void {
     try writer.print("{s:<32} {s:>8} {s:>13} {s:>13} {s:>10} {s:>11} {s:>12} {s:>12}\n", .{
         "benchmark", "iters", "min us/op", "med us/op", "allocs", "frees", "bytes", "peak",
     });
+}
+
+/// Prints the family's name and description above its rows.
+pub fn printFamily(writer: *Io.Writer, family: *const Family) !void {
+    try writer.print("\n{s}: {s}\n", .{ family.name, family.description });
 }
 
 pub fn printRow(writer: *Io.Writer, row: Row) !void {
@@ -169,6 +188,8 @@ pub fn printJson(writer: *Io.Writer, row: Row) !void {
     const result = row.result;
     try std.json.Stringify.value(.{
         .name = row.name,
+        .family = row.family.name,
+        .description = row.family.description,
         .iterations = result.iterations,
         .cpu_ns_min = result.cpu_ns_min,
         .cpu_ns_median = result.cpu_ns_median,

@@ -1,5 +1,6 @@
-//! Runs the benchmarks, the entry point of `zig build bench`. Each one prints a row: the CPU time of one iteration,
-//! then what it allocated.
+//! Runs the benchmarks, the entry point of `zig build bench`. Each one prints
+//! a row: the CPU time of one iteration, then what it allocated. Benchmarks
+//! are grouped in families. Each family has a short description.
 //!
 //! `zig build bench` runs every benchmark. `--filter text` runs the ones whose
 //! name holds `text`. `--name text` runs the one whose name is `text`.
@@ -22,30 +23,131 @@ const record = @import("bench/record.zig");
 const session = @import("bench/session.zig");
 const session_dirs = @import("src/session/dirs.zig");
 
-const Entry = struct {
-    name: []const u8,
-    run: *const fn (*bench_harness.Harness) anyerror!bench_harness.Result,
+const Family = bench_harness.Family;
+
+const families = [_]Family{
+    .{
+        .name = "journal.open",
+        .description = "Loads a saved session from its journal file. jig does this when it resumes a session.",
+        .benchmarks = &.{
+            .{ .name = "journal.open 1 MB", .run = workloads.journalOpen1 },
+            .{ .name = "journal.open 8 MB", .run = workloads.journalOpen8 },
+            .{ .name = "journal.open 32 MB", .run = workloads.journalOpen32 },
+        },
+    },
+    .{
+        .name = "journal.index",
+        .description = "Scans a journal file for the records on the active branch. " ++
+            "jig does this before it replays a session to a UI.",
+        .benchmarks = &.{.{ .name = "journal.index 8 MB", .run = workloads.journalIndex8 }},
+    },
+    .{
+        .name = "wire",
+        .description = "Encodes or decodes one protocol message between the core and a UI. " ++
+            "The message is a tool result with 100 kB of text.",
+        .benchmarks = &.{
+            .{ .name = "wire.encode 100 kB", .run = workloads.wireEncode },
+            .{ .name = "wire.decode 100 kB", .run = workloads.wireDecode },
+        },
+    },
+    .{
+        .name = "markdown.parse",
+        .description = "Parses a 2000-line Markdown reply. The TUI parses each reply before it draws it.",
+        .benchmarks = &.{.{ .name = "markdown.parse 2000 lines", .run = workloads.markdownParse }},
+    },
+    .{
+        .name = "sse",
+        .description = "Parses a streamed model response into text, thinking and tool calls. " ++
+            "One stream uses the Chat Completions format. The other uses the Anthropic Messages format.",
+        .benchmarks = &.{
+            .{ .name = "sse.chat_completions 43 kB", .run = workloads.sseChatCompletions },
+            .{ .name = "sse.anthropic tools 1.6 kB", .run = workloads.sseAnthropic },
+        },
+    },
+    .{
+        .name = "request.encode",
+        .description = "Encodes the JSON body for one model request. " ++
+            "The request has an 8 kB system prompt, 30 messages and 10 tools.",
+        .benchmarks = &.{.{ .name = "request.encode 30 messages", .run = workloads.requestEncode }},
+    },
+    .{
+        .name = "tools.definitions",
+        .description = "Builds the definitions for the built-in tools. jig sends them with each model request.",
+        .benchmarks = &.{.{ .name = "tools.definitions", .run = workloads.toolDefinitions }},
+    },
+    .{
+        .name = "prompt.render",
+        .description = "Renders the system prompt for one model request from its sections and tool guides.",
+        .benchmarks = &.{.{ .name = "prompt.render", .run = workloads.promptRender }},
+    },
+    .{
+        .name = "turn_start",
+        .description = "Runs the Lua `turn_start` hooks before a model request. " ++
+            "The hooks can change the prompt and the tools. " ++
+            "The name shows how many hooks and tools each benchmark has.",
+        .benchmarks = &.{
+            .{ .name = "turn_start.no_hooks 50 tools", .run = workloads.turnStartNoHooks },
+            .{ .name = "turn_start.1_hook 10 tools", .run = workloads.turnStartOneHook10 },
+            .{ .name = "turn_start.1_hook 50 tools", .run = workloads.turnStartOneHook50 },
+            .{ .name = "turn_start.5_hooks 50 tools", .run = workloads.turnStartFiveHooks50 },
+        },
+    },
+    .{
+        .name = "replay.tui",
+        .description = "Starts a TUI on a 40 MB session and draws its first frame. " ++
+            "This includes attaching, replaying the session, and drawing the first frame.",
+        .benchmarks = &.{.{ .name = "replay.tui 40 MB", .run = replay.tui40 }},
+    },
 };
 
-const entries = [_]Entry{
-    .{ .name = "journal.open 1 MB", .run = workloads.journalOpen1 },
-    .{ .name = "journal.open 8 MB", .run = workloads.journalOpen8 },
-    .{ .name = "journal.open 32 MB", .run = workloads.journalOpen32 },
-    .{ .name = "journal.index 8 MB", .run = workloads.journalIndex8 },
-    .{ .name = "wire.encode 100 kB", .run = workloads.wireEncode },
-    .{ .name = "wire.decode 100 kB", .run = workloads.wireDecode },
-    .{ .name = "markdown.parse 2000 lines", .run = workloads.markdownParse },
-    .{ .name = "sse.chat_completions 43 kB", .run = workloads.sseChatCompletions },
-    .{ .name = "sse.anthropic tools 1.6 kB", .run = workloads.sseAnthropic },
-    .{ .name = "request.encode 30 messages", .run = workloads.requestEncode },
-    .{ .name = "tools.definitions", .run = workloads.toolDefinitions },
-    .{ .name = "prompt.render", .run = workloads.promptRender },
-    .{ .name = "turn_start.no_hooks 50 tools", .run = workloads.turnStartNoHooks },
-    .{ .name = "turn_start.1_hook 10 tools", .run = workloads.turnStartOneHook10 },
-    .{ .name = "turn_start.1_hook 50 tools", .run = workloads.turnStartOneHook50 },
-    .{ .name = "turn_start.5_hooks 50 tools", .run = workloads.turnStartFiveHooks50 },
-    .{ .name = "replay.tui 40 MB", .run = replay.tui40 },
+const Args = struct {
+    filter: []const u8 = "",
+    name: ?[]const u8 = null,
+    json: bool = false,
+    mode: bench_harness.Mode = .sample,
+    revision: ?[]const u8 = null,
+    write_session: ?struct {
+        state: []const u8,
+        cwd: []const u8,
+        megabytes: u32,
+    } = null,
 };
+
+fn parseArgs(argv: []const []const u8) !Args {
+    var args: Args = .{};
+    var index: usize = 1;
+    while (index < argv.len) : (index += 1) {
+        const arg = argv[index];
+        if (std.mem.eql(u8, arg, "--filter")) {
+            index += 1;
+            if (index == argv.len) return error.MissingFilter;
+            args.filter = argv[index];
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            index += 1;
+            if (index == argv.len) return error.MissingName;
+            args.name = argv[index];
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            args.json = true;
+        } else if (std.mem.eql(u8, arg, "--once")) {
+            args.mode = .once;
+        } else if (std.mem.eql(u8, arg, "--record")) {
+            index += 1;
+            if (index == argv.len) return error.MissingRevision;
+            args.revision = argv[index];
+        } else if (std.mem.eql(u8, arg, "--write-session")) {
+            if (index + 3 >= argv.len) return error.MissingArgument;
+            args.write_session = .{
+                .state = argv[index + 1],
+                .cwd = argv[index + 2],
+                .megabytes = try std.fmt.parseInt(u32, argv[index + 3], 10),
+            };
+            index += 3;
+        } else {
+            return error.UnknownArgument;
+        }
+    }
+    return args;
+}
 
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
@@ -53,58 +155,52 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout.interface;
 
     const arena = init.arena.allocator();
-    const argv = try init.minimal.args.toSlice(arena);
-    var filter: []const u8 = "";
-    var name: ?[]const u8 = null;
-    var json = false;
-    var mode: bench_harness.Mode = .sample;
-    var index: usize = 1;
-    while (index < argv.len) : (index += 1) {
-        const arg = argv[index];
-        if (std.mem.eql(u8, arg, "--filter")) {
-            index += 1;
-            if (index == argv.len) return error.MissingFilter;
-            filter = argv[index];
-        } else if (std.mem.eql(u8, arg, "--name")) {
-            index += 1;
-            if (index == argv.len) return error.MissingName;
-            name = argv[index];
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            json = true;
-        } else if (std.mem.eql(u8, arg, "--once")) {
-            mode = .once;
-        } else if (std.mem.eql(u8, arg, "--record")) {
-            index += 1;
-            if (index == argv.len) return error.MissingRevision;
-            var names: [entries.len][]const u8 = undefined;
-            for (entries, &names) |entry, *name_slot| name_slot.* = entry.name;
-            try record.record(arena, init.io, out, &names, argv[index]);
-            return out.flush();
-        } else if (std.mem.eql(u8, arg, "--write-session")) {
-            if (index + 3 >= argv.len) return error.MissingArgument;
-            const megabytes = try std.fmt.parseInt(usize, argv[index + 3], 10);
-            const root = try std.Io.Dir.path.join(arena, &.{ argv[index + 1], "jig", "sessions" });
-            var dir = try session_dirs.openDir(init.io, root, argv[index + 2]);
-            defer dir.close(init.io);
-            try session.write(init.gpa, init.io, dir, megabytes << 20);
-            try out.print("wrote session {s}\n", .{session.id});
-            return out.flush();
-        } else {
-            return error.UnknownArgument;
+    const args = try parseArgs(try init.minimal.args.toSlice(arena));
+
+    if (args.write_session) |target| {
+        const root = try std.Io.Dir.path.join(arena, &.{ target.state, "jig", "sessions" });
+        var dir = try session_dirs.openDir(init.io, root, target.cwd);
+        defer dir.close(init.io);
+        try session.write(init.gpa, init.io, dir, @as(usize, target.megabytes) << 20);
+        try out.print("wrote session {s}\n", .{session.id});
+        return out.flush();
+    }
+
+    if (args.revision) |rev| {
+        try record.record(init.gpa, arena, init.io, out, &families, rev);
+        return out.flush();
+    }
+
+    const ran = try runFamilies(init.gpa, init.io, out, args);
+    try out.flush();
+    if (args.name != null and !ran) return error.UnknownBenchmark;
+}
+
+fn runFamilies(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: Args) !bool {
+    var bench: bench_harness.Harness = .init(gpa, io, args.mode);
+    var ran = false;
+    for (&families) |*family| {
+        var printed = false;
+        for (family.benchmarks) |benchmark| {
+            if (!selected(benchmark.name, args.filter, args.name)) continue;
+            if (!args.json and !ran) try bench_harness.printHeader(out);
+            if (!args.json and !printed) try bench_harness.printFamily(out, family);
+            printed = true;
+            const row: bench_harness.Row = .{
+                .name = benchmark.name,
+                .family = family,
+                .result = try benchmark.run(&bench),
+            };
+            if (args.json) try bench_harness.printJson(out, row) else try bench_harness.printRow(out, row);
+            try out.flush();
+            ran = true;
         }
     }
+    return ran;
+}
 
-    var bench: bench_harness.Harness = .init(init.gpa, init.io, mode);
-    if (!json) try bench_harness.printHeader(out);
-    var ran = false;
-    for (entries) |entry| {
-        if (filter.len > 0 and std.mem.find(u8, entry.name, filter) == null) continue;
-        if (name) |wanted| if (!std.mem.eql(u8, entry.name, wanted)) continue;
-        const row: bench_harness.Row = .{ .name = entry.name, .result = try entry.run(&bench) };
-        if (json) try bench_harness.printJson(out, row) else try bench_harness.printRow(out, row);
-        try out.flush();
-        ran = true;
-    }
-
-    if (name != null and !ran) return error.UnknownBenchmark;
+fn selected(benchmark: []const u8, filter: []const u8, name: ?[]const u8) bool {
+    if (filter.len > 0 and std.mem.find(u8, benchmark, filter) == null) return false;
+    if (name) |wanted| return std.mem.eql(u8, benchmark, wanted);
+    return true;
 }
