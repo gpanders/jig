@@ -45,11 +45,11 @@ test("two panes on two agents get their own transcripts", () => {
   attach();
   connection.handle({ method: "user_message", params: { text: "to main", from: "", time: 1 }, agent: "s" });
   connection.handle({ method: "user_message", params: { text: "to child", from: "", time: 2 }, agent: "s/1" });
-  connection.handle({ method: "queued_prompt", params: { text: "queued", from: "" }, agent: "s/1" });
+  connection.handle({ method: "queued_prompt", params: { id: 1, text: "queued", from: "" }, agent: "s/1" });
   assert.deepEqual(texts(main), ["to main"]);
   assert.deepEqual(texts(child), ["to child"]);
   assert.deepEqual(main.feed.queued, []);
-  assert.deepEqual(child.feed.queued, [{ text: "queued", from: "" }]);
+  assert.deepEqual(child.feed.queued, [{ id: 1, text: "queued", from: "" }]);
 });
 
 test("a prompt from another agent keeps its sender in the queue and the transcript", () => {
@@ -57,9 +57,9 @@ test("a prompt from another agent keeps its sender in the queue and the transcri
   const child = open("s/1");
   attach();
   connection.handle({ method: "user_message", params: { text: "earlier", from: "s", time: 1 }, agent: "s/1" });
-  connection.handle({ method: "queued_prompt", params: { text: "again", from: "s" }, agent: "s/1" });
-  assert.deepEqual(child.feed.queued, [{ text: "again", from: "s" }]);
-  connection.handle({ method: "prompt_start", params: { text: "again", from: "s", time: 2 }, agent: "s/1" });
+  connection.handle({ method: "queued_prompt", params: { id: 1, text: "again", from: "s" }, agent: "s/1" });
+  assert.deepEqual(child.feed.queued, [{ id: 1, text: "again", from: "s" }]);
+  connection.handle({ method: "prompt_start", params: { id: 1, time: 2 }, agent: "s/1" });
   const senders = child.feed.transcript.items.map((item) => (item.kind === "user" ? item.from : item.kind));
   assert.deepEqual(senders, ["s", "s"]);
   assert.deepEqual(child.feed.queued, []);
@@ -137,7 +137,8 @@ test("a prompt sends its images and shows them in the transcript", async () => {
   assert.deepEqual(sent.at(-1), { method: "submit", params: { agent: "s", text: "see", images: [image] } });
   assert.deepEqual(pane.attachments, []);
 
-  connection.handle({ method: "prompt_start", params: { text: "see", from: "", images: [image], time: 1 }, agent: "s" });
+  connection.handle({ method: "queued_prompt", params: { id: 4, text: "see", from: "", images: [image] }, agent: "s" });
+  connection.handle({ method: "prompt_start", params: { id: 4, time: 1 }, agent: "s" });
   const shown = pane.feed.transcript.items.at(-1);
   assert.equal(shown?.kind, "user");
   assert.deepEqual(shown?.kind === "user" && shown.images, [image]);

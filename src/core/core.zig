@@ -4165,13 +4165,15 @@ test "a submitted prompt queues, starts, and streams text while active" {
 
         var order: std.ArrayList(Tag) = .empty;
         var active_started: ?i64 = null;
+        var queued_id: ?u32 = null;
         for (harness.log.events.items) |event| switch (event) {
             .queued_prompt => |prompt| {
                 try testing.expectEqualStrings("ping", prompt.text);
+                queued_id = prompt.id;
                 try order.append(arena, event);
             },
             .prompt_start => |prompt| {
-                try testing.expectEqualStrings("ping", prompt.text);
+                try testing.expectEqual(queued_id.?, prompt.id);
                 try order.append(arena, event);
             },
             .response => |resp| {
@@ -4245,8 +4247,7 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
         try testing.expectEqual(1, sent.images.len);
         try testing.expectEqualStrings("aGk=", sent.images[0].data);
         for (harness.log.events.items) |event| switch (event) {
-            .queued_prompt => |prompt| try testing.expectEqualStrings("image/png", prompt.images[0].media_type),
-            .prompt_start => |prompt| try testing.expectEqualStrings("aGk=", prompt.images[0].data),
+            .queued_prompt => |prompt| try testing.expectEqualStrings("aGk=", prompt.images[0].data),
             else => {},
         };
 
@@ -6025,6 +6026,7 @@ test "status shows a session as running while any of its agents runs" {
 /// deltas joined, and calls with their results, in order.
 const Shown = struct {
     entries: std.ArrayList(Entry) = .empty,
+    queued: std.ArrayList(protocol.QueuedPrompt) = .empty,
 
     const Entry = struct {
         kind: enum { user, thinking, text, call, result },
@@ -6036,7 +6038,18 @@ const Shown = struct {
         errdefer shown.deinit();
         for (events) |event| switch (event) {
             .replay_start, .resync => shown.clear(),
-            .user_message, .prompt_start => |prompt| try shown.add(.user, prompt.text, false),
+            .user_message => |prompt| try shown.add(.user, prompt.text, false),
+            .queued_prompt => |prompt| try shown.queued.append(testing.allocator, prompt),
+            .prompt_start => |started| for (shown.queued.items, 0..) |prompt, index| {
+                if (prompt.id != started.id) continue;
+                _ = shown.queued.orderedRemove(index);
+                try shown.add(.user, prompt.text, false);
+                break;
+            },
+            .prompts_returned => |returned| {
+                const count = @min(returned.count, shown.queued.items.len);
+                shown.queued.replaceRangeAssumeCapacity(0, count, &.{});
+            },
             .thinking_delta => |text| try shown.add(.thinking, text, true),
             .text_delta => |text| try shown.add(.text, text, true),
             .tool_call => |call| try shown.add(.call, call.id, false),
@@ -6059,11 +6072,13 @@ const Shown = struct {
     fn clear(self: *Shown) void {
         for (self.entries.items) |*entry| entry.text.deinit(testing.allocator);
         self.entries.clearRetainingCapacity();
+        self.queued.clearRetainingCapacity();
     }
 
     fn deinit(self: *Shown) void {
         self.clear();
         self.entries.deinit(testing.allocator);
+        self.queued.deinit(testing.allocator);
         self.* = undefined;
     }
 
@@ -6094,11 +6109,12 @@ fn expectSameWhenAttached(io: std.Io, tag: std.meta.Tag(protocol.Message), count
     try journal.createMemory(testing.allocator, io, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    var late: EventLog = .{ .io = io, .skip = helpers.isState };
+    var late: EventLog = .{ .io = io };
     defer late.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(io, late_steps, options);
     defer harness.deinit();
+    harness.log.skip = null;
 
     try harness.submit("go");
     try harness.log.waitFor(tag, count);
@@ -11088,10 +11104,7 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
         const messages = harness.script.answered(3).?.messages;
         try testing.expectEqualStrings("more", messages[messages.len - 1].user.text);
         try sub.waitFor(.prompt_start, 1);
-        for (harness.log.events.items) |event| switch (event) {
-            .prompt_start => |started| try testing.expectEqualStrings("go", started.text),
-            else => {},
-        };
+        try testing.expectEqual(1, harness.log.count(.prompt_start));
     }
 }
 

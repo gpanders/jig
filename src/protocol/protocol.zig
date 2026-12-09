@@ -538,6 +538,8 @@ pub fn agentNumber(id: []const u8) []const u8 {
 
 /// A prompt in an agent's queue.
 pub const QueuedPrompt = struct {
+    /// Identifies the prompt while it is queued. Unique within a core.
+    id: u32,
     text: []const u8,
     /// The id of the agent that sent the prompt, or empty for the user.
     from: []const u8 = "",
@@ -697,9 +699,10 @@ pub const Message = union(enum) {
     turn_end: struct { time: i64 },
     /// A run ended on the subscribed agent.
     run_end: RunEnd,
-    /// The first prompt in the subscribed agent's queue started running.
-    /// `time` is when the session recorded it, in Unix milliseconds.
-    prompt_start: Prompt,
+    /// The queued prompt `id` left the subscribed agent's queue and entered
+    /// the conversation. `time` is when the session recorded it, in Unix
+    /// milliseconds.
+    prompt_start: struct { id: u32, time: i64 },
     /// An interrupt took the first `count` prompts off the subscribed
     /// agent's queue. `text` joins the user's prompts among them in queue
     /// order with blank lines, and `images` holds their attached images.

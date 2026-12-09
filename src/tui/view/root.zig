@@ -1878,7 +1878,7 @@ test "a queued prompt shows its first line and its sending agent behind a mark i
     var draw_state: Draw = undefined;
     try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
-    draw_state.view.queued = &.{ .{ .text = "first\nmore" }, .{ .text = "second", .from = "s/2" } };
+    draw_state.view.queued = &.{ .{ .id = 1, .text = "first\nmore" }, .{ .id = 2, .text = "second", .from = "s/2" } };
     draw_state.view.queued_hint = "alt+up edit";
 
     try draw_state.redraw();
@@ -2876,7 +2876,7 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     draw_state.assistant("hello");
     const raw_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
     draw_state.view.job_rows = try arena.dupe(View.JobRow, &.{.{ .segments = raw_rows[0] }});
-    draw_state.view.queued = &.{.{ .text = "queued follow up" }};
+    draw_state.view.queued = &.{.{ .id = 1, .text = "queued follow up" }};
 
     try draw_state.redraw();
 

@@ -49,7 +49,8 @@
       },
       "model": "fake/fake",
       "level": null,
-      "calls": 0
+      "calls": 0,
+      "active_ms": 0
      }
     ],
     "jobs": [],
@@ -119,6 +120,7 @@
    "method": "queued_prompt",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
+    "id": 0,
     "text": "ping",
     "from": "",
     "images": []
@@ -147,7 +149,7 @@
     {
      "name": "send_now",
      "label": "Send now",
-     "description": "Interrupt the agent and send queued prompts now",
+     "description": "Interrupt and send queued prompts",
      "source": "core"
     },
     {
@@ -211,7 +213,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 0
+    "calls": 0,
+    "active_ms": 1767268800000
    }
   }
  },
@@ -231,10 +234,8 @@
    "method": "prompt_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "text": "ping",
-    "from": "",
-    "images": [],
-    "time": 1767268800002
+    "id": 0,
+    "time": 1767268800003
    }
   }
  },
@@ -265,7 +266,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800006
+    "time": 1767268800007
    }
   }
  },
@@ -338,7 +339,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 0
+    "calls": 0,
+    "active_ms": 1767268800007
    }
   }
  },

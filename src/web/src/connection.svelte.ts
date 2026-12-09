@@ -253,10 +253,13 @@ export class Connection {
     }
     switch (message.method) {
       case "queued_prompt": feed.queued.push(message.params); break;
-      case "prompt_start":
-        feed.queued.shift();
-        feed.transcript.prompt(message.params.text, message.params.time, message.params.from, message.params.images);
+      case "prompt_start": {
+        const index = feed.queued.findIndex((prompt) => prompt.id === message.params.id);
+        if (index < 0) break;
+        const [prompt] = feed.queued.splice(index, 1);
+        feed.transcript.prompt(prompt.text, message.params.time, prompt.from, prompt.images);
         break;
+      }
       case "prompts_returned":
         feed.queued.splice(0, message.params.count);
         if (message.params.text || (message.params.images && message.params.images.length > 0)) {

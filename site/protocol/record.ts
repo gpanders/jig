@@ -16,9 +16,9 @@ function normalize(text: string, dir: string, id: string) {
     .replaceAll(`${dir}/work`, "/home/ada/project")
     .replaceAll(dir, "/home/ada")
     .replaceAll(id, session);
-  const times = [...stable.matchAll(/"(?:time|started_ms|ended_ms)":(\d{13})/g)].map((m) => Number(m[1]));
+  const times = [...stable.matchAll(/"(?:time|started_ms|ended_ms|active_ms)":(\d{13})/g)].map((m) => Number(m[1]));
   const first = Math.min(...times);
-  return stable.replace(/("(?:time|started_ms|ended_ms)":)(\d{13})/g, (_, key, ms) => `${key}${start + Number(ms) - first}`);
+  return stable.replace(/("(?:time|started_ms|ended_ms|active_ms)":)(\d{13})/g, (_, key, ms) => `${key}${start + Number(ms) - first}`);
 }
 
 mkdirSync(join(here, "traces"), { recursive: true });

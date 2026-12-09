@@ -1348,11 +1348,18 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
-                    .prompt_start => |prompt| {
-                        if (feed.queued.items.len > 0) Feed.freeQueued(self.gpa, feed.queued.orderedRemove(0));
+                    .prompt_start => |started| for (feed.queued.items, 0..) |queued, index| {
+                        if (queued.id != started.id) continue;
+                        _ = feed.queued.orderedRemove(index);
                         feed.transcript.release();
-                        try feed.transcript.addUser(prompt, self.opened and self.vx.caps.kitty_graphics);
+                        try feed.transcript.addUser(.{
+                            .text = queued.text,
+                            .from = queued.from,
+                            .images = queued.images,
+                            .time = started.time,
+                        }, self.opened and self.vx.caps.kitty_graphics);
                         self.toBottom(feed);
+                        break;
                     },
                     .prompts_returned => |returned| {
                         defer self.gpa.free(returned.text);
@@ -6041,6 +6048,22 @@ test "a prompt from a child agent's pane is submitted to that agent" {
     try testing.expectEqualStrings("s/1", lastMethod(&harness).submit.agent);
 }
 
+test "prompt_start moves the queued prompt with its id into the transcript" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.apply(.{ .queued_prompt = .{ .id = 1, .text = try dupe("first") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 2, .text = try dupe("second") } });
+    try harness.apply(.{ .prompt_start = .{ .id = 2, .time = 0 } });
+
+    try testing.expectEqual(1, tui.pane.feed.queued.items.len);
+    try testing.expectEqualStrings("first", tui.pane.feed.queued.items[0].text);
+    const items = tui.pane.feed.transcript.items.items;
+    try testing.expectEqualStrings("second", items[items.len - 1].user.prompt.text);
+}
+
 test "the prompts in the transcript and the queue keep their images" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -6048,9 +6071,9 @@ test "the prompts in the transcript and the queue keep their images" {
     const tui = harness.tui;
 
     try harness.apply(.{ .user_message = .{ .text = try dupe("old"), .images = try dupeImages(), .time = 0 } });
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("new"), .images = try dupeImages() } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 1, .text = try dupe("new"), .images = try dupeImages() } });
     try testing.expectEqual(1, tui.pane.feed.queued.items[0].images.len);
-    try harness.apply(.{ .prompt_start = .{ .text = try dupe("new"), .images = try dupeImages(), .time = 0 } });
+    try harness.apply(.{ .prompt_start = .{ .id = 1, .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 1), items[items.len - 1].user.image_count);
     try testing.expectEqual(@as(usize, 0), items[items.len - 1].user.prompt.images.len);
@@ -7429,7 +7452,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     } });
     try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items[1].tool.action_hints.len);
 
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("next task") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 2, .text = try dupe("next task") } });
     try harness.allow(&.{ "recall", "send_now", "interrupt" });
     try harness.applyUntilTick();
     try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
@@ -7994,16 +8017,16 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
 
     try tui.pane.editor.insert("first");
     try harness.key(vaxis.Key.enter);
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("first") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 3, .text = try dupe("first") } });
     try harness.respond(.ok);
     try harness.startRun();
-    try harness.apply(.{ .prompt_start = .{ .text = try dupe("first"), .time = 0 } });
+    try harness.apply(.{ .prompt_start = .{ .id = 3, .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.pane.editor.insert("second");
     try harness.key(vaxis.Key.enter);
     try harness.respond(.ok);
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("second") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 4, .text = try dupe("second") } });
 
     try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.pane.editor.isEmpty());
@@ -8028,7 +8051,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     }
     try testing.expect(reply < line);
 
-    try harness.apply(.{ .prompt_start = .{ .text = try dupe("second"), .time = 0 } });
+    try harness.apply(.{ .prompt_start = .{ .id = 4, .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("two") });
     try harness.endRun();
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
@@ -8221,7 +8244,7 @@ test "core exit returns each agent's prompts to a pane on that agent" {
     const child = tui.pane;
     while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
 
-    try harness.applyFor("s/1", .{ .queued_prompt = .{ .text = try dupe("queued") } });
+    try harness.applyFor("s/1", .{ .queued_prompt = .{ .id = 5, .text = try dupe("queued") } });
     try child.editor.insert("sent");
     try harness.key(vaxis.Key.enter);
     try tui.focusPane(root);
@@ -8241,7 +8264,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try harness.startRun();
     try tui.pane.editor.insert("one");
     try harness.key(vaxis.Key.enter);
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("one") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 6, .text = try dupe("one") } });
     try harness.respond(.ok);
     try tui.pane.editor.insert("two");
     try harness.key(vaxis.Key.enter);
@@ -8505,11 +8528,11 @@ test "a replay takes the place of the queue" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("old") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 7, .text = try dupe("old") } });
 
     try harness.apply(.{ .replay_start = .{} });
     try testing.expectEqual(0, tui.pane.feed.queued.items.len);
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("next") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 8, .text = try dupe("next") } });
     try harness.apply(.{ .replay_end = .{} });
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
@@ -8675,7 +8698,7 @@ test "prepend replay preserves queued prompts and live transcript items" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("waiting") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 9, .text = try dupe("waiting") } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("current"), .time = 50 } });
 
     try harness.apply(.{ .replay_start = .{ .prepend = true } });
@@ -8828,7 +8851,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.apply(.{ .replay_start = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("par") });
-    try harness.apply(.{ .queued_prompt = .{ .text = try dupe("next") } });
+    try harness.apply(.{ .queued_prompt = .{ .id = 8, .text = try dupe("next") } });
     try harness.startRun();
     try harness.apply(.{ .replay_end = .{} });
 
@@ -8836,7 +8859,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
     try testing.expect(tui.pane.feed.status.run != null);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
-    try harness.apply(.{ .prompt_start = .{ .text = try dupe("next"), .time = 0 } });
+    try harness.apply(.{ .prompt_start = .{ .id = 8, .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("next", items[2].user.prompt.text);

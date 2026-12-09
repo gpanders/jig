@@ -9,7 +9,7 @@ export interface Prompt { text: string; from: string; images: Array<Image>; time
 
 export interface Image { media_type: string; data: string }
 
-export interface QueuedPrompt { text: string; from: string; images: Array<Image> }
+export interface QueuedPrompt { id: number; text: string; from: string; images: Array<Image> }
 
 export interface Block { text: string; runs: Array<BlockRun> }
 
@@ -155,7 +155,7 @@ export interface Notifications {
   run_start: { time: number };
   turn_end: { time: number };
   run_end: RunEnd;
-  prompt_start: Prompt;
+  prompt_start: { id: number; time: number };
   prompts_returned: { count: number; text: string; images: Array<Image> };
   restart_pending: string;
   restarting: null;

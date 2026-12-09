@@ -49,7 +49,8 @@
       },
       "model": "fake/fake",
       "level": null,
-      "calls": 0
+      "calls": 0,
+      "active_ms": 0
      }
     ],
     "jobs": [],
@@ -119,6 +120,7 @@
    "method": "queued_prompt",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
+    "id": 0,
     "text": "$ echo hello",
     "from": "",
     "images": []
@@ -147,7 +149,7 @@
     {
      "name": "send_now",
      "label": "Send now",
-     "description": "Interrupt the agent and send queued prompts now",
+     "description": "Interrupt and send queued prompts",
      "source": "core"
     },
     {
@@ -211,7 +213,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 0
+    "calls": 0,
+    "active_ms": 1767268800000
    }
   }
  },
@@ -231,9 +234,7 @@
    "method": "prompt_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "text": "$ echo hello",
-    "from": "",
-    "images": [],
+    "id": 0,
     "time": 1767268800003
    }
   }
@@ -295,7 +296,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 1
+    "calls": 1,
+    "active_ms": 1767268800000
    }
   }
  },
@@ -334,13 +336,13 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": [
     {
-     "name": "bash.stop",
+     "name": "tool.stop",
      "label": "Stop",
      "description": "",
      "source": "core"
     },
     {
-     "name": "bash.background",
+     "name": "tool.background",
      "label": "Run in background",
      "description": "",
      "source": "core"
@@ -370,13 +372,13 @@
     "started_ms": 1767268800009,
     "actions": [
      {
-      "name": "bash.stop",
+      "name": "tool.stop",
       "label": "Stop",
       "description": "",
       "source": "core"
      },
      {
-      "name": "bash.background",
+      "name": "tool.background",
       "label": "Run in background",
       "description": "",
       "source": "core"
@@ -444,7 +446,7 @@
       }
      }
     ],
-    "time": 1767268800014,
+    "time": 1767268800015,
     "elapsed_ms": null
    }
   }
@@ -455,7 +457,7 @@
    "method": "turn_end",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800016
+    "time": 1767268800017
    }
   }
  },
@@ -483,7 +485,7 @@
    "method": "turn_end",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800017
+    "time": 1767268800018
    }
   }
  },
@@ -538,7 +540,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 1
+    "calls": 1,
+    "active_ms": 1767268800018
    }
   }
  },
@@ -549,7 +552,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "reason": "completed",
-    "time": 1767268800018
+    "time": 1767268800019
    }
   }
  }

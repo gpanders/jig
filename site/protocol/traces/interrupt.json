@@ -49,7 +49,8 @@
       },
       "model": "fake/fake",
       "level": null,
-      "calls": 0
+      "calls": 0,
+      "active_ms": 0
      }
     ],
     "jobs": [],
@@ -119,6 +120,7 @@
    "method": "queued_prompt",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
+    "id": 0,
     "text": "sleep",
     "from": "",
     "images": []
@@ -147,7 +149,7 @@
     {
      "name": "send_now",
      "label": "Send now",
-     "description": "Interrupt the agent and send queued prompts now",
+     "description": "Interrupt and send queued prompts",
      "source": "core"
     },
     {
@@ -211,7 +213,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 0
+    "calls": 0,
+    "active_ms": 1767268800000
    }
   }
  },
@@ -231,9 +234,7 @@
    "method": "prompt_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "text": "sleep",
-    "from": "",
-    "images": [],
+    "id": 0,
     "time": 1767268800002
    }
   }
@@ -295,7 +296,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 1
+    "calls": 1,
+    "active_ms": 1767268800000
    }
   }
  },
@@ -334,13 +336,13 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": [
     {
-     "name": "bash.stop",
+     "name": "tool.stop",
      "label": "Stop",
      "description": "",
      "source": "core"
     },
     {
-     "name": "bash.background",
+     "name": "tool.background",
      "label": "Run in background",
      "description": "",
      "source": "core"
@@ -367,16 +369,16 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-sleep",
-    "started_ms": 1767268800009,
+    "started_ms": 1767268800008,
     "actions": [
      {
-      "name": "bash.stop",
+      "name": "tool.stop",
       "label": "Stop",
       "description": "",
       "source": "core"
      },
      {
-      "name": "bash.background",
+      "name": "tool.background",
       "label": "Run in background",
       "description": "",
       "source": "core"
@@ -402,6 +404,7 @@
    "method": "queued_prompt",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
+    "id": 1,
     "text": "ping",
     "from": "",
     "images": []
@@ -415,13 +418,13 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": [
     {
-     "name": "bash.stop",
+     "name": "tool.stop",
      "label": "Stop",
      "description": "",
      "source": "core"
     },
     {
-     "name": "bash.background",
+     "name": "tool.background",
      "label": "Run in background",
      "description": "",
      "source": "core"
@@ -435,7 +438,7 @@
     {
      "name": "send_now",
      "label": "Send now",
-     "description": "Interrupt the agent and send queued prompts now",
+     "description": "Interrupt and send queued prompts",
      "source": "core"
     },
     {
@@ -509,7 +512,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-sleep",
-    "is_error": false,
+    "is_error": true,
     "summary": {
      "text": "aborted after 0.00s",
      "runs": [
@@ -523,7 +526,7 @@
      ]
     },
     "body": [],
-    "time": 1767268800015,
+    "time": 1767268800014,
     "elapsed_ms": null
    }
   }
@@ -614,7 +617,8 @@
     },
     "model": "fake/fake",
     "level": null,
-    "calls": 1
+    "calls": 1,
+    "active_ms": 1767268800018
    }
   }
  },
@@ -625,7 +629,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "reason": "interrupted",
-    "time": 1767268800019
+    "time": 1767268800018
    }
   }
  }

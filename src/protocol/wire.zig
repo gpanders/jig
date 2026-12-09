@@ -539,13 +539,13 @@ test "every message is one line and reads back as the same message" {
         } },
         .{ .job_remove = "s/1" },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
-        .{ .prompt_start = .{ .text = "one", .time = -1 } },
-        .{ .prompt_start = .{ .text = "", .images = &.{.{ .media_type = "image/jpeg", .data = "eA==" }}, .time = 0 } },
+        .{ .prompt_start = .{ .id = 0, .time = -1 } },
+        .{ .prompt_start = .{ .id = 4_294_967_295, .time = 0 } },
         .{ .run_start = .{ .time = 1_700_000_000_000 } },
         .{ .turn_end = .{ .time = 1_700_000_001_000 } },
         .{ .run_end = .{ .reason = .completed, .time = 1_700_000_002_000 } },
-        .{ .queued_prompt = .{ .text = "queued follow-up", .from = "s" } },
-        .{ .queued_prompt = .{ .text = "x", .images = &.{.{ .media_type = "image/png", .data = "aGk=" }} } },
+        .{ .queued_prompt = .{ .id = 1, .text = "queued follow-up", .from = "s" } },
+        .{ .queued_prompt = .{ .id = 2, .text = "x", .images = &.{.{ .media_type = "image/png", .data = "aGk=" }} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
         .{ .models = &.{.{ .name = "fake/kimi", .levels = &.{ .low, .high } }} },
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
@@ -740,7 +740,7 @@ test "a message reads back with the agent it is for" {
 
     const reordered = try readDelivery(
         testing.allocator,
-        "{\"params\":{\"text\":\"x\"},\"agent\":\"s/3\",\"method\":\"queued_prompt\"}",
+        "{\"params\":{\"id\":3,\"text\":\"x\"},\"agent\":\"s/3\",\"method\":\"queued_prompt\"}",
         test_methods,
     );
     defer reordered.deinit(testing.allocator);
