@@ -2084,6 +2084,7 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
         .preview = preview,
         .state = state,
         .activity = gpa.dupe(u8, text) catch "",
+        .jobs = std.math.cast(u32, self.core.jobs.running()) orelse std.math.maxInt(u32),
     };
 }
 

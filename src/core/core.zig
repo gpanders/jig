@@ -6355,6 +6355,7 @@ test "status returns live session info and state without attaching" {
         try testing.expectEqualStrings("", idle.preview);
         try testing.expectEqual(.idle, idle.state);
         try testing.expectEqualStrings("", idle.activity);
+        try testing.expectEqual(@as(u32, 0), idle.jobs);
 
         try harness.submit("hello world");
         try harness.log.waitFor(.text_delta, 1);
@@ -6412,6 +6413,58 @@ test "status shows a session as running while any of its agents runs" {
 
         harness.script.release();
         try harness.log.waitForRunEnds(2);
+    }
+}
+
+test "status reports running background jobs while idle" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const Task = struct {
+            const Self = @This();
+            io: std.Io,
+            gate: std.Io.Event = .unset,
+
+            fn run(_: tools.job.Jobs.Handle, raw: *anyopaque) tools.job.Jobs.Outcome {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.gate.waitUncancelable(self.io);
+                return .{ .status = .completed, .text = "done" };
+            }
+            fn noop(_: std.mem.Allocator, _: std.Io, _: *anyopaque) void {}
+        };
+        var task: Task = .{ .io = io };
+        defer task.gate.set(io);
+
+        var harness: Harness = undefined;
+        try harness.init(io, &.{.{ .text = &.{"handled"} }});
+        defer harness.deinit();
+
+        _ = try harness.core.jobs.startTask(harness.core.root.id, .{
+            .tool = "lua",
+            .label = "watcher",
+            .started = std.Io.Clock.awake.now(io),
+            .state = &task,
+            .run = Task.run,
+            .deinit = Task.noop,
+        });
+
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        try harness.sendFrom(probe.deliveries(), .status);
+        try probe.waitFor(.response, 1);
+        const busy = probe.events.items[0].response.outcome.result.status;
+        try testing.expectEqual(.idle, busy.state);
+        try testing.expectEqual(@as(u32, 1), busy.jobs);
+
+        task.gate.set(io);
+        try harness.log.waitForRunEnds(1);
+
+        try harness.sendFrom(probe.deliveries(), .status);
+        try probe.waitFor(.response, 2);
+        const done = probe.events.items[1].response.outcome.result.status;
+        try testing.expectEqual(.idle, done.state);
+        try testing.expectEqual(@as(u32, 0), done.jobs);
     }
 }
 

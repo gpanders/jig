@@ -111,7 +111,7 @@ export interface RestartResult { outcome: RestartResultOutcome; reason: string }
 
 export type RestartResultOutcome = "restarting" | "pending" | "cancelled" | "reloaded";
 
-export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string }
+export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string; jobs: number }
 
 export type SessionInfoState = "idle" | "running" | "waiting" | "failed";
 

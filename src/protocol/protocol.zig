@@ -543,6 +543,8 @@ pub const SessionInfo = struct {
     /// The activity of a running agent, the activity of the oldest open
     /// dialog, or the error of a failed run. Empty when there is none.
     activity: []const u8 = "",
+    /// Number of running background jobs in the session.
+    jobs: u32 = 0,
 
     pub const State = enum {
         /// No agent runs.

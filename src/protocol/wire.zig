@@ -401,6 +401,7 @@ test "every message is one line and reads back as the same message" {
             .preview = tricky,
             .state = .running,
             .activity = tricky,
+            .jobs = 2,
         } } } } },
         .{ .response = .{ .id = 20, .outcome = .{ .result = .run_action } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
