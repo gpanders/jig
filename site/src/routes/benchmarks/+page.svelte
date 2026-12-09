@@ -24,10 +24,10 @@
   ] as const;
 
   const programMetrics = [
-    { key: "wall_ns", label: "Wall time", format: time, threshold: 0.05, about: "Elapsed time. It varies with the load on the CI machine." },
-    { key: "cpu_ns", label: "CPU time", format: time, threshold: 0.02, about: "Time on a CPU, summed over all threads." },
-    { key: "rss", label: "Peak memory", format: bytes, threshold: 0.01, about: "The largest resident set size of the process." },
-    { key: "instructions", label: "Instructions", format: count, threshold: 0.01, about: "Instructions executed in jig's code, without kernel work." },
+    { key: "instructions", label: "Instructions", format: count, threshold: 0.01, about: "Instructions executed in jig's code, without kernel work.", noisy: false },
+    { key: "rss", label: "Peak memory", format: bytes, threshold: 0.01, about: "The largest resident set size of the process.", noisy: false },
+    { key: "cpu_ns", label: "CPU time", format: time, threshold: 0.02, about: "Time on a CPU, summed over all threads.", noisy: true },
+    { key: "wall_ns", label: "Wall time", format: time, threshold: 0.05, about: "Elapsed time. It varies with the load on the CI machine.", noisy: true },
   ] as const;
 
   let metric: (typeof metrics)[number] = $state(metrics[0]);
@@ -100,6 +100,12 @@
             </button>
           {/each}
         </div>
+        {#if programMetric.noisy}
+          <p class="disclaimer">
+            {programMetric.label} is unreliable across commits because it depends on the CI runner and machine load. Use
+            Instructions or Peak memory to track real changes.
+          </p>
+        {/if}
         {#if programs.length === 0}
           <p class="prose">No results for this metric yet.</p>
         {/if}
@@ -246,6 +252,13 @@
     border-color: var(--accent);
     color: var(--accent);
     font-weight: 600;
+  }
+
+  .disclaimer {
+    margin: -0.4rem 0 1rem;
+    max-width: 46rem;
+    font-size: 0.9rem;
+    color: var(--muted);
   }
 
   .grid {
