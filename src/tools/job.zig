@@ -460,6 +460,11 @@ pub const Jobs = struct {
 
     /// Generic background task specification registered with `Jobs.startTask`.
     pub const Task = struct {
+        /// Optional preserved job id (used when restoring jobs across restart).
+        id: ?u32 = null,
+        /// True when this job only tracks a child agent (`Core.Work`) whose
+        /// state persists across restarts.
+        agent_tracker: bool = false,
         tool: []const u8,
         label: []const u8,
         call_id: []const u8 = "",
@@ -756,7 +761,8 @@ pub const Jobs = struct {
         const started_ms = Io.Clock.real.now(self.io).toMilliseconds() - elapsed_ms;
         job.* = .{
             .jobs = self,
-            .id = undefined,
+            .id = task.id orelse 0,
+            .agent_tracker = task.agent_tracker,
             .agent_id = owner,
             .call_id = call_id,
             .tool = tool_name,
@@ -806,10 +812,11 @@ pub const Jobs = struct {
             if (self.runningCountLocked() >= limit) return error.TooManyJobs;
         }
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
-        job.id = self.next_id;
+        const chosen = if (job.id != 0 and !self.entries.contains(job.id)) job.id else self.next_id;
+        job.id = chosen;
         job.task = try self.io.concurrent(Job.runTask, .{job});
         job.has_task = true;
-        self.next_id += 1;
+        self.next_id = @max(self.next_id, chosen + 1);
         self.entries.putAssumeCapacity(job.id, job);
         const ended = self.ended orelse return null;
         if (ended.on_start == null) return null;
@@ -1183,22 +1190,37 @@ pub const Jobs = struct {
 
     /// How many jobs still run across all agents (including ones whose end
     /// event is still being delivered).
+    /// Marks a tracker job as delivering its completion event so
+    /// `runningNonAgent` waits until its end event is handled by the loop.
+    pub fn markDelivering(self: *Jobs, id: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.entries.get(id)) |job| job.delivering = true;
+    }
+
     pub fn running(self: *Jobs) usize {
-        return self.runningCount(null);
+        return self.runningCount(null, false);
+    }
+
+    /// Running jobs excluding active child-agent tracker jobs that persist across
+    /// restart. Completing trackers whose end event is in flight still count.
+    pub fn runningNonAgent(self: *Jobs) usize {
+        return self.runningCount(null, true);
     }
 
     /// How many jobs started by `agent_id` still run (including ones whose end
     /// event is still being delivered).
     pub fn runningFor(self: *Jobs, agent_id: []const u8) usize {
-        return self.runningCount(agent_id);
+        return self.runningCount(agent_id, false);
     }
 
-    fn runningCount(self: *Jobs, agent_id: ?[]const u8) usize {
+    fn runningCount(self: *Jobs, agent_id: ?[]const u8, exclude_agent_trackers: bool) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
+            if (exclude_agent_trackers and job.agent_tracker and !job.delivering and job.status == null) continue;
             if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
             count += 1;
         }
@@ -1685,6 +1707,8 @@ const DetachState = struct {
 const Job = struct {
     jobs: *Jobs,
     id: u32,
+    agent_tracker: bool = false,
+    delivering: bool = false,
     agent_id: []const u8,
     call_id: []const u8,
     tool: []const u8,

@@ -1123,14 +1123,14 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
 
     if (!options.stdio) {
         if (socket == null) return error.NoSocket;
-        if (resume_run) core.resumeRun();
+        core.resumeRun(resume_run);
         core.ending.waitUncancelable(io);
         return;
     }
     const link = try core.connect(end.sink(), end.hangup());
     var linked = true;
     defer if (linked) link.close();
-    if (resume_run) core.resumeRun();
+    core.resumeRun(resume_run);
     try end.serveUntilHangup(&in.interface, link.requests());
     options.replacer.stdio.store(false, .release);
     link.close();

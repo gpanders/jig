@@ -5,7 +5,7 @@
         .{ .path = "base/Latch.zig", .lines = 4 },
         .{ .path = "base/log.zig", .lines = 2 },
         .{ .path = "base/trace.zig", .lines = 2 },
-        .{ .path = "core/Loop.zig", .lines = 11 },
+        .{ .path = "core/Loop.zig", .lines = 9 },
         .{ .path = "core/Outbox.zig", .lines = 1 },
         .{ .path = "core/Run.zig", .lines = 9 },
         .{ .path = "core/Session.zig", .lines = 9 },

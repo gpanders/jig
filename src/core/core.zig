@@ -247,8 +247,9 @@ pub const Core = struct {
         actions_changed,
         /// Extensions published values.
         published,
-        /// Resumes an interrupted or paused run after startup finishes.
-        resume_run,
+        /// Resumes interrupted or paused runs after startup finishes. Payload
+        /// indicates whether the root agent's journal asked to resume.
+        resume_run: bool,
         /// The `run_start` hooks of this agent's run ran.
         started: *Loop.Node,
         /// The `before_run_end` hooks of the agent's run ran and gave these
@@ -695,9 +696,6 @@ pub const Core = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Core) !void {
         errdefer self.stop();
-        self.loop_running.store(true, .release);
-        errdefer self.loop_running.store(false, .release);
-        self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
         self.jobs.listen(.{
             .ctx = self,
             .send = jobEnded,
@@ -713,6 +711,9 @@ pub const Core = struct {
                 .on_result = jobNestedResult,
             },
         });
+        self.loop_running.store(true, .release);
+        errdefer self.loop_running.store(false, .release);
+        self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
     }
 
     /// Whether the session is written to disk.
@@ -2154,10 +2155,10 @@ pub const Core = struct {
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
     }
 
-    /// Resumes an interrupted or paused run after startup completes.
-    pub fn resumeRun(self: *Core) void {
+    /// Resumes interrupted or paused runs after startup completes.
+    pub fn resumeRun(self: *Core, resume_root: bool) void {
         // ziglint-ignore: Z026
-        self.events.put(self.io, .resume_run) catch {};
+        self.events.put(self.io, .{ .resume_run = resume_root }) catch {};
     }
 
     /// Shows the output of a running call, on any task. The tool never waits
@@ -2527,6 +2528,8 @@ pub const Core = struct {
         core: *Core,
         owner: []const u8,
         agent_id: []const u8,
+        label: []const u8 = "",
+        call_id: []const u8 = "",
         job_id: std.atomic.Value(u32) = .init(0),
         /// Set once `job_id` is final. A job id of 0 means no job tracks it.
         job_known: std.Io.Event = .unset,
@@ -2559,6 +2562,22 @@ pub const Core = struct {
             defer self.lock.unlock(io);
             std.debug.assert(self.refs > 0);
             self.refs += 1;
+        }
+
+        /// Stores the job label and call id for persistence across restart.
+        /// Must be called before `setJob`.
+        pub fn setMeta(self: *Work, label: []const u8, call_id: []const u8) void {
+            const gpa = self.core.gpa;
+            if (self.label.len > 0) {
+                gpa.free(self.label);
+                self.label = "";
+            }
+            if (self.call_id.len > 0) {
+                gpa.free(self.call_id);
+                self.call_id = "";
+            }
+            if (label.len > 0) self.label = gpa.dupe(u8, label) catch "";
+            if (call_id.len > 0) self.call_id = gpa.dupe(u8, call_id) catch "";
         }
 
         /// Sets the job that tracks the work, or 0 for none.
@@ -2597,6 +2616,8 @@ pub const Core = struct {
             if (!last) return;
             core.gpa.free(self.owner);
             core.gpa.free(self.agent_id);
+            if (self.label.len > 0) core.gpa.free(self.label);
+            if (self.call_id.len > 0) core.gpa.free(self.call_id);
             if (self.header.len > 0) core.gpa.free(self.header);
             if (self.reply.len > 0) core.gpa.free(self.reply);
             tools.content.deinitBody(core.gpa, self.body);
@@ -2649,7 +2670,14 @@ pub const Core = struct {
 
         /// The job that tracks the work, for `Jobs.startTask`.
         pub fn task(self: *Work, label: []const u8, call_id: []const u8) Jobs.Task {
+            return self.taskWithId(null, label, call_id);
+        }
+
+        /// The job that tracks the work, preserving `id` when non-null.
+        pub fn taskWithId(self: *Work, id: ?u32, label: []const u8, call_id: []const u8) Jobs.Task {
             return .{
+                .id = id,
+                .agent_tracker = true,
                 .tool = tools.agent.tool_name,
                 .label = label,
                 .call_id = call_id,
@@ -2969,6 +2997,7 @@ pub const Core = struct {
     /// Starts the job that tracks `work` for its owner. Caller keeps its own reference to `work`.
     fn startWork(self: *Core, call_id: []const u8, arena: std.mem.Allocator, work: *Work, number: u32) void {
         const label = arena.print("agent {d}", .{number}) catch "agent";
+        work.setMeta(label, call_id);
         work.retain();
         const job_id = self.jobs.startTask(work.owner, work.task(label, call_id)) catch {
             work.setJob(0);
@@ -3175,6 +3204,7 @@ pub const Core = struct {
             .failed => |reason| return .{ .err = reason },
         };
 
+        work.setMeta(label, call_id);
         work.retain();
         const job_id = self.jobs.startTask(caller_id, work.task(label, call_id)) catch |err| {
             work.setJob(0);
@@ -3209,7 +3239,13 @@ pub const Core = struct {
         _ = self.postEvent(.{ .stop_agent = copy });
     }
 
-    pub fn restoreAgent(self: *Core, number: u32) ?*Session {
+    pub const RestoredAgent = struct {
+        session: *Session,
+        resume_run: bool,
+        trackers: []Journal.Restart.Tracker,
+    };
+
+    pub fn restoreAgent(self: *Core, number: u32) ?RestoredAgent {
         const gpa = self.gpa;
         const dir = self.session_dir orelse return null;
         const file = gpa.create(Journal) catch return self.cannotRestore(number, error.OutOfMemory);
@@ -3236,28 +3272,14 @@ pub const Core = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const place = parent.place;
-        const above = if (parent.agent) |definition|
-            definition.*
-        else if (place.agents) |set|
-            set.root().*
-        else
-            agents.default;
         const name = loaded.meta.agent orelse agents.default.name;
-        const found = if (place.agents) |set| set.find(name) orelse &agents.default else &agents.default;
-        const inherited = agents.inherit(arena, found.*, above) catch
+        const inherited = resolveRestoredAgent(arena, parent, place, name) catch
             return self.cannotRestore(number, error.OutOfMemory);
-        var selection = self.selectionFor(&inherited, caller) orelse parent.selection;
-        if (loaded.selection) |saved| {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            if (models.indexOf(self.models, saved.model)) |index| {
-                if (self.usable(&self.models[index])) {
-                    selection.model = @intCast(index);
-                    selection.wanted = saved.level;
-                    selection.level = models.clamp(&self.models[index], saved.level);
-                }
-            }
-        }
+        const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
+        const trackers = Journal.dupeTrackers(gpa, loaded.restart_trackers) catch
+            return self.cannotRestore(number, error.OutOfMemory);
+        errdefer Journal.freeTrackers(gpa, trackers);
+        const resume_run = loaded.resume_run;
         const session = Session.restore(self, .{
             .number = number,
             .caller = caller,
@@ -3273,10 +3295,48 @@ pub const Core = struct {
         }) catch return self.cannotRestore(number, error.OutOfMemory);
         keep_file = true;
         self.addRestoredUsage(session);
-        return session;
+        return .{ .session = session, .resume_run = resume_run, .trackers = trackers };
     }
 
-    fn cannotRestore(self: *Core, number: u32, err: anyerror) ?*Session {
+    fn resolveRestoredAgent(
+        arena: std.mem.Allocator,
+        parent: *const Session,
+        place: *const Place,
+        name: []const u8,
+    ) std.mem.Allocator.Error!agents.Definition {
+        const above = if (parent.agent) |definition|
+            definition.*
+        else if (place.agents) |set|
+            set.root().*
+        else
+            agents.default;
+        const found = if (place.agents) |set| set.find(name) orelse &agents.default else &agents.default;
+        return agents.inherit(arena, found.*, above);
+    }
+
+    fn restoredSelection(
+        self: *Core,
+        inherited: *const agents.Definition,
+        caller: []const u8,
+        fallback: Selection,
+        saved: @FieldType(Journal.Loaded, "selection"),
+    ) Selection {
+        var selection = self.selectionFor(inherited, caller) orelse fallback;
+        if (saved) |entry| {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            if (models.indexOf(self.models, entry.model)) |index| {
+                if (self.usable(&self.models[index])) {
+                    selection.model = @intCast(index);
+                    selection.wanted = entry.level;
+                    selection.level = models.clamp(&self.models[index], entry.level);
+                }
+            }
+        }
+        return selection;
+    }
+
+    fn cannotRestore(self: *Core, number: u32, err: anyerror) ?RestoredAgent {
         var buffer: [128]u8 = undefined;
         const text = std.mem.print(&buffer, "cannot read the session file of agent {d}: {t}", .{ number, err }) catch
             "cannot read the session file of an agent";
@@ -7380,7 +7440,7 @@ test "restart while a child agent runs latches until the child finishes and logs
             .restart_pending => |r| reason = r,
             else => {},
         };
-        try testing.expectEqualStrings("1 background job", reason orelse "");
+        try testing.expectEqualStrings("end of turn", reason orelse "");
         try testing.expect(!restart.asked);
         harness.script.release();
 
@@ -7390,6 +7450,122 @@ test "restart while a child agent runs latches until the child finishes and logs
         );
         try testing.expect(restart.asked);
         try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+    }
+}
+
+test "restart pauses a multi-turn child agent at turn boundary and resumes it with its tracking job" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261202T190009-01234567";
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, tmp.dir, sid, tmp.path());
+
+            var kinds: tools.agent.Agents = .{};
+            const registry = try agentRegistry(arena, &kinds);
+            var restart: FailingRestart = .{ .io = io };
+            var options = testOptions(&.{});
+            options.session_id = sid;
+            options.session_dir = tmp.dir;
+            options.journal = journal;
+            options.registry = &registry;
+            options.restart = restart.hook();
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{
+                    .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"work\"}")},
+                    .finish = .tool_calls,
+                    .prompt = "go",
+                },
+                .{ .text = &.{"delegated"}, .prompt = "go" },
+                .{
+                    .calls = &.{toolCall("c1", "echo", "{\"text\":\"step1\"}")},
+                    .finish = .tool_calls,
+                    .hold = true,
+                    .prompt = "work",
+                },
+                .{ .text = &.{"should not run before restart"}, .prompt = "work" },
+            }, options);
+            defer harness.deinit();
+            kinds.spawner = harness.core.spawner();
+
+            try harness.run("go");
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+            try harness.log.waitFor(.restart_pending, 1);
+            try testing.expect(!restart.asked);
+
+            harness.script.release();
+            try restart.called.waitTimeout(
+                io,
+                .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+            );
+            try testing.expect(restart.asked);
+            try testing.expect(harness.script.answered(3) == null);
+        }
+
+        {
+            var child_journal: Journal = undefined;
+            var child_loaded = try child_journal.openAgent(testing.allocator, io, tmp.dir, sid, 1, null);
+            defer child_journal.close();
+            defer child_loaded.deinit(testing.allocator);
+            try testing.expect(child_loaded.resume_run);
+            try testing.expectEqual(1, child_loaded.restart_trackers.len);
+            try testing.expectEqualStrings(sid, child_loaded.restart_trackers[0].owner);
+            try testing.expectEqual(1, child_loaded.restart_trackers[0].job_id);
+        }
+
+        const root_file = try arena.print("{s}.jsonl", .{sid});
+        const root_bytes = try tmp.dir.readFileAlloc(io, root_file, testing.allocator, .limited(256 * 1024));
+        defer testing.allocator.free(root_bytes);
+        var root_loaded = try Journal.parse(testing.allocator, root_bytes);
+        defer root_loaded.deinit(testing.allocator);
+        try testing.expect(!root_loaded.resume_run);
+
+        const resumed_journal = try testing.allocator.create(Journal);
+        var opened = try resumed_journal.open(testing.allocator, io, tmp.dir, sid, null);
+        defer opened.deinit(testing.allocator);
+        var kinds2: tools.agent.Agents = .{};
+        const registry2 = try agentRegistry(arena, &kinds2);
+        var options2 = testOptions(&.{});
+        options2.session_id = sid;
+        options2.session_dir = tmp.dir;
+        options2.journal = resumed_journal;
+        options2.history = opened.history;
+        opened.history = .empty;
+        options2.registry = &registry2;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{
+            .{ .text = &.{"child-finished"}, .prompt = "work" },
+            .{ .text = &.{"parent-got-child"}, .prompt = "go" },
+        }, options2);
+        defer resumed.deinit();
+        kinds2.spawner = resumed.core.spawner();
+
+        resumed.core.resumeRun(false);
+        try resumed.log.waitFor(.text_delta, 1);
+        try resumed.waitIdle("");
+        var saw_parent_reply = false;
+        var saw_job_end = false;
+        for (resumed.log.events.items) |event| switch (event) {
+            .job_end => |ended| if (std.mem.endsWith(u8, ended.id, "/1")) {
+                saw_job_end = true;
+            },
+            .text_delta => |delta| if (std.mem.find(u8, delta, "parent-got-child") != null) {
+                saw_parent_reply = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_job_end);
+        try testing.expect(saw_parent_reply);
     }
 }
 
@@ -7623,7 +7799,7 @@ test "resume_run sends the next request on startup when history ends in a tool r
         history = .empty;
         defer harness.deinit();
 
-        harness.core.resumeRun();
+        harness.core.resumeRun(true);
         gate.set(io);
         try harness.log.waitFor(.text_delta, 1);
         try harness.log.waitForRunEnds(1);

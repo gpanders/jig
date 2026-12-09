@@ -48,8 +48,6 @@ restarting_requester: ?u32 = null,
 restart_pending: bool = false,
 /// A forced restart is interrupting live work to exec immediately.
 restart_forced: bool = false,
-/// Whether the replacement core should resume the run immediately after load.
-restart_resume: bool = false,
 /// Last `restart_pending` reason sent to attached UIs.
 restart_reason_buf: [128]u8 = undefined,
 restart_reason_len: usize = 0,
@@ -1107,6 +1105,10 @@ pub const Node = struct {
     calls: u32 = 0,
     compacting: bool = false,
     manual_compact: bool = false,
+    /// Whether this agent should resume after a restart exec.
+    resume_on_restart: bool = false,
+    /// Whether this restored child agent must resume once startup completes.
+    pending_resume: bool = false,
     activity_text: ?[]const u8 = null,
     retry: ?protocol.Retry = null,
     /// The activity that its last `activity` reported.
@@ -1593,9 +1595,24 @@ pub fn main(core: *Core, root: *Session) void {
             .published => if (core.vars) |vars| {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
-            .resume_run => {
-                if (!self.stopping and self.shouldResumeHistory()) {
-                    self.advanceAgent(self.rootAgent(), .resume_run);
+            .resume_run => |resume_root| {
+                if (!self.stopping) {
+                    if (resume_root and shouldResumeAgent(self.rootAgent())) {
+                        self.advanceAgent(self.rootAgent(), .resume_run);
+                    }
+                    self.tree.list.lockPointers();
+                    defer self.tree.list.unlockPointers();
+                    for (self.tree.all()[1..]) |agent| {
+                        if (!agent.pending_resume) continue;
+                        agent.pending_resume = false;
+                        if (!self.load(agent)) continue;
+                        if (shouldResumeAgent(agent)) {
+                            self.advanceAgent(agent, .resume_run);
+                        }
+                    }
+                    for (self.tree.all()[1..]) |agent| {
+                        if (self.isQuiescent(agent)) self.finishWork(agent);
+                    }
                 }
             },
             .activity => |set| {
@@ -2544,7 +2561,7 @@ fn isWaiting(self: *const Loop, agent: *const Node) bool {
 
 /// Whether `agent` has no active run, no running jobs, and no wakeable input.
 fn isQuiescent(self: *const Loop, agent: *const Node) bool {
-    if (isBusy(agent)) return false;
+    if (isBusy(agent) or agent.machine.paused_for_restart or agent.pending_resume) return false;
     const wakeable_events = agent.events.items.len > 0 and !agent.machine.waiting_for_user and
         !agent.machine.out_of_memory;
     return agent.queued.items.len == 0 and !wakeable_events and !self.isWaiting(agent);
@@ -2881,11 +2898,9 @@ fn busy(self: *Loop) bool {
 /// Queued root prompts and waiting root events are flushed to the journal
 /// right before exec and do not block the safe point.
 fn atSafePoint(self: *const Loop) bool {
-    const jobs_run = self.core.jobs.running() > 0;
     return !self.anyRuns() and
-        !self.rootAgentConst().manual_compact and
-        !jobs_run and
-        self.childCount() == 0 and
+        !self.anyCompacting() and
+        self.core.jobs.runningNonAgent() == 0 and
         self.workers.idle() and
         self.functions == 0 and
         self.deliveries == 0 and
@@ -2896,8 +2911,9 @@ fn rootAgentConst(self: *const Loop) *const Node {
     return self.tree.list.items[0];
 }
 
-fn shouldResumeHistory(self: *const Loop) bool {
-    const messages = self.core.root.history.items(.message);
+fn shouldResumeAgent(agent: *const Node) bool {
+    const session = agent.session orelse return false;
+    const messages = session.history.items(.message);
     if (messages.len == 0) return false;
     return switch (messages[messages.len - 1]) {
         .user, .event, .tool_result, .summary => true,
@@ -2909,7 +2925,7 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
     if (req.cancel) {
         if (self.restart_forced) return self.fail(reply, .busy);
         if (self.restart_pending) {
-            self.clearRestartState();
+            self.clearRestartState(true);
             self.broadcastUis(.{ .restart_pending = "" }, null);
         }
         self.answer(reply, .{ .restart = .{ .cancelled = true } });
@@ -2925,7 +2941,11 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
     if (req.force) {
         self.forceForRestart();
     } else {
-        self.advanceAgent(self.rootAgent(), .pause_for_restart);
+        self.tree.list.lockPointers();
+        defer self.tree.list.unlockPointers();
+        for (self.tree.all()) |agent| {
+            self.advanceAgent(agent, .pause_for_restart);
+        }
     }
 
     var reason_buf: [128]u8 = undefined;
@@ -2943,7 +2963,7 @@ fn forceForRestart(self: *Loop) void {
     if (root.isActive() or root.queued.items.len > 0 or root.events.items.len > 0 or
         self.childCount() > 0 or jobs_run)
     {
-        self.restart_resume = true;
+        root.resume_on_restart = true;
     }
     self.restart_forced = true;
     self.cancelDialogs();
@@ -2960,6 +2980,9 @@ fn forceForRestart(self: *Loop) void {
         self.tree.list.lockPointers();
         defer self.tree.list.unlockPointers();
         for (self.tree.all()) |agent| {
+            if (agent.isActive() or agent.queued.items.len > 0 or agent.events.items.len > 0) {
+                agent.resume_on_restart = true;
+            }
             if (agent.stop_reason) |old| gpa.free(old);
             agent.stop_reason = gpa.dupe(u8, Session.restart_aborted) catch null;
             if (agent.session != null) {
@@ -3015,25 +3038,28 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
 }
 
 fn flushPendingForRestart(self: *Loop) void {
-    const root = self.rootAgent();
-    if (root.machine.paused_for_restart) self.restart_resume = true;
-    if (root.events.items.len == 0 and root.queued.items.len == 0) return;
-    const queued = self.takeQueued(root);
-    // ziglint-ignore: Z026
-    self.takeInput(root, .{}, queued) catch {};
-    self.restart_resume = true;
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| {
+        if (agent.machine.paused_for_restart) agent.resume_on_restart = true;
+        if (agent.events.items.len == 0 and agent.queued.items.len == 0) continue;
+        if (!self.load(agent)) continue;
+        const queued = self.takeQueued(agent);
+        // ziglint-ignore: Z026
+        self.takeInput(agent, .{}, queued) catch {};
+        agent.resume_on_restart = true;
+    }
 }
 
 fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     if (self.restart_forced) return "forcing restart";
-    const total_jobs = self.core.jobs.running();
-    const running = @max(total_jobs, self.childCount());
-    const root_busy = self.rootAgentConst().isActive() or self.rootAgentConst().manual_compact;
-    if (root_busy and running == 0) return "end of turn";
-    if (running > 0) {
+    const blocking_jobs = self.core.jobs.runningNonAgent();
+    const busy_run = self.anyRuns() or self.anyCompacting();
+    if (busy_run and blocking_jobs == 0) return "end of turn";
+    if (blocking_jobs > 0) {
         return std.mem.print(buf, "{d} background {s}", .{
-            running,
-            if (running == 1) "job" else "jobs",
+            blocking_jobs,
+            if (blocking_jobs == 1) "job" else "jobs",
         }) catch "background jobs";
     }
     return "current operation";
@@ -3066,7 +3092,7 @@ fn restart(self: *Loop) void {
     const replace = self.core.restart.?;
     if (!self.atSafePoint()) {
         replace.cancel(replace.ctx);
-        self.clearRestartState();
+        self.clearRestartState(false);
         return self.sendNotice(.err, "cannot restart: busy");
     }
     const current = self.selection();
@@ -3074,36 +3100,66 @@ fn restart(self: *Loop) void {
     const has_file = if (self.core.root.journal) |journal| journal.hasFile() else false;
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
     if (kept.len > 0) {
-        if (self.core.root.journal) |journal| {
-            // ziglint-ignore: Z026
-            journal.restart(self.restart_resume) catch {};
-        }
+        self.recordRestartJournals();
     }
     const err = replace.run(replace.ctx, kept, model, current.wanted);
-    self.clearRestartState();
+    self.clearRestartState(false);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
-fn clearRestartState(self: *Loop) void {
+fn recordRestartJournals(self: *Loop) void {
+    var trackers: std.ArrayList(Journal.Restart.Tracker) = .empty;
+    defer trackers.deinit(self.core.gpa);
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| {
+        trackers.clearRetainingCapacity();
+        if (!self.restart_forced) {
+            for (self.works.items) |owned| {
+                if (!owned.joinable or owned.done.isSet()) continue;
+                if (!std.mem.eql(u8, owned.agent_id, agent.id)) continue;
+                const job_id = owned.job_id.load(.acquire);
+                if (job_id == 0) continue;
+                trackers.append(self.core.gpa, .{
+                    .owner = owned.owner,
+                    .job_id = job_id,
+                    .label = owned.label,
+                    .call_id = owned.call_id,
+                }) catch continue;
+            }
+        }
+        if (agent.parent != null and !agent.resume_on_restart and trackers.items.len == 0) continue;
+        if (!self.load(agent)) continue;
+        if (agent.session) |session| if (session.journal) |journal| {
+            // ziglint-ignore: Z026
+            journal.restart(agent.resume_on_restart, trackers.items) catch {};
+        };
+    }
+}
+
+fn clearRestartState(self: *Loop, resume_paused: bool) void {
     self.restart_pending = false;
     self.restart_forced = false;
-    self.restart_resume = false;
     self.restart_reason_len = 0;
     {
         self.core.status_lock.lockUncancelable(self.core.io);
         defer self.core.status_lock.unlock(self.core.io);
         for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
     }
-    const root = self.rootAgent();
-    const was_paused = root.machine.paused_for_restart;
-    root.machine.pausing = false;
-    root.machine.paused_for_restart = false;
-    if (root.queued.items.len > 0) {
-        self.advanceAgent(root, .{ .prompted = 0 });
-    } else if (was_paused) {
-        self.advanceAgent(root, .resume_run);
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| {
+        const was_paused = agent.machine.paused_for_restart;
+        agent.machine.pausing = false;
+        agent.machine.paused_for_restart = false;
+        agent.resume_on_restart = false;
+        if (agent.queued.items.len > 0) {
+            self.advanceAgent(agent, .{ .prompted = 0 });
+        } else if (resume_paused and was_paused) {
+            self.advanceAgent(agent, .resume_run);
+        }
     }
-    self.wakeHeld();
+    if (resume_paused) self.wakeHeld();
 }
 
 fn selection(self: *Loop) Core.Selection {
@@ -4046,9 +4102,7 @@ fn lastText(session: *const Session) []const u8 {
 /// Whether the events of `agent` wait instead of starting a run.
 fn holdsEvents(self: *Loop, agent: *const Node) bool {
     if (agent.manual_compact or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
-    // A restart waits for every child to end, so only the root's events
-    // wait for it.
-    return self.moving == agent or (agent.parent == null and self.restart_pending);
+    return self.moving == agent or self.restart_pending;
 }
 
 /// Starts a run for each agent whose events wait, when it is free. Events
@@ -4128,6 +4182,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         return answerSpawn(core, spawn, .out_of_memory);
     };
     child.* = .init(self, session, parent);
+    if (self.restart_pending) child.machine.pausing = true;
     child.title = child_title;
     child.cwd = child_cwd;
     child.active_ms = std.Io.Clock.real.now(core.io).toMilliseconds();
@@ -4168,15 +4223,47 @@ fn restoreChildren(self: *Loop) void {
     };
     defer core.gpa.free(numbers);
     for (numbers) |number| {
-        const session = core.restoreAgent(number) orelse continue;
-        self.addRestored(session) catch {
-            session.destroy();
+        const restored = core.restoreAgent(number) orelse continue;
+        defer Journal.freeTrackers(core.gpa, restored.trackers);
+        const child = self.addRestored(restored.session) catch {
+            restored.session.destroy();
             core.sendNotice(.err, "out of memory; a child agent of the session is missing");
+            continue;
         };
+        if (restored.resume_run) child.pending_resume = true;
+        self.restoreTrackers(child, restored.trackers);
     }
 }
 
-fn addRestored(self: *Loop, session: *Session) !void {
+fn restoreTrackers(self: *Loop, child: *Node, trackers: []const Journal.Restart.Tracker) void {
+    const core = self.core;
+    const gpa = core.gpa;
+    for (trackers) |tracker| {
+        const owner = self.agentWith(tracker.owner) orelse continue;
+        const owned = Core.Work.create(core, owner.id, child.id) catch continue;
+        owned.setMeta(tracker.label, tracker.call_id);
+        self.works.append(gpa, owned) catch {
+            owned.release();
+            continue;
+        };
+        owned.retain();
+        const label = if (tracker.label.len > 0) tracker.label else child.title;
+        const job_id = core.jobs.startTask(
+            owner.id,
+            owned.taskWithId(tracker.job_id, label, tracker.call_id),
+        ) catch {
+            owned.setJob(0);
+            owned.release();
+            _ = self.works.pop();
+            owned.release();
+            continue;
+        };
+        owned.setJob(job_id);
+        owner.machine.has_jobs = true;
+    }
+}
+
+fn addRestored(self: *Loop, session: *Session) !*Node {
     const gpa = self.core.gpa;
     const parent = self.agentWith(session.caller.?).?;
     const child = try gpa.create(Node);
@@ -4188,6 +4275,7 @@ fn addRestored(self: *Loop, session: *Session) !void {
     errdefer gpa.free(child.cwd);
     try self.tree.add(child);
     session.out = child.directSink();
+    return child;
 }
 
 fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
@@ -4247,6 +4335,10 @@ fn finishWork(self: *Loop, agent: *Node) void {
             continue;
         }
         _ = self.works.orderedRemove(index);
+        if (owned.joinable) {
+            const job_id = owned.job_id.load(.acquire);
+            if (job_id != 0) self.core.jobs.markDelivering(job_id);
+        }
         const outcome = workOutcome(self.core.gpa, agent);
         owned.complete(outcome.status, outcome.header, outcome.reply);
     }
