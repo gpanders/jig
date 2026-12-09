@@ -20398,13 +20398,82 @@ const RandomRequests = struct {
     }
 };
 
+/// Model replies that a fuzz input chooses: text, thinking, calls of the
+/// built-in tools with plausible or broken arguments, usage, failures and
+/// finish reasons.
+const RandomSteps = struct {
+    smith: *testing.Smith,
+    arena: std.mem.Allocator,
+
+    const max_steps = 6;
+    const names = [_][]const u8{ "read", "write", "edit", "bash", "cd", "job_status", "job_wait", "missing" };
+    const args = [_][]const u8{
+        "{\"path\":\"a.txt\"}",
+        "{\"path\":\"a.txt\",\"content\":\"one\\ntwo\\n\"}",
+        "{\"path\":\"a.txt\",\"edits\":[{\"old\":\"one\",\"new\":\"1\"}]}",
+        "{\"command\":\"ls\"}",
+        "{\"path\":\"..\"}",
+        "{\"id\":1}",
+        "{}",
+        "{",
+        "null",
+    };
+    const texts = [_][]const u8{ "", "ok", "a\nb", "# title", "\u{1F600}" };
+    const failures = [_]provider.StreamError{ error.Http, error.Provider, error.ContextOverflow, error.Aborted };
+
+    fn steps(self: RandomSteps) ![]const Scripted.Step {
+        const list = try self.arena.alloc(Scripted.Step, self.smith.index(max_steps + 1));
+        for (list) |*step| step.* = .{
+            .thinking = try self.pieces(),
+            .text = try self.pieces(),
+            .calls = try self.calls(),
+            .usage = if (self.smith.value(bool)) .{
+                .input = self.smith.value(u16),
+                .output = self.smith.value(u16),
+            } else null,
+            .fail = if (self.smith.boolWeighted(3, 1)) failures[self.smith.index(failures.len)] else null,
+            .retryable = self.smith.value(bool),
+            .finish = self.smith.value(provider.Finish),
+        };
+        return list;
+    }
+
+    fn pieces(self: RandomSteps) ![]const []const u8 {
+        const list = try self.arena.alloc([]const u8, self.smith.index(3));
+        for (list) |*piece| piece.* = texts[self.smith.index(texts.len)];
+        return list;
+    }
+
+    fn calls(self: RandomSteps) ![]const ToolCall {
+        const list = try self.arena.alloc(ToolCall, self.smith.index(3));
+        for (list, 0..) |*call, index| call.* = toolCall(
+            try self.arena.print("call-{d}", .{index}),
+            names[self.smith.index(names.len)],
+            args[self.smith.index(args.len)],
+        );
+        return list;
+    }
+};
+
 fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
     errdefer std.debug.print("failed with -Dsim-seed={d}\n", .{seed});
     var sim: helpers.Sim = undefined;
     try sim.init(.{ .seed = seed });
     defer sim.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var builder: Registry.Builder = try .init(arena);
+    for (tools.builtin) |tool| {
+        if (!std.mem.eql(u8, tool.name, "lua")) try builder.register(tool.*);
+    }
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    const script: RandomSteps = .{ .smith = smith, .arena = arena };
     var harness: Harness = undefined;
-    try harness.init(sim.io(0), &.{});
+    try harness.initOptions(sim.io(0), try script.steps(), options);
     defer harness.deinit();
 
     const random: RandomRequests = .{ .smith = smith, .agent = harness.core.id };
@@ -20412,7 +20481,11 @@ fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
     var sent: usize = 0;
     var closed = false;
     while (sent < 6 and !smith.eos()) : (sent += 1) {
-        harness.send(try random.method()) catch |err| switch (err) {
+        const method = if (smith.value(bool))
+            try harness.rootPrompt(RandomSteps.texts[smith.index(RandomSteps.texts.len)])
+        else
+            try random.method();
+        harness.send(method) catch |err| switch (err) {
             error.Closed => {
                 closed = true;
                 break;
@@ -20441,9 +20514,10 @@ fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
         else => {},
     };
     for (answers[0..sent]) |count| try testing.expectEqual(1, count);
+    if (!closed) try harness.waitQuiescent(harness.core.id);
 }
 
-test "each random request gets exactly one response" {
+test "random requests and model replies get one response each and leave no run running" {
     try testing.fuzz(helpers.Sim.Seeds.selected.next_seed, answerRandomRequests, .{ .corpus = &.{
         "\x00\x01",
         "\x05\x00\x00\x00\x01\x02",
