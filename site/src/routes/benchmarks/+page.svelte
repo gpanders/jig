@@ -17,17 +17,17 @@
   const time = (ns: number) => (ns < 1e9 ? `${(ns / 1e6).toFixed(ns < 1e7 ? 2 : 1)} ms` : `${(ns / 1e9).toFixed(2)} s`);
 
   const metrics = [
-    { key: "instructions", label: "Instructions", format: count },
-    { key: "allocations", label: "Allocations", format: count },
-    { key: "bytes", label: "Bytes allocated", format: bytes },
-    { key: "peak", label: "Peak memory", format: bytes },
+    { key: "instructions", label: "Instructions", format: count, about: "Instructions executed, counted by Cachegrind." },
+    { key: "allocations", label: "Allocations", format: count, about: "The number of heap allocations." },
+    { key: "bytes", label: "Bytes allocated", format: bytes, about: "The total size of all heap allocations." },
+    { key: "peak", label: "Peak memory", format: bytes, about: "The most heap memory in use at one time." },
   ] as const;
 
   const programMetrics = [
-    { key: "wall_ns", label: "Wall time", format: time, threshold: 0.05 },
-    { key: "cpu_ns", label: "CPU time", format: time, threshold: 0.02 },
-    { key: "rss", label: "Peak memory", format: bytes, threshold: 0.01 },
-    { key: "instructions", label: "Instructions", format: count, threshold: 0.01 },
+    { key: "wall_ns", label: "Wall time", format: time, threshold: 0.05, about: "Elapsed time. It varies with the load on the CI machine." },
+    { key: "cpu_ns", label: "CPU time", format: time, threshold: 0.02, about: "Time on a CPU, summed over all threads." },
+    { key: "rss", label: "Peak memory", format: bytes, threshold: 0.01, about: "The largest resident set size of the process." },
+    { key: "instructions", label: "Instructions", format: count, threshold: 0.01, about: "Instructions executed in jig's code, without kernel work." },
   ] as const;
 
   let metric: (typeof metrics)[number] = $state(metrics[0]);
@@ -38,10 +38,9 @@
   );
   const sizes = $derived(
     series(data.history, (r) =>
-      [
-        { name: "Executable size", size: r.size },
-        { name: "Without debug info", size: r.size_without_debug },
-      ].filter((s): s is { name: string; size: number } => s.size !== undefined),
+      [{ name: "Executable size", size: r.size_without_debug }].filter(
+        (s): s is { name: string; size: number } => s.size !== undefined,
+      ),
     ),
   );
   const latest = $derived(data.history.at(-1));
@@ -55,13 +54,9 @@
   <div class="prose">
     <h1>Benchmarks</h1>
     <p>
-      Each commit on master runs the benchmarks in <code>bench/</code> on a CI machine. The program benchmarks run the
-      <code>jig</code> executable. The other benchmarks run one part of jig at a time. Lower is better for every result.
-    </p>
-    <p>
-      A dot marks each notable change from the previous commit (5% for wall time, 2% for CPU time, 1% for other
-      metrics): orange for an increase, green for a decrease. Point at a chart, or focus it and use the arrow keys, to
-      read the value at each commit.
+      Each commit on master runs the benchmarks in <code>bench/</code> on a CI machine. Lower is better. A dot marks a
+      notable change from the previous commit: orange for an increase, green for a decrease. Point at a chart to read
+      the value at each commit.
     </p>
   </div>
 
@@ -73,26 +68,17 @@
         <div class="prose">
           <h2>The jig program</h2>
           <p>
-            Each benchmark starts a core with <code>jig serve</code> on a fake model and attaches one UI to it. The fake
-            model replies at once, so the results show jig's own cost. The executable is a <code>ReleaseSafe</code> build
-            with the fake model.
-          </p>
-          <p>
-            Wall time varies with the load on the CI machine. CPU time leaves out waits for a free CPU, so it varies less.
-            It sums CPU time across all threads. Instructions and memory vary the least. Instructions count only jig's own
-            code. Kernel work for jig, such as file writes, is not counted. On Linux, the executable holds its debug info.
-            On macOS, the debug info stays in separate files. To compare the two, use the size without debug info.
+            Each benchmark runs a <code>ReleaseSafe</code> build of <code>jig</code> on a fake model. The fake model
+            replies at once, so the results show jig's own cost.
           </p>
         </div>
 
         <dl class="headline">
-          {#if latest.size !== undefined}
+          {#if latest.size_without_debug !== undefined}
             <div>
               <dt>Executable size</dt>
-              <dd><strong>{bytes(latest.size)}</strong></dd>
-              {#if latest.size_without_debug !== undefined}
-                <dd class="description">{bytes(latest.size_without_debug)} without debug info</dd>
-              {/if}
+              <dd><strong>{bytes(latest.size_without_debug)}</strong></dd>
+              <dd class="description">Without debug info.</dd>
             </div>
           {/if}
           {#each latest.programs as p (p.name)}
@@ -109,7 +95,9 @@
 
         <div class="metrics" role="group" aria-label="Program metric">
           {#each programMetrics as m (m.key)}
-            <button aria-pressed={programMetric.key === m.key} onclick={() => (programMetric = m)}>{m.label}</button>
+            <button aria-pressed={programMetric.key === m.key} title={m.about} onclick={() => (programMetric = m)}>
+              {m.label}
+            </button>
           {/each}
         </div>
         {#if programs.length === 0}
@@ -135,15 +123,14 @@
       <div class="prose">
         <h2>Parts of jig</h2>
         <p>
-          Each benchmark runs its work once under Cachegrind. Cachegrind counts the executed instructions. The harness
-          counts the allocations and the allocated bytes. Unlike time, these counts do not change with the load on the
-          machine. A change in a count comes from a change in the code.
+          Each benchmark runs one part of jig once under Cachegrind. The counts do not change with the load on the
+          machine.
         </p>
       </div>
 
       <div class="metrics" role="group" aria-label="Metric">
         {#each metrics as m (m.key)}
-          <button aria-pressed={metric.key === m.key} onclick={() => (metric = m)}>{m.label}</button>
+          <button aria-pressed={metric.key === m.key} title={m.about} onclick={() => (metric = m)}>{m.label}</button>
         {/each}
       </div>
 
@@ -251,13 +238,8 @@
   }
 
   .metrics button {
-    font: inherit;
     padding: 0.3rem 0.75rem;
-    border: 1px solid var(--line);
     border-radius: 999px;
-    background: var(--panel);
-    color: var(--fg);
-    cursor: pointer;
   }
 
   .metrics button[aria-pressed="true"] {
