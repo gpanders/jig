@@ -317,6 +317,7 @@ pub const ThemeMarkdown = struct {
 pub const ThemeUi = struct {
     user: ?Style = null,
     user_mark: ?Style = null,
+    agent_marks: ?[]const Style = null,
     assistant_mark: ?Style = null,
     thinking: ?Style = null,
     caption: ?Style = null,
@@ -384,6 +385,8 @@ pub const Theme = struct {
         const tool_done = optStyle(ui.tool_done, muted);
         const tool_failed = optStyle(ui.tool_failed, base.tool_failed);
 
+        const user_mark = optStyle(ui.user_mark, roles.get(.warning));
+
         return .{
             .roles = roles,
             .syntax = syn,
@@ -395,7 +398,8 @@ pub const Theme = struct {
             .strong = optStyle(md.strong, base.strong),
             .strike = optStyle(md.strike, base.strike),
             .user = optStyle(ui.user, base.user),
-            .user_mark = optStyle(ui.user_mark, roles.get(.warning)),
+            .user_mark = user_mark,
+            .agent_marks = self.resolveAgentMarks(user_mark, base.agent_marks),
             .assistant_mark = optStyle(ui.assistant_mark, accent),
             .thinking = optStyle(ui.thinking, themes.merge(muted, .{ .italic = true })),
             .caption = optStyle(ui.caption, themes.merge(muted, .{ .italic = true })),
@@ -435,6 +439,45 @@ pub const Theme = struct {
 
     fn optStyle(given: ?Style, fallback: vaxis.Style) vaxis.Style {
         return if (given) |s| s.toVaxis() else fallback;
+    }
+
+    fn resolveAgentMarks(self: Theme, user_mark: vaxis.Style, base: themes.AgentMarks) themes.AgentMarks {
+        if (self.ui.agent_marks) |list| {
+            var out: themes.AgentMarks = .{};
+            const count = @min(list.len, themes.max_agent_marks);
+            for (list[0..count], 0..) |style, idx| out.items[idx] = style.toVaxis();
+            out.len = @intCast(count);
+            return out;
+        }
+        const candidates = [_]?Style{
+            self.roles.accent,
+            self.syntax.keyword,
+            self.roles.added,
+            self.syntax.number,
+            self.syntax.function,
+            self.syntax.string,
+            self.roles.hint,
+            self.syntax.type,
+            self.roles.removed,
+        };
+        var out: themes.AgentMarks = .{};
+        for (candidates) |candidate| {
+            const raw = candidate orelse continue;
+            const style = raw.toVaxis();
+            if (std.meta.eql(style.fg, user_mark.fg)) continue;
+            if (hasMarkStyle(out.slice(), style)) continue;
+            out.items[out.len] = style;
+            out.len += 1;
+        }
+        if (out.len > 0) return out;
+        return base;
+    }
+
+    fn hasMarkStyle(styles: []const vaxis.Style, target: vaxis.Style) bool {
+        for (styles) |style| {
+            if (style.eql(target)) return true;
+        }
+        return false;
     }
 };
 
@@ -590,6 +633,16 @@ pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) er
     };
     var options: Options = .{};
     try readInto(Options, arena, &options, value, "", problem);
+    if (options.theme.ui.agent_marks) |list| {
+        if (list.len > themes.max_agent_marks) {
+            return badAt(
+                arena,
+                problem,
+                "theme.ui.agent_marks",
+                std.fmt.comptimePrint("at most {d} styles", .{themes.max_agent_marks}),
+            );
+        }
+    }
     return options;
 }
 
@@ -1321,6 +1374,11 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(nord3, derived.scrollbar.fg);
     try testing.expectEqual(nord3, derived.thinking.fg);
     try testing.expect(derived.thinking.italic);
+    try testing.expect(derived.agent_marks.len > 0);
+    for (derived.agent_marks.slice()) |style| {
+        try testing.expect(style.fg == .rgb);
+        try testing.expect(!std.meta.eql(style.fg, derived.user_mark.fg));
+    }
 
     // Explicit syntax, markdown, and ui overrides win over role-derived defaults.
     const full = try read(
@@ -1353,6 +1411,48 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x43, 0x4c, 0x5e } }, full_look.theme.selected.bg);
     try testing.expectEqual(nord8, full_look.theme.match.fg);
     try testing.expect(full_look.theme.match.bold);
+}
+
+test "theme ui.agent_marks parses custom palettes, rotates, and enforces limit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(@as(u8, 9), themes.default.agent_marks.len);
+    for (themes.default.agent_marks.slice(), 0..) |style, idx| {
+        try testing.expect(!std.meta.eql(style.fg, themes.default.user_mark.fg));
+        for (themes.default.agent_marks.slice()[idx + 1 ..]) |other| {
+            try testing.expect(!std.meta.eql(style.fg, other.fg));
+        }
+    }
+
+    var problem: []const u8 = "";
+    const custom = try read(
+        arena,
+        "{\"theme\":{\"ui\":{\"agent_marks\":[\"#112233\",{\"fg\":\"#445566\",\"bold\":true},6]}}}",
+        &problem,
+    );
+    const look = Look.of(custom);
+    try testing.expectEqual(@as(u8, 3), look.theme.agent_marks.len);
+    const c0: vaxis.Color = .{ .rgb = .{ 0x11, 0x22, 0x33 } };
+    const c1: vaxis.Color = .{ .rgb = .{ 0x44, 0x55, 0x66 } };
+    const c2: vaxis.Color = .{ .index = 6 };
+    try testing.expectEqual(c0, look.theme.agent_marks.forAgent(0, look.user.style).fg);
+    try testing.expectEqual(c1, look.theme.agent_marks.forAgent(1, look.user.style).fg);
+    try testing.expect(look.theme.agent_marks.forAgent(1, look.user.style).bold);
+    try testing.expectEqual(c2, look.theme.agent_marks.forAgent(2, look.user.style).fg);
+    try testing.expectEqual(c0, look.theme.agent_marks.forAgent(3, look.user.style).fg);
+    try testing.expectEqual(c1, look.theme.agent_marks.forAgent(4, look.user.style).fg);
+
+    const empty = try read(arena, "{\"theme\":{\"ui\":{\"agent_marks\":[]}}}", &problem);
+    const empty_look = Look.of(empty);
+    try testing.expectEqual(@as(u8, 0), empty_look.theme.agent_marks.len);
+    const fallback_mark = empty_look.theme.agent_marks.forAgent(2, empty_look.user.style);
+    try testing.expectEqual(empty_look.user.style.fg, fallback_mark.fg);
+
+    const too_many = "{\"theme\":{\"ui\":{\"agent_marks\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}}}";
+    try testing.expectError(error.Invalid, read(arena, too_many, &problem));
+    try testing.expect(problem.len > 0);
 }
 
 test "theme option rejects invalid colors and style attributes" {

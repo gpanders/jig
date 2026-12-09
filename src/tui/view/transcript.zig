@@ -606,15 +606,27 @@ const Item = struct {
         };
     }
 
+    fn senderStyle(self: *const Item, from: []const u8) vaxis.Style {
+        const number = std.fmt.parseInt(usize, protocol.agentNumber(from), 10) catch 0;
+        return self.theme.agent_marks.forAgent(number, self.look.user.style);
+    }
+
+    fn senderMark(self: *const Item, from: []const u8) gutters.Mark {
+        if (from.len == 0) return self.look.user;
+        return .{ .glyph = self.look.user.glyph, .style = self.senderStyle(from) };
+    }
+
     /// `body` below a line that names the agent that sent the prompt.
     fn sentBy(
         self: *const Item,
         arena: std.mem.Allocator,
         from: []const u8,
+        mark_style: vaxis.Style,
         body: vxfw.Widget,
     ) std.mem.Allocator.Error!vxfw.Widget {
         const label = try arena.print("From agent {s}", .{protocol.agentNumber(from)});
-        const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = self.theme.link }});
+        const style = view_theme.merge(self.theme.link, mark_style);
+        const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = style }});
         const line = try arena.create(vxfw.RichText);
         line.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
         const stacked = try arena.create(Stacked);
@@ -943,11 +955,12 @@ const Item = struct {
             .user => |user| {
                 const text = try self.userContentWidget(arena, user);
                 const from = user.prompt.from;
-                const body = if (from.len == 0) text else try self.sentBy(arena, from, text);
-                return if (gutters.isBar(self.look.user.glyph))
-                    try gutters.gutterBar(arena, self.look.user, body)
+                const mark = self.senderMark(from);
+                const body = if (from.len == 0) text else try self.sentBy(arena, from, mark.style, text);
+                return if (gutters.isBar(mark.glyph))
+                    try gutters.gutterBar(arena, mark, body)
                 else
-                    try gutters.gutter(arena, self.look.user, body);
+                    try gutters.gutter(arena, mark, body);
             },
             .assistant => |reply| {
                 const body = try markdownWidget(
@@ -1627,6 +1640,52 @@ test "prompts draw a vertical bar on every line while replies have no visible gu
     try testing.expectEqualStrings(" ", cellAt(reply_surface, 0, 1).?.char.grapheme);
     try testing.expectEqualStrings("p", cellAt(reply_surface, 2, 1).?.char.grapheme);
     try testing.expect(!cellAt(reply_surface, 2, 1).?.style.bold);
+}
+
+test "agent_marks styles agent-sent gutter and sender header by sender number" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const senders = [_][]const u8{ "", "s", "s/1", "s/2", "s/3" };
+    for (senders) |from| {
+        try owned.items.append(testing.allocator, .{
+            .user = .{ .prompt = .{
+                .text = try testing.allocator.dupe(u8, "hello"),
+                .from = try testing.allocator.dupe(u8, from),
+                .time = 0,
+            } },
+        });
+    }
+
+    var look = Look.default;
+    var theme = default_theme.*;
+    const c0: vaxis.Color = .{ .rgb = .{ 0x10, 0x20, 0x30 } };
+    const c1: vaxis.Color = .{ .rgb = .{ 0x40, 0x50, 0x60 } };
+    const c2: vaxis.Color = .{ .rgb = .{ 0x70, 0x80, 0x90 } };
+    theme.agent_marks = .fromSlice(&.{ .{ .fg = c0 }, .{ .fg = c1 }, .{ .fg = c2 } });
+    look.theme = theme;
+
+    const expected_colors = [_]vaxis.Color{ default_theme.user_mark.fg, c0, c1, c2, c0 };
+    for (expected_colors, 0..) |expected_fg, idx| {
+        const item: Item = .{
+            .transcript = &owned,
+            .index = idx,
+            .separator = false,
+            .theme = &theme,
+            .look = &look,
+        };
+        const surface = try item.widget().draw(context(arena, 24));
+        try testing.expectEqual(expected_fg, cellAt(surface, 0, 0).?.style.fg);
+        if (idx > 0) {
+            try testing.expectEqual(expected_fg, cellAt(surface, 0, 1).?.style.fg);
+            try testing.expectEqual(expected_fg, cellAt(surface, 2, 0).?.style.fg);
+            try testing.expectEqual(vaxis.Style.Underline.single, cellAt(surface, 2, 0).?.style.ul_style);
+        }
+    }
 }
 
 test "tool calls in a row have no blank row between them" {

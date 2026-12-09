@@ -7,6 +7,38 @@ const vaxis = @import("vaxis");
 const Role = @import("../../protocol/content.zig").Role;
 const syntax = @import("../text/syntax.zig");
 
+pub const max_agent_marks = 16;
+
+/// Ordered styles applied to agent-sent message marks, rotating by agent number.
+pub const AgentMarks = struct {
+    items: [max_agent_marks]vaxis.Style = @splat(.{}),
+    len: u8 = 0,
+
+    pub fn fromSlice(styles: []const vaxis.Style) AgentMarks {
+        std.debug.assert(styles.len <= max_agent_marks);
+        var out: AgentMarks = .{ .len = @intCast(styles.len) };
+        @memcpy(out.items[0..styles.len], styles);
+        return out;
+    }
+
+    pub fn slice(self: *const AgentMarks) []const vaxis.Style {
+        return self.items[0..self.len];
+    }
+
+    pub fn forAgent(self: *const AgentMarks, agent_num: usize, fallback: vaxis.Style) vaxis.Style {
+        if (self.len == 0) return fallback;
+        return self.items[agent_num % self.len];
+    }
+
+    pub fn eql(a: AgentMarks, b: AgentMarks) bool {
+        if (a.len != b.len) return false;
+        for (a.slice(), b.slice()) |sa, sb| {
+            if (!sa.eql(sb)) return false;
+        }
+        return true;
+    }
+};
+
 pub const Theme = struct {
     /// The style of each role that content can have.
     roles: std.EnumArray(Role, vaxis.Style),
@@ -16,6 +48,8 @@ pub const Theme = struct {
     user: vaxis.Style,
     /// The dot that marks a prompt of the user.
     user_mark: vaxis.Style,
+    /// Rotating gutter and sender styles for messages sent by other agents.
+    agent_marks: AgentMarks,
     /// The dot that marks a reply of the model.
     assistant_mark: vaxis.Style,
     /// Text that the model wrote while it reasoned.
@@ -84,7 +118,7 @@ pub const Theme = struct {
         inline for (info.field_names, info.field_types) |name, Field| {
             const va = @field(a, name);
             const vb = @field(b, name);
-            if (Field == vaxis.Style) {
+            if (Field == vaxis.Style or Field == AgentMarks) {
                 if (!va.eql(vb)) return false;
             } else {
                 for (va.values, vb.values) |sa, sb| {
@@ -139,6 +173,17 @@ pub const default: Theme = .{
     }),
     .user = .{},
     .user_mark = .{ .fg = color(3) },
+    .agent_marks = .fromSlice(&.{
+        .{ .fg = color(6) },
+        .{ .fg = color(5) },
+        .{ .fg = color(2) },
+        .{ .fg = color(4) },
+        .{ .fg = color(14) },
+        .{ .fg = color(13) },
+        .{ .fg = color(10) },
+        .{ .fg = color(12) },
+        .{ .fg = color(9) },
+    }),
     .assistant_mark = .{ .fg = color(4) },
     .thinking = .{ .dim = true, .italic = true },
     .caption = .{ .dim = true, .italic = true },
