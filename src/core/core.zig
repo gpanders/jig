@@ -2736,11 +2736,11 @@ pub const Core = struct {
         return .{ .ok = session };
     }
 
-    fn registerChild(self: *Core, arena: std.mem.Allocator, session: *Session) ?[]const u8 {
+    fn registerChild(self: *Core, arena: std.mem.Allocator, spawned: *Spawn) ?[]const u8 {
         const out_of_memory = "the child agent ran out of memory";
+        const session = spawned.session;
         const number = session.number;
-        var spawned: Spawn = .{ .session = session };
-        if (self.postEvent(.{ .spawn = &spawned })) spawned.answered.waitUncancelable(self.io);
+        if (self.postEvent(.{ .spawn = spawned })) spawned.answered.waitUncancelable(self.io);
         switch (spawned.outcome) {
             .started => return null,
             .out_of_memory => {
@@ -2753,7 +2753,7 @@ pub const Core = struct {
             },
             .agent_limit => {
                 session.destroy();
-                return "not run: maximum agent count reached";
+                return "not run: maximum active agents reached";
             },
             .already_running => {
                 session.destroy();
@@ -3149,22 +3149,13 @@ pub const Core = struct {
             session.destroy();
             return .{ .err = "not run: maximum running jobs reached" };
         }
-        if (self.registerChild(arena, session)) |err| return .{ .err = err };
-
-        var sending: Sending = .{
-            .sender = caller_id,
-            .to = &.{number},
-            .payload = .{ .text = task },
-            .arena = arena,
-        };
-        if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
-        if (sending.failure) |failure| return .{ .err = failure };
-        std.debug.assert(sending.lines.len == 1);
-        defer switch (sending.lines[0].outcome) {
+        var spawned: Spawn = .{ .session = session, .task = task, .arena = arena };
+        if (self.registerChild(arena, &spawned)) |err| return .{ .err = err };
+        defer switch (spawned.send_outcome) {
             .created, .joined => |work| work.release(),
             else => {},
         };
-        const work = switch (sending.lines[0].outcome) {
+        const work = switch (spawned.send_outcome) {
             .created => |created| created,
             .joined => |existing| {
                 const job_id = existing.jobId();
@@ -3318,15 +3309,19 @@ pub const Core = struct {
         return selected;
     }
 
-    /// A child agent's session that waits for the loop to take it. The loop
-    /// answers at once and does not touch the value after it answers.
+    /// A child agent's session and initial task waiting for the loop to register
+    /// and start it. The loop answers at once and does not touch the value after
+    /// it answers.
     pub const Spawn = struct {
         session: *Session,
-        outcome: Outcome = .out_of_memory,
+        task: []const u8,
+        arena: std.mem.Allocator,
+        outcome: Outcome = .stopping,
+        send_outcome: Sending.Outcome = .{ .failed = "not run: jig is stopping" },
         answered: std.Io.Event = .unset,
 
         pub const Outcome = enum {
-            /// The loop owns the session. Its agent is quiescent.
+            /// The loop owns the session and delivered its initial task.
             started,
             out_of_memory,
             already_running,
@@ -11878,7 +11873,7 @@ test "jig.limits.depth 0 leaves out every agent tool" {
     }
 }
 
-test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jobs" {
+test "jig.limits.agents caps active child agents and jig.limits.jobs caps concurrent jobs" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11890,24 +11885,60 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
         const registry = try agentRegistry(arena, &kinds);
 
         {
+            var gate1: std.Io.Event = .unset;
+            var gate2: std.Io.Event = .unset;
             var options = testOptions(&.{});
             options.registry = &registry;
             options.limits = .{ .depth = 2, .agents = 1, .jobs = 64 };
             var harness: Harness = undefined;
             try harness.initOptions(io, &.{
-                .{ .text = &.{"c1"}, .prompt = "p1" },
+                .{ .text = &.{"c1"}, .gate = &gate1, .prompt = "p1" },
+                .{ .text = &.{"c1-more"}, .prompt = "more" },
+                .{ .text = &.{"root"} },
+                .{ .text = &.{"c2"}, .gate = &gate2, .prompt = "p2" },
+                .{ .text = &.{"root"} },
+                .{ .text = &.{"c1-again"}, .prompt = "wake" },
                 .{ .text = &.{"root"} },
             }, options);
             defer harness.deinit();
+            defer gate1.set(io);
+            defer gate2.set(io);
             kinds.spawner = harness.core.spawner();
 
             const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1");
             try testing.expectEqual(@as(u32, 1), first.ok.number);
+
+            const blocked_spawn = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
+            try testing.expectEqualStrings("not run: maximum active agents reached", blocked_spawn.err);
+
+            const follow = harness.core.sendFrom(arena, harness.core.id, &.{1}, "more", false);
+            try testing.expect(!follow.is_error);
+
+            gate1.set(io);
             try harness.waitQuiescent("s/1");
             try harness.waitQuiescent(harness.core.id);
 
             const second = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
-            try testing.expectEqualStrings("not run: maximum agent count reached", second.err);
+            try testing.expectEqual(@as(u32, 3), second.ok.number);
+
+            const blocked_wake = harness.core.sendFrom(arena, harness.core.id, &.{1}, "wake", false);
+            try testing.expect(blocked_wake.is_error);
+            try testing.expectEqualStrings("not sent to agent 1: maximum active agents reached", blocked_wake.text);
+
+            const refused = try harness.roundTrip(.{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, "s/1"),
+                .text = try testing.allocator.dupe(u8, "wake"),
+            } });
+            try testing.expectEqual(.refused, refused);
+
+            gate2.set(io);
+            try harness.waitQuiescent(second.ok.agent);
+            try harness.waitQuiescent(harness.core.id);
+
+            const woke = harness.core.sendFrom(arena, harness.core.id, &.{1}, "wake", false);
+            try testing.expect(!woke.is_error);
+            try harness.waitQuiescent("s/1");
+            try harness.waitQuiescent(harness.core.id);
 
             var many: [tools.agent.max_recipients + 1]u32 = undefined;
             @memset(&many, 1);
@@ -11938,6 +11969,66 @@ test "jig.limits.agents caps child agents and jig.limits.jobs caps concurrent jo
             try harness.waitQuiescent("s/1");
             try harness.waitQuiescent(harness.core.id);
         }
+    }
+}
+
+test "concurrent spawns cannot exceed jig.limits.agents" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var gate: std.Io.Event = .unset;
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.limits = .{ .depth = 2, .agents = 1, .jobs = 64 };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"c1"}, .gate = &gate, .prompt = "task" },
+            .{ .text = &.{"root"} },
+        }, options);
+        defer harness.deinit();
+        defer gate.set(io);
+        kinds.spawner = harness.core.spawner();
+
+        const Runner = struct {
+            const Self = @This();
+            core: *Core,
+            result: Core.SpawnResult = undefined,
+
+            fn run(self: *Self) void {
+                var local = std.heap.ArenaAllocator.init(testing.allocator);
+                defer local.deinit();
+                const res = self.core.spawnFrom(local.allocator(), self.core.id, "worker", null, "task");
+                self.result = switch (res) {
+                    .ok => |ok| .{ .ok = .{ .agent = "", .number = ok.number, .job = ok.job } },
+                    .err => |msg| .{ .err = msg },
+                };
+            }
+        };
+
+        var a: Runner = .{ .core = harness.core };
+        var b: Runner = .{ .core = harness.core };
+        var group: std.Io.Group = .init;
+        group.async(io, Runner.run, .{&a});
+        group.async(io, Runner.run, .{&b});
+        group.await(io) catch unreachable;
+
+        const ok_count = @as(u8, @intFromBool(a.result == .ok)) + @as(u8, @intFromBool(b.result == .ok));
+        try testing.expectEqual(@as(u8, 1), ok_count);
+        const failed = if (a.result == .err) a.result.err else b.result.err;
+        try testing.expectEqualStrings("not run: maximum active agents reached", failed);
+
+        const listed = try harness.core.listAgents(arena);
+        try testing.expectEqual(@as(usize, 2), listed.len);
+
+        gate.set(io);
+        try harness.waitQuiescent("s/1");
+        try harness.waitQuiescent(harness.core.id);
     }
 }
 

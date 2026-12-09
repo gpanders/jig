@@ -2511,6 +2511,12 @@ fn childCount(self: *const Loop) usize {
     return count;
 }
 
+/// Whether non-quiescent child agents have reached `jig.limits.agents`.
+fn atAgentLimit(self: *const Loop) bool {
+    const limit = self.core.limits.agents orelse return false;
+    return self.childCount() >= limit;
+}
+
 /// Whether `agent` runs, runs hooks or compacts.
 fn isBusy(agent: *const Node) bool {
     return agent.isActive() or agent.session == null;
@@ -3796,6 +3802,9 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
         }
     }
     if (target.machine.stopping) return failed("agent {d} is stopping", arena, .{number});
+    if (target.parent != null and self.isQuiescent(target) and self.atAgentLimit()) {
+        return .{ .failed = "maximum active agents reached" };
+    }
     if (sending.payload == .text and self.selectionOf(target).isNone()) {
         return failed("no model is selected", arena, .{});
     }
@@ -4071,14 +4080,13 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     }
 }
 
-/// Takes the session of `spawn` and adds its agent to the tree. The agent
-/// is quiescent until a prompt comes.
+/// Takes the session of `spawn`, adds its agent to the tree, and delivers its
+/// initial task in the same turn so concurrent spawns cannot bypass
+/// `jig.limits.agents`.
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const core = self.core;
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
-    if (core.limits.agents) |limit| {
-        if (self.tree.list.items.len -| 1 >= limit) return answerSpawn(core, spawn, .agent_limit);
-    }
+    if (self.atAgentLimit()) return answerSpawn(core, spawn, .agent_limit);
     const session = spawn.session;
     if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
     const child = core.gpa.create(Node) catch return answerSpawn(core, spawn, .out_of_memory);
@@ -4111,6 +4119,13 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         return answerSpawn(core, spawn, .out_of_memory);
     };
     self.send(.{ .agent_start = added });
+    const sending: Core.Sending = .{
+        .sender = parent.id,
+        .to = &.{child.number},
+        .payload = .{ .text = spawn.task },
+        .arena = spawn.arena,
+    };
+    spawn.send_outcome = self.sendOne(parent, child.number, &sending);
     answerSpawn(core, spawn, .started);
 }
 
@@ -4815,6 +4830,10 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, inte
     if (self.selectionOf(agent).isNone()) {
         prompt.deinit(self.core.gpa);
         return self.fail(reply, .no_model);
+    }
+    if (agent.parent != null and self.isQuiescent(agent) and self.atAgentLimit()) {
+        prompt.deinit(self.core.gpa);
+        return self.failMessage(reply, .refused, "maximum active agents reached");
     }
     if (!self.enqueue(agent, prompt)) {
         prompt.deinit(self.core.gpa);

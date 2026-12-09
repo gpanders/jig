@@ -15,12 +15,12 @@ The model receives three agent tools and four job tools. Tool names are namespac
 
 Spawning a child follows four steps:
 
-1. [`Core.spawn`](core/core.zig:Core.spawn) creates the child's `Session` and posts `.spawn`.
-2. [`Loop.startChild`](core/Loop.zig:startChild) validates tree limits, registers the agent, and publishes `agent_start`.
-3. [`Core.launchChild`](core/core.zig:Core.launchChild) sends the initial message (as `agent/message` does) and opens the tracking job.
+1. [`Core.spawn`](core/core.zig:Core.spawn) creates the child's `Session` and delegates to [`Core.launchChild`](core/core.zig:Core.launchChild).
+2. [`Loop.startChild`](core/Loop.zig:startChild) validates the active child limit, registers the agent, publishes `agent_start`, and delivers the initial message in one loop turn.
+3. [`Core.launchChild`](core/core.zig:Core.launchChild) opens the tracking job for the returned work record.
 4. The tool call returns immediately: `"started agent N; job M tracks it"`.
 
-`startChild` rejects spawns while the core is stopping, when `jig.limits.agents` children already exist (default 64), or on allocation failure. `jig.limits.depth` caps nesting depth (default 2). `jig.limits.jobs` caps concurrent running jobs (default 64). A `nil` limit disables the cap. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
+`startChild` rejects spawns while the core is stopping, when `jig.limits.agents` active (non-quiescent) children already exist (default 64), or on allocation failure. Quiescent child agents do not count toward `jig.limits.agents`, and waking a quiescent child via `agent/message` or `submit` enforces the same cap. `jig.limits.depth` caps nesting depth (default 2). `jig.limits.jobs` caps concurrent running jobs (default 64). A `nil` limit disables the cap. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
 
 ## Work and ownership jobs
 

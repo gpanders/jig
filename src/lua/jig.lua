@@ -450,7 +450,7 @@ jig.agents = { default = {} }
 
 ---@class jig.Limits
 ---@field depth? integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent__spawn` tool. `0` turns off all `agent__*` tools; `nil` removes the limit.
----@field agents? integer Maximum child agents in the session tree. `nil` removes the limit.
+---@field agents? integer Maximum active (non-quiescent) child agents in the session tree. `nil` removes the limit.
 ---@field jobs? integer Maximum running background jobs across the session. `nil` removes the limit.
 
 ---Limits for the whole agent tree.
