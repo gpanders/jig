@@ -92,6 +92,23 @@ pub const Runtime = struct {
         agent: []const u8,
         status: *ui_status.Status,
     ) Allocator.Error!bool = null,
+    send: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        agent: []const u8,
+        to: []const u32,
+        payload: SendPayload,
+        interrupt: bool,
+        allow_self: bool,
+    ) tools.Result = null,
+};
+
+pub const SendPayload = union(enum) {
+    text: []const u8,
+    event: struct {
+        source: []const u8,
+        text: []const u8,
+    },
 };
 
 /// Resource limits for one `lua` script execution.
@@ -200,6 +217,10 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
+            "---@param opts {{ to?: integer|integer[], event?: {{ source?: string, text: string }}, " ++
+            "text?: string, interrupt?: boolean }}\n" ++
+            "---@return string? text, string? err, table? details\n" ++
+            "function jig.send(opts) end\n" ++
             "---@return table results, table errors\n" ++
             "function jig.parallel(...) end\n" ++
             "---@param req {{ model?: string, system?: string, prompt?: string, messages?: table[], " ++
@@ -960,6 +981,10 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaProgress, 1);
         lua.c.lua_setfield(state, -2, "progress");
 
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaSend, 1);
+        lua.c.lua_setfield(state, -2, "send");
+
         lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
         for (self.offered_tools) |tool| {
             lua.pushString(state, tool.name);
@@ -1394,6 +1419,144 @@ const Runner = struct {
         };
         self.ctx.setProgress(definition.name, text);
         return 0;
+    }
+
+    fn luaSend(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_type(state, 1) != lua.c.LUA_TTABLE) {
+            return lua.raise(state, "jig.send: options must be a table", .{});
+        }
+        _ = self.scratch.reset(.retain_capacity);
+        const call_arena = self.scratch.allocator();
+
+        const payload = self.parseSendPayload(state, call_arena);
+        const interrupt = parseSendInterrupt(state);
+        const agent_id = self.ctx.metadata.agent_id orelse "";
+        const to = parseSendRecipients(state, call_arena, agent_id);
+
+        if (self.calls_made >= self.limits.calls) {
+            const msg = call_arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls}) catch
+                "tool call limit reached";
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, msg, true));
+            return 3;
+        }
+        const rt = self.ctx.lua_runtime orelse {
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
+            return 3;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
+            return 3;
+        };
+        const send_fn = rt.send orelse {
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: unavailable", true));
+            return 3;
+        };
+        self.calls_made += 1;
+        const allow_self = payload == .event;
+        const result = send_fn(ctx_ptr, call_arena, agent_id, to, payload, interrupt, allow_self);
+        pushResultTriple(state, call_arena, result);
+        return 3;
+    }
+
+    fn parseSendPayload(self: *const Runner, state: lua.State, arena: Allocator) SendPayload {
+        var text: ?[]const u8 = null;
+        const text_type = lua.c.lua_getfield(state, 1, "text");
+        if (text_type != lua.c.LUA_TNIL) {
+            if (text_type != lua.c.LUA_TSTRING) lua.raise(state, "jig.send: text must be a string", .{});
+            const raw = lua.string(state, -1).?;
+            if (raw.len == 0) lua.raise(state, "jig.send: text must not be empty", .{});
+            if (raw.len > self.limits.output_bytes) lua.raise(state, "jig.send: text exceeds size limit", .{});
+            text = arena.dupe(u8, raw) catch lua.raise(state, "out of memory", .{});
+        }
+        lua.c.lua_pop(state, 1);
+
+        const event_type = lua.c.lua_getfield(state, 1, "event");
+        var event: ?SendPayload = null;
+        if (event_type != lua.c.LUA_TNIL) {
+            if (event_type != lua.c.LUA_TTABLE) lua.raise(state, "jig.send: event must be a table", .{});
+            event = self.parseSendEvent(state, arena);
+        }
+        lua.c.lua_pop(state, 1);
+
+        if (text != null and event != null) lua.raise(state, "jig.send: set either text or event, not both", .{});
+        if (text) |t| return .{ .text = t };
+        if (event) |ev| return ev;
+        lua.raise(state, "jig.send: text or event is required", .{});
+    }
+
+    fn parseSendEvent(self: *const Runner, state: lua.State, arena: Allocator) SendPayload {
+        const source_type = lua.c.lua_getfield(state, -1, "source");
+        const source: []const u8 = switch (source_type) {
+            lua.c.LUA_TNIL => if (self.ctx.job) |job|
+                arena.print("job #{d}", .{job.id()}) catch lua.raise(state, "out of memory", .{})
+            else
+                "lua",
+            lua.c.LUA_TSTRING => blk: {
+                const raw = lua.string(state, -1).?;
+                if (raw.len == 0) lua.raise(state, "jig.send: event.source must not be empty", .{});
+                if (raw.len > 128) lua.raise(state, "jig.send: event.source is too long", .{});
+                break :blk arena.dupe(u8, raw) catch lua.raise(state, "out of memory", .{});
+            },
+            else => lua.raise(state, "jig.send: event.source must be a string", .{}),
+        };
+        lua.c.lua_pop(state, 1);
+
+        if (lua.c.lua_getfield(state, -1, "text") != lua.c.LUA_TSTRING) {
+            lua.raise(state, "jig.send: event.text must be a string", .{});
+        }
+        const raw_text = lua.string(state, -1).?;
+        if (raw_text.len == 0) lua.raise(state, "jig.send: event.text must not be empty", .{});
+        if (raw_text.len > self.limits.output_bytes) lua.raise(state, "jig.send: event.text exceeds size limit", .{});
+        const text = arena.dupe(u8, raw_text) catch lua.raise(state, "out of memory", .{});
+        lua.c.lua_pop(state, 1);
+        return .{ .event = .{ .source = source, .text = text } };
+    }
+
+    fn parseSendInterrupt(state: lua.State) bool {
+        defer lua.c.lua_pop(state, 1);
+        return switch (lua.c.lua_getfield(state, 1, "interrupt")) {
+            lua.c.LUA_TNIL => false,
+            lua.c.LUA_TBOOLEAN => lua.c.lua_toboolean(state, -1) != 0,
+            else => lua.raise(state, "jig.send: interrupt must be a boolean", .{}),
+        };
+    }
+
+    fn parseSendRecipients(state: lua.State, arena: Allocator, agent_id: []const u8) []const u32 {
+        const invalid = "jig.send: to must be an agent number or a list of them";
+        defer lua.c.lua_pop(state, 1);
+        switch (lua.c.lua_getfield(state, 1, "to")) {
+            lua.c.LUA_TNIL => {
+                const self_num = std.fmt.parseInt(u32, protocol.agentNumber(agent_id), 10) catch 0;
+                return arena.dupe(u32, &.{self_num}) catch lua.raise(state, "out of memory", .{});
+            },
+            lua.c.LUA_TNUMBER => return arena.dupe(
+                u32,
+                &.{parseSendAgentNumber(state, -1, invalid)},
+            ) catch lua.raise(state, "out of memory", .{}),
+            lua.c.LUA_TTABLE => {
+                const count: usize = @intCast(lua.c.lua_rawlen(state, -1));
+                if (count == 0) lua.raise(state, invalid, .{});
+                const numbers = arena.alloc(u32, count) catch lua.raise(state, "out of memory", .{});
+                for (numbers, 1..) |*number, index| {
+                    if (lua.c.lua_rawgeti(state, -1, @intCast(index)) != lua.c.LUA_TNUMBER) {
+                        lua.raise(state, invalid, .{});
+                    }
+                    number.* = parseSendAgentNumber(state, -1, invalid);
+                    lua.c.lua_pop(state, 1);
+                }
+                return numbers;
+            },
+            else => lua.raise(state, invalid, .{}),
+        }
+    }
+
+    fn parseSendAgentNumber(state: lua.State, index: c_int, invalid: []const u8) u32 {
+        var is_integer: c_int = 0;
+        const value = lua.c.lua_tointegerx(state, index, &is_integer);
+        if (is_integer == 0 or value < 0 or value > std.math.maxInt(u32)) lua.raise(state, "{s}", .{invalid});
+        return @intCast(value);
     }
 
     fn luaBatchCall(raw: ?lua.State) callconv(.c) c_int {
@@ -3647,7 +3810,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     const many_desc = try describe(arena, many, .{});
     try testing.expect(std.mem.find(u8, many_desc, "- portal (60 tools)") != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal__tool_0") == null);
-    try testing.expect(many_desc.len < 1800);
+    try testing.expect(many_desc.len < 2000);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -3658,6 +3821,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     const offered = try tools.definitionsOf(arena, &tools.builtin);
     const desc = try describe(arena, offered, .{});
     for ([_][]const u8{
+        "jig.send",
         "jig.tools.read",
         "jig.tools.write",
         "jig.tools.edit",
@@ -3673,7 +3837,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 3000);
+    try testing.expect(desc.len < 3200);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -4569,6 +4733,125 @@ test "lua tool jig.progress reports live progress, clears on nil, and ignores ne
     }, .{});
     const bad_res = reg.call(ctx, arena, "lua", bad_args);
     try testing.expect(bad_res.is_error);
+}
+
+test "lua tool jig.send delivers events, validates arguments, and respects call limit" {
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const Recorded = struct {
+        agent: []const u8,
+        to: []const u32,
+        is_event: bool,
+        source: []const u8,
+        text: []const u8,
+        interrupt: bool,
+        allow_self: bool,
+    };
+    const Stub = struct {
+        const Self = @This();
+        arena: Allocator,
+        sent: std.ArrayList(Recorded) = .empty,
+
+        fn send(
+            raw: *anyopaque,
+            call_arena: Allocator,
+            agent: []const u8,
+            to: []const u32,
+            payload: SendPayload,
+            interrupt: bool,
+            allow_self: bool,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const is_event = payload == .event;
+            const source = switch (payload) {
+                .event => |ev| self.arena.dupe(u8, ev.source) catch return tools.plainResult(call_arena, "oom", true),
+                .text => "",
+            };
+            const text = switch (payload) {
+                .event => |ev| self.arena.dupe(u8, ev.text) catch return tools.plainResult(call_arena, "oom", true),
+                .text => |t| self.arena.dupe(u8, t) catch return tools.plainResult(call_arena, "oom", true),
+            };
+            self.sent.append(self.arena, .{
+                .agent = self.arena.dupe(u8, agent) catch return tools.plainResult(call_arena, "oom", true),
+                .to = self.arena.dupe(u32, to) catch return tools.plainResult(call_arena, "oom", true),
+                .is_event = is_event,
+                .source = source,
+                .text = text,
+                .interrupt = interrupt,
+                .allow_self = allow_self,
+            }) catch return tools.plainResult(call_arena, "oom", true);
+            return .{
+                .text = call_arena.dupe(u8, "sent") catch "sent",
+                .details_json = call_arena.dupe(u8, "{\"ok\":true}") catch "",
+            };
+        }
+    };
+
+    var stub: Stub = .{ .arena = arena };
+    var builder: Registry.Builder = try .init(arena);
+    for (tools.builtin) |builtin_tool| try builder.register(builtin_tool.*);
+    const reg = builder.registry();
+
+    var ctx = dir.context();
+    ctx.metadata.agent_id = "sess/2";
+    ctx.lua = .{ .calls = 3, .output_bytes = 64 };
+    ctx.lua_runtime = .{ .ctx = &stub, .send = Stub.send };
+
+    const ok_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script =
+        \\local t1, e1, d1 = jig.send({ event = { text = "ping" } })
+        \\assert(t1 == "sent" and e1 == nil and d1.ok == true)
+        \\local t2, e2 = jig.send({ to = { 0, 1 }, event = { source = "watch", text = "done" }, interrupt = true })
+        \\assert(t2 == "sent" and e2 == nil)
+        \\local t3, e3 = jig.send({ to = 1, text = "hello" })
+        \\assert(t3 == "sent" and e3 == nil)
+        \\local t4, e4 = jig.send({ event = { text = "over budget" } })
+        \\assert(t4 == nil and e4:find("call limit", 1, true) ~= nil)
+        \\return "ok"
+        ,
+    }, .{});
+    const res = reg.call(ctx, arena, "lua", ok_args);
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("ok", res.text);
+    try testing.expectEqual(@as(usize, 3), stub.sent.items.len);
+
+    try testing.expectEqualStrings("sess/2", stub.sent.items[0].agent);
+    try testing.expectEqualSlices(u32, &.{2}, stub.sent.items[0].to);
+    try testing.expect(stub.sent.items[0].is_event);
+    try testing.expectEqualStrings("lua", stub.sent.items[0].source);
+    try testing.expectEqualStrings("ping", stub.sent.items[0].text);
+    try testing.expect(!stub.sent.items[0].interrupt);
+    try testing.expect(stub.sent.items[0].allow_self);
+
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, stub.sent.items[1].to);
+    try testing.expect(stub.sent.items[1].is_event);
+    try testing.expectEqualStrings("watch", stub.sent.items[1].source);
+    try testing.expectEqualStrings("done", stub.sent.items[1].text);
+    try testing.expect(stub.sent.items[1].interrupt);
+    try testing.expect(stub.sent.items[1].allow_self);
+
+    try testing.expectEqualSlices(u32, &.{1}, stub.sent.items[2].to);
+    try testing.expect(!stub.sent.items[2].is_event);
+    try testing.expectEqualStrings("hello", stub.sent.items[2].text);
+    try testing.expect(!stub.sent.items[2].allow_self);
+
+    const invalid_cases = [_][]const u8{
+        "jig.send('bad')",
+        "jig.send({})",
+        "jig.send({ text = 'a', event = { text = 'b' } })",
+        "jig.send({ event = { text = '' } })",
+        "jig.send({ event = { source = '', text = 'hi' } })",
+        "jig.send({ to = {}, event = { text = 'hi' } })",
+        "jig.send({ to = -1, event = { text = 'hi' } })",
+        "jig.send({ event = { text = string.rep('x', 100) } })",
+    };
+    for (invalid_cases) |script| {
+        const bad = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+        const bad_out = reg.call(ctx, arena, "lua", bad);
+        try testing.expect(bad_out.is_error);
+    }
 }
 
 test "lua tool rejects non-finite or negative timeouts, guards backtracking patterns, and bounds host scratch" {

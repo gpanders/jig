@@ -23,10 +23,11 @@ jig = {}
 ---@class jig.StopOptions Options passed to `ctx.stop`.
 ---@field agent? integer Target agent number (defaults to this context's agent).
 
----@class jig.SendOptions Options passed to `ctx.send`.
----@field to integer|integer[] Recipients: agent numbers. The root is 0.
----@field text string Non-empty message text.
----@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only agents below it.
+---@class jig.SendOptions Options passed to `ctx.send`. Set either `text` or `event`.
+---@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent.
+---@field text? string Non-empty message text.
+---@field event? { source: string, text: string } Non-empty `source` and `text` delivered as `<event source="...">`.
+---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).

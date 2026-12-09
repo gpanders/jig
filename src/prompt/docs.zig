@@ -287,6 +287,7 @@ test "every name of the Lua API in the docs is in its types" {
         "jig.jobs",
         "jig.parallel",
         "jig.progress",
+        "jig.send",
         "jig.usage",
     };
 

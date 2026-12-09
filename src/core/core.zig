@@ -2698,7 +2698,26 @@ pub const Core = struct {
             .agents_defs = luaAgentsDefs,
             .read_history = luaReadHistory,
             .fill_usage = luaFillUsage,
+            .send = luaSend,
         };
+    }
+
+    fn luaSend(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        to: []const u32,
+        payload: tools.lua.SendPayload,
+        interrupt: bool,
+        allow_self: bool,
+    ) tools.Result {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const caller: ?[]const u8 = if (agent.len > 0) agent else self.id;
+        const mapped: Sending.Payload = switch (payload) {
+            .text => |t| .{ .text = t },
+            .event => |ev| .{ .event = .{ .source = ev.source, .text = ev.text } },
+        };
+        return self.sendPayloadFrom(arena, caller, to, mapped, interrupt, allow_self);
     }
 
     fn luaModelText(
@@ -6465,6 +6484,110 @@ test "status reports running background jobs while idle" {
         const done = probe.events.items[1].response.outcome.result.status;
         try testing.expectEqual(.idle, done.state);
         try testing.expectEqual(@as(u32, 0), done.jobs);
+    }
+}
+
+test "background lua job wakes idle agent with jig.send without exiting" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const WatcherGate = struct {
+            const Self = @This();
+            io: std.Io,
+            first: std.Io.Event = .unset,
+            second: std.Io.Event = .unset,
+            finish: std.Io.Event = .unset,
+
+            fn exec(
+                tool: *const tools.Tool,
+                _: tools.Context,
+                alloc: std.mem.Allocator,
+                args_json: []const u8,
+            ) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+                if (std.mem.find(u8, args_json, "first") != null) {
+                    self.first.waitUncancelable(self.io);
+                } else if (std.mem.find(u8, args_json, "second") != null) {
+                    self.second.waitUncancelable(self.io);
+                } else {
+                    self.finish.waitUncancelable(self.io);
+                }
+                return tools.plainResult(alloc, "ok", false);
+            }
+        };
+        var gate: WatcherGate = .{ .io = io };
+        defer gate.first.set(io);
+        defer gate.second.set(io);
+        defer gate.finish.set(io);
+
+        var builder: Registry.Builder = try .init(arena);
+        for (tools.builtin) |builtin_tool| try builder.register(builtin_tool.*);
+        try builder.register(.{
+            .name = "wait_gate",
+            .description = "wait",
+            .parameters_json = "{}",
+            .concurrent = true,
+            .ctx = &gate,
+            .execute = WatcherGate.exec,
+        });
+        const registry = builder.registry();
+
+        const script =
+            \\jig.tools.wait_gate({ which = "first" })
+            \\local ok1, err1 = jig.send({ event = { text = "alert one" } })
+            \\assert(ok1 ~= nil and err1 == nil)
+            \\jig.tools.wait_gate({ which = "second" })
+            \\local ok2, err2 = jig.send({ event = { source = "watcher", text = "alert two" } })
+            \\assert(ok2 ~= nil and err2 == nil)
+            \\jig.tools.wait_gate({ which = "finish" })
+            \\return "watcher stopped"
+        ;
+        const lua_args = try std.json.Stringify.valueAlloc(arena, .{
+            .script = script,
+            .background = true,
+        }, .{});
+
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{toolCall("call-lua", "lua", lua_args)}, .finish = .tool_calls },
+            .{ .text = &.{"armed"} },
+            .{ .text = &.{"handled one"} },
+            .{ .text = &.{"handled two"} },
+            .{ .text = &.{"all done"} },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("start watcher");
+        try testing.expectEqual(@as(usize, 1), harness.core.jobs.running());
+
+        gate.first.set(io);
+        try harness.log.waitForRunEnds(2);
+        try testing.expectEqual(@as(usize, 1), harness.core.jobs.running());
+        const req1 = harness.request(2);
+        const last1 = req1.messages[req1.messages.len - 1];
+        try testing.expectEqual(.event, std.meta.activeTag(last1));
+        try testing.expectEqualStrings("job #1", last1.event.source);
+        try testing.expectEqualStrings("alert one", last1.event.text);
+
+        gate.second.set(io);
+        try harness.log.waitForRunEnds(3);
+        try testing.expectEqual(@as(usize, 1), harness.core.jobs.running());
+        const req2 = harness.request(3);
+        const last2 = req2.messages[req2.messages.len - 1];
+        try testing.expectEqual(.event, std.meta.activeTag(last2));
+        try testing.expectEqualStrings("watcher", last2.event.source);
+        try testing.expectEqualStrings("alert two", last2.event.text);
+
+        gate.finish.set(io);
+        try harness.log.waitForRunEnds(4);
+        try testing.expectEqual(@as(usize, 0), harness.core.jobs.running());
     }
 }
 
