@@ -7,6 +7,7 @@ const mcp = @import("../tools/mcp.zig");
 const oauth = @import("../net/oauth.zig");
 const http_client = @import("../net/http.zig");
 const docs = @import("../prompt/docs.zig");
+const termios = @import("../base/termios.zig");
 
 pub fn authCommand(
     gpa: std.mem.Allocator,
@@ -245,10 +246,10 @@ const Terminal = struct {
     fn hideInput(self: *Terminal) void {
         const stdin = std.Io.File.stdin();
         if (!(stdin.isTty(self.io) catch false)) return;
-        const saved = std.posix.tcgetattr(stdin.handle) catch return;
+        const saved = termios.get(stdin.handle) catch return;
         var quiet = saved;
         quiet.lflag.ECHO = false;
-        std.posix.tcsetattr(stdin.handle, .FLUSH, quiet) catch return;
+        termios.set(stdin.handle, .FLUSH, quiet) catch return;
 
         if (self.saved == null) {
             self.saved = saved;
@@ -258,6 +259,6 @@ const Terminal = struct {
     fn showInput(self: *Terminal) void {
         const saved = self.saved orelse return;
         // ziglint-ignore: Z026
-        std.posix.tcsetattr(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
+        termios.set(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
     }
 };

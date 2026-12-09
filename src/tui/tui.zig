@@ -8,6 +8,7 @@ const protocol = @import("../protocol/protocol.zig");
 const owned = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
+const termios = @import("../base/termios.zig");
 const actions = @import("../protocol/actions.zig");
 const content = @import("../protocol/content.zig");
 const ui_spinner = @import("spinner.zig");
@@ -666,7 +667,7 @@ pub const Tui = struct {
             self.tty_loop.uninstallResizeHandler();
         }
         self.stopTtyInput();
-        try std.posix.tcsetattr(self.tty.fd.handle, .FLUSH, self.tty.termios);
+        try termios.set(self.tty.fd.handle, .FLUSH, self.tty.termios);
     }
 
     fn resumeTerminal(self: *Tui) !void {
@@ -699,7 +700,7 @@ pub const Tui = struct {
         self.reported = null;
         self.writePopTitle(writer);
         try self.vx.resetState(writer);
-        try std.posix.tcsetattr(self.tty.fd.handle, .FLUSH, self.tty.termios);
+        try termios.set(self.tty.fd.handle, .FLUSH, self.tty.termios);
         // ziglint-ignore: Z026
         std.posix.raise(.TSTP) catch {};
 
