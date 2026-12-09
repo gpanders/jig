@@ -33,6 +33,8 @@ export type Record = {
   programs?: Program[];
   /** The size of the `jig` executable, in bytes. */
   size?: number;
+  /** The size of the `jig` executable without its debug info, in bytes. */
+  size_without_debug?: number;
 };
 
 export type Point<T> = Omit<T, "name"> & { commit: string; time: string; subject: string };

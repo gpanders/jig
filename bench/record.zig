@@ -10,7 +10,8 @@
 //! - `programs`, with a `jig` executable: the `name`, `description`,
 //!   `instructions`, `wall_ns`, `cpu_ns` and `rss` of each program
 //!   benchmark.
-//! - `size`, with a `jig` executable: its size in bytes.
+//! - `size` and `size_without_debug`, with a `jig` executable: its size in
+//!   bytes, with and without debug info.
 //!
 //! It reads the commit time and subject with `git`. Set `GIT_DIR` when the
 //! working directory has no repository.
@@ -92,6 +93,7 @@ pub fn record(
     const described = try arena.alloc(FamilyMeta, families.len);
     const benchmarks = try recordBenchmarks(gpa, arena, io, self, cachegrind, families, described);
     const programs = if (jig) |path| try recordPrograms(gpa, arena, io, cachegrind, path) else null;
+    const binary = if (jig) |path| try program.size(gpa, io, path) else null;
 
     try std.json.Stringify.value(.{
         .commit = commit,
@@ -100,7 +102,8 @@ pub fn record(
         .families = described,
         .benchmarks = benchmarks,
         .programs = programs,
-        .size = if (jig) |path| try program.size(io, path) else null,
+        .size = if (binary) |s| s.file else null,
+        .size_without_debug = if (binary) |s| s.without_debug else null,
     }, .{ .emit_null_optional_fields = false }, writer);
     try writer.writeByte('\n');
 }

@@ -37,7 +37,12 @@
     series(data.history, (r) => r.programs?.filter((p) => p[programMetric.key] !== undefined)),
   );
   const sizes = $derived(
-    series(data.history, (r) => (r.size === undefined ? [] : [{ name: "Executable size", size: r.size }])),
+    series(data.history, (r) =>
+      [
+        { name: "Executable size", size: r.size },
+        { name: "Without debug info", size: r.size_without_debug },
+      ].filter((s): s is { name: string; size: number } => s.size !== undefined),
+    ),
   );
   const latest = $derived(data.history.at(-1));
 </script>
@@ -75,7 +80,8 @@
           <p>
             Wall time varies with the load on the CI machine. CPU time leaves out waits for a free CPU, so it varies less.
             It sums CPU time across all threads. Instructions and memory vary the least. Instructions count only jig's own
-            code. Kernel work for jig, such as file writes, is not counted.
+            code. Kernel work for jig, such as file writes, is not counted. On Linux, the executable holds its debug info.
+            On macOS, the debug info stays in separate files. To compare the two, use the size without debug info.
           </p>
         </div>
 
@@ -84,6 +90,9 @@
             <div>
               <dt>Executable size</dt>
               <dd><strong>{bytes(latest.size)}</strong></dd>
+              {#if latest.size_without_debug !== undefined}
+                <dd class="description">{bytes(latest.size_without_debug)} without debug info</dd>
+              {/if}
             </div>
           {/if}
           {#each latest.programs as p (p.name)}

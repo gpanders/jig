@@ -279,21 +279,82 @@ fn waitFor(reader: *Io.Reader, prefix: []const u8) ![]const u8 {
 /// Row name for the executable size.
 pub const size_name = "jig.size";
 
-/// Returns the size of the file at `path`, in bytes.
-pub fn size(io: Io, path: []const u8) !u64 {
-    return (try Io.Dir.cwd().statFile(io, path, .{})).size;
+pub const Size = struct {
+    /// Executable file size in bytes.
+    file: u64,
+    /// Executable size without ELF `.debug` sections, in bytes. On macOS, debug
+    /// info is stored in separate files, so this equals `file`.
+    without_debug: u64,
+};
+
+const shstrtab_bytes_max = 16 << 20;
+
+/// Returns the size of the executable at `path`.
+pub fn size(gpa: Allocator, io: Io, path: []const u8) !Size {
+    var file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const file_size = (try file.stat(io)).size;
+    const debug_bytes = try debugBytesFile(gpa, io, file, file_size);
+    const without_debug = std.math.sub(u64, file_size, debug_bytes) catch return error.InvalidElf;
+    return .{ .file = file_size, .without_debug = without_debug };
+}
+
+/// Returns the total size in bytes of an ELF file's `.debug` sections, or zero
+/// for another format.
+fn debugBytesFile(gpa: Allocator, io: Io, file: Io.File, file_size: u64) !u64 {
+    if (file_size < std.elf.MAGIC.len) return 0;
+    var magic: [std.elf.MAGIC.len]u8 = undefined;
+    if (try file.readPositionalAll(io, &magic, 0) != magic.len) return 0;
+    if (!std.mem.eql(u8, &magic, std.elf.MAGIC)) return 0;
+
+    var buf: [4096]u8 = undefined;
+    var file_reader = file.reader(io, &buf);
+    const header = try std.elf.Header.read(&file_reader.interface);
+    if (header.shnum == 0 or header.shstrndx == 0) return 0;
+    if (header.shstrndx >= header.shnum) return error.InvalidElf;
+
+    var strtab_iter = header.iterateSectionHeaders(&file_reader);
+    strtab_iter.index = header.shstrndx;
+    const shstr = (try strtab_iter.next()) orelse return error.InvalidElf;
+    const strtab_end = std.math.add(u64, shstr.sh_offset, shstr.sh_size) catch return error.InvalidElf;
+    if (strtab_end > file_size or shstr.sh_size > shstrtab_bytes_max) return error.InvalidElf;
+
+    const names = try gpa.alloc(u8, @intCast(shstr.sh_size));
+    defer gpa.free(names);
+    if (try file.readPositionalAll(io, names, shstr.sh_offset) != names.len) return error.InvalidElf;
+
+    var total: u64 = 0;
+    var sections = header.iterateSectionHeaders(&file_reader);
+    while (try sections.next()) |section| {
+        if (section.sh_name >= names.len) return error.InvalidElf;
+        if (section.sh_type == @backingInt(std.elf.SHT.NOBITS)) continue;
+        const name = std.mem.sliceTo(names[section.sh_name..], 0);
+        if (std.mem.startsWith(u8, name, ".debug")) {
+            total = std.math.add(u64, total, section.sh_size) catch return error.InvalidElf;
+        }
+    }
+    if (total > file_size) return error.InvalidElf;
+    return total;
 }
 
 pub fn printHeader(writer: *Io.Writer) !void {
     try writer.print("\n{s:<32} {s:>13} {s:>13} {s:>12}\n", .{ "program", "wall ms", "cpu ms", "rss" });
 }
 
-pub fn printSize(writer: *Io.Writer, bytes: u64) !void {
-    try writer.print("\n{s:<32} {d} bytes\n", .{ size_name, bytes });
+pub fn printSize(writer: *Io.Writer, bytes: Size) !void {
+    try writer.print("\n{s:<32} {d} bytes, {d} without debug info\n", .{
+        size_name,
+        bytes.file,
+        bytes.without_debug,
+    });
 }
 
-pub fn printSizeJson(writer: *Io.Writer, bytes: u64) !void {
-    try std.json.Stringify.value(.{ .name = size_name, .size = bytes }, .{}, writer);
+pub fn printSizeJson(writer: *Io.Writer, bytes: Size) !void {
+    try std.json.Stringify.value(.{
+        .name = size_name,
+        .size = bytes.file,
+        .size_without_debug = bytes.without_debug,
+    }, .{}, writer);
     try writer.writeByte('\n');
 }
 
@@ -316,6 +377,147 @@ pub fn printJson(writer: *Io.Writer, program: Program, result: Result) !void {
         .rss = result.rss,
     }, .{}, writer);
     try writer.writeByte('\n');
+}
+
+fn writeTestElf(
+    io: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    shstrndx: u16,
+    sections: []const std.elf.Elf64_Shdr,
+    strtab: []const u8,
+    pad_bytes: usize,
+) !Io.File {
+    const ehdr_size = @sizeOf(std.elf.Elf64_Ehdr);
+    const shoff: u64 = ehdr_size + strtab.len + pad_bytes;
+    var ehdr = std.mem.zeroes(std.elf.Elf64_Ehdr);
+    @memcpy(ehdr.e_ident[0..4], std.elf.MAGIC);
+    ehdr.e_ident[std.elf.EI_CLASS] = std.elf.ELFCLASS64;
+    ehdr.e_ident[std.elf.EI_DATA] = std.elf.ELFDATA2LSB;
+    ehdr.e_ident[std.elf.EI_VERSION] = 1;
+    ehdr.e_type = .EXEC;
+    ehdr.e_machine = .X86_64;
+    ehdr.e_version = 1;
+    ehdr.e_shoff = if (sections.len > 0) shoff else 0;
+    ehdr.e_ehsize = ehdr_size;
+    ehdr.e_shentsize = @sizeOf(std.elf.Elf64_Shdr);
+    ehdr.e_shnum = @intCast(sections.len);
+    ehdr.e_shstrndx = shstrndx;
+
+    var file = try dir.createFile(io, name, .{ .read = true });
+    errdefer file.close(io);
+    var pos: u64 = 0;
+    try file.writePositionalAll(io, std.mem.asBytes(&ehdr), pos);
+    pos += ehdr_size;
+    try file.writePositionalAll(io, strtab, pos);
+    pos += strtab.len;
+    if (pad_bytes > 0) {
+        const zeros: [64]u8 = @splat(0);
+        var rem = pad_bytes;
+        while (rem > 0) {
+            const n = @min(rem, zeros.len);
+            try file.writePositionalAll(io, zeros[0..n], pos);
+            pos += n;
+            rem -= n;
+        }
+    }
+    for (sections) |sh| {
+        try file.writePositionalAll(io, std.mem.asBytes(&sh), pos);
+        pos += @sizeOf(std.elf.Elf64_Shdr);
+    }
+    return file;
+}
+
+test "debugBytesFile sums non-NOBITS .debug sections and ignores non-ELF files" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const macho = try tmp.dir.createFile(testing.io, "macho", .{ .read = true });
+    defer macho.close(testing.io);
+    try macho.writePositionalAll(testing.io, "\xcf\xfa\xed\xfe\x00\x00\x00\x00", 0);
+    try testing.expectEqual(0, try debugBytesFile(testing.allocator, testing.io, macho, 8));
+
+    const strtab = "\x00.shstrtab\x00.text\x00.debug_info\x00.debug_bss\x00";
+    const shstr_off = @sizeOf(std.elf.Elf64_Ehdr);
+    const sections = [_]std.elf.Elf64_Shdr{
+        std.mem.zeroes(std.elf.Elf64_Shdr),
+        .{
+            .sh_name = 1,
+            .sh_type = @backingInt(std.elf.SHT.STRTAB),
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = shstr_off,
+            .sh_size = strtab.len,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+        .{
+            .sh_name = 11,
+            .sh_type = @backingInt(std.elf.SHT.PROGBITS),
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = 50,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+        .{
+            .sh_name = 17,
+            .sh_type = @backingInt(std.elf.SHT.PROGBITS),
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = 120,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+        .{
+            .sh_name = 29,
+            .sh_type = @backingInt(std.elf.SHT.NOBITS),
+            .sh_flags = 0,
+            .sh_addr = 0,
+            .sh_offset = 0,
+            .sh_size = 400,
+            .sh_link = 0,
+            .sh_info = 0,
+            .sh_addralign = 1,
+            .sh_entsize = 0,
+        },
+    };
+    const elf = try writeTestElf(testing.io, tmp.dir, "good.elf", 1, &sections, strtab, 128);
+    defer elf.close(testing.io);
+    const elf_size = (try elf.stat(testing.io)).size;
+    try testing.expectEqual(120, try debugBytesFile(testing.allocator, testing.io, elf, elf_size));
+
+    const stripped = try writeTestElf(testing.io, tmp.dir, "stripped.elf", 0, &sections, strtab, 0);
+    defer stripped.close(testing.io);
+    const stripped_size = (try stripped.stat(testing.io)).size;
+    try testing.expectEqual(0, try debugBytesFile(testing.allocator, testing.io, stripped, stripped_size));
+
+    const bad_shstrndx = try writeTestElf(testing.io, tmp.dir, "bad.elf", 9, &sections, strtab, 0);
+    defer bad_shstrndx.close(testing.io);
+    const bad_size = (try bad_shstrndx.stat(testing.io)).size;
+    try testing.expectError(
+        error.InvalidElf,
+        debugBytesFile(testing.allocator, testing.io, bad_shstrndx, bad_size),
+    );
+
+    var oversized_sections = sections;
+    oversized_sections[3].sh_size = 999_999;
+    const oversized = try writeTestElf(testing.io, tmp.dir, "oversized.elf", 1, &oversized_sections, strtab, 0);
+    defer oversized.close(testing.io);
+    const oversized_size = (try oversized.stat(testing.io)).size;
+    try testing.expectError(
+        error.InvalidElf,
+        debugBytesFile(testing.allocator, testing.io, oversized, oversized_size),
+    );
 }
 
 test "cpuNs sums user and system CPU time in nanoseconds" {

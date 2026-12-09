@@ -216,7 +216,7 @@ fn runFamilies(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: Ar
 fn runPrograms(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: Args, path: []const u8) !bool {
     var ran = false;
     if (selected(program.size_name, args.filter, args.name)) {
-        const bytes = try program.size(io, path);
+        const bytes = try program.size(gpa, io, path);
         if (args.json) try program.printSizeJson(out, bytes) else try program.printSize(out, bytes);
         try out.flush();
         ran = true;
