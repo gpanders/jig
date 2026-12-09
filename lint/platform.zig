@@ -14,7 +14,8 @@ pub const Count = struct {
 
 pub const Config = struct {
     root: []const u8,
-    namespaces: []const []const u8,
+    /// Dotted names of platform APIs, such as `std.posix`.
+    paths: []const []const u8,
     baseline: []const Count = &.{},
 };
 
@@ -30,8 +31,7 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
     for (tags, 0..) |tag, index| {
         if (tag != .keyword_const or index + 3 >= tags.len) continue;
         if (tags[index + 1] != .identifier or tags[index + 2] != .equal) continue;
-        if (!isNamespace(config, ast, @intCast(index + 3))) continue;
-        var end = index + 6;
+        var end: usize = pathEnd(config, ast, @intCast(index + 3)) orelse continue;
         while (end + 1 < tags.len and tags[end] == .period and tags[end + 1] == .identifier) end += 2;
         if (end < tags.len and tags[end] == .semicolon) try aliases.append(arena, ast.tokenSlice(@intCast(index + 1)));
     }
@@ -40,7 +40,7 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
     var first: ?Ast.TokenIndex = null;
     for (tags, 0..) |tag, index| {
         const token: Ast.TokenIndex = @intCast(index);
-        const used = isNamespace(config, ast, token) or
+        const used = pathEnd(config, ast, token) != null or
             (tag == .identifier and index + 1 < tags.len and tags[index + 1] == .period and
                 (index == 0 or tags[index - 1] != .period) and isAlias(aliases.items, ast.tokenSlice(token)));
         if (!used) continue;
@@ -61,7 +61,7 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
         .code = "J008",
         .path = try arena.print("{s}/{s}", .{ config.root, path }),
         .line = if (first) |token| ast.tokenLocation(0, token).line + 1 else 1,
-        .message = try arena.print("{d} uses of std.posix or std.c, the baseline allows {d}: {s}", .{
+        .message = try arena.print("{d} uses of platform APIs, the baseline allows {d}: {s}", .{
             uses,
             allowed,
             fix,
@@ -69,17 +69,26 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
     });
 }
 
-fn isNamespace(config: Config, ast: Ast, token: Ast.TokenIndex) bool {
+/// The token after a platform API path that starts at `token`, or null.
+fn pathEnd(config: Config, ast: Ast, token: Ast.TokenIndex) ?usize {
     const tags = ast.tokens.items(.tag);
-    if (token + 2 >= tags.len or tags[token] != .identifier or tags[token + 1] != .period) return false;
-    if (token > 0 and tags[token - 1] == .period) return false;
-    if (!std.mem.eql(u8, ast.tokenSlice(token), "std")) return false;
-    const field = ast.tokenSlice(token + 2);
-    for (config.namespaces) |namespace| {
-        if (std.mem.eql(u8, namespace, field)) return true;
+    if (token > 0 and tags[token - 1] == .period) return null;
+    paths: for (config.paths) |path| {
+        var at: usize = token;
+        var segments = std.mem.splitScalar(u8, path, '.');
+        while (segments.next()) |segment| {
+            if (at > token) {
+                if (at >= tags.len or tags[at] != .period) continue :paths;
+                at += 1;
+            }
+            if (at >= tags.len or tags[at] != .identifier) continue :paths;
+            if (!std.mem.eql(u8, ast.tokenSlice(@intCast(at)), segment)) continue :paths;
+            at += 1;
+        }
+        return at;
     }
 
-    return false;
+    return null;
 }
 
 fn isAlias(aliases: []const []const u8, identifier: []const u8) bool {
@@ -94,8 +103,8 @@ const testing = std.testing;
 
 const test_config: Config = .{
     .root = "src",
-    .namespaces = &.{ "posix", "c" },
-    .baseline = &.{.{ .path = "net/http.zig", .uses = 5 }},
+    .paths = &.{ "std.posix", "std.c", "std.Thread", "std.Io.Threaded", "Io.Threaded" },
+    .baseline = &.{.{ .path = "net/http.zig", .uses = 8 }},
 };
 
 fn found(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const []const u8 {
@@ -118,11 +127,16 @@ const sample =
     \\    _ = system.getpid();
     \\    const c: u8 = 'a';
     \\    _ = c;
+    \\    _ = std.Thread.spawn;
+    \\    _ = std.Io.Threaded.pipe2;
+    \\    _ = Io.Threaded.pipe2;
+    \\    _ = std.Io.Mutex;
+    \\    _ = Io.Mutex;
     \\}
     \\
 ;
 
-test "uses of std.posix and std.c and their aliases count against the baseline" {
+test "uses of platform APIs and their aliases count against the baseline" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -131,7 +145,7 @@ test "uses of std.posix and std.c and their aliases count against the baseline" 
     const lines = try found(arena, "tui/tui.zig", sample);
     try testing.expectEqual(1, lines.len);
     try testing.expectEqualStrings(
-        "J008: src/tui/tui.zig:2: 5 uses of std.posix or std.c, the baseline allows 0: " ++
+        "J008: src/tui/tui.zig:2: 8 uses of platform APIs, the baseline allows 0: " ++
             "use a cross-platform std API, or move the call behind a platform interface (AGENTS.md design goal 2)",
         lines[0],
     );
@@ -147,7 +161,7 @@ test "a file below its baseline is reported so the baseline only goes down" {
     );
     try testing.expectEqual(1, lines.len);
     try testing.expectEqualStrings(
-        "J008: src/net/http.zig:2: 1 uses of std.posix or std.c, the baseline allows 5: lower it in lint/config.zon",
+        "J008: src/net/http.zig:2: 1 uses of platform APIs, the baseline allows 8: lower it in lint/config.zon",
         lines[0],
     );
 }
