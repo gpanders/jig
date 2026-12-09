@@ -93,6 +93,7 @@ pub const Events = struct {
 };
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 /// The data of each event in `calls`, read with a buffer of `size` bytes, joined by "|".
 fn collect(calls: []const testing.Reader.Call, size: usize) ![]u8 {
@@ -175,4 +176,28 @@ test "an event longer than the limit fails, also when its lines are short" {
     defer testing.allocator.free(line);
     try testing.expectEqual(null, try lines.apply(testing.allocator, line));
     try testing.expectError(error.EventTooLong, lines.apply(testing.allocator, line));
+}
+
+test "events do not depend on where reads split the stream" {
+    try helpers.fuzzBytes(4096, splitAnyStream, &.{
+        "\x07\x09data: a\r\n\r\ndata: b\r\rdata: c\n\n",
+        "\x00\x02\xEF\xBB\xBFdata: a\n\n: ping\n\ndata\n\n",
+    });
+}
+
+/// Reads the stream after two leading bytes whole, then split at a point
+/// chosen by the second byte through a buffer sized by the first.
+fn splitAnyStream(input: []const u8) anyerror!void {
+    if (input.len < 2) return;
+    const size = @as(usize, input[0]) % 64 + 1;
+    const text = input[2..];
+    const at = @as(usize, input[1]) % (text.len + 1);
+    const whole = try collect(&.{.{ .buffer = text }}, 64);
+    defer testing.allocator.free(whole);
+    const split = if (at == 0 or at == text.len)
+        try collect(&.{.{ .buffer = text }}, size)
+    else
+        try collect(&.{ .{ .buffer = text[0..at] }, .{ .buffer = text[at..] } }, size);
+    defer testing.allocator.free(split);
+    try testing.expectEqualStrings(whole, split);
 }
