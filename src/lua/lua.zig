@@ -33,6 +33,9 @@ pub const Vm = struct {
     abort: ?*const Latch = null,
     cancel: ?*const Latch = null,
     deadline: ?Io.Timestamp = null,
+    /// Time to sleep on `io` before each abort and deadline check. On a
+    /// simulated `Io`, Lua code that never yields then advances the clock.
+    hook_cost: ?Io.Duration = null,
     /// Stop reason if execution was interrupted or timed out. Stays set even
     /// if Lua catches the error until the caller resets it.
     stopped: ?Stop = null,
@@ -341,6 +344,12 @@ pub const Vm = struct {
 
     fn checkAbort(state: ?State, _: [*c]c.lua_Debug) callconv(.c) void {
         const self = of(state.?);
+        if (self.hook_cost) |cost| self.io.sleep(cost, .awake) catch |err| switch (err) {
+            error.Canceled => {
+                self.io.recancel();
+                self.raise(state.?, .interrupted);
+            },
+        };
         const stop = self.stopNow() orelse return;
         self.raise(state.?, stop);
     }
@@ -822,6 +831,7 @@ fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
 }
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 const megabyte = 1024 * 1024;
 
@@ -994,6 +1004,33 @@ test "Lua code that runs past its deadline stops with an error" {
     vm.deadline = null;
     vm.stopped = null;
     try vm.run("local n = 0 for i = 1, 100000 do n = n + i end", "=test");
+}
+
+test "Lua code with a hook cost runs past its deadline on a simulated Io" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        vm.hook_cost = .fromMicroseconds(10);
+        const started = Io.Timestamp.now(io, .awake);
+        vm.deadline = started.addDuration(.fromMilliseconds(20));
+
+        try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
+        try testing.expectEqualStrings("timed out", vm.takeMessage());
+
+        const deep = "local function f(n) if n > 0 then return f(n - 1) end while true do end end f(150)";
+        const thread = try threadOf(vm, deep);
+        defer vm.release(thread);
+        try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
+        try testing.expectStringStartsWith(vm.takeError(), "timed out");
+
+        vm.deadline = Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(20));
+        const nested = "local function f(n) if n > 0 then pcall(f, n - 1) end while true do end end f(180)";
+        try testing.expectError(error.Lua, vm.run(nested, "=test"));
+        try testing.expectEqualStrings("timed out", vm.takeMessage());
+    }
 }
 
 test "Lua code stops once its request is canceled" {
