@@ -2289,7 +2289,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
             \\table.insert(jig.resources.context, "NOTES.md")
             \\jig.on("turn_start", function(_, event)
             \\  local text = event.prompt.jig.context[1] .. event.prompt.jig.skills[1]
-            \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
+            \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo:", "The data one." }) do
             \\    if not text:find(part, 1, true) then jig.notify("missing: " .. part) end
             \\  end
             \\  if text:find("The config one.", 1, true) then jig.notify("both skills") end

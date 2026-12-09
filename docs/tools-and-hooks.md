@@ -136,7 +136,7 @@ Visibility and fallback rules:
 
 ## Built-in tools
 
-Jig registers fourteen built-in tools before `init.lua` runs:
+Jig registers fifteen built-in tools before `init.lua` runs:
 
 | Tool | Purpose | Actions | `details` fields |
 | --- | --- | --- | --- |
@@ -150,6 +150,7 @@ Jig registers fourteen built-in tools before `init.lua` runs:
 | `job__stop` | Stop a running job. Stopping a job that tracks an agent stops that agent and its jobs. | — | `job`, `running`, `killed`. |
 | `cd` | Change the agent's working directory. Later tools, commands, and child agents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
 | `display` | Display a file or inline content (images, SVG, HTML, Markdown, or text up to 5 MiB) directly to the user in the transcript without sending the content back to the model. | — | `mime`, `bytes`, and optional `title`. |
+| `skill` | Load a skill's instructions by name from the active skill directories (up to 256 KiB). Returns the skill's base directory and full `SKILL.md` content. | — | `name`, `path`, `directory`, `content`. |
 | `lua` | Run a Lua 5.5 script in a fresh sandboxed VM without `io`, `os`, `require`, or `debug`. Scripts call agent tools via `jig.tools.<name>(args)` (synchronously by default, or pass `background = true` to detach a background job), run concurrent branches with `jig.parallel(f1, f2, ...)`, report live one-line progress with `jig.progress(text)`, use `jig.json`, `jig.time`, `jig.crypto`, `jig.platform`, session-scoped `jig.store`, stateless `jig.models.text`/`list`, `jig.catalog` (`search`, `describe`, `list`), and read-only introspection (`jig.agent`, `jig.agents`, `jig.jobs`, `jig.history`, `jig.usage`, `jig.limits`). `print` streams live while the script runs, and only printed text and non-nil return values go to the model. | — | None. |
 | `agent__spawn` | Start a child agent with a fresh conversation and return at once. The task comes to the child agent as a message from the caller. A job of the caller tracks the child agent. The job ends with the child agent's last reply, which comes back as an event. The `job__*` tools can inspect, wait on, read, or stop the job. The result text is `started agent N; job J tracks it`. | — | `agent`, `number`, `job`. |
 | `agent__message` | Send `text` to other agents in the tree. `to` is an agent number (the root is 0) or a list of up to 64 numbers. The recipient gets the message as a prompt from the sender. A running agent gets it before its next request. A quiescent agent starts a run with its history. With `interrupt = true`, the message ends the current turn of each running recipient. The sender may interrupt only agents below it. A message to an agent below the sender starts a job for the sender. The job ends with the recipient's last reply when the recipient becomes quiescent. The result has one line for each recipient: `job J tracks agent N`, `sent to agent N`, or the reason the message did not go to agent N. The call fails only when no recipient got the message. | — | `recipients` (list of `{ number, agent?, job?, sent, error? }`). |
@@ -263,7 +264,7 @@ Today is Monday.
 </section>
 ```
 
-`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent__spawn` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (each omitted when empty). Jig re-checks context files and skills on every turn. After `turn_start` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
+`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent__spawn` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (omitted when empty or when the agent cannot use the `skill` tool). Jig re-checks context files and skills on every turn. After `turn_start` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
 `event.tools` maps each tool name in the turn to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the turn. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across turns invalidates the provider's prompt cache.
 

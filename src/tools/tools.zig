@@ -11,6 +11,7 @@ pub const bash = @import("bash.zig");
 pub const job = @import("job.zig");
 pub const cd = @import("cd.zig");
 pub const display = @import("display.zig");
+pub const skill = @import("skill.zig");
 pub const lua = @import("lua.zig");
 pub const agent = @import("agent.zig");
 pub const schema = @import("schema.zig");
@@ -20,6 +21,7 @@ const provider = @import("../providers/provider.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("../sandbox/sandbox.zig");
 const agents = @import("../prompt/agents.zig");
+const FileCache = @import("../prompt/FileCache.zig");
 pub const Jobs = job.Jobs;
 pub const Seen = @import("seen.zig").Seen;
 
@@ -93,6 +95,8 @@ pub const Context = struct {
     seen: ?*Seen = null,
     /// The agents that `agent__spawn` can start. Null uses the tool's own.
     agents: ?*const agent.Agents = null,
+    /// Skill directories and cache for the `skill` tool. Null disables skill loading.
+    skills: ?Skills = null,
     /// Shows the output of the call to the user while it runs. Null when
     /// nothing shows it.
     output: ?Output = null,
@@ -110,6 +114,11 @@ pub const Context = struct {
     lua_runtime: ?lua.Runtime = null,
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
+
+    pub const Skills = struct {
+        dirs: []const []const u8,
+        cache: *FileCache,
+    };
 
     pub const BackgroundMode = enum {
         /// Honor each tool's `.background` policy (`.always` detaches by default).
@@ -245,6 +254,11 @@ pub const Context = struct {
                     const cloned = try arena.create(agent.Agents);
                     cloned.* = try set.dupe(arena);
                     break :blk cloned;
+                } else null,
+                .skills => if (self.skills) |s| blk: {
+                    const dirs = try arena.alloc([]const u8, s.dirs.len);
+                    for (s.dirs, dirs) |dir, *dst| dst.* = try arena.dupe(u8, dir);
+                    break :blk .{ .dirs = dirs, .cache = s.cache };
                 } else null,
                 .spill => if (self.spill) |sp| try sp.dupe(arena) else null,
                 .metadata => try self.metadata.dupe(arena),
@@ -582,7 +596,7 @@ const job_wait = job.wait_tool;
 const job_stop = job.stop_tool;
 
 /// The tool modules. Order sets the schema order.
-pub const modules = .{ read, write, edit, bash, job_status, job_output, job_wait, job_stop, cd, display, lua };
+pub const modules = .{ read, write, edit, bash, job_status, job_output, job_wait, job_stop, cd, display, skill, lua };
 
 fn Builtin(comptime module: type) type {
     return struct {
@@ -1159,6 +1173,7 @@ test "the definitions name the tools in order" {
         "job__stop",
         "cd",
         "display",
+        "skill",
         "lua",
     };
     try testing.expectEqual(names.len, set.count());
@@ -1586,24 +1601,24 @@ test "a call without a renderer or with bad arguments shows the raw arguments" {
     }
 }
 
-test "a read of a SKILL.md shows as skill and the name of its directory" {
+test "skill call renders its name and read of SKILL.md renders as read" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const registry = try Registry.builtin(arena);
 
-    const skill = (try registry.renderCall(
+    const loaded = (try registry.renderCall(arena, .{ .cwd = "/work" }, "skill", "{\"name\":\"pdf\"}")).?;
+    try testing.expectEqual(null, loaded.name);
+    try testing.expectEqualStrings("pdf", try content.plain(arena, loaded.summary));
+
+    const file = (try registry.renderCall(
         arena,
         .{ .cwd = "/work" },
         "read",
-        "{\"path\":\"/home/u/.agents/skills/pdf/SKILL.md\"}",
+        "{\"path\":\"/work/.agents/skills/pdf/SKILL.md\"}",
     )).?;
-    try testing.expectEqualStrings("skill", skill.name.?);
-    try testing.expectEqualStrings("pdf", try content.plain(arena, skill.summary));
-
-    const file = (try registry.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/work/README.md\"}")).?;
     try testing.expectEqual(null, file.name);
-    try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
+    try testing.expectEqualStrings(".agents/skills/pdf/SKILL.md", try content.plain(arena, file.summary));
 }
 
 test "bash call renders command as bash code part and keeps cwd note muted outside it" {

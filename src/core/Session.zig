@@ -757,7 +757,10 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
     const own = self.agentDefinition().prompt;
     const base = if (own.len > 0) own else core.base_prompt;
     const sections = if (self.place.prompt) |source|
-        try source.sections(arena, base, self.mayUse(tools.agent.tool_name))
+        try source.sections(arena, base, .{
+            .agents = self.mayUse(tools.agent.tool_name),
+            .skills = self.mayUse(tools.skill.definition.name),
+        })
     else
         try arena.dupe(
             system_prompt.Section,
@@ -1370,6 +1373,7 @@ fn callContext(
         .tools = .{ .registry = core.registry, .ctx = batch, .allows = batchAllows },
         .seen = &self.seen,
         .agents = self.place.agents,
+        .skills = if (self.place.prompt) |src| .{ .dirs = src.skills, .cache = src.skill_cache } else null,
         .output = if (hidden) null else self.outputSender(),
         .progress = if (hidden) null else self.progressSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),

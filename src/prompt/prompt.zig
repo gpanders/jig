@@ -37,15 +37,21 @@ pub const Source = struct {
     sandbox: []const u8 = "",
 
     /// Builds the `jig` section with `base_text` and dynamic subsections.
-    /// Includes `agents` only when `with_agents` is true.
+    pub const Include = struct {
+        agents: bool = true,
+        skills: bool = true,
+    };
+
+    /// Builds the `jig` section in `arena`, omitting optional subsections when
+    /// disabled or empty.
     pub fn sections(
         self: *const Source,
         arena: Allocator,
         base_text: []const u8,
-        with_agents: bool,
+        include: Include,
     ) Allocator.Error![]const Section {
         var parts: std.ArrayList(Section) = .empty;
-        if (with_agents) try add(arena, &parts, "agents", self.agents);
+        if (include.agents) try add(arena, &parts, "agents", self.agents);
         const files = try context.find(
             arena,
             self.io,
@@ -60,8 +66,10 @@ pub const Source = struct {
         }
         try add(arena, &parts, "docs", self.docs);
         try add(arena, &parts, "sandbox", self.sandbox);
-        const found = try skills.find(arena, self.io, self.skill_cache, self.skills);
-        try add(arena, &parts, "skills", try skills.section(arena, found.skills, self.cwd));
+        if (include.skills) {
+            const found = try skills.find(arena, self.io, self.skill_cache, self.skills);
+            try add(arena, &parts, "skills", try skills.section(arena, found.skills, self.cwd));
+        }
         return arena.dupe(
             Section,
             &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base_text}), .sections = parts.items }},
@@ -393,7 +401,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
         .docs = "The docs.",
         .sandbox = "A sandbox.",
     };
-    const without = try render(arena, try source.sections(arena, "You help.", false));
+    const without = try render(arena, try source.sections(arena, "You help.", .{ .agents = false, .skills = false }));
     try testing.expect(
         std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: "),
     );
@@ -408,7 +416,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
         testing.io,
         .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" },
     );
-    const with = try render(arena, try source.sections(arena, "You help.", true));
+    const with = try render(arena, try source.sections(arena, "You help.", .{}));
     const order = [_][]const u8{
         "\n# agents\n\nThe agents.",
         "\n# context\n",
@@ -417,7 +425,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
         "\n# docs\n",
         "\n# sandbox\n",
         "\n# skills\n",
-        "- pdf (",
+        "## project\n\n- pdf: PDF files.",
     };
     var at: usize = 0;
     for (order) |part| {
@@ -506,6 +514,10 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         \\- Read several files with several calls in one reply.
         \\- For a large file, read the lines you need with offset and limit.
         \\- Read a screenshot or another image to see it.
+        \\
+        \\## skill
+        \\
+        \\- Load a skill with the skill tool when a task matches its description in the skills section.
         \\
         \\## write
         \\

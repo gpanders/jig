@@ -323,7 +323,7 @@ description: Prepare a release of this project.
 Run the release checks and report the results before creating a tag.
 ```
 
-The system prompt lists each skill's name and description. The model reads `SKILL.md` when a task matches. If `name` is omitted, Jig uses the directory name.
+The system prompt lists each skill's name and description, grouped into project and global skills. The model loads a skill by name with the `skill` tool when a task matches. If `name` is omitted, Jig uses the directory name.
 
 ### Child agents
 

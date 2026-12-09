@@ -10,6 +10,7 @@ jig includes the following built-in tools (with agent and job tools implemented 
 | `bash` | Run a command with `bash -c` while streaming output. |
 | `cd` | Change the calling agent's working directory. |
 | `display` | Show a file or inline visual (image, SVG, HTML, Markdown, or text) to the user in the transcript without sending it back to the model. |
+| `skill` | Load a skill's instructions by name from the active skill directories. |
 | `lua` | Execute Lua in a fresh sandboxed VM with access to other tools (`jig.tools`, `jig.parallel`). |
 | `agent/spawn`, `agent/message`, `agent/interrupt` | Start and steer child agents (section 5). |
 | `job/status`, `job/output`, `job/wait`, `job/stop` | Inspect, wait on, or stop background jobs. |
@@ -20,7 +21,7 @@ jig includes the following built-in tools (with agent and job tools implemented 
 
 ## Sandbox
 
-The sandbox is disabled unless `jig.sandbox` is configured. Reads are permitted by default while writes are denied outside `/dev/null`. Access to jig's credential file is always denied. On macOS, the kernel sandbox enforces rules for `read`, `write`, `edit`, `display` (when reading a `path`), and `bash`, including network and per-command rules. On Linux, jig checks file access for `read`, `write`, `edit`, and `display` (when reading a `path`) and filters the environment passed to `bash`.
+The sandbox is disabled unless `jig.sandbox` is configured. Reads are permitted by default while writes are denied outside `/dev/null`. Access to jig's credential file is always denied. On macOS, the kernel sandbox enforces rules for `read`, `write`, `edit`, `display` (when reading a `path`), `skill`, and `bash`, including network and per-command rules. On Linux, jig checks file access for `read`, `write`, `edit`, `display` (when reading a `path`), and `skill`, and filters the environment passed to `bash`.
 
 Shims are copies of the jig binary placed first on `PATH`, one per command listed in `jig.sandbox.commands`. A shim queries the core over its socket (`sandbox_run`), then either executes the real binary under its profile or exits with the denial reason. An `"ask"` rule opens an approval dialog. Each `Place` owns its own sandbox limits. A `bash` call retains the limits of the place where it started.
 

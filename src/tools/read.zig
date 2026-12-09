@@ -570,17 +570,12 @@ test "read shows line numbers aligned and muted once expanded" {
     try testing.expectEqual(tools.content.Role.muted, note_seg.runs[0].style.role);
 }
 
-/// The path and the lines asked for. A skill's SKILL.md shows as the skill.
+/// The path and the lines asked for.
 pub fn renderCall(
     arena: std.mem.Allocator,
     ctx: tools.RenderContext,
     args: Args,
 ) std.mem.Allocator.Error!tools.RenderedCall {
-    if (std.mem.eql(u8, std.Io.Dir.path.basename(args.path.value), "SKILL.md")) {
-        if (std.Io.Dir.path.dirname(args.path.value)) |dir| {
-            return .{ .name = "skill", .summary = try tools.content.text(arena, std.Io.Dir.path.basename(dir)) };
-        }
-    }
     const path = ctx.path(args.path.value);
     const first = if (args.offset) |offset| offset.value else 1;
     const range = if (args.limit) |limit|
