@@ -266,9 +266,10 @@ pub const Core = struct {
         /// A new list of models.
         models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
         catalog: CatalogState,
-        /// `trigger` asks for an action of an agent by name. The loop owns
-        /// both strings.
-        trigger: struct { agent: []const u8, name: []const u8 },
+        /// `trigger` or `triggerCall` asks for an action of an agent by
+        /// name. `call_id` is empty for an action of the agent. The loop
+        /// owns the strings.
+        trigger: struct { agent: []const u8, call_id: []const u8, name: []const u8 },
         /// `runUiAction` asks matching attached UI(s) to run a UI action.
         /// The loop owns the strings.
         ui_action: struct {
@@ -1664,6 +1665,7 @@ pub const Core = struct {
             .wake => |given| given.deinit(self.gpa),
             .trigger => |asked| {
                 self.gpa.free(asked.agent);
+                self.gpa.free(asked.call_id);
                 self.gpa.free(asked.name);
             },
             .ui_action => |req| {
@@ -1810,7 +1812,7 @@ pub const Core = struct {
         return self.actionHints(arena, agent, true);
     }
 
-    /// Returns the core and tool actions that `agent` can run now, excluding
+    /// Returns the core actions that `agent` can run now, excluding
     /// extension actions. Allocated in `arena`. Thread-safe.
     pub fn statusActions(
         self: *Core,
@@ -1856,13 +1858,65 @@ pub const Core = struct {
     /// when it cannot run now.
     pub fn trigger(self: *Core, agent: []const u8, name: []const u8) bool {
         if (!self.canRun(agent, name)) return false;
+        return self.postTrigger(agent, "", name);
+    }
+
+    /// A running call and the actions it offers.
+    pub const RunningCall = struct {
+        id: []const u8,
+        /// The name of the tool.
+        name: []const u8,
+        actions: []const ui_status.Hint,
+    };
+
+    /// Returns the running calls of `agent`, in the order they started,
+    /// allocated in `arena`. Empty for an agent that does not run.
+    /// Thread-safe.
+    pub fn callList(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+    ) std.mem.Allocator.Error![]const RunningCall {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return &.{};
+        return owned_mem.dupe(arena, session.running_calls);
+    }
+
+    /// Runs the action `name` of the running call `call_id` of `agent` soon,
+    /// from any task. Returns false when the call does not offer it now.
+    pub fn triggerCall(self: *Core, agent: []const u8, call_id: []const u8, name: []const u8) bool {
+        if (!self.callOffers(agent, call_id, name)) return false;
+        return self.postTrigger(agent, call_id, name);
+    }
+
+    fn callOffers(self: *Core, agent: []const u8, call_id: []const u8, name: []const u8) bool {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return false;
+        for (session.running_calls) |call| {
+            if (!std.mem.eql(u8, call.id, call_id)) continue;
+            for (call.actions) |action| {
+                if (std.mem.eql(u8, action.name, name)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn postTrigger(self: *Core, agent: []const u8, call_id: []const u8, name: []const u8) bool {
         const owned_agent = self.gpa.dupe(u8, agent) catch return false;
+        const owned_call = self.gpa.dupe(u8, call_id) catch {
+            self.gpa.free(owned_agent);
+            return false;
+        };
         const owned_name = self.gpa.dupe(u8, name) catch {
             self.gpa.free(owned_agent);
+            self.gpa.free(owned_call);
             return false;
         };
         self.events.putUncancelable(self.io, .{ .trigger = .{
             .agent = owned_agent,
+            .call_id = owned_call,
             .name = owned_name,
         } }) catch unreachable;
         return true;
@@ -8181,7 +8235,15 @@ fn runAction(name: []const u8, args_json: []const u8) !Request.Method {
     } };
 }
 
-test "running call exposes namespaced tool actions and interrupt by name or trigger" {
+fn callAction(name: []const u8, call_id: []const u8) !Request.Method {
+    return .{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, "s"),
+        .name = try testing.allocator.dupe(u8, name),
+        .call_id = try testing.allocator.dupe(u8, call_id),
+    } };
+}
+
+test "a running call lists its actions, which run only with its call id" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8212,32 +8274,37 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
         defer harness.deinit();
 
         try expectActions(&harness, &.{"compact"});
-        try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("waiter.stop", "")));
-        try testing.expect(!harness.core.trigger("", "waiter.stop"));
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(try callAction("waiter.stop", "call-1")));
+        try testing.expect(!harness.core.triggerCall("", "call-1", "waiter.stop"));
+        try testing.expectEqual(0, (try harness.core.callList(arena, "")).len);
 
         try harness.submit("go");
         try harness.log.waitFor(.tool_start, 1);
-        try expectActions(&harness, &.{
-            "tool.stop",
-            "tool.background",
-            "waiter.stop",
-            "waiter.background",
-            "interrupt",
-            "stop",
-        });
-        const list = try harness.core.actionList(arena, "");
-        try testing.expectEqualStrings("tool.stop", list[0].name);
-        try testing.expectEqualStrings("tool.background", list[1].name);
-        try testing.expectEqualStrings("waiter.stop", list[2].name);
-        try testing.expectEqualStrings("run in background", list[3].label);
-        try testing.expectEqualStrings("interrupt", list[4].name);
+        try expectActions(&harness, &.{ "interrupt", "stop" });
+        const calls = try harness.core.callList(arena, "");
+        try testing.expectEqual(1, calls.len);
+        try testing.expectEqualStrings("call-1", calls[0].id);
+        try testing.expectEqualStrings("waiter", calls[0].name);
+        const offered = calls[0].actions;
+        try testing.expectEqual(4, offered.len);
+        try testing.expectEqualStrings("tool.stop", offered[0].name);
+        try testing.expectEqualStrings("tool.background", offered[1].name);
+        try testing.expectEqualStrings("waiter.stop", offered[2].name);
+        try testing.expectEqualStrings("run in background", offered[3].label);
 
         try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui.quit", "")));
-        try testing.expect(!harness.core.trigger("", "waiter.fly"));
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("waiter.stop", "")));
+        try testing.expectEqual(
+            .unknown_action,
+            try harness.roundTrip(try runAction("waiter.stop", "{\"call_id\":\"call-1\"}")),
+        );
+        try testing.expect(!harness.core.triggerCall("", "call-1", "waiter.fly"));
+        try testing.expect(!harness.core.triggerCall("", "call-9", "waiter.background"));
+        try testing.expect(!harness.core.trigger("", "waiter.background"));
 
-        try testing.expect(harness.core.trigger("", "waiter.background"));
+        try testing.expect(harness.core.triggerCall("", "call-1", "waiter.background"));
         try harness.log.waitFor(.tool_start, 2);
-        try testing.expectEqual(.ok, try harness.roundTrip(try runAction("waiter.stop", "")));
+        try testing.expectEqual(.ok, try harness.roundTrip(try callAction("waiter.stop", "call-2")));
         try harness.log.waitForRunEnds(1);
         try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
         try testing.expectEqualStrings("got stop", harness.request(2).messages[4].tool_result.text);
@@ -8285,18 +8352,14 @@ test "a child agent lists and triggers the actions of its running call" {
         kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
-        for (0..5_000) |_| {
-            const list = try harness.core.actionList(arena, "s/1");
-            const found = for (list) |item| {
-                if (std.mem.eql(u8, item.name, "waiter.stop")) break true;
-            } else false;
-            if (found) break;
+        const call_id = for (0..5_000) |_| {
+            const list = try harness.core.callList(arena, "s/1");
+            if (list.len > 0) break list[0].id;
             try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         } else return error.Timeout;
-        for (try harness.core.actionList(arena, "")) |hint| {
-            try testing.expect(!std.mem.eql(u8, hint.name, "waiter.stop"));
-        }
-        try testing.expect(harness.core.trigger("s/1", "waiter.stop"));
+        try testing.expectEqual(0, (try harness.core.callList(arena, "")).len);
+        try testing.expect(!harness.core.triggerCall("", call_id, "waiter.stop"));
+        try testing.expect(harness.core.triggerCall("s/1", call_id, "waiter.stop"));
         try harness.script.waitForCount(5);
         try testing.expectEqualStrings("got stop", harness.script.answered(4).?.messages[2].tool_result.text);
     }
@@ -20038,6 +20101,7 @@ test "tool.stop and tool.background work generically for running tools and respe
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
             .name = try testing.allocator.dupe(u8, "tool.background"),
+            .call_id = try testing.allocator.dupe(u8, "c-bg"),
         } }));
         try harness.log.waitFor(.job_start, 1);
 
@@ -20058,10 +20122,12 @@ test "tool.stop and tool.background work generically for running tools and respe
         try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .run_action = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
             .name = try testing.allocator.dupe(u8, "tool.background"),
+            .call_id = try testing.allocator.dupe(u8, "c-never"),
         } }));
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
             .name = try testing.allocator.dupe(u8, "tool.stop"),
+            .call_id = try testing.allocator.dupe(u8, "c-never"),
         } }));
 
         try harness.log.waitForRunEnds(1);

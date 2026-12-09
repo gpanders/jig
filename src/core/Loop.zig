@@ -10,6 +10,7 @@ const protocol = @import("../protocol/protocol.zig");
 const agents = @import("../prompt/agents.zig");
 const content = @import("../protocol/content.zig");
 const actions = @import("../protocol/actions.zig");
+const ui_status = @import("../protocol/status.zig");
 const dialogs = @import("../protocol/dialog.zig");
 const Journal = @import("../session/Journal.zig");
 const session_dirs = @import("../session/dirs.zig");
@@ -754,12 +755,15 @@ const Calls = struct {
 
     const Pending = struct {
         id: []const u8,
+        /// The name of the tool.
+        name: []const u8,
         agent: *const Node,
         nested_call: ?protocol.Message = null,
         job_id: ?[]const u8 = null,
 
         fn deinit(self: *Pending, gpa: Allocator) void {
             gpa.free(self.id);
+            gpa.free(self.name);
             if (self.nested_call) |msg| msg.deinit(gpa);
             if (self.job_id) |jid| gpa.free(jid);
             self.* = undefined;
@@ -768,6 +772,8 @@ const Calls = struct {
 
     const Running = struct {
         id: []const u8,
+        /// The name of the tool. Empty when the call started without a `tool_call`.
+        name: []const u8,
         started_ms: i64,
         /// Named `tool.action`.
         actions: []const actions.Available,
@@ -782,6 +788,7 @@ const Calls = struct {
 
         fn deinit(self: *Running, gpa: Allocator) void {
             gpa.free(self.id);
+            gpa.free(self.name);
             actions.freeList(gpa, self.actions);
             if (self.nested_call) |msg| msg.deinit(gpa);
             if (self.job_id) |jid| gpa.free(jid);
@@ -865,21 +872,10 @@ const Calls = struct {
         }
     }
 
-    /// The newest call of `agent`.
-    fn newest(self: *const Calls, agent: *const Node) ?Running {
-        var at = self.running.items.len;
-        while (at > 0) {
-            at -= 1;
-            if (self.running.items[at].agent == agent) return self.running.items[at];
-        }
-        return null;
-    }
-
-    /// The running call of `agent` matching `call_id`, or its newest running call when `call_id` is null.
-    fn target(self: *const Calls, agent: *const Node, call_id: ?[]const u8) ?Running {
-        const wanted = call_id orelse return self.newest(agent);
+    /// The running call `call_id` of `agent`.
+    fn find(self: *const Calls, agent: *const Node, call_id: []const u8) ?Running {
         for (self.running.items) |entry| {
-            if (entry.agent == agent and std.mem.eql(u8, entry.id, wanted)) return entry;
+            if (entry.agent == agent and std.mem.eql(u8, entry.id, call_id)) return entry;
         }
         return null;
     }
@@ -892,12 +888,17 @@ const Calls = struct {
         agent: *const Node,
     ) void {
         const copy = gpa.dupe(u8, call.id) catch return;
+        const name = gpa.dupe(u8, call.name) catch {
+            gpa.free(copy);
+            return;
+        };
         const nested: ?protocol.Message = if (call.parent != null)
             if (wire.own(@TypeOf(call), gpa, call)) |owned| .{ .tool_call = owned } else |_| null
         else
             null;
-        self.pending.append(gpa, .{ .id = copy, .agent = agent, .nested_call = nested }) catch {
+        self.pending.append(gpa, .{ .id = copy, .name = name, .agent = agent, .nested_call = nested }) catch {
             gpa.free(copy);
+            gpa.free(name);
             if (nested) |msg| msg.deinit(gpa);
         };
     }
@@ -914,8 +915,10 @@ const Calls = struct {
         const list = try actions.copyList(gpa, started.actions);
         errdefer actions.freeList(gpa, list);
         var agent: *const Node = fallback;
+        var name: []const u8 = "";
         var nested_call: ?protocol.Message = null;
         var job_id: ?[]const u8 = null;
+        errdefer gpa.free(name);
         errdefer if (nested_call) |msg| msg.deinit(gpa);
         errdefer if (job_id) |jid| gpa.free(jid);
         for (self.pending.items, 0..) |pending, at| {
@@ -923,12 +926,14 @@ const Calls = struct {
             const found = self.pending.swapRemove(at);
             gpa.free(found.id);
             agent = found.agent;
+            name = found.name;
             nested_call = found.nested_call;
             job_id = found.job_id;
             break;
         }
         try self.running.append(gpa, .{
             .id = id,
+            .name = name,
             .started_ms = started.started_ms,
             .actions = list,
             .agent = agent,
@@ -1659,8 +1664,9 @@ pub fn main(core: *Core, root: *Session) void {
             .trigger => |asked| {
                 defer core.gpa.free(asked.agent);
                 defer core.gpa.free(asked.name);
+                defer core.gpa.free(asked.call_id);
                 const target = self.agentWith(asked.agent) orelse continue;
-                _ = self.runNamedAction(target, .core, asked.name, "");
+                _ = self.runNamedAction(target, .core, asked.name, asked.call_id, "");
             },
             .ui_action => |req| {
                 defer core.gpa.free(req.ui);
@@ -2291,17 +2297,11 @@ fn hasUserPrompts(agent: *const Node) bool {
     return false;
 }
 
-/// Contextual core and tool actions that `agent` can run now: those of its
-/// running call, then `recall`, `send_now`, `interrupt` or `compact`, and
-/// `stop`.
+/// Contextual core actions that `agent` can run now: `recall`, `send_now`,
+/// `interrupt` or `compact`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
     assert(buffer.len >= 5);
     var count: usize = 0;
-    if (self.calls.newest(agent)) |call| for (call.actions) |action| {
-        if (count == buffer.len - 5) break;
-        buffer[count] = action;
-        count += 1;
-    };
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
@@ -2346,6 +2346,7 @@ fn publishForced(self: *Loop) void {
 }
 
 fn publishFor(self: *Loop, agent: *Node, force: bool) void {
+    self.publishCalls(agent);
     const core = self.core;
     var buffer: [16]actions.Available = undefined;
     const builtin = self.coreAvailable(agent, &buffer);
@@ -2380,6 +2381,39 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
     self.sendActions(agent);
 }
 
+/// Copies the running calls of `agent` to its session for `Core.callList`
+/// when they changed.
+fn publishCalls(self: *Loop, agent: *const Node) void {
+    const core = self.core;
+    core.status_lock.lockUncancelable(core.io);
+    defer core.status_lock.unlock(core.io);
+    const session = core.sessionWith(agent.id) orelse return;
+    var count: usize = 0;
+    const same = for (self.calls.running.items) |call| {
+        if (call.agent != agent) continue;
+        if (count == session.running_calls.len) break false;
+        if (!std.mem.eql(u8, call.id, session.running_calls[count].id)) break false;
+        count += 1;
+    } else count == session.running_calls.len;
+    if (same) return;
+
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: std.ArrayList(Core.RunningCall) = .empty;
+    for (self.calls.running.items) |call| {
+        if (call.agent != agent) continue;
+        const hints = arena.alloc(ui_status.Hint, call.actions.len) catch return;
+        for (call.actions, hints) |action, *hint| {
+            hint.* = .{ .name = action.name, .label = action.label, .description = action.description };
+        }
+        list.append(arena, .{ .id = call.id, .name = call.name, .actions = hints }) catch return;
+    }
+    const copy = deep.dupe(core.gpa, @as([]const Core.RunningCall, list.items)) catch return;
+    deep.deinit(core.gpa, session.running_calls);
+    session.running_calls = copy;
+}
+
 fn sendActions(self: *Loop, agent: *const Node) void {
     const copy = actions.copyList(self.core.gpa, agent.published) catch return self.lose(agent, .actions);
     self.sendTo(agent, .{ .actions = copy });
@@ -2387,7 +2421,14 @@ fn sendActions(self: *Loop, agent: *const Node) void {
 
 /// Runs the action `name` of the core with the arguments `args_json`,
 /// which may be empty. Returns false when it cannot run now.
-fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, args_json: []const u8) bool {
+fn runAction(
+    self: *Loop,
+    agent: *Node,
+    from: ActionCaller,
+    name: []const u8,
+    call_id: []const u8,
+    args_json: []const u8,
+) bool {
     const core = self.core;
     const caller_serial: ?u32 = switch (from) {
         .client => |client| client.serial,
@@ -2424,10 +2465,7 @@ fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, ar
         if (self.selectionOf(agent).isNone()) return false;
         return self.startCompact(agent, args_json);
     }
-    var args_arena: std.heap.ArenaAllocator = .init(core.gpa);
-    defer args_arena.deinit();
-    const target_id = parseCallId(args_arena.allocator(), args_json);
-    const call = self.calls.target(agent, target_id) orelse return false;
+    const call = self.calls.find(agent, call_id) orelse return false;
     if (std.mem.eql(u8, name, actions.tool_stop.name)) {
         for (call.actions) |action| {
             if (std.mem.eql(u8, action.name, actions.tool_stop.name)) {
@@ -2455,15 +2493,6 @@ fn runAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, ar
         return put == 1;
     }
     return false;
-}
-
-fn parseCallId(arena: Allocator, args_json: []const u8) ?[]const u8 {
-    if (args_json.len == 0) return null;
-    const Target = struct { call_id: ?[]const u8 = null };
-    const parsed = std.json.parseFromSliceLeaky(Target, arena, args_json, .{ .ignore_unknown_fields = true }) catch
-        return null;
-    const id = parsed.call_id orelse return null;
-    return if (id.len > 0) id else null;
 }
 
 fn rootAgent(self: *const Loop) *Node {
@@ -2584,8 +2613,15 @@ const ActionCaller = union(enum) {
     },
 };
 
-fn runNamedAction(self: *Loop, agent: *Node, from: ActionCaller, name: []const u8, args_json: []const u8) ActionRun {
-    if (self.runAction(agent, from, name, args_json)) return .ran;
+fn runNamedAction(
+    self: *Loop,
+    agent: *Node,
+    from: ActionCaller,
+    name: []const u8,
+    call_id: []const u8,
+    args_json: []const u8,
+) ActionRun {
+    if (self.runAction(agent, from, name, call_id, args_json)) return .ran;
     switch (from) {
         .core => {},
         .client => |client| for (self.custom_actions) |entry| {
@@ -2733,6 +2769,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .run_action => |action| {
             defer self.core.gpa.free(action.agent);
             defer self.core.gpa.free(action.name);
+            defer self.core.gpa.free(action.call_id);
             defer self.core.gpa.free(action.args.text);
             const agent = self.agentWith(action.agent) orelse return self.fail(reply, .unknown_agent);
             const ui_name = self.clients.uiName(reply.to.serial);
@@ -2740,6 +2777,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 agent,
                 .{ .client = .{ .serial = reply.to.serial, .ui_name = ui_name } },
                 action.name,
+                action.call_id,
                 action.args.text,
             )) {
                 .ran => self.answer(reply, .run_action),

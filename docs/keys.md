@@ -160,19 +160,26 @@ end)
 
 ## Trigger actions from Lua
 
-`ctx.actions` is a read-only nested table of core, tool, and extension actions available to `ctx`'s agent. Each leaf entry contains `name`, `label`, `description` (when set), and `trigger()`. A context without an agent has no `ctx.actions`.
+`ctx.actions` is a read-only nested table of core and extension actions available to `ctx`'s agent. Each leaf entry contains `name`, `label`, `description` (when set), and `trigger()`.
+
+`ctx.calls` is a read-only list of the agent's running calls, in the order they started. Each call contains `id`, `name` (the tool's name), and `actions`, a nested table of the call's actions with the same entries as `ctx.actions`.
+
+A context without an agent has no `ctx.actions` and no `ctx.calls`.
 
 ```lua
-jig.on("turn_end", function(ctx)
-  local background = ctx.actions.tool and ctx.actions.tool.background
-  if background then
-    print(background.label)
-    background.trigger()
-  end
-end)
+jig.action {
+  name = "background_all",
+  label = "Run all calls in background",
+  execute = function(ctx)
+    for _, call in ipairs(ctx.calls) do
+      local background = call.actions.tool.background
+      if background then background.trigger() end
+    end
+  end,
+}
 ```
 
-`trigger()` takes no arguments, runs the action for `ctx`'s agent, and returns `false` if the action is no longer available when invoked.
+`trigger()` takes no arguments. It runs the action for `ctx`'s agent, or for the call in `ctx.calls`. It returns `false` if the action is no longer available when invoked.
 
 To invoke a UI's own action from Lua, call `jig.ui.action(name, args?)` with `"<ui>.<action>"` and an optional JSON-encodable table of arguments:
 

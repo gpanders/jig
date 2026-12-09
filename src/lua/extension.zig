@@ -337,6 +337,17 @@ pub const Host = struct {
             agent: []const u8,
         ) Allocator.Error![]const ui_status.Hint = null,
         trigger_action: ?*const fn (ctx: *anyopaque, agent: []const u8, name: []const u8) bool = null,
+        list_calls: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+        ) Allocator.Error![]const Core.RunningCall = null,
+        trigger_call: ?*const fn (
+            ctx: *anyopaque,
+            agent: []const u8,
+            call_id: []const u8,
+            name: []const u8,
+        ) bool = null,
         run_ui_action: ?*const fn (
             ctx: *anyopaque,
             peer: ?u32,
@@ -422,6 +433,8 @@ pub const Host = struct {
                 .read_history = readHistory,
                 .list_actions = listActions,
                 .trigger_action = runTriggerAction,
+                .list_calls = listCalls,
+                .trigger_call = runTriggerCall,
                 .run_ui_action = runUiAction,
                 .compact = runCompact,
                 .spawn = runSpawn,
@@ -487,6 +500,14 @@ pub const Host = struct {
 
         fn runTriggerAction(ctx: *anyopaque, agent: []const u8, name: []const u8) bool {
             return coreOf(ctx).trigger(agent, name);
+        }
+
+        fn listCalls(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const Core.RunningCall {
+            return coreOf(ctx).callList(arena, agent);
+        }
+
+        fn runTriggerCall(ctx: *anyopaque, agent: []const u8, call_id: []const u8, name: []const u8) bool {
+            return coreOf(ctx).triggerCall(agent, call_id, name);
         }
 
         fn runUiAction(
@@ -2799,14 +2820,16 @@ const ctx_meta = "jig.ctx";
 /// The key of the agent id in a ctx table.
 var ctx_agent_key: u8 = 0;
 
-/// `ctx.fs`, `ctx.exec`, `ctx.emit` and `ctx.actions`, made on first use.
+/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.actions` and `ctx.calls`, made on first use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
     const key = lua.string(state, 2).?;
-    if (std.mem.eql(u8, key, "actions")) {
+    const is_calls = std.mem.eql(u8, key, "calls");
+    if (is_calls or std.mem.eql(u8, key, "actions")) {
         if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
-        pushActions(state, Host.of(state), lua.string(state, -1).?);
+        const agent = lua.string(state, -1).?;
+        if (is_calls) pushCalls(state, Host.of(state), agent) else pushActions(state, Host.of(state), agent);
         c.lua_pushvalue(state, 2);
         c.lua_pushvalue(state, -2);
         c.lua_rawset(state, 1);
@@ -4574,6 +4597,40 @@ fn pushActions(state: State, host: *Host, agent: []const u8) void {
         list(host.core.ctx, arena, agent) catch outOfMemory(state)
     else
         &.{};
+    pushActionTree(state, host, agent, "", hints);
+}
+
+/// Pushes `ctx.calls`: each running call of `agent` with its `id`, `name`
+/// and `actions`.
+fn pushCalls(state: State, host: *Host, agent: []const u8) void {
+    const arena = host.jobArena();
+    const calls = if (host.core.list_calls) |list|
+        list(host.core.ctx, arena, agent) catch outOfMemory(state)
+    else
+        &.{};
+    c.lua_createtable(state, @intCast(calls.len), 0);
+    for (calls, 1..) |call, index| {
+        c.lua_createtable(state, 0, 3);
+        lua.pushString(state, call.id);
+        c.lua_setfield(state, -2, "id");
+        lua.pushString(state, call.name);
+        c.lua_setfield(state, -2, "name");
+        pushActionTree(state, host, agent, call.id, call.actions);
+        c.lua_setfield(state, -2, "actions");
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+}
+
+/// Pushes a table with each action of `hints` at its name. `trigger` runs
+/// an action of `agent`, or of its running call `call_id` when it is not
+/// empty.
+fn pushActionTree(
+    state: State,
+    host: *Host,
+    agent: []const u8,
+    call_id: []const u8,
+    hints: []const ui_status.Hint,
+) void {
     c.lua_createtable(state, 0, @intCast(hints.len));
     for (hints) |hint| {
         const top = c.lua_gettop(state);
@@ -4594,7 +4651,8 @@ fn pushActions(state: State, host: *Host, agent: []const u8) void {
         c.lua_pushlightuserdata(state, host);
         lua.pushString(state, hint.name);
         lua.pushString(state, agent);
-        c.lua_pushcclosure(state, triggerAction, 3);
+        lua.pushString(state, call_id);
+        c.lua_pushcclosure(state, triggerAction, 4);
         c.lua_setfield(state, -2, "trigger");
         c.lua_rawset(state, -3);
         c.lua_settop(state, top);
@@ -4606,7 +4664,10 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const name = lua.string(state, c.lua_upvalueindex(2)).?;
     const agent = lua.string(state, c.lua_upvalueindex(3)).?;
-    const ran = if (host.core.trigger_action) |trigger| trigger(host.core.ctx, agent, name) else false;
+    const call_id = lua.string(state, c.lua_upvalueindex(4)).?;
+    const ran = if (call_id.len == 0)
+        if (host.core.trigger_action) |trigger| trigger(host.core.ctx, agent, name) else false
+    else if (host.core.trigger_call) |trigger| trigger(host.core.ctx, agent, call_id, name) else false;
     c.lua_pushboolean(state, @intFromBool(ran));
     return 1;
 }
@@ -10182,11 +10243,38 @@ test "a change_directory hook gets the old and new directory and the ctx of the 
 
 const FakeActor = struct {
     hints: []const ui_status.Hint = &.{},
+    calls: []const Core.RunningCall = &.{},
     triggered: std.ArrayList(u8) = .empty,
     listed: std.ArrayList(u8) = .empty,
 
     fn coreHooks(self: *FakeActor) Host.CoreHooks {
-        return .{ .ctx = self, .list_actions = list, .trigger_action = trigger };
+        return .{
+            .ctx = self,
+            .list_actions = list,
+            .trigger_action = trigger,
+            .list_calls = listCalls,
+            .trigger_call = triggerCall,
+        };
+    }
+
+    fn listCalls(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const Core.RunningCall {
+        const self: *FakeActor = @ptrCast(@alignCast(ctx));
+        try self.listed.print(testing.allocator, "{s};", .{agent});
+        return arena.dupe(Core.RunningCall, self.calls);
+    }
+
+    fn triggerCall(ctx: *anyopaque, agent: []const u8, call_id: []const u8, name: []const u8) bool {
+        const self: *FakeActor = @ptrCast(@alignCast(ctx));
+        for (self.calls) |call| {
+            if (!std.mem.eql(u8, call.id, call_id)) continue;
+            for (call.actions) |action| {
+                if (!std.mem.eql(u8, action.name, name)) continue;
+                // ziglint-ignore: Z026
+                self.triggered.print(testing.allocator, "{s} {s} {s};", .{ agent, call_id, name }) catch {};
+                return true;
+            }
+        }
+        return false;
     }
 
     fn list(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const ui_status.Hint {
@@ -10362,7 +10450,6 @@ test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
     try t.init(testing.io, .{});
     defer t.deinit();
     var fake: FakeActor = .{ .hints = &.{
-        .{ .name = "bash.background", .label = "run in background" },
         .{ .name = "interrupt", .label = "interrupt" },
         .{ .name = "mine.go", .label = "go" },
     } };
@@ -10373,11 +10460,9 @@ test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
         \\jig.tool { name = "act", execute = function(ctx)
         \\  local a = ctx.actions
         \\  assert(a == ctx.actions)
-        \\  assert(a.bash.background.label == "run in background")
-        \\  assert(a.bash.background.name == "bash.background")
-        \\  assert(a.bash.background.key == nil and a.interrupt.key == nil)
-        \\  assert(a.bash.stop == nil)
-        \\  assert(a.bash.background.trigger() == true)
+        \\  assert(a.mine.go.label == "go" and a.mine.go.name == "mine.go")
+        \\  assert(a.mine.go.key == nil and a.interrupt.key == nil)
+        \\  assert(a.mine.stop == nil)
         \\  assert(a.interrupt.trigger() == true)
         \\  stale = a.mine.go
         \\  return "ok"
@@ -10387,15 +10472,51 @@ test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
     t.dir.metadata.agent_id = "s/2";
     try testing.expectEqualStrings("ok", t.call("act", "{}").text);
     try testing.expectEqualStrings("s/2;", fake.listed.items);
-    try testing.expectEqualStrings("s/2 bash.background;s/2 interrupt;", fake.triggered.items);
+    try testing.expectEqualStrings("s/2 interrupt;", fake.triggered.items);
 
     // An action that ended by the time it is triggered does not run.
-    fake.hints = fake.hints[0..2];
+    fake.hints = fake.hints[0..1];
     try t.loadClean("assert(stale.trigger() == false)");
 
     _ = try t.uiOptions();
     try t.loadClean("assert(outside == nil)");
     try t.loadClean("assert(jig.actions == nil)");
+}
+
+test "ctx.calls lists the running calls of the agent of ctx and runs their actions" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    var fake: FakeActor = .{ .calls = &.{.{ .id = "c1", .name = "bash", .actions = &.{
+        .{ .name = "tool.stop", .label = "Stop" },
+        .{ .name = "tool.background", .label = "Run in background" },
+    } }} };
+    defer fake.triggered.deinit(testing.allocator);
+    defer fake.listed.deinit(testing.allocator);
+    t.host.core = fake.coreHooks();
+    try t.loadClean(
+        \\jig.tool { name = "act", execute = function(ctx)
+        \\  local calls = ctx.calls
+        \\  assert(calls == ctx.calls and #calls == 1)
+        \\  local call = calls[1]
+        \\  assert(call.id == "c1" and call.name == "bash")
+        \\  assert(call.actions.tool.background.label == "Run in background")
+        \\  assert(call.actions.tool.background.trigger() == true)
+        \\  stale = call.actions.tool.stop
+        \\  return "ok"
+        \\end }
+        \\jig.on("ui_attach", function(ctx) outside = ctx.calls end)
+    );
+    t.dir.metadata.agent_id = "s/2";
+    try testing.expectEqualStrings("ok", t.call("act", "{}").text);
+    try testing.expectEqualStrings("s/2;", fake.listed.items);
+    try testing.expectEqualStrings("s/2 c1 tool.background;", fake.triggered.items);
+
+    fake.calls = &.{};
+    try t.loadClean("assert(stale.trigger() == false)");
+
+    _ = try t.uiOptions();
+    try t.loadClean("assert(outside == nil)");
 }
 
 test "jig.action registers, replaces, validates and exposes custom actions" {

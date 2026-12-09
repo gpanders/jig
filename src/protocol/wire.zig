@@ -929,7 +929,7 @@ test "any line reads as a request that survives a round trip, or as an error" {
         "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"tui\"}}",
         "{\"id\":2,\"method\":\"submit\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}",
         "{\"id\":3,\"method\":\"restart\",\"params\":null}",
-        "{\"id\":4,\"method\":\"run_action\",\"params\":{\"name\":\"tool.stop\",\"args\":{\"call_id\":\"c1\"}}}",
+        "{\"id\":4,\"method\":\"run_action\",\"params\":{\"agent\":\"s\",\"name\":\"tool.stop\",\"call_id\":\"c1\"}}",
         "{\"id\":13,\"method\":\"dialog_reply\",\"params\":{\"id\":7,\"answer\":\"cancel\"}}",
         "{\"id\":22,\"method\":\"status\"}",
     });

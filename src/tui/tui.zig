@@ -4286,9 +4286,7 @@ pub const Tui = struct {
     }
 
     fn runCallAction(self: *Tui, feed: *Feed, name: []const u8, call_id: []const u8) !void {
-        const args_json = try std.json.Stringify.valueAlloc(self.gpa, .{ .call_id = call_id }, .{});
-        defer self.gpa.free(args_json);
-        try self.runCoreActionFor(feed, name, args_json);
+        try self.runCoreActionFor(feed, name, call_id, "");
     }
 
     /// Opens a picker with an entry for each running call that offers the
@@ -4330,25 +4328,36 @@ pub const Tui = struct {
     }
 
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
-        return self.runCoreActionFor(self.pane.feed, name, args_json);
+        return self.runCoreActionFor(self.pane.feed, name, "", args_json);
     }
 
-    fn runCoreActionFor(self: *Tui, feed: *Feed, name: []const u8, args_json: []const u8) !void {
+    fn runCoreActionFor(
+        self: *Tui,
+        feed: *Feed,
+        name: []const u8,
+        call_id: []const u8,
+        args_json: []const u8,
+    ) !void {
         const sent = send: {
             if (!self.canRequest()) break :send false;
             const agent = try self.gpa.dupe(u8, self.agentOf(feed));
             errdefer self.gpa.free(agent);
             const owned_name = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned_name);
+            const owned_call = try self.gpa.dupe(u8, call_id);
+            errdefer self.gpa.free(owned_call);
             const owned_args = try self.gpa.dupe(u8, args_json);
-            if (self.request(
-                .{ .run_action = .{ .agent = agent, .name = owned_name, .args = .{ .text = owned_args } } },
-                null,
-            )) {
+            if (self.request(.{ .run_action = .{
+                .agent = agent,
+                .name = owned_name,
+                .call_id = owned_call,
+                .args = .{ .text = owned_args },
+            } }, null)) {
                 break :send true;
             }
             self.gpa.free(agent);
             self.gpa.free(owned_name);
+            self.gpa.free(owned_call);
             self.gpa.free(owned_args);
             break :send false;
         };
@@ -4441,10 +4450,6 @@ pub const Tui = struct {
 
         if (self.pane.feed.available) |message| {
             for (message.actions) |action| {
-                const offered_by_call = for (running) |tool| {
-                    if (offers(tool, action.name)) break true;
-                } else false;
-                if (offered_by_call) continue;
                 const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
                 const entry: PaletteEntry = if (is_compact)
                     .compact
@@ -7055,7 +7060,6 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try startCall(&harness, "c1", "bash", "sleep 10", &.{"tool.background"});
     try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
         actions.compact,
-        .{ .name = "tool.background", .label = "tool.background" },
         .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
     }) });
 
@@ -7070,7 +7074,6 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
             try testing.expect(std.ascii.orderIgnoreCase(palette_opts[i - 1].label, item.label) != .gt);
         }
         if (std.mem.eql(u8, item.label, "Compact")) saw_compact = true;
-        try testing.expect(!std.mem.eql(u8, item.label, "tool.background"));
         if (std.mem.eql(u8, item.label, "tool.background \u{b7} bash sleep 10")) saw_bg = true;
     }
     try testing.expect(saw_compact);
@@ -7085,7 +7088,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "bash sleep");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("{\"call_id\":\"c1\"}", lastMethod(&harness).run_action.args.text);
+    try testing.expectEqualStrings("c1", lastMethod(&harness).run_action.call_id);
     try harness.respond(.ok);
 
     // Compact with empty instructions sends compact with empty args.
@@ -10208,7 +10211,7 @@ test "a call action key acts on the only running call that offers it" {
     try testing.expect(try harness.tui.handle(background_key));
     const sent = lastMethod(&harness).run_action;
     try testing.expectEqualStrings("tool.background", sent.name);
-    try testing.expectEqualStrings("{\"call_id\":\"c1\"}", sent.args.text);
+    try testing.expectEqualStrings("c1", sent.call_id);
     try harness.respond(.ok);
     try testing.expectEqualStrings("one Xtwo", harness.tui.pane.editor.slice());
 }
@@ -10234,7 +10237,7 @@ test "a call action key that several running calls offer opens a picker of those
     try testing.expectEqualStrings("tool.stop \u{b7} all calls", picked[2].label);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("{\"call_id\":\"c2\"}", lastMethod(&harness).run_action.args.text);
+    try testing.expectEqualStrings("c2", lastMethod(&harness).run_action.call_id);
     try harness.respond(.ok);
 
     try testing.expect(try tui.handle(stop_key));
@@ -10243,8 +10246,8 @@ test "a call action key that several running calls offer opens a picker of those
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(@as(usize, 3), harness.sent.count(.run_action));
     const requests = harness.sent.requests.items;
-    try testing.expectEqualStrings("{\"call_id\":\"c1\"}", requests[requests.len - 2].method.run_action.args.text);
-    try testing.expectEqualStrings("{\"call_id\":\"c2\"}", requests[requests.len - 1].method.run_action.args.text);
+    try testing.expectEqualStrings("c1", requests[requests.len - 2].method.run_action.call_id);
+    try testing.expectEqualStrings("c2", requests[requests.len - 1].method.run_action.call_id);
 
     try testing.expect(try tui.handle(background_key));
     try testing.expectEqual(@as(usize, 4), harness.sent.count(.run_action));

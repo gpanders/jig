@@ -154,10 +154,12 @@ export class Pane {
   }
 
   /** Runs one of the agent's actions. */
-  run(name: string, args?: Record<string, unknown>) {
-    this.connection.request(
-      "run_action",
-      args ? { agent: this.agent, name, args } : { agent: this.agent, name },
-    );
+  run(name: string) {
+    this.connection.request("run_action", { agent: this.agent, name });
+  }
+
+  /** Runs an action of the agent's running call `callId`. */
+  runOnCall(name: string, callId: string) {
+    this.connection.request("run_action", { agent: this.agent, name, call_id: callId });
   }
 }

@@ -104,7 +104,7 @@
           onclick={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            pane.run(action.name, { call_id: tool.call.id });
+            pane.runOnCall(action.name, tool.call.id);
           }}
         >
           {#if icon === "stop"}

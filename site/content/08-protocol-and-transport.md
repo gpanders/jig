@@ -24,7 +24,7 @@ Three requests serve distinct roles:
 | `submit` | Send a prompt (with optional images) to an agent. Setting `interrupt` steers the active turn. |
 | `interrupt` | End one agent's active run. |
 | `set_model`, `set_thinking`, `set_title` | Update an agent's model, thinking level, or title. |
-| `run_action` | Invoke a core, tool, or extension action on one agent, such as `"stop"` (`actions.stop`). |
+| `run_action` | Invoke a core, call, or extension action on one agent, such as `"stop"` (`actions.stop`). A call action, such as `tool.stop`, names the running call with `call_id`. `tool_start` lists the call's actions. |
 | `stop_job` | Stop one background job. |
 | `dialog_reply` | Submit or cancel a dialog response. |
 | `change_dir` | Change an idle agent's working directory. |

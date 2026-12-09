@@ -16,6 +16,7 @@ const meter = @import("../protocol/meter.zig");
 const tools = @import("../tools/tools.zig");
 const protocol = @import("../protocol/protocol.zig");
 const actions = @import("../protocol/actions.zig");
+
 const Journal = @import("../session/Journal.zig");
 const compaction = @import("compaction.zig");
 const agents = @import("../prompt/agents.zig");
@@ -71,13 +72,16 @@ agent: ?*const agents.Definition = null,
 /// The model and level of the next request. Guarded by the core's
 /// `status_lock`.
 selection: Core.Selection,
-/// The actions that the agent can run now: core and tool actions first,
-/// then extension actions. Guarded by the core's `status_lock`, owned by
+/// The actions that the agent can run now: core actions first, then
+/// extension actions. Guarded by the core's `status_lock`, owned by
 /// `core.gpa`.
 available: []actions.Available = &.{},
-/// How many of `available` are core and tool actions. Guarded by the
-/// core's `status_lock`.
+/// How many of `available` are core actions. Guarded by the core's
+/// `status_lock`.
 core_actions: usize = 0,
+/// The running calls and their actions, in the order they started.
+/// Guarded by the core's `status_lock`, owned by `core.gpa`.
+running_calls: []const Core.RunningCall = &.{},
 /// Ends the session's run.
 abort: Latch = .{},
 /// Per-call stop and detach signals for the currently running batch.
@@ -321,6 +325,7 @@ pub fn deinit(self: *Session) void {
     self.call_controls.clear(gpa, self.core.io, &self.abort);
     Journal.deinitHistory(gpa, &self.history);
     actions.freeList(gpa, self.available);
+    deep.deinit(gpa, self.running_calls);
     self.problem.deinit(gpa);
     meter.freeUsed(gpa, &self.used);
     if (self.last) |last| gpa.free(last.model);

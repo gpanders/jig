@@ -85,6 +85,7 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | `ctx.fs` | All callbacks | The `jig.fs` functions with relative paths resolved from `ctx.cwd`. `jig.fs.path` lives only on `jig.fs`. |
 | `ctx.exec(argv, options)` | All callbacks | `jig.exec` running in `ctx.cwd` by default, resolving relative `options.cwd` from `ctx.cwd`. |
 | `ctx.actions` | Callbacks with an agent | Actions the agent can run now, each with `trigger()`. See [Trigger actions from Lua](keys.md#trigger-actions-from-lua). |
+| `ctx.calls` | Callbacks with an agent | The agent's running calls, each with its actions. See [Trigger actions from Lua](keys.md#trigger-actions-from-lua). |
 | `ctx.emit(namespace, name, event?)` | All callbacks | Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`. |
 | `ctx.session` | All callbacks | The agent's session ID, or `nil` without an agent or with `--no-session`. |
 | `ctx.title` | Callbacks with an agent | The agent's current title, or `""` when unset. |

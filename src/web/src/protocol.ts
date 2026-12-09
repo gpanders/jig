@@ -173,7 +173,7 @@ export interface Requests {
   set_model: { agent: string; model: string };
   set_thinking: { agent: string; level: Level };
   set_title: { agent: string; title: string };
-  run_action: { agent: string; name: string; args?: unknown };
+  run_action: { agent: string; name: string; call_id?: string; args?: unknown };
   stop_job: { id: string };
   dialog_reply: Reply;
   change_dir: { agent: string; path: string };

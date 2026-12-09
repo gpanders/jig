@@ -606,8 +606,8 @@ pub const Message = union(enum) {
         body: Body = &.{},
     },
     /// A call started to run. `started_ms` is the wall-clock time, in
-    /// Unix milliseconds. `actions` are the actions of the call, named
-    /// `tool.action`. A replay holds one for each running call.
+    /// Unix milliseconds. `actions` are the actions of the call while it
+    /// runs, named `tool.action`. A replay holds one for each running call.
     tool_start: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
     /// Text that a running call printed, which follows the text of the
     /// earlier `tool_output` of the call. It ends at the end of a line.
@@ -659,7 +659,8 @@ pub const Message = union(enum) {
     /// when a price changes, and on `subscribe` and `resync`.
     usage: UsageReport,
     /// Actions the subscribed agent can run now, replacing earlier ones.
-    /// Sent on `subscribe`, on `resync`, and when they change.
+    /// Sent on `subscribe`, on `resync`, and when they change. The
+    /// actions of running calls are in `tool_start`.
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user. Sent
     /// to each subscriber, and again for each open dialog when a client
@@ -805,9 +806,11 @@ pub const Request = struct {
         set_thinking: struct { agent: []const u8, level: Level },
         /// Sets the title of the agent with this id. An empty title clears it.
         set_title: struct { agent: []const u8, title: []const u8 },
-        /// Runs a named core, tool, or extension action with optional
-        /// arguments for the agent with this id.
-        run_action: struct { agent: []const u8, name: []const u8, args: Json = .{} },
+        /// Runs a named core, call, or extension action with optional
+        /// arguments for the agent with this id. A call action, such as
+        /// `tool.stop`, runs on the running call `call_id` and fails
+        /// without it. `tool_start` lists the actions of a call.
+        run_action: struct { agent: []const u8, name: []const u8, call_id: []const u8 = "", args: Json = .{} },
         /// Stops the running background job with this `<session>/<n>` id.
         stop_job: struct { id: []const u8 },
         /// The user answered or cancelled an open dialog.
