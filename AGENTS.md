@@ -103,7 +103,7 @@ Ensure docs (`docs/*.md`, `site/content/*.md`), Lua type definitions (`src/lua/j
 
 - Follow Tiger Style (see `tiger-style` skill).
 
-- Give each workaround for a Zig bug or a gap in std a check from `src/base/workaround.zig`. The check fails compilation when the workaround may no longer be needed. Use `workaround.removeWhen` with a comptime test for the fix, such as `@hasDecl`. If no comptime test can detect the fix, use `workaround.recheckAfter` with the current Zig version. Name the problem and the upstream issue, if there is one, in the check's message.
+- Give each workaround for a Zig bug or a gap in std a `workaround.removeWhen` check (`src/base/workaround.zig`) if a comptime test can detect the fix. Otherwise give it a `workaround.recheckAfter` check.
 
 - When holding a pointer or slice into an `ArrayList` or `HashMap` across calls that can mutate the owner, guard it with `lockPointers()` and `defer unlockPointers()`. Use it only on single-owner or mutex-guarded containers, since `SafetyLock` is not atomic.
 
