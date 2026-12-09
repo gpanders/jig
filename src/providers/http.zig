@@ -743,6 +743,7 @@ pub fn errorMessage(arena: Allocator, value: std.json.Value) Allocator.Error![]c
 }
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 pub const test_model: models.Entry = .{
     .name = "model",
@@ -832,6 +833,7 @@ pub const Recorder = struct {
 
     fn onState(ctx: *anyopaque, state: provider.State) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
+        if (self.state) |prev| prev.deinit(self.gpa);
         self.state = state.dupe(self.gpa) catch unreachable;
     }
 
@@ -2242,4 +2244,45 @@ test {
     _ = anthropic_messages;
     _ = openai_responses;
     _ = gemini;
+}
+
+fn fuzzProvider(comptime api: type, comptime corpus: []const []const u8) !void {
+    const target = struct {
+        fn run(events: []const u8) anyerror!void {
+            var recorder: Recorder = .{ .gpa = testing.allocator };
+            defer recorder.deinit();
+            _ = replay(api.Parser, &recorder, events) catch |err| switch (err) {
+                error.Provider, error.ContextOverflow => {},
+                error.Aborted, error.Http, error.OutOfMemory => return err,
+            };
+        }
+    }.run;
+    try helpers.fuzzBytes(16 * 1024, target, corpus);
+}
+
+test "anthropic messages parser handles any event stream without crashing or leaking" {
+    try fuzzProvider(anthropic_messages, &.{
+        @embedFile("testdata/anthropic_tools.sse"),
+        @embedFile("testdata/anthropic_thinking.sse"),
+    });
+}
+
+test "chat completions parser handles any event stream without crashing or leaking" {
+    try fuzzProvider(chat_completions, &.{
+        @embedFile("testdata/model_a_tools.sse"),
+        @embedFile("testdata/model_c_tools.sse"),
+    });
+}
+
+test "openai responses parser handles any event stream without crashing or leaking" {
+    try fuzzProvider(openai_responses, &.{
+        @embedFile("testdata/openai_tools.sse"),
+    });
+}
+
+test "gemini parser handles any event stream without crashing or leaking" {
+    try fuzzProvider(gemini, &.{
+        @embedFile("testdata/gemini_tools.sse"),
+        @embedFile("testdata/gemini_thinking.sse"),
+    });
 }
