@@ -6604,6 +6604,7 @@ pub const TestHost = struct {
         self.arena_state = .init(testing.allocator);
         self.builder = try .init(self.arena_state.allocator());
         self.host = try Host.create(testing.allocator, io, &self.builder, options);
+        self.host.vm.hook_cost = .fromMicroseconds(10);
         self.host.startTimers();
         self.dir = try tools.TestDir.init(io);
     }
@@ -6708,206 +6709,246 @@ pub fn waitForFile(t: *TestHost, name: []const u8) !void {
 }
 
 test "Lua tool exposes schema, receives table args and returns text" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "greet",
-        \\  description = "Greets.",
-        \\  parameters = { type = "object", properties = { who = { type = "string" } }, required = { "who" } },
-        \\  execute = function(ctx, args)
-        \\    assert(ctx.tools.greet == nil)
-        \\    return "hello " .. args.who .. " " .. #args.list
-        \\  end,
-        \\}
-        \\jig.tool { name = "quiet", execute = function() end }
-    );
-    const made = t.builder.registry();
-    const definitions = try made.definitions(t.dir.arena());
-    try testing.expectEqual(tools.builtin.len + 2, definitions.count());
-    try testing.expectEqualStrings("greet", definitions.keys()[tools.builtin.len]);
-    const greet = definitions.values()[tools.builtin.len];
-    try testing.expectEqualStrings("Greets.", greet.description);
-    const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), greet.parameters_json, .{});
-    try testing.expectEqualStrings(
-        "string",
-        schema.object.get("properties").?.object.get("who").?.object.get("type").?.string,
-    );
-    try testing.expectEqualStrings("who", schema.object.get("required").?.array.items[0].string);
-    const quiet_schema = try std.json.parseFromSliceLeaky(
-        std.json.Value,
-        t.dir.arena(),
-        definitions.values()[tools.builtin.len + 1].parameters_json,
-        .{},
-    );
-    try testing.expectEqualStrings("object", quiet_schema.object.get("type").?.string);
-    const quiet_props = quiet_schema.object.get("properties").?.object;
-    try testing.expectEqual(1, quiet_props.count());
-    try testing.expectEqualStrings("boolean", quiet_props.get("background").?.object.get("type").?.string);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "greet",
+            \\  description = "Greets.",
+            \\  parameters = { type = "object", properties = { who = { type = "string" } }, required = { "who" } },
+            \\  execute = function(ctx, args)
+            \\    assert(ctx.tools.greet == nil)
+            \\    return "hello " .. args.who .. " " .. #args.list
+            \\  end,
+            \\}
+            \\jig.tool { name = "quiet", execute = function() end }
+        );
+        const made = t.builder.registry();
+        const definitions = try made.definitions(t.dir.arena());
+        try testing.expectEqual(tools.builtin.len + 2, definitions.count());
+        try testing.expectEqualStrings("greet", definitions.keys()[tools.builtin.len]);
+        const greet = definitions.values()[tools.builtin.len];
+        try testing.expectEqualStrings("Greets.", greet.description);
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), greet.parameters_json, .{});
+        try testing.expectEqualStrings(
+            "string",
+            schema.object.get("properties").?.object.get("who").?.object.get("type").?.string,
+        );
+        try testing.expectEqualStrings("who", schema.object.get("required").?.array.items[0].string);
+        const quiet_schema = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            t.dir.arena(),
+            definitions.values()[tools.builtin.len + 1].parameters_json,
+            .{},
+        );
+        try testing.expectEqualStrings("object", quiet_schema.object.get("type").?.string);
+        const quiet_props = quiet_schema.object.get("properties").?.object;
+        try testing.expectEqual(1, quiet_props.count());
+        try testing.expectEqualStrings("boolean", quiet_props.get("background").?.object.get("type").?.string);
 
-    const result = t.call("greet", "{\"who\":\"you\",\"list\":[1,2,3]}");
-    try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("hello you 3", result.text);
-    try testing.expectEqualStrings("hello you 3", result.body[0].bundle.plain().?);
-    // A tool that returns nothing produces an empty text.
-    try testing.expectEqualStrings("", t.call("quiet", "{}").text);
-    try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+        const result = t.call("greet", "{\"who\":\"you\",\"list\":[1,2,3]}");
+        try testing.expect(!result.is_error);
+        try testing.expectEqualStrings("hello you 3", result.text);
+        try testing.expectEqualStrings("hello you 3", result.body[0].bundle.plain().?);
+        try testing.expectEqualStrings("", t.call("quiet", "{}").text);
+        try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+    }
 }
 
 test "execute returns nil with message/details on soft failure and forwards ctx.tools" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "refuse", execute = function() return nil, "no todo 9", { id = 9 } end }
-        \\jig.tool { name = "pass", execute = function(ctx, args) return ctx.tools.read.execute({ path = "missing.txt"
-        \\  }) end }
-    );
-    const refused = t.call("refuse", "{}");
-    try testing.expect(refused.is_error);
-    try testing.expectEqualStrings("no todo 9", refused.text);
-    try testing.expectEqualStrings("{\"id\":9}", refused.details_json);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "refuse", execute = function() return nil, "no todo 9", { id = 9 } end }
+            \\jig.tool { name = "pass", execute = function(ctx, args) return ctx.tools.read.execute({ path =
+            \\  "missing.txt"
+            \\  }) end }
+        );
+        const refused = t.call("refuse", "{}");
+        try testing.expect(refused.is_error);
+        try testing.expectEqualStrings("no todo 9", refused.text);
+        try testing.expectEqualStrings("{\"id\":9}", refused.details_json);
 
-    const passed = t.call("pass", "{}");
-    try testing.expect(passed.is_error);
-    try testing.expect(std.mem.find(u8, passed.text, "missing.txt") != null);
-    try testing.expect(std.mem.find(u8, passed.text, "traceback") == null);
+        const passed = t.call("pass", "{}");
+        try testing.expect(passed.is_error);
+        try testing.expect(std.mem.find(u8, passed.text, "missing.txt") != null);
+        try testing.expect(std.mem.find(u8, passed.text, "traceback") == null);
+    }
 }
 
 test "execute error returns traceback and leaves VM usable" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local count = 0
-        \\jig.tool { name = "flaky", execute = function(_, args)
-        \\  count = count + 1
-        \\  if args.fail then error("it broke") end
-        \\  return "call " .. count
-        \\end }
-    );
-    const failed = t.call("flaky", "{\"fail\":true}");
-    try testing.expect(failed.is_error);
-    try testing.expectStringStartsWith(failed.text, "init.lua:4: it broke\nstack traceback:");
-    // A UI shows the whole error once the call is open.
-    try testing.expectEqualStrings(failed.text, failed.body[0].bundle.plain().?);
-    try testing.expectEqualStrings("call 2", t.call("flaky", "{}").text);
-    try testing.expect(t.call("flaky", "not json").is_error);
-    try testing.expectEqualStrings("call 3", t.call("flaky", "{}").text);
-    try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local count = 0
+            \\jig.tool { name = "flaky", execute = function(_, args)
+            \\  count = count + 1
+            \\  if args.fail then error("it broke") end
+            \\  return "call " .. count
+            \\end }
+        );
+        const failed = t.call("flaky", "{\"fail\":true}");
+        try testing.expect(failed.is_error);
+        try testing.expectStringStartsWith(failed.text, "init.lua:4: it broke\nstack traceback:");
+        try testing.expectEqualStrings(failed.text, failed.body[0].bundle.plain().?);
+        try testing.expectEqualStrings("call 2", t.call("flaky", "{}").text);
+        try testing.expect(t.call("flaky", "not json").is_error);
+        try testing.expectEqualStrings("call 3", t.call("flaky", "{}").text);
+        try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+    }
 }
 
 test "init file error reports notice while keeping earlier registrations" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.load(
-        \\jig.tool { name = "first", execute = function() return "one" end }
-        \\error("stop here")
-        \\jig.tool { name = "never", execute = function() return "no" end }
-    );
-    try testing.expectEqualStrings("init.lua:2: stop here", t.lastNotice());
-    try t.host.loadSource("jig.tool { name = 'second' execute = }", "@other.lua");
-    try testing.expectStringStartsWith(t.lastNotice(), "other.lua:1:");
-    try t.host.loadSource("jig.tool { name = 'third', execute = function() return 'three' end }", "@third.lua");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.load(
+            \\jig.tool { name = "first", execute = function() return "one" end }
+            \\error("stop here")
+            \\jig.tool { name = "never", execute = function() return "no" end }
+        );
+        try testing.expectEqualStrings("init.lua:2: stop here", t.lastNotice());
+        try t.host.loadSource("jig.tool { name = 'second' execute = }", "@other.lua");
+        try testing.expectStringStartsWith(t.lastNotice(), "other.lua:1:");
+        try t.host.loadSource("jig.tool { name = 'third', execute = function() return 'three' end }", "@third.lua");
 
-    try testing.expectEqual(2, t.host.notices.items.len);
-    try testing.expectEqualStrings("one", t.call("first", "{}").text);
-    try testing.expectEqualStrings("three", t.call("third", "{}").text);
-    try testing.expect(t.call("never", "{}").is_error);
-    try testing.expect(t.call("second", "{}").is_error);
+        try testing.expectEqual(2, t.host.notices.items.len);
+        try testing.expectEqualStrings("one", t.call("first", "{}").text);
+        try testing.expectEqualStrings("three", t.call("third", "{}").text);
+        try testing.expect(t.call("never", "{}").is_error);
+        try testing.expect(t.call("second", "{}").is_error);
+    }
 }
 
 test "a wrong argument to a jig function is an error that names the function and the field" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const cases = [_][2][]const u8{
-        .{ "jig.tool { execute = function() end }", "init.lua:1: jig.tool: name must be a string" },
-        .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: execute must be a function" },
-        .{
-            "jig.tool { name = 'x', execute = function() end, parameters = { f = print } }",
-            "init.lua:1: jig.tool: a function, a thread or a userdata has no JSON form",
-        },
-        .{ "jig.json.decode('{')", "init.lua:1: jig.json.decode: the text is not JSON" },
-    };
-    for (cases) |case| {
-        try t.load(case[0]);
-        try testing.expectEqualStrings(case[1], t.lastNotice());
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const cases = [_][2][]const u8{
+            .{ "jig.tool { execute = function() end }", "init.lua:1: jig.tool: name must be a string" },
+            .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: execute must be a function" },
+            .{
+                "jig.tool { name = 'x', execute = function() end, parameters = { f = print } }",
+                "init.lua:1: jig.tool: a function, a thread or a userdata has no JSON form",
+            },
+            .{ "jig.json.decode('{')", "init.lua:1: jig.json.decode: the text is not JSON" },
+        };
+        for (cases) |case| {
+            try t.load(case[0]);
+            try testing.expectEqualStrings(case[1], t.lastNotice());
+        }
+        try t.load("jig.on('nope', function() end)");
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "invalid option 'nope'") != null);
+        try testing.expectEqual(tools.builtin.len, t.builder.registry().tools.count());
     }
-    try t.load("jig.on('nope', function() end)");
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "invalid option 'nope'") != null);
-    try testing.expectEqual(tools.builtin.len, t.builder.registry().tools.count());
 }
 
 test "interrupted Lua tool stops promptly and leaves VM usable" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "spin", execute = function(_, args)
-        \\  while args.forever do end
-        \\  return "done"
-        \\end }
-    );
-    const Setter = struct {
-        fn run(io: Io, flag: *Latch) void {
-            // ziglint-ignore: Z026
-            Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
-            flag.set(io);
-        }
-    };
-    var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &t.dir.abort });
-    const started = Io.Timestamp.now(testing.io, .awake);
-    const result = t.call("spin", "{\"forever\":true}");
-    setter.await(testing.io);
-    try testing.expect(result.is_error);
-    try testing.expectStringStartsWith(result.text, "interrupted");
-    try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "spin", execute = function(_, args)
+            \\  while args.forever do end
+            \\  return "done"
+            \\end }
+        );
+        const Setter = struct {
+            fn run(fn_io: Io, flag: *Latch) void {
+                // ziglint-ignore: Z026
+                Io.sleep(fn_io, .fromMilliseconds(50), .awake) catch {};
+                flag.set(fn_io);
+            }
+        };
+        var setter = try io.concurrent(Setter.run, .{ io, &t.dir.abort });
+        const started = Io.Timestamp.now(io, .awake);
+        const result = t.call("spin", "{\"forever\":true}");
+        setter.await(io);
+        try testing.expect(result.is_error);
+        try testing.expectStringStartsWith(result.text, "interrupted");
+        try testing.expect(started.untilNow(io, .awake).nanoseconds < 5 * std.time.ns_per_s);
 
-    t.dir.abort.reset();
-    try testing.expectEqualStrings("done", t.call("spin", "{}").text);
+        t.dir.abort.reset();
+        try testing.expectEqualStrings("done", t.call("spin", "{}").text);
+    }
 }
 
 test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{ .memory_limit = 512 * 1024 });
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "hoard", execute = function(_, args)
-        \\  local kept = {}
-        \\  for i = 1, args.count do kept[i] = string.rep("x", 1000) .. i end
-        \\  return "kept " .. #kept
-        \\end }
-    );
-    const result = t.call("hoard", "{\"count\":100000000}");
-    try testing.expect(result.is_error);
-    try testing.expect(std.mem.find(u8, result.text, "not enough memory") != null);
-    try testing.expectEqualStrings("kept 10", t.call("hoard", "{\"count\":10}").text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{ .memory_limit = 512 * 1024 });
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "hoard", execute = function(_, args)
+            \\  local kept = {}
+            \\  for i = 1, args.count do kept[i] = string.rep("x", 1000) .. i end
+            \\  return "kept " .. #kept
+            \\end }
+        );
+        const result = t.call("hoard", "{\"count\":100000000}");
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.find(u8, result.text, "not enough memory") != null);
+        try testing.expectEqualStrings("kept 10", t.call("hoard", "{\"count\":10}").text);
+    }
 }
 
 test "jig.json round-trips Lua values and JSON text" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local json = jig.json
-        \\assert(json.encode({}) == "{}")
-        \\assert(json.encode(json.array()) == "[]")
-        \\assert(json.encode(json.array({})) == "[]")
-        \\assert(json.encode({ 1, "a", false }) == '[1,"a",false]')
-        \\assert(json.encode({ a = { 1.5 } }) == '{"a":[1.5]}')
-        \\assert(json.encode("x") == '"x"')
-        \\assert(json.encode({ json.null }) == "[null]")
-        \\for _, text in ipairs({ "{}", "[]", '[1,"a",false,null]', '{"a":[]}', '{"a":{"b":[{}]}}', "3", '"s"', "true",
-        \\  "null" }) do
-        \\  assert(json.encode(json.decode(text)) == text, text)
-        \\end
-        \\local value = json.decode('{"list":[1,null,3],"gone":null}')
-        \\assert(#value.list == 3 and value.list[2] == json.null and value.gone == nil)
-        \\assert(not pcall(json.encode, { [1.5] = "x" }))
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local json = jig.json
+            \\assert(json.encode({}) == "{}")
+            \\assert(json.encode(json.array()) == "[]")
+            \\assert(json.encode(json.array({})) == "[]")
+            \\assert(json.encode({ 1, "a", false }) == '[1,"a",false]')
+            \\assert(json.encode({ a = { 1.5 } }) == '{"a":[1.5]}')
+            \\assert(json.encode("x") == '"x"')
+            \\assert(json.encode({ json.null }) == "[null]")
+            \\for _, text in ipairs({ "{}", "[]", '[1,"a",false,null]', '{"a":[]}', '{"a":{"b":[{}]}}', "3", '"s"',
+            \\  "true",
+            \\  "null" }) do
+            \\  assert(json.encode(json.decode(text)) == text, text)
+            \\end
+            \\local value = json.decode('{"list":[1,null,3],"gone":null}')
+            \\assert(#value.list == 3 and value.list[2] == json.null and value.gone == nil)
+            \\assert(not pcall(json.encode, { [1.5] = "x" }))
+        );
+    }
 }
 
 fn talkTool(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
@@ -6931,396 +6972,448 @@ const Shown = struct {
 };
 
 test "the output of a tool that a Lua tool runs shows in the call of the Lua tool" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
-    try t.loadClean(
-        \\jig.tool { name = "outer", execute = function(ctx) return ctx.tools.talk.execute({}) end }
-    );
-    var shown: Shown = .{ .gpa = t.dir.arena() };
-    t.made = t.builder.registry();
-    var ctx = t.dir.context();
-    ctx.tools = .{ .registry = &t.made };
-    ctx.output = shown.output();
-    ctx.call_id = "call-outer";
-    const result = t.made.call(ctx, t.dir.arena(), "outer", "{}");
-    try testing.expectEqualStrings("said", result.text);
-    try testing.expectEqualStrings("call-outer: part\n", shown.calls.items);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
+        try t.loadClean(
+            \\jig.tool { name = "outer", execute = function(ctx) return ctx.tools.talk.execute({}) end }
+        );
+        var shown: Shown = .{ .gpa = t.dir.arena() };
+        t.made = t.builder.registry();
+        var ctx = t.dir.context();
+        ctx.tools = .{ .registry = &t.made };
+        ctx.output = shown.output();
+        ctx.call_id = "call-outer";
+        const result = t.made.call(ctx, t.dir.arena(), "outer", "{}");
+        try testing.expectEqualStrings("said", result.text);
+        try testing.expectEqualStrings("call-outer: part\n", shown.calls.items);
+    }
 }
 
 test "jig.tool extends inherits renderers and plain replacement does not" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const path = try t.dir.write("a.txt", "hello\n");
-    try t.loadClean(
-        \\jig.tool { extends = "read", execute = function(ctx, args)
-        \\  local text, err, details = ctx.tools.read.execute(args)
-        \\  return text and text:upper(), err, details
-        \\end }
-        \\jig.tool { name = "loud", execute = function(ctx, args) return ctx.tools.read.execute(args) end }
-        \\jig.tool { name = "write", execute = function(ctx, args) return ctx.tools.write.execute(args) end }
-        \\assert(jig.tools.read.renderresult == nil and jig.tools.read.rendercall == nil)
-    );
-    const arena = t.dir.arena();
-    const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
-    const replaced = t.call("read", args);
-    try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
-    try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
-    // The view shows the lines of the file, from the data of the read.
-    try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, replaced.body[0].bundle.code().?.text, "\n"));
-    try testing.expectEqual(@as(?u32, 1), replaced.body[0].bundle.code().?.start);
-    const made = t.builder.registry();
-    const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
-    try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
-    try testing.expectEqual(@as(usize, 0), t.call("loud", args).summary.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const path = try t.dir.write("a.txt", "hello\n");
+        try t.loadClean(
+            \\jig.tool { extends = "read", execute = function(ctx, args)
+            \\  local text, err, details = ctx.tools.read.execute(args)
+            \\  return text and text:upper(), err, details
+            \\end }
+            \\jig.tool { name = "loud", execute = function(ctx, args) return ctx.tools.read.execute(args) end }
+            \\jig.tool { name = "write", execute = function(ctx, args) return ctx.tools.write.execute(args) end }
+            \\assert(jig.tools.read.renderresult == nil and jig.tools.read.rendercall == nil)
+        );
+        const arena = t.dir.arena();
+        const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
+        const replaced = t.call("read", args);
+        try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
+        try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
+        try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, replaced.body[0].bundle.code().?.text, "\n"));
+        try testing.expectEqual(@as(?u32, 1), replaced.body[0].bundle.code().?.start);
+        const made = t.builder.registry();
+        const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
+        try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
+        try testing.expectEqual(@as(usize, 0), t.call("loud", args).summary.len);
 
-    // Replacing a tool by name without `extends` does not implicitly inherit renderers.
-    const write_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"hi\\n\"}}", .{path});
-    const plain_call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "write", write_args)).?;
-    try testing.expectEqualStrings(write_args, try tools.content.plain(arena, plain_call.summary));
-    const plain_res = t.call("write", write_args);
-    try testing.expectEqual(@as(usize, 0), plain_res.summary.len);
+        const write_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"hi\\n\"}}", .{path});
+        const plain_call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "write", write_args)).?;
+        try testing.expectEqualStrings(write_args, try tools.content.plain(arena, plain_call.summary));
+        const plain_res = t.call("write", write_args);
+        try testing.expectEqual(@as(usize, 0), plain_res.summary.len);
+    }
 }
 
 test "a Lua tool that returns what ctx.tools gave passes on its images" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const image = try t.dir.write("a.png", "\x89PNG\r\n\x1a\n");
-    try t.loadClean(
-        \\jig.tool { name = "look", execute = function(ctx, args) return ctx.tools.read.execute(args) end }
-    );
-    const shot = t.call("look", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{image}));
-    try testing.expectEqual(@as(usize, 1), shot.images.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const image = try t.dir.write("a.png", "\x89PNG\r\n\x1a\n");
+        try t.loadClean(
+            \\jig.tool { name = "look", execute = function(ctx, args) return ctx.tools.read.execute(args) end }
+        );
+        const shot = t.call("look", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{image}));
+        try testing.expectEqual(@as(usize, 1), shot.images.len);
+    }
 }
 
 test "ctx.tools exposes tool renderers as functions returning spans" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const path = try t.dir.write("a.txt", "hello\n");
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "look",
-        \\  execute = function(ctx, args) return ctx.tools.read.execute(args) end,
-        \\  rendercall = function(ctx, args)
-        \\    local summary, expanded = ctx.tools.read.rendercall(args)
-        \\    table.insert(summary, 1, "look ")
-        \\    return summary, expanded
-        \\  end,
-        \\  renderresult = function(ctx, result)
-        \\    local summary, expanded = ctx.tools.read.renderresult(result)
-        \\    table.insert(summary, { " via look", { role = "accent" } })
-        \\    return summary, expanded
-        \\  end,
-        \\}
-    );
-    const arena = t.dir.arena();
-    const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
-    const result = t.call("look", args);
-    try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
-    try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
-    try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
-    try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, result.body[0].bundle.code().?.text, "\n"));
-    try testing.expectEqual(@as(?u32, 1), result.body[0].bundle.code().?.start);
-    const made = t.builder.registry();
-    const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
-    try testing.expectEqualStrings("look a.txt", try tools.content.plain(arena, call.summary));
-    try testing.expectEqual(0, t.host.notices.items.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const path = try t.dir.write("a.txt", "hello\n");
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "look",
+            \\  execute = function(ctx, args) return ctx.tools.read.execute(args) end,
+            \\  rendercall = function(ctx, args)
+            \\    local summary, expanded = ctx.tools.read.rendercall(args)
+            \\    table.insert(summary, 1, "look ")
+            \\    return summary, expanded
+            \\  end,
+            \\  renderresult = function(ctx, result)
+            \\    local summary, expanded = ctx.tools.read.renderresult(result)
+            \\    table.insert(summary, { " via look", { role = "accent" } })
+            \\    return summary, expanded
+            \\  end,
+            \\}
+        );
+        const arena = t.dir.arena();
+        const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
+        const result = t.call("look", args);
+        try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
+        try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
+        try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
+        try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, result.body[0].bundle.code().?.text, "\n"));
+        try testing.expectEqual(@as(?u32, 1), result.body[0].bundle.code().?.start);
+        const made = t.builder.registry();
+        const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
+        try testing.expectEqualStrings("look a.txt", try tools.content.plain(arena, call.summary));
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
 }
 
 test "ctx.tools own name renders as replaced tool and defaults to raw without renderers" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const path = try t.dir.write("a.txt", "hello\n");
-    try t.loadClean(
-        \\local function join(...)
-        \\  local spans = {}
-        \\  for _, part in ipairs({ ... }) do
-        \\    for _, span in ipairs(type(part) == "string" and { part } or part) do table.insert(spans, span) end
-        \\  end
-        \\  return spans
-        \\end
-        \\jig.tool { name = "plain", execute = function() return "text" end }
-        \\jig.tool {
-        \\  extends = "read",
-        \\  rendercall = function(ctx, args)
-        \\    local summary, open = ctx.tools.read.rendercall(args)
-        \\    assert(open == nil, "an open read shows nothing more")
-        \\    return join(summary, " ", ctx.tools.plain.rendercall({ a = 1 }))
-        \\  end,
-        \\}
-        \\-- A second extension renders through the first.
-        \\jig.tool {
-        \\  extends = "read",
-        \\  rendercall = function(ctx, args) return join("[", ctx.tools.read.rendercall(args), "]") end,
-        \\  renderresult = function(ctx, result)
-        \\    local _, body = ctx.tools.plain.renderresult({ text = "raw" })
-        \\    return join(ctx.tools.read.renderresult(result), " ", body[1].bundle["text/plain"])
-        \\  end,
-        \\}
-    );
-    const arena = t.dir.arena();
-    const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
-    const made = t.builder.registry();
-    const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
-    try testing.expectEqualStrings("[a.txt {\"a\":1}]", try tools.content.plain(arena, call.summary));
-    try testing.expectEqualStrings("1 line raw", try tools.content.plain(arena, t.call("read", args).summary));
-    try testing.expectEqual(0, t.host.notices.items.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const path = try t.dir.write("a.txt", "hello\n");
+        try t.loadClean(
+            \\local function join(...)
+            \\  local spans = {}
+            \\  for _, part in ipairs({ ... }) do
+            \\    for _, span in ipairs(type(part) == "string" and { part } or part) do table.insert(spans, span) end
+            \\  end
+            \\  return spans
+            \\end
+            \\jig.tool { name = "plain", execute = function() return "text" end }
+            \\jig.tool {
+            \\  extends = "read",
+            \\  rendercall = function(ctx, args)
+            \\    local summary, open = ctx.tools.read.rendercall(args)
+            \\    assert(open == nil, "an open read shows nothing more")
+            \\    return join(summary, " ", ctx.tools.plain.rendercall({ a = 1 }))
+            \\  end,
+            \\}
+            \\-- A second extension renders through the first.
+            \\jig.tool {
+            \\  extends = "read",
+            \\  rendercall = function(ctx, args) return join("[", ctx.tools.read.rendercall(args), "]") end,
+            \\  renderresult = function(ctx, result)
+            \\    local _, body = ctx.tools.plain.renderresult({ text = "raw" })
+            \\    return join(ctx.tools.read.renderresult(result), " ", body[1].bundle["text/plain"])
+            \\  end,
+            \\}
+        );
+        const arena = t.dir.arena();
+        const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
+        const made = t.builder.registry();
+        const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
+        try testing.expectEqualStrings("[a.txt {\"a\":1}]", try tools.content.plain(arena, call.summary));
+        try testing.expectEqualStrings("1 line raw", try tools.content.plain(arena, t.call("read", args).summary));
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
 }
 
 test "ctx.tools in a render function blocks execute and filters to allowed tools" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Native = struct {
-        fn allows(_: ?*const anyopaque, name: []const u8) bool {
-            return !std.mem.eql(u8, name, "edit");
-        }
-    };
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "masked",
-        \\  execute = function() return "ok" end,
-        \\  rendercall = function(ctx) return tostring(ctx.tools.read ~= nil and ctx.tools.edit == nil) end,
-        \\}
-        \\jig.tool { name = "runs", execute = function() return "ok" end, rendercall = function(ctx)
-        \\  ctx.tools.read.execute({}) end }
-        \\jig.tool { name = "late", execute = function() return "ok" end, renderresult = function(ctx)
-        \\  ctx.tools.read.execute({}) end }
-    );
-    const arena = t.dir.arena();
-    const made = t.builder.registry();
-    const masked = (try made.renderCall(
-        arena,
-        .{ .tools = .{ .registry = &made, .allows = Native.allows } },
-        "masked",
-        "{}",
-    )).?;
-    try testing.expectEqualStrings("true", try tools.content.plain(arena, masked.summary));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Native = struct {
+            fn allows(_: ?*const anyopaque, name: []const u8) bool {
+                return !std.mem.eql(u8, name, "edit");
+            }
+        };
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "masked",
+            \\  execute = function() return "ok" end,
+            \\  rendercall = function(ctx) return tostring(ctx.tools.read ~= nil and ctx.tools.edit == nil) end,
+            \\}
+            \\jig.tool { name = "runs", execute = function() return "ok" end, rendercall = function(ctx)
+            \\  ctx.tools.read.execute({}) end }
+            \\jig.tool { name = "late", execute = function() return "ok" end, renderresult = function(ctx)
+            \\  ctx.tools.read.execute({}) end }
+        );
+        const arena = t.dir.arena();
+        const made = t.builder.registry();
+        const masked = (try made.renderCall(
+            arena,
+            .{ .tools = .{ .registry = &made, .allows = Native.allows } },
+            "masked",
+            "{}",
+        )).?;
+        try testing.expectEqualStrings("true", try tools.content.plain(arena, masked.summary));
 
-    _ = try made.renderCall(arena, .{}, "runs", "{}");
-    try testing.expectStringEndsWith(t.lastNotice(), "ctx.tools.read.execute works only in execute, not in rendercall");
-    _ = t.call("late", "{}");
-    try testing.expectStringEndsWith(
-        t.lastNotice(),
-        "ctx.tools.read.execute works only in execute, not in renderresult",
-    );
+        _ = try made.renderCall(arena, .{}, "runs", "{}");
+        try testing.expectStringEndsWith(
+            t.lastNotice(),
+            "ctx.tools.read.execute works only in execute, not in rendercall",
+        );
+        _ = t.call("late", "{}");
+        try testing.expectStringEndsWith(
+            t.lastNotice(),
+            "ctx.tools.read.execute works only in execute, not in renderresult",
+        );
+    }
 }
 
 test "replacement Lua tool runs in place of read and calls original via ctx.tools" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const path = try t.dir.write("a.txt", "hello\n");
-    try t.loadClean(
-        \\reads = 0
-        \\jig.on("tool_call", function(_, call) if call.name == "read" then reads = reads + 1 end end)
-        \\jig.tool { name = "read", description = "Reads, loudly.", execute = function(ctx, args)
-        \\  local text, err = ctx.tools.read.execute(args)
-        \\  if not text then return "could not read: " .. err end
-        \\  return text:upper()
-        \\end }
-        \\-- A second replacement runs the first one.
-        \\jig.tool { name = "read", execute = function(ctx, args)
-        \\  return "[" .. ctx.tools.read.execute(args) .. "]"
-        \\end }
-    );
-    const made = t.builder.registry();
-    try testing.expectEqual(tools.builtin.len, made.tools.count());
-    try testing.expectEqualStrings("read", made.tools.keys()[0]);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const path = try t.dir.write("a.txt", "hello\n");
+        try t.loadClean(
+            \\reads = 0
+            \\jig.on("tool_call", function(_, call) if call.name == "read" then reads = reads + 1 end end)
+            \\jig.tool { name = "read", description = "Reads, loudly.", execute = function(ctx, args)
+            \\  local text, err = ctx.tools.read.execute(args)
+            \\  if not text then return "could not read: " .. err end
+            \\  return text:upper()
+            \\end }
+            \\-- A second replacement runs the first one.
+            \\jig.tool { name = "read", execute = function(ctx, args)
+            \\  return "[" .. ctx.tools.read.execute(args) .. "]"
+            \\end }
+        );
+        const made = t.builder.registry();
+        try testing.expectEqual(tools.builtin.len, made.tools.count());
+        try testing.expectEqualStrings("read", made.tools.keys()[0]);
 
-    const result = t.call("read", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
-    try testing.expect(!result.is_error);
-    try testing.expectStringStartsWith(result.text, "[");
-    try testing.expect(std.mem.find(u8, result.text, "HELLO") != null);
-    try t.host.vm.run("assert(reads == 1, reads)", "=test");
+        const result = t.call("read", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
+        try testing.expect(!result.is_error);
+        try testing.expectStringStartsWith(result.text, "[");
+        try testing.expect(std.mem.find(u8, result.text, "HELLO") != null);
+        try t.host.vm.run("assert(reads == 1, reads)", "=test");
 
-    // The replaced tool fails for arguments without a path, and the call does not raise.
-    const failed = t.call("read", "{}");
-    try testing.expect(!failed.is_error);
-    try testing.expectStringStartsWith(failed.text, "[could not read: invalid arguments for read");
-    try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+        const failed = t.call("read", "{}");
+        try testing.expect(!failed.is_error);
+        try testing.expectStringStartsWith(failed.text, "[could not read: invalid arguments for read");
+        try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+    }
 }
 
 test "replacement Lua tool for lua preserves nested call reporting and journal records" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const path = try t.dir.write("note.txt", "hello\n");
-    try t.loadClean(
-        \\local orig = jig.tools.lua
-        \\jig.tool {
-        \\  name = "lua",
-        \\  description = orig.description,
-        \\  parameters = orig.parameters,
-        \\  visibility = "direct",
-        \\  execute = function(ctx, args)
-        \\    return ctx.tools.lua.execute(args)
-        \\  end,
-        \\}
-    );
-    const made = t.builder.registry();
-    const arena = t.dir.arena();
-    const Recorder = struct {
-        const Self = @This();
-        calls: u32 = 0,
-        starts: u32 = 0,
-        results: u32 = 0,
-        last_elapsed_ms: ?u64 = null,
-        fn onCall(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: tools.RenderedCall) void {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-        }
-        fn onStart(raw: *anyopaque, _: []const u8, _: i64, _: []const tools.Action) void {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            self.starts += 1;
-        }
-        fn onResult(raw: *anyopaque, _: []const u8, _: tools.Result, _: i64, elapsed_ms: ?u64) void {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            self.results += 1;
-            self.last_elapsed_ms = elapsed_ms;
-        }
-    };
-    var rec: Recorder = .{};
-    var ctx = t.dir.context();
-    ctx.call_id = "call-wrap";
-    ctx.tools = .{ .registry = &made };
-    ctx.nested = .{
-        .ctx = &rec,
-        .on_call = Recorder.onCall,
-        .on_start = Recorder.onStart,
-        .on_result = Recorder.onResult,
-    };
-    const script = try arena.print("local text = jig.tools.read{{ path = \"{s}\" }}; print(text)", .{path});
-    const args_json = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
-    const result = made.call(ctx, arena, "lua", args_json);
-    try testing.expect(!result.is_error);
-    try testing.expectEqual(@as(u32, 1), rec.calls);
-    try testing.expectEqual(@as(u32, 1), rec.starts);
-    try testing.expectEqual(@as(u32, 1), rec.results);
-    try testing.expect(rec.last_elapsed_ms != null);
-    try testing.expectEqual(@as(usize, 1), result.nested.len);
-    try testing.expect(!result.nested[0].hidden);
-    try testing.expect(result.nested[0].elapsed_ms != null);
-    try testing.expectEqualStrings("call-wrap", result.nested[0].parent_call_id);
-    try testing.expectEqualStrings("read", result.nested[0].name);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const path = try t.dir.write("note.txt", "hello\n");
+        try t.loadClean(
+            \\local orig = jig.tools.lua
+            \\jig.tool {
+            \\  name = "lua",
+            \\  description = orig.description,
+            \\  parameters = orig.parameters,
+            \\  visibility = "direct",
+            \\  execute = function(ctx, args)
+            \\    return ctx.tools.lua.execute(args)
+            \\  end,
+            \\}
+        );
+        const made = t.builder.registry();
+        const arena = t.dir.arena();
+        const Recorder = struct {
+            const Self = @This();
+            calls: u32 = 0,
+            starts: u32 = 0,
+            results: u32 = 0,
+            last_elapsed_ms: ?u64 = null,
+            fn onCall(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: tools.RenderedCall) void {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.calls += 1;
+            }
+            fn onStart(raw: *anyopaque, _: []const u8, _: i64, _: []const tools.Action) void {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.starts += 1;
+            }
+            fn onResult(raw: *anyopaque, _: []const u8, _: tools.Result, _: i64, elapsed_ms: ?u64) void {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.results += 1;
+                self.last_elapsed_ms = elapsed_ms;
+            }
+        };
+        var rec: Recorder = .{};
+        var ctx = t.dir.context();
+        ctx.call_id = "call-wrap";
+        ctx.tools = .{ .registry = &made };
+        ctx.nested = .{
+            .ctx = &rec,
+            .on_call = Recorder.onCall,
+            .on_start = Recorder.onStart,
+            .on_result = Recorder.onResult,
+        };
+        const script = try arena.print("local text = jig.tools.read{{ path = \"{s}\" }}; print(text)", .{path});
+        const args_json = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+        const result = made.call(ctx, arena, "lua", args_json);
+        try testing.expect(!result.is_error);
+        try testing.expectEqual(@as(u32, 1), rec.calls);
+        try testing.expectEqual(@as(u32, 1), rec.starts);
+        try testing.expectEqual(@as(u32, 1), rec.results);
+        try testing.expect(rec.last_elapsed_ms != null);
+        try testing.expectEqual(@as(usize, 1), result.nested.len);
+        try testing.expect(!result.nested[0].hidden);
+        try testing.expect(result.nested[0].elapsed_ms != null);
+        try testing.expectEqualStrings("call-wrap", result.nested[0].parent_call_id);
+        try testing.expectEqualStrings("read", result.nested[0].name);
+    }
 }
 
 test "ctx.tools runs allowed tools through hooks without UI output" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const path = try t.dir.write("a.txt", "hello\n");
-    const Native = struct {
-        fn seen(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
-            return tools.plainResult(
-                arena,
-                arena.print("{s} {s}", .{ if (ctx.hidden) "hidden" else "shown", args_json }) catch "",
-                false,
-            );
-        }
-        fn allows(_: ?*const anyopaque, name: []const u8) bool {
-            return !std.mem.eql(u8, name, "edit");
-        }
-    };
-    try t.builder.register(.{ .name = "seen", .description = "", .parameters_json = "{}", .execute = Native.seen });
-    try t.loadClean(
-        \\jig.on("tool_call", function(_, call) if call.name == "write" then return "no writing" end end)
-        \\jig.tool { name = "probe", execute = function(ctx, args)
-        \\  local text, err, details = ctx.tools.read.execute({ path = args.path })
-        \\  assert(text:find("hello") and err == nil and details.content:find("hello"), err)
-        \\  local failed, message, none = ctx.tools.read.execute({})
-        \\  assert(failed == nil and message:find("invalid arguments for read") and none == nil, message)
-        \\  local blocked, why = ctx.tools.write.execute({ path = args.path, content = "" })
-        \\  assert(blocked == nil and why == "no writing", why)
-        \\  assert(ctx.tools.seen.execute() == "hidden {}", ctx.tools.seen.execute())
-        \\  assert(ctx.tools.probe == nil and ctx.tools.nope == nil and ctx.tools.edit == nil)
-        \\  local ok, message = pcall(function() return ctx.tools.edit.execute({}) end)
-        \\  assert(not ok and message:find("edit"), message)
-        \\  return "ok"
-        \\end }
-    );
-    const made = t.builder.registry();
-    var seen: tools.Seen = .init(testing.allocator, t.dir.root);
-    defer seen.deinit();
-    var ctx = t.dir.context();
-    ctx.tools = .{ .registry = &made, .allows = Native.allows };
-    ctx.seen = &seen;
-    const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
-    try testing.expectEqualStrings("ok", result.text);
-    try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
-    _ = try t.dir.write("a.txt", "hello again\n");
-    try testing.expectEqualStrings(
-        "[1 file you read changed since you read it: a.txt. Read it again before you edit it.]",
-        (try seen.check(t.dir.arena(), testing.io)) orelse "",
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const path = try t.dir.write("a.txt", "hello\n");
+        const Native = struct {
+            fn seen(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+                return tools.plainResult(
+                    arena,
+                    arena.print("{s} {s}", .{ if (ctx.hidden) "hidden" else "shown", args_json }) catch "",
+                    false,
+                );
+            }
+            fn allows(_: ?*const anyopaque, name: []const u8) bool {
+                return !std.mem.eql(u8, name, "edit");
+            }
+        };
+        try t.builder.register(.{ .name = "seen", .description = "", .parameters_json = "{}", .execute = Native.seen });
+        try t.loadClean(
+            \\jig.on("tool_call", function(_, call) if call.name == "write" then return "no writing" end end)
+            \\jig.tool { name = "probe", execute = function(ctx, args)
+            \\  local text, err, details = ctx.tools.read.execute({ path = args.path })
+            \\  assert(text:find("hello") and err == nil and details.content:find("hello"), err)
+            \\  local failed, message, none = ctx.tools.read.execute({})
+            \\  assert(failed == nil and message:find("invalid arguments for read") and none == nil, message)
+            \\  local blocked, why = ctx.tools.write.execute({ path = args.path, content = "" })
+            \\  assert(blocked == nil and why == "no writing", why)
+            \\  assert(ctx.tools.seen.execute() == "hidden {}", ctx.tools.seen.execute())
+            \\  assert(ctx.tools.probe == nil and ctx.tools.nope == nil and ctx.tools.edit == nil)
+            \\  local ok, message = pcall(function() return ctx.tools.edit.execute({}) end)
+            \\  assert(not ok and message:find("edit"), message)
+            \\  return "ok"
+            \\end }
+        );
+        const made = t.builder.registry();
+        var seen: tools.Seen = .init(testing.allocator, t.dir.root);
+        defer seen.deinit();
+        var ctx = t.dir.context();
+        ctx.tools = .{ .registry = &made, .allows = Native.allows };
+        ctx.seen = &seen;
+        const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
+        try testing.expectEqualStrings("ok", result.text);
+        try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
+        _ = try t.dir.write("a.txt", "hello again\n");
+        try testing.expectEqualStrings(
+            "[1 file you read changed since you read it: a.txt. Read it again before you edit it.]",
+            (try seen.check(t.dir.arena(), io)) orelse "",
+        );
+    }
 }
 
 test "ctx.set activity updates agent activity in tools and hooks and clears with nil" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Recorder = struct {
-        agent: []const u8 = "",
-        text: []const u8 = "",
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Recorder = struct {
+            agent: []const u8 = "",
+            text: []const u8 = "",
 
-        const Self = @This();
+            const Self = @This();
 
-        fn deinit(self: *Self) void {
-            testing.allocator.free(self.agent);
-            testing.allocator.free(self.text);
-            self.* = undefined;
-        }
+            fn deinit(self: *Self) void {
+                testing.allocator.free(self.agent);
+                testing.allocator.free(self.text);
+                self.* = undefined;
+            }
 
-        fn setCore(ctx: *anyopaque, agent: []const u8, text: []const u8) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            testing.allocator.free(self.agent);
-            testing.allocator.free(self.text);
-            self.agent = testing.allocator.dupe(u8, agent) catch "";
-            self.text = testing.allocator.dupe(u8, text) catch "";
-        }
+            fn setCore(ctx: *anyopaque, agent: []const u8, text: []const u8) void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                testing.allocator.free(self.agent);
+                testing.allocator.free(self.text);
+                self.agent = testing.allocator.dupe(u8, agent) catch "";
+                self.text = testing.allocator.dupe(u8, text) catch "";
+            }
 
-        fn setTool(ctx: *anyopaque, text: []const u8) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            testing.allocator.free(self.text);
-            self.text = testing.allocator.dupe(u8, text) catch "";
-        }
-    };
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "busy",
-        \\  execute = function(ctx, args)
-        \\    assert(ctx.activity == nil)
-        \\    ctx.set("activity", args.text)
-        \\    return "ok"
-        \\  end,
-        \\}
-        \\jig.on("run_start", function(ctx)
-        \\  ctx.set("activity", "Starting run")
-        \\end)
-    );
-    const made = t.builder.registry();
-    var tool_rec: Recorder = .{};
-    defer tool_rec.deinit();
-    var ctx = t.dir.context();
-    ctx.activity = .{ .ctx = &tool_rec, .set = Recorder.setTool };
-    try testing.expectEqualStrings("ok", made.call(ctx, t.dir.arena(), "busy", "{\"text\":\"Reading tests\"}").text);
-    try testing.expectEqualStrings("Reading tests", tool_rec.text);
-    try testing.expectEqualStrings("ok", made.call(ctx, t.dir.arena(), "busy", "{}").text);
-    try testing.expectEqualStrings("", tool_rec.text);
+            fn setTool(ctx: *anyopaque, text: []const u8) void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                testing.allocator.free(self.text);
+                self.text = testing.allocator.dupe(u8, text) catch "";
+            }
+        };
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "busy",
+            \\  execute = function(ctx, args)
+            \\    assert(ctx.activity == nil)
+            \\    ctx.set("activity", args.text)
+            \\    return "ok"
+            \\  end,
+            \\}
+            \\jig.on("run_start", function(ctx)
+            \\  ctx.set("activity", "Starting run")
+            \\end)
+        );
+        const made = t.builder.registry();
+        var tool_rec: Recorder = .{};
+        defer tool_rec.deinit();
+        var ctx = t.dir.context();
+        ctx.activity = .{ .ctx = &tool_rec, .set = Recorder.setTool };
+        try testing.expectEqualStrings(
+            "ok",
+            made.call(ctx, t.dir.arena(), "busy", "{\"text\":\"Reading tests\"}").text,
+        );
+        try testing.expectEqualStrings("Reading tests", tool_rec.text);
+        try testing.expectEqualStrings("ok", made.call(ctx, t.dir.arena(), "busy", "{}").text);
+        try testing.expectEqualStrings("", tool_rec.text);
 
-    // With core hooks attached, ctx.set("activity", ...) works in hooks too and passes agent id.
-    var core_rec: Recorder = .{};
-    defer core_rec.deinit();
-    t.host.core.ctx = &core_rec;
-    t.host.core.set_activity = Recorder.setCore;
-    made.runStart(.{ .agent_id = "s1/2" }, null, null);
-    try testing.expectEqualStrings("s1/2", core_rec.agent);
-    try testing.expectEqualStrings("Starting run", core_rec.text);
+        var core_rec: Recorder = .{};
+        defer core_rec.deinit();
+        t.host.core.ctx = &core_rec;
+        t.host.core.set_activity = Recorder.setCore;
+        made.runStart(.{ .agent_id = "s1/2" }, null, null);
+        try testing.expectEqualStrings("s1/2", core_rec.agent);
+        try testing.expectEqualStrings("Starting run", core_rec.text);
+    }
 }
 
 test "jig.tools returns a fresh schema copy on each access" {
@@ -7410,270 +7503,317 @@ fn noopTool(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const
 }
 
 test "rendercall and renderresult customize collapsed, open, nil and default tool display" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "fetch",
-        \\  execute = function(_, args) return "line 1\nline 2", nil, { lines = 2 } end,
-        \\  rendercall = function(ctx, args) return args.url .. " from " .. ctx.cwd end,
-        \\  renderresult = function(_, result) return result.details.lines .. " lines", "all: " .. result.text end,
-        \\}
-        \\jig.tool { name = "plain", execute = function() return "a\nb" end }
-        \\jig.tool { name = "both", execute = function() return "" end, rendercall = function(_, args) return
-        \\  "a query", "SELECT " .. args.q end }
-        \\jig.tool { name = "short", execute = function() return "x" end, renderresult = function(_, result) return
-        \\  result.details == nil and "1 line" end }
-        \\jig.tool { name = "quiet", execute = function() return "y" end, rendercall = function() end, renderresult =
-        \\  function() end }
-        \\jig.tool {
-        \\  name = "js_part",
-        \\  execute = function() return "" end,
-        \\  rendercall = function(_, args)
-        \\    return "js", { { bundle = { ["text/javascript"] = args.code } } }
-        \\  end,
-        \\}
-    );
-    const made = t.builder.registry();
-    const arena = t.dir.arena();
-    const shown = (try made.renderCall(arena, .{ .cwd = "/work" }, "fetch", "{\"url\":\"https://example.com\"}")).?;
-    try testing.expectEqualStrings("https://example.com from /work", shown.summary[0].text);
-    try testing.expectEqual(@as(usize, 0), shown.body.len);
-    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}")).?.summary[0].text);
-    const both = (try made.renderCall(arena, .{}, "both", "{\"q\":\"1\"}")).?;
-    try testing.expectEqualStrings("a query", both.summary[0].text);
-    try testing.expectEqualStrings("SELECT 1", both.body[0].bundle.plain().?);
-    const js = (try made.renderCall(arena, .{}, "js_part", "{\"code\":\"let x = 1\"}")).?;
-    try testing.expectEqual(@as(usize, 1), js.body.len);
-    try testing.expectEqualStrings("text/javascript", js.body[0].bundle.entries[0].mime);
-    try testing.expectEqualStrings("let x = 1", js.body[0].bundle.entries[0].value.text);
-    try testing.expectEqual(null, try made.renderCall(arena, .{}, "quiet", "{}"));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "fetch",
+            \\  execute = function(_, args) return "line 1\nline 2", nil, { lines = 2 } end,
+            \\  rendercall = function(ctx, args) return args.url .. " from " .. ctx.cwd end,
+            \\  renderresult = function(_, result) return result.details.lines .. " lines", "all: " .. result.text end,
+            \\}
+            \\jig.tool { name = "plain", execute = function() return "a\nb" end }
+            \\jig.tool { name = "both", execute = function() return "" end, rendercall = function(_, args) return
+            \\  "a query", "SELECT " .. args.q end }
+            \\jig.tool { name = "short", execute = function() return "x" end, renderresult = function(_, result) return
+            \\  result.details == nil and "1 line" end }
+            \\jig.tool { name = "quiet", execute = function() return "y" end, rendercall = function() end,
+            \\  renderresult =
+            \\  function() end }
+            \\jig.tool {
+            \\  name = "js_part",
+            \\  execute = function() return "" end,
+            \\  rendercall = function(_, args)
+            \\    return "js", { { bundle = { ["text/javascript"] = args.code } } }
+            \\  end,
+            \\}
+        );
+        const made = t.builder.registry();
+        const arena = t.dir.arena();
+        const shown = (try made.renderCall(arena, .{ .cwd = "/work" }, "fetch", "{\"url\":\"https://example.com\"}")).?;
+        try testing.expectEqualStrings("https://example.com from /work", shown.summary[0].text);
+        try testing.expectEqual(@as(usize, 0), shown.body.len);
+        try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}")).?.summary[0].text);
+        const both = (try made.renderCall(arena, .{}, "both", "{\"q\":\"1\"}")).?;
+        try testing.expectEqualStrings("a query", both.summary[0].text);
+        try testing.expectEqualStrings("SELECT 1", both.body[0].bundle.plain().?);
+        const js = (try made.renderCall(arena, .{}, "js_part", "{\"code\":\"let x = 1\"}")).?;
+        try testing.expectEqual(@as(usize, 1), js.body.len);
+        try testing.expectEqualStrings("text/javascript", js.body[0].bundle.entries[0].mime);
+        try testing.expectEqualStrings("let x = 1", js.body[0].bundle.entries[0].value.text);
+        try testing.expectEqual(null, try made.renderCall(arena, .{}, "quiet", "{}"));
 
-    const result = t.call("fetch", "{}");
-    try testing.expectEqualStrings("line 1\nline 2", result.text);
-    try testing.expectEqualStrings("2 lines", result.summary[0].text);
-    try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
-    try testing.expectEqualStrings("all: line 1\nline 2", result.body[0].bundle.plain().?);
-    try testing.expectEqualStrings("{\"lines\":2}", result.details_json);
-    const plain = t.call("plain", "{}");
-    try testing.expectEqualStrings("", plain.details_json);
-    try testing.expectEqual(0, plain.summary.len);
-    try testing.expectEqualStrings("a\nb", plain.body[0].bundle.plain().?);
-    const short = t.call("short", "{}");
-    try testing.expectEqualStrings("1 line", short.summary[0].text);
-    try testing.expectEqual(0, short.body.len);
-    const quiet = t.call("quiet", "{}");
-    try testing.expectEqualStrings("y", quiet.text);
-    try testing.expectEqual(0, quiet.summary.len);
-    try testing.expectEqual(0, quiet.body.len);
-    try testing.expectEqual(0, t.host.notices.items.len);
+        const result = t.call("fetch", "{}");
+        try testing.expectEqualStrings("line 1\nline 2", result.text);
+        try testing.expectEqualStrings("2 lines", result.summary[0].text);
+        try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
+        try testing.expectEqualStrings("all: line 1\nline 2", result.body[0].bundle.plain().?);
+        try testing.expectEqualStrings("{\"lines\":2}", result.details_json);
+        const plain = t.call("plain", "{}");
+        try testing.expectEqualStrings("", plain.details_json);
+        try testing.expectEqual(0, plain.summary.len);
+        try testing.expectEqualStrings("a\nb", plain.body[0].bundle.plain().?);
+        const short = t.call("short", "{}");
+        try testing.expectEqualStrings("1 line", short.summary[0].text);
+        try testing.expectEqual(0, short.body.len);
+        const quiet = t.call("quiet", "{}");
+        try testing.expectEqualStrings("y", quiet.text);
+        try testing.expectEqual(0, quiet.summary.len);
+        try testing.expectEqual(0, quiet.body.len);
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
 }
 
 test "a render function that fails shows as a tool without one, with a notice" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "broken", execute = function() return "ok" end, rendercall = function() error("no call")
-        \\  end, renderresult = function() error("no result") end }
-        \\jig.tool { name = "odd", execute = function() return "ok" end, rendercall = function() return true end,
-        \\  renderresult = function() return "fine", true end }
-        \\jig.tool { name = "styled", execute = function() return "ok" end, rendercall = function()
-        \\  return { { "x", { blink = true } } } end }
-    );
-    const made = t.builder.registry();
-    const arena = t.dir.arena();
-    try testing.expectEqualStrings(
-        "{\"a\":1}",
-        (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).?.summary[0].text,
-    );
-    try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in rendercall: ");
-    try testing.expectStringEndsWith(t.lastNotice(), "no call");
-    const broken = t.call("broken", "{}");
-    try testing.expect(!broken.is_error);
-    try testing.expectEqual(0, broken.summary.len);
-    try testing.expectEqualStrings("ok", broken.body[0].bundle.plain().?);
-    try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in renderresult: ");
-    try testing.expectStringEndsWith(t.lastNotice(), "no result");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "broken", execute = function() return "ok" end, rendercall = function() error("no call")
+            \\  end, renderresult = function() error("no result") end }
+            \\jig.tool { name = "odd", execute = function() return "ok" end, rendercall = function() return true end,
+            \\  renderresult = function() return "fine", true end }
+            \\jig.tool { name = "styled", execute = function() return "ok" end, rendercall = function()
+            \\  return { { "x", { blink = true } } } end }
+        );
+        const made = t.builder.registry();
+        const arena = t.dir.arena();
+        try testing.expectEqualStrings(
+            "{\"a\":1}",
+            (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).?.summary[0].text,
+        );
+        try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in rendercall: ");
+        try testing.expectStringEndsWith(t.lastNotice(), "no call");
+        const broken = t.call("broken", "{}");
+        try testing.expect(!broken.is_error);
+        try testing.expectEqual(0, broken.summary.len);
+        try testing.expectEqualStrings("ok", broken.body[0].bundle.plain().?);
+        try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in renderresult: ");
+        try testing.expectStringEndsWith(t.lastNotice(), "no result");
 
-    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "odd", "{}")).?.summary[0].text);
-    try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in rendercall: ");
-    try testing.expectEqualStrings("ok", t.call("odd", "{}").body[0].bundle.plain().?);
-    try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in renderresult: ");
-    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "styled", "{}")).?.summary[0].text);
-    try testing.expectStringEndsWith(t.lastNotice(), "a span has an unknown attribute blink");
-    try testing.expectEqual(5, t.host.notices.items.len);
+        try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "odd", "{}")).?.summary[0].text);
+        try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in rendercall: ");
+        try testing.expectEqualStrings("ok", t.call("odd", "{}").body[0].bundle.plain().?);
+        try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in renderresult: ");
+        try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "styled", "{}")).?.summary[0].text);
+        try testing.expectStringEndsWith(t.lastNotice(), "a span has an unknown attribute blink");
+        try testing.expectEqual(5, t.host.notices.items.len);
 
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "endless",
-        \\  execute = function() return "ok" end,
-        \\  renderresult = function() while true do end end,
-        \\}
-    );
-    const Late = struct {
-        fn abort(io: Io, target: *Latch) void {
-            io.sleep(.fromSeconds(5), .awake) catch return;
-            target.set(io);
-        }
-    };
-    var late = try testing.io.concurrent(Late.abort, .{ testing.io, &t.dir.abort });
-    defer late.cancel(testing.io);
-    const endless = t.call("endless", "{}");
-    try testing.expect(!endless.is_error);
-    try testing.expectEqualStrings("ok", endless.body[0].bundle.plain().?);
-    try testing.expectStringEndsWith(t.lastNotice(), "timed out");
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "endless",
+            \\  execute = function() return "ok" end,
+            \\  renderresult = function() while true do end end,
+            \\}
+        );
+        const Late = struct {
+            fn abort(fn_io: Io, target: *Latch) void {
+                fn_io.sleep(.fromSeconds(5), .awake) catch return;
+                target.set(fn_io);
+            }
+        };
+        var late = try io.concurrent(Late.abort, .{ io, &t.dir.abort });
+        defer late.cancel(io);
+        const endless = t.call("endless", "{}");
+        try testing.expect(!endless.is_error);
+        try testing.expectEqualStrings("ok", endless.body[0].bundle.plain().?);
+        try testing.expectStringEndsWith(t.lastNotice(), "timed out");
+    }
 }
 
 test "rendercall runs while a Lua tool waits in a call of ctx.tools" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Inner = struct {
-        var made: registry.Registry = undefined;
-        fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            const shown = (made.renderCall(
-                arena,
-                .{},
-                "inner",
-                "{}",
-            ) catch null) orelse return tools.plainResult(arena, "nothing", true);
-            return tools.plainResult(arena, shown.summary[0].text, false);
-        }
-    };
-    try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
-    try t.loadClean(
-        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) .. "]"
-        \\  end, rendercall = function() return "inner call" end }
-    );
-    Inner.made = t.builder.registry();
-    try testing.expectEqualStrings("[inner call]", t.call("inner", "{}").text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Inner = struct {
+            var made: registry.Registry = undefined;
+            fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                const shown = (made.renderCall(
+                    arena,
+                    .{},
+                    "inner",
+                    "{}",
+                ) catch null) orelse return tools.plainResult(arena, "nothing", true);
+                return tools.plainResult(arena, shown.summary[0].text, false);
+            }
+        };
+        try t.builder.register(
+            .{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute },
+        );
+        try t.loadClean(
+            \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) ..
+            \\  "]"
+            \\  end, rendercall = function() return "inner call" end }
+        );
+        Inner.made = t.builder.registry();
+        try testing.expectEqualStrings("[inner call]", t.call("inner", "{}").text);
+    }
 }
 
 test "a render task that is canceled stays canceled" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "shown", execute = function() return "" end, rendercall = function() return "shown" end }
-    );
-    const made = t.builder.registry();
-    const Rendering = struct {
-        fn run(io: Io, from: *const registry.Registry) Io.Cancelable!void {
-            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena_state.deinit();
-            // ziglint-ignore: Z026
-            _ = from.renderCall(arena_state.allocator(), .{}, "shown", "{}") catch {};
-            try Io.sleep(io, .fromSeconds(5), .awake);
-        }
-    };
-    var task = try testing.io.concurrent(Rendering.run, .{ testing.io, &made });
-    try testing.expectError(error.Canceled, task.cancel(testing.io));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "shown", execute = function() return "" end, rendercall = function() return "shown"
+            \\  end }
+        );
+        const made = t.builder.registry();
+        const Rendering = struct {
+            fn run(fn_io: Io, from: *const registry.Registry) Io.Cancelable!void {
+                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena_state.deinit();
+                // ziglint-ignore: Z026
+                _ = from.renderCall(arena_state.allocator(), .{}, "shown", "{}") catch {};
+                try Io.sleep(fn_io, .fromSeconds(5), .awake);
+            }
+        };
+        var task = try io.concurrent(Rendering.run, .{ io, &made });
+        try testing.expectError(error.Canceled, task.cancel(io));
+    }
 }
 
 test "a Lua tool runs while another waits in a call of ctx.tools, from the task that waits or another" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Native = struct {
-        var made: registry.Registry = undefined;
-        fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            const here = made.call(ctx, arena, "leaf", "{}");
-            var task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
-            const there = task.await(ctx.io);
-            return tools.plainResult(arena, arena.print("{s}, {s}", .{ here.text, there }) catch "", false);
-        }
-        fn elsewhere(ctx: tools.Context) []const u8 {
-            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena_state.deinit();
-            const text = made.call(ctx, arena_state.allocator(), "leaf", "{}").text;
-            return if (std.mem.eql(u8, text, "leaf done")) "leaf done" else "failed";
-        }
-        fn leaf(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            return tools.plainResult(arena, "done", false);
-        }
-    };
-    try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
-    try t.builder.register(.{ .name = "leaf", .description = "", .parameters_json = "{}", .execute = Native.leaf });
-    try t.loadClean(
-        \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer.execute(args) end }
-        \\jig.tool { name = "leaf", execute = function(ctx, args) return "leaf " .. ctx.tools.leaf.execute(args) end }
-    );
-    Native.made = t.builder.registry();
-    try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Native = struct {
+            var made: registry.Registry = undefined;
+            fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                const here = made.call(ctx, arena, "leaf", "{}");
+                var task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
+                const there = task.await(ctx.io);
+                return tools.plainResult(arena, arena.print("{s}, {s}", .{ here.text, there }) catch "", false);
+            }
+            fn elsewhere(ctx: tools.Context) []const u8 {
+                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena_state.deinit();
+                const text = made.call(ctx, arena_state.allocator(), "leaf", "{}").text;
+                return if (std.mem.eql(u8, text, "leaf done")) "leaf done" else "failed";
+            }
+            fn leaf(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                return tools.plainResult(arena, "done", false);
+            }
+        };
+        try t.builder.register(
+            .{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer },
+        );
+        try t.builder.register(.{ .name = "leaf", .description = "", .parameters_json = "{}", .execute = Native.leaf });
+        try t.loadClean(
+            \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer.execute(args) end }
+            \\jig.tool { name = "leaf", execute = function(ctx, args) return "leaf " .. ctx.tools.leaf.execute(args)
+            \\  end }
+        );
+        Native.made = t.builder.registry();
+        try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
+    }
 }
 
 test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes meanwhile both finish" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Gate = struct {
-        var started: Io.Event = .unset;
-        var open: Io.Event = .unset;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Gate = struct {
+            var started: Io.Event = .unset;
+            var open: Io.Event = .unset;
 
-        fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            started.set(ctx.io);
-            open.waitUncancelable(ctx.io);
-            return tools.plainResult(arena, "read", false);
-        }
-    };
-    Gate.started = .unset;
-    Gate.open = .unset;
-    try t.builder.register(.{ .name = "read", .description = "", .parameters_json = "{}", .execute = Gate.execute });
-    try t.loadClean(
-        \\jig.tool { name = "outer", execute = function(ctx) return "[" .. ctx.tools.read.execute({}) .. "]" end }
-        \\jig.on("ui_attach", function(_, ui) ui.options.footer = { { "meanwhile" } } end)
-    );
-    var outer = try testing.io.concurrent(TestHost.call, .{ &t, "outer", "{}" });
-    Gate.started.waitUncancelable(testing.io);
+            fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                started.set(ctx.io);
+                open.waitUncancelable(ctx.io);
+                return tools.plainResult(arena, "read", false);
+            }
+        };
+        Gate.started = .unset;
+        Gate.open = .unset;
+        try t.builder.register(
+            .{ .name = "read", .description = "", .parameters_json = "{}", .execute = Gate.execute },
+        );
+        try t.loadClean(
+            \\jig.tool { name = "outer", execute = function(ctx) return "[" .. ctx.tools.read.execute({}) .. "]" end }
+            \\jig.on("ui_attach", function(_, ui) ui.options.footer = { { "meanwhile" } } end)
+        );
+        var outer = try io.concurrent(TestHost.call, .{ &t, "outer", "{}" });
+        Gate.started.waitUncancelable(io);
 
-    const shown = try t.uiOptions();
-    try testing.expectEqualStrings("meanwhile", shown.get("footer").?.array.items[0].array.items[0].string);
+        const shown = try t.uiOptions();
+        try testing.expectEqualStrings("meanwhile", shown.get("footer").?.array.items[0].array.items[0].string);
 
-    Gate.open.set(testing.io);
-    try testing.expectEqualStrings("[read]", outer.await(testing.io).text);
+        Gate.open.set(io);
+        try testing.expectEqualStrings("[read]", outer.await(io).text);
+    }
 }
 
 test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Native = struct {
-        var made: registry.Registry = undefined;
-        var task: Io.Future(void) = undefined;
-        var done: std.atomic.Value(bool) = .init(false);
-        fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
-            var waited: usize = 0;
-            while (!done.load(.acquire)) : (waited += 1) {
-                if (waited == 2000) return tools.plainResult(arena, "the hook of another task waits", true);
-                // ziglint-ignore: Z026
-                Io.sleep(ctx.io, .fromMilliseconds(1), .awake) catch {};
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Native = struct {
+            var made: registry.Registry = undefined;
+            var task: Io.Future(void) = undefined;
+            var done: std.atomic.Value(bool) = .init(false);
+            fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
+                var waited: usize = 0;
+                while (!done.load(.acquire)) : (waited += 1) {
+                    if (waited == 2000) return tools.plainResult(arena, "the hook of another task waits", true);
+                    // ziglint-ignore: Z026
+                    Io.sleep(ctx.io, .fromMilliseconds(1), .awake) catch {};
+                }
+                return made.call(ctx, arena, "leaf", "{}");
             }
-            return made.call(ctx, arena, "leaf", "{}");
-        }
-        fn elsewhere(ctx: tools.Context) void {
-            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena_state.deinit();
-            if (std.mem.eql(
-                u8,
-                made.call(ctx, arena_state.allocator(), "leaf", "{}").text,
-                "LEAF",
-            )) done.store(true, .release);
-        }
-    };
-    try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
-    try t.loadClean(
-        \\jig.on("tool_result", function(_, event) if event.call.name == "leaf" then event.text = event.text:upper()
-        \\  end end)
-        \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer.execute(args) end }
-        \\jig.tool { name = "leaf", execute = function() return "leaf" end }
-    );
-    Native.made = t.builder.registry();
-    const result = t.call("outer", "{}");
-    Native.task.await(testing.io);
-    try testing.expectEqualStrings("LEAF", result.text);
+            fn elsewhere(ctx: tools.Context) void {
+                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena_state.deinit();
+                if (std.mem.eql(
+                    u8,
+                    made.call(ctx, arena_state.allocator(), "leaf", "{}").text,
+                    "LEAF",
+                )) done.store(true, .release);
+            }
+        };
+        try t.builder.register(
+            .{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer },
+        );
+        try t.loadClean(
+            \\jig.on("tool_result", function(_, event) if event.call.name == "leaf" then event.text = event.text:upper()
+            \\  end end)
+            \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer.execute(args) end }
+            \\jig.tool { name = "leaf", execute = function() return "leaf" end }
+        );
+        Native.made = t.builder.registry();
+        const result = t.call("outer", "{}");
+        Native.task.await(io);
+        try testing.expectEqualStrings("LEAF", result.text);
+    }
 }
 
 const Notices = struct {
@@ -7699,122 +7839,137 @@ const Notices = struct {
 };
 
 test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\started, ended, turns_ended = 0, 0, 0
-        \\assert(not pcall(jig.on, "before_request", function() end))
-        \\jig.on("turn_start", function(_, event)
-        \\  assert(event.messages == nil)
-        \\  table.insert(event.prompt.jig, "Be kind.")
-        \\end)
-        \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
-        \\jig.on("turn_end", function(_, event) assert(next(event) == nil) turns_ended = turns_ended + 1 end)
-        \\jig.on("tool_call", function(_, event)
-        \\  if event.name == "bash" and event.args.command:find("rm ") then return "no rm here" end
-        \\end)
-        \\jig.on("tool_result", function(_, event)
-        \\  if event.call.name == "shout" then event.text = event.text:upper() end
-        \\  if event.call.name == "nope" then event.text, event.is_error = "handled", false end
-        \\  return "a return value changes nothing"
-        \\end)
-        \\jig.on("run_start", function(_, event) assert(next(event) == nil) started = started + 1 end)
-        \\jig.on("run_end", function(_, event) assert(next(event) == nil) ended = ended + 1 end)
-        \\jig.on("before_run_end", function(_, event)
-        \\  assert(next(event) == nil)
-        \\  if ended == 0 then return "Check the tests." end
-        \\end)
-        \\jig.tool { name = "shout", execute = function(_, args) return args.text end }
-        \\jig.tool { name = "ended", execute = function() return started .. " " .. turns_ended .. " " .. ended end }
-    );
-    const made = t.builder.registry();
-    const arena = t.dir.arena();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\started, ended, turns_ended = 0, 0, 0
+            \\assert(not pcall(jig.on, "before_request", function() end))
+            \\jig.on("turn_start", function(_, event)
+            \\  assert(event.messages == nil)
+            \\  table.insert(event.prompt.jig, "Be kind.")
+            \\end)
+            \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
+            \\jig.on("turn_end", function(_, event) assert(next(event) == nil) turns_ended = turns_ended + 1 end)
+            \\jig.on("tool_call", function(_, event)
+            \\  if event.name == "bash" and event.args.command:find("rm ") then return "no rm here" end
+            \\end)
+            \\jig.on("tool_result", function(_, event)
+            \\  if event.call.name == "shout" then event.text = event.text:upper() end
+            \\  if event.call.name == "nope" then event.text, event.is_error = "handled", false end
+            \\  return "a return value changes nothing"
+            \\end)
+            \\jig.on("run_start", function(_, event) assert(next(event) == nil) started = started + 1 end)
+            \\jig.on("run_end", function(_, event) assert(next(event) == nil) ended = ended + 1 end)
+            \\jig.on("before_run_end", function(_, event)
+            \\  assert(next(event) == nil)
+            \\  if ended == 0 then return "Check the tests." end
+            \\end)
+            \\jig.tool { name = "shout", execute = function(_, args) return args.text end }
+            \\jig.tool { name = "ended", execute = function() return started .. " " .. turns_ended .. " " .. ended end }
+        );
+        const made = t.builder.registry();
+        const arena = t.dir.arena();
 
-    try testing.expectEqualStrings(
-        "<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n# context\n\nNotes.\n</section>",
-        try renderRequest(made, arena, null),
-    );
+        try testing.expectEqualStrings(
+            "<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n# context\n\nNotes.\n</section>",
+            try renderRequest(made, arena, null),
+        );
 
-    const blocked = t.call("bash", "{\"command\":\"rm -r x\",\"cwd\":\".\",\"timeout\":5}");
-    try testing.expect(blocked.is_error);
-    try testing.expectEqualStrings("no rm here", blocked.text);
+        const blocked = t.call("bash", "{\"command\":\"rm -r x\",\"cwd\":\".\",\"timeout\":5}");
+        try testing.expect(blocked.is_error);
+        try testing.expectEqualStrings("no rm here", blocked.text);
 
-    const loud = t.call("shout", "{\"text\":\"hi\"}");
-    try testing.expectEqualStrings("HI", loud.text);
-    try testing.expectEqualStrings("HI", loud.body[0].bundle.plain().?);
-    const handled = t.call("nope", "{}");
-    try testing.expect(!handled.is_error);
-    try testing.expectEqualStrings("handled", handled.text);
+        const loud = t.call("shout", "{\"text\":\"hi\"}");
+        try testing.expectEqualStrings("HI", loud.text);
+        try testing.expectEqualStrings("HI", loud.body[0].bundle.plain().?);
+        const handled = t.call("nope", "{}");
+        try testing.expect(!handled.is_error);
+        try testing.expectEqualStrings("handled", handled.text);
 
-    var prompts: std.ArrayList([]const u8) = .empty;
-    made.runStart(.{}, null, null);
-    made.turnEnd(.{}, null);
-    try made.beforeRunEnd(arena, .{}, null, null, &prompts);
-    made.runEnd(.{}, null);
-    made.turnEnd(.{}, null);
-    try made.beforeRunEnd(arena, .{}, null, null, &prompts);
-    made.runEnd(.{}, null);
-    try testing.expectEqualStrings("1 2 2", t.call("ended", "{}").text);
-    try testing.expectEqual(1, prompts.items.len);
-    try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
-    try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+        var prompts: std.ArrayList([]const u8) = .empty;
+        made.runStart(.{}, null, null);
+        made.turnEnd(.{}, null);
+        try made.beforeRunEnd(arena, .{}, null, null, &prompts);
+        made.runEnd(.{}, null);
+        made.turnEnd(.{}, null);
+        try made.beforeRunEnd(arena, .{}, null, null, &prompts);
+        made.runEnd(.{}, null);
+        try testing.expectEqualStrings("1 2 2", t.call("ended", "{}").text);
+        try testing.expectEqual(1, prompts.items.len);
+        try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
+        try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+    }
 }
 
 test "ui_attach hooks update default UI options in order and ignore failing hooks" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    try t.loadClean(
-        \\jig.on("ui_attach", function(_, ui)
-        \\  if ui.name ~= "tui" then return end
-        \\  assert(ui.options.cursor.blink == true)
-        \\  ui.options.cursor.blink = false
-        \\  ui.options.marks.done = { "+", { role = "added" } }
-        \\  ui.options.marks.running = { "a\nb", { spinner = 0.25 } }
-        \\end)
-        \\jig.on("ui_attach", function(_, ui) ui.options.cursor.style = ui.options.cursor.blink and "block" or
-        \\  "underline" end)
-        \\jig.on("ui_attach", function(_, ui) ui.options = nil error("broken", 0) end)
-    );
-    const made = t.builder.registry();
-    const arena = t.dir.arena();
-    const ui = made.uiAttach(arena, .{
-        .name = "tui",
-        .options_json = "{\"cursor\":{\"style\":\"beam\",\"blink\":true},\"marks\":{\"done\":\"x\"}}",
-    }, notices.sink());
-    try testing.expectEqualStrings("tui", ui.name);
-    const options = try std.json.parseFromSliceLeaky(std.json.Value, arena, ui.options_json, .{});
-    try testing.expect(!options.object.get("cursor").?.object.get("blink").?.bool);
-    try testing.expectEqualStrings("underline", options.object.get("cursor").?.object.get("style").?.string);
-    const done = options.object.get("marks").?.object.get("done").?.array.items;
-    try testing.expectEqualStrings("+", done[0].string);
-    try testing.expectEqualStrings("added", done[1].object.get("role").?.string);
-    const running = options.object.get("marks").?.object.get("running").?.array.items;
-    try testing.expectEqualStrings("a\nb", running[0].string);
-    try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
-    try testing.expectEqual(1, notices.lines.items.len);
-    try testing.expectEqualStrings("the hook init.lua:10 failed in ui_attach: broken", notices.lines.items[0].text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.loadClean(
+            \\jig.on("ui_attach", function(_, ui)
+            \\  if ui.name ~= "tui" then return end
+            \\  assert(ui.options.cursor.blink == true)
+            \\  ui.options.cursor.blink = false
+            \\  ui.options.marks.done = { "+", { role = "added" } }
+            \\  ui.options.marks.running = { "a\nb", { spinner = 0.25 } }
+            \\end)
+            \\jig.on("ui_attach", function(_, ui) ui.options.cursor.style = ui.options.cursor.blink and "block" or
+            \\  "underline" end)
+            \\jig.on("ui_attach", function(_, ui) ui.options = nil error("broken", 0) end)
+        );
+        const made = t.builder.registry();
+        const arena = t.dir.arena();
+        const ui = made.uiAttach(arena, .{
+            .name = "tui",
+            .options_json = "{\"cursor\":{\"style\":\"beam\",\"blink\":true},\"marks\":{\"done\":\"x\"}}",
+        }, notices.sink());
+        try testing.expectEqualStrings("tui", ui.name);
+        const options = try std.json.parseFromSliceLeaky(std.json.Value, arena, ui.options_json, .{});
+        try testing.expect(!options.object.get("cursor").?.object.get("blink").?.bool);
+        try testing.expectEqualStrings("underline", options.object.get("cursor").?.object.get("style").?.string);
+        const done = options.object.get("marks").?.object.get("done").?.array.items;
+        try testing.expectEqualStrings("+", done[0].string);
+        try testing.expectEqualStrings("added", done[1].object.get("role").?.string);
+        const running = options.object.get("marks").?.object.get("running").?.array.items;
+        try testing.expectEqualStrings("a\nb", running[0].string);
+        try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
+        try testing.expectEqual(1, notices.lines.items.len);
+        try testing.expectEqualStrings("the hook init.lua:10 failed in ui_attach: broken", notices.lines.items[0].text);
+    }
 }
 
 test "a function in UI options fails the ui_attach hook and leaves the options as they were" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    t.host.sink = notices.sink();
-    try t.loadClean(
-        \\jig.on("ui_attach", function(_, ui) ui.options.footer = { { "kept" } } end)
-        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() end end)
-    );
-    const shown = try t.uiOptions();
-    try testing.expectEqualStrings("kept", shown.get("footer").?.array.items[0].array.items[0].string);
-    try testing.expectEqual(1, notices.lines.items.len);
-    const problem = "a function, a thread or a userdata has no JSON form";
-    try testing.expectStringEndsWith(notices.lines.items[0].text, problem);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        t.host.sink = notices.sink();
+        try t.loadClean(
+            \\jig.on("ui_attach", function(_, ui) ui.options.footer = { { "kept" } } end)
+            \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() end end)
+        );
+        const shown = try t.uiOptions();
+        try testing.expectEqualStrings("kept", shown.get("footer").?.array.items[0].array.items[0].string);
+        try testing.expectEqual(1, notices.lines.items.len);
+        const problem = "a function, a thread or a userdata has no JSON form";
+        try testing.expectStringEndsWith(notices.lines.items[0].text, problem);
+    }
 }
 
 test "a hook waits for a command while other Lua code runs" {
@@ -7834,38 +7989,45 @@ test "a hook waits for a command while other Lua code runs" {
 }
 
 test "failing Lua hook reports its location and failed tool_result withholds result" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    try t.loadClean(
-        \\jig.on("tool_result", function(_, event) error("cannot change " .. event.text, 0) end)
-        \\jig.on("turn_start", function(_, event) event.prompt = 1 end)
-        \\jig.on("turn_end", function() error("turn failed", 0) end)
-        \\jig.tool { name = "say", execute = function() return "said sk-1" end }
-    );
-    const made = t.builder.registry();
-    var ctx = t.dir.context();
-    ctx.notify = notices.sink();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.loadClean(
+            \\jig.on("tool_result", function(_, event) error("cannot change " .. event.text, 0) end)
+            \\jig.on("turn_start", function(_, event) event.prompt = 1 end)
+            \\jig.on("turn_end", function() error("turn failed", 0) end)
+            \\jig.tool { name = "say", execute = function() return "said sk-1" end }
+        );
+        const made = t.builder.registry();
+        var ctx = t.dir.context();
+        ctx.notify = notices.sink();
 
-    const withheld = made.call(ctx, t.dir.arena(), "say", "{}");
-    try testing.expect(withheld.is_error);
-    try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", withheld.text);
-    _ = try renderRequest(made, t.dir.arena(), notices.sink());
-    made.turnEnd(.{}, notices.sink());
+        const withheld = made.call(ctx, t.dir.arena(), "say", "{}");
+        try testing.expect(withheld.is_error);
+        try testing.expectEqualStrings(
+            "the result is withheld: the hook init.lua:1 failed in tool_result",
+            withheld.text,
+        );
+        _ = try renderRequest(made, t.dir.arena(), notices.sink());
+        made.turnEnd(.{}, notices.sink());
 
-    try testing.expectEqual(3, notices.lines.items.len);
-    // The message of a hook that controls a call can hold its result, so the notice leaves it out.
-    try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
-    try testing.expectEqualStrings(
-        "the hook init.lua:2 failed in turn_start: event.prompt must be a table",
-        notices.lines.items[1].text,
-    );
-    try testing.expectEqualStrings(
-        "the hook init.lua:3 failed in turn_end: turn failed",
-        notices.lines.items[2].text,
-    );
+        try testing.expectEqual(3, notices.lines.items.len);
+        try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
+        try testing.expectEqualStrings(
+            "the hook init.lua:2 failed in turn_start: event.prompt must be a table",
+            notices.lines.items[1].text,
+        );
+        try testing.expectEqualStrings(
+            "the hook init.lua:3 failed in turn_end: turn failed",
+            notices.lines.items[2].text,
+        );
+    }
 }
 
 /// The system prompt that `made` builds for a request whose only section is `jig`,
@@ -7878,300 +8040,329 @@ fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Noti
 }
 
 test "turn_start hooks edit event.prompt and jig.prompt adds sections per request" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.prompt.rules = { "Run the tests." }
-        \\jig.on("turn_start", function(_, event)
-        \\  assert(event.prompt.jig[1] == "You help." and event.prompt.jig.context[1] == "Notes.")
-        \\  assert(event.prompt.rules[1] == "Run the tests.")
-        \\  event.prompt.memory = { "Remember.", global = { "- g" }, project = "- p\xff" }
-        \\  event.prompt.jig.context = nil
-        \\  table.insert(event.prompt.jig, "Be kind.")
-        \\end)
-        \\jig.on("turn_start", function(_, event)
-        \\  assert(event.prompt.memory.project[1] == "- p\u{FFFD}")
-        \\  event.prompt.rules = nil
-        \\end)
-    );
-    const made = t.builder.registry();
-    try testing.expectEqualStrings(
-        \\<section name="jig">
-        \\You help.
-        \\Be kind.
-        \\</section>
-        \\
-        \\<section name="memory">
-        \\Remember.
-        \\
-        \\# global
-        \\
-        \\- g
-        \\
-        \\# project
-        \\
-        \\- p�
-        \\</section>
-    , try renderRequest(made, t.dir.arena(), null));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.prompt.rules = { "Run the tests." }
+            \\jig.on("turn_start", function(_, event)
+            \\  assert(event.prompt.jig[1] == "You help." and event.prompt.jig.context[1] == "Notes.")
+            \\  assert(event.prompt.rules[1] == "Run the tests.")
+            \\  event.prompt.memory = { "Remember.", global = { "- g" }, project = "- p\xff" }
+            \\  event.prompt.jig.context = nil
+            \\  table.insert(event.prompt.jig, "Be kind.")
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  assert(event.prompt.memory.project[1] == "- p\u{FFFD}")
+            \\  event.prompt.rules = nil
+            \\end)
+        );
+        const made = t.builder.registry();
+        try testing.expectEqualStrings(
+            \\<section name="jig">
+            \\You help.
+            \\Be kind.
+            \\</section>
+            \\
+            \\<section name="memory">
+            \\Remember.
+            \\
+            \\# global
+            \\
+            \\- g
+            \\
+            \\# project
+            \\
+            \\- p�
+            \\</section>
+        , try renderRequest(made, t.dir.arena(), null));
 
-    // jig.prompt is read again for each request.
-    try t.loadClean("jig.prompt = { later = 'Later.' }");
-    const later = try renderRequest(made, t.dir.arena(), null);
-    try testing.expect(std.mem.find(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
+        try t.loadClean("jig.prompt = { later = 'Later.' }");
+        const later = try renderRequest(made, t.dir.arena(), null);
+        try testing.expect(std.mem.find(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
+    }
 }
 
 test "turn_start hooks remove or edit tools in event.tools" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.on("turn_start", function(_, event)
-        \\  local read = event.tools.read
-        \\  assert(read.description == "Reads." and read.parameters.type == "object" and read.prompt[1] ==
-        \\    "Read first.")
-        \\  event.tools.bash = nil
-        \\  read.description = "Reads files."
-        \\  table.insert(read.prompt, "Read twice.")
-        \\end)
-        \\jig.on("turn_start", function(_, event)
-        \\  assert(event.tools.bash == nil and event.tools.write)
-        \\  event.tools.read.parameters.properties = { extra = { type = "string" } }
-        \\end)
-    );
-    const offered: tools.Set = try .init(t.dir.arena(), &.{ "read", "bash", "write" }, &.{
-        .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
-        .{ .description = "Runs.", .parameters_json = "{}" },
-        .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":{\"y\":2,\"b\":3}}" },
-    });
-    const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
-    try testing.expectEqualStrings("read", shown.tools.keys()[0]);
-    try testing.expectEqualStrings("write", shown.tools.keys()[1]);
-    try testing.expectEqual(2, shown.tools.count());
-    const read = shown.tools.values()[0];
-    try testing.expectEqualStrings("Reads files.", read.description);
-    try testing.expectEqualDeep(&[_][]const u8{ "Read first.", "Read twice." }, read.prompt);
-    const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), read.parameters_json, .{});
-    try testing.expectEqualStrings(
-        "string",
-        schema.object.get("properties").?.object.get("extra").?.object.get("type").?.string,
-    );
-    // A tool that no hook changed keeps its own JSON, so the request stays the same.
-    try testing.expectEqualStrings(offered.values()[2].parameters_json, shown.tools.values()[1].parameters_json);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.on("turn_start", function(_, event)
+            \\  local read = event.tools.read
+            \\  assert(read.description == "Reads." and read.parameters.type == "object" and read.prompt[1] ==
+            \\    "Read first.")
+            \\  event.tools.bash = nil
+            \\  read.description = "Reads files."
+            \\  table.insert(read.prompt, "Read twice.")
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  assert(event.tools.bash == nil and event.tools.write)
+            \\  event.tools.read.parameters.properties = { extra = { type = "string" } }
+            \\end)
+        );
+        const offered: tools.Set = try .init(t.dir.arena(), &.{ "read", "bash", "write" }, &.{
+            .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
+            .{ .description = "Runs.", .parameters_json = "{}" },
+            .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":{\"y\":2,\"b\":3}}" },
+        });
+        const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
+        try testing.expectEqualStrings("read", shown.tools.keys()[0]);
+        try testing.expectEqualStrings("write", shown.tools.keys()[1]);
+        try testing.expectEqual(2, shown.tools.count());
+        const read = shown.tools.values()[0];
+        try testing.expectEqualStrings("Reads files.", read.description);
+        try testing.expectEqualDeep(&[_][]const u8{ "Read first.", "Read twice." }, read.prompt);
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), read.parameters_json, .{});
+        try testing.expectEqualStrings(
+            "string",
+            schema.object.get("properties").?.object.get("extra").?.object.get("type").?.string,
+        );
+        try testing.expectEqualStrings(offered.values()[2].parameters_json, shown.tools.values()[1].parameters_json);
+    }
 }
 
 test "invalid prompt section fails turn_start hook without mutating prompt" {
-    const cases = [_]struct { []const u8, []const u8 }{
-        .{
-            "jig.prompt.jig = 'mine'",
-            "the hook jig.prompt failed in turn_start: jig.prompt cannot hold a section named jig",
-        },
-        .{
-            "jig.prompt = { 'loose' }",
-            "the hook jig.prompt failed in turn_start: jig.prompt holds only sections by name",
-        },
-        .{
-            "jig.on('turn_start', function(_, event) event.prompt.x = 5 end)",
-            "the hook init.lua:1 failed in turn_start: event.prompt.x must be a string or a table",
-        },
-        .{
-            "jig.on('turn_start', function(_, event) event.prompt.x = { 'a', true } end)",
-            "the hook init.lua:1 failed in turn_start: event.prompt.x[2] must be a string",
-        },
-        .{
-            "jig.on('turn_start', function(_, event) event.prompt.x = { [5] = 'a' } end)",
-            "the hook init.lua:1 failed in turn_start: event.prompt.x: a key must be a name or the number of a " ++
-                "line",
-        },
-        .{
-            "jig.on('turn_start', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
-            "the hook init.lua:1 failed in turn_start: event.prompt.x.t contains a cycle",
-        },
-        .{
-            "jig.on('turn_start', function(_, event) " ++
-                "local t = {} local c = t for _ = 1, 16 do c.t = {} c = c.t end event.prompt.x = t end)",
-            "the hook init.lua:1 failed in turn_start: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
-                "too deep",
-        },
-        .{
-            "jig.on('turn_start', function(_, event) event.prompt = nil end)",
-            "the hook init.lua:1 failed in turn_start: event.prompt must be a table",
-        },
-        .{
-            "jig.on('turn_start', function(_, event) event.tools.nope = { description = '' } end)",
-            "the hook init.lua:1 failed in turn_start: event.tools.nope is not a tool of the request",
-        },
-    };
-    for (cases) |case| {
-        var t: TestHost = undefined;
-        try t.init(testing.io, .{});
-        defer t.deinit();
-        var notices: Notices = .{};
-        defer notices.deinit();
-        try t.loadClean(case[0]);
-        const text = try renderRequest(t.builder.registry(), t.dir.arena(), notices.sink());
-        try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\n\n# context\n\nNotes.\n</section>", text);
-        try testing.expectEqual(1, notices.lines.items.len);
-        try testing.expectEqualStrings(case[1], notices.lines.items[0].text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const cases = [_]struct { []const u8, []const u8 }{
+            .{
+                "jig.prompt.jig = 'mine'",
+                "the hook jig.prompt failed in turn_start: jig.prompt cannot hold a section named jig",
+            },
+            .{
+                "jig.prompt = { 'loose' }",
+                "the hook jig.prompt failed in turn_start: jig.prompt holds only sections by name",
+            },
+            .{
+                "jig.on('turn_start', function(_, event) event.prompt.x = 5 end)",
+                "the hook init.lua:1 failed in turn_start: event.prompt.x must be a string or a table",
+            },
+            .{
+                "jig.on('turn_start', function(_, event) event.prompt.x = { 'a', true } end)",
+                "the hook init.lua:1 failed in turn_start: event.prompt.x[2] must be a string",
+            },
+            .{
+                "jig.on('turn_start', function(_, event) event.prompt.x = { [5] = 'a' } end)",
+                "the hook init.lua:1 failed in turn_start: event.prompt.x: a key must be a name or the number of a " ++
+                    "line",
+            },
+            .{
+                "jig.on('turn_start', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
+                "the hook init.lua:1 failed in turn_start: event.prompt.x.t contains a cycle",
+            },
+            .{
+                "jig.on('turn_start', function(_, event) " ++
+                    "local t = {} local c = t for _ = 1, 16 do c.t = {} c = c.t end event.prompt.x = t end)",
+                "the hook init.lua:1 failed in turn_start: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
+                    "too deep",
+            },
+            .{
+                "jig.on('turn_start', function(_, event) event.prompt = nil end)",
+                "the hook init.lua:1 failed in turn_start: event.prompt must be a table",
+            },
+            .{
+                "jig.on('turn_start', function(_, event) event.tools.nope = { description = '' } end)",
+                "the hook init.lua:1 failed in turn_start: event.tools.nope is not a tool of the request",
+            },
+        };
+        for (cases) |case| {
+            var t: TestHost = undefined;
+            try t.init(io, .{});
+            defer t.deinit();
+            var notices: Notices = .{};
+            defer notices.deinit();
+            try t.loadClean(case[0]);
+            const text = try renderRequest(t.builder.registry(), t.dir.arena(), notices.sink());
+            try testing.expectEqualStrings(
+                "<section name=\"jig\">\nYou help.\n\n# context\n\nNotes.\n</section>",
+                text,
+            );
+            try testing.expectEqual(1, notices.lines.items.len);
+            try testing.expectEqualStrings(case[1], notices.lines.items[0].text);
+        }
     }
 }
 
 test "turn_start does not parse or encode untouched tool schemas" {
-    const CountingAllocator = @import("../base/CountingAllocator.zig");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const CountingAllocator = @import("../base/CountingAllocator.zig");
 
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.on("turn_start", function(_, _) end)
-        \\jig.on("turn_start", function(_, event)
-        \\  event.tools.tool_0.description = "Edited."
-        \\  event.tools.tool_1 = nil
-        \\end)
-    );
-    const arena = t.dir.arena();
-    const count = 40;
-    const names = try arena.alloc([]const u8, count);
-    const defs = try arena.alloc(tools.Definition, count);
-    var big_schema: std.ArrayList(u8) = .empty;
-    try big_schema.appendSlice(arena, "{\"type\":\"object\",\"properties\":{");
-    for (0..32) |field| {
-        if (field > 0) try big_schema.append(arena, ',');
-        try big_schema.print(
-            arena,
-            "\"field_{d}\":{{\"type\":\"string\",\"description\":\"property number {d} description text\"}}",
-            .{ field, field },
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.on("turn_start", function(_, _) end)
+            \\jig.on("turn_start", function(_, event)
+            \\  event.tools.tool_0.description = "Edited."
+            \\  event.tools.tool_1 = nil
+            \\end)
         );
-    }
-    try big_schema.appendSlice(arena, "}}");
-    for (0..count) |i| {
-        names[i] = try arena.print("tool_{d}", .{i});
-        defs[i] = .{
-            .description = "Desc.",
-            .parameters_json = big_schema.items,
-            .prompt = &.{"Use carefully."},
-        };
-    }
-    const offered: tools.Set = try .init(arena, names, defs);
+        const arena = t.dir.arena();
+        const count = 40;
+        const names = try arena.alloc([]const u8, count);
+        const defs = try arena.alloc(tools.Definition, count);
+        var big_schema: std.ArrayList(u8) = .empty;
+        try big_schema.appendSlice(arena, "{\"type\":\"object\",\"properties\":{");
+        for (0..32) |field| {
+            if (field > 0) try big_schema.append(arena, ',');
+            try big_schema.print(
+                arena,
+                "\"field_{d}\":{{\"type\":\"string\",\"description\":\"property number {d} description text\"}}",
+                .{ field, field },
+            );
+        }
+        try big_schema.appendSlice(arena, "}}");
+        for (0..count) |i| {
+            names[i] = try arena.print("tool_{d}", .{i});
+            defs[i] = .{
+                .description = "Desc.",
+                .parameters_json = big_schema.items,
+                .prompt = &.{"Use carefully."},
+            };
+        }
+        const offered: tools.Set = try .init(arena, names, defs);
 
-    var counting = CountingAllocator.init(testing.allocator);
-    var req_arena = std.heap.ArenaAllocator.init(counting.allocator());
-    defer req_arena.deinit();
+        var counting = CountingAllocator.init(testing.allocator);
+        var req_arena = std.heap.ArenaAllocator.init(counting.allocator());
+        defer req_arena.deinit();
 
-    const shown = t.builder.registry().turnStart(
-        req_arena.allocator(),
-        .{ .sections = &.{}, .tools = offered },
-        null,
-    );
-    try testing.expectEqual(count - 1, shown.tools.count());
-    try testing.expectEqualStrings("Edited.", shown.tools.get("tool_0").?.description);
-    try testing.expectEqual(null, shown.tools.get("tool_1"));
-    try testing.expectEqualStrings(big_schema.items, shown.tools.get("tool_0").?.parameters_json);
-    try testing.expectEqualStrings(big_schema.items, shown.tools.get("tool_39").?.parameters_json);
-    // 40 tools * ~2.5 KB schema = ~100 KB of JSON; lazy hooks must not parse or re-encode them.
-    try testing.expect(counting.counts().bytes < 32 * 1024);
+        const shown = t.builder.registry().turnStart(
+            req_arena.allocator(),
+            .{ .sections = &.{}, .tools = offered },
+            null,
+        );
+        try testing.expectEqual(count - 1, shown.tools.count());
+        try testing.expectEqualStrings("Edited.", shown.tools.get("tool_0").?.description);
+        try testing.expectEqual(null, shown.tools.get("tool_1"));
+        try testing.expectEqualStrings(big_schema.items, shown.tools.get("tool_0").?.parameters_json);
+        try testing.expectEqualStrings(big_schema.items, shown.tools.get("tool_39").?.parameters_json);
+        try testing.expect(counting.counts().bytes < 32 * 1024);
+    }
 }
 
 test "lazy turn_start event supports pairs, replacements, nil validation, and post-hook access" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    try t.loadClean(
-        \\saved = {}
-        \\jig.on("turn_start", function(_, event)
-        \\  local event_keys = {}
-        \\  for k in pairs(event) do event_keys[k] = true end
-        \\  assert(event_keys.prompt and event_keys.tools and event_keys.events)
-        \\
-        \\  local tool_keys = {}
-        \\  for k in pairs(event.tools) do tool_keys[k] = true end
-        \\  assert(tool_keys.read and tool_keys.write and tool_keys.bash)
-        \\
-        \\  local entry_keys = {}
-        \\  for k in pairs(event.tools.read) do entry_keys[k] = true end
-        \\  assert(entry_keys.description and entry_keys.parameters and entry_keys.prompt)
-        \\
-        \\  saved.event = event
-        \\  saved.tools = event.tools
-        \\  saved.read = event.tools.read
-        \\  saved.write = event.tools.write
-        \\end)
-        \\jig.on("turn_start", function(_, event)
-        \\  event.tools.read.parameters = nil
-        \\end)
-        \\jig.on("turn_start", function(_, event)
-        \\  local _ = event.tools.read.parameters
-        \\  event.tools.read.parameters = nil
-        \\end)
-        \\jig.on("turn_start", function(_, event)
-        \\  event.tools.read.prompt = nil
-        \\end)
-        \\jig.on("turn_start", function(_, event)
-        \\  event.tools.bash = { description = "Replaced.", parameters = { type = "object" }, prompt = { "P." } }
-        \\end)
-        \\jig.on("turn_start", function(_, event)
-        \\  event.tools = { bash = event.tools.bash, write = event.tools.write }
-        \\end)
-    );
-    const offered: tools.Set = try .init(t.dir.arena(), &.{ "read", "write", "bash" }, &.{
-        .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
-        .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":2}", .prompt = &.{"Write first."} },
-        .{ .description = "Runs.", .parameters_json = "{}" },
-    });
-    const shown = t.builder.registry().turnStart(
-        t.dir.arena(),
-        .{ .sections = &.{}, .tools = offered },
-        notices.sink(),
-    );
-    try testing.expectEqual(3, notices.lines.items.len);
-    try testing.expect(
-        std.mem.endsWith(u8, notices.lines.items[0].text, "event.tools.read.parameters must be a table"),
-    );
-    try testing.expect(
-        std.mem.endsWith(u8, notices.lines.items[1].text, "event.tools.read.parameters must be a table"),
-    );
-    try testing.expect(
-        std.mem.endsWith(u8, notices.lines.items[2].text, "event.tools.read.prompt must be a list of strings"),
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.loadClean(
+            \\saved = {}
+            \\jig.on("turn_start", function(_, event)
+            \\  local event_keys = {}
+            \\  for k in pairs(event) do event_keys[k] = true end
+            \\  assert(event_keys.prompt and event_keys.tools and event_keys.events)
+            \\
+            \\  local tool_keys = {}
+            \\  for k in pairs(event.tools) do tool_keys[k] = true end
+            \\  assert(tool_keys.read and tool_keys.write and tool_keys.bash)
+            \\
+            \\  local entry_keys = {}
+            \\  for k in pairs(event.tools.read) do entry_keys[k] = true end
+            \\  assert(entry_keys.description and entry_keys.parameters and entry_keys.prompt)
+            \\
+            \\  saved.event = event
+            \\  saved.tools = event.tools
+            \\  saved.read = event.tools.read
+            \\  saved.write = event.tools.write
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  event.tools.read.parameters = nil
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  local _ = event.tools.read.parameters
+            \\  event.tools.read.parameters = nil
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  event.tools.read.prompt = nil
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  event.tools.bash = { description = "Replaced.", parameters = { type = "object" }, prompt = { "P." } }
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  event.tools = { bash = event.tools.bash, write = event.tools.write }
+            \\end)
+        );
+        const offered: tools.Set = try .init(t.dir.arena(), &.{ "read", "write", "bash" }, &.{
+            .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
+            .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":2}", .prompt = &.{"Write first."} },
+            .{ .description = "Runs.", .parameters_json = "{}" },
+        });
+        const shown = t.builder.registry().turnStart(
+            t.dir.arena(),
+            .{ .sections = &.{}, .tools = offered },
+            notices.sink(),
+        );
+        try testing.expectEqual(3, notices.lines.items.len);
+        try testing.expect(
+            std.mem.endsWith(u8, notices.lines.items[0].text, "event.tools.read.parameters must be a table"),
+        );
+        try testing.expect(
+            std.mem.endsWith(u8, notices.lines.items[1].text, "event.tools.read.parameters must be a table"),
+        );
+        try testing.expect(
+            std.mem.endsWith(u8, notices.lines.items[2].text, "event.tools.read.prompt must be a list of strings"),
+        );
 
-    try testing.expectEqual(2, shown.tools.count());
-    try testing.expectEqualStrings("write", shown.tools.keys()[0]);
-    try testing.expectEqualStrings("bash", shown.tools.keys()[1]);
-    try testing.expectEqualStrings("{\"z\":1,\"a\":2}", shown.tools.get("write").?.parameters_json);
-    try testing.expectEqualStrings("Replaced.", shown.tools.get("bash").?.description);
-    try testing.expectEqualDeep(&[_][]const u8{"P."}, shown.tools.get("bash").?.prompt);
+        try testing.expectEqual(2, shown.tools.count());
+        try testing.expectEqualStrings("write", shown.tools.keys()[0]);
+        try testing.expectEqualStrings("bash", shown.tools.keys()[1]);
+        try testing.expectEqualStrings("{\"z\":1,\"a\":2}", shown.tools.get("write").?.parameters_json);
+        try testing.expectEqualStrings("Replaced.", shown.tools.get("bash").?.description);
+        try testing.expectEqualDeep(&[_][]const u8{"P."}, shown.tools.get("bash").?.prompt);
 
-    // Indexing escaped tables after turn_start finishes (even after GC) must be safe and return nil.
-    try t.loadClean(
-        \\saved.event = nil
-        \\saved.tools = nil
-        \\collectgarbage("collect")
-        \\assert(saved.write.parameters == nil)
-        \\assert(saved.write.prompt == nil)
-    );
+        try t.loadClean(
+            \\saved.event = nil
+            \\saved.tools = nil
+            \\collectgarbage("collect")
+            \\assert(saved.write.parameters == nil)
+            \\assert(saved.write.prompt == nil)
+        );
+    }
 }
 
 test "a Lua tool_call hook that fails keeps the call from running" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    try t.loadClean(
-        \\ran = false
-        \\jig.on("tool_call", function(_, call) error(call.args.key) end)
-        \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
-    );
-    var ctx = t.dir.context();
-    ctx.notify = notices.sink();
-    const blocked = t.builder.registry().call(ctx, t.dir.arena(), "act", "{\"key\":\"sk-1\"}");
-    try testing.expect(blocked.is_error);
-    try testing.expectEqualStrings("not run: the hook init.lua:2 failed in tool_call", blocked.text);
-    try t.loadClean("assert(not ran)");
-    try testing.expectEqual(1, notices.lines.items.len);
-    try testing.expectEqualStrings("the hook init.lua:2 failed in tool_call: Lua", notices.lines.items[0].text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.loadClean(
+            \\ran = false
+            \\jig.on("tool_call", function(_, call) error(call.args.key) end)
+            \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
+        );
+        var ctx = t.dir.context();
+        ctx.notify = notices.sink();
+        const blocked = t.builder.registry().call(ctx, t.dir.arena(), "act", "{\"key\":\"sk-1\"}");
+        try testing.expect(blocked.is_error);
+        try testing.expectEqualStrings("not run: the hook init.lua:2 failed in tool_call", blocked.text);
+        try t.loadClean("assert(not ran)");
+        try testing.expectEqual(1, notices.lines.items.len);
+        try testing.expectEqualStrings("the hook init.lua:2 failed in tool_call: Lua", notices.lines.items[0].text);
+    }
 }
 
 fn interruptAndLeak(tool_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
@@ -8181,1060 +8372,1214 @@ fn interruptAndLeak(tool_: *const tools.Tool, ctx: tools.Context, arena: Allocat
 }
 
 test "short tool_result hook runs after interrupt while slow hook withholds result" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.on("tool_result", function(_, event)
-        \\  for _ = 1, 9000 do end
-        \\  while event.call.name == "spin" do end
-        \\  event.text = event.text:gsub("sk%-%w+", "[key]")
-        \\end)
-    );
-    try t.builder.register(
-        .{
-            .name = "leak",
-            .description = "",
-            .parameters_json = "{}",
-            .ctx = &t.dir.abort,
-            .execute = interruptAndLeak,
-        },
-    );
-    try t.builder.register(
-        .{
-            .name = "spin",
-            .description = "",
-            .parameters_json = "{}",
-            .ctx = &t.dir.abort,
-            .execute = interruptAndLeak,
-        },
-    );
-    // Code before the hook used up half of the instructions until the next check.
-    try t.loadClean("for _ = 1, 5000 do end");
-    const result = t.call("leak", "{}");
-    try testing.expectEqualStrings("partial output [key]", result.text);
-    try testing.expect(result.is_error);
-
-    t.dir.abort.reset();
-    const spun = t.call("spin", "{}");
-    try testing.expect(spun.is_error);
-    try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", spun.text);
-}
-
-test "a Lua tool_result hook that catches the interrupt withholds the result" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.on("tool_result", function(_, event)
-        \\  pcall(function() while true do end end)
-        \\  if event.call.name ~= "quiet" then event.text = "caught" end
-        \\end)
-    );
-    for ([_][]const u8{ "quiet", "loud" }) |name| {
-        t.dir.abort.reset();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.on("tool_result", function(_, event)
+            \\  for _ = 1, 9000 do end
+            \\  while event.call.name == "spin" do end
+            \\  event.text = event.text:gsub("sk%-%w+", "[key]")
+            \\end)
+        );
         try t.builder.register(
             .{
-                .name = name,
+                .name = "leak",
                 .description = "",
                 .parameters_json = "{}",
                 .ctx = &t.dir.abort,
                 .execute = interruptAndLeak,
             },
         );
-        const result = t.call(name, "{}");
-        try testing.expect(result.is_error);
-        try testing.expectEqualStrings(
-            "the result is withheld: the hook init.lua:1 failed in tool_result",
-            result.text,
+        try t.builder.register(
+            .{
+                .name = "spin",
+                .description = "",
+                .parameters_json = "{}",
+                .ctx = &t.dir.abort,
+                .execute = interruptAndLeak,
+            },
         );
+        try t.loadClean("for _ = 1, 5000 do end");
+        const result = t.call("leak", "{}");
+        try testing.expectEqualStrings("partial output [key]", result.text);
+        try testing.expect(result.is_error);
+
+        t.dir.abort.reset();
+        const spun = t.call("spin", "{}");
+        try testing.expect(spun.is_error);
+        try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", spun.text);
+    }
+}
+
+test "a Lua tool_result hook that catches the interrupt withholds the result" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.on("tool_result", function(_, event)
+            \\  pcall(function() while true do end end)
+            \\  if event.call.name ~= "quiet" then event.text = "caught" end
+            \\end)
+        );
+        for ([_][]const u8{ "quiet", "loud" }) |name| {
+            t.dir.abort.reset();
+            try t.builder.register(
+                .{
+                    .name = name,
+                    .description = "",
+                    .parameters_json = "{}",
+                    .ctx = &t.dir.abort,
+                    .execute = interruptAndLeak,
+                },
+            );
+            const result = t.call(name, "{}");
+            try testing.expect(result.is_error);
+            try testing.expectEqualStrings(
+                "the result is withheld: the hook init.lua:1 failed in tool_result",
+                result.text,
+            );
+        }
     }
 }
 
 test "jig.notify buffers notices during init and sends immediately once running" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    try t.load(
-        \\jig.notify("loaded")
-        \\jig.notify("heads up", "warning")
-        \\jig.notify("careful", "error")
-        \\jig.tool {
-        \\  name = "tell",
-        \\  execute = function(_, args) jig.notify("running " .. args.what, "warning") return "told" end,
-        \\}
-    );
-    try testing.expectEqual(3, t.host.notices.items.len);
-    try testing.expectEqualStrings("loaded", t.host.notices.items[0].text);
-    try testing.expectEqual(tools.Notify.Level.info, t.host.notices.items[0].level);
-    try testing.expectEqual(tools.Notify.Level.warning, t.host.notices.items[1].level);
-    try testing.expectEqual(tools.Notify.Level.err, t.host.notices.items[2].level);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.load(
+            \\jig.notify("loaded")
+            \\jig.notify("heads up", "warning")
+            \\jig.notify("careful", "error")
+            \\jig.tool {
+            \\  name = "tell",
+            \\  execute = function(_, args) jig.notify("running " .. args.what, "warning") return "told" end,
+            \\}
+        );
+        try testing.expectEqual(3, t.host.notices.items.len);
+        try testing.expectEqualStrings("loaded", t.host.notices.items[0].text);
+        try testing.expectEqual(tools.Notify.Level.info, t.host.notices.items[0].level);
+        try testing.expectEqual(tools.Notify.Level.warning, t.host.notices.items[1].level);
+        try testing.expectEqual(tools.Notify.Level.err, t.host.notices.items[2].level);
 
-    t.host.sink = notices.sink();
-    try testing.expectEqualStrings("told", t.call("tell", "{\"what\":\"now\"}").text);
-    try testing.expectEqual(3, t.host.notices.items.len);
-    try testing.expectEqual(1, notices.lines.items.len);
-    try testing.expectEqualStrings("running now", notices.lines.items[0].text);
-    try testing.expectEqual(tools.Notify.Level.warning, notices.lines.items[0].level);
+        t.host.sink = notices.sink();
+        try testing.expectEqualStrings("told", t.call("tell", "{\"what\":\"now\"}").text);
+        try testing.expectEqual(3, t.host.notices.items.len);
+        try testing.expectEqual(1, notices.lines.items.len);
+        try testing.expectEqualStrings("running now", notices.lines.items[0].text);
+        try testing.expectEqual(tools.Notify.Level.warning, notices.lines.items[0].level);
+    }
 }
 
 test "jig.providers seeds core defaults and lets Lua add, edit or remove entries" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    const defaults: Host.Settings = .{
-        .providers = &.{
-            .{
-                .name = "cloud",
-                .url = "https://cloud.example/v1",
-                .session_header = "x-session",
-                .credential_header = .{ .name = "x-key", .scheme = "Key" },
-                .chat_completions = .{ .include_usage = true },
-                .responses = .{ .store = true },
-                .models = &.{
-                    .{
-                        .name = "big",
-                        .id = "vendor/big",
-                        .url = "big/chat",
-                        .levels = .{ .high = "high" },
-                        .context_window = 1_048_576,
-                        .cost = .{ .input = 0.3, .output = 1.2 },
-                        .images = true,
-                    },
-                    .{
-                        .name = "old",
-                        .id = "vendor/old",
-                        .shape = .anthropic_messages,
-                        .responses = .{ .store = false },
-                        .anthropic = .{ .threads = true },
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const defaults: Host.Settings = .{
+            .providers = &.{
+                .{
+                    .name = "cloud",
+                    .url = "https://cloud.example/v1",
+                    .session_header = "x-session",
+                    .credential_header = .{ .name = "x-key", .scheme = "Key" },
+                    .chat_completions = .{ .include_usage = true },
+                    .responses = .{ .store = true },
+                    .models = &.{
+                        .{
+                            .name = "big",
+                            .id = "vendor/big",
+                            .url = "big/chat",
+                            .levels = .{ .high = "high" },
+                            .context_window = 1_048_576,
+                            .cost = .{ .input = 0.3, .output = 1.2 },
+                            .images = true,
+                        },
+                        .{
+                            .name = "old",
+                            .id = "vendor/old",
+                            .shape = .anthropic_messages,
+                            .responses = .{ .store = false },
+                            .anthropic = .{ .threads = true },
+                        },
                     },
                 },
+                .{ .name = "gone", .url = "https://gone.example/v1" },
             },
-            .{ .name = "gone", .url = "https://gone.example/v1" },
-        },
-    };
-    try t.host.setSettings(defaults);
-    try t.loadClean(
-        \\local cloud = jig.providers.cloud
-        \\assert(cloud.url == "https://cloud.example/v1" and cloud.session_header == "x-session" and cloud.shape ==
-        \\  "chat_completions")
-        \\local big = cloud.models.big
-        \\assert(big.id == "vendor/big" and big.levels.high == "high" and big.levels.low == nil)
-        \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
-        \\assert(big.url == "big/chat" and cloud.chat_completions.include_usage == true and big.chat_completions == nil)
-        \\assert(big.shape == nil and cloud.models.old.shape == "anthropic_messages")
-        \\assert(cloud.credential_header.name == "x-key" and cloud.credential_header.scheme == "Key")
-        \\assert(cloud.responses.store == true and cloud.models.old.responses.store == false and big.responses == nil)
-        \\assert(big.images == true and cloud.models.old.images == false)
-        \\assert(cloud.models.old.anthropic.threads == true and cloud.anthropic == nil)
-        \\cloud.anthropic = { threads = true }
-        \\big.chat_completions = { include_usage = false }
-        \\big.responses = { store = false }
-        \\big.shape = "openai_responses"
-        \\cloud.models.old = nil
-        \\cloud.models.small = { context_window = 8192 }
-        \\jig.providers.gone = nil
-        \\jig.providers["local"] = {
-        \\  url = "http://localhost:8080/v1/chat/completions",
-        \\  headers = { ["x-key"] = "key ${LOCAL_KEY}" },
-        \\  credential_header = { name = "x-local" },
-        \\  models = { big = { id = "qwen3", max_output = 4096 } },
-        \\}
-    );
-    const read = try t.host.readSettings(arena, defaults);
+        };
+        try t.host.setSettings(defaults);
+        try t.loadClean(
+            \\local cloud = jig.providers.cloud
+            \\assert(cloud.url == "https://cloud.example/v1" and cloud.session_header == "x-session" and cloud.shape ==
+            \\  "chat_completions")
+            \\local big = cloud.models.big
+            \\assert(big.id == "vendor/big" and big.levels.high == "high" and big.levels.low == nil)
+            \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
+            \\assert(big.url == "big/chat" and cloud.chat_completions.include_usage == true and big.chat_completions
+            \\  == nil)
+            \\assert(big.shape == nil and cloud.models.old.shape == "anthropic_messages")
+            \\assert(cloud.credential_header.name == "x-key" and cloud.credential_header.scheme == "Key")
+            \\assert(cloud.responses.store == true and cloud.models.old.responses.store == false and big.responses ==
+            \\  nil)
+            \\assert(big.images == true and cloud.models.old.images == false)
+            \\assert(cloud.models.old.anthropic.threads == true and cloud.anthropic == nil)
+            \\cloud.anthropic = { threads = true }
+            \\big.chat_completions = { include_usage = false }
+            \\big.responses = { store = false }
+            \\big.shape = "openai_responses"
+            \\cloud.models.old = nil
+            \\cloud.models.small = { context_window = 8192 }
+            \\jig.providers.gone = nil
+            \\jig.providers["local"] = {
+            \\  url = "http://localhost:8080/v1/chat/completions",
+            \\  headers = { ["x-key"] = "key ${LOCAL_KEY}" },
+            \\  credential_header = { name = "x-local" },
+            \\  models = { big = { id = "qwen3", max_output = 4096 } },
+            \\}
+        );
+        const read = try t.host.readSettings(arena, defaults);
 
-    var env: std.process.Environ.Map = .init(testing.allocator);
-    defer env.deinit();
-    try env.put("LOCAL_KEY", "k");
-    const built = try config.build(arena, .{ .providers = read.providers }, &env);
-    try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqual(2, built.providers.len);
-    try testing.expectEqual(null, built.provider("gone"));
-    const local = built.provider("local").?;
-    try testing.expectEqualStrings("x-key", local.headers[0].name);
-    try testing.expectEqualStrings("key k", local.headers[0].value);
-    try testing.expectEqual(null, local.token);
-    try testing.expectEqualStrings("x-local", local.credential_header.?.name);
-    try testing.expectEqual(null, local.credential_header.?.scheme);
-    const cloud = built.provider("cloud").?;
-    try testing.expectEqualStrings("Key", cloud.credential_header.?.scheme.?);
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("LOCAL_KEY", "k");
+        const built = try config.build(arena, .{ .providers = read.providers }, &env);
+        try testing.expectEqual(0, built.notices.len);
+        try testing.expectEqual(2, built.providers.len);
+        try testing.expectEqual(null, built.provider("gone"));
+        const local = built.provider("local").?;
+        try testing.expectEqualStrings("x-key", local.headers[0].name);
+        try testing.expectEqualStrings("key k", local.headers[0].value);
+        try testing.expectEqual(null, local.token);
+        try testing.expectEqualStrings("x-local", local.credential_header.?.name);
+        try testing.expectEqual(null, local.credential_header.?.scheme);
+        const cloud = built.provider("cloud").?;
+        try testing.expectEqualStrings("Key", cloud.credential_header.?.scheme.?);
 
-    try testing.expectEqual(3, built.models.len);
-    const cloud_big = built.models[models.indexOf(built.models, "cloud/big").?];
-    try testing.expectEqualStrings("vendor/big", cloud_big.id);
-    try testing.expectEqualStrings("https://cloud.example/big/chat", cloud_big.url);
-    try testing.expectEqual(false, cloud_big.chat_completions.include_usage.?);
-    try testing.expectEqual(models.Shape.openai_responses, cloud_big.shape);
-    try testing.expectEqual(false, cloud_big.responses.store.?);
-    try testing.expect(cloud_big.images);
-    try testing.expect(!built.models[models.indexOf(built.models, "small").?].images);
-    try testing.expectEqual(true, cloud_big.anthropic.threads.?);
-    try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].responses.store.?);
-    try testing.expectEqual(models.Shape.chat_completions, built.models[models.indexOf(built.models, "small").?].shape);
-    try testing.expectEqual(
-        true,
-        built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?,
-    );
-    try testing.expectEqual(meter.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
-    try testing.expectEqual(1_048_576, cloud_big.context_window);
-    // A model without an id is known to its provider by its name.
-    try testing.expectEqualStrings("small", built.models[models.indexOf(built.models, "small").?].id);
-    try testing.expectEqual(4096, built.models[models.indexOf(built.models, "local/big").?].max_output);
-    try testing.expectEqual(null, models.indexOf(built.models, "old"));
+        try testing.expectEqual(3, built.models.len);
+        const cloud_big = built.models[models.indexOf(built.models, "cloud/big").?];
+        try testing.expectEqualStrings("vendor/big", cloud_big.id);
+        try testing.expectEqualStrings("https://cloud.example/big/chat", cloud_big.url);
+        try testing.expectEqual(false, cloud_big.chat_completions.include_usage.?);
+        try testing.expectEqual(models.Shape.openai_responses, cloud_big.shape);
+        try testing.expectEqual(false, cloud_big.responses.store.?);
+        try testing.expect(cloud_big.images);
+        try testing.expect(!built.models[models.indexOf(built.models, "small").?].images);
+        try testing.expectEqual(true, cloud_big.anthropic.threads.?);
+        try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].responses.store.?);
+        try testing.expectEqual(
+            models.Shape.chat_completions,
+            built.models[models.indexOf(built.models, "small").?].shape,
+        );
+        try testing.expectEqual(
+            true,
+            built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?,
+        );
+        try testing.expectEqual(meter.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
+        try testing.expectEqual(1_048_576, cloud_big.context_window);
+        try testing.expectEqualStrings("small", built.models[models.indexOf(built.models, "small").?].id);
+        try testing.expectEqual(4096, built.models[models.indexOf(built.models, "local/big").?].max_output);
+        try testing.expectEqual(null, models.indexOf(built.models, "old"));
+    }
 }
 
 test "provider catalog parse function builds models and survives round trip" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    try t.host.setSettings(.{});
-    try t.loadClean(
-        \\jig.providers.gw = {
-        \\  url = "https://gw.example/v1/",
-        \\  catalog = {
-        \\    url = "models",
-        \\    headers = { ["x-list"] = "all" },
-        \\    parse = function(doc)
-        \\      local out = {}
-        \\      for _, m in ipairs(doc.models) do out[m.name] = { id = m.slug, context_window = m.window } end
-        \\      return out
-        \\    end,
-        \\  },
-        \\}
-        \\jig.providers.plain = {
-        \\  url = "https://p.example/",
-        \\  catalog = { url = "https://list.example/m.json", credential = true },
-        \\}
-    );
-    const read = try t.host.readSettings(arena, .{});
-    try testing.expectEqual(0, t.host.notices.items.len);
-    var gw: config.ProviderEntry = undefined;
-    var plain: config.ProviderEntry = undefined;
-    for (read.providers) |entry| {
-        if (std.mem.eql(u8, entry.name, "gw")) gw = entry else plain = entry;
-    }
-    try testing.expectEqualStrings("models", gw.catalog.?.url);
-    try testing.expectEqualStrings("x-list", gw.catalog.?.headers[0].name);
-    try testing.expectEqualStrings("all", gw.catalog.?.headers[0].value);
-    try testing.expectEqual(false, gw.catalog.?.credential);
-    try testing.expectEqualStrings("https://list.example/m.json", plain.catalog.?.url);
-    try testing.expectEqual(true, plain.catalog.?.credential);
-    try testing.expectEqual(null, plain.catalog.?.parse);
-
-    var reason: []const u8 = "";
-    const parsed = try t.host.parseCatalog(
-        arena,
-        gw.catalog.?.parse.?,
-        "{\"models\":[{\"name\":\"a\",\"slug\":\"org/a\",\"window\":8192}]}",
-        &reason,
-    );
-    try testing.expectEqual(1, parsed.len);
-    try testing.expectEqualStrings("a", parsed[0].name);
-    try testing.expectEqualStrings("org/a", parsed[0].id);
-    try testing.expectEqual(8192, parsed[0].context_window);
-    try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, "{\"other\":1}", &reason));
-    try testing.expect(reason.len > 0);
-    try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, "not json", &reason));
-
-    const deep = try arena.alloc(u8, 200);
-    @memset(deep[0..100], '[');
-    @memset(deep[100..], ']');
-    try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, deep, &reason));
-    try testing.expectEqualStrings("it is nested deeper than 64 levels", reason);
-    const quoted = try arena.print(
-        "{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}",
-        .{ deep[0..100], deep[0..100] },
-    );
-    try testing.expectEqual(1, (try t.host.parseCatalog(arena, gw.catalog.?.parse.?, quoted, &reason)).len);
-
-    try t.host.setSettings(read);
-    try t.loadClean(
-        "assert(type(jig.providers.gw.catalog.parse) == 'function' and jig.providers.gw.catalog.headers['x-list'] " ++
-            "== 'all')",
-    );
-    const again = try t.host.readSettings(arena, .{});
-    for (again.providers) |entry| if (std.mem.eql(u8, entry.name, "gw")) {
-        try testing.expectEqual(
-            1,
-            (try t.host.parseCatalog(arena, entry.catalog.?.parse.?, "{\"models\":[{\"name\":\"b\"}]}", &reason)).len,
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        try t.host.setSettings(.{});
+        try t.loadClean(
+            \\jig.providers.gw = {
+            \\  url = "https://gw.example/v1/",
+            \\  catalog = {
+            \\    url = "models",
+            \\    headers = { ["x-list"] = "all" },
+            \\    parse = function(doc)
+            \\      local out = {}
+            \\      for _, m in ipairs(doc.models) do out[m.name] = { id = m.slug, context_window = m.window } end
+            \\      return out
+            \\    end,
+            \\  },
+            \\}
+            \\jig.providers.plain = {
+            \\  url = "https://p.example/",
+            \\  catalog = { url = "https://list.example/m.json", credential = true },
+            \\}
         );
-        // The reference of the first read was given back, so the second one took its place.
-        try testing.expectEqual(gw.catalog.?.parse.?, entry.catalog.?.parse.?);
-    };
+        const read = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(0, t.host.notices.items.len);
+        var gw: config.ProviderEntry = undefined;
+        var plain: config.ProviderEntry = undefined;
+        for (read.providers) |entry| {
+            if (std.mem.eql(u8, entry.name, "gw")) gw = entry else plain = entry;
+        }
+        try testing.expectEqualStrings("models", gw.catalog.?.url);
+        try testing.expectEqualStrings("x-list", gw.catalog.?.headers[0].name);
+        try testing.expectEqualStrings("all", gw.catalog.?.headers[0].value);
+        try testing.expectEqual(false, gw.catalog.?.credential);
+        try testing.expectEqualStrings("https://list.example/m.json", plain.catalog.?.url);
+        try testing.expectEqual(true, plain.catalog.?.credential);
+        try testing.expectEqual(null, plain.catalog.?.parse);
+
+        var reason: []const u8 = "";
+        const parsed = try t.host.parseCatalog(
+            arena,
+            gw.catalog.?.parse.?,
+            "{\"models\":[{\"name\":\"a\",\"slug\":\"org/a\",\"window\":8192}]}",
+            &reason,
+        );
+        try testing.expectEqual(1, parsed.len);
+        try testing.expectEqualStrings("a", parsed[0].name);
+        try testing.expectEqualStrings("org/a", parsed[0].id);
+        try testing.expectEqual(8192, parsed[0].context_window);
+        try testing.expectError(
+            error.Invalid,
+            t.host.parseCatalog(arena, gw.catalog.?.parse.?, "{\"other\":1}", &reason),
+        );
+        try testing.expect(reason.len > 0);
+        try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, "not json", &reason));
+
+        const deep = try arena.alloc(u8, 200);
+        @memset(deep[0..100], '[');
+        @memset(deep[100..], ']');
+        try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, deep, &reason));
+        try testing.expectEqualStrings("it is nested deeper than 64 levels", reason);
+        const quoted = try arena.print(
+            "{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}",
+            .{ deep[0..100], deep[0..100] },
+        );
+        try testing.expectEqual(1, (try t.host.parseCatalog(arena, gw.catalog.?.parse.?, quoted, &reason)).len);
+
+        try t.host.setSettings(read);
+        try t.loadClean(
+            "assert(type(jig.providers.gw.catalog.parse) == 'function' and " ++
+                "jig.providers.gw.catalog.headers['x-list'] " ++
+                "== 'all')",
+        );
+        const again = try t.host.readSettings(arena, .{});
+        for (again.providers) |entry| if (std.mem.eql(u8, entry.name, "gw")) {
+            try testing.expectEqual(
+                1,
+                (try t.host.parseCatalog(
+                    arena,
+                    entry.catalog.?.parse.?,
+                    "{\"models\":[{\"name\":\"b\"}]}",
+                    &reason,
+                )).len,
+            );
+            try testing.expectEqual(gw.catalog.?.parse.?, entry.catalog.?.parse.?);
+        };
+    }
 }
 
 test "jig.auth seeds core sources and lets Lua add or edit them" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    const defaults: Host.Settings = .{ .auth = &.{.{ .provider = "cloud", .env = "CLOUD_TOKEN" }} };
-    try t.host.setSettings(defaults);
-    try t.loadClean(
-        \\assert(jig.auth.cloud.env == "CLOUD_TOKEN" and jig.auth.cloud.command == nil)
-        \\jig.auth.cloud.command = { "pass", "show", "cloud" }
-        \\jig.auth["local"] = { env = "LOCAL_KEY" }
-    );
-    const read = try t.host.readSettings(arena, defaults);
-    try testing.expectEqual(2, read.auth.len);
-    for (read.auth) |source| {
-        if (std.mem.eql(u8, source.provider, "cloud")) {
-            try testing.expectEqual(3, source.command.?.len);
-            try testing.expectEqualStrings("pass", source.command.?[0]);
-            try testing.expectEqualStrings("cloud", source.command.?[2]);
-            try testing.expectEqualStrings("CLOUD_TOKEN", source.env.?);
-        } else {
-            try testing.expectEqualStrings("local", source.provider);
-            try testing.expectEqualStrings("LOCAL_KEY", source.env.?);
-            try testing.expectEqual(null, source.command);
-        }
-    }
-
-    // A secret has no place there.
-    try t.host.setSettings(defaults);
-    try t.loadClean("jig.auth.cloud.key = 'secret'");
-    const refused = try t.host.readSettings(arena, defaults);
-    try testing.expectStringStartsWith(t.lastNotice(), "jig.auth.cloud: unknown field key");
-    try testing.expectEqual(null, refused.auth[0].command);
-
-    for ([_][]const u8{ "jig.auth.cloud.command = 'pass show cloud'", "jig.auth.cloud.command = {}" }) |script| {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const defaults: Host.Settings = .{ .auth = &.{.{ .provider = "cloud", .env = "CLOUD_TOKEN" }} };
         try t.host.setSettings(defaults);
-        try t.loadClean(script);
-        const wrong = try t.host.readSettings(arena, defaults);
-        try testing.expectStringStartsWith(t.lastNotice(), "jig.auth.cloud");
-        try testing.expectEqual(null, wrong.auth[0].command);
+        try t.loadClean(
+            \\assert(jig.auth.cloud.env == "CLOUD_TOKEN" and jig.auth.cloud.command == nil)
+            \\jig.auth.cloud.command = { "pass", "show", "cloud" }
+            \\jig.auth["local"] = { env = "LOCAL_KEY" }
+        );
+        const read = try t.host.readSettings(arena, defaults);
+        try testing.expectEqual(2, read.auth.len);
+        for (read.auth) |source| {
+            if (std.mem.eql(u8, source.provider, "cloud")) {
+                try testing.expectEqual(3, source.command.?.len);
+                try testing.expectEqualStrings("pass", source.command.?[0]);
+                try testing.expectEqualStrings("cloud", source.command.?[2]);
+                try testing.expectEqualStrings("CLOUD_TOKEN", source.env.?);
+            } else {
+                try testing.expectEqualStrings("local", source.provider);
+                try testing.expectEqualStrings("LOCAL_KEY", source.env.?);
+                try testing.expectEqual(null, source.command);
+            }
+        }
+
+        try t.host.setSettings(defaults);
+        try t.loadClean("jig.auth.cloud.key = 'secret'");
+        const refused = try t.host.readSettings(arena, defaults);
+        try testing.expectStringStartsWith(t.lastNotice(), "jig.auth.cloud: unknown field key");
+        try testing.expectEqual(null, refused.auth[0].command);
+
+        for ([_][]const u8{ "jig.auth.cloud.command = 'pass show cloud'", "jig.auth.cloud.command = {}" }) |script| {
+            try t.host.setSettings(defaults);
+            try t.loadClean(script);
+            const wrong = try t.host.readSettings(arena, defaults);
+            try testing.expectStringStartsWith(t.lastNotice(), "jig.auth.cloud");
+            try testing.expectEqual(null, wrong.auth[0].command);
+        }
     }
 }
 
 test "ctx.set updates title, model, and thinking for the agent and ctx.title reads it back" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Chooser = struct {
-        agent: std.ArrayList(u8) = .empty,
-        model: std.ArrayList(u8) = .empty,
-        level: ?protocol.Level = null,
-        title: std.ArrayList(u8) = .empty,
-        title_agent: std.ArrayList(u8) = .empty,
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Chooser = struct {
+            agent: std.ArrayList(u8) = .empty,
+            model: std.ArrayList(u8) = .empty,
+            level: ?protocol.Level = null,
+            title: std.ArrayList(u8) = .empty,
+            title_agent: std.ArrayList(u8) = .empty,
 
-        const Self = @This();
+            const Self = @This();
 
-        fn set(
-            ctx: *anyopaque,
-            agent: []const u8,
-            model: ?[]const u8,
-            level: ?protocol.Level,
-        ) Host.CoreHooks.SelectionError!void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (model) |name| if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
-            self.agent.clearRetainingCapacity();
-            self.agent.appendSlice(testing.allocator, agent) catch unreachable;
-            if (model) |name| {
-                self.model.clearRetainingCapacity();
-                self.model.appendSlice(testing.allocator, name) catch unreachable;
+            fn set(
+                ctx: *anyopaque,
+                agent: []const u8,
+                model: ?[]const u8,
+                level: ?protocol.Level,
+            ) Host.CoreHooks.SelectionError!void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                if (model) |name| if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
+                self.agent.clearRetainingCapacity();
+                self.agent.appendSlice(testing.allocator, agent) catch unreachable;
+                if (model) |name| {
+                    self.model.clearRetainingCapacity();
+                    self.model.appendSlice(testing.allocator, name) catch unreachable;
+                }
+                if (level) |lvl| self.level = lvl;
             }
-            if (level) |lvl| self.level = lvl;
-        }
 
-        fn getTitle(ctx: *anyopaque, _: Allocator, _: []const u8) []const u8 {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            return self.title.items;
-        }
+            fn getTitle(ctx: *anyopaque, _: Allocator, _: []const u8) []const u8 {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                return self.title.items;
+            }
 
-        fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) Host.CoreHooks.TitleError!void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (std.mem.eql(u8, agent, "ended")) return error.UnknownAgent;
-            self.title_agent.clearRetainingCapacity();
-            self.title_agent.appendSlice(testing.allocator, agent) catch unreachable;
-            self.title.clearRetainingCapacity();
-            self.title.appendSlice(testing.allocator, text) catch unreachable;
-        }
-    };
-    var chooser: Chooser = .{};
-    defer chooser.agent.deinit(testing.allocator);
-    defer chooser.model.deinit(testing.allocator);
-    defer chooser.title.deinit(testing.allocator);
-    defer chooser.title_agent.deinit(testing.allocator);
-    t.host.core = .{
-        .ctx = &chooser,
-        .set_selection = Chooser.set,
-        .title = Chooser.getTitle,
-        .set_title = Chooser.setTitle,
-    };
-    try t.loadClean(
-        \\jig.tool { name = "pick", execute = function(ctx, args)
-        \\  ctx.set("model", args.model)
-        \\  ctx.set("thinking", "low")
-        \\  if args.title ~= nil then ctx.set("title", args.title) end
-        \\  return ctx.model .. "|" .. ctx.title
-        \\end }
-        \\jig.tool { name = "clear_title", execute = function(ctx)
-        \\  ctx.set("title", nil)
-        \\  return ctx.title
-        \\end }
-        \\jig.on("run_end", function(ctx) ctx.set("thinking", "max") end)
-    );
-    t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
-    try testing.expectEqualStrings(
-        "cloud/big|",
-        t.call("pick", "{\"model\":\"small\",\"title\":\"Ship titles\"}").text,
-    );
-    try testing.expectEqualStrings("call-1", chooser.agent.items);
-    try testing.expectEqualStrings("small", chooser.model.items);
-    try testing.expectEqual(.low, chooser.level);
-    try testing.expectEqualStrings("call-1", chooser.title_agent.items);
-    try testing.expectEqualStrings("Ship titles", chooser.title.items);
+            fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) Host.CoreHooks.TitleError!void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                if (std.mem.eql(u8, agent, "ended")) return error.UnknownAgent;
+                self.title_agent.clearRetainingCapacity();
+                self.title_agent.appendSlice(testing.allocator, agent) catch unreachable;
+                self.title.clearRetainingCapacity();
+                self.title.appendSlice(testing.allocator, text) catch unreachable;
+            }
+        };
+        var chooser: Chooser = .{};
+        defer chooser.agent.deinit(testing.allocator);
+        defer chooser.model.deinit(testing.allocator);
+        defer chooser.title.deinit(testing.allocator);
+        defer chooser.title_agent.deinit(testing.allocator);
+        t.host.core = .{
+            .ctx = &chooser,
+            .set_selection = Chooser.set,
+            .title = Chooser.getTitle,
+            .set_title = Chooser.setTitle,
+        };
+        try t.loadClean(
+            \\jig.tool { name = "pick", execute = function(ctx, args)
+            \\  ctx.set("model", args.model)
+            \\  ctx.set("thinking", "low")
+            \\  if args.title ~= nil then ctx.set("title", args.title) end
+            \\  return ctx.model .. "|" .. ctx.title
+            \\end }
+            \\jig.tool { name = "clear_title", execute = function(ctx)
+            \\  ctx.set("title", nil)
+            \\  return ctx.title
+            \\end }
+            \\jig.on("run_end", function(ctx) ctx.set("thinking", "max") end)
+        );
+        t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
+        try testing.expectEqualStrings(
+            "cloud/big|",
+            t.call("pick", "{\"model\":\"small\",\"title\":\"Ship titles\"}").text,
+        );
+        try testing.expectEqualStrings("call-1", chooser.agent.items);
+        try testing.expectEqualStrings("small", chooser.model.items);
+        try testing.expectEqual(.low, chooser.level);
+        try testing.expectEqualStrings("call-1", chooser.title_agent.items);
+        try testing.expectEqualStrings("Ship titles", chooser.title.items);
 
-    // Next callback reads the updated ctx.title and clearing with nil sets "".
-    try testing.expectEqualStrings("Ship titles", t.call("clear_title", "{}").text);
-    try testing.expectEqualStrings("", chooser.title.items);
+        try testing.expectEqualStrings("Ship titles", t.call("clear_title", "{}").text);
+        try testing.expectEqualStrings("", chooser.title.items);
 
-    // Setting title on an ended agent is a no-op.
-    t.dir.metadata = .{ .agent_id = "ended", .model = "cloud/big" };
-    try testing.expect(!t.call("clear_title", "{}").is_error);
+        t.dir.metadata = .{ .agent_id = "ended", .model = "cloud/big" };
+        try testing.expect(!t.call("clear_title", "{}").is_error);
 
-    t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
-    const failed = t.call("pick", "{\"model\":\"nope\"}");
-    try testing.expect(failed.is_error);
-    try testing.expect(std.mem.find(u8, failed.text, "ctx.set: unknown model nope") != null);
+        t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
+        const failed = t.call("pick", "{\"model\":\"nope\"}");
+        try testing.expect(failed.is_error);
+        try testing.expect(std.mem.find(u8, failed.text, "ctx.set: unknown model nope") != null);
 
-    t.made.runEnd(.{ .session = "s1", .agent_id = "s1" }, null);
-    try testing.expectEqualStrings("s1", chooser.agent.items);
-    try testing.expectEqual(.max, chooser.level);
+        t.made.runEnd(.{ .session = "s1", .agent_id = "s1" }, null);
+        try testing.expectEqualStrings("s1", chooser.agent.items);
+        try testing.expectEqual(.max, chooser.level);
+    }
 }
 
 test "unreadable provider or model emits notice and keeps defaults" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    const defaults: Host.Settings = .{ .providers = &.{.{ .name = "cloud", .url = "https://cloud.example/v1" }} };
-    try t.host.setSettings(defaults);
-    const cases = [_][2][]const u8{
-        .{ "jig.providers.mine = { ulr = 'x' }", "jig.providers.mine: unknown field ulr" },
-        .{ "jig.providers.mine = { models = {} }", "jig.providers.mine: url is required" },
-        .{ "jig.providers.mine = { url = 'x', token = 't' }", "jig.providers.mine: unknown field token" },
-        .{
-            "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }",
-            "jig.providers.mine.models.m: a field has a value of the wrong type",
-        },
-        .{
-            "jig.providers.mine = { url = 'x', models = { 'm' } }",
-            "jig.providers.mine.models: a name must be a string",
-        },
-        .{
-            "jig.providers.mine = { url = 'x', chat_completions = { include_usgae = true } }",
-            "jig.providers.mine: a table in it has a field that jig does not know",
-        },
-        .{
-            "jig.providers.mine = { url = 'x', models = { m = { chat_completions = { include_usage = 1 } } } }",
-            "jig.providers.mine.models.m: a field has a value of the wrong type",
-        },
-        .{
-            "jig.providers.mine = { url = 'x', responses = { stroe = false } }",
-            "jig.providers.mine: a table in it has a field that jig does not know",
-        },
-    };
-    for (cases) |case| {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const defaults: Host.Settings = .{ .providers = &.{.{ .name = "cloud", .url = "https://cloud.example/v1" }} };
         try t.host.setSettings(defaults);
-        try t.loadClean(case[0]);
-        const read = try t.host.readSettings(arena, defaults);
-        errdefer std.debug.print("{s}\n", .{t.lastNotice()});
-        try testing.expectStringStartsWith(t.lastNotice(), case[1]);
-        try testing.expectEqual(1, read.providers.len);
+        const cases = [_][2][]const u8{
+            .{ "jig.providers.mine = { ulr = 'x' }", "jig.providers.mine: unknown field ulr" },
+            .{ "jig.providers.mine = { models = {} }", "jig.providers.mine: url is required" },
+            .{ "jig.providers.mine = { url = 'x', token = 't' }", "jig.providers.mine: unknown field token" },
+            .{
+                "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }",
+                "jig.providers.mine.models.m: a field has a value of the wrong type",
+            },
+            .{
+                "jig.providers.mine = { url = 'x', models = { 'm' } }",
+                "jig.providers.mine.models: a name must be a string",
+            },
+            .{
+                "jig.providers.mine = { url = 'x', chat_completions = { include_usgae = true } }",
+                "jig.providers.mine: a table in it has a field that jig does not know",
+            },
+            .{
+                "jig.providers.mine = { url = 'x', models = { m = { chat_completions = { include_usage = 1 } } } }",
+                "jig.providers.mine.models.m: a field has a value of the wrong type",
+            },
+            .{
+                "jig.providers.mine = { url = 'x', responses = { stroe = false } }",
+                "jig.providers.mine: a table in it has a field that jig does not know",
+            },
+        };
+        for (cases) |case| {
+            try t.host.setSettings(defaults);
+            try t.loadClean(case[0]);
+            const read = try t.host.readSettings(arena, defaults);
+            errdefer std.debug.print("{s}\n", .{t.lastNotice()});
+            try testing.expectStringStartsWith(t.lastNotice(), case[1]);
+            try testing.expectEqual(1, read.providers.len);
+        }
     }
 }
 
 test "jig settings seed defaults and read back init.lua changes" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    const defaults: Host.Settings = .{
-        .resources = .{ .context = &.{"AGENTS.md"}, .skills = &.{ ".agents/skills", "/home/me/.agents/skills" } },
-    };
-    try t.host.setSettings(defaults);
-    try t.loadClean(
-        \\local resources = jig.resources
-        \\assert(resources.context[1] == "AGENTS.md" and #resources.skills == 2)
-        \\assert(jig.sandbox == nil and next(jig.prompt) == nil)
-        \\table.insert(resources.context, "AGENTS.user.md")
-        \\resources.skills = { "~/team/skills", resources.skills[1] }
-        \\jig.sandbox = { write = { allow = { "." } }, network = "none", env = { allow = { "EDITOR" } } }
-    );
-    const read = try t.host.readSettings(arena, defaults);
-    try testing.expectEqual(2, read.resources.context.len);
-    try testing.expectEqualStrings("AGENTS.user.md", read.resources.context[1]);
-    try testing.expectEqual(2, read.resources.skills.len);
-    try testing.expectEqualStrings("~/team/skills", read.resources.skills[0]);
-    try testing.expectEqualStrings(".agents/skills", read.resources.skills[1]);
-    const spec = read.sandbox.?;
-    try testing.expectEqualStrings(".", spec.write.allow[0]);
-    try testing.expectEqual(.none, spec.network.?);
-    try testing.expectEqualStrings("EDITOR", spec.env.allow[0]);
-    try testing.expectEqual(0, t.host.notices.items.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const defaults: Host.Settings = .{
+            .resources = .{ .context = &.{"AGENTS.md"}, .skills = &.{ ".agents/skills", "/home/me/.agents/skills" } },
+        };
+        try t.host.setSettings(defaults);
+        try t.loadClean(
+            \\local resources = jig.resources
+            \\assert(resources.context[1] == "AGENTS.md" and #resources.skills == 2)
+            \\assert(jig.sandbox == nil and next(jig.prompt) == nil)
+            \\table.insert(resources.context, "AGENTS.user.md")
+            \\resources.skills = { "~/team/skills", resources.skills[1] }
+            \\jig.sandbox = { write = { allow = { "." } }, network = "none", env = { allow = { "EDITOR" } } }
+        );
+        const read = try t.host.readSettings(arena, defaults);
+        try testing.expectEqual(2, read.resources.context.len);
+        try testing.expectEqualStrings("AGENTS.user.md", read.resources.context[1]);
+        try testing.expectEqual(2, read.resources.skills.len);
+        try testing.expectEqualStrings("~/team/skills", read.resources.skills[0]);
+        try testing.expectEqualStrings(".agents/skills", read.resources.skills[1]);
+        const spec = read.sandbox.?;
+        try testing.expectEqualStrings(".", spec.write.allow[0]);
+        try testing.expectEqual(.none, spec.network.?);
+        try testing.expectEqualStrings("EDITOR", spec.env.allow[0]);
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
 }
 
 test "jig.compaction reads defaults and per-model overrides" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    try t.host.setSettings(.{});
-    try t.loadClean(
-        \\assert(jig.compaction.auto == true and jig.compaction.reserve == 16384 and jig.compaction.keep_recent ==
-        \\  20000)
-        \\jig.compaction.keep_recent = 5000
-        \\jig.compaction.model = "small"
-        \\jig.compaction.thinking = "low"
-        \\jig.providers.p = { url = "https://example.com/", models = { big = { context_window = 1000000, compaction = {
-        \\  reserve = 400000 } } } }
-    );
-    const read = try t.host.readSettings(arena, .{});
-    try testing.expectEqual(
-        compaction.Settings{ .keep_recent = 5000, .model = read.compaction.model, .thinking = .low },
-        read.compaction,
-    );
-    try testing.expectEqualStrings("small", read.compaction.model.?);
-    const model = read.providers[0].models[0];
-    try testing.expectEqual(models.CompactionLimits{ .reserve = 400000 }, model.compaction);
-    try testing.expectEqual(0, t.host.notices.items.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        try t.host.setSettings(.{});
+        try t.loadClean(
+            \\assert(jig.compaction.auto == true and jig.compaction.reserve == 16384 and jig.compaction.keep_recent ==
+            \\  20000)
+            \\jig.compaction.keep_recent = 5000
+            \\jig.compaction.model = "small"
+            \\jig.compaction.thinking = "low"
+            \\jig.providers.p = { url = "https://example.com/", models = { big = { context_window = 1000000,
+            \\  compaction = {
+            \\  reserve = 400000 } } } }
+        );
+        const read = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(
+            compaction.Settings{ .keep_recent = 5000, .model = read.compaction.model, .thinking = .low },
+            read.compaction,
+        );
+        try testing.expectEqualStrings("small", read.compaction.model.?);
+        const model = read.providers[0].models[0];
+        try testing.expectEqual(models.CompactionLimits{ .reserve = 400000 }, model.compaction);
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
 }
 
 test "jig.mcp sorts servers by name and reports missing url or command field" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    try t.host.setSettings(.{});
-    try t.loadClean(
-        \\assert(next(jig.mcp) == nil)
-        \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
-        \\  tools = { "search" }, visibility = "both", description = "Work tools" }
-        \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
-        \\  scopes = { "read", "write" } } }
-        \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" },
-        \\  sandbox = false, description = "GitHub tools" }
-    );
-    const read = try t.host.readSettings(arena, .{});
-    try testing.expectEqual(3, read.mcp.len);
-    try testing.expectEqualStrings("docs", read.mcp[0].name);
-    try testing.expectEqual(null, read.mcp[0].tools);
-    try testing.expectEqual(null, read.mcp[0].description);
-    try testing.expectEqual(tools.Visibility.lua, read.mcp[0].visibility);
-    try testing.expectEqualStrings("cid", read.mcp[0].transport.http.oauth.client_id.?);
-    try testing.expectEqualStrings("${SEC}", read.mcp[0].transport.http.oauth.client_secret.?);
-    try testing.expectEqual(2, read.mcp[0].transport.http.oauth.scopes.len);
-    try testing.expectEqualStrings("read", read.mcp[0].transport.http.oauth.scopes[0]);
-    try testing.expectEqualStrings("gh", read.mcp[1].name);
-    try testing.expectEqualStrings("github-mcp-server", read.mcp[1].transport.stdio.command[0]);
-    try testing.expectEqualStrings("GITHUB_TOKEN", read.mcp[1].transport.stdio.env[0].name);
-    try testing.expectEqual(mcp.SandboxMode.disabled, read.mcp[1].transport.stdio.sandbox);
-    try testing.expectEqualStrings("GitHub tools", read.mcp[1].description.?);
-    try testing.expectEqual(tools.Visibility.lua, read.mcp[1].visibility);
-    try testing.expectEqualStrings("work", read.mcp[2].name);
-    try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[2].transport.http.url);
-    try testing.expectEqualStrings("authorization", read.mcp[2].transport.http.headers[0].name);
-    try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[2].transport.http.headers[0].value);
-    try testing.expectEqualStrings("search", read.mcp[2].tools.?[0]);
-    try testing.expectEqualStrings("Work tools", read.mcp[2].description.?);
-    try testing.expectEqual(tools.Visibility.both, read.mcp[2].visibility);
-
-    for ([_][2][]const u8{
-        .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url or command" },
-        .{
-            "jig.mcp.x = { url = \"https://a.example\", command = { \"srv\" } }",
-            "give either url or command, not both",
-        },
-        .{ "jig.mcp.x = { command = { \"srv\" }, headers = {} }", "apply only to HTTP MCP servers" },
-        .{
-            "jig.mcp.x = { url = \"https://a.example\", visibility = \"hidden\" }",
-            "visibility must be one of both, direct, lua, deferred",
-        },
-    }) |case| {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
         try t.host.setSettings(.{});
-        try t.loadClean(case[0]);
-        const failed = try t.host.readSettings(arena, .{});
-        try testing.expectEqual(0, failed.mcp.len);
-        try testing.expect(std.mem.find(u8, t.lastNotice(), case[1]) != null);
+        try t.loadClean(
+            \\assert(next(jig.mcp) == nil)
+            \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
+            \\  tools = { "search" }, visibility = "both", description = "Work tools" }
+            \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
+            \\  scopes = { "read", "write" } } }
+            \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" },
+            \\  sandbox = false, description = "GitHub tools" }
+        );
+        const read = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(3, read.mcp.len);
+        try testing.expectEqualStrings("docs", read.mcp[0].name);
+        try testing.expectEqual(null, read.mcp[0].tools);
+        try testing.expectEqual(null, read.mcp[0].description);
+        try testing.expectEqual(tools.Visibility.lua, read.mcp[0].visibility);
+        try testing.expectEqualStrings("cid", read.mcp[0].transport.http.oauth.client_id.?);
+        try testing.expectEqualStrings("${SEC}", read.mcp[0].transport.http.oauth.client_secret.?);
+        try testing.expectEqual(2, read.mcp[0].transport.http.oauth.scopes.len);
+        try testing.expectEqualStrings("read", read.mcp[0].transport.http.oauth.scopes[0]);
+        try testing.expectEqualStrings("gh", read.mcp[1].name);
+        try testing.expectEqualStrings("github-mcp-server", read.mcp[1].transport.stdio.command[0]);
+        try testing.expectEqualStrings("GITHUB_TOKEN", read.mcp[1].transport.stdio.env[0].name);
+        try testing.expectEqual(mcp.SandboxMode.disabled, read.mcp[1].transport.stdio.sandbox);
+        try testing.expectEqualStrings("GitHub tools", read.mcp[1].description.?);
+        try testing.expectEqual(tools.Visibility.lua, read.mcp[1].visibility);
+        try testing.expectEqualStrings("work", read.mcp[2].name);
+        try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[2].transport.http.url);
+        try testing.expectEqualStrings("authorization", read.mcp[2].transport.http.headers[0].name);
+        try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[2].transport.http.headers[0].value);
+        try testing.expectEqualStrings("search", read.mcp[2].tools.?[0]);
+        try testing.expectEqualStrings("Work tools", read.mcp[2].description.?);
+        try testing.expectEqual(tools.Visibility.both, read.mcp[2].visibility);
+
+        for ([_][2][]const u8{
+            .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url or command" },
+            .{
+                "jig.mcp.x = { url = \"https://a.example\", command = { \"srv\" } }",
+                "give either url or command, not both",
+            },
+            .{ "jig.mcp.x = { command = { \"srv\" }, headers = {} }", "apply only to HTTP MCP servers" },
+            .{
+                "jig.mcp.x = { url = \"https://a.example\", visibility = \"hidden\" }",
+                "visibility must be one of both, direct, lua, deferred",
+            },
+        }) |case| {
+            try t.host.setSettings(.{});
+            try t.loadClean(case[0]);
+            const failed = try t.host.readSettings(arena, .{});
+            try testing.expectEqual(0, failed.mcp.len);
+            try testing.expect(std.mem.find(u8, t.lastNotice(), case[1]) != null);
+        }
     }
 }
 
 test "jig.agents reads agents by name" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.host.setSettings(.{});
-    try t.loadClean(
-        \\local k = next(jig.agents)
-        \\assert(k == "default" and next(jig.agents, k) == nil)
-        \\assert(type(jig.agents.default) == "table" and next(jig.agents.default) == nil)
-        \\jig.agents.default.model = "local/default"
-        \\jig.agents.default.thinking = "medium"
-        \\jig.agents.reviewer = { description = "Reviews.", tools = { "read" }, thinking = "high" }
-        \\jig.agents.helper = { model = "local/qwen" }
-        \\jig.agents.silent = { description = "Says nothing.", tools = {} }
-    );
-    const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(0, t.host.notices.items.len);
-    try testing.expectEqual(4, read.agents.len);
-    try testing.expectEqualStrings("default", read.agents[0].name);
-    try testing.expectEqualStrings("local/default", read.agents[0].settings.model.?);
-    try testing.expectEqual(protocol.Level.medium, read.agents[0].settings.thinking.?);
-    try testing.expectEqual(null, read.agents[0].settings.tools);
-    try testing.expectEqualStrings("helper", read.agents[1].name);
-    try testing.expectEqualStrings("local/qwen", read.agents[1].settings.model.?);
-    try testing.expectEqual(null, read.agents[1].settings.tools);
-    try testing.expectEqual(0, read.agents[3].settings.tools.?.len);
-    const reviewer = read.agents[2];
-    try testing.expectEqualStrings("reviewer", reviewer.name);
-    try testing.expectEqualStrings("Reviews.", reviewer.settings.description.?);
-    try testing.expectEqualStrings("read", reviewer.settings.tools.?[0]);
-    try testing.expectEqual(protocol.Level.high, reviewer.settings.thinking.?);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.host.setSettings(.{});
+        try t.loadClean(
+            \\local k = next(jig.agents)
+            \\assert(k == "default" and next(jig.agents, k) == nil)
+            \\assert(type(jig.agents.default) == "table" and next(jig.agents.default) == nil)
+            \\jig.agents.default.model = "local/default"
+            \\jig.agents.default.thinking = "medium"
+            \\jig.agents.reviewer = { description = "Reviews.", tools = { "read" }, thinking = "high" }
+            \\jig.agents.helper = { model = "local/qwen" }
+            \\jig.agents.silent = { description = "Says nothing.", tools = {} }
+        );
+        const read = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(0, t.host.notices.items.len);
+        try testing.expectEqual(4, read.agents.len);
+        try testing.expectEqualStrings("default", read.agents[0].name);
+        try testing.expectEqualStrings("local/default", read.agents[0].settings.model.?);
+        try testing.expectEqual(protocol.Level.medium, read.agents[0].settings.thinking.?);
+        try testing.expectEqual(null, read.agents[0].settings.tools);
+        try testing.expectEqualStrings("helper", read.agents[1].name);
+        try testing.expectEqualStrings("local/qwen", read.agents[1].settings.model.?);
+        try testing.expectEqual(null, read.agents[1].settings.tools);
+        try testing.expectEqual(0, read.agents[3].settings.tools.?.len);
+        const reviewer = read.agents[2];
+        try testing.expectEqualStrings("reviewer", reviewer.name);
+        try testing.expectEqualStrings("Reviews.", reviewer.settings.description.?);
+        try testing.expectEqualStrings("read", reviewer.settings.tools.?[0]);
+        try testing.expectEqual(protocol.Level.high, reviewer.settings.thinking.?);
 
-    try t.loadClean("jig.agents.default = { model = 'local/replaced' }");
-    const replaced = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(0, t.host.notices.items.len);
-    try testing.expectEqualStrings("default", replaced.agents[0].name);
-    try testing.expectEqualStrings("local/replaced", replaced.agents[0].settings.model.?);
-    try testing.expectEqual(null, replaced.agents[0].settings.thinking);
+        try t.loadClean("jig.agents.default = { model = 'local/replaced' }");
+        const replaced = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(0, t.host.notices.items.len);
+        try testing.expectEqualStrings("default", replaced.agents[0].name);
+        try testing.expectEqualStrings("local/replaced", replaced.agents[0].settings.model.?);
+        try testing.expectEqual(null, replaced.agents[0].settings.thinking);
 
-    try t.loadClean("jig.agents.bad = { color = 1 }");
-    _ = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad") != null);
+        try t.loadClean("jig.agents.bad = { color = 1 }");
+        _ = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad") != null);
 
-    try t.loadClean("jig.agents.bad = { tools = 'read' }");
-    _ = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad.tools must be a list of strings") != null);
+        try t.loadClean("jig.agents.bad = { tools = 'read' }");
+        _ = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad.tools must be a list of strings") != null);
+    }
 }
 
 test "jig.limits reads its defaults and updated limits" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.host.setSettings(.{});
-    try t.loadClean(
-        \\assert(jig.limits.depth == 2 and jig.limits.agents == 64 and jig.limits.jobs == 64)
-        \\jig.limits.depth = 3
-        \\jig.limits.agents = 16
-        \\jig.limits.jobs = 8
-    );
-    const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .depth = 3, .agents = 16, .jobs = 8 }, read.limits);
-    try testing.expectEqual(0, t.host.notices.items.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.host.setSettings(.{});
+        try t.loadClean(
+            \\assert(jig.limits.depth == 2 and jig.limits.agents == 64 and jig.limits.jobs == 64)
+            \\jig.limits.depth = 3
+            \\jig.limits.agents = 16
+            \\jig.limits.jobs = 8
+        );
+        const read = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(agents.Limits{ .depth = 3, .agents = 16, .jobs = 8 }, read.limits);
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
 }
 
 test "jig.limits treats nil fields and table replacement omissions as unlimited" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.host.setSettings(.{});
-    try t.loadClean(
-        \\jig.limits.depth = 0
-        \\jig.limits.agents = nil
-    );
-    const partial = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .depth = 0, .agents = null, .jobs = 64 }, partial.limits);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.host.setSettings(.{});
+        try t.loadClean(
+            \\jig.limits.depth = 0
+            \\jig.limits.agents = nil
+        );
+        const partial = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(agents.Limits{ .depth = 0, .agents = null, .jobs = 64 }, partial.limits);
 
-    try t.loadClean("jig.limits = {}");
-    const replaced = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .depth = null, .agents = null, .jobs = null }, replaced.limits);
+        try t.loadClean("jig.limits = {}");
+        const replaced = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(agents.Limits{ .depth = null, .agents = null, .jobs = null }, replaced.limits);
 
-    try t.loadClean("jig.limits = nil");
-    const cleared = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .depth = null, .agents = null, .jobs = null }, cleared.limits);
-    try testing.expectEqual(0, t.host.notices.items.len);
+        try t.loadClean("jig.limits = nil");
+        const cleared = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(agents.Limits{ .depth = null, .agents = null, .jobs = null }, cleared.limits);
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
 }
 
 test "jig.compaction with a field that jig does not know gives a notice and the defaults" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.host.setSettings(.{});
-    try t.loadClean("jig.compaction.reserv = 5");
-    const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(compaction.Settings{}, read.compaction);
-    try testing.expectEqual(1, t.host.notices.items.len);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.host.setSettings(.{});
+        try t.loadClean("jig.compaction.reserv = 5");
+        const read = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(compaction.Settings{}, read.compaction);
+        try testing.expectEqual(1, t.host.notices.items.len);
+    }
 }
 
 test "jig.lua reads lua tool limit defaults and overrides" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.host.setSettings(.{});
-    try t.loadClean(
-        \\assert(jig.lua.timeout == nil)
-        \\assert(jig.lua.memory == 64 * 1024 * 1024)
-        \\assert(jig.lua.output_bytes == 50 * 1024)
-        \\assert(jig.lua.output_lines == 2000)
-        \\assert(jig.lua.calls == 200)
-        \\assert(jig.lua.model_calls == 50)
-        \\assert(jig.lua.store_bytes == 8 * 1024 * 1024)
-        \\jig.lua.calls = 50
-        \\jig.lua.model_calls = 10
-        \\jig.lua.store_bytes = 1024 * 1024
-    );
-    const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(@as(u32, 50), read.lua.calls);
-    try testing.expectEqual(@as(u32, 10), read.lua.model_calls);
-    try testing.expectEqual(@as(usize, 1024 * 1024), read.lua.store_bytes);
-    try testing.expectEqual(tools.lua.default_memory_limit, read.lua.memory);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.host.setSettings(.{});
+        try t.loadClean(
+            \\assert(jig.lua.timeout == nil)
+            \\assert(jig.lua.memory == 64 * 1024 * 1024)
+            \\assert(jig.lua.output_bytes == 50 * 1024)
+            \\assert(jig.lua.output_lines == 2000)
+            \\assert(jig.lua.calls == 200)
+            \\assert(jig.lua.model_calls == 50)
+            \\assert(jig.lua.store_bytes == 8 * 1024 * 1024)
+            \\jig.lua.calls = 50
+            \\jig.lua.model_calls = 10
+            \\jig.lua.store_bytes = 1024 * 1024
+        );
+        const read = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(@as(u32, 50), read.lua.calls);
+        try testing.expectEqual(@as(u32, 10), read.lua.model_calls);
+        try testing.expectEqual(@as(usize, 1024 * 1024), read.lua.store_bytes);
+        try testing.expectEqual(tools.lua.default_memory_limit, read.lua.memory);
+    }
 }
 
 test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.sandbox = {
-        \\  write = { allow = { "." } },
-        \\  commands = {
-        \\    jj = { write = { allow = { "~/**/.jj" } }, env = { allow = { "JJ_EDITOR" } } },
-        \\    curl = "deny",
-        \\    timeout = { "deny", { reason = "use the timeout of bash" } },
-        \\    wget = { "deny" },
-        \\    xh = { "deny", {} },
-        \\  },
-        \\}
-    );
-    const read = try t.host.readSettings(t.dir.arena(), .{});
-    const spec = read.sandbox.?;
-    try testing.expectEqualStrings(".", spec.write.allow[0]);
-    const commands = spec.commands;
-    try testing.expectEqual(@as(usize, 5), commands.len);
-    try testing.expectEqualStrings("curl", commands[0].name);
-    try testing.expectEqualStrings("the sandbox does not run curl", commands[0].decision.deny);
-    try testing.expectEqualStrings("jj", commands[1].name);
-    try testing.expectEqualStrings("~/**/.jj", commands[1].decision.rules.write.allow[0]);
-    try testing.expectEqualStrings("JJ_EDITOR", commands[1].decision.rules.env.allow[0]);
-    try testing.expectEqualStrings("use the timeout of bash", commands[2].decision.deny);
-    // Without a reason, a deny uses the reason of a plain "deny".
-    try testing.expectEqualStrings("the sandbox does not run wget", commands[3].decision.deny);
-    try testing.expectEqualStrings("the sandbox does not run xh", commands[4].decision.deny);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.sandbox = {
+            \\  write = { allow = { "." } },
+            \\  commands = {
+            \\    jj = { write = { allow = { "~/**/.jj" } }, env = { allow = { "JJ_EDITOR" } } },
+            \\    curl = "deny",
+            \\    timeout = { "deny", { reason = "use the timeout of bash" } },
+            \\    wget = { "deny" },
+            \\    xh = { "deny", {} },
+            \\  },
+            \\}
+        );
+        const read = try t.host.readSettings(t.dir.arena(), .{});
+        const spec = read.sandbox.?;
+        try testing.expectEqualStrings(".", spec.write.allow[0]);
+        const commands = spec.commands;
+        try testing.expectEqual(@as(usize, 5), commands.len);
+        try testing.expectEqualStrings("curl", commands[0].name);
+        try testing.expectEqualStrings("the sandbox does not run curl", commands[0].decision.deny);
+        try testing.expectEqualStrings("jj", commands[1].name);
+        try testing.expectEqualStrings("~/**/.jj", commands[1].decision.rules.write.allow[0]);
+        try testing.expectEqualStrings("JJ_EDITOR", commands[1].decision.rules.env.allow[0]);
+        try testing.expectEqualStrings("use the timeout of bash", commands[2].decision.deny);
+        try testing.expectEqualStrings("the sandbox does not run wget", commands[3].decision.deny);
+        try testing.expectEqualStrings("the sandbox does not run xh", commands[4].decision.deny);
+    }
 }
 
 test "a command of the sandbox can ask the user, with or without command rules, or be a function" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.sandbox = {
-        \\  commands = {
-        \\    gh = "ask",
-        \\    git = { "ask", { env = { allow = { "GIT_EDITOR" } } } },
-        \\    jj = function() return "deny" end,
-        \\  },
-        \\}
-    );
-    const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
-    try testing.expectEqual(@as(usize, 3), commands.len);
-    try testing.expectEqual(@as(usize, 0), commands[0].decision.ask.env.allow.len);
-    try testing.expectEqualStrings("GIT_EDITOR", commands[1].decision.ask.env.allow[0]);
-    try testing.expect(commands[2].decision == .function);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.sandbox = {
+            \\  commands = {
+            \\    gh = "ask",
+            \\    git = { "ask", { env = { allow = { "GIT_EDITOR" } } } },
+            \\    jj = function() return "deny" end,
+            \\  },
+            \\}
+        );
+        const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
+        try testing.expectEqual(@as(usize, 3), commands.len);
+        try testing.expectEqual(@as(usize, 0), commands[0].decision.ask.env.allow.len);
+        try testing.expectEqualStrings("GIT_EDITOR", commands[1].decision.ask.env.allow[0]);
+        try testing.expect(commands[2].decision == .function);
+    }
 }
 
 test "a function of the sandbox decides each run from its arguments and directory" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.sandbox = {
-        \\  commands = {
-        \\    jj = function(_, run)
-        \\      if run.cwd == "/elsewhere" then return { "deny", { reason = "not here" } } end
-        \\      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", { write = { allow = { "/w/.jj" }
-        \\        } } } end
-        \\      if run.args[1] == "log" then return nil end
-        \\      if run.args[1] == "bad" then return 3 end
-        \\      if run.args[1] == "fail" then error("broken") end
-        \\      if run.args[1] == "again" then return function() end end
-        \\      return { write = { allow = { "/w/.jj" } } }
-        \\    end,
-        \\  },
-        \\}
-    );
-    const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
-    const function = commands[0].decision.function;
-    const judge = t.host.judge();
-    const arena = t.dir.arena();
-    const decide = struct {
-        fn decide(j: shims.Judge, a: Allocator, f: u32, args: []const []const u8, cwd: []const u8) !sandbox.Decision {
-            var live: runtime.Abandoned = .{};
-            return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, "", &live)).?;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.sandbox = {
+            \\  commands = {
+            \\    jj = function(_, run)
+            \\      if run.cwd == "/elsewhere" then return { "deny", { reason = "not here" } } end
+            \\      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", { write = { allow = {
+            \\        "/w/.jj" }
+            \\        } } } end
+            \\      if run.args[1] == "log" then return nil end
+            \\      if run.args[1] == "bad" then return 3 end
+            \\      if run.args[1] == "fail" then error("broken") end
+            \\      if run.args[1] == "again" then return function() end end
+            \\      return { write = { allow = { "/w/.jj" } } }
+            \\    end,
+            \\  },
+            \\}
+        );
+        const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
+        const function = commands[0].decision.function;
+        const judge = t.host.judge();
+        const arena = t.dir.arena();
+        const decide = struct {
+            fn decide(
+                j: shims.Judge,
+                a: Allocator,
+                f: u32,
+                args: []const []const u8,
+                cwd: []const u8,
+            ) !sandbox.Decision {
+                var live: runtime.Abandoned = .{};
+                return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, "", &live)).?;
+            }
+        }.decide;
+
+        try testing.expectEqualStrings(
+            "/w/.jj",
+            (try decide(judge, arena, function, &.{"new"}, "/w")).rules.write.allow[0],
+        );
+        try testing.expectEqualStrings(
+            "/w/.jj",
+            (try decide(judge, arena, function, &.{ "git", "push" }, "/w")).ask.write.allow[0],
+        );
+        try testing.expectEqual(
+            @as(usize, 0),
+            (try decide(judge, arena, function, &.{"log"}, "/w")).rules.write.allow.len,
+        );
+        try testing.expectEqualStrings("not here", (try decide(judge, arena, function, &.{"new"}, "/elsewhere")).deny);
+        try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+
+        const before = t.host.notices.items.len;
+        for ([_][]const u8{ "bad", "fail", "again" }) |arg| {
+            const reason = (try decide(judge, arena, function, &.{arg}, "/w")).deny;
+            try testing.expectStringStartsWith(reason, "jig.sandbox.commands.jj");
         }
-    }.decide;
+        try testing.expectEqual(before + 3, t.host.notices.items.len);
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "must be") != null);
 
-    try testing.expectEqualStrings(
-        "/w/.jj",
-        (try decide(judge, arena, function, &.{"new"}, "/w")).rules.write.allow[0],
-    );
-    try testing.expectEqualStrings(
-        "/w/.jj",
-        (try decide(judge, arena, function, &.{ "git", "push" }, "/w")).ask.write.allow[0],
-    );
-    try testing.expectEqual(@as(usize, 0), (try decide(judge, arena, function, &.{"log"}, "/w")).rules.write.allow.len);
-    try testing.expectEqualStrings("not here", (try decide(judge, arena, function, &.{"new"}, "/elsewhere")).deny);
-    try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
-
-    const before = t.host.notices.items.len;
-    for ([_][]const u8{ "bad", "fail", "again" }) |arg| {
-        const reason = (try decide(judge, arena, function, &.{arg}, "/w")).deny;
-        try testing.expectStringStartsWith(reason, "jig.sandbox.commands.jj");
+        var gone: runtime.Abandoned = .{};
+        gone.set(io);
+        try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, "", &gone));
     }
-    // Each mistake also goes to the user as a notice, not only to the model.
-    try testing.expectEqual(before + 3, t.host.notices.items.len);
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "must be") != null);
-
-    var gone: runtime.Abandoned = .{};
-    gone.set(testing.io);
-    try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, "", &gone));
 }
 
 test "a function of the sandbox gets the context of the agent whose call runs the command" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Agents = struct {
-        const def: agents.Definition = .{ .name = "default", .description = "" };
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Agents = struct {
+            const def: agents.Definition = .{ .name = "default", .description = "" };
 
-        fn metadata(_: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
-            if (!std.mem.eql(u8, id, "s/2")) return null;
-            return .{ .agent = &def, .agent_id = try arena.dupe(u8, "s/2"), .parent = "s", .cwd = "/work/child" };
-        }
-    };
-    t.host.core.agent_metadata = Agents.metadata;
-    try t.loadClean(
-        \\jig.sandbox = {
-        \\  commands = {
-        \\    jj = function(ctx)
-        \\      return { "deny", { reason = tostring(ctx.agent and ctx.agent.id) .. " " .. ctx.cwd } }
-        \\    end,
-        \\  },
-        \\}
-    );
-    const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
-    const judge = t.host.judge();
-    var live: runtime.Abandoned = .{};
-    const decision = try judge.decide(
-        judge.ctx,
-        t.dir.arena(),
-        commands[0].decision.function,
-        .{ .command = "jj" },
-        "s/2",
-        &live,
-    );
-    try testing.expectEqualStrings("s/2 /work/child", decision.?.deny);
+            fn metadata(_: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+                if (!std.mem.eql(u8, id, "s/2")) return null;
+                return .{ .agent = &def, .agent_id = try arena.dupe(u8, "s/2"), .parent = "s", .cwd = "/work/child" };
+            }
+        };
+        t.host.core.agent_metadata = Agents.metadata;
+        try t.loadClean(
+            \\jig.sandbox = {
+            \\  commands = {
+            \\    jj = function(ctx)
+            \\      return { "deny", { reason = tostring(ctx.agent and ctx.agent.id) .. " " .. ctx.cwd } }
+            \\    end,
+            \\  },
+            \\}
+        );
+        const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
+        const judge = t.host.judge();
+        var live: runtime.Abandoned = .{};
+        const decision = try judge.decide(
+            judge.ctx,
+            t.dir.arena(),
+            commands[0].decision.function,
+            .{ .command = "jj" },
+            "s/2",
+            &live,
+        );
+        try testing.expectEqualStrings("s/2 /work/child", decision.?.deny);
+    }
 }
 
 test "a function of the sandbox decides while a Lua tool runs the tool that it replaced" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    // As bash does when a command of the sandbox runs: it waits for the decision.
-    const Inner = struct {
-        var host: *Host = undefined;
-        var function: u32 = 0;
-        fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            const judge = host.judge();
-            var live: runtime.Abandoned = .{};
-            const decision = (judge.decide(
-                judge.ctx,
-                arena,
-                function,
-                .{ .command = "jj", .args = &.{"log"} },
-                "",
-                &live,
-            ) catch null) orelse
-                return tools.plainResult(arena, "no decision", true);
-            return tools.plainResult(arena, decision.deny, false);
-        }
-    };
-    Inner.host = t.host;
-    try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
-    try t.loadClean(
-        \\jig.sandbox = { commands = { jj = function(_, run) return { "deny", { reason = "no " .. run.args[1] } } end }
-        \\  }
-        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) .. "]"
-        \\  end }
-    );
-    Inner.function = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands[0].decision.function;
-    try testing.expectEqualStrings("[no log]", t.call("inner", "{}").text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Inner = struct {
+            var host: *Host = undefined;
+            var function: u32 = 0;
+            fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                const judge = host.judge();
+                var live: runtime.Abandoned = .{};
+                const decision = (judge.decide(
+                    judge.ctx,
+                    arena,
+                    function,
+                    .{ .command = "jj", .args = &.{"log"} },
+                    "",
+                    &live,
+                ) catch null) orelse
+                    return tools.plainResult(arena, "no decision", true);
+                return tools.plainResult(arena, decision.deny, false);
+            }
+        };
+        Inner.host = t.host;
+        try t.builder.register(
+            .{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute },
+        );
+        try t.loadClean(
+            \\jig.sandbox = { commands = { jj = function(_, run) return { "deny", { reason = "no " .. run.args[1] } }
+            \\  end }
+            \\  }
+            \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) ..
+            \\  "]"
+            \\  end }
+        );
+        Inner.function = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands[0].decision.function;
+        try testing.expectEqualStrings("[no log]", t.call("inner", "{}").text);
+    }
 }
 
 test "unreadable sandbox command emits notice and clears rules" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const wrong = [_]struct { []const u8, []const u8 }{
-        .{
-            "jig.sandbox = { commands = { jj = 3 } }",
-            "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { " ++
-                "\"ask\", rules } or a function",
-        },
-        .{
-            "jig.sandbox = { commands = { jj = \"host\" } }",
-            "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { " ++
-                "\"ask\", rules } or a function",
-        },
-        .{
-            "jig.sandbox = { commands = { jj = { \"ask\", 3 } } }",
-            "jig.sandbox.commands.jj: an ask takes a table of rules after it",
-        },
-        .{
-            "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }",
-            "jig.sandbox.commands.jj: a command cannot have nested commands",
-        },
-        .{
-            "jig.sandbox = { commands = { jj = { \"deny\", \"why\" } } }",
-            "jig.sandbox.commands.jj: a deny takes a table such as { reason = \"...\" } after it",
-        },
-        .{
-            "jig.sandbox = { commands = { jj = { \"deny\", { why = \"no\" } } } }",
-            "jig.sandbox.commands.jj: unknown field why",
-        },
-        .{
-            "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }",
-            "jig.sandbox.commands: /bin/jj is not the name of a command",
-        },
-        .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },
-        .{
-            "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }",
-            "jig.sandbox.commands.jj: a command cannot have nested commands",
-        },
-    };
-    for (wrong) |case| {
-        try t.loadClean(case[0]);
-        const read = try t.host.readSettings(t.dir.arena(), .{});
-        try testing.expectEqual(@as(usize, 0), read.sandbox.?.commands.len);
-        if (std.mem.find(u8, t.lastNotice(), case[1]) == null) {
-            std.debug.print("got: {s}\n", .{t.lastNotice()});
-            return error.TestUnexpectedResult;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const wrong = [_]struct { []const u8, []const u8 }{
+            .{
+                "jig.sandbox = { commands = { jj = 3 } }",
+                "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, " ++
+                    "\"ask\", { " ++
+                    "\"ask\", rules } or a function",
+            },
+            .{
+                "jig.sandbox = { commands = { jj = \"host\" } }",
+                "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, " ++
+                    "\"ask\", { " ++
+                    "\"ask\", rules } or a function",
+            },
+            .{
+                "jig.sandbox = { commands = { jj = { \"ask\", 3 } } }",
+                "jig.sandbox.commands.jj: an ask takes a table of rules after it",
+            },
+            .{
+                "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }",
+                "jig.sandbox.commands.jj: a command cannot have nested commands",
+            },
+            .{
+                "jig.sandbox = { commands = { jj = { \"deny\", \"why\" } } }",
+                "jig.sandbox.commands.jj: a deny takes a table such as { reason = \"...\" } after it",
+            },
+            .{
+                "jig.sandbox = { commands = { jj = { \"deny\", { why = \"no\" } } } }",
+                "jig.sandbox.commands.jj: unknown field why",
+            },
+            .{
+                "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }",
+                "jig.sandbox.commands: /bin/jj is not the name of a command",
+            },
+            .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },
+            .{
+                "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }",
+                "jig.sandbox.commands.jj: a command cannot have nested commands",
+            },
+        };
+        for (wrong) |case| {
+            try t.loadClean(case[0]);
+            const read = try t.host.readSettings(t.dir.arena(), .{});
+            try testing.expectEqual(@as(usize, 0), read.sandbox.?.commands.len);
+            if (std.mem.find(u8, t.lastNotice(), case[1]) == null) {
+                std.debug.print("got: {s}\n", .{t.lastNotice()});
+                return error.TestUnexpectedResult;
+            }
         }
     }
 }
 
 test "invalid settings fall back to defaults with notices and nil clears lists" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    const defaults: Host.Settings = .{
-        .resources = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"} },
-    };
-    try t.host.setSettings(defaults);
-    try t.loadClean(
-        \\jig.resources.context = "AGENTS.md"
-        \\jig.resources.skills = { "/a", 5 }
-    );
-    const read = try t.host.readSettings(arena, defaults);
-    try testing.expectEqualStrings("AGENTS.md", read.resources.context[0]);
-    try testing.expectEqualStrings("/s", read.resources.skills[0]);
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.resources.context must be a list of strings") != null);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const defaults: Host.Settings = .{
+            .resources = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"} },
+        };
+        try t.host.setSettings(defaults);
+        try t.loadClean(
+            \\jig.resources.context = "AGENTS.md"
+            \\jig.resources.skills = { "/a", 5 }
+        );
+        const read = try t.host.readSettings(arena, defaults);
+        try testing.expectEqualStrings("AGENTS.md", read.resources.context[0]);
+        try testing.expectEqualStrings("/s", read.resources.skills[0]);
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.resources.context must be a list of strings") != null);
 
-    try t.loadClean("jig.resources = { context = {}, themes = {} }");
-    _ = try t.host.readSettings(arena, defaults);
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.resources") != null);
+        try t.loadClean("jig.resources = { context = {}, themes = {} }");
+        _ = try t.host.readSettings(arena, defaults);
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.resources") != null);
 
-    // A list that is nil is empty.
-    try t.loadClean("jig.resources = { skills = { '/b' } }");
-    const cleared = try t.host.readSettings(arena, defaults);
-    try testing.expectEqual(0, cleared.resources.context.len);
-    try testing.expectEqualStrings("/b", cleared.resources.skills[0]);
+        try t.loadClean("jig.resources = { skills = { '/b' } }");
+        const cleared = try t.host.readSettings(arena, defaults);
+        try testing.expectEqual(0, cleared.resources.context.len);
+        try testing.expectEqualStrings("/b", cleared.resources.skills[0]);
+    }
 }
 
 test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    const defaults: Host.Settings = .{};
-    try t.host.setSettings(defaults);
-    try t.loadClean("jig.sandbox = { writes = {} }");
-    const read = try t.host.readSettings(arena, defaults);
-    // On, with no rule of the user: the safe side of a mistake.
-    const spec = read.sandbox.?;
-    try testing.expectEqual(0, spec.write.allow.len);
-    try testing.expect(
-        std.mem.find(u8, t.lastNotice(), "jig.sandbox: unknown field writes; the sandbox has no rules") != null,
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const defaults: Host.Settings = .{};
+        try t.host.setSettings(defaults);
+        try t.loadClean("jig.sandbox = { writes = {} }");
+        const read = try t.host.readSettings(arena, defaults);
+        const spec = read.sandbox.?;
+        try testing.expectEqual(0, spec.write.allow.len);
+        try testing.expect(
+            std.mem.find(u8, t.lastNotice(), "jig.sandbox: unknown field writes; the sandbox has no rules") != null,
+        );
+    }
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.host.setPaths(
-        .{
-            .config = "/home/me/.config/jig",
-            .sessions = "/home/me/.local/state/jig/sessions",
-            .program = "/usr/bin/jig",
-            .data = "/home/me/.local/share/jig",
-        },
-    );
-    try t.loadClean(
-        \\jig.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
-        \\assert(jig.paths.data == "/home/me/.local/share/jig")
-        \\assert(jig.paths.socket == nil)
-        \\assert(jig.paths.missing == nil)
-        \\saved_paths = jig.paths
-    );
-    try t.host.setPath("socket", "/tmp/jig/s1/sock");
-    try t.loadClean("assert(saved_paths.socket == '/tmp/jig/s1/sock' and jig.paths.socket == '/tmp/jig/s1/sock')");
-    const denied = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.write.deny;
-    try testing.expectEqualStrings("/home/me/.config/jig", denied[0]);
-    try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", denied[1]);
-    try testing.expectEqualStrings("/usr/bin/jig", denied[2]);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.host.setPaths(
+            .{
+                .config = "/home/me/.config/jig",
+                .sessions = "/home/me/.local/state/jig/sessions",
+                .program = "/usr/bin/jig",
+                .data = "/home/me/.local/share/jig",
+            },
+        );
+        try t.loadClean(
+            \\jig.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
+            \\assert(jig.paths.data == "/home/me/.local/share/jig")
+            \\assert(jig.paths.socket == nil)
+            \\assert(jig.paths.missing == nil)
+            \\saved_paths = jig.paths
+        );
+        try t.host.setPath("socket", "/tmp/jig/s1/sock");
+        try t.loadClean("assert(saved_paths.socket == '/tmp/jig/s1/sock' and jig.paths.socket == '/tmp/jig/s1/sock')");
+        const denied = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.write.deny;
+        try testing.expectEqualStrings("/home/me/.config/jig", denied[0]);
+        try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", denied[1]);
+        try testing.expectEqualStrings("/usr/bin/jig", denied[2]);
 
-    // A place that jig cannot find is nil, and the table is there before the core sets it.
-    var fresh: TestHost = undefined;
-    try fresh.init(testing.io, .{});
-    defer fresh.deinit();
-    try fresh.loadClean("assert(jig.paths and jig.paths.config == nil)");
-    try t.host.setPaths(.{ .program = "/usr/bin/jig" });
-    try t.loadClean("assert(jig.paths.config == nil and jig.paths.program == '/usr/bin/jig')");
+        var fresh: TestHost = undefined;
+        try fresh.init(io, .{});
+        defer fresh.deinit();
+        try fresh.loadClean("assert(jig.paths and jig.paths.config == nil)");
+        try t.host.setPaths(.{ .program = "/usr/bin/jig" });
+        try t.loadClean("assert(jig.paths.config == nil and jig.paths.program == '/usr/bin/jig')");
+    }
 }
 
 test "jig.platform exposes the compile-time host OS and architecture" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(std.fmt.comptimePrint(
-        \\assert(type(jig.platform) == "table")
-        \\assert(jig.platform.os == "{s}", tostring(jig.platform.os))
-        \\assert(jig.platform.arch == "{s}", tostring(jig.platform.arch))
-    , .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) }));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(std.fmt.comptimePrint(
+            \\assert(type(jig.platform) == "table")
+            \\assert(jig.platform.os == "{s}", tostring(jig.platform.os))
+            \\assert(jig.platform.arch == "{s}", tostring(jig.platform.arch))
+        , .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) }));
+    }
 }
 
 test "a Lua tool can have guidelines for the system prompt" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "lookup", prompt = { "Look a word up before you use it.", "Say where it came from." },
-        \\  execute = function() return "" end }
-        \\local lookup = jig.tools.lookup
-        \\table.insert(lookup.prompt, "Quote it.")
-        \\jig.tool { name = "lookup", prompt = lookup.prompt, execute = function() return "" end }
-    );
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "Look a word up before you use it.", "Say where it came from.", "Quote it." }),
-        t.builder.registry().find("lookup").?.prompt,
-    );
-    try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", execute = function() return \"\" end }");
-    try testing.expectEqualStrings(
-        "init.lua:1: jig.tool: prompt must be a list of strings or a function",
-        t.lastNotice(),
-    );
-    try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, execute = function() return \"\" end }");
-    try testing.expectEqualStrings(
-        "init.lua:1: jig.tool: prompt must be a list of strings or a function",
-        t.lastNotice(),
-    );
-    try testing.expectEqual(null, t.builder.registry().find("bad"));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "lookup", prompt = { "Look a word up before you use it.", "Say where it came from." },
+            \\  execute = function() return "" end }
+            \\local lookup = jig.tools.lookup
+            \\table.insert(lookup.prompt, "Quote it.")
+            \\jig.tool { name = "lookup", prompt = lookup.prompt, execute = function() return "" end }
+        );
+        try testing.expectEqualDeep(
+            @as([]const []const u8, &.{ "Look a word up before you use it.", "Say where it came from.", "Quote it." }),
+            t.builder.registry().find("lookup").?.prompt,
+        );
+        try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", execute = function() return \"\" end }");
+        try testing.expectEqualStrings(
+            "init.lua:1: jig.tool: prompt must be a list of strings or a function",
+            t.lastNotice(),
+        );
+        try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, execute = function() return \"\" end }");
+        try testing.expectEqualStrings(
+            "init.lua:1: jig.tool: prompt must be a list of strings or a function",
+            t.lastNotice(),
+        );
+        try testing.expectEqual(null, t.builder.registry().find("bad"));
+    }
 }
 
 test "init.lua loads from a file and requires modules from the module directories, the first one winning" {
@@ -9389,128 +9734,136 @@ test "example extensions load and run their tools and hooks" {
 }
 
 test "Lua tools declare background mode, run in background as coroutines, and read ctx.jobs" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    _ = try t.dir.write("hello.txt", "world");
-    try t.loadClean(
-        \\jig.tool { name = "default_bg", execute = function() return "ok" end }
-        \\jig.tool { name = "never_bg", background = "never", execute = function() return "fg" end }
-        \\jig.tool {
-        \\  name = "always_bg",
-        \\  background = "always",
-        \\  execute = function(ctx, args)
-        \\    local text, err = ctx.tools.read.execute({ path = args.path })
-        \\    if err then return nil, err end
-        \\    return "read:" .. text
-        \\  end,
-        \\}
-        \\jig.tool {
-        \\  name = "inspect_jobs",
-        \\  background = "never",
-        \\  execute = function(ctx, args)
-        \\    local listed = ctx.jobs.list()
-        \\    local one = args.id and ctx.jobs.get(args.id) or nil
-        \\    return jig.json.encode({ count = #listed, one = one })
-        \\  end,
-        \\}
-        \\assert(jig.tools.default_bg.background == "allowed")
-        \\assert(jig.tools.never_bg.background == "never")
-        \\assert(jig.tools.always_bg.background == "always")
-        \\assert(jig.tools.write.background == "never")
-    );
-    try t.load("jig.tool { name = 'bad_bg', background = 'sometimes', execute = function() return '' end }");
-    try testing.expectEqualStrings(
-        "init.lua:1: jig.tool: background must be one of always, allowed, never",
-        t.lastNotice(),
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        _ = try t.dir.write("hello.txt", "world");
+        try t.loadClean(
+            \\jig.tool { name = "default_bg", execute = function() return "ok" end }
+            \\jig.tool { name = "never_bg", background = "never", execute = function() return "fg" end }
+            \\jig.tool {
+            \\  name = "always_bg",
+            \\  background = "always",
+            \\  execute = function(ctx, args)
+            \\    local text, err = ctx.tools.read.execute({ path = args.path })
+            \\    if err then return nil, err end
+            \\    return "read:" .. text
+            \\  end,
+            \\}
+            \\jig.tool {
+            \\  name = "inspect_jobs",
+            \\  background = "never",
+            \\  execute = function(ctx, args)
+            \\    local listed = ctx.jobs.list()
+            \\    local one = args.id and ctx.jobs.get(args.id) or nil
+            \\    return jig.json.encode({ count = #listed, one = one })
+            \\  end,
+            \\}
+            \\assert(jig.tools.default_bg.background == "allowed")
+            \\assert(jig.tools.never_bg.background == "never")
+            \\assert(jig.tools.always_bg.background == "always")
+            \\assert(jig.tools.write.background == "never")
+        );
+        try t.load("jig.tool { name = 'bad_bg', background = 'sometimes', execute = function() return '' end }");
+        try testing.expectEqualStrings(
+            "init.lua:1: jig.tool: background must be one of always, allowed, never",
+            t.lastNotice(),
+        );
 
-    const made = t.builder.registry();
-    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
-    defer jobs.deinit();
-    t.host.jobs = &jobs;
-    defer t.host.jobs = null;
+        const made = t.builder.registry();
+        var jobs: tools.Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        t.host.jobs = &jobs;
+        defer t.host.jobs = null;
 
-    var ctx = t.dir.context();
-    ctx.jobs = &jobs;
-    ctx.tools = .{ .registry = &made };
-    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+        var ctx = t.dir.context();
+        ctx.jobs = &jobs;
+        ctx.tools = .{ .registry = &made };
+        ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
 
-    const hello_path = try t.dir.path("hello.txt");
-    // Always-background Lua tool returns a job id and runs as a coroutine (calling ctx.tools.read).
-    const started = made.call(
-        ctx,
-        t.dir.arena(),
-        "always_bg",
-        try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{hello_path}),
-    );
-    try testing.expect(!started.is_error);
-    try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
+        const hello_path = try t.dir.path("hello.txt");
+        const started = made.call(
+            ctx,
+            t.dir.arena(),
+            "always_bg",
+            try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{hello_path}),
+        );
+        try testing.expect(!started.is_error);
+        try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
 
-    const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
-    try testing.expect(!waited.is_error);
-    try testing.expectStringStartsWith(waited.text, "read:1│ world");
+        const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
+        try testing.expect(!waited.is_error);
+        try testing.expectStringStartsWith(waited.text, "read:1│ world");
 
-    // ctx.jobs.list() and ctx.jobs.get(1) see the job and its output for agent-a.
-    const inspected = made.call(ctx, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
-    try testing.expect(!inspected.is_error);
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), inspected.text, .{});
-    try testing.expectEqual(@as(i64, 1), parsed.object.get("count").?.integer);
-    const one = parsed.object.get("one").?.object;
-    try testing.expectEqual(@as(i64, 1), one.get("id").?.integer);
-    try testing.expectEqualStrings("always_bg", one.get("tool").?.string);
-    try testing.expectEqualStrings("completed", one.get("status").?.string);
-    try testing.expect(!one.get("running").?.bool);
-    try testing.expect(std.mem.find(u8, one.get("output").?.string, "read:1│ world") != null);
+        const inspected = made.call(ctx, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
+        try testing.expect(!inspected.is_error);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), inspected.text, .{});
+        try testing.expectEqual(@as(i64, 1), parsed.object.get("count").?.integer);
+        const one = parsed.object.get("one").?.object;
+        try testing.expectEqual(@as(i64, 1), one.get("id").?.integer);
+        try testing.expectEqualStrings("always_bg", one.get("tool").?.string);
+        try testing.expectEqualStrings("completed", one.get("status").?.string);
+        try testing.expect(!one.get("running").?.bool);
+        try testing.expect(std.mem.find(u8, one.get("output").?.string, "read:1│ world") != null);
 
-    var other = ctx;
-    other.metadata.agent_id = "agent-b";
-    const other_res = made.call(other, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
-    try testing.expect(!other_res.is_error);
-    const other_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), other_res.text, .{});
-    try testing.expectEqual(@as(i64, 0), other_parsed.object.get("count").?.integer);
-    try testing.expect(other_parsed.object.get("one") == null or other_parsed.object.get("one").? == .null);
+        var other = ctx;
+        other.metadata.agent_id = "agent-b";
+        const other_res = made.call(other, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
+        try testing.expect(!other_res.is_error);
+        const other_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), other_res.text, .{});
+        try testing.expectEqual(@as(i64, 0), other_parsed.object.get("count").?.integer);
+        try testing.expect(other_parsed.object.get("one") == null or other_parsed.object.get("one").? == .null);
+    }
 }
 
 test "Lua tool sees ctx.background and does not leak background to sub-tool calls" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "probe_bg",
-        \\  execute = function(ctx, _args)
-        \\    return ctx.background and "bg" or "fg"
-        \\  end,
-        \\}
-        \\jig.tool {
-        \\  name = "outer_bg",
-        \\  execute = function(ctx, _args)
-        \\    local inner = ctx.tools.probe_bg.execute({})
-        \\    return (ctx.background and "bg" or "fg") .. ":" .. inner
-        \\  end,
-        \\}
-    );
-    const made = t.builder.registry();
-    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
-    defer jobs.deinit();
-    t.host.jobs = &jobs;
-    defer t.host.jobs = null;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "probe_bg",
+            \\  execute = function(ctx, _args)
+            \\    return ctx.background and "bg" or "fg"
+            \\  end,
+            \\}
+            \\jig.tool {
+            \\  name = "outer_bg",
+            \\  execute = function(ctx, _args)
+            \\    local inner = ctx.tools.probe_bg.execute({})
+            \\    return (ctx.background and "bg" or "fg") .. ":" .. inner
+            \\  end,
+            \\}
+        );
+        const made = t.builder.registry();
+        var jobs: tools.Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        t.host.jobs = &jobs;
+        defer t.host.jobs = null;
 
-    var ctx = t.dir.context();
-    ctx.jobs = &jobs;
-    ctx.tools = .{ .registry = &made };
-    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+        var ctx = t.dir.context();
+        ctx.jobs = &jobs;
+        ctx.tools = .{ .registry = &made };
+        ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
 
-    const fg = made.call(ctx, t.dir.arena(), "probe_bg", "{}");
-    try testing.expect(!fg.is_error);
-    try testing.expectEqualStrings("fg", fg.text);
+        const fg = made.call(ctx, t.dir.arena(), "probe_bg", "{}");
+        try testing.expect(!fg.is_error);
+        try testing.expectEqualStrings("fg", fg.text);
 
-    const started = made.call(ctx, t.dir.arena(), "outer_bg", "{\"background\":true}");
-    try testing.expect(!started.is_error);
-    const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
-    try testing.expect(!waited.is_error);
-    try testing.expectStringStartsWith(waited.text, "bg:fg\n");
+        const started = made.call(ctx, t.dir.arena(), "outer_bg", "{\"background\":true}");
+        try testing.expect(!started.is_error);
+        const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
+        try testing.expect(!waited.is_error);
+        try testing.expectStringStartsWith(waited.text, "bg:fg\n");
+    }
 }
 
 test "Lua wrapper replacing bash runs background=true via handoff without timeout and preserves exit code" {
@@ -9570,196 +9923,199 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
 }
 
 test "Lua tool prompt function builds guidelines from ctx.tools and falls back on error" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "dyn_prompt",
-        \\  description = "Dynamic prompt tool.",
-        \\  prompt = function(ctx)
-        \\    local lines = { "Base line." }
-        \\    if ctx.tools.lua and ctx.tools.lua.visibility == "direct" then
-        \\      table.insert(lines, "Lua is enabled (" .. ctx.tools.lua.background .. ").")
-        \\    end
-        \\    return lines
-        \\  end,
-        \\  execute = function() return "ok" end,
-        \\}
-        \\jig.tool {
-        \\  name = "nil_prompt",
-        \\  prompt = function() return nil end,
-        \\  execute = function() return "ok" end,
-        \\}
-        \\jig.tool {
-        \\  name = "bad_prompt",
-        \\  prompt = function() error("boom") end,
-        \\  execute = function() return "ok" end,
-        \\}
-        \\assert(type(jig.tools.dyn_prompt.prompt) == "function")
-    );
-    const arena = t.dir.arena();
-    const made = t.builder.registry();
-    const dyn = made.find("dyn_prompt").?;
-    try testing.expect(dyn.prompt_for != null);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "dyn_prompt",
+            \\  description = "Dynamic prompt tool.",
+            \\  prompt = function(ctx)
+            \\    local lines = { "Base line." }
+            \\    if ctx.tools.lua and ctx.tools.lua.visibility == "direct" then
+            \\      table.insert(lines, "Lua is enabled (" .. ctx.tools.lua.background .. ").")
+            \\    end
+            \\    return lines
+            \\  end,
+            \\  execute = function() return "ok" end,
+            \\}
+            \\jig.tool {
+            \\  name = "nil_prompt",
+            \\  prompt = function() return nil end,
+            \\  execute = function() return "ok" end,
+            \\}
+            \\jig.tool {
+            \\  name = "bad_prompt",
+            \\  prompt = function() error("boom") end,
+            \\  execute = function() return "ok" end,
+            \\}
+            \\assert(type(jig.tools.dyn_prompt.prompt) == "function")
+        );
+        const arena = t.dir.arena();
+        const made = t.builder.registry();
+        const dyn = made.find("dyn_prompt").?;
+        try testing.expect(dyn.prompt_for != null);
 
-    var with_lua: tools.Set = .empty;
-    try with_lua.put(arena, "dyn_prompt", try dyn.definition(arena));
-    try with_lua.put(arena, "lua", .{
-        .description = "Run lua.",
-        .parameters_json = "{}",
-        .visibility = .direct,
-        .background = .allowed,
-    });
-    const lines_with = try dyn.prompt_for.?(dyn, arena, dyn.prompt, with_lua);
-    try testing.expectEqual(@as(usize, 2), lines_with.len);
-    try testing.expectEqualStrings("Base line.", lines_with[0]);
-    try testing.expectEqualStrings("Lua is enabled (allowed).", lines_with[1]);
+        var with_lua: tools.Set = .empty;
+        try with_lua.put(arena, "dyn_prompt", try dyn.definition(arena));
+        try with_lua.put(arena, "lua", .{
+            .description = "Run lua.",
+            .parameters_json = "{}",
+            .visibility = .direct,
+            .background = .allowed,
+        });
+        const lines_with = try dyn.prompt_for.?(dyn, arena, dyn.prompt, with_lua);
+        try testing.expectEqual(@as(usize, 2), lines_with.len);
+        try testing.expectEqualStrings("Base line.", lines_with[0]);
+        try testing.expectEqualStrings("Lua is enabled (allowed).", lines_with[1]);
 
-    var without_lua: tools.Set = .empty;
-    try without_lua.put(arena, "dyn_prompt", try dyn.definition(arena));
-    const lines_without = try dyn.prompt_for.?(dyn, arena, dyn.prompt, without_lua);
-    try testing.expectEqual(@as(usize, 1), lines_without.len);
-    try testing.expectEqualStrings("Base line.", lines_without[0]);
+        var without_lua: tools.Set = .empty;
+        try without_lua.put(arena, "dyn_prompt", try dyn.definition(arena));
+        const lines_without = try dyn.prompt_for.?(dyn, arena, dyn.prompt, without_lua);
+        try testing.expectEqual(@as(usize, 1), lines_without.len);
+        try testing.expectEqualStrings("Base line.", lines_without[0]);
 
-    const nil_tool = made.find("nil_prompt").?;
-    const nil_lines = try nil_tool.prompt_for.?(nil_tool, arena, &.{"kept"}, without_lua);
-    try testing.expectEqual(@as(usize, 0), nil_lines.len);
+        const nil_tool = made.find("nil_prompt").?;
+        const nil_lines = try nil_tool.prompt_for.?(nil_tool, arena, &.{"kept"}, without_lua);
+        try testing.expectEqual(@as(usize, 0), nil_lines.len);
 
-    const bad_tool = made.find("bad_prompt").?;
-    const fallback = try bad_tool.prompt_for.?(bad_tool, arena, &.{"fallback"}, without_lua);
-    try testing.expectEqual(@as(usize, 1), fallback.len);
-    try testing.expectEqualStrings("fallback", fallback[0]);
-    try testing.expect(t.host.notices.items.len > 0);
+        const bad_tool = made.find("bad_prompt").?;
+        const fallback = try bad_tool.prompt_for.?(bad_tool, arena, &.{"fallback"}, without_lua);
+        try testing.expectEqual(@as(usize, 1), fallback.len);
+        try testing.expectEqualStrings("fallback", fallback[0]);
+        try testing.expect(t.host.notices.items.len > 0);
+    }
 }
 
 test "jig.tool extends inherits all omitted fields, supports derived names, and rejects unknown base" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    const path = try t.dir.write("note.txt", "hello\n");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        const path = try t.dir.write("note.txt", "hello\n");
 
-    var kinds: tools.agent.Agents = .{};
-    try t.builder.register(kinds.tool());
-    try t.builder.register(.{
-        .name = "svc__run",
-        .description = "Run in service.",
-        .parameters_json = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}}}",
-        .prompt = &.{"Service rule."},
-        .annotations = .{ .read_only = true, .idempotent = true, .title = "Run" },
-        .visibility = .lua,
-        .background = .never,
-        .namespace_description = "Service summary.",
-        .execute = struct {
-            fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, args: []const u8) tools.Result {
-                return tools.plainResult(a, args, false);
-            }
-        }.run,
-    });
+        var kinds: tools.agent.Agents = .{};
+        try t.builder.register(kinds.tool());
+        try t.builder.register(.{
+            .name = "svc__run",
+            .description = "Run in service.",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}}}",
+            .prompt = &.{"Service rule."},
+            .annotations = .{ .read_only = true, .idempotent = true, .title = "Run" },
+            .visibility = .lua,
+            .background = .never,
+            .namespace_description = "Service summary.",
+            .execute = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, args: []const u8) tools.Result {
+                    return tools.plainResult(a, args, false);
+                }
+            }.run,
+        });
 
-    try t.loadClean(
-        \\-- Extend MCP-like tool in place, overriding only rendercall (no name/execute/description/parameters).
-        \\jig.tool {
-        \\  extends = "svc__run",
-        \\  rendercall = function(_, args) return "run:" .. (args.code or "") end,
-        \\}
-        \\-- Extend built-in read with a new name and omit execute, overriding renderresult.
-        \\jig.tool {
-        \\  name = "tagged_read",
-        \\  extends = "read",
-        \\  renderresult = function(_, res) return "tagged", res.text end,
-        \\}
-        \\-- Extend built-in agent in place without touching prompt: inherits prompt_for, concurrent, background.
-        \\jig.tool {
-        \\  extends = "agent__spawn",
-        \\  description = "Custom agent.",
-        \\}
-        \\-- Extend a Lua tool that has a dynamic prompt(ctx): omitting prompt inherits it; setting prompt overrides it.
-        \\jig.tool {
-        \\  name = "dyn_base",
-        \\  prompt = function(ctx) return { ctx.tools.lua and "has-lua" or "no-lua" } end,
-        \\  execute = function(_, args) return "base:" .. (args.x or "") end,
-        \\}
-        \\jig.tool {
-        \\  name = "dyn_inherit",
-        \\  extends = "dyn_base",
-        \\}
-        \\jig.tool {
-        \\  name = "dyn_override",
-        \\  extends = "dyn_base",
-        \\  prompt = { "Static override." },
-        \\}
-        \\assert(type(jig.tools.dyn_inherit.prompt) == "function")
-        \\assert(type(jig.tools.dyn_override.prompt) == "table")
-        \\-- Derived name calling ctx.tools.<base>.execute runs base directly.
-        \\jig.tool {
-        \\  name = "derived_read",
-        \\  extends = "read",
-        \\  execute = function(ctx, args)
-        \\    local text, err, details = ctx.tools.read.execute(args)
-        \\    return text and ("DERIVED:" .. text), err, details
-        \\  end,
-        \\}
-    );
+        try t.loadClean(
+            \\-- Extend MCP-like tool in place, overriding only rendercall (no name/execute/description/parameters).
+            \\jig.tool {
+            \\  extends = "svc__run",
+            \\  rendercall = function(_, args) return "run:" .. (args.code or "") end,
+            \\}
+            \\-- Extend built-in read with a new name and omit execute, overriding renderresult.
+            \\jig.tool {
+            \\  name = "tagged_read",
+            \\  extends = "read",
+            \\  renderresult = function(_, res) return "tagged", res.text end,
+            \\}
+            \\-- Extend built-in agent in place without touching prompt: inherits prompt_for, concurrent, background.
+            \\jig.tool {
+            \\  extends = "agent__spawn",
+            \\  description = "Custom agent.",
+            \\}
+            \\jig.tool {
+            \\  name = "dyn_base",
+            \\  prompt = function(ctx) return { ctx.tools.lua and "has-lua" or "no-lua" } end,
+            \\  execute = function(_, args) return "base:" .. (args.x or "") end,
+            \\}
+            \\jig.tool {
+            \\  name = "dyn_inherit",
+            \\  extends = "dyn_base",
+            \\}
+            \\jig.tool {
+            \\  name = "dyn_override",
+            \\  extends = "dyn_base",
+            \\  prompt = { "Static override." },
+            \\}
+            \\assert(type(jig.tools.dyn_inherit.prompt) == "function")
+            \\assert(type(jig.tools.dyn_override.prompt) == "table")
+            \\-- Derived name calling ctx.tools.<base>.execute runs base directly.
+            \\jig.tool {
+            \\  name = "derived_read",
+            \\  extends = "read",
+            \\  execute = function(ctx, args)
+            \\    local text, err, details = ctx.tools.read.execute(args)
+            \\    return text and ("DERIVED:" .. text), err, details
+            \\  end,
+            \\}
+        );
 
-    const made = t.builder.registry();
+        const made = t.builder.registry();
 
-    // svc__run preserved all metadata, annotations, namespace_description, visibility, background, execute.
-    const svc = made.find("svc__run").?;
-    try testing.expectEqualStrings("Run in service.", svc.description);
-    try testing.expectEqual(tools.Visibility.lua, svc.visibility);
-    try testing.expectEqual(tools.Tool.Background.never, svc.background);
-    try testing.expectEqualStrings("Service summary.", svc.namespace_description.?);
-    try testing.expectEqual(@as(?bool, true), svc.annotations.read_only);
-    try testing.expectEqual(@as(?bool, true), svc.annotations.idempotent);
-    try testing.expectEqualStrings("Run", svc.annotations.title.?);
-    const svc_res = t.call("svc__run", "{\"code\":\"1+1\"}");
-    try testing.expect(!svc_res.is_error);
-    try testing.expectEqualStrings("{\"code\":\"1+1\"}", svc_res.text);
-    const svc_call = (try made.renderCall(arena, .{}, "svc__run", "{\"code\":\"1+1\"}")).?;
-    try testing.expectEqualStrings("run:1+1", try tools.content.plain(arena, svc_call.summary));
+        const svc = made.find("svc__run").?;
+        try testing.expectEqualStrings("Run in service.", svc.description);
+        try testing.expectEqual(tools.Visibility.lua, svc.visibility);
+        try testing.expectEqual(tools.Tool.Background.never, svc.background);
+        try testing.expectEqualStrings("Service summary.", svc.namespace_description.?);
+        try testing.expectEqual(@as(?bool, true), svc.annotations.read_only);
+        try testing.expectEqual(@as(?bool, true), svc.annotations.idempotent);
+        try testing.expectEqualStrings("Run", svc.annotations.title.?);
+        const svc_res = t.call("svc__run", "{\"code\":\"1+1\"}");
+        try testing.expect(!svc_res.is_error);
+        try testing.expectEqualStrings("{\"code\":\"1+1\"}", svc_res.text);
+        const svc_call = (try made.renderCall(arena, .{}, "svc__run", "{\"code\":\"1+1\"}")).?;
+        try testing.expectEqualStrings("run:1+1", try tools.content.plain(arena, svc_call.summary));
 
-    // tagged_read inherited execute + rendercall from read, overrode renderresult.
-    const read_args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
-    const tagged_res = t.call("tagged_read", read_args);
-    try testing.expect(!tagged_res.is_error);
-    try testing.expectEqualStrings("tagged", try tools.content.plain(arena, tagged_res.summary));
-    try testing.expectEqualStrings("1│ hello\n", tagged_res.text);
-    const tagged_call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "tagged_read", read_args)).?;
-    try testing.expectEqualStrings("note.txt", try tools.content.plain(arena, tagged_call.summary));
+        const read_args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
+        const tagged_res = t.call("tagged_read", read_args);
+        try testing.expect(!tagged_res.is_error);
+        try testing.expectEqualStrings("tagged", try tools.content.plain(arena, tagged_res.summary));
+        try testing.expectEqualStrings("1│ hello\n", tagged_res.text);
+        const tagged_call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "tagged_read", read_args)).?;
+        try testing.expectEqualStrings("note.txt", try tools.content.plain(arena, tagged_call.summary));
 
-    // derived_read called ctx.tools.read.execute directly and inherited read's render_call.
-    const derived_res = t.call("derived_read", read_args);
-    try testing.expect(!derived_res.is_error);
-    try testing.expectEqualStrings("DERIVED:1│ hello\n", derived_res.text);
+        const derived_res = t.call("derived_read", read_args);
+        try testing.expect(!derived_res.is_error);
+        try testing.expectEqualStrings("DERIVED:1│ hello\n", derived_res.text);
 
-    // Extended agent inherited concurrent, background = .never, and prompt_for.
-    const ext_agent = made.find("agent__spawn").?;
-    try testing.expectEqualStrings("Custom agent.", ext_agent.description);
-    try testing.expect(ext_agent.concurrent);
-    try testing.expectEqual(tools.Tool.Background.never, ext_agent.background);
-    try testing.expect(ext_agent.prompt_for != null);
-    var offered: tools.Set = .empty;
-    try offered.put(arena, "agent__spawn", try ext_agent.definition(arena));
-    try offered.put(arena, "lua", .{ .description = "Lua", .parameters_json = "{}", .visibility = .direct });
-    const agent_lines = try ext_agent.prompt_for.?(ext_agent, arena, ext_agent.prompt, offered);
-    try testing.expectEqualStrings(tools.agent.lua_guideline, agent_lines[agent_lines.len - 1]);
+        const ext_agent = made.find("agent__spawn").?;
+        try testing.expectEqualStrings("Custom agent.", ext_agent.description);
+        try testing.expect(ext_agent.concurrent);
+        try testing.expectEqual(tools.Tool.Background.never, ext_agent.background);
+        try testing.expect(ext_agent.prompt_for != null);
+        var offered: tools.Set = .empty;
+        try offered.put(arena, "agent__spawn", try ext_agent.definition(arena));
+        try offered.put(arena, "lua", .{ .description = "Lua", .parameters_json = "{}", .visibility = .direct });
+        const agent_lines = try ext_agent.prompt_for.?(ext_agent, arena, ext_agent.prompt, offered);
+        try testing.expectEqualStrings(tools.agent.lua_guideline, agent_lines[agent_lines.len - 1]);
 
-    // dyn_inherit inherited dynamic prompt(ctx) and execute; dyn_override replaced prompt with static list.
-    const dyn_inherit = made.find("dyn_inherit").?;
-    const dyn_lines = try dyn_inherit.prompt_for.?(dyn_inherit, arena, dyn_inherit.prompt, offered);
-    try testing.expectEqual(@as(usize, 1), dyn_lines.len);
-    try testing.expectEqualStrings("has-lua", dyn_lines[0]);
-    try testing.expectEqualStrings("base:ok", t.call("dyn_inherit", "{\"x\":\"ok\"}").text);
-    const dyn_override = made.find("dyn_override").?;
-    try testing.expectEqual(@as(?@TypeOf(dyn_override.prompt_for.?), null), dyn_override.prompt_for);
-    try testing.expectEqualStrings("Static override.", dyn_override.prompt[0]);
+        const dyn_inherit = made.find("dyn_inherit").?;
+        const dyn_lines = try dyn_inherit.prompt_for.?(dyn_inherit, arena, dyn_inherit.prompt, offered);
+        try testing.expectEqual(@as(usize, 1), dyn_lines.len);
+        try testing.expectEqualStrings("has-lua", dyn_lines[0]);
+        try testing.expectEqualStrings("base:ok", t.call("dyn_inherit", "{\"x\":\"ok\"}").text);
+        const dyn_override = made.find("dyn_override").?;
+        try testing.expectEqual(@as(?@TypeOf(dyn_override.prompt_for.?), null), dyn_override.prompt_for);
+        try testing.expectEqualStrings("Static override.", dyn_override.prompt[0]);
 
-    // Unknown extends target fails cleanly.
-    try t.load("jig.tool { extends = 'nope' }");
-    try testing.expectEqualStrings("init.lua:1: jig.tool: unknown tool 'nope'", t.lastNotice());
-    try testing.expectEqual(@as(?*const tools.Tool, null), t.builder.registry().find("nope"));
+        try t.load("jig.tool { extends = 'nope' }");
+        try testing.expectEqualStrings("init.lua:1: jig.tool: unknown tool 'nope'", t.lastNotice());
+        try testing.expectEqual(@as(?*const tools.Tool, null), t.builder.registry().find("nope"));
+    }
 }
 
 const FixedUsage = struct {
@@ -9775,43 +10131,49 @@ const FixedUsage = struct {
 };
 
 test "jig.usage reports session and per-model metrics and zeros before core runs" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local usage, count = jig.usage(), 0
-        \\for _ in pairs(usage) do count = count + 1 end
-        \\assert(count == 7 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and usage.cache_write
-        \\  == 0)
-        \\assert(usage.cost == 0 and usage.unpriced == 0 and next(usage.models) == nil)
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local usage, count = jig.usage(), 0
+            \\for _ in pairs(usage) do count = count + 1 end
+            \\assert(count == 7 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and
+            \\  usage.cache_write
+            \\  == 0)
+            \\assert(usage.cost == 0 and usage.unpriced == 0 and next(usage.models) == nil)
+        );
 
-    var fixed: FixedUsage = .{};
-    t.host.core = .{ .ctx = &fixed, .fill_usage = FixedUsage.fill };
-    try t.loadClean("assert(jig.usage().input == 0 and jig.usage().context == nil)");
-    fixed.status.usage = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 };
-    fixed.status.cost = .{ .usd = 0.5, .unpriced = 1 };
-    fixed.status.models = &.{
-        .{
-            .name = "p/priced",
-            .usage = .{ .input = 20, .output = 300, .cache_read = 75, .cache_write = 5 },
-            .cost = 0.5,
-        },
-        .{ .name = "p/free", .usage = .{ .output = 100 }, .cost = null },
-    };
-    fixed.status.context = .{ .tokens = 100, .window = 1000 };
-    try t.loadClean(
-        \\local usage = jig.usage()
-        \\assert(usage.input == 20 and usage.output == 400 and usage.cache_read == 75 and usage.cache_write == 5)
-        \\assert(usage.cost == 0.5 and usage.unpriced == 1 and usage.cache_hit == 0.75)
-        \\assert(usage.context.tokens == 100 and usage.context.window == 1000)
-        \\local priced, free = usage.models["p/priced"], usage.models["p/free"]
-        \\assert(priced.input == 20 and priced.output == 300 and priced.cost == 0.5)
-        \\assert(free.output == 100 and free.input == 0 and free.cost == nil)
-    );
-    fixed.status.context = null;
-    fixed.status.usage = .{ .output = 3 };
-    try t.loadClean("local usage = jig.usage() assert(usage.cache_hit == nil and usage.context == nil)");
+        var fixed: FixedUsage = .{};
+        t.host.core = .{ .ctx = &fixed, .fill_usage = FixedUsage.fill };
+        try t.loadClean("assert(jig.usage().input == 0 and jig.usage().context == nil)");
+        fixed.status.usage = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 };
+        fixed.status.cost = .{ .usd = 0.5, .unpriced = 1 };
+        fixed.status.models = &.{
+            .{
+                .name = "p/priced",
+                .usage = .{ .input = 20, .output = 300, .cache_read = 75, .cache_write = 5 },
+                .cost = 0.5,
+            },
+            .{ .name = "p/free", .usage = .{ .output = 100 }, .cost = null },
+        };
+        fixed.status.context = .{ .tokens = 100, .window = 1000 };
+        try t.loadClean(
+            \\local usage = jig.usage()
+            \\assert(usage.input == 20 and usage.output == 400 and usage.cache_read == 75 and usage.cache_write == 5)
+            \\assert(usage.cost == 0.5 and usage.unpriced == 1 and usage.cache_hit == 0.75)
+            \\assert(usage.context.tokens == 100 and usage.context.window == 1000)
+            \\local priced, free = usage.models["p/priced"], usage.models["p/free"]
+            \\assert(priced.input == 20 and priced.output == 300 and priced.cost == 0.5)
+            \\assert(free.output == 100 and free.input == 0 and free.cost == nil)
+        );
+        fixed.status.context = null;
+        fixed.status.usage = .{ .output = 3 };
+        try t.loadClean("local usage = jig.usage() assert(usage.cache_hit == nil and usage.context == nil)");
+    }
 }
 
 test "callbacks receive context with time, cwd, session and model" {
@@ -9884,49 +10246,59 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
 }
 
 test "ctx.agent is a copy of the agent of the call" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool {
-        \\  name = "who",
-        \\  execute = function(ctx)
-        \\    local a = ctx.agent
-        \\    local text = table.concat({ a.name, a.description, a.tools[1], a.model, a.thinking }, " ")
-        \\    a.name = "changed"
-        \\    return text .. " " .. tostring(a.tools[2])
-        \\  end,
-        \\}
-        \\jig.tool { name = "none", execute = function(ctx) return tostring(ctx.agent) end }
-        \\jig.tool {
-        \\  name = "ids",
-        \\  execute = function(ctx) return ctx.agent.id .. " " .. tostring(ctx.agent.parent) end,
-        \\}
-        \\jig.tool {
-        \\  name = "removed",
-        \\  execute = function(ctx) return tostring(ctx.agent.tools) .. " " .. table.concat(ctx.agent.without, ",") end,
-        \\}
-    );
-    try testing.expectEqualStrings("nil", t.call("none", "{}").text);
-    const agent: agents.Definition = .{
-        .name = "reviewer",
-        .description = "Reviews.",
-        .tools = &.{"read"},
-        .model = "a/b",
-        .thinking = .high,
-    };
-    t.dir.metadata = .{ .agent = &agent, .agent_id = "s1" };
-    try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
-    try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "who",
+            \\  execute = function(ctx)
+            \\    local a = ctx.agent
+            \\    local text = table.concat({ a.name, a.description, a.tools[1], a.model, a.thinking }, " ")
+            \\    a.name = "changed"
+            \\    return text .. " " .. tostring(a.tools[2])
+            \\  end,
+            \\}
+            \\jig.tool { name = "none", execute = function(ctx) return tostring(ctx.agent) end }
+            \\jig.tool {
+            \\  name = "ids",
+            \\  execute = function(ctx) return ctx.agent.id .. " " .. tostring(ctx.agent.parent) end,
+            \\}
+            \\jig.tool {
+            \\  name = "removed",
+            \\  execute = function(ctx) return tostring(ctx.agent.tools) .. " " .. table.concat(ctx.agent.without,
+            \\    ",") end,
+            \\}
+        );
+        try testing.expectEqualStrings("nil", t.call("none", "{}").text);
+        const agent: agents.Definition = .{
+            .name = "reviewer",
+            .description = "Reviews.",
+            .tools = &.{"read"},
+            .model = "a/b",
+            .thinking = .high,
+        };
+        t.dir.metadata = .{ .agent = &agent, .agent_id = "s1" };
+        try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
+        try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
 
-    t.dir.metadata = .{ .agent = &agent, .agent_id = "2", .parent = "1" };
-    try testing.expectEqualStrings("2 1", t.call("ids", "{}").text);
-    t.dir.metadata = .{ .agent = &agent, .agent_id = "s1" };
-    try testing.expectEqualStrings("s1 nil", t.call("ids", "{}").text);
+        t.dir.metadata = .{ .agent = &agent, .agent_id = "2", .parent = "1" };
+        try testing.expectEqualStrings("2 1", t.call("ids", "{}").text);
+        t.dir.metadata = .{ .agent = &agent, .agent_id = "s1" };
+        try testing.expectEqualStrings("s1 nil", t.call("ids", "{}").text);
 
-    const scout: agents.Definition = .{ .name = "scout", .description = "Looks.", .without = &.{ "bash", "agent" } };
-    t.dir.metadata = .{ .agent = &scout, .agent_id = "s1" };
-    try testing.expectEqualStrings("nil bash,agent", t.call("removed", "{}").text);
+        const scout: agents.Definition = .{
+            .name = "scout",
+            .description = "Looks.",
+            .without = &.{ "bash", "agent" },
+        };
+        t.dir.metadata = .{ .agent = &scout, .agent_id = "s1" };
+        try testing.expectEqualStrings("nil bash,agent", t.call("removed", "{}").text);
+    }
 }
 
 test "custom events run namespaced handlers in order, isolate errors, yield, and respect ctx" {
@@ -10037,208 +10409,227 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
 }
 
 test "custom event emit propagates hook timeouts instead of swallowing them" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    t.host.sink = notices.sink();
-    defer t.host.sink = null;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        t.host.sink = notices.sink();
+        defer t.host.sink = null;
 
-    var abort: Latch = .{};
+        var abort: Latch = .{};
 
-    try t.loadClean(
-        \\ran_after = false
-        \\jig.on("demo.stop", function() while true do end end)
-        \\jig.on("demo.stop", function() ran_after = true end)
-        \\jig.on("run_start", function(ctx) ctx.emit("demo", "stop") end)
-    );
-    const made = t.builder.registry();
-    abort.set(testing.io);
-    made.runStart(.{}, &abort, notices.sink());
-    try t.host.vm.run("assert(not ran_after)", "=test");
+        try t.loadClean(
+            \\ran_after = false
+            \\jig.on("demo.stop", function() while true do end end)
+            \\jig.on("demo.stop", function() ran_after = true end)
+            \\jig.on("run_start", function(ctx) ctx.emit("demo", "stop") end)
+        );
+        const made = t.builder.registry();
+        abort.set(io);
+        made.runStart(.{}, &abort, notices.sink());
+        try t.host.vm.run("assert(not ran_after)", "=test");
+    }
 }
 
 test "jig.converter matches MIME types, supports data/path/string/fallthrough, and validates specs" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    const out_path = try t.dir.write("rendered.png", "\x89PNG\r\n\x1a\nfrom-path");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        const out_path = try t.dir.write("rendered.png", "\x89PNG\r\n\x1a\nfrom-path");
 
-    var script: std.ArrayList(u8) = .empty;
-    defer script.deinit(testing.allocator);
-    try script.print(testing.allocator,
-        \\called = 0
-        \\jig.converter {{
-        \\  from = "text/html",
-        \\  to = "image/png",
-        \\  execute = function(_, input)
-        \\    called = called + 1
-        \\    if input.data == "skip" then return nil end
-        \\    return "\137PNG\r\n\26\nfrom-string"
-        \\  end,
-        \\}}
-        \\jig.converter {{
-        \\  from = {{ "text/html", "image/svg+xml" }},
-        \\  to = "image/png",
-        \\  execute = function(_, input)
-        \\    called = called + 1
-        \\    if input.mime == "text/html" then
-        \\      return {{ data = "\137PNG\r\n\26\nfallback-data" }}
-        \\    end
-        \\    return {{ path = "{s}" }}
-        \\  end,
-        \\}}
-        \\jig.converter {{
-        \\  from = "image/*",
-        \\  to = "text/markdown",
-        \\  execute = function()
-        \\    called = called + 100
-        \\    return "should-not-run"
-        \\  end,
-        \\}}
-    , .{out_path});
-    try t.loadClean(script.items);
-    const made = t.builder.registry();
-    const accept_png = [_][]const u8{"image/png"};
-    try testing.expect(made.hasConverter("text/html", &accept_png));
-    try testing.expect(made.hasConverter("image/svg+xml", &accept_png));
-    try testing.expect(!made.hasConverter("image/png", &accept_png));
-    try testing.expect(!made.hasConverter("text/plain", &accept_png));
+        var script: std.ArrayList(u8) = .empty;
+        defer script.deinit(testing.allocator);
+        try script.print(testing.allocator,
+            \\called = 0
+            \\jig.converter {{
+            \\  from = "text/html",
+            \\  to = "image/png",
+            \\  execute = function(_, input)
+            \\    called = called + 1
+            \\    if input.data == "skip" then return nil end
+            \\    return "\137PNG\r\n\26\nfrom-string"
+            \\  end,
+            \\}}
+            \\jig.converter {{
+            \\  from = {{ "text/html", "image/svg+xml" }},
+            \\  to = "image/png",
+            \\  execute = function(_, input)
+            \\    called = called + 1
+            \\    if input.mime == "text/html" then
+            \\      return {{ data = "\137PNG\r\n\26\nfallback-data" }}
+            \\    end
+            \\    return {{ path = "{s}" }}
+            \\  end,
+            \\}}
+            \\jig.converter {{
+            \\  from = "image/*",
+            \\  to = "text/markdown",
+            \\  execute = function()
+            \\    called = called + 100
+            \\    return "should-not-run"
+            \\  end,
+            \\}}
+        , .{out_path});
+        try t.loadClean(script.items);
+        const made = t.builder.registry();
+        const accept_png = [_][]const u8{"image/png"};
+        try testing.expect(made.hasConverter("text/html", &accept_png));
+        try testing.expect(made.hasConverter("image/svg+xml", &accept_png));
+        try testing.expect(!made.hasConverter("image/png", &accept_png));
+        try testing.expect(!made.hasConverter("text/plain", &accept_png));
 
-    var abort: Latch = .{};
-    const arena = t.dir.arena();
-    const html_res = made.convert(
-        arena,
-        .{},
-        "text/html",
-        null,
-        "<h1>Hi</h1>",
-        &accept_png,
-        &abort,
-        notices.sink(),
-    ).?;
-    try testing.expectEqualStrings("image/png", html_res.mime);
-    try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfrom-string", html_res.data);
+        var abort: Latch = .{};
+        const arena = t.dir.arena();
+        const html_res = made.convert(
+            arena,
+            .{},
+            "text/html",
+            null,
+            "<h1>Hi</h1>",
+            &accept_png,
+            &abort,
+            notices.sink(),
+        ).?;
+        try testing.expectEqualStrings("image/png", html_res.mime);
+        try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfrom-string", html_res.data);
 
-    const fallback_res = made.convert(
-        arena,
-        .{},
-        "text/html",
-        null,
-        "skip",
-        &accept_png,
-        &abort,
-        notices.sink(),
-    ).?;
-    try testing.expectEqualStrings("image/png", fallback_res.mime);
-    try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfallback-data", fallback_res.data);
+        const fallback_res = made.convert(
+            arena,
+            .{},
+            "text/html",
+            null,
+            "skip",
+            &accept_png,
+            &abort,
+            notices.sink(),
+        ).?;
+        try testing.expectEqualStrings("image/png", fallback_res.mime);
+        try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfallback-data", fallback_res.data);
 
-    const svg_res = made.convert(
-        arena,
-        .{},
-        "image/svg+xml",
-        null,
-        "<svg/>",
-        &accept_png,
-        &abort,
-        notices.sink(),
-    ).?;
-    try testing.expectEqualStrings("image/png", svg_res.mime);
-    try testing.expectEqualStrings(out_path, svg_res.path.?);
+        const svg_res = made.convert(
+            arena,
+            .{},
+            "image/svg+xml",
+            null,
+            "<svg/>",
+            &accept_png,
+            &abort,
+            notices.sink(),
+        ).?;
+        try testing.expectEqualStrings("image/png", svg_res.mime);
+        try testing.expectEqualStrings(out_path, svg_res.path.?);
 
-    try testing.expectEqual(
-        null,
-        made.convert(arena, .{}, "text/plain", null, "hi", &accept_png, &abort, notices.sink()),
-    );
-    try t.loadClean("assert(called == 4)");
+        try testing.expectEqual(
+            null,
+            made.convert(arena, .{}, "text/plain", null, "hi", &accept_png, &abort, notices.sink()),
+        );
+        try t.loadClean("assert(called == 4)");
 
-    try t.loadClean(
-        \\local ok1, e1 = pcall(jig.converter, { from = "text/html", to = "image/*", execute = function() end })
-        \\assert(not ok1 and e1:find("valid concrete MIME type", 1, true))
-        \\local ok2, e2 = pcall(jig.converter, { from = {}, to = "image/png", execute = function() end })
-        \\assert(not ok2 and e2:find("from must not be empty", 1, true))
-        \\local ok3, e3 = pcall(jig.converter, { from = "text/html", to = "image/png", execute = 1 })
-        \\assert(not ok3 and e3:find("execute must be a function", 1, true))
-    );
+        try t.loadClean(
+            \\local ok1, e1 = pcall(jig.converter, { from = "text/html", to = "image/*", execute = function() end })
+            \\assert(not ok1 and e1:find("valid concrete MIME type", 1, true))
+            \\local ok2, e2 = pcall(jig.converter, { from = {}, to = "image/png", execute = function() end })
+            \\assert(not ok2 and e2:find("from must not be empty", 1, true))
+            \\local ok3, e3 = pcall(jig.converter, { from = "text/html", to = "image/png", execute = 1 })
+            \\assert(not ok3 and e3:find("execute must be a function", 1, true))
+        );
+    }
 }
 
 test "the example project extension finds the main workspace of jj and the main worktree of git" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-    try t.host.setModuleDirs(&.{"examples"});
-    try t.loadClean("project = require('hooks.project')");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        try t.host.setModuleDirs(&.{"examples"});
+        try t.loadClean("project = require('hooks.project')");
 
-    _ = try t.dir.write("main/.jj/repo/store", "");
-    _ = try t.dir.write("main/src/deep/file", "");
-    _ = try t.dir.write("workspace/.jj/repo", "../../main/.jj/repo\n");
-    _ = try t.dir.write("absolute/.jj/repo", try t.dir.path("main/.jj/repo"));
-    const main = try t.dir.path("main");
-    const cases = [_][]const u8{
-        try t.dir.path("main"),
-        try t.dir.path("main/src/deep"),
-        try t.dir.path("workspace"),
-        try t.dir.path("absolute"),
-    };
-    for (cases) |dir| {
-        const script = try arena.print(
-            "assert(project.resolve({f}) == {f}, project.resolve({f}))",
-            .{ std.json.fmt(dir, .{}), std.json.fmt(main, .{}), std.json.fmt(dir, .{}) },
+        _ = try t.dir.write("main/.jj/repo/store", "");
+        _ = try t.dir.write("main/src/deep/file", "");
+        _ = try t.dir.write("workspace/.jj/repo", "../../main/.jj/repo\n");
+        _ = try t.dir.write("absolute/.jj/repo", try t.dir.path("main/.jj/repo"));
+        const main = try t.dir.path("main");
+        const cases = [_][]const u8{
+            try t.dir.path("main"),
+            try t.dir.path("main/src/deep"),
+            try t.dir.path("workspace"),
+            try t.dir.path("absolute"),
+        };
+        for (cases) |dir| {
+            const script = try arena.print(
+                "assert(project.resolve({f}) == {f}, project.resolve({f}))",
+                .{ std.json.fmt(dir, .{}), std.json.fmt(main, .{}), std.json.fmt(dir, .{}) },
+            );
+            try t.loadClean(script);
+        }
+
+        const state = t.host.vm.state;
+        try t.loadClean(
+            \\local function git(...)
+            \\  local result = jig.exec(
+            \\    { "git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", ... },
+            \\    { env = { GIT_DIR = false, GIT_WORK_TREE = false, GIT_COMMON_DIR = false } }
+            \\  )
+            \\  return result and result.ok
+            \\end
+            \\base = jig.fs.realpath(assert(jig.fs.tempdir()))
+            \\assert(jig.fs.mkdir(base .. "/plain"))
+            \\assert(project.resolve(base .. "/plain") == base .. "/plain", project.resolve(base .. "/plain"))
+            \\has_git = git("--version") and git("init", "-q", base .. "/repo")
+            \\  and git("-C", base .. "/repo", "commit", "-q", "--allow-empty", "-m", "first")
+            \\  and git("-C", base .. "/repo", "worktree", "add", "-q", base .. "/tree")
         );
-        try t.loadClean(script);
+        defer t.host.vm.run("jig.fs.remove(base, { recursive = true })", "=test") catch {};
+        _ = c.lua_getglobal(state, "has_git");
+        const has_git = c.lua_toboolean(state, -1) != 0;
+        c.lua_settop(state, 0);
+        if (!has_git) return error.SkipZigTest;
+        try t.loadClean(
+            \\assert(project.resolve(base .. "/tree") == base .. "/repo", project.resolve(base .. "/tree"))
+            \\assert(project.resolve(base .. "/repo") == base .. "/repo", project.resolve(base .. "/repo"))
+        );
     }
-
-    // Plain fallback and git worktree checks run outside this repository so jj does not match first.
-    const state = t.host.vm.state;
-    try t.loadClean(
-        \\local function git(...)
-        \\  local result = jig.exec(
-        \\    { "git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", ... },
-        \\    { env = { GIT_DIR = false, GIT_WORK_TREE = false, GIT_COMMON_DIR = false } }
-        \\  )
-        \\  return result and result.ok
-        \\end
-        \\base = jig.fs.realpath(assert(jig.fs.tempdir()))
-        \\assert(jig.fs.mkdir(base .. "/plain"))
-        \\assert(project.resolve(base .. "/plain") == base .. "/plain", project.resolve(base .. "/plain"))
-        \\has_git = git("--version") and git("init", "-q", base .. "/repo")
-        \\  and git("-C", base .. "/repo", "commit", "-q", "--allow-empty", "-m", "first")
-        \\  and git("-C", base .. "/repo", "worktree", "add", "-q", base .. "/tree")
-    );
-    defer t.host.vm.run("jig.fs.remove(base, { recursive = true })", "=test") catch {};
-    _ = c.lua_getglobal(state, "has_git");
-    const has_git = c.lua_toboolean(state, -1) != 0;
-    c.lua_settop(state, 0);
-    if (!has_git) return error.SkipZigTest;
-    try t.loadClean(
-        \\assert(project.resolve(base .. "/tree") == base .. "/repo", project.resolve(base .. "/tree"))
-        \\assert(project.resolve(base .. "/repo") == base .. "/repo", project.resolve(base .. "/repo"))
-    );
 }
 
 test "a change_directory hook gets the old and new directory and the ctx of the agent that moved" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\moves = {}
-        \\jig.on("change_directory", function(ctx, event)
-        \\  moves[#moves + 1] = table.concat({ ctx.agent.id, ctx.cwd, event.old, event.new }, " ")
-        \\end)
-        \\jig.on("change_directory", function() error("broken", 0) end)
-    );
-    t.made = t.builder.registry();
-    const agent: agents.Definition = .{ .name = "scout", .description = "Looks." };
-    const run: tools.Context.Metadata = .{ .agent = &agent, .agent_id = "2", .parent = "1", .cwd = "/new" };
-    t.made.changeDirectory(run, .{ .old = "/old", .new = "/new" }, null, null);
-    try t.host.vm.run(
-        \\assert(#moves == 1, #moves)
-        \\assert(moves[1] == "2 /new /old /new", moves[1])
-    , "=test");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\moves = {}
+            \\jig.on("change_directory", function(ctx, event)
+            \\  moves[#moves + 1] = table.concat({ ctx.agent.id, ctx.cwd, event.old, event.new }, " ")
+            \\end)
+            \\jig.on("change_directory", function() error("broken", 0) end)
+        );
+        t.made = t.builder.registry();
+        const agent: agents.Definition = .{ .name = "scout", .description = "Looks." };
+        const run: tools.Context.Metadata = .{ .agent = &agent, .agent_id = "2", .parent = "1", .cwd = "/new" };
+        t.made.changeDirectory(run, .{ .old = "/old", .new = "/new" }, null, null);
+        try t.host.vm.run(
+            \\assert(#moves == 1, #moves)
+            \\assert(moves[1] == "2 /new /old /new", moves[1])
+        , "=test");
+    }
 }
 
 const FakeActor = struct {
@@ -10296,40 +10687,52 @@ const FakeActor = struct {
 };
 
 test "assigning a key of jig.var publishes its value" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
 
-    try t.load(
-        \\jig.var.branch = "main"
-        \\jig.var.status = { "ok", { "!", { role = "warning" } } }
-        \\jig.var.count = 1
-        \\jig.var.count = nil
-        \\assert(jig.var.branch == "main" and jig.var.count == nil)
-        \\jig.var.status[1] = "changed"
-    );
-    const all = try t.host.vars.snapshot(testing.allocator);
-    defer testing.allocator.free(all);
-    try testing.expectEqualStrings("{\"branch\":\"main\",\"status\":[\"ok\",[\"!\",{\"role\":\"warning\"}]]}", all);
+        try t.load(
+            \\jig.var.branch = "main"
+            \\jig.var.status = { "ok", { "!", { role = "warning" } } }
+            \\jig.var.count = 1
+            \\jig.var.count = nil
+            \\assert(jig.var.branch == "main" and jig.var.count == nil)
+            \\jig.var.status[1] = "changed"
+        );
+        const all = try t.host.vars.snapshot(testing.allocator);
+        defer testing.allocator.free(all);
+        try testing.expectEqualStrings("{\"branch\":\"main\",\"status\":[\"ok\",[\"!\",{\"role\":\"warning\"}]]}", all);
 
-    const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.var[1] = 'x'", "jig.var: a name must be a string" },
-        .{ "jig.var.f = print", "jig.var: a function, a thread or a userdata has no JSON form" },
-    };
-    for (wrong) |case| {
-        try t.load(case[0]);
-        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
+        const wrong = [_]struct { []const u8, []const u8 }{
+            .{ "jig.var[1] = 'x'", "jig.var: a name must be a string" },
+            .{ "jig.var.f = print", "jig.var: a function, a thread or a userdata has no JSON form" },
+        };
+        for (wrong) |case| {
+            try t.load(case[0]);
+            try testing.expectStringEndsWith(t.lastNotice(), case[1]);
+        }
     }
 }
 
 test "an action that fails gives a notice" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean("jig.action { name = 'unlucky', label = 'Unlucky', execute = function() error('no luck') end }");
-    const caller = t.host.caller();
-    try callAction(&t, caller.lookup.?(caller.ctx, "unlucky").?, "");
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "no luck") != null);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            "jig.action { name = 'unlucky', label = 'Unlucky', execute = function() error('no luck') end }",
+        );
+        const caller = t.host.caller();
+        try callAction(&t, caller.lookup.?(caller.ctx, "unlucky").?, "");
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "no luck") != null);
+    }
 }
 
 /// Runs the function `function` of a key and waits until it ended.
@@ -10360,72 +10763,87 @@ const EndedEvent = struct {
 };
 
 test "the function of an action runs until it is stopped" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    t.host.cwd = t.dir.root;
-    try t.loadClean(
-        \\jig.action { name = 'spin', label = 'Spin', execute = function()
-        \\  assert(jig.fs.write('started', '')); while true do end
-        \\end }
-    );
-    var ended: EndedEvent = .{ .io = testing.io };
-    const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
-    try waitForFile(&t, "started");
-    caller.stop(caller.ctx);
-    try ended.event.wait(testing.io);
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "interrupted") != null);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.cwd = t.dir.root;
+        try t.loadClean(
+            \\jig.action { name = 'spin', label = 'Spin', execute = function()
+            \\  assert(jig.fs.write('started', '')); while true do end
+            \\end }
+        );
+        var ended: EndedEvent = .{ .io = io };
+        const caller = t.host.caller();
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
+        try waitForFile(&t, "started");
+        caller.stop(caller.ctx);
+        try ended.event.wait(io);
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "interrupted") != null);
+    }
 }
 
 test "the function of an action gets the context of the agent that runs it" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    const Agents = struct {
-        const Self = @This();
-        def: agents.Definition = .{ .name = "default", .description = "" },
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Agents = struct {
+            const Self = @This();
+            def: agents.Definition = .{ .name = "default", .description = "" },
 
-        fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (!std.mem.eql(u8, id, "s/2")) return null;
-            return .{
-                .session = "s",
-                .cwd = try arena.dupe(u8, "/work/child"),
-                .agent = &self.def,
-                .agent_id = try arena.dupe(u8, "s/2"),
-                .parent = "s",
-                .model = "fake/child",
-            };
-        }
-    };
-    var fake: Agents = .{};
-    t.host.core = .{ .ctx = &fake, .agent_metadata = Agents.metadata };
-    try t.loadClean(
-        \\jig.action { name = 'who', label = 'Who', execute = function(ctx)
-        \\  seen = { id = ctx.agent and ctx.agent.id, cwd = ctx.cwd, model = ctx.model }
-        \\end }
-    );
-    var ended: EndedEvent = .{ .io = testing.io };
-    const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", ended.callback());
-    try ended.event.wait(testing.io);
-    try t.host.vm.run(
-        \\assert(seen.id == "s/2", tostring(seen.id))
-        \\assert(seen.cwd == "/work/child", seen.cwd)
-        \\assert(seen.model == "fake/child", tostring(seen.model))
-    , "=test");
+            fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                if (!std.mem.eql(u8, id, "s/2")) return null;
+                return .{
+                    .session = "s",
+                    .cwd = try arena.dupe(u8, "/work/child"),
+                    .agent = &self.def,
+                    .agent_id = try arena.dupe(u8, "s/2"),
+                    .parent = "s",
+                    .model = "fake/child",
+                };
+            }
+        };
+        var fake: Agents = .{};
+        t.host.core = .{ .ctx = &fake, .agent_metadata = Agents.metadata };
+        try t.loadClean(
+            \\jig.action { name = 'who', label = 'Who', execute = function(ctx)
+            \\  seen = { id = ctx.agent and ctx.agent.id, cwd = ctx.cwd, model = ctx.model }
+            \\end }
+        );
+        var ended: EndedEvent = .{ .io = io };
+        const caller = t.host.caller();
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", ended.callback());
+        try ended.event.wait(io);
+        try t.host.vm.run(
+            \\assert(seen.id == "s/2", tostring(seen.id))
+            \\assert(seen.cwd == "/work/child", seen.cwd)
+            \\assert(seen.model == "fake/child", tostring(seen.model))
+        , "=test");
+    }
 }
 
 test "the host stops the functions of actions that run when it ends" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
-    var ended: EndedEvent = .{ .io = testing.io };
-    const caller = t.host.caller();
-    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
-    t.deinit();
-    try testing.expect(ended.event.isSet());
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
+        var ended: EndedEvent = .{ .io = io };
+        const caller = t.host.caller();
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
+        t.deinit();
+        try testing.expect(ended.event.isSet());
+    }
 }
 
 test "an action waits for a command while other Lua code runs" {
@@ -10446,210 +10864,227 @@ test "an action waits for a command while other Lua code runs" {
 }
 
 test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeActor = .{ .hints = &.{
-        .{ .name = "interrupt", .label = "interrupt" },
-        .{ .name = "mine.go", .label = "go" },
-    } };
-    defer fake.triggered.deinit(testing.allocator);
-    defer fake.listed.deinit(testing.allocator);
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\jig.tool { name = "act", execute = function(ctx)
-        \\  local a = ctx.actions
-        \\  assert(a == ctx.actions)
-        \\  assert(a.mine.go.label == "go" and a.mine.go.name == "mine.go")
-        \\  assert(a.mine.go.key == nil and a.interrupt.key == nil)
-        \\  assert(a.mine.stop == nil)
-        \\  assert(a.interrupt.trigger() == true)
-        \\  stale = a.mine.go
-        \\  return "ok"
-        \\end }
-        \\jig.on("ui_attach", function(ctx) outside = ctx.actions end)
-    );
-    t.dir.metadata.agent_id = "s/2";
-    try testing.expectEqualStrings("ok", t.call("act", "{}").text);
-    try testing.expectEqualStrings("s/2;", fake.listed.items);
-    try testing.expectEqualStrings("s/2 interrupt;", fake.triggered.items);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeActor = .{ .hints = &.{
+            .{ .name = "interrupt", .label = "interrupt" },
+            .{ .name = "mine.go", .label = "go" },
+        } };
+        defer fake.triggered.deinit(testing.allocator);
+        defer fake.listed.deinit(testing.allocator);
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool { name = "act", execute = function(ctx)
+            \\  local a = ctx.actions
+            \\  assert(a == ctx.actions)
+            \\  assert(a.mine.go.label == "go" and a.mine.go.name == "mine.go")
+            \\  assert(a.mine.go.key == nil and a.interrupt.key == nil)
+            \\  assert(a.mine.stop == nil)
+            \\  assert(a.interrupt.trigger() == true)
+            \\  stale = a.mine.go
+            \\  return "ok"
+            \\end }
+            \\jig.on("ui_attach", function(ctx) outside = ctx.actions end)
+        );
+        t.dir.metadata.agent_id = "s/2";
+        try testing.expectEqualStrings("ok", t.call("act", "{}").text);
+        try testing.expectEqualStrings("s/2;", fake.listed.items);
+        try testing.expectEqualStrings("s/2 interrupt;", fake.triggered.items);
 
-    // An action that ended by the time it is triggered does not run.
-    fake.hints = fake.hints[0..1];
-    try t.loadClean("assert(stale.trigger() == false)");
+        fake.hints = fake.hints[0..1];
+        try t.loadClean("assert(stale.trigger() == false)");
 
-    _ = try t.uiOptions();
-    try t.loadClean("assert(outside == nil)");
-    try t.loadClean("assert(jig.actions == nil)");
+        _ = try t.uiOptions();
+        try t.loadClean("assert(outside == nil)");
+        try t.loadClean("assert(jig.actions == nil)");
+    }
 }
 
 test "ctx.calls lists the running calls of the agent of ctx and runs their actions" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeActor = .{ .calls = &.{.{ .id = "c1", .name = "bash", .actions = &.{
-        .{ .name = "tool.stop", .label = "Stop" },
-        .{ .name = "tool.background", .label = "Run in background" },
-    } }} };
-    defer fake.triggered.deinit(testing.allocator);
-    defer fake.listed.deinit(testing.allocator);
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\jig.tool { name = "act", execute = function(ctx)
-        \\  local calls = ctx.calls
-        \\  assert(calls == ctx.calls and #calls == 1)
-        \\  local call = calls[1]
-        \\  assert(call.id == "c1" and call.name == "bash")
-        \\  assert(call.actions.tool.background.label == "Run in background")
-        \\  assert(call.actions.tool.background.trigger() == true)
-        \\  stale = call.actions.tool.stop
-        \\  return "ok"
-        \\end }
-        \\jig.on("ui_attach", function(ctx) outside = ctx.calls end)
-    );
-    t.dir.metadata.agent_id = "s/2";
-    try testing.expectEqualStrings("ok", t.call("act", "{}").text);
-    try testing.expectEqualStrings("s/2;", fake.listed.items);
-    try testing.expectEqualStrings("s/2 c1 tool.background;", fake.triggered.items);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeActor = .{ .calls = &.{.{ .id = "c1", .name = "bash", .actions = &.{
+            .{ .name = "tool.stop", .label = "Stop" },
+            .{ .name = "tool.background", .label = "Run in background" },
+        } }} };
+        defer fake.triggered.deinit(testing.allocator);
+        defer fake.listed.deinit(testing.allocator);
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool { name = "act", execute = function(ctx)
+            \\  local calls = ctx.calls
+            \\  assert(calls == ctx.calls and #calls == 1)
+            \\  local call = calls[1]
+            \\  assert(call.id == "c1" and call.name == "bash")
+            \\  assert(call.actions.tool.background.label == "Run in background")
+            \\  assert(call.actions.tool.background.trigger() == true)
+            \\  stale = call.actions.tool.stop
+            \\  return "ok"
+            \\end }
+            \\jig.on("ui_attach", function(ctx) outside = ctx.calls end)
+        );
+        t.dir.metadata.agent_id = "s/2";
+        try testing.expectEqualStrings("ok", t.call("act", "{}").text);
+        try testing.expectEqualStrings("s/2;", fake.listed.items);
+        try testing.expectEqualStrings("s/2 c1 tool.background;", fake.triggered.items);
 
-    fake.calls = &.{};
-    try t.loadClean("assert(stale.trigger() == false)");
+        fake.calls = &.{};
+        try t.loadClean("assert(stale.trigger() == false)");
 
-    _ = try t.uiOptions();
-    try t.loadClean("assert(outside == nil)");
+        _ = try t.uiOptions();
+        try t.loadClean("assert(outside == nil)");
+    }
 }
 
 test "jig.action registers, replaces, validates and exposes custom actions" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
 
-    try t.loadClean(
-        \\calls = {}
-        \\jig.action {
-        \\  name = "git.status",
-        \\  label = "Git status",
-        \\  description = "Show working tree changes",
-        \\  execute = function(_, args) calls[#calls + 1] = args and args.mode or "default" end,
-        \\}
-    );
+        try t.loadClean(
+            \\calls = {}
+            \\jig.action {
+            \\  name = "git.status",
+            \\  label = "Git status",
+            \\  description = "Show working tree changes",
+            \\  execute = function(_, args) calls[#calls + 1] = args and args.mode or "default" end,
+            \\}
+        );
 
-    const caller = t.host.caller();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const list = try caller.list.?(caller.ctx, arena_state.allocator());
-    try testing.expectEqual(@as(usize, 1), list.len);
-    try testing.expectEqualStrings("git.status", list[0].available.name);
-    try testing.expectEqualStrings("Git status", list[0].available.label);
-    try testing.expectEqualStrings("Show working tree changes", list[0].available.description);
-    try testing.expectEqual(@as(usize, 0), list[0].ui.len);
+        const caller = t.host.caller();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const list = try caller.list.?(caller.ctx, arena_state.allocator());
+        try testing.expectEqual(@as(usize, 1), list.len);
+        try testing.expectEqualStrings("git.status", list[0].available.name);
+        try testing.expectEqualStrings("Git status", list[0].available.label);
+        try testing.expectEqualStrings("Show working tree changes", list[0].available.description);
+        try testing.expectEqual(@as(usize, 0), list[0].ui.len);
 
-    const ref = caller.lookup.?(caller.ctx, "git.status").?;
-    try callAction(&t, ref, "{\"mode\":\"short\"}");
-    try t.loadClean("assert(#calls == 1 and calls[1] == 'short')");
+        const ref = caller.lookup.?(caller.ctx, "git.status").?;
+        try callAction(&t, ref, "{\"mode\":\"short\"}");
+        try t.loadClean("assert(#calls == 1 and calls[1] == 'short')");
 
-    // Replacing an action with the same name updates its metadata, ui scope, and function.
-    try t.loadClean(
-        \\jig.action {
-        \\  name = "git.status",
-        \\  label = "Status",
-        \\  ui = "tui",
-        \\  execute = function() calls[#calls + 1] = "v2" end,
-        \\}
-        \\jig.action {
-        \\  name = "multi.ui",
-        \\  label = "Multi",
-        \\  ui = { "tui", "web" },
-        \\  execute = function() end,
-        \\}
-    );
-    const updated = try caller.list.?(caller.ctx, arena_state.allocator());
-    try testing.expectEqual(@as(usize, 2), updated.len);
-    try testing.expectEqualStrings("Status", updated[0].available.label);
-    try testing.expectEqualStrings("", updated[0].available.description);
-    try testing.expectEqual(@as(usize, 1), updated[0].ui.len);
-    try testing.expectEqualStrings("tui", updated[0].ui[0]);
-    try testing.expectEqual(@as(usize, 2), updated[1].ui.len);
-    try testing.expectEqualStrings("tui", updated[1].ui[0]);
-    try testing.expectEqualStrings("web", updated[1].ui[1]);
-    try callAction(&t, caller.lookup.?(caller.ctx, "git.status").?, "");
-    try t.loadClean("assert(#calls == 2 and calls[2] == 'v2')");
+        try t.loadClean(
+            \\jig.action {
+            \\  name = "git.status",
+            \\  label = "Status",
+            \\  ui = "tui",
+            \\  execute = function() calls[#calls + 1] = "v2" end,
+            \\}
+            \\jig.action {
+            \\  name = "multi.ui",
+            \\  label = "Multi",
+            \\  ui = { "tui", "web" },
+            \\  execute = function() end,
+            \\}
+        );
+        const updated = try caller.list.?(caller.ctx, arena_state.allocator());
+        try testing.expectEqual(@as(usize, 2), updated.len);
+        try testing.expectEqualStrings("Status", updated[0].available.label);
+        try testing.expectEqualStrings("", updated[0].available.description);
+        try testing.expectEqual(@as(usize, 1), updated[0].ui.len);
+        try testing.expectEqualStrings("tui", updated[0].ui[0]);
+        try testing.expectEqual(@as(usize, 2), updated[1].ui.len);
+        try testing.expectEqualStrings("tui", updated[1].ui[0]);
+        try testing.expectEqualStrings("web", updated[1].ui[1]);
+        try callAction(&t, caller.lookup.?(caller.ctx, "git.status").?, "");
+        try t.loadClean("assert(#calls == 2 and calls[2] == 'v2')");
 
-    // Validation errors.
-    const invalid = [_][]const u8{
-        "jig.action { name = '', label = 'x', execute = function() end }",
-        "jig.action { name = 'a..b', label = 'x', execute = function() end }",
-        "jig.action { name = '.a', label = 'x', execute = function() end }",
-        "jig.action { name = 'compact', label = 'x', execute = function() end }",
-        "jig.action { name = 'ok', label = '', execute = function() end }",
-        "jig.action { name = 'ok', label = 'Ok', execute = 1 }",
-        "jig.action { name = 'ok', label = 'Ok', ui = '', execute = function() end }",
-        "jig.action { name = 'ok', label = 'Ok', ui = {}, execute = function() end }",
-        "jig.action { name = 'ok', label = 'Ok', ui = { '' }, execute = function() end }",
-        "jig.action { name = 'ok', label = 'Ok', ui = { 1 }, execute = function() end }",
-        "jig.action { name = 'ok', label = 'Ok', ui = 42, execute = function() end }",
-    };
-    for (invalid) |code| {
-        const before = t.host.notices.items.len;
-        try t.load(code);
-        try testing.expect(t.host.notices.items.len > before);
+        const invalid = [_][]const u8{
+            "jig.action { name = '', label = 'x', execute = function() end }",
+            "jig.action { name = 'a..b', label = 'x', execute = function() end }",
+            "jig.action { name = '.a', label = 'x', execute = function() end }",
+            "jig.action { name = 'compact', label = 'x', execute = function() end }",
+            "jig.action { name = 'ok', label = '', execute = function() end }",
+            "jig.action { name = 'ok', label = 'Ok', execute = 1 }",
+            "jig.action { name = 'ok', label = 'Ok', ui = '', execute = function() end }",
+            "jig.action { name = 'ok', label = 'Ok', ui = {}, execute = function() end }",
+            "jig.action { name = 'ok', label = 'Ok', ui = { '' }, execute = function() end }",
+            "jig.action { name = 'ok', label = 'Ok', ui = { 1 }, execute = function() end }",
+            "jig.action { name = 'ok', label = 'Ok', ui = 42, execute = function() end }",
+        };
+        for (invalid) |code| {
+            const before = t.host.notices.items.len;
+            try t.load(code);
+            try testing.expect(t.host.notices.items.len > before);
+        }
     }
 }
 
 test "jig.ui.action validates name/args and forwards invoking peer" {
-    const Recorder = struct {
-        const Self = @This();
-        calls: std.ArrayList(u8) = .empty,
-        allow: bool = true,
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const Recorder = struct {
+            const Self = @This();
+            calls: std.ArrayList(u8) = .empty,
+            allow: bool = true,
 
-        fn run(ctx: *anyopaque, peer: ?u32, ui: []const u8, name: []const u8, args: []const u8) bool {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
-            return self.allow;
+            fn run(ctx: *anyopaque, peer: ?u32, ui: []const u8, name: []const u8, args: []const u8) bool {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
+                return self.allow;
+            }
+        };
+        var rec: Recorder = .{};
+        defer rec.calls.deinit(testing.allocator);
+
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.core = .{ .ctx = &rec, .run_ui_action = Recorder.run };
+
+        try t.loadClean(
+            \\assert(jig.ui.action("tui.open_editor", { path = "init.lua" }) == true)
+            \\assert(jig.ui.action("tui.suspend") == true)
+            \\jig.action {
+            \\  name = "edit.cfg",
+            \\  label = "Edit",
+            \\  ui = "tui",
+            \\  execute = function()
+            \\    assert(jig.ui.action("tui.open_editor", { path = "a.lua" }) == true)
+            \\  end,
+            \\}
+        );
+        const caller = t.host.caller();
+        try callActionFrom(&t, caller.lookup.?(caller.ctx, "edit.cfg").?, "", 7);
+        try testing.expectEqualStrings(
+            "null|tui|open_editor|{\"path\":\"init.lua\"};null|tui|suspend|;7|tui|open_editor|{\"path\":\"a.lua\"};",
+            rec.calls.items,
+        );
+
+        rec.allow = false;
+        try t.loadClean("assert(jig.ui.action('tui.nope') == false)");
+
+        const invalid = [_][]const u8{
+            "jig.ui.action(1)",
+            "jig.ui.action('no_dot')",
+            "jig.ui.action('.action')",
+            "jig.ui.action('tui.')",
+            "jig.ui.action('tui..a')",
+            "jig.ui.action('tui.ok', 'bad')",
+        };
+        for (invalid) |code| {
+            const before = t.host.notices.items.len;
+            try t.load(code);
+            try testing.expect(t.host.notices.items.len > before);
         }
-    };
-    var rec: Recorder = .{};
-    defer rec.calls.deinit(testing.allocator);
-
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    t.host.core = .{ .ctx = &rec, .run_ui_action = Recorder.run };
-
-    try t.loadClean(
-        \\assert(jig.ui.action("tui.open_editor", { path = "init.lua" }) == true)
-        \\assert(jig.ui.action("tui.suspend") == true)
-        \\jig.action {
-        \\  name = "edit.cfg",
-        \\  label = "Edit",
-        \\  ui = "tui",
-        \\  execute = function()
-        \\    assert(jig.ui.action("tui.open_editor", { path = "a.lua" }) == true)
-        \\  end,
-        \\}
-    );
-    const caller = t.host.caller();
-    try callActionFrom(&t, caller.lookup.?(caller.ctx, "edit.cfg").?, "", 7);
-    try testing.expectEqualStrings(
-        "null|tui|open_editor|{\"path\":\"init.lua\"};null|tui|suspend|;7|tui|open_editor|{\"path\":\"a.lua\"};",
-        rec.calls.items,
-    );
-
-    rec.allow = false;
-    try t.loadClean("assert(jig.ui.action('tui.nope') == false)");
-
-    const invalid = [_][]const u8{
-        "jig.ui.action(1)",
-        "jig.ui.action('no_dot')",
-        "jig.ui.action('.action')",
-        "jig.ui.action('tui.')",
-        "jig.ui.action('tui..a')",
-        "jig.ui.action('tui.ok', 'bad')",
-    };
-    for (invalid) |code| {
-        const before = t.host.notices.items.len;
-        try t.load(code);
-        try testing.expect(t.host.notices.items.len > before);
     }
 }
 
@@ -10744,944 +11179,1048 @@ test "a dialog function waits for a command while other Lua code runs" {
 }
 
 test "dialogs preserve non-UTF-8 text and item values" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
 
-    try t.loadClean(
-        \\jig.ui.dialog({
-        \\  header = "t\xff",
-        \\  text = "q\xff",
-        \\  options = {
-        \\    "a\xff",
-        \\    { label = "b\xff", detail = "d\xff" },
-        \\    { label = "c", input = { value = "v\xff", placeholder = "p\xff" } },
-        \\  },
-        \\}, function(_, value) picked = value end)
-    );
-    const question = fake.opened.items[0].questions[0];
-    try testing.expectEqualStrings("t\u{FFFD}", question.header);
-    try testing.expectEqualStrings("q\u{FFFD}", question.text.text);
-    try testing.expectEqualStrings("a\u{FFFD}", question.options[0].label);
-    try testing.expectEqualStrings("b\u{FFFD}", question.options[1].label);
-    try testing.expectEqualStrings("d\u{FFFD}", question.options[1].detail);
-    try testing.expectEqualStrings("v\u{FFFD}", question.options[2].input.?.value);
-    try testing.expectEqualStrings("p\u{FFFD}", question.options[2].input.?.placeholder);
-    deliver(&t, .{ .id = 1, .answer = pickOption(1) });
-    try t.loadClean("assert(picked == 'b\\xff')");
+        try t.loadClean(
+            \\jig.ui.dialog({
+            \\  header = "t\xff",
+            \\  text = "q\xff",
+            \\  options = {
+            \\    "a\xff",
+            \\    { label = "b\xff", detail = "d\xff" },
+            \\    { label = "c", input = { value = "v\xff", placeholder = "p\xff" } },
+            \\  },
+            \\}, function(_, value) picked = value end)
+        );
+        const question = fake.opened.items[0].questions[0];
+        try testing.expectEqualStrings("t\u{FFFD}", question.header);
+        try testing.expectEqualStrings("q\u{FFFD}", question.text.text);
+        try testing.expectEqualStrings("a\u{FFFD}", question.options[0].label);
+        try testing.expectEqualStrings("b\u{FFFD}", question.options[1].label);
+        try testing.expectEqualStrings("d\u{FFFD}", question.options[1].detail);
+        try testing.expectEqualStrings("v\u{FFFD}", question.options[2].input.?.value);
+        try testing.expectEqualStrings("p\u{FFFD}", question.options[2].input.?.placeholder);
+        deliver(&t, .{ .id = 1, .answer = pickOption(1) });
+        try t.loadClean("assert(picked == 'b\\xff')");
+    }
 }
 
 test "a dialog that jig cannot read is an error that says why" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    const wrong = [_]struct { []const u8, []const u8 }{
-        .{
-            "jig.ui.dialog({ options = { true } })",
-            "jig.ui.dialog: option 1 of question 1 must be a string or a table with label",
-        },
-        .{
-            "jig.ui.dialog({ text = true, options = {} })",
-            "jig.ui.dialog: a text must be a string, a span or a list of spans",
-        },
-        .{ "jig.ui.dialog({ options = {} }, 1)", "jig.ui.dialog: the last argument must be a function" },
-        .{ "jig.ui.dialog({})", "jig.ui.dialog: a dialog needs a question" },
-        .{ "jig.ui.dialog({ { options = {} }, 2 })", "jig.ui.dialog: question 2 must be a table" },
-        .{ "jig.ui.dialog({ {} })", "jig.ui.dialog: question 1 needs a list of options" },
-        .{
-            "jig.ui.dialog({ options = { { label = 'a', input = 1 } } })",
-            "jig.ui.dialog: an option: input must be a boolean or a table",
-        },
-        .{
-            "local d = jig.ui.dialog({ options = { 'a' } }); d.id = -1; d:close()",
-            "the handle of a dialog is needed, as in dialog:close()",
-        },
-        .{
-            "local d = jig.ui.dialog({ options = { 'a' } }); d.id = 1.5; d:close()",
-            "the handle of a dialog is needed, as in dialog:close()",
-        },
-    };
-    for (wrong) |case| {
-        try t.load(case[0]);
-        if (!std.mem.endsWith(u8, t.lastNotice(), case[1])) {
-            std.debug.print("got: {s}\n", .{t.lastNotice()});
-            return error.TestUnexpectedResult;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        const wrong = [_]struct { []const u8, []const u8 }{
+            .{
+                "jig.ui.dialog({ options = { true } })",
+                "jig.ui.dialog: option 1 of question 1 must be a string or a table with label",
+            },
+            .{
+                "jig.ui.dialog({ text = true, options = {} })",
+                "jig.ui.dialog: a text must be a string, a span or a list of spans",
+            },
+            .{ "jig.ui.dialog({ options = {} }, 1)", "jig.ui.dialog: the last argument must be a function" },
+            .{ "jig.ui.dialog({})", "jig.ui.dialog: a dialog needs a question" },
+            .{ "jig.ui.dialog({ { options = {} }, 2 })", "jig.ui.dialog: question 2 must be a table" },
+            .{ "jig.ui.dialog({ {} })", "jig.ui.dialog: question 1 needs a list of options" },
+            .{
+                "jig.ui.dialog({ options = { { label = 'a', input = 1 } } })",
+                "jig.ui.dialog: an option: input must be a boolean or a table",
+            },
+            .{
+                "local d = jig.ui.dialog({ options = { 'a' } }); d.id = -1; d:close()",
+                "the handle of a dialog is needed, as in dialog:close()",
+            },
+            .{
+                "local d = jig.ui.dialog({ options = { 'a' } }); d.id = 1.5; d:close()",
+                "the handle of a dialog is needed, as in dialog:close()",
+            },
+        };
+        for (wrong) |case| {
+            try t.load(case[0]);
+            if (!std.mem.endsWith(u8, t.lastNotice(), case[1])) {
+                std.debug.print("got: {s}\n", .{t.lastNotice()});
+                return error.TestUnexpectedResult;
+            }
         }
+        try testing.expectEqual(@as(usize, 2), fake.opened.items.len);
     }
-    try testing.expectEqual(@as(usize, 2), fake.opened.items.len);
 }
 
 test "the dialogs answer through their function once" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
 
-    try t.loadClean(
-        \\answers = { count = 0 }
-        \\jig.ui.dialog({ options = { "a", { label = "b", value = "bee" } } }, function(_, value)
-        \\  answers.picked = value
-        \\  answers.count = answers.count + 1
-        \\end)
-        \\jig.ui.dialog({ options = { { label = "Name", input = true } } }, function(_, text) answers.typed = text end)
-        \\jig.ui.dialog({ options = { "c" } }, function(_, value) answers.cancelled = value == nil end)
-        \\jig.ui.dialog({
-        \\  multiple = true,
-        \\  options = { "x", { label = "y", value = 2 }, { label = "Other", input = true } },
-        \\}, function(_, values) answers.many = table.concat(values, ",") end)
-        \\jig.ui.dialog({
-        \\  { options = { "red", "blue" } },
-        \\  { options = { "S", "M" }, multiple = true },
-        \\  { options = { "late" } },
-        \\}, function(_, list)
-        \\  answers.color, answers.sizes, answers.late = list[1], #list[2], list[3]
-        \\end)
-        \\jig.ui.dialog({ options = { "e" } }, function(_, value) answers.oob = value == nil end)
-    );
-    deliver(&t, .{ .id = 1, .answer = pickOption(1) });
-    deliver(&t, .{ .id = 2, .answer = .{ .chosen = &.{&.{.{ .index = 0, .text = "Ann" }}} } });
-    deliver(&t, .{ .id = 3, .answer = .cancel });
-    deliver(&t, .{ .id = 4, .answer = .{ .chosen = &.{
-        &.{ .{ .index = 1 }, .{ .index = 0 }, .{ .index = 2, .text = "z" } },
-    } } });
-    deliver(&t, .{ .id = 5, .answer = .{ .chosen = &.{
-        &.{.{ .index = 1 }},
-        &.{ .{ .index = 0 }, .{ .index = 1 } },
-    } } });
-    deliver(&t, .{ .id = 6, .answer = pickOption(std.math.maxInt(u32)) });
-    try t.loadClean(
-        \\assert(answers.picked == 'bee' and answers.typed == 'Ann' and answers.cancelled)
-        \\assert(answers.many == '2,x,z', answers.many)
-        \\assert(answers.color == 'blue' and answers.sizes == 2 and answers.late == nil)
-        \\assert(answers.oob)
-    );
-    deliver(&t, .{ .id = 1, .answer = pickOption(0) });
-    try t.loadClean("assert(answers.count == 1 and answers.picked == 'bee')");
-    try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
+        try t.loadClean(
+            \\answers = { count = 0 }
+            \\jig.ui.dialog({ options = { "a", { label = "b", value = "bee" } } }, function(_, value)
+            \\  answers.picked = value
+            \\  answers.count = answers.count + 1
+            \\end)
+            \\jig.ui.dialog({ options = { { label = "Name", input = true } } }, function(_, text) answers.typed = text
+            \\  end)
+            \\jig.ui.dialog({ options = { "c" } }, function(_, value) answers.cancelled = value == nil end)
+            \\jig.ui.dialog({
+            \\  multiple = true,
+            \\  options = { "x", { label = "y", value = 2 }, { label = "Other", input = true } },
+            \\}, function(_, values) answers.many = table.concat(values, ",") end)
+            \\jig.ui.dialog({
+            \\  { options = { "red", "blue" } },
+            \\  { options = { "S", "M" }, multiple = true },
+            \\  { options = { "late" } },
+            \\}, function(_, list)
+            \\  answers.color, answers.sizes, answers.late = list[1], #list[2], list[3]
+            \\end)
+            \\jig.ui.dialog({ options = { "e" } }, function(_, value) answers.oob = value == nil end)
+        );
+        deliver(&t, .{ .id = 1, .answer = pickOption(1) });
+        deliver(&t, .{ .id = 2, .answer = .{ .chosen = &.{&.{.{ .index = 0, .text = "Ann" }}} } });
+        deliver(&t, .{ .id = 3, .answer = .cancel });
+        deliver(&t, .{ .id = 4, .answer = .{ .chosen = &.{
+            &.{ .{ .index = 1 }, .{ .index = 0 }, .{ .index = 2, .text = "z" } },
+        } } });
+        deliver(&t, .{ .id = 5, .answer = .{ .chosen = &.{
+            &.{.{ .index = 1 }},
+            &.{ .{ .index = 0 }, .{ .index = 1 } },
+        } } });
+        deliver(&t, .{ .id = 6, .answer = pickOption(std.math.maxInt(u32)) });
+        try t.loadClean(
+            \\assert(answers.picked == 'bee' and answers.typed == 'Ann' and answers.cancelled)
+            \\assert(answers.many == '2,x,z', answers.many)
+            \\assert(answers.color == 'blue' and answers.sizes == 2 and answers.late == nil)
+            \\assert(answers.oob)
+        );
+        deliver(&t, .{ .id = 1, .answer = pickOption(0) });
+        try t.loadClean("assert(answers.count == 1 and answers.picked == 'bee')");
+        try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
 
-    try t.loadClean("local d = jig.ui.dialog({ options = { 'note' } }); d:close(); d:close()");
-    try testing.expectEqualDeep(@as([]const u32, &.{7}), fake.closed.items);
+        try t.loadClean("local d = jig.ui.dialog({ options = { 'note' } }); d:close(); d:close()");
+        try testing.expectEqualDeep(@as([]const u32, &.{7}), fake.closed.items);
+    }
 }
 
 test "a dialog's function gets the context of the agent that opened the dialog" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    const Agents = struct {
-        const def: agents.Definition = .{ .name = "default", .description = "" };
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        const Agents = struct {
+            const def: agents.Definition = .{ .name = "default", .description = "" };
 
-        fn metadata(_: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
-            if (!std.mem.eql(u8, id, "s/2")) return null;
-            return .{ .agent = &def, .agent_id = try arena.dupe(u8, "s/2"), .parent = "s", .cwd = "/work/child" };
-        }
-    };
-    t.host.core = fake.coreHooks();
-    t.host.core.agent_metadata = Agents.metadata;
-    try t.loadClean(
-        \\jig.tool { name = "ask", execute = function()
-        \\  jig.ui.dialog({ options = { "a" } }, function(ctx) seen = ctx.agent and ctx.agent.id end)
-        \\  return "asked"
-        \\end }
-    );
-    t.dir.metadata.agent_id = "s/2";
-    try testing.expectEqualStrings("asked", t.call("ask", "{}").text);
-    deliver(&t, .{ .id = 1, .answer = pickOption(0) });
-    try t.host.vm.run("assert(seen == 's/2', tostring(seen))", "=test");
+            fn metadata(_: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+                if (!std.mem.eql(u8, id, "s/2")) return null;
+                return .{ .agent = &def, .agent_id = try arena.dupe(u8, "s/2"), .parent = "s", .cwd = "/work/child" };
+            }
+        };
+        t.host.core = fake.coreHooks();
+        t.host.core.agent_metadata = Agents.metadata;
+        try t.loadClean(
+            \\jig.tool { name = "ask", execute = function()
+            \\  jig.ui.dialog({ options = { "a" } }, function(ctx) seen = ctx.agent and ctx.agent.id end)
+            \\  return "asked"
+            \\end }
+        );
+        t.dir.metadata.agent_id = "s/2";
+        try testing.expectEqualStrings("asked", t.call("ask", "{}").text);
+        deliver(&t, .{ .id = 1, .answer = pickOption(0) });
+        try t.host.vm.run("assert(seen == 's/2', tostring(seen))", "=test");
+    }
 }
 
 test "a tool waits for the answers of its dialogs" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\heard = nil
-        \\jig.tool {
-        \\  name = "pick",
-        \\  execute = function()
-        \\    local letter = jig.ui.dialog({ options = { "a", { label = "b", value = "bee" } } }, function(_, value)
-        \\      heard = value
-        \\    end):wait()
-        \\    local name = jig.ui.dialog({ options = { { label = "Name", input = true } } }):wait()
-        \\    return tostring(letter) .. " " .. tostring(name)
-        \\  end,
-        \\}
-        \\jig.tool {
-        \\  name = "hold",
-        \\  execute = function() return tostring(jig.ui.dialog({ text = "Go?", options = { "Yes" } }):wait()) end,
-        \\}
-    );
-    const Check = struct {
-        fn run(host: *TestHost, name: []const u8, out: *tools.Result) void {
-            out.* = host.call(name, "{}");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\heard = nil
+            \\jig.tool {
+            \\  name = "pick",
+            \\  execute = function()
+            \\    local letter = jig.ui.dialog({ options = { "a", { label = "b", value = "bee" } } }, function(_, value)
+            \\      heard = value
+            \\    end):wait()
+            \\    local name = jig.ui.dialog({ options = { { label = "Name", input = true } } }):wait()
+            \\    return tostring(letter) .. " " .. tostring(name)
+            \\  end,
+            \\}
+            \\jig.tool {
+            \\  name = "hold",
+            \\  execute = function() return tostring(jig.ui.dialog({ text = "Go?", options = { "Yes" } }):wait()) end,
+            \\}
+        );
+        const Check = struct {
+            fn run(host: *TestHost, name: []const u8, out: *tools.Result) void {
+                out.* = host.call(name, "{}");
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, "pick", &answer });
+        for (0..2000) |_| {
+            if (fake.openedCount() == 1) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
-    };
-    var answer: tools.Result = .{ .text = "unset", .is_error = false };
-    var waiting = try testing.io.concurrent(Check.run, .{ &t, "pick", &answer });
-    for (0..2000) |_| {
-        if (fake.openedCount() == 1) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    }
-    deliver(&t, .{ .id = 1, .answer = pickOption(1) });
-    for (0..2000) |_| {
-        if (fake.openedCount() == 2) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    }
-    deliver(&t, .{ .id = 2, .answer = .cancel });
-    waiting.await(testing.io);
-    try testing.expectEqualStrings("bee nil", answer.text);
-    try t.loadClean("assert(heard == 'bee')");
+        deliver(&t, .{ .id = 1, .answer = pickOption(1) });
+        for (0..2000) |_| {
+            if (fake.openedCount() == 2) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        deliver(&t, .{ .id = 2, .answer = .cancel });
+        waiting.await(io);
+        try testing.expectEqualStrings("bee nil", answer.text);
+        try t.loadClean("assert(heard == 'bee')");
 
-    waiting = try testing.io.concurrent(Check.run, .{ &t, "hold", &answer });
-    for (0..2000) |_| {
-        if (fake.openedCount() == 3) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        waiting = try io.concurrent(Check.run, .{ &t, "hold", &answer });
+        for (0..2000) |_| {
+            if (fake.openedCount() == 3) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        t.dir.abort.set(io);
+        waiting.await(io);
+        t.dir.abort.reset();
+        try testing.expect(answer.is_error);
+        try testing.expectEqualDeep(@as([]const u32, &.{3}), fake.closed.items);
     }
-    t.dir.abort.set(testing.io);
-    waiting.await(testing.io);
-    t.dir.abort.reset();
-    try testing.expect(answer.is_error);
-    try testing.expectEqualDeep(@as([]const u32, &.{3}), fake.closed.items);
 }
 
 test "without a core, a dialog is cancelled at once" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local picked = "none"
-        \\jig.ui.dialog({ options = { "a" } }, function(_, value) picked = value end)
-        \\assert(picked == nil)
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local picked = "none"
+            \\jig.ui.dialog({ options = { "a" } }, function(_, value) picked = value end)
+            \\assert(picked == nil)
+        );
+    }
 }
 
 test "the dialogs of jig send their semantic shape to the UI" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
 
-    try t.loadClean(
-        \\local yes = function() end
-        \\jig.ui.dialog({ header = "T", options = { "a", "b" }, selected = 2 }, yes)
-        \\jig.ui.dialog({ text = { "Really ", { "now", { bold = true } } }, options = { "Yes" } }, yes)
-        \\jig.ui.dialog({
-        \\  { options = { { label = "Name", input = { value = "v", placeholder = "p" } } } },
-        \\  { options = { "x", "y", "z" }, multiple = true, selected = { 3, 9, 1 } },
-        \\}, yes)
-    );
-    const opened = fake.opened.items;
-    try testing.expectEqual(@as(usize, 3), opened.len);
-    const select = opened[0].questions[0];
-    try testing.expectEqualStrings("T", select.header);
-    try testing.expectEqual(@as(usize, 2), select.options.len);
-    try testing.expectEqualStrings("b", select.options[1].label);
-    try testing.expectEqualSlices(u32, &.{1}, select.selected);
-    const confirm = opened[1].questions[0];
-    try testing.expectEqualStrings("Really now", confirm.text.text);
-    try testing.expect(confirm.text.runs[confirm.text.runs.len - 1].style.bold);
-    const asked = opened[2].questions;
-    try testing.expectEqual(@as(usize, 2), asked.len);
-    try testing.expectEqualDeep(dialogs.Input{ .value = "v", .placeholder = "p" }, asked[0].options[0].input.?);
-    try testing.expect(asked[1].multiple);
-    try testing.expectEqualSlices(u32, &.{ 2, 0 }, asked[1].selected);
+        try t.loadClean(
+            \\local yes = function() end
+            \\jig.ui.dialog({ header = "T", options = { "a", "b" }, selected = 2 }, yes)
+            \\jig.ui.dialog({ text = { "Really ", { "now", { bold = true } } }, options = { "Yes" } }, yes)
+            \\jig.ui.dialog({
+            \\  { options = { { label = "Name", input = { value = "v", placeholder = "p" } } } },
+            \\  { options = { "x", "y", "z" }, multiple = true, selected = { 3, 9, 1 } },
+            \\}, yes)
+        );
+        const opened = fake.opened.items;
+        try testing.expectEqual(@as(usize, 3), opened.len);
+        const select = opened[0].questions[0];
+        try testing.expectEqualStrings("T", select.header);
+        try testing.expectEqual(@as(usize, 2), select.options.len);
+        try testing.expectEqualStrings("b", select.options[1].label);
+        try testing.expectEqualSlices(u32, &.{1}, select.selected);
+        const confirm = opened[1].questions[0];
+        try testing.expectEqualStrings("Really now", confirm.text.text);
+        try testing.expect(confirm.text.runs[confirm.text.runs.len - 1].style.bold);
+        const asked = opened[2].questions;
+        try testing.expectEqual(@as(usize, 2), asked.len);
+        try testing.expectEqualDeep(dialogs.Input{ .value = "v", .placeholder = "p" }, asked[0].options[0].input.?);
+        try testing.expect(asked[1].multiple);
+        try testing.expectEqualSlices(u32, &.{ 2, 0 }, asked[1].selected);
+    }
 }
 
 test "tool_call hook returning a dialog awaits and applies its answer" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\jig.on("tool_call", function(_, call)
-        \\  return jig.ui.dialog({ text = "Run " .. call.name .. "?", options = { "Yes", "No" } }, function(_, choice)
-        \\    if choice ~= "Yes" then return "the user said no" end
-        \\  end)
-        \\end)
-    );
-    const Check = struct {
-        fn run(host: *TestHost, out: *tools.Result) void {
-            out.* = host.call("nope", "{}");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.on("tool_call", function(_, call)
+            \\  return jig.ui.dialog({ text = "Run " .. call.name .. "?", options = { "Yes", "No" } }, function(_,
+            \\    choice)
+            \\    if choice ~= "Yes" then return "the user said no" end
+            \\  end)
+            \\end)
+        );
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("nope", "{}");
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            if (fake.openedCount() > 0) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
-    };
-    var answer: tools.Result = .{ .text = "unset", .is_error = false };
-    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
-    // The hook released the VM while it waits, so a deliver can enter it.
-    for (0..2000) |_| {
-        if (fake.openedCount() > 0) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    }
-    deliver(&t, .{ .id = 1, .answer = .cancel });
-    waiting.await(testing.io);
-    try testing.expectEqualStrings("the user said no", answer.text);
-    try testing.expect(answer.is_error);
+        deliver(&t, .{ .id = 1, .answer = .cancel });
+        waiting.await(io);
+        try testing.expectEqualStrings("the user said no", answer.text);
+        try testing.expect(answer.is_error);
 
-    var second = try testing.io.concurrent(Check.run, .{ &t, &answer });
-    for (0..2000) |_| {
-        if (fake.openedCount() > 1) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        var second = try io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            if (fake.openedCount() > 1) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        deliver(&t, .{ .id = 2, .answer = pickOption(0) });
+        second.await(io);
+        try testing.expectEqualStrings("unknown tool: nope", answer.text);
     }
-    deliver(&t, .{ .id = 2, .answer = pickOption(0) });
-    second.await(testing.io);
-    // The hook let the call run, and the tool is unknown.
-    try testing.expectEqualStrings("unknown tool: nope", answer.text);
 }
 
 test "a dialog that a tool_call hook waits for blocks the call once unless it gave the answer to run" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\ran, answered = 0, 0
-        \\act = { text = "Act?", options = { "Yes", "No" } }
-        \\jig.tool { name = "act", execute = function() ran = ran + 1 return "acted" end }
-        \\jig.on("tool_call", function(_, call)
-        \\  if call.args.kind == "fails" then
-        \\    return jig.ui.dialog(act, function() answered = answered + 1 error("broken " .. call.args.key) end)
-        \\  elseif call.args.kind == "bare" then
-        \\    return jig.ui.dialog(act)
-        \\  end
-        \\  pending = jig.ui.dialog(act, function() answered = answered + 1 end)
-        \\  return pending
-        \\end)
-    );
-    const Check = struct {
-        fn run(host: *TestHost, args: []const u8, out: *tools.Result) void {
-            out.* = host.call("act", args);
-        }
-    };
-    const no_answer = "the dialog ended without an answer";
-    const Case = struct { args: []const u8, event: ?dialogs.Reply, want: []const u8, ran: u32, answered: u32 };
-    const cases = [_]Case{
-        // The function fails after the user said yes.
-        .{
-            .args = "{\"kind\":\"fails\",\"key\":\"sk-1\"}",
-            .event = .{ .id = 1, .answer = pickOption(0) },
-            .want = no_answer,
-            .ran = 0,
-            .answered = 1,
-        },
-        // The user or a detach cancels it, and the function returns no reason.
-        .{ .args = "{}", .event = .{ .id = 2, .answer = .cancel }, .want = no_answer, .ran = 0, .answered = 2 },
-        // Without a function, any answer lets the call run.
-        .{
-            .args = "{\"kind\":\"bare\"}",
-            .event = .{ .id = 3, .answer = pickOption(1) },
-            .want = "acted",
-            .ran = 1,
-            .answered = 2,
-        },
-        // Lua code closes it.
-        .{ .args = "{}", .event = null, .want = no_answer, .ran = 1, .answered = 2 },
-    };
-    for (cases, 1..) |case, opened| {
-        var answer: tools.Result = .{ .text = "unset", .is_error = false };
-        var waiting = try testing.io.concurrent(Check.run, .{ &t, case.args, &answer });
-        for (0..2000) |_| {
-            if (fake.openedCount() >= opened) break;
-            try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-        }
-        try testing.expectEqual(opened, fake.openedCount());
-        if (case.event) |event| deliver(&t, event) else try t.loadClean("pending:close()");
-        // A late cancel, as when the UI detaches, finds nothing to answer.
-        deliver(&t, .{ .id = @intCast(opened), .answer = .cancel });
-        waiting.await(testing.io);
-        try testing.expectEqualStrings(case.want, answer.text);
-        try testing.expectEqual(!std.mem.eql(u8, case.want, "acted"), answer.is_error);
-        const check = try t.dir.arena().print(
-            "assert(ran == {d} and answered == {d}, ran .. answered)",
-            .{ case.ran, case.answered },
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\ran, answered = 0, 0
+            \\act = { text = "Act?", options = { "Yes", "No" } }
+            \\jig.tool { name = "act", execute = function() ran = ran + 1 return "acted" end }
+            \\jig.on("tool_call", function(_, call)
+            \\  if call.args.kind == "fails" then
+            \\    return jig.ui.dialog(act, function() answered = answered + 1 error("broken " .. call.args.key) end)
+            \\  elseif call.args.kind == "bare" then
+            \\    return jig.ui.dialog(act)
+            \\  end
+            \\  pending = jig.ui.dialog(act, function() answered = answered + 1 end)
+            \\  return pending
+            \\end)
         );
-        try t.loadClean(check);
+        const Check = struct {
+            fn run(host: *TestHost, args: []const u8, out: *tools.Result) void {
+                out.* = host.call("act", args);
+            }
+        };
+        const no_answer = "the dialog ended without an answer";
+        const Case = struct { args: []const u8, event: ?dialogs.Reply, want: []const u8, ran: u32, answered: u32 };
+        const cases = [_]Case{
+            .{
+                .args = "{\"kind\":\"fails\",\"key\":\"sk-1\"}",
+                .event = .{ .id = 1, .answer = pickOption(0) },
+                .want = no_answer,
+                .ran = 0,
+                .answered = 1,
+            },
+            .{ .args = "{}", .event = .{ .id = 2, .answer = .cancel }, .want = no_answer, .ran = 0, .answered = 2 },
+            .{
+                .args = "{\"kind\":\"bare\"}",
+                .event = .{ .id = 3, .answer = pickOption(1) },
+                .want = "acted",
+                .ran = 1,
+                .answered = 2,
+            },
+            .{ .args = "{}", .event = null, .want = no_answer, .ran = 1, .answered = 2 },
+        };
+        for (cases, 1..) |case, opened| {
+            var answer: tools.Result = .{ .text = "unset", .is_error = false };
+            var waiting = try io.concurrent(Check.run, .{ &t, case.args, &answer });
+            for (0..2000) |_| {
+                if (fake.openedCount() >= opened) break;
+                try Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            try testing.expectEqual(opened, fake.openedCount());
+            if (case.event) |event| deliver(&t, event) else try t.loadClean("pending:close()");
+            deliver(&t, .{ .id = @intCast(opened), .answer = .cancel });
+            waiting.await(io);
+            try testing.expectEqualStrings(case.want, answer.text);
+            try testing.expectEqual(!std.mem.eql(u8, case.want, "acted"), answer.is_error);
+            const check = try t.dir.arena().print(
+                "assert(ran == {d} and answered == {d}, ran .. answered)",
+                .{ case.ran, case.answered },
+            );
+            try t.loadClean(check);
+        }
+        try testing.expectEqual(1, t.host.notices.items.len);
+        try testing.expectEqualStrings("the dialog of the hook init.lua:4 failed", t.host.notices.items[0].text);
     }
-    // The failed function produced one notice, without its message: it can hold the arguments.
-    try testing.expectEqual(1, t.host.notices.items.len);
-    try testing.expectEqualStrings("the dialog of the hook init.lua:4 failed", t.host.notices.items[0].text);
 }
 
 test "only a stop of the calling agent ends the wait of a tool_call hook for its dialog" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\jig.tool { name = "act", execute = function() return "acted" end }
-        \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
-    );
-    const Check = struct {
-        fn run(host: *TestHost, out: *tools.Result) void {
-            out.* = host.call("act", "{}");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool { name = "act", execute = function() return "acted" end }
+            \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
+        );
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("act", "{}");
+            }
+        };
+        for ([_]bool{ false, true }, 1..) |stops, opened| {
+            var answer: tools.Result = .{ .text = "unset", .is_error = false };
+            var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+            for (0..2000) |_| {
+                if (fake.openedCount() == opened) break;
+                try Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            try testing.expectEqual(opened, fake.openedCount());
+            if (stops) t.dir.abort.set(io) else deliver(&t, .{
+                .id = @intCast(opened),
+                .answer = pickOption(0),
+            });
+            waiting.await(io);
+            try testing.expectEqualStrings(if (stops) "interrupted by the user" else "acted", answer.text);
         }
-    };
-    for ([_]bool{ false, true }, 1..) |stops, opened| {
-        var answer: tools.Result = .{ .text = "unset", .is_error = false };
-        var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
-        for (0..2000) |_| {
-            if (fake.openedCount() == opened) break;
-            try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-        }
-        try testing.expectEqual(opened, fake.openedCount());
-        if (stops) t.dir.abort.set(testing.io) else deliver(&t, .{
-            .id = @intCast(opened),
-            .answer = pickOption(0),
-        });
-        waiting.await(testing.io);
-        try testing.expectEqualStrings(if (stops) "interrupted by the user" else "acted", answer.text);
+        try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
+        t.dir.abort.reset();
     }
-    try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
-    t.dir.abort.reset();
 }
 
 test "a dialog opened from a tool_call hook carries the calling agent id" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\jig.tool { name = "act", execute = function() return "acted" end }
-        \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
-    );
-    t.dir.metadata.agent_id = "s/2";
-    const Check = struct {
-        fn run(host: *TestHost, out: *tools.Result) void {
-            out.* = host.call("act", "{}");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool { name = "act", execute = function() return "acted" end }
+            \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
+        );
+        t.dir.metadata.agent_id = "s/2";
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("act", "{}");
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            if (fake.openedCount() == 1) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
-    };
-    var answer: tools.Result = .{ .text = "unset", .is_error = false };
-    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
-    for (0..2000) |_| {
-        if (fake.openedCount() == 1) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        try testing.expectEqual(1, fake.openedCount());
+        try testing.expectEqualStrings("s/2", fake.opened.items[0].agent);
+        deliver(&t, .{ .id = 1, .answer = pickOption(0) });
+        waiting.await(io);
+        try testing.expectEqualStrings("acted", answer.text);
     }
-    try testing.expectEqual(1, fake.openedCount());
-    try testing.expectEqualStrings("s/2", fake.opened.items[0].agent);
-    deliver(&t, .{ .id = 1, .answer = pickOption(0) });
-    waiting.await(testing.io);
-    try testing.expectEqualStrings("acted", answer.text);
 }
 
 test "a tool_call hook that returns a dialog that already ended blocks the call" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\ran = false
-        \\jig.tool { name = "act", execute = function() ran = true end }
-        \\jig.on("tool_call", function(_, call)
-        \\  local dialog = jig.ui.dialog({ text = "Act?", options = { "Yes" } }, function() end)
-        \\  if call.args.close then dialog:close() end
-        \\  return dialog
-        \\end)
-    );
-    // Without a UI, the dialog is cancelled at once.
-    try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{}").text);
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{\"close\":true}").text);
-    try t.loadClean("assert(not ran)");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\ran = false
+            \\jig.tool { name = "act", execute = function() ran = true end }
+            \\jig.on("tool_call", function(_, call)
+            \\  local dialog = jig.ui.dialog({ text = "Act?", options = { "Yes" } }, function() end)
+            \\  if call.args.close then dialog:close() end
+            \\  return dialog
+            \\end)
+        );
+        try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{}").text);
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{\"close\":true}").text);
+        try t.loadClean("assert(not ran)");
+    }
 }
 
 test "a dialog that a hook cannot wait for is closed and blocks the call" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\ran = false
-        \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
-        \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
-    );
-    const gpa = t.host.gpa;
-    var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
-    t.host.gpa = failing.allocator();
-    const blocked = t.call("act", "{}");
-    t.host.gpa = gpa;
-    try testing.expect(blocked.is_error);
-    try testing.expectEqualStrings("out of memory", blocked.text);
-    try testing.expectEqualSlices(u32, &.{1}, fake.closed.items);
-    // The dialog is gone, and nothing holds the lock of the waits.
-    deliver(&t, .{ .id = 1, .answer = pickOption(0) });
-    try t.loadClean("assert(not ran)");
-    try testing.expectEqual(null, t.host.awaitedBy(1));
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\ran = false
+            \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
+            \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
+        );
+        const gpa = t.host.gpa;
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+        t.host.gpa = failing.allocator();
+        const blocked = t.call("act", "{}");
+        t.host.gpa = gpa;
+        try testing.expect(blocked.is_error);
+        try testing.expectEqualStrings("out of memory", blocked.text);
+        try testing.expectEqualSlices(u32, &.{1}, fake.closed.items);
+        deliver(&t, .{ .id = 1, .answer = pickOption(0) });
+        try t.loadClean("assert(not ran)");
+        try testing.expectEqual(null, t.host.awaitedBy(1));
+    }
 }
 
 test "a run hook stops when the agent of its run stops" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    t.host.cwd = t.dir.root;
-    try t.loadClean(
-        \\jig.on("run_start", function()
-        \\  assert(jig.fs.write('started', '')); while true do end
-        \\end)
-    );
-    const made = t.builder.registry();
-    var agent: Latch = .{};
-    const Start = struct {
-        buffer: [256]u8 = undefined,
-        len: usize = 0,
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.cwd = t.dir.root;
+        try t.loadClean(
+            \\jig.on("run_start", function()
+            \\  assert(jig.fs.write('started', '')); while true do end
+            \\end)
+        );
+        const made = t.builder.registry();
+        var agent: Latch = .{};
+        const Start = struct {
+            buffer: [256]u8 = undefined,
+            len: usize = 0,
 
-        const Self = @This();
+            const Self = @This();
 
-        fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.len = @min(text.len, self.buffer.len);
-            @memcpy(self.buffer[0..self.len], text[0..self.len]);
+            fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.len = @min(text.len, self.buffer.len);
+                @memcpy(self.buffer[0..self.len], text[0..self.len]);
+            }
+
+            fn run(self: *Self, hooks: *const registry.Registry, abort: *const Latch) void {
+                hooks.runStart(.{}, abort, .{ .ctx = self, .send = send });
+            }
+        };
+        var failure: Start = .{};
+        var running = try io.concurrent(Start.run, .{ &failure, &made, &agent });
+        errdefer {
+            agent.set(io);
+            running.await(io);
         }
-
-        fn run(self: *Self, hooks: *const registry.Registry, abort: *const Latch) void {
-            hooks.runStart(.{}, abort, .{ .ctx = self, .send = send });
-        }
-    };
-    var failure: Start = .{};
-    var running = try testing.io.concurrent(Start.run, .{ &failure, &made, &agent });
-    errdefer {
-        agent.set(testing.io);
-        running.await(testing.io);
+        try waitForFile(&t, "started");
+        agent.set(io);
+        running.await(io);
+        try testing.expectStringEndsWith(failure.buffer[0..failure.len], "interrupted");
     }
-    try waitForFile(&t, "started");
-    agent.set(testing.io);
-    running.await(testing.io);
-    try testing.expectStringEndsWith(failure.buffer[0..failure.len], "interrupted");
 }
 
 test "a tool_call hook that catches the interrupt stops before its dialog" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    try t.loadClean(
-        \\ran = false
-        \\jig.tool { name = "act", execute = function() ran = true end }
-        \\jig.on("tool_call", function()
-        \\  pcall(function() while true do end end)
-        \\  return jig.ui.dialog({ text = "Act?", options = { "Yes" } })
-        \\end)
-    );
-    t.dir.abort.set(testing.io);
-    const blocked = t.call("act", "{}");
-    try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
-    try testing.expectEqual(0, fake.opened.items.len);
-    try testing.expectEqual(0, t.host.waits.count());
-    t.dir.abort.reset();
-    try t.loadClean("assert(not ran)");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\ran = false
+            \\jig.tool { name = "act", execute = function() ran = true end }
+            \\jig.on("tool_call", function()
+            \\  pcall(function() while true do end end)
+            \\  return jig.ui.dialog({ text = "Act?", options = { "Yes" } })
+            \\end)
+        );
+        t.dir.abort.set(io);
+        const blocked = t.call("act", "{}");
+        try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
+        try testing.expectEqual(0, fake.opened.items.len);
+        try testing.expectEqual(0, t.host.waits.count());
+        t.dir.abort.reset();
+        try t.loadClean("assert(not ran)");
+    }
 }
 
 test "an answer that cannot be kept blocks the call" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var answered: Io.Event = .unset;
-    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
-    const gpa = t.host.gpa;
-    var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
-    const Finish = struct {
-        host: *Host,
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var answered: Io.Event = .unset;
+        try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+        const gpa = t.host.gpa;
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+        const Finish = struct {
+            host: *Host,
 
-        const Self = @This();
+            const Self = @This();
 
-        fn body(vm: *lua.Vm, self: *Self) void {
-            self.host.finishDialog(vm.state, 7, "the reason", true);
-        }
-    };
-    var finish: Finish = .{ .host = t.host };
-    var work: Host.Job = undefined;
-    work.init(t.host, .task, null);
-    defer work.deinit();
-    t.host.gpa = failing.allocator();
-    try t.host.runBody(&work, Finish, Finish.body, &finish);
-    t.host.gpa = gpa;
-    try testing.expectEqualStrings("out of memory", t.host.awaitDialog(t.dir.arena(), 7, &answered, null).?);
+            fn body(vm: *lua.Vm, self: *Self) void {
+                self.host.finishDialog(vm.state, 7, "the reason", true);
+            }
+        };
+        var finish: Finish = .{ .host = t.host };
+        var work: Host.Job = undefined;
+        work.init(t.host, .task, null);
+        defer work.deinit();
+        t.host.gpa = failing.allocator();
+        try t.host.runBody(&work, Finish, Finish.body, &finish);
+        t.host.gpa = gpa;
+        try testing.expectEqualStrings("out of memory", t.host.awaitDialog(t.dir.arena(), 7, &answered, null).?);
+    }
 }
 
 test "a canceled wait for a dialog's answer stays canceled" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var answered: Io.Event = .unset;
-    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
-    const Waiter = struct {
-        fn run(host: *Host, answer: *Io.Event, abort: *const Latch) error{Canceled}!void {
-            _ = host.awaitDialog(testing.allocator, 7, answer, abort);
-            try host.io.sleep(.fromSeconds(10), .awake);
-        }
-    };
-    var waiting = try testing.io.concurrent(Waiter.run, .{ t.host, &answered, &t.dir.abort });
-    try testing.expectError(error.Canceled, waiting.cancel(testing.io));
-    try testing.expectEqual(0, t.host.waits.count());
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var answered: Io.Event = .unset;
+        try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+        const Waiter = struct {
+            fn run(host: *Host, answer: *Io.Event, abort: *const Latch) error{Canceled}!void {
+                _ = host.awaitDialog(testing.allocator, 7, answer, abort);
+                try host.io.sleep(.fromSeconds(10), .awake);
+            }
+        };
+        var waiting = try io.concurrent(Waiter.run, .{ t.host, &answered, &t.dir.abort });
+        try testing.expectError(error.Canceled, waiting.cancel(io));
+        try testing.expectEqual(0, t.host.waits.count());
+    }
 }
 
 test "without memory for a dialog reply, the delivery fails and the waiting hook gets a refusal" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var answered: Io.Event = .unset;
-    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
-    const gpa = t.host.gpa;
-    var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
-    var ended: EndedEvent = .{ .io = testing.io };
-    const handler = t.host.dialogHandler();
-    t.host.gpa = failing.allocator();
-    const delivered = handler.deliver(handler.ctx, .{ .id = 7, .answer = pickOption(0) }, ended.callback());
-    t.host.gpa = gpa;
-    try testing.expectError(error.OutOfMemory, delivered);
-    try testing.expect(!ended.event.isSet());
-    try testing.expect(answered.isSet());
-    try testing.expectEqualStrings("out of memory", t.host.awaitDialog(t.dir.arena(), 7, &answered, null).?);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var answered: Io.Event = .unset;
+        try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+        const gpa = t.host.gpa;
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+        var ended: EndedEvent = .{ .io = io };
+        const handler = t.host.dialogHandler();
+        t.host.gpa = failing.allocator();
+        const delivered = handler.deliver(handler.ctx, .{ .id = 7, .answer = pickOption(0) }, ended.callback());
+        t.host.gpa = gpa;
+        try testing.expectError(error.OutOfMemory, delivered);
+        try testing.expect(!ended.event.isSet());
+        try testing.expect(answered.isSet());
+        try testing.expectEqualStrings("out of memory", t.host.awaitDialog(t.dir.arena(), 7, &answered, null).?);
+    }
 }
 
 test "wrapper failing after calling wrapped tool stops without re-running" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\runs = {}
-        \\local function mark(name) runs[#runs + 1] = name end
-        \\jig.tool { name = "act", execute = function() mark("base") return "done" end }
-        \\jig.tool { name = "act", execute = function(ctx, args) mark("middle") return "(" ..
-        \\  ctx.tools.act.execute(args) .. ")" end }
-        \\jig.tool { name = "act", execute = function(ctx, args)
-        \\  mark("outer")
-        \\  local text = ctx.tools.act.execute(args)
-        \\  if args.fail then error("outer failed after " .. text, 0) end
-        \\  return "[" .. text .. "]"
-        \\end }
-    );
-    try testing.expectEqualStrings("[(done)]", t.call("act", "{}").text);
-    try t.loadClean("assert(table.concat(runs, ' ') == 'outer middle base') runs = {}");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\runs = {}
+            \\local function mark(name) runs[#runs + 1] = name end
+            \\jig.tool { name = "act", execute = function() mark("base") return "done" end }
+            \\jig.tool { name = "act", execute = function(ctx, args) mark("middle") return "(" ..
+            \\  ctx.tools.act.execute(args) .. ")" end }
+            \\jig.tool { name = "act", execute = function(ctx, args)
+            \\  mark("outer")
+            \\  local text = ctx.tools.act.execute(args)
+            \\  if args.fail then error("outer failed after " .. text, 0) end
+            \\  return "[" .. text .. "]"
+            \\end }
+        );
+        try testing.expectEqualStrings("[(done)]", t.call("act", "{}").text);
+        try t.loadClean("assert(table.concat(runs, ' ') == 'outer middle base') runs = {}");
 
-    const failed = t.call("act", "{\"fail\":true}");
-    try testing.expect(failed.is_error);
-    try testing.expectStringStartsWith(failed.text, "outer failed after (done)");
-    try t.loadClean("assert(table.concat(runs, ' ') == 'outer middle base', table.concat(runs, ' '))");
+        const failed = t.call("act", "{\"fail\":true}");
+        try testing.expect(failed.is_error);
+        try testing.expectStringStartsWith(failed.text, "outer failed after (done)");
+        try t.loadClean("assert(table.concat(runs, ' ') == 'outer middle base', table.concat(runs, ' '))");
+    }
 }
 
 test "the type definitions have an entry for every function of jig" {
-    inline for (functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig." ++ entry[0] ++ "(") != null);
-    }
-    inline for (json_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.json." ++ entry[0] ++ "(") != null);
-    }
-    inline for (ui_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.ui." ++ entry[0] ++ "(") != null);
-    }
-    inline for (library.fs_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs." ++ entry[0] ++ "(") != null);
-    }
-    inline for (library.path_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs.path." ++ entry[0] ++ "(") != null);
-    }
-    try testing.expect(std.mem.find(u8, types, "\nfunction jig.exec(") != null);
-    inline for (library.crypto_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.crypto." ++ entry[0] ++ "(") != null);
-    }
-    inline for (library.time_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.time." ++ entry[0] ++ "(") != null);
-    }
-    inline for (lua_store.functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.store." ++ entry[0] ++ "(") != null);
-    }
-    inline for (models_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.models." ++ entry[0] ++ "(") != null);
-    }
-    try testing.expect(std.mem.find(u8, types, "\njig.fs = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.time = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.store = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.models = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.platform = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\n---@field actions? ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
-    inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
-        try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
-    }
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        inline for (functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig." ++ entry[0] ++ "(") != null);
+        }
+        inline for (json_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.json." ++ entry[0] ++ "(") != null);
+        }
+        inline for (ui_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.ui." ++ entry[0] ++ "(") != null);
+        }
+        inline for (library.fs_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs." ++ entry[0] ++ "(") != null);
+        }
+        inline for (library.path_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs.path." ++ entry[0] ++ "(") != null);
+        }
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.exec(") != null);
+        inline for (library.crypto_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.crypto." ++ entry[0] ++ "(") != null);
+        }
+        inline for (library.time_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.time." ++ entry[0] ++ "(") != null);
+        }
+        inline for (lua_store.functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.store." ++ entry[0] ++ "(") != null);
+        }
+        inline for (models_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.models." ++ entry[0] ++ "(") != null);
+        }
+        try testing.expect(std.mem.find(u8, types, "\njig.fs = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.time = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.store = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.models = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.platform = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\n---@field actions? ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
+        inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
+            try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
+        }
 
-    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `exec`,
-    // `crypto`, `paths`, `platform`, `tools`, `prompt`, `var` and the settings. `sandbox` is nil.
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(std.fmt.comptimePrint(
-        \\local count = 0
-        \\for _ in pairs(jig) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.json) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.ui) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.fs) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.fs.path) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.crypto) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.time) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.store) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
-        \\for _ in pairs(jig.models) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\assert(jig.model == nil)
-        \\count = 0
-        \\for _ in pairs(jig.platform) do count = count + 1 end
-        \\assert(count == 2, count)
-    , .{
-        functions.len + 13 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
-        json_functions.len + 1,
-        ui_functions.len,
-        library.fs_functions.len + 1,
-        library.path_functions.len,
-        library.crypto_functions.len,
-        library.time_functions.len,
-        lua_store.functions.len,
-        models_functions.len,
-    }));
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(std.fmt.comptimePrint(
+            \\local count = 0
+            \\for _ in pairs(jig) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.json) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.ui) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.fs) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.fs.path) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.crypto) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.time) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.store) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
+            \\for _ in pairs(jig.models) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\assert(jig.model == nil)
+            \\count = 0
+            \\for _ in pairs(jig.platform) do count = count + 1 end
+            \\assert(count == 2, count)
+        , .{
+            functions.len + 13 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
+            json_functions.len + 1,
+            ui_functions.len,
+            library.fs_functions.len + 1,
+            library.path_functions.len,
+            library.crypto_functions.len,
+            library.time_functions.len,
+            lua_store.functions.len,
+            models_functions.len,
+        }));
+    }
 }
 
 test "jig.models.text asks for the agent of the callback that calls it" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "ask", execute = function()
-        \\  local reply, e = jig.models.text({ prompt = "hi" })
-        \\  return reply and reply.text or e
-        \\end }
-    );
-    const FakeModel = struct {
-        agent: [16]u8 = undefined,
-        agent_len: usize = 0,
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "ask", execute = function()
+            \\  local reply, e = jig.models.text({ prompt = "hi" })
+            \\  return reply and reply.text or e
+            \\end }
+        );
+        const FakeModel = struct {
+            agent: [16]u8 = undefined,
+            agent_len: usize = 0,
 
-        const Self = @This();
+            const Self = @This();
 
-        fn chat(ctx: *anyopaque, _: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            const agent = req.agent orelse "";
-            self.agent_len = @min(agent.len, self.agent.len);
-            @memcpy(self.agent[0..self.agent_len], agent[0..self.agent_len]);
-            return .{ .ok = .{ .text = "ok", .thinking = "", .finish = .stop, .model = "m", .usage = .{} } };
-        }
-    };
-    var fake: FakeModel = .{};
-    t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
-    t.dir.metadata.agent_id = "s/2";
-    try testing.expectEqualStrings("ok", t.call("ask", "{}").text);
-    try testing.expectEqualStrings("s/2", fake.agent[0..fake.agent_len]);
+            fn chat(ctx: *anyopaque, _: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                const agent = req.agent orelse "";
+                self.agent_len = @min(agent.len, self.agent.len);
+                @memcpy(self.agent[0..self.agent_len], agent[0..self.agent_len]);
+                return .{ .ok = .{ .text = "ok", .thinking = "", .finish = .stop, .model = "m", .usage = .{} } };
+            }
+        };
+        var fake: FakeModel = .{};
+        t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
+        t.dir.metadata.agent_id = "s/2";
+        try testing.expectEqualStrings("ok", t.call("ask", "{}").text);
+        try testing.expectEqualStrings("s/2", fake.agent[0..fake.agent_len]);
+    }
 }
 
 test "jig.models.text validates args, returns reply or nil+err, and yields for other hooks" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
 
-    // Without a running session, returns nil + error string.
-    try t.loadClean(
-        \\local r, err = jig.models.text({ prompt = "hi" })
-        \\assert(r == nil and err == "no session runs", tostring(err))
-        \\assert(#jig.models.list() == 0)
-        \\assert(not pcall(jig.models.text, "bad"))
-        \\assert(not pcall(jig.models.text, {}))
-        \\assert(not pcall(jig.models.text, { prompt = "a", messages = { { role = "user", text = "b" } } }))
-        \\assert(not pcall(jig.models.text, { messages = {} }))
-        \\assert(not pcall(jig.models.text, { messages = { { role = "system", text = "x" } } }))
-        \\assert(not pcall(jig.models.text, { prompt = "a", thinking = "ultra" }))
-        \\assert(not pcall(jig.models.text, { prompt = "a", max_output = 0 }))
-        \\assert(not pcall(jig.models.text, { prompt = "a", timeout = -1 }))
-        \\jig.tool { name = "ask", execute = function(_, args)
-        \\  local reply, e = jig.models.text({
-        \\    model = args.model,
-        \\    system = "Be brief.",
-        \\    messages = { { role = "user", text = args.prompt } },
-        \\    thinking = "low",
-        \\    max_output = 24,
-        \\  })
-        \\  if not reply then return "ERR:" .. e end
-        \\  return reply.text .. "|" .. reply.finish .. "|" .. reply.model .. "|" .. tostring(reply.usage.output)
-        \\end }
-        \\jig.on("run_start", function() ran_concurrent = true end)
-    );
+        try t.loadClean(
+            \\local r, err = jig.models.text({ prompt = "hi" })
+            \\assert(r == nil and err == "no session runs", tostring(err))
+            \\assert(#jig.models.list() == 0)
+            \\assert(not pcall(jig.models.text, "bad"))
+            \\assert(not pcall(jig.models.text, {}))
+            \\assert(not pcall(jig.models.text, { prompt = "a", messages = { { role = "user", text = "b" } } }))
+            \\assert(not pcall(jig.models.text, { messages = {} }))
+            \\assert(not pcall(jig.models.text, { messages = { { role = "system", text = "x" } } }))
+            \\assert(not pcall(jig.models.text, { prompt = "a", thinking = "ultra" }))
+            \\assert(not pcall(jig.models.text, { prompt = "a", max_output = 0 }))
+            \\assert(not pcall(jig.models.text, { prompt = "a", timeout = -1 }))
+            \\jig.tool { name = "ask", execute = function(_, args)
+            \\  local reply, e = jig.models.text({
+            \\    model = args.model,
+            \\    system = "Be brief.",
+            \\    messages = { { role = "user", text = args.prompt } },
+            \\    thinking = "low",
+            \\    max_output = 24,
+            \\  })
+            \\  if not reply then return "ERR:" .. e end
+            \\  return reply.text .. "|" .. reply.finish .. "|" .. reply.model .. "|" .. tostring(reply.usage.output)
+            \\end }
+            \\jig.on("run_start", function() ran_concurrent = true end)
+        );
 
-    const FakeModel = struct {
-        const Self = @This();
-        io: Io,
-        entered: Io.Event = .unset,
-        release: Io.Event = .unset,
-        fail: bool = false,
-        seen_max_output: ?u32 = null,
-        seen_thinking: protocol.Level = .off,
+        const FakeModel = struct {
+            const Self = @This();
+            io: Io,
+            entered: Io.Event = .unset,
+            release: Io.Event = .unset,
+            fail: bool = false,
+            seen_max_output: ?u32 = null,
+            seen_thinking: protocol.Level = .off,
 
-        fn chat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.seen_max_output = req.max_output;
-            self.seen_thinking = req.thinking;
-            self.entered.set(self.io);
-            self.release.waitUncancelable(self.io);
-            if (self.fail) return .{ .err = arena.dupe(u8, "rate limited") catch return .oom };
-            return .{ .ok = .{
-                .text = arena.dupe(u8, "Short title") catch return .oom,
-                .thinking = "",
-                .finish = .stop,
-                .model = arena.dupe(u8, req.model orelse "cloud/small") catch return .oom,
-                .usage = .{ .input = 10, .output = 4 },
-            } };
-        }
-    };
+            fn chat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.seen_max_output = req.max_output;
+                self.seen_thinking = req.thinking;
+                self.entered.set(self.io);
+                self.release.waitUncancelable(self.io);
+                if (self.fail) return .{ .err = arena.dupe(u8, "rate limited") catch return .oom };
+                return .{ .ok = .{
+                    .text = arena.dupe(u8, "Short title") catch return .oom,
+                    .thinking = "",
+                    .finish = .stop,
+                    .model = arena.dupe(u8, req.model orelse "cloud/small") catch return .oom,
+                    .usage = .{ .input = 10, .output = 4 },
+                } };
+            }
+        };
 
-    var fake: FakeModel = .{ .io = testing.io };
-    t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
+        var fake: FakeModel = .{ .io = io };
+        t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
 
-    // Run tool in a concurrent task so we can verify another hook runs while chat is yielded.
-    const CallRunner = struct {
-        host: *TestHost,
-        fn run(h: *TestHost) tools.Result {
-            return h.call("ask", "{\"model\":\"cloud/tiny\",\"prompt\":\"hello\"}");
-        }
-    };
-    var call_future = try testing.io.concurrent(CallRunner.run, .{&t});
-    fake.entered.waitUncancelable(testing.io);
-    t.made.runStart(.{}, null, null);
-    fake.release.set(testing.io);
-    const res = call_future.await(testing.io);
+        const CallRunner = struct {
+            host: *TestHost,
+            fn run(h: *TestHost) tools.Result {
+                return h.call("ask", "{\"model\":\"cloud/tiny\",\"prompt\":\"hello\"}");
+            }
+        };
+        var call_future = try io.concurrent(CallRunner.run, .{&t});
+        fake.entered.waitUncancelable(io);
+        t.made.runStart(.{}, null, null);
+        fake.release.set(io);
+        const res = call_future.await(io);
 
-    try testing.expect(!res.is_error);
-    try testing.expectEqualStrings("Short title|stop|cloud/tiny|4", res.text);
-    try testing.expectEqual(@as(?u32, 24), fake.seen_max_output);
-    try testing.expectEqual(protocol.Level.low, fake.seen_thinking);
-    try t.host.vm.run("assert(ran_concurrent == true)", "=check");
+        try testing.expect(!res.is_error);
+        try testing.expectEqualStrings("Short title|stop|cloud/tiny|4", res.text);
+        try testing.expectEqual(@as(?u32, 24), fake.seen_max_output);
+        try testing.expectEqual(protocol.Level.low, fake.seen_thinking);
+        try t.host.vm.run("assert(ran_concurrent == true)", "=check");
 
-    // Runtime provider failure returns nil, err (not a Lua raise).
-    fake.fail = true;
-    const err_res = t.call("ask", "{\"prompt\":\"hello\"}");
-    try testing.expect(!err_res.is_error);
-    try testing.expectEqualStrings("ERR:rate limited", err_res.text);
+        fake.fail = true;
+        const err_res = t.call("ask", "{\"prompt\":\"hello\"}");
+        try testing.expect(!err_res.is_error);
+        try testing.expectEqualStrings("ERR:rate limited", err_res.text);
+    }
 }
 
 test "Lua tool and hook participate in an agent run" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.tool { name = "add", description = "Adds.", execute = function(_, args)
-        \\  jig.notify("adding")
-        \\  return tostring(args.a + args.b)
-        \\end }
-        \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "(lua)") end)
-    );
-    const made = t.builder.registry();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "add", description = "Adds.", execute = function(_, args)
+            \\  jig.notify("adding")
+            \\  return tostring(args.a + args.b)
+            \\end }
+            \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "(lua)") end)
+        );
+        const made = t.builder.registry();
 
-    var script: helpers.Scripted = .init(testing.io, &.{
-        .{ .calls = &.{helpers.toolCall("call-1", "add", "{\"a\":2,\"b\":3}")}, .finish = .tool_calls },
-        .{ .text = &.{"five"} },
-    });
-    defer script.deinit();
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
-    defer log.deinit();
-    const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-    const core = try Core.init(testing.allocator, testing.io, .{
-        .environ = .empty,
-        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-        .base_prompt = "system",
-        .registry = &made,
-        .models = (&model)[0..1],
-        .model = 0,
-        .cwd = "/work",
-        .session_id = "s",
-    });
-    defer core.deinit();
-    t.host.sink = core.notifier();
-    try core.start();
-    const link = try core.connect(log.deliveries(), null);
-    defer link.close();
+        var script: helpers.Scripted = .init(io, &.{
+            .{ .calls = &.{helpers.toolCall("call-1", "add", "{\"a\":2,\"b\":3}")}, .finish = .tool_calls },
+            .{ .text = &.{"five"} },
+        });
+        defer script.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+        defer log.deinit();
+        const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
+        const core = try Core.init(testing.allocator, io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+            .base_prompt = "system",
+            .registry = &made,
+            .models = (&model)[0..1],
+            .model = 0,
+            .cwd = "/work",
+            .session_id = "s",
+        });
+        defer core.deinit();
+        t.host.sink = core.notifier();
+        try core.start();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
 
-    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try testing.expect(
-        link.requests().send(
-            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") } },
-        ),
-    );
-    try testing.expect(
-        link.requests().send(
-            .{ .id = 2, .method = .{ .submit = .{
-                .agent = try testing.allocator.dupe(u8, "s"),
-                .text = try testing.allocator.dupe(u8, "go"),
-            } } },
-        ),
-    );
-    try log.waitForRunEnds(1);
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(
+            link.requests().send(
+                .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") } },
+            ),
+        );
+        try testing.expect(
+            link.requests().send(
+                .{ .id = 2, .method = .{ .submit = .{
+                    .agent = try testing.allocator.dupe(u8, "s"),
+                    .text = try testing.allocator.dupe(u8, "go"),
+                } } },
+            ),
+        );
+        try log.waitForRunEnds(1);
 
-    const first = script.requests.items[0];
-    try testing.expect(std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n"));
-    try testing.expectEqual(tools.builtin.len + 1, first.tools.len);
-    try testing.expectEqualStrings("add", first.tools[tools.builtin.len]);
-    const second = script.requests.items[1];
-    try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
+        const first = script.requests.items[0];
+        try testing.expect(
+            std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n"),
+        );
+        try testing.expectEqual(tools.builtin.len + 1, first.tools.len);
+        try testing.expectEqualStrings("add", first.tools[tools.builtin.len]);
+        const second = script.requests.items[1];
+        try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 
-    const Tag = helpers.EventLog(protocol.Message).Tag;
-    try testing.expectEqualSlices(
-        Tag,
-        &.{
-            .response,
-            .response,
-            .response,
-            .running,
-            .prompt_start,
-            .reply_start,
-            .tool_call,
-            .tool_start,
-            .notice,
-            .tool_result,
-            .reply_start,
-            .text_delta,
-            .idle,
-        },
-        try log.tags(arena),
-    );
-    try testing.expectEqualStrings("adding", log.events.items[8].notice.text);
-    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[8].notice.kind);
-    try testing.expect(!log.events.items[9].tool_result.is_error);
+        const Tag = helpers.EventLog(protocol.Message).Tag;
+        try testing.expectEqualSlices(
+            Tag,
+            &.{
+                .response,
+                .response,
+                .response,
+                .running,
+                .prompt_start,
+                .reply_start,
+                .tool_call,
+                .tool_start,
+                .notice,
+                .tool_result,
+                .reply_start,
+                .text_delta,
+                .idle,
+            },
+            try log.tags(arena),
+        );
+        try testing.expectEqualStrings("adding", log.events.items[8].notice.text);
+        try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[8].notice.kind);
+        try testing.expect(!log.events.items[9].tool_result.is_error);
+    }
 }
 
 test "sandbox command function receives command and call, yields on wait, and stops on abandon" {
@@ -11792,264 +12331,274 @@ test "sandbox command function receives command and call, yields on wait, and st
 }
 
 test "sandbox command function can return a dialog with or without rules and closes it on abandon" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    const arena = t.dir.arena();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        const arena = t.dir.arena();
 
-    try t.loadClean(
-        \\jig.sandbox = {
-        \\  commands = {
-        \\    jj = function(_, run)
-        \\      local mode = run.args[1]
-        \\      if mode == "bad_rules" then
-        \\        return { jig.ui.dialog({ text = "Bad?", options = { "Yes" } }), "not-a-table" }
-        \\      end
-        \\      if mode == "bad_field" then
-        \\        return { jig.ui.dialog({ text = "Bad?", options = { "Yes" } }), { unknown_key = true } }
-        \\      end
-        \\      local dialog = jig.ui.dialog({
-        \\        header = "Check " .. run.command,
-        \\        options = { { label = "Allow", value = "allow" }, { label = "Deny", value = "deny" } },
-        \\      }, function(_, choice)
-        \\        if choice ~= "allow" then return "denied by user" end
-        \\      end)
-        \\      if mode == "with_rules" then
-        \\        return { dialog, { write = { allow = { "/w/.jj" } } } }
-        \\      end
-        \\      return dialog
-        \\    end,
-        \\  },
-        \\}
-    );
+        try t.loadClean(
+            \\jig.sandbox = {
+            \\  commands = {
+            \\    jj = function(_, run)
+            \\      local mode = run.args[1]
+            \\      if mode == "bad_rules" then
+            \\        return { jig.ui.dialog({ text = "Bad?", options = { "Yes" } }), "not-a-table" }
+            \\      end
+            \\      if mode == "bad_field" then
+            \\        return { jig.ui.dialog({ text = "Bad?", options = { "Yes" } }), { unknown_key = true } }
+            \\      end
+            \\      local dialog = jig.ui.dialog({
+            \\        header = "Check " .. run.command,
+            \\        options = { { label = "Allow", value = "allow" }, { label = "Deny", value = "deny" } },
+            \\      }, function(_, choice)
+            \\        if choice ~= "allow" then return "denied by user" end
+            \\      end)
+            \\      if mode == "with_rules" then
+            \\        return { dialog, { write = { allow = { "/w/.jj" } } } }
+            \\      end
+            \\      return dialog
+            \\    end,
+            \\  },
+            \\}
+        );
 
-    const function = (try t.host.readSettings(arena, .{})).sandbox.?.commands[0].decision.function;
-    const judge = t.host.judge();
+        const function = (try t.host.readSettings(arena, .{})).sandbox.?.commands[0].decision.function;
+        const judge = t.host.judge();
 
-    const RunDialog = struct {
-        fn waitForWait(host: *Host, id: u32) !void {
-            for (0..500) |_| {
-                host.waits_lock.lockUncancelable(host.io);
-                const waiting = host.waits.contains(id);
-                host.waits_lock.unlock(host.io);
-                if (waiting) return;
-                try host.io.sleep(.fromMilliseconds(2), .awake);
+        const RunDialog = struct {
+            fn waitForWait(host: *Host, id: u32) !void {
+                for (0..500) |_| {
+                    host.waits_lock.lockUncancelable(host.io);
+                    const waiting = host.waits.contains(id);
+                    host.waits_lock.unlock(host.io);
+                    if (waiting) return;
+                    try host.io.sleep(.fromMilliseconds(2), .awake);
+                }
+                return error.TestUnexpectedResult;
             }
-            return error.TestUnexpectedResult;
-        }
 
-        fn waitOpen(f: *FakeDialoger, before: usize) !u32 {
-            for (0..500) |_| {
-                if (f.openedCount() > before) return f.last().id;
-                try f.io.sleep(.fromMilliseconds(2), .awake);
+            fn waitOpen(f: *FakeDialoger, before: usize) !u32 {
+                for (0..500) |_| {
+                    if (f.openedCount() > before) return f.last().id;
+                    try f.io.sleep(.fromMilliseconds(2), .awake);
+                }
+                return error.TestUnexpectedResult;
             }
-            return error.TestUnexpectedResult;
-        }
 
-        fn ask(
-            host_test: *TestHost,
-            f: *FakeDialoger,
-            j: shims.Judge,
-            fn_id: u32,
-            mode: []const u8,
-            answer: dialogs.Answer,
-        ) !sandbox.Decision {
-            const io = host_test.host.io;
-            var live: runtime.Abandoned = .{};
+            fn ask(
+                host_test: *TestHost,
+                f: *FakeDialoger,
+                j: shims.Judge,
+                fn_id: u32,
+                mode: []const u8,
+                answer: dialogs.Answer,
+            ) !sandbox.Decision {
+                const fn_io = host_test.host.io;
+                var live: runtime.Abandoned = .{};
+                var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer call_arena.deinit();
+                const before = f.openedCount();
+                var task = try fn_io.concurrent(Host.judgeRun, .{
+                    j.ctx,
+                    call_arena.allocator(),
+                    fn_id,
+                    runtime.Check{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+                    "",
+                    &live,
+                });
+                const id = waitOpen(f, before) catch |err| {
+                    _ = try task.await(fn_io);
+                    return err;
+                };
+                deliver(host_test, .{ .id = id, .answer = answer });
+                const decision = (try task.await(fn_io)).?;
+                return switch (decision) {
+                    .rules => |rules| .{ .rules = .{ .write = .{ .allow = blk: {
+                        const out = try host_test.dir.arena().alloc([]const u8, rules.write.allow.len);
+                        for (rules.write.allow, out) |item, *dst| dst.* = try host_test.dir.arena().dupe(u8, item);
+                        break :blk out;
+                    } } } },
+                    .deny => |reason| .{ .deny = try host_test.dir.arena().dupe(u8, reason) },
+                    else => decision,
+                };
+            }
+        };
+
+        const plain_ok = try RunDialog.ask(&t, &fake, judge, function, "plain", pickOption(0));
+        try testing.expectEqual(@as(usize, 0), plain_ok.rules.write.allow.len);
+        const rules_ok = try RunDialog.ask(&t, &fake, judge, function, "with_rules", pickOption(0));
+        try testing.expectEqualStrings("/w/.jj", rules_ok.rules.write.allow[0]);
+        const rules_deny = try RunDialog.ask(&t, &fake, judge, function, "with_rules", pickOption(1));
+        try testing.expectEqualStrings("denied by user", rules_deny.deny);
+        const canceled = try RunDialog.ask(&t, &fake, judge, function, "plain", .cancel);
+        try testing.expectEqualStrings("denied by user", canceled.deny);
+
+        {
+            var abandoned: runtime.Abandoned = .{};
             var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer call_arena.deinit();
-            const before = f.openedCount();
+            const before = fake.openedCount();
             var task = try io.concurrent(Host.judgeRun, .{
-                j.ctx,
+                judge.ctx,
                 call_arena.allocator(),
-                fn_id,
-                runtime.Check{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+                function,
+                runtime.Check{ .command = "jj", .args = &.{"plain"}, .cwd = "/w" },
                 "",
-                &live,
+                &abandoned,
             });
-            const id = waitOpen(f, before) catch |err| {
+            const id = RunDialog.waitOpen(&fake, before) catch |err| {
+                abandoned.set(io);
                 _ = try task.await(io);
                 return err;
             };
-            deliver(host_test, .{ .id = id, .answer = answer });
-            const decision = (try task.await(io)).?;
-            return switch (decision) {
-                .rules => |rules| .{ .rules = .{ .write = .{ .allow = blk: {
-                    const out = try host_test.dir.arena().alloc([]const u8, rules.write.allow.len);
-                    for (rules.write.allow, out) |item, *dst| dst.* = try host_test.dir.arena().dupe(u8, item);
-                    break :blk out;
-                } } } },
-                .deny => |reason| .{ .deny = try host_test.dir.arena().dupe(u8, reason) },
-                else => decision,
-            };
+            try RunDialog.waitForWait(t.host, id);
+            abandoned.set(io);
+            try testing.expectEqual(@as(?sandbox.Decision, null), try task.await(io));
+            try testing.expect(fake.closedContains(id));
+            try testing.expectEqual(@as(usize, 0), t.host.waits.count());
         }
-    };
 
-    const plain_ok = try RunDialog.ask(&t, &fake, judge, function, "plain", pickOption(0));
-    try testing.expectEqual(@as(usize, 0), plain_ok.rules.write.allow.len);
-    const rules_ok = try RunDialog.ask(&t, &fake, judge, function, "with_rules", pickOption(0));
-    try testing.expectEqualStrings("/w/.jj", rules_ok.rules.write.allow[0]);
-    const rules_deny = try RunDialog.ask(&t, &fake, judge, function, "with_rules", pickOption(1));
-    try testing.expectEqualStrings("denied by user", rules_deny.deny);
-    const canceled = try RunDialog.ask(&t, &fake, judge, function, "plain", .cancel);
-    try testing.expectEqualStrings("denied by user", canceled.deny);
-
-    {
-        var abandoned: runtime.Abandoned = .{};
-        var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-        defer call_arena.deinit();
-        const before = fake.openedCount();
-        var task = try testing.io.concurrent(Host.judgeRun, .{
-            judge.ctx,
-            call_arena.allocator(),
-            function,
-            runtime.Check{ .command = "jj", .args = &.{"plain"}, .cwd = "/w" },
-            "",
-            &abandoned,
-        });
-        const id = RunDialog.waitOpen(&fake, before) catch |err| {
-            abandoned.set(testing.io);
-            _ = try task.await(testing.io);
-            return err;
-        };
-        try RunDialog.waitForWait(t.host, id);
-        abandoned.set(testing.io);
-        try testing.expectEqual(@as(?sandbox.Decision, null), try task.await(testing.io));
-        try testing.expect(fake.closedContains(id));
-        try testing.expectEqual(@as(usize, 0), t.host.waits.count());
-    }
-
-    for ([_][]const u8{ "bad_rules", "bad_field" }) |mode| {
-        var live: runtime.Abandoned = .{};
-        const notices_before = t.host.notices.items.len;
-        const opened_before = fake.openedCount();
-        const decision = (try judge.decide(
-            judge.ctx,
-            arena,
-            function,
-            .{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
-            "",
-            &live,
-        )).?;
-        try testing.expectStringStartsWith(decision.deny, "jig.sandbox.commands.jj");
-        try testing.expectEqual(notices_before + 1, t.host.notices.items.len);
-        try testing.expectEqual(opened_before + 1, fake.openedCount());
-        try testing.expect(fake.closedContains(fake.last().id));
-        try testing.expectEqual(@as(usize, 0), t.host.waits.count());
+        for ([_][]const u8{ "bad_rules", "bad_field" }) |mode| {
+            var live: runtime.Abandoned = .{};
+            const notices_before = t.host.notices.items.len;
+            const opened_before = fake.openedCount();
+            const decision = (try judge.decide(
+                judge.ctx,
+                arena,
+                function,
+                .{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+                "",
+                &live,
+            )).?;
+            try testing.expectStringStartsWith(decision.deny, "jig.sandbox.commands.jj");
+            try testing.expectEqual(notices_before + 1, t.host.notices.items.len);
+            try testing.expectEqual(opened_before + 1, fake.openedCount());
+            try testing.expect(fake.closedContains(fake.last().id));
+            try testing.expectEqual(@as(usize, 0), t.host.waits.count());
+        }
     }
 }
 
 test "ctx.history filters by kind and tool, slices by position or id, omits image bytes" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
 
-    const Source = struct {
-        const Self = @This();
-        entries: []const Journal.Snapshot,
-        last_at: ?u32 = null,
-        last_context: bool = false,
-        fn read(
-            ctx: *anyopaque,
-            arena: Allocator,
-            agent: []const u8,
-            at: ?u32,
-            context: bool,
-        ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (!std.mem.eql(u8, agent, "s1")) return null;
-            self.last_at = at;
-            self.last_context = context;
-            var out: std.ArrayList(Journal.Snapshot) = .empty;
-            for (self.entries) |entry| {
-                if (context and entry.id < 5) continue;
-                try out.append(arena, entry);
-                if (at) |target| if (entry.id == target) break;
+        const Source = struct {
+            const Self = @This();
+            entries: []const Journal.Snapshot,
+            last_at: ?u32 = null,
+            last_context: bool = false,
+            fn read(
+                ctx: *anyopaque,
+                arena: Allocator,
+                agent: []const u8,
+                at: ?u32,
+                context: bool,
+            ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                if (!std.mem.eql(u8, agent, "s1")) return null;
+                self.last_at = at;
+                self.last_context = context;
+                var out: std.ArrayList(Journal.Snapshot) = .empty;
+                for (self.entries) |entry| {
+                    if (context and entry.id < 5) continue;
+                    try out.append(arena, entry);
+                    if (at) |target| if (entry.id == target) break;
+                }
+                if (at) |target| {
+                    if (out.items.len == 0 or out.items[out.items.len - 1].id != target) return &.{};
+                }
+                return out.items;
             }
-            if (at) |target| {
-                if (out.items.len == 0 or out.items[out.items.len - 1].id != target) return &.{};
-            }
-            return out.items;
-        }
-    };
+        };
 
-    const calls_read = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{\"path\":\"a.png\"}" }};
-    const calls_bash = [_]provider.ToolCall{.{ .id = "c2", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
-    const imgs = [_]Journal.Snapshot.Image{.{ .media_type = "image/png", .bytes = 1234 }};
-    const entries = [_]Journal.Snapshot{
-        .{ .id = 1, .body = .{ .user = .{ .text = "first" } } },
-        .{ .id = 3, .body = .{ .assistant = .{ .text = "reading", .thinking = "hmm", .calls = &calls_read } } },
-        .{ .id = 4, .body = .{ .tool_result = .{ .call_id = "c1", .text = "a.png: image/png", .images = &imgs } } },
-        .{ .id = 5, .body = .{ .summary = "earlier summary" } },
-        .{ .id = 6, .body = .{ .user = .{ .text = "second" } } },
-        .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_bash } } },
-        .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
-        .{ .id = 9, .body = .{ .event = .{ .source = "agent__spawn", .text = "done" } } },
-    };
-    var source: Source = .{ .entries = &entries };
-    t.host.core = .{ .ctx = &source, .read_history = Source.read };
+        const calls_read = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{\"path\":\"a.png\"}" }};
+        const calls_bash = [_]provider.ToolCall{.{ .id = "c2", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
+        const imgs = [_]Journal.Snapshot.Image{.{ .media_type = "image/png", .bytes = 1234 }};
+        const entries = [_]Journal.Snapshot{
+            .{ .id = 1, .body = .{ .user = .{ .text = "first" } } },
+            .{ .id = 3, .body = .{ .assistant = .{ .text = "reading", .thinking = "hmm", .calls = &calls_read } } },
+            .{ .id = 4, .body = .{ .tool_result = .{ .call_id = "c1", .text = "a.png: image/png", .images = &imgs } } },
+            .{ .id = 5, .body = .{ .summary = "earlier summary" } },
+            .{ .id = 6, .body = .{ .user = .{ .text = "second" } } },
+            .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_bash } } },
+            .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
+            .{ .id = 9, .body = .{ .event = .{ .source = "agent__spawn", .text = "done" } } },
+        };
+        var source: Source = .{ .entries = &entries };
+        t.host.core = .{ .ctx = &source, .read_history = Source.read };
 
-    try t.loadClean(
-        \\outside = "unset"
-        \\jig.on("ui_attach", function(ctx) outside = ctx.history() end)
-        \\jig.tool { name = "check", execute = function(ctx)
-        \\  local all, n = ctx.history()
-        \\  assert(n == 8 and #all == 8, "all: " .. tostring(n))
-        \\  assert(all[1].id == "1" and all[1].kind == "user" and all[1].text == "first")
-        \\  assert(all[2].kind == "assistant" and all[2].thinking == "hmm" and all[2].calls[1].args.path == "a.png")
-        \\  assert(all[3].kind == "tool_result" and all[3].call_id == "c1")
-        \\  local img = all[3].images[1]
-        \\  assert(#all[3].images == 1 and img.media_type == "image/png" and img.bytes == 1234 and img.data == nil)
-        \\  assert(all[4].kind == "summary" and all[4].text == "earlier summary")
-        \\  assert(all[7].images == nil)
-        \\  assert(all[8].kind == "event" and all[8].source == "agent__spawn" and all[8].text == "done")
-        \\
-        \\  -- Kind filter and positions count after filter (positive and negative).
-        \\  local u, un = ctx.history({ kind = "user", from = -1 })
-        \\  assert(un == 2 and #u == 1 and u[1].id == "6" and u[1].text == "second")
-        \\  local first_u, fun = ctx.history({ kind = "user", from = 1, to = 1 })
-        \\  assert(fun == 2 and #first_u == 1 and first_u[1].id == "1")
-        \\
-        \\  -- Kind list + tool filter (maps call_id to tool name across the branch).
-        \\  local read_only, rn = ctx.history({ tool = "read" })
-        \\  assert(rn == 2 and #read_only == 2 and read_only[1].id == "3" and read_only[2].id == "4")
-        \\  local read_res, rrn = ctx.history({ kind = { "tool_result" }, tool = "read" })
-        \\  assert(rrn == 1 and #read_res == 1 and read_res[1].id == "4")
-        \\
-        \\  -- from/to by entry id, including when from id is excluded by kind filter.
-        \\  local since_u, sn = ctx.history({ kind = "assistant", from = "6" })
-        \\  assert(sn == 2 and #since_u == 1 and since_u[1].id == "7")
-        \\  local span, spn = ctx.history({ from = "3", to = "6" })
-        \\  assert(spn == 8 and #span == 4 and span[1].id == "3" and span[4].id == "6")
-        \\
-        \\  -- at ends the branch at an older entry.
-        \\  local older, on = ctx.history({ at = "4" })
-        \\  assert(on == 3 and #older == 3 and older[3].id == "4")
-        \\
-        \\  -- context = true starts at the summary.
-        \\  local view, vn = ctx.history({ context = true })
-        \\  assert(vn == 5 and #view == 5 and view[1].id == "5" and view[1].kind == "summary")
-        \\
-        \\  -- Invalid options raise clear errors.
-        \\  assert(not pcall(ctx.history, "bad"))
-        \\  assert(not pcall(ctx.history, { kind = "bogus" }))
-        \\  assert(not pcall(ctx.history, { at = 1 }))
-        \\  return "ok"
-        \\end }
-    );
+        try t.loadClean(
+            \\outside = "unset"
+            \\jig.on("ui_attach", function(ctx) outside = ctx.history() end)
+            \\jig.tool { name = "check", execute = function(ctx)
+            \\  local all, n = ctx.history()
+            \\  assert(n == 8 and #all == 8, "all: " .. tostring(n))
+            \\  assert(all[1].id == "1" and all[1].kind == "user" and all[1].text == "first")
+            \\  assert(all[2].kind == "assistant" and all[2].thinking == "hmm" and all[2].calls[1].args.path == "a.png")
+            \\  assert(all[3].kind == "tool_result" and all[3].call_id == "c1")
+            \\  local img = all[3].images[1]
+            \\  assert(#all[3].images == 1 and img.media_type == "image/png" and img.bytes == 1234 and img.data == nil)
+            \\  assert(all[4].kind == "summary" and all[4].text == "earlier summary")
+            \\  assert(all[7].images == nil)
+            \\  assert(all[8].kind == "event" and all[8].source == "agent__spawn" and all[8].text == "done")
+            \\
+            \\  -- Kind filter and positions count after filter (positive and negative).
+            \\  local u, un = ctx.history({ kind = "user", from = -1 })
+            \\  assert(un == 2 and #u == 1 and u[1].id == "6" and u[1].text == "second")
+            \\  local first_u, fun = ctx.history({ kind = "user", from = 1, to = 1 })
+            \\  assert(fun == 2 and #first_u == 1 and first_u[1].id == "1")
+            \\
+            \\  -- Kind list + tool filter (maps call_id to tool name across the branch).
+            \\  local read_only, rn = ctx.history({ tool = "read" })
+            \\  assert(rn == 2 and #read_only == 2 and read_only[1].id == "3" and read_only[2].id == "4")
+            \\  local read_res, rrn = ctx.history({ kind = { "tool_result" }, tool = "read" })
+            \\  assert(rrn == 1 and #read_res == 1 and read_res[1].id == "4")
+            \\
+            \\  -- from/to by entry id, including when from id is excluded by kind filter.
+            \\  local since_u, sn = ctx.history({ kind = "assistant", from = "6" })
+            \\  assert(sn == 2 and #since_u == 1 and since_u[1].id == "7")
+            \\  local span, spn = ctx.history({ from = "3", to = "6" })
+            \\  assert(spn == 8 and #span == 4 and span[1].id == "3" and span[4].id == "6")
+            \\
+            \\  -- at ends the branch at an older entry.
+            \\  local older, on = ctx.history({ at = "4" })
+            \\  assert(on == 3 and #older == 3 and older[3].id == "4")
+            \\
+            \\  -- context = true starts at the summary.
+            \\  local view, vn = ctx.history({ context = true })
+            \\  assert(vn == 5 and #view == 5 and view[1].id == "5" and view[1].kind == "summary")
+            \\
+            \\  -- Invalid options raise clear errors.
+            \\  assert(not pcall(ctx.history, "bad"))
+            \\  assert(not pcall(ctx.history, { kind = "bogus" }))
+            \\  assert(not pcall(ctx.history, { at = 1 }))
+            \\  return "ok"
+            \\end }
+        );
 
-    t.made = t.builder.registry();
-    const ui: registry.Ui = .{ .name = "tui", .options_json = "{}" };
-    _ = t.made.uiAttach(t.dir.arena(), ui, null);
-    try t.host.vm.run("assert(outside == nil)", "=test");
+        t.made = t.builder.registry();
+        const ui: registry.Ui = .{ .name = "tui", .options_json = "{}" };
+        _ = t.made.uiAttach(t.dir.arena(), ui, null);
+        try t.host.vm.run("assert(outside == nil)", "=test");
 
-    t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
-    const result = t.call("check", "{}");
-    try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("ok", result.text);
+        t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
+        const result = t.call("check", "{}");
+        try testing.expect(!result.is_error);
+        try testing.expectEqualStrings("ok", result.text);
+    }
 }
 
 test "ctx.history sees prompt in run_start, pre-compaction entries, and child agent's own history" {
@@ -12289,340 +12838,102 @@ test "turn_start event.events appends ephemeral events to one request without en
 }
 
 test "examples/tools/question.lua asks the user and returns the answers" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var fake: FakeDialoger = .{ .io = testing.io };
-    defer fake.deinit();
-    t.host.core = fake.coreHooks();
-    t.dir.metadata.agent_id = "s/3";
-    try t.host.setModuleDirs(&.{"examples"});
-    try t.loadClean("require('tools.question')");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        t.dir.metadata.agent_id = "s/3";
+        try t.host.setModuleDirs(&.{"examples"});
+        try t.loadClean("require('tools.question')");
 
-    const Check = struct {
-        fn run(host: *TestHost, out: *tools.Result) void {
-            out.* = host.call("question",
-                \\{"questions": [
-                \\  {"question": "Which color?", "header": "Color",
-                \\   "options": [{"label": "red"}, {"label": "blue", "description": "calm"}]},
-                \\  {"question": "Which sizes?", "header": "Size", "multiple": true,
-                \\   "options": [{"label": "S"}, {"label": "M"}]}
-                \\]}
-            );
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("question",
+                    \\{"questions": [
+                    \\  {"question": "Which color?", "header": "Color",
+                    \\   "options": [{"label": "red"}, {"label": "blue", "description": "calm"}]},
+                    \\  {"question": "Which sizes?", "header": "Size", "multiple": true,
+                    \\   "options": [{"label": "S"}, {"label": "M"}]}
+                    \\]}
+                );
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            if (fake.openedCount() == 1) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
-    };
-    var answer: tools.Result = .{ .text = "unset", .is_error = false };
-    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
-    for (0..2000) |_| {
-        if (fake.openedCount() == 1) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    }
-    const asked = fake.last();
-    const asker = asked.agent;
-    try testing.expectEqual(2, asked.questions.len);
-    try testing.expectEqualStrings("Size", asked.questions[1].header);
-    try testing.expect(asked.questions[1].multiple);
-    try testing.expectEqualStrings("calm", asked.questions[0].options[1].detail);
-    try testing.expectEqualStrings("Other", asked.questions[0].options[2].label);
-    try testing.expect(asked.questions[0].options[2].input != null);
+        const asked = fake.last();
+        const asker = asked.agent;
+        try testing.expectEqual(2, asked.questions.len);
+        try testing.expectEqualStrings("Size", asked.questions[1].header);
+        try testing.expect(asked.questions[1].multiple);
+        try testing.expectEqualStrings("calm", asked.questions[0].options[1].detail);
+        try testing.expectEqualStrings("Other", asked.questions[0].options[2].label);
+        try testing.expect(asked.questions[0].options[2].input != null);
 
-    deliver(&t, .{ .id = 1, .answer = .{ .chosen = &.{
-        &.{.{ .index = 2, .text = "green" }},
-        &.{ .{ .index = 0 }, .{ .index = 1 } },
-    } } });
-    waiting.await(testing.io);
-    try testing.expectEqualStrings("s/3", asker);
-    try testing.expect(!answer.is_error);
-    try testing.expectEqualStrings("Which color?: green\nWhich sizes?: S, M", answer.text);
+        deliver(&t, .{ .id = 1, .answer = .{ .chosen = &.{
+            &.{.{ .index = 2, .text = "green" }},
+            &.{ .{ .index = 0 }, .{ .index = 1 } },
+        } } });
+        waiting.await(io);
+        try testing.expectEqualStrings("s/3", asker);
+        try testing.expect(!answer.is_error);
+        try testing.expectEqualStrings("Which color?: green\nWhich sizes?: S, M", answer.text);
 
-    waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
-    for (0..2000) |_| {
-        if (fake.openedCount() == 2) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            if (fake.openedCount() == 2) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        deliver(&t, .{ .id = 2, .answer = .cancel });
+        waiting.await(io);
+        try testing.expect(answer.is_error);
     }
-    deliver(&t, .{ .id = 2, .answer = .cancel });
-    waiting.await(testing.io);
-    try testing.expect(answer.is_error);
 }
 
 test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, text reset, child agents, and toggle" {
-    const hasProgress = struct {
-        fn check(messages: []const provider.Message) bool {
-            for (messages) |msg| switch (msg) {
-                .event => |ev| if (std.mem.eql(u8, ev.source, "progress")) return true,
-                else => {},
-            };
-            return false;
-        }
-    }.check;
-
-    // 1) Call threshold, thinking does not reset, fires once, text resets and fires again, clean UI/tool results.
-    {
-        var t: TestHost = undefined;
-        try t.init(testing.io, .{});
-        defer t.deinit();
-        try t.host.setModuleDirs(&.{"examples"});
-        try t.loadClean(
-            \\local progress = require("hooks.progress")
-            \\progress.calls = 2
-            \\progress.minutes = false
-            \\jig.tool { name = "step", execute = function() return "ok" end }
-        );
-        const made = t.builder.registry();
-        var script: helpers.Scripted = .init(testing.io, &.{
-            // Req 1: thinking only + 1 call -> quiet_calls becomes 1 (below 2).
-            .{ .thinking = &.{"hmm"}, .calls = &.{helpers.toolCall("c1", "step", "{}")}, .finish = .tool_calls },
-            // Req 2: silent + 1 call -> quiet_calls becomes 2 -> Req 3 gets nudge.
-            .{ .calls = &.{helpers.toolCall("c2", "step", "{}")}, .finish = .tool_calls },
-            // Req 3 (nudged): still silent + 1 call -> already nudged, Req 4 gets no repeat.
-            .{ .calls = &.{helpers.toolCall("c3", "step", "{}")}, .finish = .tool_calls },
-            // Req 4: assistant text + 1 call -> resets quiet_calls to 1 and re-arms nudge.
-            .{ .text = &.{"halfway"}, .calls = &.{helpers.toolCall("c4", "step", "{}")}, .finish = .tool_calls },
-            // Req 5: silent + 1 call -> quiet_calls becomes 2 -> Req 6 gets nudge again.
-            .{ .calls = &.{helpers.toolCall("c5", "step", "{}")}, .finish = .tool_calls },
-            // Req 6 (nudged again): finish.
-            .{ .text = &.{"done"} },
-        });
-        defer script.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
-        defer log.deinit();
-        const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-        const sid = "20260102T030405-0123abcd";
-        const core = try Core.init(testing.allocator, testing.io, .{
-            .environ = .empty,
-            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-            .base_prompt = "system",
-            .registry = &made,
-            .models = (&model)[0..1],
-            .model = 0,
-            .cwd = "/work",
-            .session_id = sid,
-        });
-        defer core.deinit();
-        t.host.sink = core.notifier();
-        t.host.core = .from(core);
-        try core.start();
-        const link = try core.connect(log.deliveries(), null);
-        defer link.close();
-        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-        try testing.expect(
-            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
-        );
-        try testing.expect(link.requests().send(.{
-            .id = 2,
-            .method = .{ .submit = .{
-                .agent = try testing.allocator.dupe(u8, sid),
-                .text = try testing.allocator.dupe(u8, "go"),
-            } },
-        }));
-        try log.waitForRunEnds(1);
-
-        try testing.expectEqual(6, script.requests.items.len);
-        try testing.expect(!hasProgress(script.requests.items[0].messages));
-        try testing.expect(!hasProgress(script.requests.items[1].messages));
-        try testing.expect(hasProgress(script.requests.items[2].messages));
-        try testing.expect(!hasProgress(script.requests.items[3].messages));
-        try testing.expect(!hasProgress(script.requests.items[4].messages));
-        try testing.expect(hasProgress(script.requests.items[5].messages));
-        // Tool result text was not mutated, and UI received no event messages.
-        const req3 = script.requests.items[2].messages;
-        try testing.expectEqualStrings("ok", req3[req3.len - 2].tool_result.text);
-        for (log.events.items) |msg| try testing.expect(msg != .event);
-    }
-
-    // 2) Time threshold with stubbed fractional ctx.now and disabled toggle.
-    {
-        var clock: std.atomic.Value(i64) = .init(1_000_250);
-        const WaitTool = struct {
-            fn run(base: *const tools.Tool, _: tools.Context, _: Allocator, _: []const u8) tools.Result {
-                const ptr: *std.atomic.Value(i64) = @ptrCast(@alignCast(base.ctx.?));
-                _ = ptr.fetchAdd(200_500, .monotonic);
-                return .{ .text = "waited" };
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const hasProgress = struct {
+            fn check(messages: []const provider.Message) bool {
+                for (messages) |msg| switch (msg) {
+                    .event => |ev| if (std.mem.eql(u8, ev.source, "progress")) return true,
+                    else => {},
+                };
+                return false;
             }
-        };
-        var t: TestHost = undefined;
-        try t.init(testing.io, .{});
-        defer t.deinit();
-        t.host.now_ms = &clock;
-        try t.host.setModuleDirs(&.{"examples"});
-        try t.builder.register(.{
-            .name = "wait_step",
-            .description = "advances the clock",
-            .parameters_json = "{}",
-            .ctx = &clock,
-            .execute = WaitTool.run,
-        });
-        try t.loadClean(
-            \\progress = require("hooks.progress")
-            \\progress.calls = 99
-            \\progress.minutes = 3
-        );
-        const made = t.builder.registry();
-        var script: helpers.Scripted = .init(testing.io, &.{
-            // Run 1 (enabled): 1 call advances clock by 200s (>= 180s) -> Req 2 nudged.
-            .{ .calls = &.{helpers.toolCall("t1", "wait_step", "{}")}, .finish = .tool_calls },
-            .{ .text = &.{"done 1"} },
-            // Run 2 (disabled): same clock jump -> Req 4 NOT nudged.
-            .{ .calls = &.{helpers.toolCall("t2", "wait_step", "{}")}, .finish = .tool_calls },
-            .{ .text = &.{"done 2"} },
-        });
-        defer script.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
-        defer log.deinit();
-        const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-        const sid = "20260102T030405-0123abce";
-        const core = try Core.init(testing.allocator, testing.io, .{
-            .environ = .empty,
-            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-            .base_prompt = "system",
-            .registry = &made,
-            .models = (&model)[0..1],
-            .model = 0,
-            .cwd = "/work",
-            .session_id = sid,
-        });
-        defer core.deinit();
-        t.host.sink = core.notifier();
-        t.host.core = .from(core);
-        try core.start();
-        const link = try core.connect(log.deliveries(), null);
-        defer link.close();
-        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-        try testing.expect(
-            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
-        );
-        try testing.expect(link.requests().send(.{
-            .id = 2,
-            .method = .{ .submit = .{
-                .agent = try testing.allocator.dupe(u8, sid),
-                .text = try testing.allocator.dupe(u8, "first"),
-            } },
-        }));
-        try log.waitForRunEnds(1);
+        }.check;
 
-        try t.host.vm.run("progress.enabled = false", "=test");
-        try testing.expect(link.requests().send(.{
-            .id = 3,
-            .method = .{ .submit = .{
-                .agent = try testing.allocator.dupe(u8, sid),
-                .text = try testing.allocator.dupe(u8, "second"),
-            } },
-        }));
-        try log.waitForRunEnds(2);
-
-        try testing.expectEqual(4, script.requests.items.len);
-        try testing.expect(!hasProgress(script.requests.items[0].messages));
-        try testing.expect(hasProgress(script.requests.items[1].messages));
-        try testing.expect(!hasProgress(script.requests.items[2].messages));
-        try testing.expect(!hasProgress(script.requests.items[3].messages));
-    }
-
-    // 3) Child agents: skipped by default, nudged when children = true.
-    for ([_]bool{ false, true }) |allow_sub| {
-        var t: TestHost = undefined;
-        try t.init(testing.io, .{});
-        defer t.deinit();
-        try t.host.setModuleDirs(&.{"examples"});
-        try t.loadClean(
-            \\progress = require("hooks.progress")
-            \\progress.calls = 1
-            \\progress.minutes = false
-            \\jig.tool { name = "step", execute = function() return "ok" end }
-        );
-        if (allow_sub) try t.host.vm.run("progress.children = true", "=test");
-        var kinds: tools.agent.Agents = .{ .definitions = &.{agents.default} };
-        try t.builder.register(kinds.tool());
-        const made = t.builder.registry();
-        var script: helpers.Scripted = .init(testing.io, &.{
-            .{
-                .calls = &.{
-                    helpers.toolCall("a1", "agent__spawn", "{\"title\":\"sub\",\"prompt\":\"sub work\"}"),
-                },
-                .finish = .tool_calls,
-                .prompt = "root prompt",
-            },
-            .{ .text = &.{"waiting"}, .prompt = "root prompt" },
-            .{
-                .calls = &.{helpers.toolCall("s1", "step", "{}")},
-                .finish = .tool_calls,
-                .hold = true,
-                .prompt = "sub work",
-            },
-            .{ .text = &.{"sub done"}, .prompt = "sub work" },
-            .{ .text = &.{"root done"}, .prompt = "root prompt" },
-        });
-        defer script.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
-        defer log.deinit();
-        const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-        const sid = "20260102T030405-0123abcf";
-        const core = try Core.init(testing.allocator, testing.io, .{
-            .environ = .empty,
-            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-            .base_prompt = "system",
-            .registry = &made,
-            .models = (&model)[0..1],
-            .model = 0,
-            .cwd = "/work",
-            .session_id = sid,
-            .agents = &kinds,
-        });
-        defer core.deinit();
-        kinds.spawner = core.spawner();
-        t.host.sink = core.notifier();
-        t.host.core = .from(core);
-        try core.start();
-        const link = try core.connect(log.deliveries(), null);
-        defer link.close();
-        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-        try testing.expect(
-            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
-        );
-        try testing.expect(link.requests().send(.{
-            .id = 2,
-            .method = .{ .submit = .{
-                .agent = try testing.allocator.dupe(u8, sid),
-                .text = try testing.allocator.dupe(u8, "root prompt"),
-            } },
-        }));
-        try log.waitForRunEnds(1);
-        script.release();
-        try log.waitForRunEnds(2);
-
-        // Find the child agent's second request (the one with tool_result "ok" after "sub work").
-        var sub_second: ?[]const provider.Message = null;
-        for (script.requests.items) |req| {
-            if (req.messages.len >= 3 and req.messages[0] == .user and
-                std.mem.find(u8, req.messages[0].user.text, "sub work") != null)
-            {
-                sub_second = req.messages;
-            }
-        }
-        try testing.expect(sub_second != null);
-        try testing.expectEqual(allow_sub, hasProgress(sub_second.?));
-    }
-}
-
-test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
-    const runCase = struct {
-        fn run(
-            io: Io,
-            initial_title: []const u8,
-            steps: []const helpers.Scripted.Step,
-            prompts: []const []const u8,
-            expected_title: []const u8,
-            expected_requests: usize,
-        ) !void {
+        {
             var t: TestHost = undefined;
             try t.init(io, .{});
             defer t.deinit();
             try t.host.setModuleDirs(&.{"examples"});
             try t.loadClean(
-                \\local auto = require("hooks.auto-title")
-                \\auto.max_length = 24
+                \\local progress = require("hooks.progress")
+                \\progress.calls = 2
+                \\progress.minutes = false
+                \\jig.tool { name = "step", execute = function() return "ok" end }
             );
             const made = t.builder.registry();
-            var script: helpers.Scripted = .init(io, steps);
+            var script: helpers.Scripted = .init(io, &.{
+                .{ .thinking = &.{"hmm"}, .calls = &.{helpers.toolCall("c1", "step", "{}")}, .finish = .tool_calls },
+                .{ .calls = &.{helpers.toolCall("c2", "step", "{}")}, .finish = .tool_calls },
+                .{ .calls = &.{helpers.toolCall("c3", "step", "{}")}, .finish = .tool_calls },
+                .{ .text = &.{"halfway"}, .calls = &.{helpers.toolCall("c4", "step", "{}")}, .finish = .tool_calls },
+                .{ .calls = &.{helpers.toolCall("c5", "step", "{}")}, .finish = .tool_calls },
+                .{ .text = &.{"done"} },
+            });
             defer script.deinit();
             var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
             defer log.deinit();
@@ -12632,7 +12943,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 .provider = "fake",
                 .max_output = 0,
             };
-            const sid = "20260102T030405-0123abdd";
+            const sid = "20260102T030405-0123abcd";
             const core = try Core.init(testing.allocator, io, .{
                 .environ = .empty,
                 .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
@@ -12642,7 +12953,6 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 .model = 0,
                 .cwd = "/work",
                 .session_id = sid,
-                .title = initial_title,
             });
             defer core.deinit();
             t.host.sink = core.notifier();
@@ -12654,138 +12964,396 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             try testing.expect(
                 link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
             );
-            for (prompts, 0..) |prompt, idx| {
-                try testing.expect(link.requests().send(.{
-                    .id = @intCast(idx + 2),
-                    .method = .{ .submit = .{
-                        .agent = try testing.allocator.dupe(u8, sid),
-                        .text = try testing.allocator.dupe(u8, prompt),
-                    } },
-                }));
-                try log.waitForRunEnds(idx + 1);
-            }
-            const actual = (try core.titleOf(sid, testing.allocator)).?;
-            defer testing.allocator.free(actual);
-            try testing.expectEqualStrings(expected_title, actual);
-            try testing.expectEqual(expected_requests, script.count());
+            try testing.expect(link.requests().send(.{
+                .id = 2,
+                .method = .{ .submit = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                    .text = try testing.allocator.dupe(u8, "go"),
+                } },
+            }));
+            try log.waitForRunEnds(1);
+
+            try testing.expectEqual(6, script.requests.items.len);
+            try testing.expect(!hasProgress(script.requests.items[0].messages));
+            try testing.expect(!hasProgress(script.requests.items[1].messages));
+            try testing.expect(hasProgress(script.requests.items[2].messages));
+            try testing.expect(!hasProgress(script.requests.items[3].messages));
+            try testing.expect(!hasProgress(script.requests.items[4].messages));
+            try testing.expect(hasProgress(script.requests.items[5].messages));
+            const req3 = script.requests.items[2].messages;
+            try testing.expectEqualStrings("ok", req3[req3.len - 2].tool_result.text);
+            for (log.events.items) |msg| try testing.expect(msg != .event);
         }
-    }.run;
 
-    // 1) First prompt sets cleaned title (strips quotes, trailing punctuation, caps length); second prompt skips.
-    try runCase(
-        testing.io,
-        "",
-        &.{
-            .{ .text = &.{"\"Fix session title persistence.\"\nextra line"} },
-            .{ .text = &.{"done 1"} },
-            .{ .text = &.{"done 2"} },
-        },
-        &.{ "Fix session title persistence", "Follow up question" },
-        "Fix session title persis",
-        3,
-    );
+        {
+            var clock: std.atomic.Value(i64) = .init(1_000_250);
+            const WaitTool = struct {
+                fn run(base: *const tools.Tool, _: tools.Context, _: Allocator, _: []const u8) tools.Result {
+                    const ptr: *std.atomic.Value(i64) = @ptrCast(@alignCast(base.ctx.?));
+                    _ = ptr.fetchAdd(200_500, .monotonic);
+                    return .{ .text = "waited" };
+                }
+            };
+            var t: TestHost = undefined;
+            try t.init(io, .{});
+            defer t.deinit();
+            t.host.now_ms = &clock;
+            try t.host.setModuleDirs(&.{"examples"});
+            try t.builder.register(.{
+                .name = "wait_step",
+                .description = "advances the clock",
+                .parameters_json = "{}",
+                .ctx = &clock,
+                .execute = WaitTool.run,
+            });
+            try t.loadClean(
+                \\progress = require("hooks.progress")
+                \\progress.calls = 99
+                \\progress.minutes = 3
+            );
+            const made = t.builder.registry();
+            var script: helpers.Scripted = .init(io, &.{
+                .{ .calls = &.{helpers.toolCall("t1", "wait_step", "{}")}, .finish = .tool_calls },
+                .{ .text = &.{"done 1"} },
+                .{ .calls = &.{helpers.toolCall("t2", "wait_step", "{}")}, .finish = .tool_calls },
+                .{ .text = &.{"done 2"} },
+            });
+            defer script.deinit();
+            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+            defer log.deinit();
+            const model: models.Entry = .{
+                .name = "model",
+                .id = "provider/model",
+                .provider = "fake",
+                .max_output = 0,
+            };
+            const sid = "20260102T030405-0123abce";
+            const core = try Core.init(testing.allocator, io, .{
+                .environ = .empty,
+                .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+                .base_prompt = "system",
+                .registry = &made,
+                .models = (&model)[0..1],
+                .model = 0,
+                .cwd = "/work",
+                .session_id = sid,
+            });
+            defer core.deinit();
+            t.host.sink = core.notifier();
+            t.host.core = .from(core);
+            try core.start();
+            const link = try core.connect(log.deliveries(), null);
+            defer link.close();
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+            try testing.expect(
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+            );
+            try testing.expect(link.requests().send(.{
+                .id = 2,
+                .method = .{ .submit = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                    .text = try testing.allocator.dupe(u8, "first"),
+                } },
+            }));
+            try log.waitForRunEnds(1);
 
-    // 2) Existing title is left untouched and does not call jig.models.text.
-    try runCase(
-        testing.io,
-        "User chosen title",
-        &.{.{ .text = &.{"done"} }},
-        &.{"Do something"},
-        "User chosen title",
-        1,
-    );
+            try t.host.vm.run("progress.enabled = false", "=test");
+            try testing.expect(link.requests().send(.{
+                .id = 3,
+                .method = .{ .submit = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                    .text = try testing.allocator.dupe(u8, "second"),
+                } },
+            }));
+            try log.waitForRunEnds(2);
 
-    // 3) Model failure in auto-title leaves no title and lets the prompt run succeed.
-    try runCase(
-        testing.io,
-        "",
-        &.{
-            .{ .fail = error.Provider, .detail = "temporary outage" },
-            .{ .text = &.{"still works"} },
-        },
-        &.{"Hello"},
-        "",
-        2,
-    );
+            try testing.expectEqual(4, script.requests.items.len);
+            try testing.expect(!hasProgress(script.requests.items[0].messages));
+            try testing.expect(hasProgress(script.requests.items[1].messages));
+            try testing.expect(!hasProgress(script.requests.items[2].messages));
+            try testing.expect(!hasProgress(script.requests.items[3].messages));
+        }
+
+        for ([_]bool{ false, true }) |allow_sub| {
+            var t: TestHost = undefined;
+            try t.init(io, .{});
+            defer t.deinit();
+            try t.host.setModuleDirs(&.{"examples"});
+            try t.loadClean(
+                \\progress = require("hooks.progress")
+                \\progress.calls = 1
+                \\progress.minutes = false
+                \\jig.tool { name = "step", execute = function() return "ok" end }
+            );
+            if (allow_sub) try t.host.vm.run("progress.children = true", "=test");
+            var kinds: tools.agent.Agents = .{ .definitions = &.{agents.default} };
+            try t.builder.register(kinds.tool());
+            const made = t.builder.registry();
+            var script: helpers.Scripted = .init(io, &.{
+                .{
+                    .calls = &.{
+                        helpers.toolCall("a1", "agent__spawn", "{\"title\":\"sub\",\"prompt\":\"sub work\"}"),
+                    },
+                    .finish = .tool_calls,
+                    .prompt = "root prompt",
+                },
+                .{ .text = &.{"waiting"}, .prompt = "root prompt" },
+                .{
+                    .calls = &.{helpers.toolCall("s1", "step", "{}")},
+                    .finish = .tool_calls,
+                    .hold = true,
+                    .prompt = "sub work",
+                },
+                .{ .text = &.{"sub done"}, .prompt = "sub work" },
+                .{ .text = &.{"root done"}, .prompt = "root prompt" },
+            });
+            defer script.deinit();
+            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+            defer log.deinit();
+            const model: models.Entry = .{
+                .name = "model",
+                .id = "provider/model",
+                .provider = "fake",
+                .max_output = 0,
+            };
+            const sid = "20260102T030405-0123abcf";
+            const core = try Core.init(testing.allocator, io, .{
+                .environ = .empty,
+                .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+                .base_prompt = "system",
+                .registry = &made,
+                .models = (&model)[0..1],
+                .model = 0,
+                .cwd = "/work",
+                .session_id = sid,
+                .agents = &kinds,
+            });
+            defer core.deinit();
+            kinds.spawner = core.spawner();
+            t.host.sink = core.notifier();
+            t.host.core = .from(core);
+            try core.start();
+            const link = try core.connect(log.deliveries(), null);
+            defer link.close();
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+            try testing.expect(
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+            );
+            try testing.expect(link.requests().send(.{
+                .id = 2,
+                .method = .{ .submit = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                    .text = try testing.allocator.dupe(u8, "root prompt"),
+                } },
+            }));
+            try log.waitForRunEnds(1);
+            script.release();
+            try log.waitForRunEnds(2);
+
+            var sub_second: ?[]const provider.Message = null;
+            for (script.requests.items) |req| {
+                if (req.messages.len >= 3 and req.messages[0] == .user and
+                    std.mem.find(u8, req.messages[0].user.text, "sub work") != null)
+                {
+                    sub_second = req.messages;
+                }
+            }
+            try testing.expect(sub_second != null);
+            try testing.expectEqual(allow_sub, hasProgress(sub_second.?));
+        }
+    }
+}
+
+test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const runCase = struct {
+            fn run(
+                fn_io: Io,
+                initial_title: []const u8,
+                steps: []const helpers.Scripted.Step,
+                prompts: []const []const u8,
+                expected_title: []const u8,
+                expected_requests: usize,
+            ) !void {
+                var t: TestHost = undefined;
+                try t.init(fn_io, .{});
+                defer t.deinit();
+                try t.host.setModuleDirs(&.{"examples"});
+                try t.loadClean(
+                    \\local auto = require("hooks.auto-title")
+                    \\auto.max_length = 24
+                );
+                const made = t.builder.registry();
+                var script: helpers.Scripted = .init(fn_io, steps);
+                defer script.deinit();
+                var log: helpers.EventLog(protocol.Message) = .{ .io = fn_io, .skip = helpers.isState };
+                defer log.deinit();
+                const model: models.Entry = .{
+                    .name = "model",
+                    .id = "provider/model",
+                    .provider = "fake",
+                    .max_output = 0,
+                };
+                const sid = "20260102T030405-0123abdd";
+                const core = try Core.init(testing.allocator, fn_io, .{
+                    .environ = .empty,
+                    .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+                    .base_prompt = "system",
+                    .registry = &made,
+                    .models = (&model)[0..1],
+                    .model = 0,
+                    .cwd = "/work",
+                    .session_id = sid,
+                    .title = initial_title,
+                });
+                defer core.deinit();
+                t.host.sink = core.notifier();
+                t.host.core = .from(core);
+                try core.start();
+                const link = try core.connect(log.deliveries(), null);
+                defer link.close();
+                try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+                try testing.expect(
+                    link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+                );
+                for (prompts, 0..) |prompt, idx| {
+                    try testing.expect(link.requests().send(.{
+                        .id = @intCast(idx + 2),
+                        .method = .{ .submit = .{
+                            .agent = try testing.allocator.dupe(u8, sid),
+                            .text = try testing.allocator.dupe(u8, prompt),
+                        } },
+                    }));
+                    try log.waitForRunEnds(idx + 1);
+                }
+                const actual = (try core.titleOf(sid, testing.allocator)).?;
+                defer testing.allocator.free(actual);
+                try testing.expectEqualStrings(expected_title, actual);
+                try testing.expectEqual(expected_requests, script.count());
+            }
+        }.run;
+
+        try runCase(
+            io,
+            "",
+            &.{
+                .{ .text = &.{"\"Fix session title persistence.\"\nextra line"} },
+                .{ .text = &.{"done 1"} },
+                .{ .text = &.{"done 2"} },
+            },
+            &.{ "Fix session title persistence", "Follow up question" },
+            "Fix session title persis",
+            3,
+        );
+
+        try runCase(
+            io,
+            "User chosen title",
+            &.{.{ .text = &.{"done"} }},
+            &.{"Do something"},
+            "User chosen title",
+            1,
+        );
+
+        try runCase(
+            io,
+            "",
+            &.{
+                .{ .fail = error.Provider, .detail = "temporary outage" },
+                .{ .text = &.{"still works"} },
+            },
+            &.{"Hello"},
+            "",
+            2,
+        );
+    }
 }
 
 test "ctx.interrupt parses agent and reason and rejects invalid options" {
-    const Capture = struct {
-        called: bool = false,
-        caller: ?[]const u8 = null,
-        number: u32 = 99,
-        reason: ?[]const u8 = null,
-        arena: std.heap.ArenaAllocator,
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const Capture = struct {
+            called: bool = false,
+            caller: ?[]const u8 = null,
+            number: u32 = 99,
+            reason: ?[]const u8 = null,
+            arena: std.heap.ArenaAllocator,
 
-        const Self = @This();
+            const Self = @This();
 
-        fn interrupt(
-            raw: *anyopaque,
-            arena: Allocator,
-            caller: ?[]const u8,
-            number: u32,
-            reason: ?[]const u8,
-        ) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            const a = self.arena.allocator();
-            self.called = true;
-            self.caller = if (caller) |id| a.dupe(u8, id) catch null else null;
-            self.number = number;
-            self.reason = if (reason) |s| a.dupe(u8, s) catch null else null;
-            return tools.plainResult(arena, "interrupted", false);
-        }
-    };
+            fn interrupt(
+                raw: *anyopaque,
+                arena: Allocator,
+                caller: ?[]const u8,
+                number: u32,
+                reason: ?[]const u8,
+            ) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                const a = self.arena.allocator();
+                self.called = true;
+                self.caller = if (caller) |id| a.dupe(u8, id) catch null else null;
+                self.number = number;
+                self.reason = if (reason) |s| a.dupe(u8, s) catch null else null;
+                return tools.plainResult(arena, "interrupted", false);
+            }
+        };
 
-    var cap: Capture = .{ .arena = .init(testing.allocator) };
-    defer cap.arena.deinit();
+        var cap: Capture = .{ .arena = .init(testing.allocator) };
+        defer cap.arena.deinit();
 
-    var th: TestHost = undefined;
-    try th.init(testing.io, .{});
-    defer th.deinit();
-    th.host.core = .{ .ctx = &cap, .interrupt = Capture.interrupt };
+        var th: TestHost = undefined;
+        try th.init(io, .{});
+        defer th.deinit();
+        th.host.core = .{ .ctx = &cap, .interrupt = Capture.interrupt };
 
-    try th.loadClean(
-        \\jig.tool({
-        \\  name = "trigger",
-        \\  description = "test ctx.interrupt",
-        \\  parameters = { type = "object", properties = { mode = { type = "string" } } },
-        \\  execute = function(ctx, args)
-        \\    local mode = args.mode
-        \\    if mode == "stop" then
-        \\      assert(ctx.interrupt() == "interrupted")
-        \\    elseif mode == "target" then
-        \\      assert(ctx.interrupt({ agent = 5 }) == "interrupted")
-        \\    elseif mode == "reason" then
-        \\      assert(ctx.interrupt({ reason = "policy limit" }) == "interrupted")
-        \\    elseif mode == "bad" then
-        \\      assert(not pcall(ctx.interrupt, { reason = 123 }))
-        \\      assert(not pcall(ctx.interrupt, { agent = -1 }))
-        \\      assert(not pcall(ctx.interrupt, { agent = "1" }))
-        \\      assert(not pcall(ctx.interrupt, 42))
-        \\    end
-        \\    return "ok"
-        \\  end,
-        \\})
-    );
+        try th.loadClean(
+            \\jig.tool({
+            \\  name = "trigger",
+            \\  description = "test ctx.interrupt",
+            \\  parameters = { type = "object", properties = { mode = { type = "string" } } },
+            \\  execute = function(ctx, args)
+            \\    local mode = args.mode
+            \\    if mode == "stop" then
+            \\      assert(ctx.interrupt() == "interrupted")
+            \\    elseif mode == "target" then
+            \\      assert(ctx.interrupt({ agent = 5 }) == "interrupted")
+            \\    elseif mode == "reason" then
+            \\      assert(ctx.interrupt({ reason = "policy limit" }) == "interrupted")
+            \\    elseif mode == "bad" then
+            \\      assert(not pcall(ctx.interrupt, { reason = 123 }))
+            \\      assert(not pcall(ctx.interrupt, { agent = -1 }))
+            \\      assert(not pcall(ctx.interrupt, { agent = "1" }))
+            \\      assert(not pcall(ctx.interrupt, 42))
+            \\    end
+            \\    return "ok"
+            \\  end,
+            \\})
+        );
 
-    th.made = th.builder.registry();
-    var ctx = th.dir.context();
-    ctx.metadata.agent_id = "s/2";
+        th.made = th.builder.registry();
+        var ctx = th.dir.context();
+        ctx.metadata.agent_id = "s/2";
 
-    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"stop\"}").is_error);
-    try testing.expectEqualStrings("s/2", cap.caller.?);
-    try testing.expectEqual(@as(u32, 2), cap.number);
-    try testing.expectEqual(@as(?[]const u8, null), cap.reason);
+        try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"stop\"}").is_error);
+        try testing.expectEqualStrings("s/2", cap.caller.?);
+        try testing.expectEqual(@as(u32, 2), cap.number);
+        try testing.expectEqual(@as(?[]const u8, null), cap.reason);
 
-    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"target\"}").is_error);
-    try testing.expectEqual(@as(u32, 5), cap.number);
+        try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"target\"}").is_error);
+        try testing.expectEqual(@as(u32, 5), cap.number);
 
-    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"reason\"}").is_error);
-    try testing.expectEqualStrings("policy limit", cap.reason.?);
+        try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"reason\"}").is_error);
+        try testing.expectEqualStrings("policy limit", cap.reason.?);
 
-    cap.called = false;
-    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"bad\"}").is_error);
-    try testing.expect(!cap.called);
+        cap.called = false;
+        try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"bad\"}").is_error);
+        try testing.expect(!cap.called);
+    }
 }
 
 test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" {
@@ -12904,610 +13472,584 @@ const TestNoticeWaiter = struct {
 };
 
 test "jig.after runs its callback once with current ctx.now and no ctx.agent" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
 
-    var clock: std.atomic.Value(i64) = .init(1_700_000_000_000);
-    t.host.now_ms = &clock;
+        var clock: std.atomic.Value(i64) = .init(1_700_000_000_000);
+        t.host.now_ms = &clock;
 
-    var waiter: TestNoticeWaiter = .{ .io = testing.io };
-    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
 
-    try t.loadClean(
-        \\fires = 0
-        \\seen_now = nil
-        \\seen_agent = "unset"
-        \\local h = jig.after(0.01, function(ctx)
-        \\  fires = fires + 1
-        \\  seen_now = ctx.now
-        \\  seen_agent = ctx.agent
-        \\  jig.notify("fired")
-        \\end)
-        \\assert(type(h) == "table" and type(h.cancel) == "function")
-    );
-    clock.store(1_700_000_123_500, .release);
-    try waiter.waitInfos(1);
-    try t.loadClean("assert(fires == 1 and seen_now == 1700000123.5 and seen_agent == nil)");
+        try t.loadClean(
+            \\fires = 0
+            \\seen_now = nil
+            \\seen_agent = "unset"
+            \\local h = jig.after(0.01, function(ctx)
+            \\  fires = fires + 1
+            \\  seen_now = ctx.now
+            \\  seen_agent = ctx.agent
+            \\  jig.notify("fired")
+            \\end)
+            \\assert(type(h) == "table" and type(h.cancel) == "function")
+        );
+        clock.store(1_700_000_123_500, .release);
+        try waiter.waitInfos(1);
+        try t.loadClean("assert(fires == 1 and seen_now == 1700000123.5 and seen_agent == nil)");
+    }
 }
 
 test "jig.every repeats until cancel and missed ticks run once" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
 
-    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.setTimerClock(&timer_clock);
+        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+        t.host.setTimerClock(&timer_clock);
 
-    var waiter: TestNoticeWaiter = .{ .io = testing.io };
-    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
 
-    try t.loadClean(
-        \\ticks = 0
-        \\timer = jig.every(10, function()
-        \\  ticks = ticks + 1
-        \\  jig.notify("tick")
-        \\end)
-    );
-    // Jump ahead by 5 intervals: missed ticks run once, then next due is now + 10s.
-    timer_clock.store(1_000_000_000 + 50 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try waiter.waitInfos(1);
-    try t.loadClean("assert(ticks == 1)");
+        try t.loadClean(
+            \\ticks = 0
+            \\timer = jig.every(10, function()
+            \\  ticks = ticks + 1
+            \\  jig.notify("tick")
+            \\end)
+        );
+        timer_clock.store(1_000_000_000 + 50 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try waiter.waitInfos(1);
+        try t.loadClean("assert(ticks == 1)");
 
-    // Advancing 9s is not yet due; advancing to 10s triggers the second tick.
-    timer_clock.store(1_000_000_000 + 59 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try t.loadClean("assert(ticks == 1)");
+        timer_clock.store(1_000_000_000 + 59 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try t.loadClean("assert(ticks == 1)");
 
-    timer_clock.store(1_000_000_000 + 60 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try waiter.waitInfos(2);
+        timer_clock.store(1_000_000_000 + 60 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try waiter.waitInfos(2);
 
-    // Cancel twice (second call is a no-op) and verify no more ticks run.
-    try t.loadClean("timer:cancel(); timer:cancel()");
-    timer_clock.store(1_000_000_000 + 200 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try t.loadClean("assert(ticks == 2)");
+        try t.loadClean("timer:cancel(); timer:cancel()");
+        timer_clock.store(1_000_000_000 + 200 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try t.loadClean("assert(ticks == 2)");
+    }
 }
 
 test "canceling jig.after before it fires prevents execution" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.setTimerClock(&timer_clock);
-
-    try t.loadClean(
-        \\ran = false
-        \\local h = jig.after(5, function() ran = true end)
-        \\h:cancel()
-    );
-    timer_clock.store(1_000_000_000 + 60 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try t.loadClean("assert(ran == false)");
-}
-
-test "a timer error reports a notice and jig.every keeps ticking" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.setTimerClock(&timer_clock);
-
-    var waiter: TestNoticeWaiter = .{ .io = testing.io };
-    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
-
-    try t.loadClean(
-        \\calls = 0
-        \\h = jig.every(1, function()
-        \\  calls = calls + 1
-        \\  if calls == 1 then error("boom") end
-        \\  jig.notify("recovered")
-        \\  h:cancel()
-        \\end)
-    );
-    timer_clock.store(1_000_000_000 + 2 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try waiter.waitErrors(1);
-    try testing.expect(std.mem.find(u8, waiter.last_err[0..waiter.last_err_len], "boom") != null);
-    try t.loadClean("assert(calls == 1)");
-
-    timer_clock.store(1_000_000_000 + 4 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try waiter.waitInfos(1);
-    try t.loadClean("assert(calls == 2)");
-}
-
-test "timers reject bad arguments, enforce the active cap, and stop on host destroy" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    try t.loadClean(
-        \\assert(not pcall(jig.after, -1, function() end))
-        \\assert(not pcall(jig.after, 0 / 0, function() end))
-        \\assert(not pcall(jig.after, math.huge, function() end))
-        \\assert(not pcall(jig.after, "1", function() end))
-        \\assert(not pcall(jig.after, 1, "not a function"))
-        \\assert(not pcall(jig.every, 0, function() end))
-        \\assert(not pcall(jig.every, -5, function() end))
-        \\local handles = {}
-        \\for i = 1, 256 do
-        \\  handles[i] = jig.after(3600, function() end)
-        \\end
-        \\local ok, err = pcall(jig.after, 3600, function() end)
-        \\assert(not ok and err:find("too many timers", 1, true))
-        \\handles[1]:cancel()
-        \\local replacement = jig.after(3600, function() end)
-        \\assert(replacement ~= nil)
-    );
-}
-
-test "timers registered before startTimers do not fire until startTimers is called" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var builder = try registry.Registry.Builder.init(arena_state.allocator());
-    const host = try Host.create(testing.allocator, testing.io, &builder, .{});
-    defer host.destroy();
-
-    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    host.setTimerClock(&timer_clock);
-
-    var waiter: TestNoticeWaiter = .{ .io = testing.io };
-    host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
-
-    try host.loadSource(
-        \\fired = false
-        \\jig.after(0, function()
-        \\  fired = true
-        \\  jig.notify("started")
-        \\end)
-    , "@init.lua");
-    timer_clock.store(1_000_000_000 + 10 * std.time.ns_per_s, .release);
-    host.lua_actor.wake();
-    try host.loadSource("assert(fired == false)", "=check");
-
-    host.startTimers();
-    try waiter.waitInfos(1);
-    try host.loadSource("assert(fired == true)", "=check");
-}
-
-test "ctx.after is absent without an agent and delivers agent context when bound" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.setTimerClock(&timer_clock);
-
-    var waiter: TestNoticeWaiter = .{ .io = testing.io };
-    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
-
-    const FakeAgents = struct {
-        alive_a: std.atomic.Value(bool) = .init(true),
-        alive_b: std.atomic.Value(bool) = .init(true),
-        def: agents.Definition = .{ .name = "default", .description = "root" },
-
-        const Self = @This();
-
-        fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (std.mem.eql(u8, id, "sess-a")) {
-                if (!self.alive_a.load(.acquire)) return null;
-                return .{
-                    .session = try arena.dupe(u8, "sess-a"),
-                    .cwd = try arena.dupe(u8, "/work/a"),
-                    .agent = &self.def,
-                    .agent_id = try arena.dupe(u8, "sess-a"),
-                    .model = try arena.dupe(u8, "fake/model-a"),
-                };
-            }
-            if (std.mem.eql(u8, id, "sess-b")) {
-                if (!self.alive_b.load(.acquire)) return null;
-                return .{
-                    .session = try arena.dupe(u8, "sess-b"),
-                    .cwd = try arena.dupe(u8, "/work/b"),
-                    .agent = &self.def,
-                    .agent_id = try arena.dupe(u8, "sess-b"),
-                    .model = try arena.dupe(u8, "fake/model-b"),
-                };
-            }
-            return null;
-        }
-    };
-    var fake: FakeAgents = .{};
-    t.host.core = .{ .ctx = &fake, .agent_metadata = FakeAgents.metadata };
-
-    try t.loadClean(
-        \\ui_has_after = "unset"
-        \\jig_after_has_ctx_after = "unset"
-        \\seen = {}
-        \\jig.on("ui_attach", function(ctx)
-        \\  ui_has_after = ctx.after ~= nil
-        \\end)
-        \\jig.after(1, function(ctx)
-        \\  jig_after_has_ctx_after = ctx.after ~= nil
-        \\  jig.notify("plain")
-        \\end)
-        \\jig.on("run_end", function(ctx)
-        \\  assert(type(ctx.after) == "function")
-        \\  local id = ctx.agent.id
-        \\  ctx.after(10, function(tctx)
-        \\    seen[id] = {
-        \\      agent_id = tctx.agent and tctx.agent.id,
-        \\      cwd = tctx.cwd,
-        \\      model = tctx.model,
-        \\      has_after = type(tctx.after) == "function",
-        \\    }
-        \\    jig.notify("bound:" .. id)
-        \\  end)
-        \\end)
-    );
-
-    _ = try t.uiOptions();
-    const made = t.builder.registry();
-    made.runEnd(.{ .session = "sess-a", .cwd = "/work/a", .agent = &fake.def, .agent_id = "sess-a" }, t.host.sink);
-    made.runEnd(.{ .session = "sess-b", .cwd = "/work/b", .agent = &fake.def, .agent_id = "sess-b" }, t.host.sink);
-
-    // End sess-b before its timer is due.
-    fake.alive_b.store(false, .release);
-
-    timer_clock.store(1_000_000_000 + 20 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try waiter.waitInfos(2);
-
-    try t.loadClean(
-        \\assert(ui_has_after == false)
-        \\assert(jig_after_has_ctx_after == false)
-        \\assert(seen["sess-a"] ~= nil)
-        \\assert(seen["sess-a"].agent_id == "sess-a")
-        \\assert(seen["sess-a"].cwd == "/work/a")
-        \\assert(seen["sess-a"].model == "fake/model-a")
-        \\assert(seen["sess-a"].has_after == true)
-        \\assert(seen["sess-b"] == nil)
-    );
-}
-
-test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    const TwoTrees = struct {
-        def: agents.Definition = .{ .name = "default", .description = "root" },
-
-        fn fill(_: *anyopaque, arena: Allocator, agent: []const u8, status: *ui_status.Status) Allocator.Error!bool {
-            if (std.mem.eql(u8, agent, "tree-a")) {
-                status.usage = .{ .input = 100, .output = 25, .cache_read = 50, .cache_write = 10 };
-                status.cost = .{ .usd = 0.25, .unpriced = 0 };
-                status.context = .{ .tokens = 12000, .window = 20000 };
-                status.models = try arena.dupe(ui_status.ModelUse, &.{.{
-                    .name = try arena.dupe(u8, "p/a"),
-                    .usage = status.usage,
-                    .cost = 0.25,
-                }});
-                return true;
-            }
-            if (std.mem.eql(u8, agent, "tree-b")) {
-                status.usage = .{ .input = 500, .output = 80 };
-                status.cost = .{ .usd = 1.5, .unpriced = 0 };
-                status.context = .{ .tokens = 4000, .window = 100000 };
-                status.models = &.{};
-                return true;
-            }
-            return false;
-        }
-    };
-    var trees: TwoTrees = .{};
-    t.host.core = .{ .ctx = &trees, .fill_agent_usage = TwoTrees.fill };
-
-    try t.loadClean(
-        \\ui_usage = "unset"
-        \\got = {}
-        \\jig.on("ui_attach", function(ctx)
-        \\  ui_usage = ctx.usage()
-        \\end)
-        \\jig.on("run_end", function(ctx)
-        \\  got[ctx.agent.id] = ctx.usage()
-        \\end)
-    );
-    _ = try t.uiOptions();
-    const made = t.builder.registry();
-    made.runEnd(.{ .session = "tree-a", .cwd = "/a", .agent = &trees.def, .agent_id = "tree-a" }, t.host.sink);
-    made.runEnd(.{ .session = "tree-b", .cwd = "/b", .agent = &trees.def, .agent_id = "tree-b" }, t.host.sink);
-    made.runEnd(.{ .session = "gone", .cwd = "/c", .agent = &trees.def, .agent_id = "gone" }, t.host.sink);
-
-    try t.loadClean(
-        \\assert(ui_usage == nil)
-        \\assert(got["tree-a"].input == 100 and got["tree-a"].output == 25)
-        \\assert(got["tree-a"].context.tokens == 12000 and got["tree-a"].context.window == 20000)
-        \\assert(got["tree-a"].models["p/a"].input == 100)
-        \\assert(got["tree-b"].input == 500 and got["tree-b"].context.tokens == 4000)
-        \\assert(got["gone"] == nil)
-    );
-}
-
-test "ctx.send sends to a number or a list and returns the result or nil and the error" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    const Capture = struct {
-        calls: usize = 0,
-        agent: []const u8 = "",
-        to: []const u32 = &.{},
-        text: []const u8 = "",
-        interrupt: bool = false,
-        def: agents.Definition = .{ .name = "default", .description = "root" },
-
-        const Self = @This();
-
-        fn send(
-            ctx: *anyopaque,
-            arena: Allocator,
-            agent: ?[]const u8,
-            to: []const u32,
-            payload: *const Core.Sending.Payload,
-            interrupt: bool,
-        ) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.calls += 1;
-            self.agent = if (agent) |id| testing.allocator.dupe(u8, id) catch unreachable else "";
-            self.to = testing.allocator.dupe(u32, to) catch unreachable;
-            self.text = switch (payload.*) {
-                .text => |txt| testing.allocator.dupe(u8, txt) catch unreachable,
-                .event => |ev| std.mem.print(
-                    testing.allocator.alloc(u8, ev.source.len + 1 + ev.text.len) catch unreachable,
-                    "{s}:{s}",
-                    .{ ev.source, ev.text },
-                ) catch unreachable,
-            };
-            self.interrupt = interrupt;
-            if (to[0] == 9) return tools.plainResult(arena, "not sent to agent 9: there is no agent 9", true);
-            return tools.plainResult(arena, "sent", false);
-        }
-
-        fn reset(self: *Self) void {
-            testing.allocator.free(self.agent);
-            testing.allocator.free(self.to);
-            testing.allocator.free(self.text);
-            self.* = .{};
-        }
-    };
-    var cap: Capture = .{};
-    defer cap.reset();
-    t.host.core = .{ .ctx = &cap, .send = Capture.send };
-
-    try t.loadClean(
-        \\step = 0
-        \\jig.on("run_end", function(ctx)
-        \\  step = step + 1
-        \\  if step == 1 then
-        \\    assert(ctx.send({ to = 2, text = "one" }) == "sent")
-        \\  elseif step == 2 then
-        \\    assert(ctx.send({ to = { 1, 3 }, text = "two", interrupt = true }) == "sent")
-        \\  elseif step == 3 then
-        \\    local sent, err = ctx.send({ to = 9, text = "three" })
-        \\    assert(sent == nil and err == "not sent to agent 9: there is no agent 9")
-        \\  else
-        \\    assert(not pcall(ctx.send, { to = "parent", text = "x" }))
-        \\    assert(not pcall(ctx.send, { to = 1 }))
-        \\    assert(not pcall(ctx.send, { to = 1, text = "" }))
-        \\    assert(not pcall(ctx.send, { to = { "a" }, text = "x" }))
-        \\    assert(not pcall(ctx.send, { to = 1, text = "x", interrupt = "yes" }))
-        \\    assert(not pcall(ctx.send, "x"))
-        \\  end
-        \\end)
-    );
-    const made = t.builder.registry();
-    const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1/4" };
-
-    made.runEnd(meta, t.host.sink);
-    try testing.expectEqualStrings("s1/4", cap.agent);
-    try testing.expectEqualSlices(u32, &.{2}, cap.to);
-    try testing.expectEqualStrings("one", cap.text);
-    try testing.expect(!cap.interrupt);
-    cap.reset();
-
-    made.runEnd(meta, t.host.sink);
-    try testing.expectEqualSlices(u32, &.{ 1, 3 }, cap.to);
-    try testing.expect(cap.interrupt);
-    cap.reset();
-
-    made.runEnd(meta, t.host.sink);
-    try testing.expectEqualSlices(u32, &.{9}, cap.to);
-    cap.reset();
-
-    made.runEnd(meta, t.host.sink);
-    try testing.expectEqual(@as(usize, 0), cap.calls);
-    try t.loadClean("assert(step == 4)");
-}
-
-test "ctx.compact validates options, returns false without an agent, and forwards instructions" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    const Capture = struct {
-        calls: usize = 0,
-        last_agent: [32]u8 = undefined,
-        last_agent_len: usize = 0,
-        last_instructions: [64]u8 = undefined,
-        last_instructions_len: usize = 0,
-        allow: bool = true,
-        def: agents.Definition = .{ .name = "default", .description = "root" },
-
-        const Self = @This();
-
-        fn compact(ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.calls += 1;
-            const an = @min(agent.len, self.last_agent.len);
-            @memcpy(self.last_agent[0..an], agent[0..an]);
-            self.last_agent_len = an;
-            const in = @min(instructions.len, self.last_instructions.len);
-            @memcpy(self.last_instructions[0..in], instructions[0..in]);
-            self.last_instructions_len = in;
-            return self.allow;
-        }
-    };
-    var cap: Capture = .{};
-    t.host.core = .{ .ctx = &cap, .compact = Capture.compact };
-
-    try t.loadClean(
-        \\ui_ok = "unset"
-        \\res_default = nil
-        \\res_custom = nil
-        \\res_busy = nil
-        \\jig.on("ui_attach", function(ctx)
-        \\  ui_ok = ctx.compact()
-        \\end)
-        \\jig.on("run_end", function(ctx)
-        \\  assert(not pcall(ctx.compact, "bad"))
-        \\  assert(not pcall(ctx.compact, { instructions = 123 }))
-        \\  assert(not pcall(ctx.compact, { unknown = true }))
-        \\  local ok_num, err_num = pcall(ctx.compact, { "positional" })
-        \\  assert(not ok_num and err_num:find("option key must be a string", 1, true))
-        \\  if res_default == nil then
-        \\    res_default = ctx.compact()
-        \\  elseif res_custom == nil then
-        \\    res_custom = ctx.compact({ instructions = "keep test names" })
-        \\  else
-        \\    res_busy = ctx.compact()
-        \\  end
-        \\end)
-    );
-    _ = try t.uiOptions();
-    const made = t.builder.registry();
-    const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1" };
-    made.runEnd(meta, t.host.sink);
-    try testing.expectEqual(@as(usize, 1), cap.calls);
-    try testing.expectEqualStrings("s1", cap.last_agent[0..cap.last_agent_len]);
-    try testing.expectEqualStrings("", cap.last_instructions[0..cap.last_instructions_len]);
-
-    made.runEnd(meta, t.host.sink);
-    try testing.expectEqual(@as(usize, 2), cap.calls);
-    try testing.expectEqualStrings("keep test names", cap.last_instructions[0..cap.last_instructions_len]);
-
-    cap.allow = false;
-    made.runEnd(meta, t.host.sink);
-    try t.loadClean("assert(ui_ok == false and res_default == true and res_custom == true and res_busy == false)");
-}
-
-test "ctx.compact compacts an idle tree with instructions and returns false while busy" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.setTimerClock(&timer_clock);
-
-    try t.loadClean(
-        \\busy_compact = "unset"
-        \\idle_compact = "unset"
-        \\jig.on("run_start", function(ctx)
-        \\  busy_compact = ctx.compact()
-        \\end)
-        \\jig.on("run_end", function(ctx)
-        \\  if ctx.agent and not ctx.agent.parent then
-        \\    ctx.after(10, function(tctx)
-        \\      idle_compact = tctx.compact({ instructions = "keep widget names" })
-        \\    end)
-        \\  end
-        \\end)
-    );
-    const made = t.builder.registry();
-
-    var script: helpers.Scripted = .init(testing.io, &.{
-        .{ .text = &.{"first reply"}, .usage = .{ .input = 80, .output = 20 } },
-        .{ .text = &.{"summary keeping widget names"}, .usage = .{ .input = 40, .output = 10 } },
-    });
-    defer script.deinit();
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
-    defer log.deinit();
-    const model: models.Entry = .{
-        .name = "model",
-        .id = "provider/model",
-        .provider = "fake",
-        .context_window = 1000,
-        .max_output = 0,
-    };
-    const sid = "20260102T030405-deadbeef";
-    const core = try Core.init(testing.allocator, testing.io, .{
-        .environ = .empty,
-        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-        .base_prompt = "system",
-        .registry = &made,
-        .models = (&model)[0..1],
-        .model = 0,
-        .cwd = t.dir.root,
-        .session_id = sid,
-        .compaction = .{ .auto = false, .reserve = 200, .keep_recent = 1 },
-    });
-    defer core.deinit();
-    defer {
-        t.host.sink = null;
-        t.host.core = .{};
-    }
-    t.host.sink = core.notifier();
-    t.host.core = .from(core);
-    try core.start();
-    defer core.stop();
-    defer t.host.stopTimers();
-    const link = try core.connect(log.deliveries(), null);
-    defer link.close();
-
-    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try testing.expect(
-        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
-    );
-    try testing.expect(link.requests().send(.{
-        .id = 2,
-        .method = .{ .submit = .{
-            .agent = try testing.allocator.dupe(u8, sid),
-            .text = try testing.allocator.dupe(u8, "hello widget"),
-        } },
-    }));
-    try log.waitForRunEnds(1);
-
-    timer_clock.store(1_000_000_000 + 20 * std.time.ns_per_s, .release);
-    t.host.lua_actor.wake();
-    try log.waitFor(.compaction, 1);
-
-    try t.loadClean("assert(busy_compact == false and idle_compact == true)");
-    const compact_req = script.requests.items[1];
-    const last_msg = compact_req.messages[compact_req.messages.len - 1].user.text;
-    try testing.expect(std.mem.find(u8, last_msg, "keep widget names") != null);
-}
-
-test "examples/hooks/idle-compact.lua compacts each agent after idle delay, cancels on prompt, skips small runs" {
-    // 1) Large idle context compacts after default delay (1800s); a prompt before delay cancels it.
-    {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
         var t: TestHost = undefined;
-        try t.init(testing.io, .{});
+        try t.init(io, .{});
         defer t.deinit();
-        try t.host.setModuleDirs(&.{"examples"});
 
         var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
         t.host.setTimerClock(&timer_clock);
 
         try t.loadClean(
-            \\local idle = require("hooks.idle-compact")
-            \\assert(idle.delay == 1800 and idle.threshold == 0.5)
-            \\idle.instructions = "preserve filenames"
+            \\ran = false
+            \\local h = jig.after(5, function() ran = true end)
+            \\h:cancel()
+        );
+        timer_clock.store(1_000_000_000 + 60 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try t.loadClean("assert(ran == false)");
+    }
+}
+
+test "a timer error reports a notice and jig.every keeps ticking" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+        t.host.setTimerClock(&timer_clock);
+
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+        try t.loadClean(
+            \\calls = 0
+            \\h = jig.every(1, function()
+            \\  calls = calls + 1
+            \\  if calls == 1 then error("boom") end
+            \\  jig.notify("recovered")
+            \\  h:cancel()
+            \\end)
+        );
+        timer_clock.store(1_000_000_000 + 2 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try waiter.waitErrors(1);
+        try testing.expect(std.mem.find(u8, waiter.last_err[0..waiter.last_err_len], "boom") != null);
+        try t.loadClean("assert(calls == 1)");
+
+        timer_clock.store(1_000_000_000 + 4 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try waiter.waitInfos(1);
+        try t.loadClean("assert(calls == 2)");
+    }
+}
+
+test "timers reject bad arguments, enforce the active cap, and stop on host destroy" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.loadClean(
+            \\assert(not pcall(jig.after, -1, function() end))
+            \\assert(not pcall(jig.after, 0 / 0, function() end))
+            \\assert(not pcall(jig.after, math.huge, function() end))
+            \\assert(not pcall(jig.after, "1", function() end))
+            \\assert(not pcall(jig.after, 1, "not a function"))
+            \\assert(not pcall(jig.every, 0, function() end))
+            \\assert(not pcall(jig.every, -5, function() end))
+            \\local handles = {}
+            \\for i = 1, 256 do
+            \\  handles[i] = jig.after(3600, function() end)
+            \\end
+            \\local ok, err = pcall(jig.after, 3600, function() end)
+            \\assert(not ok and err:find("too many timers", 1, true))
+            \\handles[1]:cancel()
+            \\local replacement = jig.after(3600, function() end)
+            \\assert(replacement ~= nil)
+        );
+    }
+}
+
+test "timers registered before startTimers do not fire until startTimers is called" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder = try registry.Registry.Builder.init(arena_state.allocator());
+        const host = try Host.create(testing.allocator, io, &builder, .{});
+        defer host.destroy();
+
+        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+        host.setTimerClock(&timer_clock);
+
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+        try host.loadSource(
+            \\fired = false
+            \\jig.after(0, function()
+            \\  fired = true
+            \\  jig.notify("started")
+            \\end)
+        , "@init.lua");
+        timer_clock.store(1_000_000_000 + 10 * std.time.ns_per_s, .release);
+        host.lua_actor.wake();
+        try host.loadSource("assert(fired == false)", "=check");
+
+        host.startTimers();
+        try waiter.waitInfos(1);
+        try host.loadSource("assert(fired == true)", "=check");
+    }
+}
+
+test "ctx.after is absent without an agent and delivers agent context when bound" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+        t.host.setTimerClock(&timer_clock);
+
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+        const FakeAgents = struct {
+            alive_a: std.atomic.Value(bool) = .init(true),
+            alive_b: std.atomic.Value(bool) = .init(true),
+            def: agents.Definition = .{ .name = "default", .description = "root" },
+
+            const Self = @This();
+
+            fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                if (std.mem.eql(u8, id, "sess-a")) {
+                    if (!self.alive_a.load(.acquire)) return null;
+                    return .{
+                        .session = try arena.dupe(u8, "sess-a"),
+                        .cwd = try arena.dupe(u8, "/work/a"),
+                        .agent = &self.def,
+                        .agent_id = try arena.dupe(u8, "sess-a"),
+                        .model = try arena.dupe(u8, "fake/model-a"),
+                    };
+                }
+                if (std.mem.eql(u8, id, "sess-b")) {
+                    if (!self.alive_b.load(.acquire)) return null;
+                    return .{
+                        .session = try arena.dupe(u8, "sess-b"),
+                        .cwd = try arena.dupe(u8, "/work/b"),
+                        .agent = &self.def,
+                        .agent_id = try arena.dupe(u8, "sess-b"),
+                        .model = try arena.dupe(u8, "fake/model-b"),
+                    };
+                }
+                return null;
+            }
+        };
+        var fake: FakeAgents = .{};
+        t.host.core = .{ .ctx = &fake, .agent_metadata = FakeAgents.metadata };
+
+        try t.loadClean(
+            \\ui_has_after = "unset"
+            \\jig_after_has_ctx_after = "unset"
+            \\seen = {}
+            \\jig.on("ui_attach", function(ctx)
+            \\  ui_has_after = ctx.after ~= nil
+            \\end)
+            \\jig.after(1, function(ctx)
+            \\  jig_after_has_ctx_after = ctx.after ~= nil
+            \\  jig.notify("plain")
+            \\end)
+            \\jig.on("run_end", function(ctx)
+            \\  assert(type(ctx.after) == "function")
+            \\  local id = ctx.agent.id
+            \\  ctx.after(10, function(tctx)
+            \\    seen[id] = {
+            \\      agent_id = tctx.agent and tctx.agent.id,
+            \\      cwd = tctx.cwd,
+            \\      model = tctx.model,
+            \\      has_after = type(tctx.after) == "function",
+            \\    }
+            \\    jig.notify("bound:" .. id)
+            \\  end)
+            \\end)
+        );
+
+        _ = try t.uiOptions();
+        const made = t.builder.registry();
+        made.runEnd(.{ .session = "sess-a", .cwd = "/work/a", .agent = &fake.def, .agent_id = "sess-a" }, t.host.sink);
+        made.runEnd(.{ .session = "sess-b", .cwd = "/work/b", .agent = &fake.def, .agent_id = "sess-b" }, t.host.sink);
+
+        fake.alive_b.store(false, .release);
+
+        timer_clock.store(1_000_000_000 + 20 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try waiter.waitInfos(2);
+
+        try t.loadClean(
+            \\assert(ui_has_after == false)
+            \\assert(jig_after_has_ctx_after == false)
+            \\assert(seen["sess-a"] ~= nil)
+            \\assert(seen["sess-a"].agent_id == "sess-a")
+            \\assert(seen["sess-a"].cwd == "/work/a")
+            \\assert(seen["sess-a"].model == "fake/model-a")
+            \\assert(seen["sess-a"].has_after == true)
+            \\assert(seen["sess-b"] == nil)
+        );
+    }
+}
+
+test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        const TwoTrees = struct {
+            def: agents.Definition = .{ .name = "default", .description = "root" },
+
+            fn fill(
+                _: *anyopaque,
+                arena: Allocator,
+                agent: []const u8,
+                status: *ui_status.Status,
+            ) Allocator.Error!bool {
+                if (std.mem.eql(u8, agent, "tree-a")) {
+                    status.usage = .{ .input = 100, .output = 25, .cache_read = 50, .cache_write = 10 };
+                    status.cost = .{ .usd = 0.25, .unpriced = 0 };
+                    status.context = .{ .tokens = 12000, .window = 20000 };
+                    status.models = try arena.dupe(ui_status.ModelUse, &.{.{
+                        .name = try arena.dupe(u8, "p/a"),
+                        .usage = status.usage,
+                        .cost = 0.25,
+                    }});
+                    return true;
+                }
+                if (std.mem.eql(u8, agent, "tree-b")) {
+                    status.usage = .{ .input = 500, .output = 80 };
+                    status.cost = .{ .usd = 1.5, .unpriced = 0 };
+                    status.context = .{ .tokens = 4000, .window = 100000 };
+                    status.models = &.{};
+                    return true;
+                }
+                return false;
+            }
+        };
+        var trees: TwoTrees = .{};
+        t.host.core = .{ .ctx = &trees, .fill_agent_usage = TwoTrees.fill };
+
+        try t.loadClean(
+            \\ui_usage = "unset"
+            \\got = {}
+            \\jig.on("ui_attach", function(ctx)
+            \\  ui_usage = ctx.usage()
+            \\end)
+            \\jig.on("run_end", function(ctx)
+            \\  got[ctx.agent.id] = ctx.usage()
+            \\end)
+        );
+        _ = try t.uiOptions();
+        const made = t.builder.registry();
+        made.runEnd(.{ .session = "tree-a", .cwd = "/a", .agent = &trees.def, .agent_id = "tree-a" }, t.host.sink);
+        made.runEnd(.{ .session = "tree-b", .cwd = "/b", .agent = &trees.def, .agent_id = "tree-b" }, t.host.sink);
+        made.runEnd(.{ .session = "gone", .cwd = "/c", .agent = &trees.def, .agent_id = "gone" }, t.host.sink);
+
+        try t.loadClean(
+            \\assert(ui_usage == nil)
+            \\assert(got["tree-a"].input == 100 and got["tree-a"].output == 25)
+            \\assert(got["tree-a"].context.tokens == 12000 and got["tree-a"].context.window == 20000)
+            \\assert(got["tree-a"].models["p/a"].input == 100)
+            \\assert(got["tree-b"].input == 500 and got["tree-b"].context.tokens == 4000)
+            \\assert(got["gone"] == nil)
+        );
+    }
+}
+
+test "ctx.send sends to a number or a list and returns the result or nil and the error" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        const Capture = struct {
+            calls: usize = 0,
+            agent: []const u8 = "",
+            to: []const u32 = &.{},
+            text: []const u8 = "",
+            interrupt: bool = false,
+            def: agents.Definition = .{ .name = "default", .description = "root" },
+
+            const Self = @This();
+
+            fn send(
+                ctx: *anyopaque,
+                arena: Allocator,
+                agent: ?[]const u8,
+                to: []const u32,
+                payload: *const Core.Sending.Payload,
+                interrupt: bool,
+            ) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.calls += 1;
+                self.agent = if (agent) |id| testing.allocator.dupe(u8, id) catch unreachable else "";
+                self.to = testing.allocator.dupe(u32, to) catch unreachable;
+                self.text = switch (payload.*) {
+                    .text => |txt| testing.allocator.dupe(u8, txt) catch unreachable,
+                    .event => |ev| std.mem.print(
+                        testing.allocator.alloc(u8, ev.source.len + 1 + ev.text.len) catch unreachable,
+                        "{s}:{s}",
+                        .{ ev.source, ev.text },
+                    ) catch unreachable,
+                };
+                self.interrupt = interrupt;
+                if (to[0] == 9) return tools.plainResult(arena, "not sent to agent 9: there is no agent 9", true);
+                return tools.plainResult(arena, "sent", false);
+            }
+
+            fn reset(self: *Self) void {
+                testing.allocator.free(self.agent);
+                testing.allocator.free(self.to);
+                testing.allocator.free(self.text);
+                self.* = .{};
+            }
+        };
+        var cap: Capture = .{};
+        defer cap.reset();
+        t.host.core = .{ .ctx = &cap, .send = Capture.send };
+
+        try t.loadClean(
+            \\step = 0
+            \\jig.on("run_end", function(ctx)
+            \\  step = step + 1
+            \\  if step == 1 then
+            \\    assert(ctx.send({ to = 2, text = "one" }) == "sent")
+            \\  elseif step == 2 then
+            \\    assert(ctx.send({ to = { 1, 3 }, text = "two", interrupt = true }) == "sent")
+            \\  elseif step == 3 then
+            \\    local sent, err = ctx.send({ to = 9, text = "three" })
+            \\    assert(sent == nil and err == "not sent to agent 9: there is no agent 9")
+            \\  else
+            \\    assert(not pcall(ctx.send, { to = "parent", text = "x" }))
+            \\    assert(not pcall(ctx.send, { to = 1 }))
+            \\    assert(not pcall(ctx.send, { to = 1, text = "" }))
+            \\    assert(not pcall(ctx.send, { to = { "a" }, text = "x" }))
+            \\    assert(not pcall(ctx.send, { to = 1, text = "x", interrupt = "yes" }))
+            \\    assert(not pcall(ctx.send, "x"))
+            \\  end
+            \\end)
+        );
+        const made = t.builder.registry();
+        const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1/4" };
+
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqualStrings("s1/4", cap.agent);
+        try testing.expectEqualSlices(u32, &.{2}, cap.to);
+        try testing.expectEqualStrings("one", cap.text);
+        try testing.expect(!cap.interrupt);
+        cap.reset();
+
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqualSlices(u32, &.{ 1, 3 }, cap.to);
+        try testing.expect(cap.interrupt);
+        cap.reset();
+
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqualSlices(u32, &.{9}, cap.to);
+        cap.reset();
+
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqual(@as(usize, 0), cap.calls);
+        try t.loadClean("assert(step == 4)");
+    }
+}
+
+test "ctx.compact validates options, returns false without an agent, and forwards instructions" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        const Capture = struct {
+            calls: usize = 0,
+            last_agent: [32]u8 = undefined,
+            last_agent_len: usize = 0,
+            last_instructions: [64]u8 = undefined,
+            last_instructions_len: usize = 0,
+            allow: bool = true,
+            def: agents.Definition = .{ .name = "default", .description = "root" },
+
+            const Self = @This();
+
+            fn compact(ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.calls += 1;
+                const an = @min(agent.len, self.last_agent.len);
+                @memcpy(self.last_agent[0..an], agent[0..an]);
+                self.last_agent_len = an;
+                const in = @min(instructions.len, self.last_instructions.len);
+                @memcpy(self.last_instructions[0..in], instructions[0..in]);
+                self.last_instructions_len = in;
+                return self.allow;
+            }
+        };
+        var cap: Capture = .{};
+        t.host.core = .{ .ctx = &cap, .compact = Capture.compact };
+
+        try t.loadClean(
+            \\ui_ok = "unset"
+            \\res_default = nil
+            \\res_custom = nil
+            \\res_busy = nil
+            \\jig.on("ui_attach", function(ctx)
+            \\  ui_ok = ctx.compact()
+            \\end)
+            \\jig.on("run_end", function(ctx)
+            \\  assert(not pcall(ctx.compact, "bad"))
+            \\  assert(not pcall(ctx.compact, { instructions = 123 }))
+            \\  assert(not pcall(ctx.compact, { unknown = true }))
+            \\  local ok_num, err_num = pcall(ctx.compact, { "positional" })
+            \\  assert(not ok_num and err_num:find("option key must be a string", 1, true))
+            \\  if res_default == nil then
+            \\    res_default = ctx.compact()
+            \\  elseif res_custom == nil then
+            \\    res_custom = ctx.compact({ instructions = "keep test names" })
+            \\  else
+            \\    res_busy = ctx.compact()
+            \\  end
+            \\end)
+        );
+        _ = try t.uiOptions();
+        const made = t.builder.registry();
+        const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1" };
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqual(@as(usize, 1), cap.calls);
+        try testing.expectEqualStrings("s1", cap.last_agent[0..cap.last_agent_len]);
+        try testing.expectEqualStrings("", cap.last_instructions[0..cap.last_instructions_len]);
+
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqual(@as(usize, 2), cap.calls);
+        try testing.expectEqualStrings("keep test names", cap.last_instructions[0..cap.last_instructions_len]);
+
+        cap.allow = false;
+        made.runEnd(meta, t.host.sink);
+        try t.loadClean("assert(ui_ok == false and res_default == true and res_custom == true and res_busy == false)");
+    }
+}
+
+test "ctx.compact compacts an idle tree with instructions and returns false while busy" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+        t.host.setTimerClock(&timer_clock);
+
+        try t.loadClean(
+            \\busy_compact = "unset"
+            \\idle_compact = "unset"
+            \\jig.on("run_start", function(ctx)
+            \\  busy_compact = ctx.compact()
+            \\end)
+            \\jig.on("run_end", function(ctx)
+            \\  if ctx.agent and not ctx.agent.parent then
+            \\    ctx.after(10, function(tctx)
+            \\      idle_compact = tctx.compact({ instructions = "keep widget names" })
+            \\    end)
+            \\  end
+            \\end)
         );
         const made = t.builder.registry();
 
-        var script: helpers.Scripted = .init(testing.io, &.{
-            .{ .text = &.{"first reply"}, .usage = .{ .input = 500, .output = 100 } },
-            .{ .text = &.{"second reply"}, .usage = .{ .input = 550, .output = 100 } },
-            .{ .text = &.{"compacted summary"}, .usage = .{ .input = 100, .output = 20 } },
+        var script: helpers.Scripted = .init(io, &.{
+            .{ .text = &.{"first reply"}, .usage = .{ .input = 80, .output = 20 } },
+            .{ .text = &.{"summary keeping widget names"}, .usage = .{ .input = 40, .output = 10 } },
         });
         defer script.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
         const model: models.Entry = .{
             .name = "model",
@@ -13517,7 +14059,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             .max_output = 0,
         };
         const sid = "20260102T030405-deadbeef";
-        const core = try Core.init(testing.allocator, testing.io, .{
+        const core = try Core.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
             .base_prompt = "system",
@@ -13526,7 +14068,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             .model = 0,
             .cwd = t.dir.root,
             .session_id = sid,
-            .compaction = .{ .auto = false, .reserve = 100, .keep_recent = 1 },
+            .compaction = .{ .auto = false, .reserve = 200, .keep_recent = 1 },
         });
         defer core.deinit();
         defer {
@@ -13549,466 +14091,69 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             .id = 2,
             .method = .{ .submit = .{
                 .agent = try testing.allocator.dupe(u8, sid),
-                .text = try testing.allocator.dupe(u8, "first prompt"),
+                .text = try testing.allocator.dupe(u8, "hello widget"),
             } },
         }));
         try log.waitForRunEnds(1);
 
-        // Advance halfway through the 1800s delay, then send a new prompt to cancel the timer.
-        timer_clock.store(1_000_000_000 + 1000 * std.time.ns_per_s, .release);
-        t.host.lua_actor.wake();
-        try testing.expect(link.requests().send(.{
-            .id = 3,
-            .method = .{ .submit = .{
-                .agent = try testing.allocator.dupe(u8, sid),
-                .text = try testing.allocator.dupe(u8, "second prompt"),
-            } },
-        }));
-        try log.waitForRunEnds(2);
-
-        // Another 1000s (total 2000s from first run, 1000s from second) must NOT compact yet.
-        timer_clock.store(1_000_000_000 + 2000 * std.time.ns_per_s, .release);
-        t.host.lua_actor.wake();
-        try t.loadClean("return true");
-        try testing.expectEqual(@as(usize, 0), log.count(.compaction));
-
-        // Crossing 1800s after the second run triggers compaction with custom instructions.
-        timer_clock.store(1_000_000_000 + 2800 * std.time.ns_per_s, .release);
+        timer_clock.store(1_000_000_000 + 20 * std.time.ns_per_s, .release);
         t.host.lua_actor.wake();
         try log.waitFor(.compaction, 1);
-        const compact_req = script.requests.items[2];
+
+        try t.loadClean("assert(busy_compact == false and idle_compact == true)");
+        const compact_req = script.requests.items[1];
         const last_msg = compact_req.messages[compact_req.messages.len - 1].user.text;
-        try testing.expect(std.mem.find(u8, last_msg, "preserve filenames") != null);
-    }
-
-    // 2) Small context below threshold and subagent run_end never start a compaction timer.
-    {
-        var t: TestHost = undefined;
-        try t.init(testing.io, .{});
-        defer t.deinit();
-        try t.host.setModuleDirs(&.{"examples"});
-
-        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-        t.host.setTimerClock(&timer_clock);
-
-        const FakeCore = struct {
-            io: Io,
-            compacts: usize = 0,
-            compacted: [16]u8 = undefined,
-            compacted_len: usize = 0,
-            done: Io.Event = .unset,
-            tokens: u64 = 200,
-            def: agents.Definition = .{ .name = "default", .description = "root" },
-
-            const Self = @This();
-
-            fn fillUsage(
-                ctx: *anyopaque,
-                _: Allocator,
-                _: []const u8,
-                status: *ui_status.Status,
-            ) Allocator.Error!bool {
-                const self: *Self = @ptrCast(@alignCast(ctx));
-                status.context = .{ .tokens = self.tokens, .window = 1000 };
-                return true;
-            }
-
-            fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
-                const self: *Self = @ptrCast(@alignCast(ctx));
-                return .{
-                    .session = try arena.dupe(u8, "root"),
-                    .cwd = try arena.dupe(u8, "/work"),
-                    .agent = &self.def,
-                    .agent_id = try arena.dupe(u8, id),
-                };
-            }
-
-            fn compact(ctx: *anyopaque, agent: []const u8, _: []const u8) bool {
-                const self: *Self = @ptrCast(@alignCast(ctx));
-                self.compacts += 1;
-                self.compacted_len = @min(agent.len, self.compacted.len);
-                @memcpy(self.compacted[0..self.compacted_len], agent[0..self.compacted_len]);
-                self.done.set(self.io);
-                return true;
-            }
-        };
-        var fake: FakeCore = .{ .io = testing.io };
-        t.host.core = .{
-            .ctx = &fake,
-            .fill_agent_usage = FakeCore.fillUsage,
-            .agent_metadata = FakeCore.metadata,
-            .compact = FakeCore.compact,
-        };
-
-        try t.loadClean("require('hooks.idle-compact')");
-        const made = t.builder.registry();
-
-        // Small root context (200 / 1000 < 0.5): no compaction.
-        made.runEnd(.{ .session = "root", .cwd = "/work", .agent = &fake.def, .agent_id = "root" }, t.host.sink);
-        // A large context on a child agent compacts that agent.
-        fake.tokens = 900;
-        made.runEnd(.{
-            .session = "root",
-            .cwd = "/work",
-            .agent = &fake.def,
-            .agent_id = "root/1",
-            .parent = "root",
-        }, t.host.sink);
-
-        timer_clock.store(1_000_000_000 + 3600 * std.time.ns_per_s, .release);
-        t.host.lua_actor.wake();
-        try t.loadClean("return true");
-        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
-        const deadline = timeout.toDeadline(testing.io);
-        while (!fake.done.isSet()) {
-            fake.done.waitTimeout(testing.io, deadline) catch |err| switch (err) {
-                error.Timeout => if (deadline.toDurationFromNow(testing.io)) |left| {
-                    if (left.raw.nanoseconds <= 0) return error.Timeout;
-                },
-                error.Canceled => unreachable,
-            };
-        }
-        try testing.expectEqual(@as(usize, 1), fake.compacts);
-        try testing.expectEqualStrings("root/1", fake.compacted[0..fake.compacted_len]);
+        try testing.expect(std.mem.find(u8, last_msg, "keep widget names") != null);
     }
 }
 
-test "tool ctx.progress reports live progress, rejects calls after return, and renderprogress inherits via extends" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    try t.loadClean(
-        \\local leaked_progress
-        \\jig.tool({
-        \\  name = "stepper",
-        \\  description = "reports progress",
-        \\  parameters = { type = "object", properties = {} },
-        \\  execute = function(ctx)
-        \\    leaked_progress = ctx.progress
-        \\    ctx.progress("step 1")
-        \\    ctx.progress(nil)
-        \\    return "ok"
-        \\  end,
-        \\  renderprogress = function(_, info)
-        \\    return {
-        \\      { "[" .. info.progress .. "] ", { role = "accent" } },
-        \\      { info.summary, { role = "muted" } },
-        \\    }
-        \\  end,
-        \\})
-        \\jig.tool({
-        \\  name = "stepper_child",
-        \\  extends = "stepper",
-        \\})
-        \\jig.tool({
-        \\  name = "probe_leaked",
-        \\  description = "calls leaked progress and renderprogress helper",
-        \\  parameters = { type = "object", properties = {} },
-        \\  execute = function(ctx)
-        \\    local ok, err = pcall(leaked_progress, "late")
-        \\    assert(not ok and tostring(err):find("no longer running"), tostring(err))
-        \\    local spans = ctx.tools.stepper_child.renderprogress({ summary = "job", progress = "2/3" })
-        \\    assert(type(spans) == "table" and #spans == 2)
-        \\    return spans[1][1] .. spans[2][1]
-        \\  end,
-        \\})
-    );
-
-    const reg = t.builder.registry();
-    try testing.expect(reg.hasRenderProgress("stepper"));
-    try testing.expect(reg.hasRenderProgress("stepper_child"));
-    try testing.expect(!reg.hasRenderProgress("probe_leaked"));
-
-    const Recorder = struct {
-        events: std.ArrayList([]u8) = .empty,
-        gpa: Allocator,
-
-        const Self = @This();
-
-        fn deinit(self: *Self) void {
-            for (self.events.items) |item| self.gpa.free(item);
-            self.events.deinit(self.gpa);
-            self.* = undefined;
-        }
-
-        fn set(raw: *anyopaque, call_id: []const u8, tool_name: []const u8, _: []const u8, text: []const u8) void {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            const line = self.gpa.print("{s}:{s}:{s}", .{ call_id, tool_name, text }) catch return;
-            self.events.append(self.gpa, line) catch self.gpa.free(line);
-        }
-    };
-
-    var recorder: Recorder = .{ .gpa = testing.allocator };
-    defer recorder.deinit();
-
-    var ctx = t.dir.context();
-    ctx.tools = .{ .registry = &reg };
-    ctx.call_id = "call-1";
-    ctx.progress = .{ .ctx = &recorder, .set = Recorder.set };
-
-    const res = reg.call(ctx, t.dir.arena(), "stepper", "{}");
-    try testing.expect(!res.is_error);
-    try testing.expectEqualStrings("ok", res.text);
-    try testing.expectEqual(@as(usize, 2), recorder.events.items.len);
-    try testing.expectEqualStrings("call-1:stepper:step 1", recorder.events.items[0]);
-    try testing.expectEqualStrings("call-1:stepper:", recorder.events.items[1]);
-
-    // renderProgress works directly on both the base tool and its `extends` child.
-    const render_ctx: tools.RenderContext = .{ .cwd = ctx.metadata.cwd orelse "", .tools = .{ .registry = &reg } };
-    const shown = (try reg.renderProgress(t.dir.arena(), render_ctx, "stepper_child", .{
-        .summary = "work",
-        .progress = "halfway",
-    })).?;
-    try testing.expectEqual(@as(usize, 2), shown.len);
-    try testing.expectEqualStrings("[halfway] ", shown[0].text);
-    try testing.expectEqual(tools.content.Role.accent, shown[0].style.role);
-    try testing.expectEqualStrings("work", shown[1].text);
-
-    // Calling the leaked ctx.progress after execute returns fails, and ctx.tools.stepper_child.renderprogress works.
-    const probe = reg.call(ctx, t.dir.arena(), "probe_leaked", "{}");
-    try testing.expect(!probe.is_error);
-    try testing.expectEqualStrings("[2/3] job", probe.text);
-}
-
-test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and validate options" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-
-    const StateBox = struct {
-        io: Io,
-        gate: Io.Event = .unset,
-        waiting: Io.Event = .unset,
-        spawn_calls: usize = 0,
-        stop_calls: usize = 0,
-        last_stop_target: u32 = 99,
-        last_send_agentless: bool = false,
-        def: agents.Definition = .{ .name = "default", .description = "root" },
-
-        const Self = @This();
-
-        fn spawn(
-            raw: *anyopaque,
-            arena: Allocator,
-            from: ?[]const u8,
-            title: []const u8,
-            agent_name: ?[]const u8,
-            prompt: []const u8,
-        ) Core.SpawnResult {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            if (from == null) return .{ .err = "not spawned: no agent" };
-            if (!std.mem.eql(u8, title, "task")) return .{ .err = "bad title" };
-            if (agent_name) |n| if (!std.mem.eql(u8, n, "scout")) return .{ .err = "bad agent" };
-            if (!std.mem.eql(u8, prompt, "go")) return .{ .err = "bad prompt" };
-            self.spawn_calls += 1;
-            const num: u32 = @intCast(self.spawn_calls);
-            const id = arena.print("s/{d}", .{num}) catch "s/1";
-            return .{ .ok = .{ .agent = id, .number = num, .job = num + 10 } };
-        }
-
-        fn send(
-            raw: *anyopaque,
-            arena: Allocator,
-            from: ?[]const u8,
-            _: []const u32,
-            _: *const Core.Sending.Payload,
-            _: bool,
-        ) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            self.last_send_agentless = (from == null);
-            return tools.plainResult(arena, "sent as user", false);
-        }
-
-        fn wait(
-            raw: *anyopaque,
-            arena: Allocator,
-            _: ?[]const u8,
-            number: u32,
-            _: *const Latch,
-            _: ?*const Latch,
-        ) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            self.waiting.set(self.io);
-            self.gate.waitUncancelable(self.io);
-            const txt = arena.print("agent {d} finished\n\ndone", .{number}) catch "done";
-            return tools.plainResult(arena, txt, false);
-        }
-
-        fn stop(raw: *anyopaque, arena: Allocator, _: ?[]const u8, number: u32) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            self.stop_calls += 1;
-            self.last_stop_target = number;
-            return tools.plainResult(arena, "stopped", false);
-        }
-    };
-
-    var box: StateBox = .{ .io = testing.io };
-    t.host.core = .{
-        .ctx = &box,
-        .spawn = StateBox.spawn,
-        .send = StateBox.send,
-        .wait = StateBox.wait,
-        .stop = StateBox.stop,
-    };
-
-    try t.loadClean(
-        \\jig.on("ui_attach", function(ctx)
-        \\  assert(ctx.send({ to = 0, text = "hi", interrupt = true }) == "sent as user")
-        \\  local ev = { source = "watch", text = "changed" }
-        \\  assert(ctx.send({ to = 0, event = ev, interrupt = true }) == "sent as user")
-        \\  assert(ctx.stop({ agent = 2 }) == "stopped")
-        \\  local n, err = ctx.spawn({ title = "task", prompt = "go" })
-        \\  assert(n == nil and err == "not spawned: no agent")
-        \\  local s, serr = ctx.stop()
-        \\  assert(s == nil and serr == "not stopped: no agent")
-        \\  local i, ierr = ctx.interrupt()
-        \\  assert(i == nil and ierr == "not interrupted: no agent")
-        \\  local co = coroutine.create(function() return ctx.wait(0) end)
-        \\  local ok, werr = coroutine.resume(co)
-        \\  assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
-        \\end)
-        \\jig.tool({
-        \\  name = "waiter",
-        \\  execute = function(ctx)
-        \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
-        \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == 11)
-        \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go" }))
-        \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == 12)
-        \\    assert(ctx.send({ text = "self prompt", interrupt = true }) == "sent as user")
-        \\    assert(not pcall(ctx.spawn, "bad"))
-        \\    assert(not pcall(ctx.spawn, { title = "", prompt = "go" }))
-        \\    assert(not pcall(ctx.spawn, { title = "task" }))
-        \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "" }))
-        \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", agent = "" }))
-        \\    assert(not pcall(ctx.send, { text = "a", event = { source = "s", text = "b" } }))
-        \\    assert(not pcall(ctx.wait, "1"))
-        \\    assert(not pcall(ctx.wait, -1))
-        \\    assert(not pcall(ctx.stop, 42))
-        \\    assert(not pcall(ctx.stop, { agent = "1" }))
-        \\    return assert(ctx.wait(2))
-        \\  end,
-        \\})
-        \\jig.tool({
-        \\  name = "ping",
-        \\  execute = function() return "pong" end,
-        \\})
-    );
-
-    _ = try t.uiOptions();
-    try testing.expect(box.last_send_agentless);
-    try testing.expectEqual(@as(u32, 2), box.last_stop_target);
-
-    const made = t.builder.registry();
-    const Run = struct {
-        fn callWait(reg: *const registry.Registry, ctx: tools.Context, state: *StateBox, out: *[]const u8) void {
-            defer state.waiting.set(state.io);
-            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer arena_state.deinit();
-            const res = reg.call(ctx, arena_state.allocator(), "waiter", "{}");
-            out.* = testing.allocator.dupe(u8, res.text) catch "";
-        }
-    };
-    var wait_ctx = t.dir.context();
-    wait_ctx.metadata = .{ .agent_id = "s", .agent = &box.def };
-    var out: []const u8 = "";
-    defer testing.allocator.free(out);
-    var task = try testing.io.concurrent(Run.callWait, .{ &made, wait_ctx, &box, &out });
-    var joined = false;
-    defer if (!joined) {
-        box.gate.set(testing.io);
-        task.await(testing.io);
-    };
-
-    try box.waiting.wait(testing.io);
-    // While ctx.wait is yielded on the worker, another Lua tool runs on LuaActor without blocking.
-    const ping = made.call(t.dir.context(), t.dir.arena(), "ping", "{}");
-    try testing.expect(!ping.is_error);
-    try testing.expectEqualStrings("pong", ping.text);
-
-    box.gate.set(testing.io);
-    task.await(testing.io);
-    joined = true;
-    try testing.expectEqualStrings("agent 2 finished\n\ndone", out);
-}
-
-test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
-    const Mode = enum { compose_spawn, agent_start };
-    const Runner = struct {
-        fn run(mode: Mode, arena: Allocator, io: Io) ![]const u8 {
+test "examples/hooks/idle-compact.lua compacts each agent after idle delay, cancels on prompt, skips small runs" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        {
             var t: TestHost = undefined;
             try t.init(io, .{});
             defer t.deinit();
+            try t.host.setModuleDirs(&.{"examples"});
+
+            var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+            t.host.setTimerClock(&timer_clock);
 
             try t.loadClean(
-                \\child_hooks = 0
-                \\jig.on("run_start", function(ctx)
-                \\  if ctx.agent and ctx.agent.parent then child_hooks = child_hooks + 1 end
-                \\end)
-                \\jig.tool({
-                \\  name = "compose_spawn",
-                \\  execute = function(ctx)
-                \\    local child = assert(ctx.spawn({ title = "work", prompt = "do it" }))
-                \\    assert(child.number == 1 and child.agent == "s/1" and child.job == 1)
-                \\    return assert(ctx.wait(child.number))
-                \\  end,
-                \\})
+                \\local idle = require("hooks.idle-compact")
+                \\assert(idle.delay == 1800 and idle.threshold == 0.5)
+                \\idle.instructions = "preserve filenames"
             );
-
-            var jobs: tools.Jobs = .init(testing.allocator, io);
-            defer jobs.deinit();
-            var kinds: tools.agent.Agents = .{};
-            try t.builder.register(kinds.tool());
-            try t.builder.register(kinds.messageTool());
-            try t.builder.register(kinds.interruptTool());
             const made = t.builder.registry();
 
-            const tc = struct {
-                fn call(id: []const u8, name: []const u8, args: []const u8) provider.ToolCall {
-                    return .{ .id = id, .name = name, .args_json = args };
-                }
-            }.call;
-
-            const steps: []const helpers.Scripted.Step = switch (mode) {
-                .compose_spawn => &.{
-                    .{ .calls = &.{tc("c1", "compose_spawn", "{}")}, .finish = .tool_calls, .prompt = "go" },
-                    .{ .text = &.{"child answer"}, .prompt = "do it" },
-                    .{ .text = &.{"done"}, .prompt = "go" },
-                    .{ .text = &.{"noted"}, .prompt = "child answer" },
-                },
-                .agent_start => &.{
-                    .{
-                        .calls = &.{tc("c1", "agent__spawn", "{\"title\":\"work\",\"prompt\":\"do it\"}")},
-                        .finish = .tool_calls,
-                        .prompt = "go",
-                    },
-                    .{ .text = &.{"waiting"}, .prompt = "go" },
-                    .{ .text = &.{"child answer"}, .prompt = "do it" },
-                    .{ .text = &.{"done"}, .prompt = "go" },
-                },
-            };
-
-            var script: helpers.Scripted = .init(io, steps);
+            var script: helpers.Scripted = .init(io, &.{
+                .{ .text = &.{"first reply"}, .usage = .{ .input = 500, .output = 100 } },
+                .{ .text = &.{"second reply"}, .usage = .{ .input = 550, .output = 100 } },
+                .{ .text = &.{"compacted summary"}, .usage = .{ .input = 100, .output = 20 } },
+            });
             defer script.deinit();
-            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isActionState };
+            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
             defer log.deinit();
             const model: models.Entry = .{
                 .name = "model",
                 .id = "provider/model",
                 .provider = "fake",
-                .context_window = 100_000,
+                .context_window = 1000,
                 .max_output = 0,
             };
+            const sid = "20260102T030405-deadbeef";
             const core = try Core.init(testing.allocator, io, .{
                 .environ = .empty,
                 .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
                 .base_prompt = "system",
                 .registry = &made,
-                .jobs = &jobs,
                 .models = (&model)[0..1],
                 .model = 0,
                 .cwd = t.dir.root,
-                .session_id = "s",
+                .session_id = sid,
+                .compaction = .{ .auto = false, .reserve = 100, .keep_recent = 1 },
             });
             defer core.deinit();
             defer {
@@ -14017,325 +14162,800 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
             }
             t.host.sink = core.notifier();
             t.host.core = .from(core);
-            kinds.spawner = core.spawner();
             try core.start();
             defer core.stop();
+            defer t.host.stopTimers();
             const link = try core.connect(log.deliveries(), null);
             defer link.close();
-            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-            try testing.expect(link.requests().send(.{
-                .id = 1,
-                .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
-            }));
-            try log.waitFor(.response, 2);
 
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+            try testing.expect(
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+            );
             try testing.expect(link.requests().send(.{
                 .id = 2,
                 .method = .{ .submit = .{
-                    .agent = try testing.allocator.dupe(u8, "s"),
-                    .text = try testing.allocator.dupe(u8, "go"),
+                    .agent = try testing.allocator.dupe(u8, sid),
+                    .text = try testing.allocator.dupe(u8, "first prompt"),
                 } },
             }));
-            const final_step: usize = if (mode == .agent_start) 3 else 2;
-            try script.waitForStep(final_step);
-            // Child run_start hook ran while parent ctx.wait yielded on LuaActor.
-            try t.loadClean("assert(child_hooks == 1)");
-            const msgs = script.answered(final_step).?.messages;
-            if (mode == .agent_start) {
+            try log.waitForRunEnds(1);
+
+            timer_clock.store(1_000_000_000 + 1000 * std.time.ns_per_s, .release);
+            t.host.lua_actor.wake();
+            try testing.expect(link.requests().send(.{
+                .id = 3,
+                .method = .{ .submit = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                    .text = try testing.allocator.dupe(u8, "second prompt"),
+                } },
+            }));
+            try log.waitForRunEnds(2);
+
+            timer_clock.store(1_000_000_000 + 2000 * std.time.ns_per_s, .release);
+            t.host.lua_actor.wake();
+            try t.loadClean("return true");
+            try testing.expectEqual(@as(usize, 0), log.count(.compaction));
+
+            timer_clock.store(1_000_000_000 + 2800 * std.time.ns_per_s, .release);
+            t.host.lua_actor.wake();
+            try log.waitFor(.compaction, 1);
+            const compact_req = script.requests.items[2];
+            const last_msg = compact_req.messages[compact_req.messages.len - 1].user.text;
+            try testing.expect(std.mem.find(u8, last_msg, "preserve filenames") != null);
+        }
+
+        {
+            var t: TestHost = undefined;
+            try t.init(io, .{});
+            defer t.deinit();
+            try t.host.setModuleDirs(&.{"examples"});
+
+            var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+            t.host.setTimerClock(&timer_clock);
+
+            const FakeCore = struct {
+                io: Io,
+                compacts: usize = 0,
+                compacted: [16]u8 = undefined,
+                compacted_len: usize = 0,
+                done: Io.Event = .unset,
+                tokens: u64 = 200,
+                def: agents.Definition = .{ .name = "default", .description = "root" },
+
+                const Self = @This();
+
+                fn fillUsage(
+                    ctx: *anyopaque,
+                    _: Allocator,
+                    _: []const u8,
+                    status: *ui_status.Status,
+                ) Allocator.Error!bool {
+                    const self: *Self = @ptrCast(@alignCast(ctx));
+                    status.context = .{ .tokens = self.tokens, .window = 1000 };
+                    return true;
+                }
+
+                fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+                    const self: *Self = @ptrCast(@alignCast(ctx));
+                    return .{
+                        .session = try arena.dupe(u8, "root"),
+                        .cwd = try arena.dupe(u8, "/work"),
+                        .agent = &self.def,
+                        .agent_id = try arena.dupe(u8, id),
+                    };
+                }
+
+                fn compact(ctx: *anyopaque, agent: []const u8, _: []const u8) bool {
+                    const self: *Self = @ptrCast(@alignCast(ctx));
+                    self.compacts += 1;
+                    self.compacted_len = @min(agent.len, self.compacted.len);
+                    @memcpy(self.compacted[0..self.compacted_len], agent[0..self.compacted_len]);
+                    self.done.set(self.io);
+                    return true;
+                }
+            };
+            var fake: FakeCore = .{ .io = io };
+            t.host.core = .{
+                .ctx = &fake,
+                .fill_agent_usage = FakeCore.fillUsage,
+                .agent_metadata = FakeCore.metadata,
+                .compact = FakeCore.compact,
+            };
+
+            try t.loadClean("require('hooks.idle-compact')");
+            const made = t.builder.registry();
+
+            made.runEnd(.{ .session = "root", .cwd = "/work", .agent = &fake.def, .agent_id = "root" }, t.host.sink);
+            fake.tokens = 900;
+            made.runEnd(.{
+                .session = "root",
+                .cwd = "/work",
+                .agent = &fake.def,
+                .agent_id = "root/1",
+                .parent = "root",
+            }, t.host.sink);
+
+            timer_clock.store(1_000_000_000 + 3600 * std.time.ns_per_s, .release);
+            t.host.lua_actor.wake();
+            try t.loadClean("return true");
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+            const deadline = timeout.toDeadline(io);
+            while (!fake.done.isSet()) {
+                fake.done.waitTimeout(io, deadline) catch |err| switch (err) {
+                    error.Timeout => if (deadline.toDurationFromNow(io)) |left| {
+                        if (left.raw.nanoseconds <= 0) return error.Timeout;
+                    },
+                    error.Canceled => unreachable,
+                };
+            }
+            try testing.expectEqual(@as(usize, 1), fake.compacts);
+            try testing.expectEqualStrings("root/1", fake.compacted[0..fake.compacted_len]);
+        }
+    }
+}
+
+test "tool ctx.progress reports live progress, rejects calls after return, and renderprogress inherits via extends" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.loadClean(
+            \\local leaked_progress
+            \\jig.tool({
+            \\  name = "stepper",
+            \\  description = "reports progress",
+            \\  parameters = { type = "object", properties = {} },
+            \\  execute = function(ctx)
+            \\    leaked_progress = ctx.progress
+            \\    ctx.progress("step 1")
+            \\    ctx.progress(nil)
+            \\    return "ok"
+            \\  end,
+            \\  renderprogress = function(_, info)
+            \\    return {
+            \\      { "[" .. info.progress .. "] ", { role = "accent" } },
+            \\      { info.summary, { role = "muted" } },
+            \\    }
+            \\  end,
+            \\})
+            \\jig.tool({
+            \\  name = "stepper_child",
+            \\  extends = "stepper",
+            \\})
+            \\jig.tool({
+            \\  name = "probe_leaked",
+            \\  description = "calls leaked progress and renderprogress helper",
+            \\  parameters = { type = "object", properties = {} },
+            \\  execute = function(ctx)
+            \\    local ok, err = pcall(leaked_progress, "late")
+            \\    assert(not ok and tostring(err):find("no longer running"), tostring(err))
+            \\    local spans = ctx.tools.stepper_child.renderprogress({ summary = "job", progress = "2/3" })
+            \\    assert(type(spans) == "table" and #spans == 2)
+            \\    return spans[1][1] .. spans[2][1]
+            \\  end,
+            \\})
+        );
+
+        const reg = t.builder.registry();
+        try testing.expect(reg.hasRenderProgress("stepper"));
+        try testing.expect(reg.hasRenderProgress("stepper_child"));
+        try testing.expect(!reg.hasRenderProgress("probe_leaked"));
+
+        const Recorder = struct {
+            events: std.ArrayList([]u8) = .empty,
+            gpa: Allocator,
+
+            const Self = @This();
+
+            fn deinit(self: *Self) void {
+                for (self.events.items) |item| self.gpa.free(item);
+                self.events.deinit(self.gpa);
+                self.* = undefined;
+            }
+
+            fn set(raw: *anyopaque, call_id: []const u8, tool_name: []const u8, _: []const u8, text: []const u8) void {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                const line = self.gpa.print("{s}:{s}:{s}", .{ call_id, tool_name, text }) catch return;
+                self.events.append(self.gpa, line) catch self.gpa.free(line);
+            }
+        };
+
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+
+        var ctx = t.dir.context();
+        ctx.tools = .{ .registry = &reg };
+        ctx.call_id = "call-1";
+        ctx.progress = .{ .ctx = &recorder, .set = Recorder.set };
+
+        const res = reg.call(ctx, t.dir.arena(), "stepper", "{}");
+        try testing.expect(!res.is_error);
+        try testing.expectEqualStrings("ok", res.text);
+        try testing.expectEqual(@as(usize, 2), recorder.events.items.len);
+        try testing.expectEqualStrings("call-1:stepper:step 1", recorder.events.items[0]);
+        try testing.expectEqualStrings("call-1:stepper:", recorder.events.items[1]);
+
+        const render_ctx: tools.RenderContext = .{ .cwd = ctx.metadata.cwd orelse "", .tools = .{ .registry = &reg } };
+        const shown = (try reg.renderProgress(t.dir.arena(), render_ctx, "stepper_child", .{
+            .summary = "work",
+            .progress = "halfway",
+        })).?;
+        try testing.expectEqual(@as(usize, 2), shown.len);
+        try testing.expectEqualStrings("[halfway] ", shown[0].text);
+        try testing.expectEqual(tools.content.Role.accent, shown[0].style.role);
+        try testing.expectEqualStrings("work", shown[1].text);
+
+        const probe = reg.call(ctx, t.dir.arena(), "probe_leaked", "{}");
+        try testing.expect(!probe.is_error);
+        try testing.expectEqualStrings("[2/3] job", probe.text);
+    }
+}
+
+test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and validate options" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        const StateBox = struct {
+            io: Io,
+            gate: Io.Event = .unset,
+            waiting: Io.Event = .unset,
+            spawn_calls: usize = 0,
+            stop_calls: usize = 0,
+            last_stop_target: u32 = 99,
+            last_send_agentless: bool = false,
+            def: agents.Definition = .{ .name = "default", .description = "root" },
+
+            const Self = @This();
+
+            fn spawn(
+                raw: *anyopaque,
+                arena: Allocator,
+                from: ?[]const u8,
+                title: []const u8,
+                agent_name: ?[]const u8,
+                prompt: []const u8,
+            ) Core.SpawnResult {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                if (from == null) return .{ .err = "not spawned: no agent" };
+                if (!std.mem.eql(u8, title, "task")) return .{ .err = "bad title" };
+                if (agent_name) |n| if (!std.mem.eql(u8, n, "scout")) return .{ .err = "bad agent" };
+                if (!std.mem.eql(u8, prompt, "go")) return .{ .err = "bad prompt" };
+                self.spawn_calls += 1;
+                const num: u32 = @intCast(self.spawn_calls);
+                const id = arena.print("s/{d}", .{num}) catch "s/1";
+                return .{ .ok = .{ .agent = id, .number = num, .job = num + 10 } };
+            }
+
+            fn send(
+                raw: *anyopaque,
+                arena: Allocator,
+                from: ?[]const u8,
+                _: []const u32,
+                _: *const Core.Sending.Payload,
+                _: bool,
+            ) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.last_send_agentless = (from == null);
+                return tools.plainResult(arena, "sent as user", false);
+            }
+
+            fn wait(
+                raw: *anyopaque,
+                arena: Allocator,
+                _: ?[]const u8,
+                number: u32,
+                _: *const Latch,
+                _: ?*const Latch,
+            ) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.waiting.set(self.io);
+                self.gate.waitUncancelable(self.io);
+                const txt = arena.print("agent {d} finished\n\ndone", .{number}) catch "done";
+                return tools.plainResult(arena, txt, false);
+            }
+
+            fn stop(raw: *anyopaque, arena: Allocator, _: ?[]const u8, number: u32) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.stop_calls += 1;
+                self.last_stop_target = number;
+                return tools.plainResult(arena, "stopped", false);
+            }
+        };
+
+        var box: StateBox = .{ .io = io };
+        t.host.core = .{
+            .ctx = &box,
+            .spawn = StateBox.spawn,
+            .send = StateBox.send,
+            .wait = StateBox.wait,
+            .stop = StateBox.stop,
+        };
+
+        try t.loadClean(
+            \\jig.on("ui_attach", function(ctx)
+            \\  assert(ctx.send({ to = 0, text = "hi", interrupt = true }) == "sent as user")
+            \\  local ev = { source = "watch", text = "changed" }
+            \\  assert(ctx.send({ to = 0, event = ev, interrupt = true }) == "sent as user")
+            \\  assert(ctx.stop({ agent = 2 }) == "stopped")
+            \\  local n, err = ctx.spawn({ title = "task", prompt = "go" })
+            \\  assert(n == nil and err == "not spawned: no agent")
+            \\  local s, serr = ctx.stop()
+            \\  assert(s == nil and serr == "not stopped: no agent")
+            \\  local i, ierr = ctx.interrupt()
+            \\  assert(i == nil and ierr == "not interrupted: no agent")
+            \\  local co = coroutine.create(function() return ctx.wait(0) end)
+            \\  local ok, werr = coroutine.resume(co)
+            \\  assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
+            \\end)
+            \\jig.tool({
+            \\  name = "waiter",
+            \\  execute = function(ctx)
+            \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
+            \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == 11)
+            \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go" }))
+            \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == 12)
+            \\    assert(ctx.send({ text = "self prompt", interrupt = true }) == "sent as user")
+            \\    assert(not pcall(ctx.spawn, "bad"))
+            \\    assert(not pcall(ctx.spawn, { title = "", prompt = "go" }))
+            \\    assert(not pcall(ctx.spawn, { title = "task" }))
+            \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "" }))
+            \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", agent = "" }))
+            \\    assert(not pcall(ctx.send, { text = "a", event = { source = "s", text = "b" } }))
+            \\    assert(not pcall(ctx.wait, "1"))
+            \\    assert(not pcall(ctx.wait, -1))
+            \\    assert(not pcall(ctx.stop, 42))
+            \\    assert(not pcall(ctx.stop, { agent = "1" }))
+            \\    return assert(ctx.wait(2))
+            \\  end,
+            \\})
+            \\jig.tool({
+            \\  name = "ping",
+            \\  execute = function() return "pong" end,
+            \\})
+        );
+
+        _ = try t.uiOptions();
+        try testing.expect(box.last_send_agentless);
+        try testing.expectEqual(@as(u32, 2), box.last_stop_target);
+
+        const made = t.builder.registry();
+        const Run = struct {
+            fn callWait(reg: *const registry.Registry, ctx: tools.Context, state: *StateBox, out: *[]const u8) void {
+                defer state.waiting.set(state.io);
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena_state.deinit();
+                const res = reg.call(ctx, arena_state.allocator(), "waiter", "{}");
+                out.* = testing.allocator.dupe(u8, res.text) catch "";
+            }
+        };
+        var wait_ctx = t.dir.context();
+        wait_ctx.metadata = .{ .agent_id = "s", .agent = &box.def };
+        var out: []const u8 = "";
+        defer testing.allocator.free(out);
+        var task = try io.concurrent(Run.callWait, .{ &made, wait_ctx, &box, &out });
+        var joined = false;
+        defer if (!joined) {
+            box.gate.set(io);
+            task.await(io);
+        };
+
+        try box.waiting.wait(io);
+        const ping = made.call(t.dir.context(), t.dir.arena(), "ping", "{}");
+        try testing.expect(!ping.is_error);
+        try testing.expectEqualStrings("pong", ping.text);
+
+        box.gate.set(io);
+        task.await(io);
+        joined = true;
+        try testing.expectEqualStrings("agent 2 finished\n\ndone", out);
+    }
+}
+
+test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const Mode = enum { compose_spawn, agent_start };
+        const Runner = struct {
+            fn run(mode: Mode, arena: Allocator, fn_io: Io) ![]const u8 {
+                var t: TestHost = undefined;
+                try t.init(fn_io, .{});
+                defer t.deinit();
+
+                try t.loadClean(
+                    \\child_hooks = 0
+                    \\jig.on("run_start", function(ctx)
+                    \\  if ctx.agent and ctx.agent.parent then child_hooks = child_hooks + 1 end
+                    \\end)
+                    \\jig.tool({
+                    \\  name = "compose_spawn",
+                    \\  execute = function(ctx)
+                    \\    local child = assert(ctx.spawn({ title = "work", prompt = "do it" }))
+                    \\    assert(child.number == 1 and child.agent == "s/1" and child.job == 1)
+                    \\    return assert(ctx.wait(child.number))
+                    \\  end,
+                    \\})
+                );
+
+                var jobs: tools.Jobs = .init(testing.allocator, fn_io);
+                defer jobs.deinit();
+                var kinds: tools.agent.Agents = .{};
+                try t.builder.register(kinds.tool());
+                try t.builder.register(kinds.messageTool());
+                try t.builder.register(kinds.interruptTool());
+                const made = t.builder.registry();
+
+                const tc = struct {
+                    fn call(id: []const u8, name: []const u8, args: []const u8) provider.ToolCall {
+                        return .{ .id = id, .name = name, .args_json = args };
+                    }
+                }.call;
+
+                const steps: []const helpers.Scripted.Step = switch (mode) {
+                    .compose_spawn => &.{
+                        .{ .calls = &.{tc("c1", "compose_spawn", "{}")}, .finish = .tool_calls, .prompt = "go" },
+                        .{ .text = &.{"child answer"}, .prompt = "do it" },
+                        .{ .text = &.{"done"}, .prompt = "go" },
+                        .{ .text = &.{"noted"}, .prompt = "child answer" },
+                    },
+                    .agent_start => &.{
+                        .{
+                            .calls = &.{tc("c1", "agent__spawn", "{\"title\":\"work\",\"prompt\":\"do it\"}")},
+                            .finish = .tool_calls,
+                            .prompt = "go",
+                        },
+                        .{ .text = &.{"waiting"}, .prompt = "go" },
+                        .{ .text = &.{"child answer"}, .prompt = "do it" },
+                        .{ .text = &.{"done"}, .prompt = "go" },
+                    },
+                };
+
+                var script: helpers.Scripted = .init(fn_io, steps);
+                defer script.deinit();
+                var log: helpers.EventLog(protocol.Message) = .{ .io = fn_io, .skip = helpers.isActionState };
+                defer log.deinit();
+                const model: models.Entry = .{
+                    .name = "model",
+                    .id = "provider/model",
+                    .provider = "fake",
+                    .context_window = 100_000,
+                    .max_output = 0,
+                };
+                const core = try Core.init(testing.allocator, fn_io, .{
+                    .environ = .empty,
+                    .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+                    .base_prompt = "system",
+                    .registry = &made,
+                    .jobs = &jobs,
+                    .models = (&model)[0..1],
+                    .model = 0,
+                    .cwd = t.dir.root,
+                    .session_id = "s",
+                });
+                defer core.deinit();
+                defer {
+                    t.host.sink = null;
+                    t.host.core = .{};
+                }
+                t.host.sink = core.notifier();
+                t.host.core = .from(core);
+                kinds.spawner = core.spawner();
+                try core.start();
+                defer core.stop();
+                const link = try core.connect(log.deliveries(), null);
+                defer link.close();
+                try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+                try testing.expect(link.requests().send(.{
+                    .id = 1,
+                    .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
+                }));
+                try log.waitFor(.response, 2);
+
+                try testing.expect(link.requests().send(.{
+                    .id = 2,
+                    .method = .{ .submit = .{
+                        .agent = try testing.allocator.dupe(u8, "s"),
+                        .text = try testing.allocator.dupe(u8, "go"),
+                    } },
+                }));
+                const final_step: usize = if (mode == .agent_start) 3 else 2;
+                try script.waitForStep(final_step);
+                try t.loadClean("assert(child_hooks == 1)");
+                const msgs = script.answered(final_step).?.messages;
+                if (mode == .agent_start) {
+                    for (msgs) |msg| {
+                        if (msg == .event and std.mem.eql(u8, msg.event.source, "agent__spawn")) {
+                            return try arena.dupe(u8, msg.event.text);
+                        }
+                    }
+                    return error.MissingJobEvent;
+                }
                 for (msgs) |msg| {
-                    if (msg == .event and std.mem.eql(u8, msg.event.source, "agent__spawn")) {
-                        return try arena.dupe(u8, msg.event.text);
+                    if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, "c1")) {
+                        return try arena.dupe(u8, msg.tool_result.text);
                     }
                 }
-                return error.MissingJobEvent;
+                return error.MissingToolResult;
             }
-            for (msgs) |msg| {
-                if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, "c1")) {
-                    return try arena.dupe(u8, msg.tool_result.text);
-                }
-            }
-            return error.MissingToolResult;
-        }
-    };
+        };
 
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
 
-    const via_spawn = try Runner.run(.compose_spawn, arena, testing.io);
-    const via_agent = try Runner.run(.agent_start, arena, testing.io);
-    try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_spawn);
-    try testing.expectEqualStrings(via_spawn, via_agent);
+        const via_spawn = try Runner.run(.compose_spawn, arena, io);
+        const via_agent = try Runner.run(.agent_start, arena, io);
+        try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_spawn);
+        try testing.expectEqualStrings(via_spawn, via_agent);
+    }
 }
 
 test "Lua ctx permissions table, self-wait refusal, hook ownership job, action stop, and depth limit" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
 
-    try t.loadClean(
-        \\hook_job_result = nil
-        \\action_stop_result = nil
-        \\user_perms_ok = false
-        \\jig.on("run_end", function(ctx)
-        \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_job_result == nil then
-        \\    hook_job_result = ctx.send({ to = 1, text = "from hook" })
-        \\  end
-        \\end)
-        \\jig.on("ui_attach", function(ctx)
-        \\  -- User ctx (no agent) may wait, interrupt, and stop any agent.
-        \\  if _G.check_user_perms then
-        \\    local w0 = assert(ctx.wait(0))
-        \\    local w1 = assert(ctx.wait(1))
-        \\    local w3 = assert(ctx.wait(3))
-        \\    assert(w0:find("agent 0", 1, true) and w1:find("agent 1", 1, true) and w3:find("agent 3", 1, true))
-        \\    local ok, werr = pcall(table.sort, { 2, 1 }, function() ctx.wait(0) return false end)
-        \\    assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
-        \\    assert(ctx.interrupt({ agent = 0 }) == "agent 0 has no run")
-        \\    assert(ctx.interrupt({ agent = 1 }) == "agent 1 has no run")
-        \\    assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
-        \\    assert(ctx.stop({ agent = 3 }) ~= nil)
-        \\    user_perms_ok = true
-        \\  end
-        \\end)
-        \\jig.action({
-        \\  name = "stop_two",
-        \\  label = "Stop two",
-        \\  execute = function(ctx)
-        \\    action_stop_result = assert(ctx.stop({ agent = 2 }))
-        \\  end,
-        \\})
-        \\jig.tool({
-        \\  name = "check_perms",
-        \\  execute = function(ctx)
-        \\    if ctx.agent.id == "s" then
-        \\      -- Root (0): self wait fails; child (1) & grandchild (3) allowed; self interrupt allowed.
-        \\      local wself, werr = ctx.wait(0)
-        \\      assert(wself == nil and werr == "an agent cannot wait on itself")
-        \\      assert(ctx.wait(2) ~= nil)
-        \\      assert(ctx.wait(3) ~= nil)
-        \\      assert(ctx.interrupt({ agent = 2 }) == "agent 2 has no run")
-        \\      assert(ctx.stop({ agent = 2 }) ~= nil)
-        \\      assert(ctx.stop({ agent = 3 }) ~= nil)
-        \\      return "root-ok"
-        \\    else
-        \\      -- Child 1 (depth 1): self wait fails; parent (0) & sibling (2) refused.
-        \\      local wself, werr = ctx.wait(1)
-        \\      assert(wself == nil and werr == "an agent cannot wait on itself")
-        \\      for _, bad in ipairs({ 0, 2 }) do
-        \\        local want = "not allowed: agent " .. bad .. " is not below agent 1"
-        \\        local a, ae = ctx.wait(bad)
-        \\        assert(a == nil and ae == want, tostring(ae))
-        \\        local b, be = ctx.interrupt({ agent = bad })
-        \\        assert(b == nil and be == want, tostring(be))
-        \\        local c, ce = ctx.stop({ agent = bad })
-        \\        assert(c == nil and ce == want, tostring(ce))
-        \\        local d, de = ctx.send({ to = bad, text = "hi", interrupt = true })
-        \\        assert(d == nil and de:find(want, 1, true), tostring(de))
-        \\      end
-        \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed.
-        \\      assert(ctx.wait(3) == "agent 3 finished\n\ng3 ready")
-        \\      assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
-        \\      assert(ctx.stop({ agent = 3 }) ~= nil)
-        \\      -- Depth limit 2: spawning from depth 1 succeeds (agent 4 at depth 2).
-        \\      local s4 = assert(ctx.spawn({ title = "leaf", prompt = "init-4" }))
-        \\      assert(s4.number == 4 and s4.agent == "s/4" and s4.job ~= nil)
-        \\      assert(ctx.wait(4) == "agent 4 finished\n\nleaf ready")
-        \\      return "child-ok"
-        \\    end
-        \\  end,
-        \\})
-        \\jig.tool({
-        \\  name = "try_spawn_deep",
-        \\  execute = function(ctx)
-        \\    local n, err = ctx.spawn({ title = "too deep", prompt = "nope" })
-        \\    assert(n == nil and err:find("depth", 1, true), tostring(err))
-        \\    return "depth-ok"
-        \\  end,
-        \\})
-    );
+        try t.loadClean(
+            \\hook_job_result = nil
+            \\action_stop_result = nil
+            \\user_perms_ok = false
+            \\jig.on("run_end", function(ctx)
+            \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_job_result == nil then
+            \\    hook_job_result = ctx.send({ to = 1, text = "from hook" })
+            \\  end
+            \\end)
+            \\jig.on("ui_attach", function(ctx)
+            \\  -- User ctx (no agent) may wait, interrupt, and stop any agent.
+            \\  if _G.check_user_perms then
+            \\    local w0 = assert(ctx.wait(0))
+            \\    local w1 = assert(ctx.wait(1))
+            \\    local w3 = assert(ctx.wait(3))
+            \\    assert(w0:find("agent 0", 1, true) and w1:find("agent 1", 1, true) and w3:find("agent 3", 1, true))
+            \\    local ok, werr = pcall(table.sort, { 2, 1 }, function() ctx.wait(0) return false end)
+            \\    assert(not ok and werr:find("cannot wait here", 1, true), tostring(werr))
+            \\    assert(ctx.interrupt({ agent = 0 }) == "agent 0 has no run")
+            \\    assert(ctx.interrupt({ agent = 1 }) == "agent 1 has no run")
+            \\    assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
+            \\    assert(ctx.stop({ agent = 3 }) ~= nil)
+            \\    user_perms_ok = true
+            \\  end
+            \\end)
+            \\jig.action({
+            \\  name = "stop_two",
+            \\  label = "Stop two",
+            \\  execute = function(ctx)
+            \\    action_stop_result = assert(ctx.stop({ agent = 2 }))
+            \\  end,
+            \\})
+            \\jig.tool({
+            \\  name = "check_perms",
+            \\  execute = function(ctx)
+            \\    if ctx.agent.id == "s" then
+            \\      -- Root (0): self wait fails; child (1) & grandchild (3) allowed; self interrupt allowed.
+            \\      local wself, werr = ctx.wait(0)
+            \\      assert(wself == nil and werr == "an agent cannot wait on itself")
+            \\      assert(ctx.wait(2) ~= nil)
+            \\      assert(ctx.wait(3) ~= nil)
+            \\      assert(ctx.interrupt({ agent = 2 }) == "agent 2 has no run")
+            \\      assert(ctx.stop({ agent = 2 }) ~= nil)
+            \\      assert(ctx.stop({ agent = 3 }) ~= nil)
+            \\      return "root-ok"
+            \\    else
+            \\      -- Child 1 (depth 1): self wait fails; parent (0) & sibling (2) refused.
+            \\      local wself, werr = ctx.wait(1)
+            \\      assert(wself == nil and werr == "an agent cannot wait on itself")
+            \\      for _, bad in ipairs({ 0, 2 }) do
+            \\        local want = "not allowed: agent " .. bad .. " is not below agent 1"
+            \\        local a, ae = ctx.wait(bad)
+            \\        assert(a == nil and ae == want, tostring(ae))
+            \\        local b, be = ctx.interrupt({ agent = bad })
+            \\        assert(b == nil and be == want, tostring(be))
+            \\        local c, ce = ctx.stop({ agent = bad })
+            \\        assert(c == nil and ce == want, tostring(ce))
+            \\        local d, de = ctx.send({ to = bad, text = "hi", interrupt = true })
+            \\        assert(d == nil and de:find(want, 1, true), tostring(de))
+            \\      end
+            \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed.
+            \\      assert(ctx.wait(3) == "agent 3 finished\n\ng3 ready")
+            \\      assert(ctx.interrupt({ agent = 3 }) == "agent 3 has no run")
+            \\      assert(ctx.stop({ agent = 3 }) ~= nil)
+            \\      -- Depth limit 2: spawning from depth 1 succeeds (agent 4 at depth 2).
+            \\      local s4 = assert(ctx.spawn({ title = "leaf", prompt = "init-4" }))
+            \\      assert(s4.number == 4 and s4.agent == "s/4" and s4.job ~= nil)
+            \\      assert(ctx.wait(4) == "agent 4 finished\n\nleaf ready")
+            \\      return "child-ok"
+            \\    end
+            \\  end,
+            \\})
+            \\jig.tool({
+            \\  name = "try_spawn_deep",
+            \\  execute = function(ctx)
+            \\    local n, err = ctx.spawn({ title = "too deep", prompt = "nope" })
+            \\    assert(n == nil and err:find("depth", 1, true), tostring(err))
+            \\    return "depth-ok"
+            \\  end,
+            \\})
+        );
 
-    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
-    defer jobs.deinit();
-    const made = t.builder.registry();
+        var jobs: tools.Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        const made = t.builder.registry();
 
-    const tc = struct {
-        fn call(id: []const u8, name: []const u8, args: []const u8) provider.ToolCall {
-            return .{ .id = id, .name = name, .args_json = args };
+        const tc = struct {
+            fn call(id: []const u8, name: []const u8, args: []const u8) provider.ToolCall {
+                return .{ .id = id, .name = name, .args_json = args };
+            }
+        }.call;
+
+        var script: helpers.Scripted = .init(io, &.{
+            .{ .text = &.{"c1 ready"}, .prompt = "init-1" },
+            .{ .text = &.{"root woke c1"} },
+            .{ .text = &.{"c2 ready"}, .prompt = "init-2" },
+            .{ .text = &.{"root woke c2"} },
+            .{ .text = &.{"g3 ready"}, .prompt = "init-3" },
+            .{ .text = &.{"c1 woke g3"}, .prompt = "init-1" },
+            .{ .calls = &.{tc("p0", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "check-root" },
+            .{ .text = &.{"root-done"}, .prompt = "check-root" },
+            .{ .text = &.{"hook-reply"}, .prompt = "init-1" },
+            .{ .text = &.{"root-noticed-hook-job"}, .prompt = "check-root" },
+            .{ .calls = &.{tc("p1", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "init-1" },
+            .{ .text = &.{"leaf ready"}, .prompt = "init-4" },
+            .{ .text = &.{"child-done"}, .prompt = "init-1" },
+            .{ .text = &.{"child-noticed-4"}, .prompt = "init-1" },
+            .{ .calls = &.{tc("p3", "try_spawn_deep", "{}")}, .finish = .tool_calls, .prompt = "init-3" },
+            .{ .text = &.{"depth-done"}, .prompt = "init-3" },
+            .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "init-2" },
+        });
+        defer script.deinit();
+
+        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isActionState };
+        defer log.deinit();
+        const model: models.Entry = .{
+            .name = "model",
+            .id = "provider/model",
+            .provider = "fake",
+            .context_window = 100_000,
+            .max_output = 0,
+        };
+        const core = try Core.init(testing.allocator, io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+            .base_prompt = "system",
+            .registry = &made,
+            .jobs = &jobs,
+            .caller = t.host.caller(),
+            .models = (&model)[0..1],
+            .model = 0,
+            .cwd = t.dir.root,
+            .session_id = "s",
+            .limits = .{ .depth = 2 },
+        });
+        defer core.deinit();
+        defer {
+            t.host.sink = null;
+            t.host.core = .{};
         }
-    }.call;
+        t.host.sink = core.notifier();
+        t.host.core = .from(core);
+        try core.start();
+        defer core.stop();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(link.requests().send(.{
+            .id = 1,
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
+        }));
+        try log.waitFor(.response, 2);
 
-    var script: helpers.Scripted = .init(testing.io, &.{
-        // Initial tree build: c1, c2, g3 and their parent wake turns.
-        .{ .text = &.{"c1 ready"}, .prompt = "init-1" },
-        .{ .text = &.{"root woke c1"} },
-        .{ .text = &.{"c2 ready"}, .prompt = "init-2" },
-        .{ .text = &.{"root woke c2"} },
-        .{ .text = &.{"g3 ready"}, .prompt = "init-3" },
-        .{ .text = &.{"c1 woke g3"}, .prompt = "init-1" },
-        // 6: root runs check_perms
-        .{ .calls = &.{tc("p0", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "check-root" },
-        // 7: root replies -> triggers run_end hook which calls ctx.send({to=1, text="from hook"})
-        .{ .text = &.{"root-done"}, .prompt = "check-root" },
-        // 8: agent 1 answers "from hook"
-        .{ .text = &.{"hook-reply"}, .prompt = "init-1" },
-        // 9: root wakes from owned-work job created by its run_end hook
-        .{ .text = &.{"root-noticed-hook-job"}, .prompt = "check-root" },
-        // 10: agent 1 runs check_perms (spawns agent 4 with prompt "init-4")
-        .{ .calls = &.{tc("p1", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "init-1" },
-        // 11: agent 4 answers "init-4"
-        .{ .text = &.{"leaf ready"}, .prompt = "init-4" },
-        // 12: agent 1 finishes check_perms
-        .{ .text = &.{"child-done"}, .prompt = "init-1" },
-        // 13: agent 1 wakes from agent 4's job
-        .{ .text = &.{"child-noticed-4"}, .prompt = "init-1" },
-        // 14: grandchild 3 runs try_spawn_deep (at depth 2 == limit)
-        .{ .calls = &.{tc("p3", "try_spawn_deep", "{}")}, .finish = .tool_calls, .prompt = "init-3" },
-        // 15: grandchild 3 finishes
-        .{ .text = &.{"depth-done"}, .prompt = "init-3" },
-        // 16: agent 2 starts a long run that extension action stop_two stops
-        .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "init-2" },
-    });
-    defer script.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var wait_abort: Latch = .{};
+        try testing.expectEqual(@as(u32, 1), core.spawnFrom(arena, "s", "c1", null, "init-1").ok.number);
+        try script.waitForCount(2);
+        _ = core.waitFrom(arena, null, 1, &wait_abort);
+        _ = core.waitFrom(arena, null, 0, &wait_abort);
+        try testing.expectEqual(@as(u32, 2), core.spawnFrom(arena, "s", "c2", null, "init-2").ok.number);
+        try script.waitForCount(4);
+        _ = core.waitFrom(arena, null, 2, &wait_abort);
+        _ = core.waitFrom(arena, null, 0, &wait_abort);
+        try testing.expectEqual(@as(u32, 3), core.spawnFrom(arena, "s/1", "g3", null, "init-3").ok.number);
+        try script.waitForCount(6);
+        _ = core.waitFrom(arena, null, 3, &wait_abort);
+        _ = core.waitFrom(arena, null, 1, &wait_abort);
+        _ = core.waitFrom(arena, null, 0, &wait_abort);
 
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isActionState };
-    defer log.deinit();
-    const model: models.Entry = .{
-        .name = "model",
-        .id = "provider/model",
-        .provider = "fake",
-        .context_window = 100_000,
-        .max_output = 0,
-    };
-    const core = try Core.init(testing.allocator, testing.io, .{
-        .environ = .empty,
-        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-        .base_prompt = "system",
-        .registry = &made,
-        .jobs = &jobs,
-        .caller = t.host.caller(),
-        .models = (&model)[0..1],
-        .model = 0,
-        .cwd = t.dir.root,
-        .session_id = "s",
-        .limits = .{ .depth = 2 },
-    });
-    defer core.deinit();
-    defer {
-        t.host.sink = null;
-        t.host.core = .{};
+        try t.loadClean("fire_hook = true");
+        try testing.expect(link.requests().send(.{
+            .id = 10,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, "s"),
+                .text = try testing.allocator.dupe(u8, "check-root"),
+            } },
+        }));
+        try script.waitForCount(10);
+        _ = core.waitFrom(arena, null, 0, &wait_abort);
+        _ = core.waitFrom(arena, null, 1, &wait_abort);
+        try t.loadClean(
+            \\assert(hook_job_result and hook_job_result:find('job ', 1, true)
+            \\  and hook_job_result:find('tracks agent 1', 1, true))
+        );
+
+        try testing.expect(link.requests().send(.{
+            .id = 11,
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/1") },
+        }));
+        try testing.expect(link.requests().send(.{
+            .id = 12,
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/2") },
+        }));
+        try testing.expect(link.requests().send(.{
+            .id = 13,
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/3") },
+        }));
+        try testing.expect(link.requests().send(.{
+            .id = 14,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, "s/1"),
+                .text = try testing.allocator.dupe(u8, "check-child"),
+            } },
+        }));
+        try script.waitForStep(12);
+        const child_msgs = script.answered(12).?.messages;
+        var saw_child_ok = false;
+        for (child_msgs) |msg| {
+            if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.text, "child-ok")) saw_child_ok = true;
+        }
+        try testing.expect(saw_child_ok);
+        _ = core.waitFrom(arena, null, 1, &wait_abort);
+
+        try testing.expect(link.requests().send(.{
+            .id = 15,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, "s/3"),
+                .text = try testing.allocator.dupe(u8, "check-depth"),
+            } },
+        }));
+        try script.waitForStep(15);
+        const depth_msgs = script.answered(15).?.messages;
+        try testing.expectEqualStrings("depth-ok", depth_msgs[depth_msgs.len - 1].tool_result.text);
+
+        try t.loadClean("check_user_perms = true");
+        _ = try t.uiOptions();
+        try t.loadClean("assert(user_perms_ok == true)");
+
+        try testing.expect(link.requests().send(.{
+            .id = 16,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, "s/2"),
+                .text = try testing.allocator.dupe(u8, "hang"),
+            } },
+        }));
+        try log.waitForState("s/2", .running);
+        try testing.expect(link.requests().send(.{
+            .id = 17,
+            .method = .{ .run_action = .{
+                .agent = try testing.allocator.dupe(u8, "s"),
+                .name = try testing.allocator.dupe(u8, "stop_two"),
+            } },
+        }));
+        try log.waitForState("s/2", .idle);
+        try t.loadClean("assert(action_stop_result == 'stopped agent 2')");
     }
-    t.host.sink = core.notifier();
-    t.host.core = .from(core);
-    try core.start();
-    defer core.stop();
-    const link = try core.connect(log.deliveries(), null);
-    defer link.close();
-    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try testing.expect(link.requests().send(.{
-        .id = 1,
-        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
-    }));
-    try log.waitFor(.response, 2);
-
-    // Build tree: 0 -> 1, 0 -> 2, 1 -> 3 and wait for each spawn to settle.
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var wait_abort: Latch = .{};
-    try testing.expectEqual(@as(u32, 1), core.spawnFrom(arena, "s", "c1", null, "init-1").ok.number);
-    try script.waitForCount(2);
-    _ = core.waitFrom(arena, null, 1, &wait_abort);
-    _ = core.waitFrom(arena, null, 0, &wait_abort);
-    try testing.expectEqual(@as(u32, 2), core.spawnFrom(arena, "s", "c2", null, "init-2").ok.number);
-    try script.waitForCount(4);
-    _ = core.waitFrom(arena, null, 2, &wait_abort);
-    _ = core.waitFrom(arena, null, 0, &wait_abort);
-    try testing.expectEqual(@as(u32, 3), core.spawnFrom(arena, "s/1", "g3", null, "init-3").ok.number);
-    try script.waitForCount(6);
-    _ = core.waitFrom(arena, null, 3, &wait_abort);
-    _ = core.waitFrom(arena, null, 1, &wait_abort);
-    _ = core.waitFrom(arena, null, 0, &wait_abort);
-
-    // Check root tool permissions and hook ownership job.
-    try t.loadClean("fire_hook = true");
-    try testing.expect(link.requests().send(.{
-        .id = 10,
-        .method = .{ .submit = .{
-            .agent = try testing.allocator.dupe(u8, "s"),
-            .text = try testing.allocator.dupe(u8, "check-root"),
-        } },
-    }));
-    try script.waitForCount(10);
-    _ = core.waitFrom(arena, null, 0, &wait_abort);
-    _ = core.waitFrom(arena, null, 1, &wait_abort);
-    try t.loadClean(
-        \\assert(hook_job_result and hook_job_result:find('job ', 1, true)
-        \\  and hook_job_result:find('tracks agent 1', 1, true))
-    );
-
-    // Check child 1 tool permissions and depth 1 spawn.
-    try testing.expect(link.requests().send(.{
-        .id = 11,
-        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/1") },
-    }));
-    try testing.expect(link.requests().send(.{
-        .id = 12,
-        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/2") },
-    }));
-    try testing.expect(link.requests().send(.{
-        .id = 13,
-        .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/3") },
-    }));
-    try testing.expect(link.requests().send(.{
-        .id = 14,
-        .method = .{ .submit = .{
-            .agent = try testing.allocator.dupe(u8, "s/1"),
-            .text = try testing.allocator.dupe(u8, "check-child"),
-        } },
-    }));
-    try script.waitForStep(12);
-    const child_msgs = script.answered(12).?.messages;
-    var saw_child_ok = false;
-    for (child_msgs) |msg| {
-        if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.text, "child-ok")) saw_child_ok = true;
-    }
-    try testing.expect(saw_child_ok);
-    _ = core.waitFrom(arena, null, 1, &wait_abort);
-
-    // Check depth 2 refusal in grandchild 3.
-    try testing.expect(link.requests().send(.{
-        .id = 15,
-        .method = .{ .submit = .{
-            .agent = try testing.allocator.dupe(u8, "s/3"),
-            .text = try testing.allocator.dupe(u8, "check-depth"),
-        } },
-    }));
-    try script.waitForStep(15);
-    const depth_msgs = script.answered(15).?.messages;
-    try testing.expectEqualStrings("depth-ok", depth_msgs[depth_msgs.len - 1].tool_result.text);
-
-    // Check user ctx (no agent) via ui_attach hook.
-    try t.loadClean("check_user_perms = true");
-    _ = try t.uiOptions();
-    try t.loadClean("assert(user_perms_ok == true)");
-
-    // Check extension action calling ctx.stop({ agent = 2 }) stops running agent 2.
-    try testing.expect(link.requests().send(.{
-        .id = 16,
-        .method = .{ .submit = .{
-            .agent = try testing.allocator.dupe(u8, "s/2"),
-            .text = try testing.allocator.dupe(u8, "hang"),
-        } },
-    }));
-    try log.waitForState("s/2", .running);
-    try testing.expect(link.requests().send(.{
-        .id = 17,
-        .method = .{ .run_action = .{
-            .agent = try testing.allocator.dupe(u8, "s"),
-            .name = try testing.allocator.dupe(u8, "stop_two"),
-        } },
-    }));
-    try log.waitForState("s/2", .idle);
-    try t.loadClean("assert(action_stop_result == 'stopped agent 2')");
 }
