@@ -517,7 +517,7 @@ test("blocked session dialog stays on its own tab while highlighting tab bar and
   assert.equal(state.tab2HasBlockedDot, true);
   assert.equal(state.tab2HasRunningDot, false);
   assert.equal(state.sidebarHasBlockedDot, true);
-  assert.equal(state.sidebarActivity, "Waiting for answer");
+  assert.equal(state.sidebarActivity, "Waiting for input");
 
   // Switch to Tab 2, answer the dialog, and verify the blocked indicators clear.
   await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].click()`);

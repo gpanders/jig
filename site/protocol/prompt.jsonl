@@ -1,4 +1,4 @@
 {"method":"attach","params":{"version":1,"name":"tui"}}
 {"method":"subscribe","params":"SESSION"}
 {"method":"submit","params":{"agent":"SESSION","text":"ping"}}
-{"until":"run_end"}
+{"until":"idle"}

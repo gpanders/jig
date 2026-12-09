@@ -294,13 +294,21 @@ pub fn isActionState(message: protocol.Message) bool {
     return message == .actions;
 }
 
-/// Returns true for session state and lifecycle notifications: status, agent updates,
-/// the queue, active actions, and run/turn boundaries.
+/// Returns true for session state and lifecycle notifications: agent updates,
+/// the queue, active actions, activity, retries, and run boundaries.
 pub fn isState(message: protocol.Message) bool {
     return switch (message) {
-        .actions, .status, .agent_update, .queued_prompt, .run_start, .turn_end, .run_end => true,
+        .actions, .agent_update, .queued_prompt, .running, .idle, .activity, .retry => true,
         else => false,
     };
+}
+
+/// Whether an agent runs, as `running` and `idle` report it.
+pub const State = enum { idle, running };
+
+/// Whether `id` names a root agent.
+fn isRoot(id: []const u8) bool {
+    return std.mem.findScalar(u8, id, '/') == null;
 }
 
 /// Receives events and keeps them in arrival order. The test thread reads
@@ -318,9 +326,8 @@ pub fn EventLog(comptime T: type) type {
         /// event that names none, or that came through `sink`.
         agents: std.ArrayList(?[]const u8) = .empty,
         arrived: std.Io.Event = .unset,
+        /// Drops the events it matches, except `running` and `idle`.
         skip: ?*const fn (event: T) bool = null,
-        /// Whether the last status had a run.
-        running: bool = false,
         /// Whether the other end closed the log's connection.
         hung_up: bool = false,
 
@@ -379,46 +386,55 @@ pub fn EventLog(comptime T: type) type {
             return self.waitUntil(null, wanted);
         }
 
-        /// Waits until `wanted` runs have ended in total.
+        /// Waits until `wanted` runs of root agents have ended in total.
         pub fn waitForRunEnds(self: *Self, wanted: usize) WaitError!void {
-            return self.waitUntil(.run_ends, wanted);
+            return self.waitUntil(RunEndsQuery{ .id = null }, wanted);
         }
 
-        const StateQuery = struct { id: []const u8, state: protocol.Status.State };
+        /// Waits until `wanted` runs of agent `id` have ended in total.
+        pub fn waitForRunEndsOf(self: *Self, id: []const u8, wanted: usize) WaitError!void {
+            return self.waitUntil(RunEndsQuery{ .id = id }, wanted);
+        }
 
-        pub fn waitForState(self: *Self, id: []const u8, state: protocol.Status.State) WaitError!void {
+        const RunEndsQuery = struct { id: ?[]const u8 };
+        const StateQuery = struct { id: []const u8, state: State };
+
+        pub fn waitForState(self: *Self, id: []const u8, state: State) WaitError!void {
             return self.waitUntil(StateQuery{ .id = id, .state = state }, 1);
         }
 
-        /// The state in the last update of agent `id`, or null before one came.
-        pub fn lastState(self: *const Self, id: []const u8) ?protocol.Status.State {
+        /// The state that the last `running` or `idle` of agent `id`
+        /// reported, or null before one came.
+        pub fn lastState(self: *const Self, id: []const u8) ?State {
             var index = self.events.items.len;
             while (index > 0) {
                 index -= 1;
-                switch (self.events.items[index]) {
-                    .agent_update => |agent| if (std.mem.eql(u8, agent.id, id)) return agent.status.state,
-                    else => {},
-                }
+                if (stateOf(self.events.items[index], id)) |state| return state;
             }
             return null;
         }
 
-        /// The states in the updates of agent `id`, in arrival order.
-        pub fn states(
-            self: *const Self,
-            arena: std.mem.Allocator,
-            id: []const u8,
-        ) error{OutOfMemory}![]const protocol.Status.State {
-            var out: std.ArrayList(protocol.Status.State) = .empty;
-            for (self.events.items) |event| switch (event) {
-                .agent_update => |agent| if (std.mem.eql(u8, agent.id, id)) try out.append(arena, agent.status.state),
-                else => {},
-            };
+        /// The states that the `running` and `idle` of agent `id` reported,
+        /// in arrival order.
+        pub fn states(self: *const Self, arena: std.mem.Allocator, id: []const u8) error{OutOfMemory}![]const State {
+            var out: std.ArrayList(State) = .empty;
+            for (self.events.items) |event| {
+                if (stateOf(event, id)) |state| try out.append(arena, state);
+            }
             return out.items;
         }
 
+        fn stateOf(event: T, id: []const u8) ?State {
+            if (T != protocol.Message) return null;
+            return switch (event) {
+                .running => |running| if (std.mem.eql(u8, running.agent, id)) .running else null,
+                .idle => |idle| if (std.mem.eql(u8, idle.agent, id)) .idle else null,
+                else => null,
+            };
+        }
+
         /// Counts events with a tag, all events for null, or run ends for
-        /// `.run_ends`.
+        /// a `RunEndsQuery`.
         fn waitUntil(self: *Self, query: anytype, wanted: usize) WaitError!void {
             const deadline = event_timeout.toDeadline(self.io);
             while (true) {
@@ -430,8 +446,8 @@ pub fn EventLog(comptime T: type) type {
                     self.events.items.len
                 else if (Query == StateQuery)
                     @intFromBool(self.lastState(query.id) == query.state)
-                else if (Query == @TypeOf(.enum_literal))
-                    self.runEnds()
+                else if (Query == RunEndsQuery)
+                    self.runEndsOf(query.id)
                 else
                     self.count(query);
                 if (have >= wanted) {
@@ -462,19 +478,23 @@ pub fn EventLog(comptime T: type) type {
             return total;
         }
 
-        /// How many statuses so far ended a run.
+        /// How many runs of root agents have ended so far.
         pub fn runEnds(self: *const Self) usize {
+            return self.runEndsOf(null);
+        }
+
+        /// How many runs of agent `id`, or of root agents when null, have
+        /// ended so far.
+        pub fn runEndsOf(self: *const Self, id: ?[]const u8) usize {
             if (T != protocol.Message) return 0;
-            var running = false;
             var total: usize = 0;
             for (self.events.items) |event| {
-                const status = switch (event) {
-                    .status => |status| status,
+                const agent = switch (event) {
+                    .idle => |idle| idle.agent,
                     else => continue,
                 };
-                const now = status.run != null;
-                total += @intFromBool(running and !now);
-                running = now;
+                const matches = if (id) |wanted| std.mem.eql(u8, agent, wanted) else isRoot(agent);
+                total += @intFromBool(matches);
             }
             return total;
         }
@@ -528,12 +548,8 @@ pub fn EventLog(comptime T: type) type {
         /// Takes `event` and `agent`, or neither when it returns false.
         fn keep(self: *Self, event: T, agent: ?[]const u8) bool {
             self.mutex.lockUncancelable(self.io);
-            const changed = if (T == protocol.Message)
-                event == .status and (event.status.run != null) != self.running
-            else
-                false;
-            if (changed) self.running = !self.running;
-            if (!changed) if (self.skip) |skip| if (skip(event)) {
+            const kept = if (T == protocol.Message) event == .running or event == .idle else false;
+            if (!kept) if (self.skip) |skip| if (skip(event)) {
                 self.mutex.unlock(self.io);
                 event.deinit(std.testing.allocator);
                 if (agent) |name| std.testing.allocator.free(name);

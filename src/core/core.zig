@@ -259,7 +259,7 @@ pub const Core = struct {
         activity: struct { agent: []const u8, text: []const u8 },
         /// An agent's retry state. Null clears it. The loop owns `agent`
         /// and `reason`.
-        retry: struct { agent: []const u8, retry: ?protocol.Status.Retry },
+        retry: struct { agent: []const u8, retry: ?protocol.Retry },
         /// A worker started or ended an agent's compaction. The loop owns
         /// `agent`.
         compacting: struct { agent: []const u8, now: bool },
@@ -2290,9 +2290,9 @@ pub const Core = struct {
     }
 
     /// Sets or clears the retry state of the agent `agent`.
-    pub fn setRetry(self: *Core, agent: []const u8, retry: ?protocol.Status.Retry) void {
+    pub fn setRetry(self: *Core, agent: []const u8, retry: ?protocol.Retry) void {
         const id = self.gpa.dupe(u8, agent) catch return;
-        const owned: ?protocol.Status.Retry = if (retry) |value| .{
+        const owned: ?protocol.Retry = if (retry) |value| .{
             .attempt = value.attempt,
             .max_attempts = value.max_attempts,
             .next_attempt_ms = value.next_attempt_ms,
@@ -3551,26 +3551,56 @@ fn failedCall(log: *EventLog, call_id: []const u8) !bool {
     return error.TestUnexpectedResult;
 }
 
-/// Waits until the last status that `log` got shows the activity `text`, or
-/// none when `text` is null.
+fn isRootId(id: []const u8) bool {
+    return std.mem.findScalar(u8, id, '/') == null;
+}
+
+/// The activity of the root agent after the events that `log` got so far.
+fn currentActivity(log: *const EventLog) ?protocol.Activity {
+    var current: ?protocol.Activity = null;
+    for (log.events.items) |event| switch (event) {
+        .activity => |now| if (isRootId(now.agent)) {
+            current = if (now.text.len > 0) .{ .text = now.text, .progress = now.progress } else null;
+        },
+        .idle => |idle| if (isRootId(idle.agent)) {
+            current = null;
+        },
+        else => {},
+    };
+    return current;
+}
+
+/// Waits until the root agent shows the activity `text`, or none when
+/// `text` is null.
 fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
+    try expectActivityOf(log, if (text) |wanted| .{ .text = wanted } else null, false);
+}
+
+fn expectActivityOf(log: *EventLog, wanted: ?protocol.Activity, check_progress: bool) !void {
     while (true) {
         log.collect();
-        var last: ?protocol.Status = null;
-        for (log.events.items) |event| switch (event) {
-            .status => |status| last = status,
-            else => {},
-        };
-        if (last) |status| {
-            const got: ?[]const u8 = if (status.activity) |shown| shown.text else null;
-            if (got == null and text == null) return;
-            if (got != null and text != null and std.mem.eql(u8, got.?, text.?)) return;
-        }
-        log.waitFor(.status, log.count(.status) + 1) catch return error.Timeout;
+        const got = currentActivity(log);
+        if (got == null and wanted == null) return;
+        if (got != null and wanted != null and std.mem.eql(u8, got.?.text, wanted.?.text) and
+            (!check_progress or got.?.progress == wanted.?.progress)) return;
+        log.waitForLen(log.events.items.len + 1) catch return error.Timeout;
     }
 }
 
-test "an agent's status holds the first error of its run until its next run" {
+/// The last `idle` of the root agent that `log` got.
+fn lastIdle(log: *EventLog) ?protocol.Idle {
+    log.collect();
+    var last: ?protocol.Idle = null;
+    for (log.events.items) |event| switch (event) {
+        .idle => |idle| if (isRootId(idle.agent)) {
+            last = idle;
+        },
+        else => {},
+    };
+    return last;
+}
+
+test "a run's idle holds the first error of the run" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -3583,12 +3613,14 @@ test "an agent's status holds the first error of its run until its next run" {
         defer harness.deinit();
 
         try harness.run("a");
-        const failed = lastStatus(&harness.log).?;
-        try testing.expect(failed.run == null);
-        try testing.expect(std.mem.find(u8, failed.failure.?, "upstream overloaded") != null);
+        const failed = lastIdle(&harness.log).?;
+        try testing.expectEqual(.failed, failed.reason);
+        try testing.expect(std.mem.find(u8, failed.@"error".?, "upstream overloaded") != null);
 
         try harness.run("b");
-        try testing.expectEqual(null, lastStatus(&harness.log).?.failure);
+        const done = lastIdle(&harness.log).?;
+        try testing.expectEqual(.completed, done.reason);
+        try testing.expectEqual(null, done.@"error");
     }
 }
 
@@ -3626,50 +3658,24 @@ fn lastCalls(log: *EventLog, id: []const u8) ?u32 {
     return last;
 }
 
-fn lastStatus(log: *EventLog) ?protocol.Status {
-    log.collect();
-    var last: ?protocol.Status = null;
-    for (log.events.items) |event| switch (event) {
-        .status => |status| last = status,
-        else => {},
-    };
-    return last;
-}
-
-fn expectRetry(log: *EventLog, attempt: ?u8) !?protocol.Status.Retry {
+/// Waits until the root agent's retry is at `attempt`, or until it has none
+/// when `attempt` is null.
+fn expectRetry(log: *EventLog, attempt: ?u8) !?protocol.Retry {
     while (true) {
         log.collect();
-        var last: ?protocol.Status = null;
+        var last: ?protocol.Retry = null;
         for (log.events.items) |event| switch (event) {
-            .status => |status| last = status,
+            .retry => |now| if (isRootId(now.agent)) {
+                last = now.retry;
+            },
+            .idle => |idle| if (isRootId(idle.agent)) {
+                last = null;
+            },
             else => {},
         };
-        if (last) |status| {
-            const got: ?u8 = if (status.retry) |retry| retry.attempt else null;
-            if (got == attempt) return status.retry;
-        }
-        log.waitFor(.status, log.count(.status) + 1) catch return error.Timeout;
-    }
-}
-
-fn expectStatus(log: *EventLog, expected: protocol.Status) !void {
-    while (true) {
-        log.collect();
-        var last: ?protocol.Status = null;
-        for (log.events.items) |event| switch (event) {
-            .status => |status| last = status,
-            else => {},
-        };
-        if (last) |status| {
-            const same_activity = if (status.activity) |shown| if (expected.activity) |wanted|
-                std.mem.eql(u8, shown.text, wanted.text) and shown.progress == wanted.progress
-            else
-                false else expected.activity == null;
-            const matched = same_activity and status.blocked == expected.blocked and
-                (status.run == null) == (expected.run == null);
-            if (matched) return;
-        }
-        log.waitFor(.status, log.count(.status) + 1) catch return error.Timeout;
+        const got: ?u8 = if (last) |retry| retry.attempt else null;
+        if (got == attempt) return last;
+        log.waitForLen(log.events.items.len + 1) catch return error.Timeout;
     }
 }
 
@@ -4178,10 +4184,10 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
 const Tag = EventLog.Tag;
 
 /// `log`'s tags, with each run of deltas as one, since an outbox may join them.
-/// `tags` without the statuses, whose number depends on timing.
-fn withoutStatus(arena: std.mem.Allocator, tags: []const Tag) ![]const Tag {
+/// `tags` without `running` and `idle`.
+fn withoutRunState(arena: std.mem.Allocator, tags: []const Tag) ![]const Tag {
     var out: std.ArrayList(Tag) = .empty;
-    for (tags) |tag| if (tag != .status) try out.append(arena, tag);
+    for (tags) |tag| if (tag != .running and tag != .idle) try out.append(arena, tag);
     return out.items;
 }
 
@@ -4229,14 +4235,14 @@ test "a submitted prompt queues, starts, and streams text while active" {
                 try testing.expectEqual(protocol.Response{ .id = 1, .outcome = .{ .result = .submit } }, resp);
                 try order.append(arena, event);
             },
-            .status => |st| if (st.run) |r| {
-                if (active_started == null) active_started = r.started_ms;
+            .running => |running| if (active_started == null) {
+                active_started = running.time;
             },
             else => {},
         };
         try testing.expectEqualSlices(Tag, &.{ .queued_prompt, .response, .prompt_start }, order.items);
         try testing.expect(active_started.? >= before);
-        try testing.expectEqual(null, lastStatus(&harness.log).?.run);
+        try testing.expectEqual(.completed, lastIdle(&harness.log).?.reason);
         try testing.expectEqualStrings("pong", try harness.log.text(arena));
     }
 }
@@ -4310,7 +4316,7 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
     }
 }
 
-test "a replay starts with the status and the actions and ends with the queue" {
+test "a replay starts with the run state and the actions and ends with the queue" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -4329,7 +4335,7 @@ test "a replay starts with the status and the actions and ends with the queue" {
         try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
         try second.waitFor(.response, 1);
         for (second.events.items[1..]) |event| switch (event) {
-            .status, .actions, .queued_prompt => return error.TestUnexpectedResult,
+            .running, .activity, .actions, .queued_prompt => return error.TestUnexpectedResult,
             else => {},
         };
         try harness.subscribeFrom(second.deliveries());
@@ -4338,7 +4344,8 @@ test "a replay starts with the status and the actions and ends with the queue" {
         const start = for (events, 0..) |event, index| {
             if (event == .replay_start) break index;
         } else unreachable;
-        try testing.expect(events[start - 3].status.run != null);
+        try testing.expectEqualStrings(harness.core.id, events[start - 4].running.agent);
+        try testing.expectEqualStrings("Working", events[start - 3].activity.text);
         try testing.expect(events[start - 2].actions.len > 0);
         try testing.expectEqual(1, second.count(.queued_prompt));
         try testing.expectEqualStrings("two", events[events.len - 2].queued_prompt.text);
@@ -4809,7 +4816,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
             if (event == .resync) break index;
         } else return error.TestUnexpectedResult;
         try testing.expectEqual(1, shut.count(.resync));
-        try testing.expect(events[at + 1] == .status);
+        try testing.expect(events[at + 1] == .idle);
         try testing.expect(events[at + 2] == .replay_start);
         try testing.expectEqualStrings("go", events[at + 3].user_message.text);
         const expected: [many_deltas.len]u8 = @splat('a');
@@ -4965,7 +4972,7 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
 }
 
 fn isLayout(message: protocol.Message) bool {
-    return message != .status and helpers.isState(message);
+    return message != .activity and message != .retry and helpers.isState(message);
 }
 
 test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subscribes" {
@@ -5273,18 +5280,18 @@ test "an attach that asks for a replay gets the conversation of the session agai
         try second.waitFor(.replay_end, 1);
 
         try testing.expectEqualSlices(Tag, &.{
-            .response,     .response,    .usage,          .response,  .replay_start,
-            .user_message, .reply_start, .thinking_delta, .tool_call, .tool_result,
-            .reply_start,  .text_delta,  .replay_end,
+            .response,     .response,     .idle,        .usage,          .response,
+            .replay_start, .user_message, .reply_start, .thinking_delta, .tool_call,
+            .tool_result,  .reply_start,  .text_delta,  .replay_end,
         }, try second.tags(arena));
         const again = second.events.items;
-        try testing.expectEqualStrings("go", again[5].user_message.text);
-        try testing.expectEqualStrings("hm", again[7].thinking_delta);
+        try testing.expectEqualStrings("go", again[6].user_message.text);
+        try testing.expectEqualStrings("hm", again[8].thinking_delta);
         try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-        try testing.expectEqualDeep(live[called.?].tool_call, again[8].tool_call);
-        try testing.expectEqualDeep(live[shown.?].tool_result, again[9].tool_result);
-        try testing.expectEqualStrings("done", again[11].text_delta);
-        try testing.expectEqual(30, again[2].usage.context_tokens);
+        try testing.expectEqualDeep(live[called.?].tool_call, again[9].tool_call);
+        try testing.expectEqualDeep(live[shown.?].tool_result, again[10].tool_result);
+        try testing.expectEqualStrings("done", again[12].text_delta);
+        try testing.expectEqual(30, again[3].usage.context_tokens);
         const usage = again[0].response.outcome.result.attach.usage.?;
         const session_usage = usage.session.map.get("fake/model").?;
         try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
@@ -5612,7 +5619,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
         try testing.expectEqual(1, second.count(.text_delta));
 
         try harness.sendFrom(second.deliveries(), try harness.rootPrompt("second"));
-        try second.waitForRunEnds(1);
+        try second.waitForRunEnds(2);
         try testing.expectEqual(2, second.count(.text_delta));
         try harness.sendFrom(second.deliveries(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.id) });
         try second.waitFor(.response, 6);
@@ -5676,7 +5683,7 @@ test "a client that only subscribes gets dialogs but cannot answer them" {
         defer harness.deinit();
         try harness.subscribeFrom(watcher.deliveries());
         try watcher.waitFor(.replay_end, 1);
-        try testing.expect(watcher.count(.status) > 0);
+        try testing.expect(watcher.count(.actions) > 0);
 
         const open = try harness.core.openDialog(picked_dialog, received.handler());
         try harness.log.waitFor(.dialog_open, 1);
@@ -5882,7 +5889,7 @@ test "clients that subscribe to different agents each get their own transcript" 
             .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
         });
         try sub.waitFor(.replay_end, 1);
-        try testing.expect(sub.count(.status) > 0);
+        try testing.expect(sub.count(.running) > 0);
         try testing.expectEqual(1, sub.count(.user_message));
 
         harness.script.release();
@@ -6009,8 +6016,8 @@ test "status returns live session info and state without attaching" {
         const idle = probe.events.items[0].response.outcome.result.status;
         try testing.expectEqualStrings(harness.core.id, idle.id);
         try testing.expectEqualStrings("", idle.preview);
-        try testing.expectEqual(null, idle.status.run);
-        try testing.expectEqual(null, idle.status.blocked);
+        try testing.expectEqual(.idle, idle.state);
+        try testing.expectEqualStrings("", idle.activity);
 
         try harness.submit("hello world");
         try harness.log.waitFor(.text_delta, 1);
@@ -6019,8 +6026,8 @@ test "status returns live session info and state without attaching" {
         try probe.waitFor(.response, 2);
         const running = probe.events.items[1].response.outcome.result.status;
         try testing.expectEqualStrings("hello world", running.preview);
-        try testing.expect(running.status.run != null);
-        try testing.expectEqual(null, running.status.blocked);
+        try testing.expectEqual(.running, running.state);
+        try testing.expectEqualStrings("Working", running.activity);
 
         harness.script.release();
         try harness.log.waitForRunEnds(1);
@@ -6064,7 +6071,7 @@ test "status shows a session as running while any of its agents runs" {
 
         try harness.sendFrom(probe.deliveries(), .status);
         try probe.waitFor(.response, 1);
-        try testing.expect(probe.events.items[0].response.outcome.result.status.status.run != null);
+        try testing.expectEqual(.running, probe.events.items[0].response.outcome.result.status.state);
 
         harness.script.release();
         try harness.log.waitForRunEnds(2);
@@ -6267,7 +6274,7 @@ test "an attach during a streaming reply replays the reply so far" {
         try testing.expectEqualSlices(Tag, &.{
             .response,   .response,  .response,   .replay_start, .user_message, .reply_start, .thinking_delta,
             .text_delta, .tool_call, .replay_end, .tool_result,  .reply_start,  .text_delta,
-        }, try withoutStatus(arena, try joinedTags(arena, &second)));
+        }, try withoutRunState(arena, try joinedTags(arena, &second)));
         const events = second.events.items;
         try testing.expectEqualStrings("hm", events[7].thinking_delta);
         try testing.expectEqualStrings("partial", events[8].text_delta);
@@ -6343,7 +6350,7 @@ test "an attach during a call gets the call, its start and its output so far, th
             .user_message, .reply_start, .tool_call,   .tool_start,
             .tool_output,  .replay_end,  .tool_result, .reply_start,
             .text_delta,
-        }, try withoutStatus(arena, try joinedTags(arena, &second)));
+        }, try withoutRunState(arena, try joinedTags(arena, &second)));
         const events = second.events.items;
         var live_start: ?i64 = null;
         harness.log.collect();
@@ -6447,7 +6454,7 @@ test "an attach after a failed stream does not replay partial deltas" {
 
         try testing.expectEqualSlices(
             Tag,
-            &.{ .response, .response, .response, .replay_start, .user_message, .replay_end },
+            &.{ .response, .response, .idle, .response, .replay_start, .user_message, .replay_end },
             try joinedTags(arena, &second),
         );
     }
@@ -6729,7 +6736,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
         harness.log.collect();
         try testing.expectEqualSlices(
             Tag,
-            &.{ .response, .status, .prompt_start, .reply_start, .reply_start, .text_delta, .status },
+            &.{ .response, .running, .prompt_start, .reply_start, .reply_start, .text_delta, .idle },
             try harness.log.tags(arena),
         );
         const messages = harness.request(1).messages;
@@ -6758,8 +6765,8 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
         try testing.expectEqualSlices(
             Tag,
             &.{
-                .response,    .response,    .response,   .replay_start, .user_message,
-                .reply_start, .reply_start, .text_delta, .replay_end,
+                .response,     .response,    .idle,        .response,   .replay_start,
+                .user_message, .reply_start, .reply_start, .text_delta, .replay_end,
             },
             try second.tags(arena),
         );
@@ -6872,7 +6879,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
             harness.log.collect();
             try testing.expectEqualSlices(
                 Tag,
-                &.{ .response, .status, .prompt_start, .reply_start, .reply_start, .text_delta, .status },
+                &.{ .response, .running, .prompt_start, .reply_start, .reply_start, .text_delta, .idle },
                 try harness.log.tags(arena),
             );
             const messages = harness.request(1).messages;
@@ -6889,7 +6896,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
         try harness.log.waitForRunEnds(1);
         try testing.expectEqualSlices(
             Tag,
-            &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .response, .notice, .status },
+            &.{ .response, .running, .prompt_start, .reply_start, .text_delta, .response, .notice, .idle },
             try harness.log.tags(arena),
         );
     }
@@ -6937,20 +6944,22 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .agent_start,
+                .running,
                 .job_start,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
+                .idle,
                 .job_end,
                 .event,
-                .status,
+                .running,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -7492,7 +7501,7 @@ test "resume_run sends the next request on startup when history ends in a tool r
         harness.core.resumeRun();
         gate.set(io);
         try harness.log.waitFor(.text_delta, 1);
-        try harness.log.waitFor(.status, 1);
+        try harness.log.waitForRunEnds(1);
         try testing.expectEqualStrings("continued", try harness.log.text(arena_state.allocator()));
     }
 }
@@ -7836,7 +7845,7 @@ test "detach is the last message on a sink while the run continues for the next 
         harness.log.collect();
         try testing.expectEqualSlices(
             Tag,
-            &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .response },
+            &.{ .response, .running, .prompt_start, .reply_start, .text_delta, .response },
             try harness.log.tags(arena),
         );
         try testing.expectEqual(
@@ -7972,7 +7981,7 @@ test "a tool call runs and its result goes back to the model" {
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .tool_call,
@@ -7980,7 +7989,7 @@ test "a tool call runs and its result goes back to the model" {
                 .tool_result,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -8038,7 +8047,7 @@ test "registered tool runs and sends its result to UI and model" {
         Tag,
         &.{
             .response,
-            .status,
+            .running,
             .prompt_start,
             .reply_start,
             .tool_call,
@@ -8046,7 +8055,7 @@ test "registered tool runs and sends its result to UI and model" {
             .tool_result,
             .reply_start,
             .text_delta,
-            .status,
+            .idle,
         },
         try harness.log.tags(arena),
     );
@@ -8784,40 +8793,7 @@ fn lastDialogClose(log: *const EventLog) ?u32 {
     return null;
 }
 
-test "core reports blocked status for open dialogs and restores status on close" {
-    var seeds: helpers.Sim.Seeds = .selected;
-    defer seeds.deinit();
-    while (try seeds.next()) |sim| {
-        const io = sim.io(0);
-        var received: DialogReplies = .{ .io = io };
-        defer received.deinit();
-        var harness: Harness = undefined;
-        try harness.init(io, &.{});
-        defer harness.deinit();
-        harness.log.skip = null;
-
-        const id = try harness.core.openDialog(picked_dialog, received.handler());
-        try expectStatus(&harness.log, .{ .blocked = .question });
-        try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = id, .answer = pick(0) })));
-        try expectStatus(&harness.log, .{});
-
-        var answer: ?bool = null;
-        var task = try io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
-        try expectStatus(&harness.log, .{ .blocked = .permission });
-        const shown = for (harness.log.events.items) |event| {
-            if (event == .dialog_open and event.dialog_open.id != id) break event.dialog_open.id;
-        } else unreachable;
-        try testing.expectEqual(
-            .ok,
-            try harness.roundTrip(try replying(.{ .id = shown, .answer = yes })),
-        );
-        task.await(io);
-        try testing.expectEqual(true, answer.?);
-        try expectStatus(&harness.log, .{});
-    }
-}
-
-test "a dialog blocks the agent that it names, and the session while it is open" {
+test "the session waits while a dialog is open" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8833,24 +8809,22 @@ test "a dialog blocks the agent that it names, and the session while it is open"
         other.agent = "s/7";
         const first = try harness.core.openDialog(other, received.handler());
         try harness.log.waitFor(.dialog_open, 1);
-        _ = try harness.roundTrip(try runAction("none", ""));
         const shown = for (harness.log.events.items) |event| switch (event) {
             .dialog_open => |dialog| break dialog,
             else => {},
         } else unreachable;
         try testing.expectEqualStrings("s/7", shown.agent);
-        if (lastStatus(&harness.log)) |status| try testing.expectEqual(null, status.blocked);
         var probe: EventLog = .{ .io = io };
         defer probe.deinit();
         try harness.sendFrom(probe.deliveries(), .status);
         try probe.waitFor(.response, 1);
-        try testing.expectEqual(.question, probe.events.items[0].response.outcome.result.status.status.blocked);
+        try testing.expectEqual(.waiting, probe.events.items[0].response.outcome.result.status.state);
 
-        var own = picked_dialog;
-        own.agent = "s";
-        _ = try harness.core.openDialog(own, received.handler());
-        try expectStatus(&harness.log, .{ .blocked = .question });
         try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = first, .answer = pick(0) })));
+        try harness.log.waitFor(.dialog_close, 1);
+        try harness.sendFrom(probe.deliveries(), .status);
+        try probe.waitFor(.response, 2);
+        try testing.expectEqual(.idle, probe.events.items[1].response.outcome.result.status.state);
     }
 }
 
@@ -10259,7 +10233,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .tool_call,
@@ -10267,7 +10241,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
                 .reply_start,
                 .text_delta,
                 .notice,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -10339,14 +10313,14 @@ test "an interrupt during the tool_call hooks answers the call without running i
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .tool_call,
                 .response,
                 .tool_result,
                 .notice,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -11270,8 +11244,8 @@ fn promptQuiescentChild(io: std.Io, unload: Core.Unload) !PromptedChild {
     try harness.script.waitForCount(5);
     try harness.waitQuiescent(id);
     try harness.waitIdle(harness.core.id);
-    try sub.waitFor(.run_end, 2);
-    try late.waitFor(.run_end, 1);
+    try sub.waitForRunEndsOf(id, 2);
+    try late.waitForRunEndsOf(id, 2);
     result.subscriber_replays = sub.count(.replay_start) + late.count(.replay_start);
     result.subscriber_text = try liveText(arena, &sub);
     result.late_subscriber_text = try liveText(arena, &late);
@@ -11452,7 +11426,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     }
 }
 
-test "a subscriber to a child agent gets the child agent's status and selection" {
+test "a subscriber to a child agent gets the child agent's run state and selection" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11484,12 +11458,12 @@ test "a subscriber to a child agent gets the child agent's status and selection"
         const id = try arena.print("{s}/1", .{harness.core.id});
         try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
         try sub.waitFor(.actions, 1);
-        const running = for (sub.events.items) |event| switch (event) {
-            .status => |status| break status,
+        try testing.expectEqual(.running, sub.lastState(id));
+        const activity = for (sub.events.items) |event| switch (event) {
+            .activity => |activity| if (std.mem.eql(u8, activity.agent, id)) break activity,
             else => {},
         } else return error.TestUnexpectedResult;
-        try testing.expect(running.run != null);
-        try testing.expectEqualStrings("Working", running.activity.?.text);
+        try testing.expectEqualStrings("Working", activity.text);
         const selected = for (sub.events.items) |event| switch (event) {
             .selection => |selection| break selection,
             else => {},
@@ -11611,7 +11585,7 @@ test "every UI gets each agent's model and level in agent_start and agent_update
     }
 }
 
-test "a UI that is not subscribed to a child agent gets its status in agent updates" {
+test "a UI that is not subscribed to a child agent gets its run state" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11644,19 +11618,17 @@ test "a UI that is not subscribed to a child agent gets its status in agent upda
             else => {},
         } else return error.TestUnexpectedResult;
         try testing.expectEqualStrings("s/1", started.id);
-        var updates: usize = 1;
-        const working = while (true) : (updates += 1) {
-            try harness.log.waitFor(.agent_update, updates);
-            const update = for (harness.log.events.items) |event| switch (event) {
-                .agent_update => |agent| {
-                    if (std.mem.eql(u8, agent.id, "s/1") and agent.status.activity != null) break agent;
-                },
+        try harness.log.waitForState("s/1", .running);
+        var activities: usize = 1;
+        const working = while (true) : (activities += 1) {
+            try harness.log.waitFor(.activity, activities);
+            const found = for (harness.log.events.items) |event| switch (event) {
+                .activity => |activity| if (std.mem.eql(u8, activity.agent, "s/1")) break activity,
                 else => {},
             } else continue;
-            break update;
+            break found;
         };
-        try testing.expect(working.status.run != null);
-        try testing.expectEqualStrings("Working", working.status.activity.?.text);
+        try testing.expectEqualStrings("Working", working.text);
 
         harness.script.release();
         try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
@@ -14893,8 +14865,8 @@ test "a prompt queued when a run ends starts the next run without an idle state 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const states = try harness.log.states(arena_state.allocator(), "s");
-        const running = std.mem.findScalar(protocol.Status.State, states, .running).?;
-        const idle_idx = std.mem.findScalarPos(protocol.Status.State, states, running, .idle).?;
+        const running = std.mem.findScalar(helpers.State, states, .running).?;
+        const idle_idx = std.mem.findScalarPos(helpers.State, states, running, .idle).?;
         try testing.expectEqual(states.len - 1, idle_idx);
     }
 }
@@ -14941,7 +14913,7 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
         try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s") }),
     );
     try testing.expectEqual(1, jobs.runningFor("s"));
-    try testing.expectEqual(protocol.Status.State.idle, harness.log.lastState("s"));
+    try testing.expectEqual(helpers.State.idle, harness.log.lastState("s"));
 
     const gate = try dir.tmp.dir.openFile(io, "gate", .{ .mode = .write_only });
     try gate.writeStreamingAll(io, "\n");
@@ -15622,9 +15594,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
         try listing.waitFor(.response, 1);
         const listed = try arena.dupe(protocol.Agent, listing.events.items[0].response.outcome.result.attach.agents);
         for (listed, 0..) |*agent, idx| {
-            try testing.expectEqual(.idle, agent.status.state);
             if (idx > 0) try testing.expect(agent.active_ms > 0);
-            agent.status = .{};
             agent.model = "";
             agent.active_ms = 0;
         }
@@ -15797,8 +15767,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
         try second.waitFor(.response, 1);
         try harness.subscribeFrom(second.deliveries());
         const listed = try arena.dupe(protocol.Agent, second.events.items[0].response.outcome.result.attach.agents);
-        try testing.expect(listed[2].status.run != null);
-        for (listed) |*agent| agent.status = .{};
+        try second.waitForState(listed[2].id, .running);
         try testing.expectEqualDeep(&[_]protocol.Agent{
             .{
                 .id = "s",
@@ -15866,7 +15835,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
         try third.waitFor(.response, 1);
         const kept = third.events.items[0].response.outcome.result.attach.agents;
         try testing.expectEqual(3, kept.len);
-        for (kept) |agent| try testing.expectEqual(.idle, agent.status.state);
+        try third.waitFor(.response, 1);
     }
 }
 
@@ -16085,14 +16054,14 @@ test "a failed tool call is a result for the model, not the end of the run" {
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .tool_call,
                 .tool_result,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -16278,8 +16247,8 @@ test "truncated and filtered replies answer tool calls without running them" {
             try testing.expectEqualSlices(
                 Tag,
                 &.{
-                    .response,  .status,      .prompt_start, .reply_start, .text_delta,
-                    .tool_call, .tool_result, .notice,       .status,
+                    .response,  .running,     .prompt_start, .reply_start, .text_delta,
+                    .tool_call, .tool_result, .notice,       .idle,
                 },
                 try harness.log.tags(arena),
             );
@@ -16318,17 +16287,17 @@ test "abnormal reply endings and provider errors end the run with an error notic
         const cases = [_]Case{
             .{
                 .step = .{ .text = &.{"par"}, .finish = .length },
-                .tags = &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
+                .tags = &.{ .response, .running, .prompt_start, .reply_start, .text_delta, .notice, .idle },
                 .notice = "the reply reached the token limit",
             },
             .{
                 .step = .{ .text = &.{"par"}, .finish = .other, .detail = "finish reason: overloaded" },
-                .tags = &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
+                .tags = &.{ .response, .running, .prompt_start, .reply_start, .text_delta, .notice, .idle },
                 .notice = "the reply ended early: finish reason: overloaded",
             },
             .{
                 .step = .{ .fail = error.Http, .detail = "503 overloaded \xff" },
-                .tags = &.{ .response, .status, .prompt_start, .notice, .status },
+                .tags = &.{ .response, .running, .prompt_start, .notice, .idle },
                 .notice = "503 overloaded \u{FFFD}",
             },
         };
@@ -16388,14 +16357,14 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .thinking_delta,
                 .text_delta,
                 .response,
                 .notice,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -16451,7 +16420,7 @@ test "an interrupt that the provider does not report keeps the text and drops th
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .text_delta,
@@ -16459,7 +16428,7 @@ test "an interrupt that the provider does not report keeps the text and drops th
                 .response,
                 .tool_result,
                 .notice,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -16522,7 +16491,7 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
         Tag,
         &.{
             .response,
-            .status,
+            .running,
             .prompt_start,
             .reply_start,
             .tool_call,
@@ -16533,7 +16502,7 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
             .tool_result,
             .tool_result,
             .notice,
-            .status,
+            .idle,
         },
         try harness.log.tags(arena),
     );
@@ -16583,7 +16552,7 @@ test "thinking and the state of the provider go back to the model with their rep
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .thinking_delta,
@@ -16591,7 +16560,7 @@ test "thinking and the state of the provider go back to the model with their rep
                 .tool_result,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
             },
             try joinedTags(arena, &harness.log),
         );
@@ -16980,7 +16949,7 @@ test "subscribing after a detached interrupt delivers the notice once and return
         try second.waitFor(.replay_end, 1);
 
         try testing.expectEqualSlices(Tag, &.{
-            .response, .response, .prompts_returned, .notice, .response, .replay_start, .replay_end,
+            .response, .response, .prompts_returned, .notice, .idle, .response, .replay_start, .replay_end,
         }, try second.tags(arena));
         const got = second.events.items;
         try testing.expectEqual(0, got[2].prompts_returned.count);
@@ -17187,7 +17156,7 @@ test "a UI receives catalog download progress" {
         harness.log.skip = null;
 
         harness.core.catalogProgress(.{ .loading = 40 });
-        try expectStatus(&harness.log, .{ .activity = .{ .text = "Downloading model catalog", .progress = 40 } });
+        try expectActivityOf(&harness.log, .{ .text = "Downloading model catalog", .progress = 40 }, true);
         harness.core.catalogProgress(.idle);
         try expectActivity(&harness.log, null);
     }
@@ -17512,7 +17481,7 @@ test "usage arrives after the reply it belongs to and before the tool results" {
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .text_delta,
@@ -17521,7 +17490,7 @@ test "usage arrives after the reply it belongs to and before the tool results" {
                 .tool_result,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -17886,7 +17855,7 @@ test "prompts queued during the last reply of a run continue the run" {
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .text_delta,
@@ -17896,7 +17865,7 @@ test "prompts queued during the last reply of a run continue the run" {
                 .prompt_start,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -18378,8 +18347,8 @@ test "a UI that subscribes during a run gets the activity, and a repeated activi
         repeating.go.set(io);
         try next.waitForRunEnds(1);
         var reading: usize = 0;
-        for (next.events.items[shown..]) |event| if (event == .status) if (event.status.activity) |activity| {
-            reading += @intFromBool(std.mem.eql(u8, activity.text, "Reading tests"));
+        for (next.events.items[shown..]) |event| if (event == .activity) {
+            reading += @intFromBool(std.mem.eql(u8, event.activity.text, "Reading tests"));
         };
         try testing.expectEqual(0, reading);
         try harness.sendFrom(next.deliveries(), .detach);
@@ -18423,7 +18392,7 @@ test "prompts submitted during a call join the next request of the same run, in 
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .tool_call,
@@ -18435,7 +18404,7 @@ test "prompts submitted during a call join the next request of the same run, in 
                 .prompt_start,
                 .reply_start,
                 .text_delta,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -18805,7 +18774,7 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .text_delta,
@@ -18815,7 +18784,7 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
                 .response,
                 .notice,
                 .prompts_returned,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -18913,7 +18882,7 @@ test "an event starts a run on an idle agent and goes into the history as an eve
         try harness.log.waitForRunEnds(1);
         try testing.expectEqualSlices(
             Tag,
-            &.{ .event, .status, .reply_start, .text_delta, .status },
+            &.{ .event, .running, .reply_start, .text_delta, .idle },
             try harness.log.tags(arena),
         );
         try testing.expectEqualStrings("bash", harness.log.events.items[0].event.source);
@@ -19084,7 +19053,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
             Tag,
             &.{
                 .response,
-                .status,
+                .running,
                 .prompt_start,
                 .reply_start,
                 .thinking_delta,
@@ -19094,7 +19063,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
                 .reply_start,
                 .text_delta,
                 .usage,
-                .status,
+                .idle,
             },
             try harness.log.tags(arena),
         );
@@ -19269,9 +19238,7 @@ test "retry status clears when reply arrives without replacing tool activity" {
         try expectActivity(&harness.log, "Reading tests");
 
         for (harness.log.events.items) |ev| {
-            if (ev == .status) if (ev.status.activity) |act| {
-                try testing.expect(!std.mem.startsWith(u8, act.text, "Retrying"));
-            };
+            if (ev == .activity) try testing.expect(!std.mem.startsWith(u8, ev.activity.text, "Retrying"));
         }
 
         allow_reply.set(io);
@@ -19315,11 +19282,11 @@ test "compaction retries transient provider failures" {
         try testing.expectEqual(@as(usize, 4), harness.script.count());
         try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
         var saw_retry = false;
-        var last_retry: ?protocol.Status.Retry = null;
+        var last_retry: ?protocol.Retry = null;
         for (harness.log.events.items) |ev| {
-            if (ev != .status) continue;
-            last_retry = ev.status.retry;
-            if (ev.status.retry) |retry| {
+            if (ev != .retry) continue;
+            last_retry = ev.retry.retry;
+            if (ev.retry.retry) |retry| {
                 if (retry.compaction and retry.attempt == 1 and retry.max_attempts == 3 and
                     std.mem.eql(u8, retry.reason, "HTTP 503: busy"))
                 {
@@ -19328,7 +19295,7 @@ test "compaction retries transient provider failures" {
             }
         }
         try testing.expect(saw_retry);
-        try testing.expectEqual(@as(?protocol.Status.Retry, null), last_retry);
+        try testing.expectEqual(@as(?protocol.Retry, null), last_retry);
         try testing.expectEqual(@as(usize, 1), harness.log.count(.compaction));
     }
 }
@@ -19354,7 +19321,7 @@ test "after an interrupt, an event waits for the next prompt and comes before it
         // ziglint-ignore: Z026
         _ = try harness.roundTrip(.status);
         harness.log.collect();
-        try testing.expectEqual(2, harness.log.count(.status));
+        try testing.expectEqual(1, harness.log.count(.running));
 
         try harness.run("next");
         const sent = harness.request(1).messages;
@@ -20287,7 +20254,7 @@ test "unseen child notices stay out of root peers and flush to a late child subs
         _ = try harness.roundTrip(try runAction("none", ""));
 
         try harness.subscribeFrom(root_peer.deliveries());
-        try root_peer.waitFor(.status, 1);
+        try root_peer.waitFor(.actions, 1);
         try testing.expectEqual(0, root_peer.count(.notice));
 
         try harness.sendFrom(child_peer.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, "s/1") });
@@ -20356,7 +20323,7 @@ test "message with duplicate recipient numbers sends once" {
     }
 }
 
-test "atomic status transitions and run_start, turn_end, run_end lifecycle events" {
+test "a run sends running and its activity before its prompt, then idle" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -20374,49 +20341,38 @@ test "atomic status transitions and run_start, turn_end, run_end lifecycle event
         harness.log.skip = null;
 
         try harness.run("go");
-        try harness.log.waitFor(.run_end, 1);
         harness.log.collect();
 
-        var statuses: std.ArrayList(protocol.Status) = .empty;
         var lifecycle: std.ArrayList(Tag) = .empty;
-        var run_start_time: ?i64 = null;
-        var run_end_reason: ?protocol.RunEnd.Reason = null;
-
+        var started: ?i64 = null;
+        var ended: ?protocol.Idle = null;
         for (harness.log.events.items) |event| switch (event) {
-            .status => |st| try statuses.append(arena, st),
-            .run_start => |rs| {
-                run_start_time = rs.time;
-                try lifecycle.append(arena, .run_start);
+            .running => |running| {
+                try testing.expectEqualStrings(harness.core.id, running.agent);
+                started = running.time;
+                try lifecycle.append(arena, .running);
+            },
+            .activity => |activity| {
+                try testing.expectEqualStrings("Working", activity.text);
+                try lifecycle.append(arena, .activity);
             },
             .prompt_start => try lifecycle.append(arena, .prompt_start),
-            .turn_end => try lifecycle.append(arena, .turn_end),
-            .run_end => |re| {
-                run_end_reason = re.reason;
-                try lifecycle.append(arena, .run_end);
+            .idle => |idle| {
+                ended = idle;
+                try lifecycle.append(arena, .idle);
             },
             else => {},
         };
 
-        try testing.expectEqual(@as(usize, 2), statuses.items.len);
-        try testing.expectEqual(protocol.Status.State.running, statuses.items[0].state);
-        try testing.expect(statuses.items[0].run != null);
-        try testing.expectEqualStrings("Working", statuses.items[0].activity.?.text);
-        try testing.expectEqual(statuses.items[0].run.?.started_ms, run_start_time.?);
-
-        try testing.expectEqual(protocol.Status.State.idle, statuses.items[1].state);
-        try testing.expectEqual(@as(?protocol.Status.Run, null), statuses.items[1].run);
-        try testing.expectEqual(@as(?protocol.Activity, null), statuses.items[1].activity);
-
-        try testing.expectEqualSlices(
-            Tag,
-            &.{ .run_start, .prompt_start, .turn_end, .turn_end, .run_end },
-            lifecycle.items,
-        );
-        try testing.expectEqual(protocol.RunEnd.Reason.completed, run_end_reason.?);
+        try testing.expectEqualSlices(Tag, &.{ .running, .activity, .prompt_start, .idle }, lifecycle.items);
+        try testing.expectEqualStrings(harness.core.id, ended.?.agent);
+        try testing.expectEqual(.completed, ended.?.reason);
+        try testing.expectEqual(null, ended.?.@"error");
+        try testing.expect(ended.?.time >= started.?);
     }
 }
 
-test "run_end reports interrupted, failed, and paused reasons" {
+test "idle reports interrupted, failed, and paused reasons" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -20430,13 +20386,13 @@ test "run_end reports interrupted, failed, and paused reasons" {
             try harness.submit("go");
             try harness.log.waitFor(.text_delta, 1);
             try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
-            try harness.log.waitFor(.run_end, 1);
+            try harness.log.waitForRunEnds(1);
 
-            var reason: ?protocol.RunEnd.Reason = null;
+            var reason: ?protocol.Idle.Reason = null;
             for (harness.log.events.items) |event| {
-                if (event == .run_end) reason = event.run_end.reason;
+                if (event == .idle) reason = event.idle.reason;
             }
-            try testing.expectEqual(protocol.RunEnd.Reason.interrupted, reason.?);
+            try testing.expectEqual(protocol.Idle.Reason.interrupted, reason.?);
         }
 
         {
@@ -20446,13 +20402,13 @@ test "run_end reports interrupted, failed, and paused reasons" {
             harness.log.skip = null;
 
             try harness.submit("go");
-            try harness.log.waitFor(.run_end, 1);
+            try harness.log.waitForRunEnds(1);
 
-            var reason: ?protocol.RunEnd.Reason = null;
+            var reason: ?protocol.Idle.Reason = null;
             for (harness.log.events.items) |event| {
-                if (event == .run_end) reason = event.run_end.reason;
+                if (event == .idle) reason = event.idle.reason;
             }
-            try testing.expectEqual(protocol.RunEnd.Reason.failed, reason.?);
+            try testing.expectEqual(protocol.Idle.Reason.failed, reason.?);
         }
 
         {
@@ -20471,13 +20427,13 @@ test "run_end reports interrupted, failed, and paused reasons" {
             try harness.log.waitFor(.tool_call, 1);
             try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = false } }));
             harness.script.release();
-            try harness.log.waitFor(.run_end, 1);
+            try harness.log.waitForRunEnds(1);
 
-            var reason: ?protocol.RunEnd.Reason = null;
+            var reason: ?protocol.Idle.Reason = null;
             for (harness.log.events.items) |event| {
-                if (event == .run_end) reason = event.run_end.reason;
+                if (event == .idle) reason = event.idle.reason;
             }
-            try testing.expectEqual(protocol.RunEnd.Reason.paused, reason.?);
+            try testing.expectEqual(protocol.Idle.Reason.paused, reason.?);
         }
     }
 }

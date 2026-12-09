@@ -1811,7 +1811,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
                 last.?.assistant.text.items,
                 "done",
             );
-            if (answered and ui.pane.feed.status.run == null) {
+            if (answered and !ui.pane.feed.transcript.running) {
                 break;
             }
         }
@@ -1868,9 +1868,10 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
             const event = try ui.events.getOne(io);
             if (prompt == null) {
                 ended = event == .core and event.core.message == .replay_end;
-            } else if (event == .core and event.core.message == .status) {
-                ended = running and event.core.message.status.run == null;
-                running = event.core.message.status.run != null;
+            } else if (event == .core and event.core.message == .running) {
+                running = true;
+            } else if (event == .core and event.core.message == .idle) {
+                ended = running;
             }
             _ = try ui.handle(event);
         }

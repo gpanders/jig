@@ -10,7 +10,7 @@
     { kind: "thinking", name: "Thinking delta" },
     { kind: "tool_one", name: "Output of call 1" },
     { kind: "tool_two", name: "Output of call 2" },
-    { kind: "status", name: "Status" },
+    { kind: "activity", name: "Activity" },
     { kind: "response", name: "Response" },
   ];
   const speeds = [
@@ -41,7 +41,7 @@
 
   onDestroy(stop);
 
-  const delta = (kind: Kind) => kind !== "status" && kind !== "response";
+  const delta = (kind: Kind) => kind !== "activity" && kind !== "response";
 
   function put(kind: Kind, times = 1) {
     if (!outbox || !view || view.gave_up) return;

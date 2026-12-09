@@ -18,10 +18,12 @@ pub const LiveState = enum {
     running,
     blocked,
 
-    pub fn fromStatus(status: protocol.Status) LiveState {
-        if (status.blocked != null) return .blocked;
-        if (status.run != null) return .running;
-        return .idle;
+    pub fn fromInfo(info: protocol.SessionInfo) LiveState {
+        return switch (info.state) {
+            .idle, .failed => .idle,
+            .running => .running,
+            .waiting => .blocked,
+        };
     }
 
     pub fn label(self: LiveState) []const u8 {
@@ -143,7 +145,7 @@ pub fn list(
                 .cwd = info.cwd,
                 .title = info.title,
                 .preview = info.preview,
-                .state = .fromStatus(info.status),
+                .state = .fromInfo(info),
                 .socket = core.socket,
             });
         }

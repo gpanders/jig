@@ -168,7 +168,7 @@
     if (known.length === 0) return [{ label: "main", run: () => run(connection.root) }];
     return known.map((agent) => ({
       label: agent.title || agent.name,
-      hint: agentHint(agent),
+      hint: agentHint(agent, connection.run(agent.id), connection.hasRunningJobs(agent.id)),
       run: () => run(rootId(agent.id)),
     }));
   }

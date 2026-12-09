@@ -1,4 +1,5 @@
 import { agentNumber, rootId } from "../ids.ts";
+import type { AgentRun } from "../live.ts";
 import type { Agent } from "../protocol.ts";
 
 export const MAX_FINISHED_AGENTS = 5;
@@ -8,13 +9,12 @@ export interface AgentRow {
   depth: number;
 }
 
-function isSelfActive(agent: Agent, viewing: string | null, busyAgents: ReadonlySet<string>): boolean {
-  const { status } = agent;
+function isSelfActive(agent: Agent, run: AgentRun, viewing: string | null, busyAgents: ReadonlySet<string>): boolean {
   return (
-    status.state !== "idle" ||
-    status.blocked !== null ||
-    status.retry !== null ||
-    status.failure !== null ||
+    run.started_ms !== null ||
+    run.waiting ||
+    run.retry !== null ||
+    run.failure !== null ||
     busyAgents.has(rootId(agent.id)) ||
     agent.id === viewing
   );
@@ -30,6 +30,7 @@ export function partitionAgents(
   currentSession: string,
   viewing: string | null,
   busyAgents: ReadonlySet<string>,
+  runOf: (agent: string) => AgentRun,
 ): { active: AgentRow[]; finished: AgentRow[] } {
   const children = new Map<string, Agent[]>();
   for (const agent of agents) {
@@ -42,7 +43,7 @@ export function partitionAgents(
 
   const activeIds = new Set<string>();
   const markActive = (agent: Agent): boolean => {
-    let anyActive = isSelfActive(agent, viewing, busyAgents);
+    let anyActive = isSelfActive(agent, runOf(agent.id), viewing, busyAgents);
     for (const child of children.get(rootId(agent.id)) ?? []) {
       if (markActive(child)) anyActive = true;
     }

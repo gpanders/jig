@@ -88,7 +88,7 @@
 
   const nested = $derived(sidebar.agents.some((agent) => agent.parent));
   const agentGroups = $derived(
-    partitionAgents(sidebar.agents, sidebar.current, sidebar.viewing, sidebar.busyAgents),
+    partitionAgents(sidebar.agents, sidebar.current, sidebar.viewing, sidebar.busyAgents, sidebar.runOf),
   );
   let finishedOpen = $state(false);
   let finishedExpanded = $state(false);
@@ -262,7 +262,8 @@
 <svelte:document onclick={outside} />
 
 {#snippet agentButton(row: AgentRow)}
-  {@const live = liveOf(row.agent.status)}
+  {@const run = sidebar.runOf(row.agent.id)}
+  {@const live = liveOf(run)}
   {@const hasJobs = sidebar.busyAgents.has(rootId(row.agent.id))}
   <button
     type="button"
@@ -277,7 +278,7 @@
       picked();
     }}
   >
-    <span class="live {live.state}" class:jobs={row.agent.status.state === "idle" && hasJobs} title={stateLabel(agentState(row.agent.status, hasJobs))}></span>
+    <span class="live {live.state}" class:jobs={live.state === "idle" && hasJobs} title={stateLabel(agentState(run, hasJobs))}></span>
     <span class="text">
       <span class="name">{row.agent.title || row.agent.name}</span>
       {#if live.activity || live.state === "blocked"}

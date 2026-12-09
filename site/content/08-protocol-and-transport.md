@@ -30,25 +30,25 @@ Three requests serve distinct roles:
 | `change_dir` | Change an idle agent's working directory. |
 | `sandbox_run` | Query the core from a shim to decide whether a sandboxed command may execute. |
 | `restart` | Replace the core process with the binary on disk while preserving the session (section 9). |
-| `status` | Query the session id, directory, preview, and status without attaching. |
+| `status` | Query the session id, directory, preview, and state without attaching. |
 | `session_info` | Query detailed session metadata. |
 | `stop` | Shut down the session and exit the core. |
 
 ## Messages
 
 - Transcript: `user_message`, `queued_prompt`, `prompt_start`, `prompts_returned`, `reply_start`, `text_delta`, `thinking_delta`, `stream_discard`, `tool_call`, `tool_start`, `tool_output`, `tool_progress`, `tool_result`, `event`, `display`, `notice`, `compaction`.
-- Run lifecycle: `run_start`, `turn_end`, `run_end`.
+- Run lifecycle: `running`, `idle`, `activity`, `retry`.
 - Replay: `replay_start`, `replay_end`, `resync`.
-- State: `session`, `selection`, `models`, `usage`, `actions`, `vars`, `status`.
+- State: `session`, `selection`, `models`, `usage`, `actions`, `vars`.
 - Agents: `agent_start`, `agent_update`.
 - Jobs: `job_start`, `job_end`, `job_remove`.
 - Dialogs: `dialog_open`, `dialog_close`.
 - Restart: `restart_pending`, `restarting`.
 - UI actions: `run_action`.
 
-Every message is tagged with the agent whose subscribers receive it. A child agent's tool calls stay in its own transcript. `tool_call.parent` identifies the enclosing call for nested calls (such as tool calls made inside a `lua` script), while `Agent.call` records the tool call that spawned a child agent. Prompt messages carry `from` (the sender's agent id, or empty for the user).
+A message for the subscribers of an agent is tagged with that agent. A child agent's tool calls stay in its own transcript. `tool_call.parent` identifies the enclosing call for nested calls (such as tool calls made inside a `lua` script), while `Agent.call` records the tool call that spawned a child agent. Prompt messages carry `from` (the sender's agent id, or empty for the user).
 
-Each agent publishes `status` to its subscribers when its state changes and sends `agent_update` to every subscribed connection. Usage aggregates an agent and its descendants. Every dialog identifies its target agent.
+Lifecycle messages name their agent and go to every connection, so a UI can show each agent's state without a subscription. A UI derives that an agent waits for the user from its open dialogs. A connection that subscribes receives the current lifecycle state of every agent first. `agent_update` carries an agent's metadata, such as its title, model, and call count. Usage aggregates an agent and its descendants. Every dialog identifies its target agent.
 
 ## Outbox
 

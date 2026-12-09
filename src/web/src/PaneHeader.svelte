@@ -9,9 +9,10 @@
   const feed = $derived(pane.feed);
   const info = $derived(connection.agents.get(pane.agent));
   const title = $derived(connection.title(pane.agent));
-  const started = $derived(feed.status?.run?.started_ms ?? null);
+  const run = $derived(connection.run(pane.agent));
+  const started = $derived(run.started_ms);
   const clock = ticker(() => started != null);
-  const state = $derived(feed.status ? agentState(feed.status, connection.hasRunningJobs(pane.agent)) : "idle");
+  const state = $derived(agentState(run, connection.hasRunningJobs(pane.agent)));
   const focused = $derived(workspace.focused === pane);
   const zoomed = $derived(workspace.tab?.zoomed ?? false);
 </script>

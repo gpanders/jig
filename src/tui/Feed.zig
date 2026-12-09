@@ -1,4 +1,4 @@
-//! One agent's transcript, queue and status, as its subscription brings
+//! One agent's transcript, queue and activity, as its subscription brings
 //! them. Every pane on the agent shows the same feed.
 
 const Feed = @This();
@@ -19,8 +19,6 @@ transcript: transcripts.Transcript,
 uploads: images.Uploads = .{},
 /// Prompts that wait to run, in queue order.
 queued: std.ArrayList(protocol.QueuedPrompt) = .empty,
-/// The agent's status, as the core sent it last.
-status: protocol.Status = .{},
 /// The activity that shows. A short activity never shows, and one that
 /// shows stays long enough to read.
 activity: ui_status.ActivityDisplay = .{},
@@ -55,7 +53,6 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     self.uploads.deinit(gpa);
     for (self.queued.items) |prompt| freeQueued(gpa, prompt);
     self.queued.deinit(gpa);
-    self.status.deinit(gpa);
     if (self.failure) |text| gpa.free(text);
     if (self.usage) |message| message.deinit(gpa);
     if (self.available) |message| message.deinit(gpa);

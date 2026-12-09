@@ -1,4 +1,4 @@
-import type { Agent, LiveState, LiveStatus, Status, StatusState } from "./protocol.ts";
+import type { Agent, LiveState, LiveStatus, Retry } from "./protocol.ts";
 
 export const liveTitles: Record<LiveState, string> = {
   working: "Working",
@@ -7,28 +7,34 @@ export const liveTitles: Record<LiveState, string> = {
   error: "The last run failed",
 };
 
-export function blockedLabel(reason: Status["blocked"]): string {
-  if (reason === "permission") return "Waiting for permission";
-  if (reason === "question") return "Waiting for answer";
-  if (reason === "auth") return "Waiting for login";
-  return "Waiting for input";
+/** An agent's run as its lifecycle messages and open dialogs describe it. */
+export interface AgentRun {
+  /** When the current run started, or null while the agent is idle. */
+  started_ms: number | null;
+  activity: { text: string; progress: number | null } | null;
+  retry: Retry | null;
+  /** The error of the last run when it failed. */
+  failure: string | null;
+  /** Whether a dialog of the agent waits for an answer. */
+  waiting: boolean;
 }
 
-export function liveOf(status: Status): LiveStatus {
-  const activity = status.activity?.text ?? null;
-  if (status.blocked) return { state: "blocked", activity: blockedLabel(status.blocked) };
-  if (status.run) return { state: "working", activity };
-  if (status.failure) return { state: "error", activity: status.failure };
+export const idleRun: AgentRun = { started_ms: null, activity: null, retry: null, failure: null, waiting: false };
+
+export function liveOf(run: AgentRun): LiveStatus {
+  if (run.waiting) return { state: "blocked", activity: "Waiting for input" };
+  if (run.started_ms != null) return { state: "working", activity: run.activity?.text ?? null };
+  if (run.failure) return { state: "error", activity: run.failure };
   return { state: "idle", activity: null };
 }
 
 export type AgentState = "waiting" | "running" | "failed" | "jobs" | "idle";
 
 /** "waiting" while a dialog waits for the user, else "running" during a run, else "failed" after a failed run, else "jobs" when idle with running jobs, else "idle". */
-export function agentState(status: Status, hasJobs = false): AgentState {
-  if (status.blocked) return "waiting";
-  if (status.run || status.state === "running") return "running";
-  if (status.failure) return "failed";
+export function agentState(run: AgentRun, hasJobs = false): AgentState {
+  if (run.waiting) return "waiting";
+  if (run.started_ms != null) return "running";
+  if (run.failure) return "failed";
   return hasJobs ? "jobs" : "idle";
 }
 
@@ -39,9 +45,9 @@ export function stateLabel(state: string): string {
 }
 
 /** The agent's id, or "main" for the root, then its state and activity. */
-export function agentHint(agent: Agent, hasJobs = false): string {
-  const live = liveOf(agent.status);
-  const parts = [agent.parent ? agent.id : "main", stateLabel(agentState(agent.status, hasJobs))];
+export function agentHint(agent: Agent, run: AgentRun, hasJobs = false): string {
+  const live = liveOf(run);
+  const parts = [agent.parent ? agent.id : "main", stateLabel(agentState(run, hasJobs))];
   if (live.activity) parts.push(live.activity);
   return parts.join(" · ");
 }

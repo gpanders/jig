@@ -5,7 +5,7 @@
     const panes = workspace.panesOf(index);
     const focused = workspace.panes.get(tab.focused);
     const agent = focused?.agent ?? "";
-    const blocked = panes.some((pane) => pane.feed.status?.blocked != null || pane.connection.dialogs.length > 0);
+    const blocked = panes.some((pane) => pane.connection.dialogs.length > 0);
     return {
       label: focused?.connection.title(agent) || focused?.connection.agents.get(agent)?.name || "Untitled",
       blocked,

@@ -62,7 +62,7 @@ pub const programs = [_]Program{
                 .expect = "\"result\":",
             },
             .{
-                .until = "{\"method\":\"run_end\"",
+                .until = "{\"method\":\"idle\"",
                 .expect = "\"reason\":\"completed\"",
             },
         },

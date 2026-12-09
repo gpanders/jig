@@ -1,4 +1,5 @@
 import { SvelteSet } from "svelte/reactivity";
+import { type AgentRun, idleRun } from "../live.ts";
 import type { Agent, LiveState, LiveStatus, SessionEntry } from "../protocol.ts";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
@@ -62,6 +63,7 @@ export const sidebar = $state({
   viewing: null as string | null,
   agents: [] as Agent[],
   busyAgents: new Set<string>(),
+  runOf: ((_agent: string) => idleRun) as (agent: string) => AgentRun,
   agentsOpen: true,
   filter: "",
   sortBy: initialSort.by,

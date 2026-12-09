@@ -762,7 +762,7 @@ pub fn liveStatusJson(self: *Cores, arena: Allocator) ![]const u8 {
         const info = session_list.probeSocket(self.gpa, self.io, core.socket) orelse continue;
         defer info.deinit(self.gpa);
         if (info.id.len == 0) continue;
-        const st = liveStateAndActivity(info.status);
+        const st = liveOf(info);
         try jw.objectField(info.id);
         try jw.write(st);
     }
@@ -799,7 +799,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
         const info = session_list.probeSocket(self.gpa, self.io, core.socket) orelse continue;
         defer info.deinit(self.gpa);
         if (info.id.len == 0) continue;
-        const st = liveStateAndActivity(info.status);
+        const st = liveOf(info);
         const activity: ?[]const u8 = if (st.activity) |a| try arena.dupe(u8, a) else null;
 
         if (by_id.getPtr(info.id)) |entry| {
@@ -855,20 +855,14 @@ pub const Live = struct {
     pub const State = enum { working, idle, blocked, @"error" };
 };
 
-fn blockedActivity(reason: protocol.Status.Reason) []const u8 {
-    return switch (reason) {
-        .permission => "Waiting for permission",
-        .question => "Waiting for answer",
-        .auth => "Waiting for login",
+fn liveOf(info: protocol.SessionInfo) Live {
+    const text: ?[]const u8 = if (info.activity.len > 0) info.activity else null;
+    return switch (info.state) {
+        .idle => .{ .state = .idle, .activity = null },
+        .running => .{ .state = .working, .activity = text },
+        .waiting => .{ .state = .blocked, .activity = null },
+        .failed => .{ .state = .@"error", .activity = text },
     };
-}
-
-fn liveStateAndActivity(status: protocol.Status) Live {
-    const activity: ?[]const u8 = if (status.activity) |act| act.text else null;
-    if (status.blocked) |reason| return .{ .state = .blocked, .activity = blockedActivity(reason) };
-    if (status.run != null) return .{ .state = .working, .activity = activity };
-    if (status.failure) |failure| return .{ .state = .@"error", .activity = failure };
-    return .{ .state = .idle, .activity = null };
 }
 
 pub fn socketAccepts(io: Io, path: []const u8) bool {
@@ -986,21 +980,16 @@ fn gitRoot(arena: Allocator, io: Io, at: []const u8) Allocator.Error!?[]const u8
 const testing = std.testing;
 const helpers = @import("../testing.zig");
 
-test "web: liveStateAndActivity reports blocked reasons ahead of stale activity" {
-    const question = liveStateAndActivity(.{
-        .run = .{ .started_ms = 1 },
-        .activity = .{ .text = "Reading" },
-        .blocked = .question,
-    });
-    try testing.expectEqual(.blocked, question.state);
-    try testing.expectEqualStrings("Waiting for answer", question.activity.?);
+test "web: a live session shows its activity while it runs and its error after it fails" {
+    const working = liveOf(.{ .state = .running, .activity = "Reading" });
+    try testing.expectEqual(.working, working.state);
+    try testing.expectEqualStrings("Reading", working.activity.?);
 
-    const permission = liveStateAndActivity(.{
-        .run = .{ .started_ms = 1 },
-        .blocked = .permission,
-    });
-    try testing.expectEqual(.blocked, permission.state);
-    try testing.expectEqualStrings("Waiting for permission", permission.activity.?);
+    const failed = liveOf(.{ .state = .failed, .activity = "upstream overloaded" });
+    try testing.expectEqual(.@"error", failed.state);
+    try testing.expectEqualStrings("upstream overloaded", failed.activity.?);
+
+    try testing.expectEqual(null, liveOf(.{ .state = .waiting }).activity);
 }
 
 test "web: projectRoot resolves jj workspaces, git worktrees, subdirectories, and non-repos" {

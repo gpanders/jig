@@ -59,27 +59,17 @@ export interface Option { label: string; detail: string; hint: string; input: In
 
 export interface Input { value: string; placeholder: string }
 
-export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string; status: Status; model: string; level: Level | null; calls: number; active_ms: number }
-
-export interface Status { state: StatusState; run: StatusRun | null; activity: Activity | null; blocked: StatusReason | null; retry: StatusRetry | null; failure: string | null }
-
-export type StatusState = "idle" | "running";
-
-export interface StatusRun { started_ms: number }
-
-export interface Activity { text: string; progress: number | null }
-
-export type StatusReason = "permission" | "question" | "auth";
-
-export interface StatusRetry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
+export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string; model: string; level: Level | null; calls: number; active_ms: number }
 
 export interface Job { id: string; agent: string; call: string; tool: string; summary: string; progress: string; display: Block; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
 
 export type JobStatus = "completed" | "failed" | "stopped" | "exited" | "signal";
 
-export interface RunEnd { reason: RunEndReason; time: number }
+export interface Idle { agent: string; reason: IdleReason; time: number; error: string | null }
 
-export type RunEndReason = "completed" | "interrupted" | "failed" | "paused";
+export type IdleReason = "completed" | "interrupted" | "failed" | "paused";
+
+export interface Retry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
 
 export interface UiAction { name: string }
 
@@ -105,7 +95,9 @@ export type CheckedVerdict = "allow" | "deny";
 
 export interface RestartResult { pending: boolean; reason: string }
 
-export interface SessionInfo { id: string; cwd: string; title: string; preview: string; status: Status }
+export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string }
+
+export type SessionInfoState = "idle" | "running" | "waiting" | "failed";
 
 export interface SessionDetails { id: string; agent: string; agent_name: string; title: string; cwd: string; journal_path: string; journal_bytes: number | null; socket_path: string; pid: number; model: string; level: Level | null; clients: number; agents: number; active_agents: number; running_jobs: number; total_jobs: number; user_messages: number; assistant_messages: number; tool_calls: number; tool_results: number; compactions: number; usage: UsageReport | null }
 
@@ -151,10 +143,10 @@ export interface Notifications {
   job_end: { id: string; status: JobStatus; code: number | null; result: Array<Part>; ended_ms: number };
   job_remove: string;
   vars: unknown;
-  status: Status;
-  run_start: { time: number };
-  turn_end: { time: number };
-  run_end: RunEnd;
+  running: { agent: string; time: number };
+  idle: Idle;
+  activity: { agent: string; text: string; progress: number | null };
+  retry: { agent: string; retry: Retry | null };
   prompt_start: { id: number; time: number };
   prompts_returned: { count: number; text: string; images: Array<Image> };
   restart_pending: string;

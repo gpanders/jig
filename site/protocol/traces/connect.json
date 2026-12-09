@@ -39,14 +39,6 @@
       "name": "default",
       "title": "",
       "cwd": "/home/ada/project",
-      "status": {
-       "state": "idle",
-       "run": null,
-       "activity": null,
-       "blocked": null,
-       "retry": null,
-       "failure": null
-      },
       "model": "fake/fake",
       "level": null,
       "calls": 0,
@@ -80,21 +72,6 @@
    "method": "replay",
    "params": {
     "agent": "20260101T120000-5e55a1d0"
-   }
-  }
- },
- {
-  "from": "core",
-  "line": {
-   "method": "status",
-   "agent": "20260101T120000-5e55a1d0",
-   "params": {
-    "state": "idle",
-    "run": null,
-    "activity": null,
-    "blocked": null,
-    "retry": null,
-    "failure": null
    }
   }
  },

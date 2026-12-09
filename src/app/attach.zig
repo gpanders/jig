@@ -152,7 +152,7 @@ const SessionPool = struct {
                 .id = session.id,
                 .cwd = session.cwd,
                 .title = self.ui.rootTitle(),
-                .state = .fromStatus(self.ui.rootStatus()),
+                .state = self.ui.liveState(),
             };
             known_len = 1;
         };

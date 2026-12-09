@@ -673,11 +673,7 @@ const Clients = struct {
             .compaction,
             .queued_prompt,
             .prompt_start,
-            .run_start,
-            .turn_end,
-            .run_end,
             .prompts_returned,
-            .status,
             .actions,
             .usage,
             => true,
@@ -1112,13 +1108,13 @@ pub const Node = struct {
     compacting: bool = false,
     manual_compact: bool = false,
     activity_text: ?[]const u8 = null,
-    retry: ?protocol.Status.Retry = null,
-    /// Why its open dialogs block it, as its last status reported.
-    blocked: ?protocol.Status.Reason = null,
-    /// The activity that its last status reported.
+    retry: ?protocol.Retry = null,
+    /// The activity that its last `activity` reported.
     reported: ?Reported = null,
-    /// The state that its last status reported.
-    state: protocol.Status.State = .idle,
+    /// Whether it was last seen busy.
+    state: State = .idle,
+    /// How and when its last run in this core ended. Null before then.
+    ended: ?Ended = null,
     /// Whether the agent was last seen quiescent (no run, no running jobs, no pending input).
     quiescent: bool = true,
     /// The first error of its current or last run.
@@ -1136,6 +1132,10 @@ pub const Node = struct {
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
     stop_reason: ?[]const u8 = null,
+
+    const State = enum { idle, running };
+
+    const Ended = struct { reason: protocol.Idle.Reason, time: i64 };
 
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
@@ -1183,15 +1183,6 @@ pub const Node = struct {
         };
     }
 
-    /// Its status without the retry. Borrows from it.
-    fn statusView(self: *const Node) protocol.Status {
-        var now: protocol.Status = .{ .state = self.state, .blocked = self.loop.open_dialogs.blockedFor(self.id) };
-        if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
-        if (self.reported) |*shown| now.activity = .{ .text = shown.text(), .progress = shown.progress };
-        now.failure = self.failure;
-        return now;
-    }
-
     fn describe(self: *const Node) protocol.Agent {
         var agent: protocol.Agent = .{
             .id = self.id,
@@ -1200,7 +1191,6 @@ pub const Node = struct {
             .name = self.name,
             .title = self.title,
             .cwd = self.cwd,
-            .status = self.statusView(),
             .calls = self.calls,
             .active_ms = self.active_ms,
         };
@@ -1397,27 +1387,13 @@ const Dialogs = struct {
         return open.handler;
     }
 
-    /// Why the newest dialog blocks a run. Null when none is open.
-    fn blocked(self: *const Dialogs) ?protocol.Status.Reason {
-        if (self.open.items.len == 0) return null;
-        return reason(self.open.items[self.open.items.len - 1]);
-    }
-
-    /// Why the newest dialog that holds up the agent `id` blocks its run.
-    /// Null when none does.
-    fn blockedFor(self: *const Dialogs, id: []const u8) ?protocol.Status.Reason {
-        var left = self.open.items.len;
-        while (left > 0) {
-            left -= 1;
-            const open = self.open.items[left];
+    /// Whether an open dialog holds up the agent `id`.
+    fn holds(self: *const Dialogs, id: []const u8) bool {
+        for (self.open.items) |open| {
             const asker = open.dialog.agent;
-            if (asker.len == 0 or std.mem.eql(u8, protocol.bareId(asker), id)) return reason(open);
+            if (asker.len == 0 or std.mem.eql(u8, protocol.bareId(asker), id)) return true;
         }
-        return null;
-    }
-
-    fn reason(open: Open) protocol.Status.Reason {
-        return if (open.handler.deliver == Core.confirmReply) .permission else .question;
+        return false;
     }
 
     /// Copies of the open dialogs. Leaves out those that memory does not hold.
@@ -1686,7 +1662,6 @@ pub fn main(core: *Core, root: *Session) void {
             .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {
                 _ = self.open_dialogs.remove(self.core.gpa, index);
                 self.send(.{ .dialog_close = id });
-                self.showBlocked();
             },
             .jobs_changed => self.showStates(),
         }
@@ -1759,6 +1734,7 @@ fn resync(self: *Loop, serial: u32) void {
     const before = self.clients.focus(ui, null);
     defer self.clients.unfocus(before);
     self.send(.resync);
+    self.sendRunStates();
     self.greet(ui);
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
@@ -1917,10 +1893,55 @@ fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
     self.received(target, .{ .tool_progress = .{ .call_id = cid, .text = txt } });
 }
 
-fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Status.Retry) void {
+fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Retry) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = retry;
-    self.sendTo(agent, .{ .status = self.status(agent) catch return self.lose(agent, .status) });
+    self.sendRetry(agent);
+}
+
+fn sendRetry(self: *Loop, agent: *const Node) void {
+    const Retry = @FieldType(protocol.Message, "retry");
+    self.sendCopy(self.rootAgent(), .retry, Retry{ .agent = agent.id, .retry = agent.retry });
+}
+
+fn sendActivity(self: *Loop, agent: *const Node) void {
+    const Activity = @FieldType(protocol.Message, "activity");
+    var now: Activity = .{ .agent = agent.id };
+    if (agent.reported) |*shown| {
+        now.text = shown.text();
+        now.progress = shown.progress;
+    }
+    self.sendCopy(self.rootAgent(), .activity, now);
+}
+
+fn sendRunning(self: *Loop, agent: *const Node) void {
+    const Running = @FieldType(protocol.Message, "running");
+    self.sendCopy(self.rootAgent(), .running, Running{ .agent = agent.id, .time = agent.run_started_ms.? });
+}
+
+fn sendIdle(self: *Loop, agent: *const Node) void {
+    const ended = agent.ended.?;
+    self.sendCopy(self.rootAgent(), .idle, protocol.Idle{
+        .agent = agent.id,
+        .reason = ended.reason,
+        .time = ended.time,
+        .@"error" = agent.failure,
+    });
+}
+
+/// Sends the run state of each agent in the tree.
+fn sendRunStates(self: *Loop) void {
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| {
+        if (agent.run_started_ms != null) {
+            self.sendRunning(agent);
+            if (agent.retry != null) self.sendRetry(agent);
+        } else if (agent.ended != null) {
+            self.sendIdle(agent);
+        }
+        if (agent.reported != null) self.sendActivity(agent);
+    }
 }
 
 /// Updates `agent.reported` and returns whether it changed.
@@ -1939,26 +1960,9 @@ fn syncActivity(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-/// Sends the status of `agent` when its activity changed.
+/// Sends the activity of `agent` when it changed.
 fn showActivity(self: *Loop, agent: *Node) void {
-    if (self.syncActivity(agent)) self.sendStatus(agent);
-}
-
-fn sendStatus(self: *Loop, agent: *Node) void {
-    self.sendTo(agent, .{ .status = self.status(agent) catch return self.lose(agent, .status) });
-    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
-}
-
-/// Sends the status of each agent whose open dialogs changed why it is blocked.
-fn showBlocked(self: *Loop) void {
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
-        const now = self.open_dialogs.blockedFor(agent.id);
-        if (now == agent.blocked) continue;
-        agent.blocked = now;
-        self.sendStatus(agent);
-    }
+    if (self.syncActivity(agent)) self.sendActivity(agent);
 }
 
 /// The first agent of the tree that runs, or the root when none runs.
@@ -1988,14 +1992,27 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
         }
     }
     const title = self.core.titleOf("", gpa) catch &.{};
-    var now = self.status(self.runningAgent()) catch protocol.Status{};
-    now.blocked = self.open_dialogs.blocked();
+    const shown = self.runningAgent();
+    const state: protocol.SessionInfo.State = if (self.open_dialogs.open.items.len > 0)
+        .waiting
+    else if (shown.run_started_ms != null)
+        .running
+    else if (shown.failure != null)
+        .failed
+    else
+        .idle;
+    const text: []const u8 = switch (state) {
+        .running => if (shown.reported) |*now| now.text() else "",
+        .failed => shown.failure.?,
+        .idle, .waiting => "",
+    };
     return .{
         .id = id,
         .cwd = cwd,
         .title = title orelse &.{},
         .preview = preview,
-        .status = now,
+        .state = state,
+        .activity = gpa.dupe(u8, text) catch "",
     };
 }
 
@@ -2036,7 +2053,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.SessionDetails {
 
     var active_agents: u32 = 0;
     for (self.tree.all()) |node| {
-        if (node.run_started_ms != null or node.blocked != null) active_agents += 1;
+        if (node.run_started_ms != null or self.open_dialogs.holds(node.id)) active_agents += 1;
     }
 
     var running_jobs: u32 = 0;
@@ -2076,22 +2093,6 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.SessionDetails {
         .compactions = compactions,
         .usage = self.core.usageReport(agent.id),
     };
-}
-
-fn status(self: *Loop, agent: *const Node) error{OutOfMemory}!protocol.Status {
-    const gpa = self.core.gpa;
-    var now = try wire.own(protocol.Status, gpa, agent.statusView());
-    errdefer now.deinit(gpa);
-    if (agent.retry) |retry| {
-        now.retry = .{
-            .attempt = retry.attempt,
-            .max_attempts = retry.max_attempts,
-            .next_attempt_ms = retry.next_attempt_ms,
-            .reason = try gpa.dupe(u8, retry.reason),
-            .compaction = retry.compaction,
-        };
-    }
-    return now;
 }
 
 /// The state of the session for a UI that attaches. Leaves out what memory
@@ -2171,11 +2172,10 @@ fn observe(self: *Loop, agent: *const Node, message: protocol.Message) void {
     }
 }
 
-/// Keeps the first error of the run of `agent` for its status.
+/// Keeps the first error of the run of `agent` for its `idle`.
 fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
     if (notice.kind != .err or !agent.isActive() or agent.failure != null) return;
     agent.failure = self.core.gpa.dupe(u8, notice.text) catch return;
-    self.sendStatus(agent);
 }
 
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
@@ -2240,7 +2240,6 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
         if (self.stopping) break :show;
         self.open_dialogs.add(gpa, dialog, handler) catch break :show;
         self.send(.{ .dialog_open = dialog });
-        self.showBlocked();
         return;
     }
     const id = dialog.id;
@@ -2273,7 +2272,6 @@ fn cancelDialogs(self: *Loop) void {
         }
     }
     self.open_dialogs.open.clearRetainingCapacity();
-    self.showBlocked();
 }
 
 fn refreshCustomActions(self: *Loop) bool {
@@ -2535,29 +2533,26 @@ fn isQuiescent(self: *const Loop, agent: *const Node) bool {
 }
 
 /// The wire state of `agent`: `running` while busy, else `idle`.
-fn stateOf(agent: *const Node) protocol.Status.State {
+fn stateOf(agent: *const Node) Node.State {
     return if (isBusy(agent)) .running else .idle;
 }
 
-/// Sends the status and actions of `agent` when its state or quiescence changed.
+/// Sends the activity and actions of `agent` when its activity, state or
+/// quiescence changed.
 fn showState(self: *Loop, agent: *Node) void {
-    self.applyState(agent, false);
-}
-
-fn applyState(self: *Loop, agent: *Node, force_status: bool) void {
     const now = stateOf(agent);
     const now_quiescent = self.isQuiescent(agent);
     const state_changed = now != agent.state;
     const quiescence_changed = now_quiescent != agent.quiescent;
     const activity_changed = self.syncActivity(agent);
-    if (!state_changed and !quiescence_changed and !activity_changed and !force_status) return;
+    if (!state_changed and !quiescence_changed and !activity_changed) return;
     agent.state = now;
     agent.quiescent = now_quiescent;
     if (quiescence_changed and now_quiescent) {
         self.finishWork(agent);
         if (agent.parent != null) self.unload_pending = true;
     }
-    if (state_changed or activity_changed or force_status) self.sendStatus(agent);
+    if (activity_changed) self.sendActivity(agent);
     if (state_changed or quiescence_changed) self.publishFor(agent, false);
 }
 
@@ -2799,7 +2794,6 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             const handler = self.open_dialogs.remove(self.core.gpa, index);
             self.answer(reply, .dialog_reply);
             self.send(.{ .dialog_close = dialog_reply.id });
-            self.showBlocked();
             self.deliver(handler, dialog_reply);
         },
         .stop_job => |req| {
@@ -4309,9 +4303,6 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
     var out: Agent.Commands = .initBuffer(&buffer);
     var next: ?Agent.Event = initial;
     while (next) |event| {
-        if (event == .run and event.run == .turn_ended) {
-            self.sendTo(agent, .{ .turn_end = .{ .time = self.clock() } });
-        }
         const was_busy = agent.machine.busy();
         agent.machine.has_jobs = self.isWaiting(agent);
         out.clearRetainingCapacity();
@@ -4338,8 +4329,9 @@ fn startActivity(self: *Loop, agent: *Node) void {
         agent.calls = 0;
     }
     self.publish();
-    self.applyState(agent, true);
-    self.sendTo(agent, .{ .run_start = .{ .time = agent.run_started_ms.? } });
+    self.sendRunning(agent);
+    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
+    self.showState(agent);
 }
 
 fn stopActivity(self: *Loop, agent: *Node) void {
@@ -4358,7 +4350,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     agent.run_started_ms = null;
     agent.active_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
     agent.return_to = null;
-    const reason: protocol.RunEnd.Reason = if (agent.machine.paused_for_restart)
+    const reason: protocol.Idle.Reason = if (agent.machine.paused_for_restart)
         .paused
     else if (agent.machine.waiting_for_user or agent.machine.stopping)
         .interrupted
@@ -4366,9 +4358,12 @@ fn stopActivity(self: *Loop, agent: *Node) void {
         .failed
     else
         .completed;
+    agent.ended = .{ .reason = reason, .time = self.clock() };
+    agent.reported = null;
     self.publish();
-    self.applyState(agent, true);
-    self.sendTo(agent, .{ .run_end = .{ .reason = reason, .time = self.clock() } });
+    self.sendIdle(agent);
+    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
+    self.showState(agent);
 }
 
 fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Agent.Event {
@@ -5157,7 +5152,7 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
             }
         }
     }
-    if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| self.lose(self.rootAgent(), .status);
+    if (fresh) self.sendRunStates();
     if (self.core.usageReport(agent.id)) |report| self.send(.{ .usage = report });
     self.sendActions(agent);
     if (!fresh) self.sendUnseenTo(peer, agent.id);

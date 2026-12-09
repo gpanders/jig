@@ -4,7 +4,7 @@ export type Kind =
   | "thinking"
   | "tool_one"
   | "tool_two"
-  | "status"
+  | "activity"
   | "response"
   | "resync";
 
@@ -13,7 +13,7 @@ const kinds: Kind[] = [
   "thinking",
   "tool_one",
   "tool_two",
-  "status",
+  "activity",
   "response",
   "resync",
 ];

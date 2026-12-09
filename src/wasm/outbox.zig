@@ -17,7 +17,7 @@ const Message = protocol.Message;
 const gpa = std.heap.wasm_allocator;
 
 /// The messages that `put` can queue.
-const Kind = enum { text, thinking, tool_one, tool_two, status, response, resync };
+const Kind = enum { text, thinking, tool_one, tool_two, activity, response, resync };
 
 const words = [_][]const u8{ "The ", "quick ", "brown ", "fox ", "jumps ", "over ", "the ", "lazy ", "dog. " };
 
@@ -79,7 +79,7 @@ fn message(kind: Kind) Message {
         .thinking => .{ .thinking_delta = dupe(word) },
         .tool_one => .{ .tool_output = .{ .call_id = dupe("1"), .text = dupe("line\n") } },
         .tool_two => .{ .tool_output = .{ .call_id = dupe("2"), .text = dupe("line\n") } },
-        .status => .{ .status = .{} },
+        .activity => .{ .activity = .{ .agent = dupe("s"), .text = dupe(word) } },
         .response => .{ .response = .{ .id = count, .outcome = .{ .result = .submit } } },
         .resync => .resync,
     };

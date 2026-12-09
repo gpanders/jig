@@ -108,58 +108,21 @@ pub const Activity = struct {
     progress: ?u8 = null,
 };
 
-/// The status of an agent.
-pub const Status = struct {
-    state: State = .idle,
-    /// Its run. Null while it has none.
-    run: ?Run = null,
-    /// Its current activity. Null when idle.
-    activity: ?Activity = null,
-    /// Why a run in the tree waits for the user. Null when none waits.
-    blocked: ?Reason = null,
-    /// Its retry state. Null when not retrying.
-    retry: ?Retry = null,
-    /// The first error of its current or last run. Null when that run
-    /// had none.
-    failure: ?[]const u8 = null,
+/// A retry of a failed model request.
+pub const Retry = struct {
+    /// 1-based attempt number.
+    attempt: u8,
+    /// Maximum number of retries before failing.
+    max_attempts: u8,
+    /// When the next attempt starts, in Unix milliseconds. Null when the
+    /// wait has ended and the retry request is in flight.
+    next_attempt_ms: ?i64 = null,
+    /// Short description of the failure that triggered this retry.
+    reason: []const u8,
+    /// Whether this retry is for a compaction summary request.
+    compaction: bool = false,
 
-    pub const State = enum {
-        /// It has no active run.
-        idle,
-        /// It has an active run.
-        running,
-    };
-
-    pub const Run = struct {
-        /// When the run started, in Unix milliseconds.
-        started_ms: i64,
-    };
-
-    pub const Retry = struct {
-        /// 1-based attempt number.
-        attempt: u8,
-        /// Maximum number of retries before failing.
-        max_attempts: u8,
-        /// When the next attempt starts, in Unix milliseconds. Null when the
-        /// wait has ended and the retry request is in flight.
-        next_attempt_ms: ?i64 = null,
-        /// Short description of the failure that triggered this retry.
-        reason: []const u8,
-        /// Whether this retry is for a compaction summary request.
-        compaction: bool = false,
-
-        pub fn deinit(self: Retry, gpa: std.mem.Allocator) void {
-            owned.deinit(gpa, self);
-        }
-    };
-
-    pub const Reason = enum {
-        permission,
-        question,
-        auth,
-    };
-
-    pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: Retry, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
 };
@@ -248,8 +211,6 @@ pub const Agent = struct {
     title: []const u8,
     /// Its working directory.
     cwd: []const u8,
-    /// Its status, with no retry.
-    status: Status = .{},
     /// Its model as `provider/name`. Empty when no model can be used.
     model: []const u8 = "",
     /// Its reasoning level. Null when its model does not reason.
@@ -468,7 +429,21 @@ pub const SessionInfo = struct {
     cwd: []const u8 = "",
     title: []const u8 = "",
     preview: []const u8 = "",
-    status: Status = .{},
+    state: State = .idle,
+    /// The activity of a running agent, or the error of a failed run.
+    /// Empty when there is none.
+    activity: []const u8 = "",
+
+    pub const State = enum {
+        /// No agent runs.
+        idle,
+        /// An agent runs.
+        running,
+        /// A dialog waits for the user.
+        waiting,
+        /// No agent runs and the root agent's last run failed.
+        failed,
+    };
 
     pub fn deinit(self: SessionInfo, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
@@ -504,11 +479,14 @@ pub const SessionDetails = struct {
     }
 };
 
-/// Why an agent's run ended.
-pub const RunEnd = struct {
+/// An agent's run ended and the agent waits for input.
+pub const Idle = struct {
+    agent: []const u8,
     reason: Reason,
-    /// Unix milliseconds.
+    /// When the run ended, in Unix milliseconds.
     time: i64,
+    /// The first error of the run. Null when the run had none.
+    @"error": ?[]const u8 = null,
 
     pub const Reason = enum {
         completed,
@@ -689,17 +667,22 @@ pub const Message = union(enum) {
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
-    /// The subscribed agent's status. Sent on `subscribe`, on `resync`, and
-    /// when it changes. A run starts before its `prompt_start`.
-    status: Status,
-    /// A run started on the subscribed agent. `time` is when the run started,
-    /// in Unix milliseconds. Sent before `prompt_start`.
-    run_start: struct { time: i64 },
-    /// One turn (model request, reply, and tool calls) ended on the subscribed
-    /// agent. `time` is in Unix milliseconds.
-    turn_end: struct { time: i64 },
-    /// A run ended on the subscribed agent.
-    run_end: RunEnd,
+    /// The agent `agent` started a run at `time`, in Unix milliseconds.
+    /// Comes before the run's `prompt_start`. Every subscriber receives it.
+    /// A client's first subscription receives it for each running agent.
+    running: struct { agent: []const u8, time: i64 },
+    /// The run of `agent` ended, which ends its activity and its retry.
+    /// Every subscriber receives it. A client's first subscription receives
+    /// it for each idle agent that ran in this core.
+    idle: Idle,
+    /// The current activity of `agent`, such as "Working". Empty `text`
+    /// ends it. Every subscriber receives it when it changes. A client's
+    /// first subscription receives it for each agent with an activity.
+    activity: struct { agent: []const u8, text: []const u8 = "", progress: ?u8 = null },
+    /// `agent` retries a failed model request. A null `retry` ends the
+    /// retry. Every subscriber receives it when it changes. A client's first
+    /// subscription receives it for each agent that retries.
+    retry: struct { agent: []const u8, retry: ?Retry = null },
     /// The queued prompt `id` left the subscribed agent's queue and entered
     /// the conversation. `time` is when the session recorded it, in Unix
     /// milliseconds.
@@ -764,10 +747,11 @@ pub const Request = struct {
         /// When the sender is attached, the response is the last message
         /// the core sends to it.
         detach,
-        /// Subscribes the sender to live events for a live agent: its status,
-        /// actions, and future transcript messages. Does not replay past history
-        /// (use `replay` for that). A client with a subscription is a subscriber
-        /// and receives session-wide messages once. An agent's id is
+        /// Subscribes the sender to live events for a live agent: its actions
+        /// and future transcript messages. Does not replay past history (use
+        /// `replay` for that). A client with a subscription is a subscriber
+        /// and receives session-wide messages once. Its first subscription
+        /// starts with the lifecycle state of every agent. An agent's id is
         /// `<session id>/<n>`, or `<session id>` alone for the root.
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.

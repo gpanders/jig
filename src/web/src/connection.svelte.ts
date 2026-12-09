@@ -1,6 +1,7 @@
 import { SvelteMap } from "svelte/reactivity";
 import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
+import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
 import type { Agent, Attached, Dialog, Job, Level, Session, SessionChoice } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
@@ -26,6 +27,8 @@ export class Connection {
   models = $state<SessionChoice[]>([]);
   jobs = $state(new SvelteMap<string, Job>());
   dialogs = $state<Dialog[]>([]);
+  /** The run state of each agent that is running or that ended a run, by agent ID. */
+  runs = $state(new SvelteMap<string, AgentRun>());
   /** Replaces the status line, for states of the connection. */
   line = $state<{ text: string; kind: string } | null>({ text: "connecting", kind: "" });
   restartPending = $state("");
@@ -81,6 +84,7 @@ export class Connection {
     feed = new Feed(key, (cursor, failed) =>
       this.request("replay", { agent: key, before: cursor, limit: REPLAY_PAGE }, (_, error) => error && failed()));
     feed.selection = this.#selectionOf(key);
+    feed.running = this.runs.get(key)?.started_ms != null;
     this.feeds.set(key, feed);
     if (this.#live) this.#subscribe(feed);
     return feed;
@@ -109,6 +113,22 @@ export class Connection {
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
   }
 
+  /** The agent's run, and whether one of its dialogs waits for an answer. */
+  run(agent: string): AgentRun {
+    const key = rootId(agent);
+    const waiting = this.dialogs.some((dialog) => rootId(dialog.agent) === key);
+    const run = this.runs.get(key) ?? idleRun;
+    return waiting === run.waiting ? run : { ...run, waiting };
+  }
+
+  #updateRun(agent: string, change: Partial<AgentRun>) {
+    const key = rootId(agent);
+    const run = { ...(this.runs.get(key) ?? idleRun), ...change };
+    this.runs.set(key, run);
+    const feed = this.feeds.get(key);
+    if (feed && feed.running !== (run.started_ms != null)) feed.setRunning(run.started_ms != null);
+  }
+
   hasRunningJobs(agent: string): boolean {
     const target = rootId(agent);
     for (const job of this.jobs.values()) {
@@ -121,9 +141,8 @@ export class Connection {
   disconnect() {
     this.#live = false;
     this.dialogs = [];
-    for (const feed of this.feeds.values()) {
-      feed.setStatus({ state: "idle", run: null, activity: null, blocked: null, retry: null, failure: null });
-    }
+    this.runs.clear();
+    for (const feed of this.feeds.values()) feed.setRunning(false);
   }
 
   /** Starts again before the core attaches, as on a new event stream. */
@@ -203,7 +222,32 @@ export class Connection {
       case "resync":
         for (const feed of this.feeds.values()) feed.clear();
         this.jobs.clear();
+        this.runs.clear();
         break;
+      case "running":
+        this.#updateRun(message.params.agent, {
+          started_ms: message.params.time,
+          activity: null,
+          retry: null,
+          failure: null,
+        });
+        this.line = null;
+        break;
+      case "idle":
+        this.#updateRun(message.params.agent, {
+          started_ms: null,
+          activity: null,
+          retry: null,
+          failure: message.params.reason === "failed" ? firstLine(message.params.error ?? "") || "failed" : null,
+        });
+        if (!message.params.agent.includes("/")) listSessions();
+        break;
+      case "activity": {
+        const { text, progress } = message.params;
+        this.#updateRun(message.params.agent, { activity: text ? { text, progress } : null });
+        break;
+      }
+      case "retry": this.#updateRun(message.params.agent, { retry: message.params.retry }); break;
       case "session":
         if (this.session) this.session = { ...this.session, ...message.params };
         listSessions();
@@ -268,16 +312,6 @@ export class Connection {
         break;
       case "usage": feed.usage = message.params; break;
       case "actions": feed.available = new SvelteMap(message.params.map((action) => [action.name, action])); break;
-      case "status":
-        feed.setStatus(message.params);
-        this.line = null;
-        break;
-      case "run_start":
-      case "turn_end":
-        break;
-      case "run_end":
-        listSessions();
-        break;
       default: return false;
     }
     return true;
@@ -293,4 +327,9 @@ export class Connection {
   #openDialog(dialog: Dialog) {
     if (!this.dialogs.some((open) => open.id === dialog.id)) this.dialogs.push(dialog);
   }
+}
+
+function firstLine(text: string): string {
+  const end = text.indexOf("\n");
+  return end < 0 ? text : text.slice(0, end);
 }

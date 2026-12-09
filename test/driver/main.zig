@@ -153,7 +153,7 @@ fn settle(arena: Allocator, io: Io, dir: []const u8, timeout: Io.Duration) !void
     const began = Io.Clock.awake.now(io);
     while (true) {
         const connection = try Connection.open(arena, io, dir);
-        const idle = connection.allIdle();
+        const idle = try connection.idle(arena);
         connection.close(io);
         if (idle) return;
         if (began.untilNow(io, .awake).nanoseconds > timeout.nanoseconds) return error.Timeout;
@@ -497,13 +497,18 @@ const Connection = struct {
         return arena.dupe(u8, line);
     }
 
-    fn allIdle(connection: *const Connection) bool {
-        for (connection.agents) |agent| {
-            const status = agent.object.get("status") orelse return false;
-            const current = status.object.get("state") orelse return false;
-            if (current != .string or !std.mem.eql(u8, current.string, "idle")) return false;
-        }
-        return true;
+    /// Whether no agent of the session runs or waits for an answer.
+    fn idle(connection: *Connection, arena: Allocator) !bool {
+        const reply = try std.json.parseFromSliceLeaky(
+            Value,
+            arena,
+            try connection.call(arena, "\"method\":\"status\"}"),
+            .{},
+        );
+        const result = reply.object.get("result") orelse return error.InvalidReply;
+        const current = result.object.get("state") orelse return error.InvalidReply;
+        if (current != .string) return error.InvalidReply;
+        return std.mem.eql(u8, current.string, "idle") or std.mem.eql(u8, current.string, "failed");
     }
 };
 
@@ -578,7 +583,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
         \\{"method":"attach","params":{"version":1,"name":"recorder"}}
         \\{"method":"subscribe","params":"SESSION"}
         \\{"method":"submit","params":{"agent":"SESSION","text":"ping"}}
-        \\{"until":"run_end"}
+        \\{"until":"idle"}
     });
     const recorded = try record(arena, io, dir, script);
     var lines = std.mem.splitScalar(u8, recorded, '\n');
@@ -590,7 +595,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     try testing.expect(std.mem.find(u8, recorded, "{\"from\":\"core\",\"line\":{\"id\":3,\"result\":null}}") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"method\":\"text_delta\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"params\":\"pong\"") != null);
-    try testing.expect(std.mem.endsWith(u8, recorded, "}}") and std.mem.find(u8, lines.rest(), "\"run_end\"") != null);
+    try testing.expect(std.mem.endsWith(u8, recorded, "}}") and std.mem.find(u8, lines.rest(), "\"idle\"") != null);
 
     const shown = try screen(arena, io, dir, driver_options.jig_exe, parseSize("60x20").?, "pong");
     try testing.expect(std.mem.find(u8, shown, "ping") != null);

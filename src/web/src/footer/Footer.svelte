@@ -10,11 +10,12 @@
   const feed = $derived(pane.feed);
   const connection = $derived(pane.connection);
 
-  const retry = $derived(feed.status?.retry ?? null);
+  const run = $derived(connection.run(pane.agent));
+  const retry = $derived(run.retry);
   const waiting = $derived(retry?.next_attempt_ms != null);
-  const started = $derived(feed.status?.run?.started_ms ?? null);
+  const started = $derived(run.started_ms);
   const retryClock = ticker(() => waiting, 250);
-  const runClock = ticker(() => feed.running && !feed.status?.blocked && !feed.status?.activity);
+  const runClock = ticker(() => feed.running && !run.waiting && !run.activity);
 
   const retryText = $derived.by(() => {
     if (!retry) return "";
@@ -28,10 +29,9 @@
 
   const line = $derived.by(() => {
     if (connection.line) return connection.line;
-    const status = feed.status;
-    if (status?.blocked) return { text: `Waiting: ${status.blocked}`, kind: "blocked" };
-    if (status?.activity) {
-      const { text, progress } = status.activity;
+    if (run.waiting) return { text: "Waiting for input", kind: "blocked" };
+    if (run.activity) {
+      const { text, progress } = run.activity;
       return { text: progress == null ? text : `${text} ${progress}%`, kind: "working" };
     }
     if (feed.running) {

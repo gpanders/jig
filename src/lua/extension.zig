@@ -11666,7 +11666,7 @@ test "Lua tool and hook participate in an agent run" {
             .response,
             .response,
             .response,
-            .status,
+            .running,
             .prompt_start,
             .reply_start,
             .tool_call,
@@ -11675,7 +11675,7 @@ test "Lua tool and hook participate in an agent run" {
             .tool_result,
             .reply_start,
             .text_delta,
-            .status,
+            .idle,
         },
         try log.tags(arena),
     );
