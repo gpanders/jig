@@ -115,7 +115,7 @@ jig.sandbox = {
 - A dialog that the function returns closes when the command exits. It stays open when only the `bash` call ends.
 - The function yields on waiting calls (such as `jig.exec`) without blocking the UI or other hooks.
 - The function may return `nil` (use base rules), `"deny"`, `{ "deny", { reason? } }`, `"ask"`, `{ "ask", rules }`, a dialog handle (from `jig.ui.dialog`), `{ dialog, rules }`, or a rules table. It cannot return another function.
-- When returning a dialog, a `nil` callback result allows the command with base rules (or `rules` for `{ dialog, rules }`). Without a callback, any answer allows it. A string result or a cancel denies the command.
+- When returning a dialog, a `nil` result from the dialog's `execute` function allows the command with base rules (or `rules` for `{ dialog, rules }`). Without `execute`, any answer allows it. A string result or a cancel denies the command.
 - If the command exits while the function or dialog waits, Jig stops the wait and closes the dialog.
 - If the function raises an error or returns an invalid value, Jig denies the command. Jig also reports the error as a notice and writes it to the command's standard error.
 

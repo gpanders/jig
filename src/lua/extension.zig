@@ -4835,18 +4835,14 @@ fn pushAnswer(state: State, entry: c_int, answer: dialogs.Answer) void {
         .chosen => |chosen| chosen,
         .cancel => return c.lua_pushnil(state),
     };
-    _ = c.lua_getfield(state, entry, "questions");
-    const questions = c.lua_gettop(state);
-    const count = c.lua_rawlen(state, questions);
-    _ = c.lua_getfield(state, entry, "many");
-    const many = c.lua_toboolean(state, -1) != 0;
-    c.lua_settop(state, questions);
-    if (many) c.lua_createtable(state, @intCast(count), 0);
+    _ = c.lua_getfield(state, entry, "items");
+    const items = c.lua_gettop(state);
+    const count = c.lua_rawlen(state, items);
+    c.lua_createtable(state, @intCast(count), 0);
     for (0..count) |index| {
-        _ = c.lua_rawgeti(state, questions, @intCast(index + 1));
+        _ = c.lua_rawgeti(state, items, @intCast(index + 1));
         pushQuestionAnswer(state, if (index < chosen.len) chosen[index] else &.{});
         dropSecond(state);
-        if (!many) break;
         c.lua_rawseti(state, -2, @intCast(index + 1));
     }
     dropSecond(state);
@@ -4942,26 +4938,22 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const arena = host.jobArena();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    c.lua_settop(state, 2);
-    const has_fn = c.lua_type(state, 2) == c.LUA_TFUNCTION;
-    if (!has_fn and c.lua_type(state, 2) != c.LUA_TNIL) {
-        lua.raise(state, "jig.ui.dialog: the last argument must be a function", .{});
+    c.lua_settop(state, 1);
+    const activity = textField(state, arena, 1, "jig.ui.dialog", "activity", false) orelse "";
+    const execute = c.lua_getfield(state, 1, "execute");
+    const has_fn = execute == c.LUA_TFUNCTION;
+    if (!has_fn and execute != c.LUA_TNIL) {
+        lua.raise(state, "jig.ui.dialog: execute must be a function", .{});
     }
-    const many = c.lua_getfield(state, 1, "options") == c.LUA_TNIL;
-    c.lua_settop(state, 2);
-    if (many) {
-        c.lua_pushvalue(state, 1);
-    } else {
-        c.lua_createtable(state, 1, 0);
-        c.lua_pushvalue(state, 1);
-        c.lua_rawseti(state, -2, 1);
+    if (c.lua_getfield(state, 1, "items") != c.LUA_TTABLE) {
+        lua.raise(state, "jig.ui.dialog: items must be a list", .{});
     }
     const list = c.lua_gettop(state);
     const questions = arena.alloc(dialogs.Question, c.lua_rawlen(state, list)) catch outOfMemory(state);
-    if (questions.len == 0) lua.raise(state, "jig.ui.dialog: a dialog needs a question", .{});
+    if (questions.len == 0) lua.raise(state, "jig.ui.dialog: a dialog needs an item", .{});
     for (questions, 1..) |*question, number| {
         if (c.lua_rawgeti(state, list, @intCast(number)) != c.LUA_TTABLE) {
-            lua.raise(state, "jig.ui.dialog: question {d} must be a table", .{number});
+            lua.raise(state, "jig.ui.dialog: item {d} must be a table", .{number});
         }
         question.* = readQuestion(state, arena, c.lua_gettop(state), number);
         c.lua_settop(state, list);
@@ -4975,7 +4967,7 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         active.agent orelse ""
     else
         "";
-    const dialog: dialogs.Dialog = .{ .id = 0, .agent = asker, .questions = questions };
+    const dialog: dialogs.Dialog = .{ .id = 0, .agent = asker, .activity = activity, .questions = questions };
     const id: u32 = if (host.core.open_dialog) |open|
         open(host.core.ctx, dialog, host.dialogHandler()) catch outOfMemory(state)
     else
@@ -5007,10 +4999,8 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
     c.lua_createtable(state, 0, 4);
     c.lua_pushvalue(state, list);
-    c.lua_setfield(state, -2, "questions");
+    c.lua_setfield(state, -2, "items");
     if (asker.len > 0) setString(state, "agent", asker);
-    c.lua_pushboolean(state, @intFromBool(many));
-    c.lua_setfield(state, -2, "many");
     if (has_fn) {
         c.lua_pushvalue(state, 2);
         c.lua_setfield(state, -2, "fn");
@@ -5022,7 +5012,7 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
 
 /// Reads question `number` of a dialog from the table at `at`.
 fn readQuestion(state: State, arena: Allocator, at: c_int, number: usize) dialogs.Question {
-    const who = "jig.ui.dialog: a question";
+    const who = "jig.ui.dialog: an item";
     var question: dialogs.Question = .{
         .header = textField(state, arena, at, who, "header", false) orelse "",
         .multiple = boolField(state, at, who, "multiple") orelse false,
@@ -5034,7 +5024,7 @@ fn readQuestion(state: State, arena: Allocator, at: c_int, number: usize) dialog
     c.lua_settop(state, at);
 
     if (c.lua_getfield(state, at, "options") != c.LUA_TTABLE) {
-        lua.raise(state, "jig.ui.dialog: question {d} needs a list of options", .{number});
+        lua.raise(state, "jig.ui.dialog: item {d} needs a list of options", .{number});
     }
     const options = arena.alloc(dialogs.Option, c.lua_rawlen(state, -1)) catch outOfMemory(state);
     for (options, 1..) |*option, place| {
@@ -5043,7 +5033,7 @@ fn readQuestion(state: State, arena: Allocator, at: c_int, number: usize) dialog
             c.LUA_TTABLE => option.* = readOption(state, arena, c.lua_gettop(state)),
             else => lua.raise(
                 state,
-                "jig.ui.dialog: option {d} of question {d} must be a string or a table with label",
+                "jig.ui.dialog: option {d} of item {d} must be a string or a table with label",
                 .{ place, number },
             ),
         }
@@ -11166,15 +11156,15 @@ test "a dialog function waits for a command while other Lua code runs" {
     try gate.init(&t);
     defer gate.deinit();
     try t.loadClean(
-        \\jig.ui.dialog({ text = "Sure?", options = { "Yes", "No" } }, function(_, choice)
-        \\  answer = choice == "Yes" and jig.exec(gate).code
-        \\end)
+        \\jig.ui.dialog { items = { { text = "Sure?", options = { "Yes", "No" } } }, execute = function(_, answer)
+        \\  result = answer[1] == "Yes" and jig.exec(gate).code
+        \\end }
     );
     const yes: dialogs.Reply = .{ .id = 1, .answer = pickOption(0) };
     var answering = try testing.io.concurrent(deliver, .{ &t, yes });
     try gate.open(&t);
     answering.await(testing.io);
-    try t.loadClean("assert(answer == 0, answer)");
+    try t.loadClean("assert(result == 0, result)");
     try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
 }
 
@@ -11191,15 +11181,18 @@ test "dialogs preserve non-UTF-8 text and item values" {
         t.host.core = fake.coreHooks();
 
         try t.loadClean(
-            \\jig.ui.dialog({
-            \\  header = "t\xff",
-            \\  text = "q\xff",
-            \\  options = {
-            \\    "a\xff",
-            \\    { label = "b\xff", detail = "d\xff" },
-            \\    { label = "c", input = { value = "v\xff", placeholder = "p\xff" } },
-            \\  },
-            \\}, function(_, value) picked = value end)
+            \\jig.ui.dialog {
+            \\  items = { {
+            \\    header = "t\xff",
+            \\    text = "q\xff",
+            \\    options = {
+            \\      "a\xff",
+            \\      { label = "b\xff", detail = "d\xff" },
+            \\      { label = "c", input = { value = "v\xff", placeholder = "p\xff" } },
+            \\    },
+            \\  } },
+            \\  execute = function(_, answer) picked = answer[1] end,
+            \\}
         );
         const question = fake.opened.items[0].questions[0];
         try testing.expectEqualStrings("t\u{FFFD}", question.header);
@@ -11227,27 +11220,32 @@ test "a dialog that jig cannot read is an error that says why" {
         t.host.core = fake.coreHooks();
         const wrong = [_]struct { []const u8, []const u8 }{
             .{
-                "jig.ui.dialog({ options = { true } })",
-                "jig.ui.dialog: option 1 of question 1 must be a string or a table with label",
+                "jig.ui.dialog { items = { { options = { true } } } }",
+                "jig.ui.dialog: option 1 of item 1 must be a string or a table with label",
             },
             .{
-                "jig.ui.dialog({ text = true, options = {} })",
+                "jig.ui.dialog { items = { { text = true, options = {} } } }",
                 "jig.ui.dialog: a text must be a string, a span or a list of spans",
             },
-            .{ "jig.ui.dialog({ options = {} }, 1)", "jig.ui.dialog: the last argument must be a function" },
-            .{ "jig.ui.dialog({})", "jig.ui.dialog: a dialog needs a question" },
-            .{ "jig.ui.dialog({ { options = {} }, 2 })", "jig.ui.dialog: question 2 must be a table" },
-            .{ "jig.ui.dialog({ {} })", "jig.ui.dialog: question 1 needs a list of options" },
             .{
-                "jig.ui.dialog({ options = { { label = 'a', input = 1 } } })",
+                "jig.ui.dialog { items = { { options = {} } }, execute = 1 }",
+                "jig.ui.dialog: execute must be a function",
+            },
+            .{ "jig.ui.dialog {}", "jig.ui.dialog: items must be a list" },
+            .{ "jig.ui.dialog { items = {} }", "jig.ui.dialog: a dialog needs an item" },
+            .{ "jig.ui.dialog { items = { { options = {} }, 2 } }", "jig.ui.dialog: item 2 must be a table" },
+            .{ "jig.ui.dialog { items = { {} } }", "jig.ui.dialog: item 1 needs a list of options" },
+            .{ "jig.ui.dialog { items = { {} }, activity = true }", "jig.ui.dialog: activity must be a string" },
+            .{
+                "jig.ui.dialog { items = { { options = { { label = 'a', input = 1 } } } } }",
                 "jig.ui.dialog: an option: input must be a boolean or a table",
             },
             .{
-                "local d = jig.ui.dialog({ options = { 'a' } }); d.id = -1; d:close()",
+                "local d = jig.ui.dialog { items = { { options = { 'a' } } } }; d.id = -1; d:close()",
                 "the handle of a dialog is needed, as in dialog:close()",
             },
             .{
-                "local d = jig.ui.dialog({ options = { 'a' } }); d.id = 1.5; d:close()",
+                "local d = jig.ui.dialog { items = { { options = { 'a' } } } }; d.id = 1.5; d:close()",
                 "the handle of a dialog is needed, as in dialog:close()",
             },
         };
@@ -11276,25 +11274,42 @@ test "the dialogs answer through their function once" {
 
         try t.loadClean(
             \\answers = { count = 0 }
-            \\jig.ui.dialog({ options = { "a", { label = "b", value = "bee" } } }, function(_, value)
-            \\  answers.picked = value
-            \\  answers.count = answers.count + 1
-            \\end)
-            \\jig.ui.dialog({ options = { { label = "Name", input = true } } }, function(_, text) answers.typed = text
-            \\  end)
-            \\jig.ui.dialog({ options = { "c" } }, function(_, value) answers.cancelled = value == nil end)
-            \\jig.ui.dialog({
-            \\  multiple = true,
-            \\  options = { "x", { label = "y", value = 2 }, { label = "Other", input = true } },
-            \\}, function(_, values) answers.many = table.concat(values, ",") end)
-            \\jig.ui.dialog({
-            \\  { options = { "red", "blue" } },
-            \\  { options = { "S", "M" }, multiple = true },
-            \\  { options = { "late" } },
-            \\}, function(_, list)
-            \\  answers.color, answers.sizes, answers.late = list[1], #list[2], list[3]
-            \\end)
-            \\jig.ui.dialog({ options = { "e" } }, function(_, value) answers.oob = value == nil end)
+            \\jig.ui.dialog {
+            \\  items = { { options = { "a", { label = "b", value = "bee" } } } },
+            \\  execute = function(_, answer)
+            \\    answers.picked = answer[1]
+            \\    answers.count = answers.count + 1
+            \\  end,
+            \\}
+            \\jig.ui.dialog {
+            \\  items = { { options = { { label = "Name", input = true } } } },
+            \\  execute = function(_, answer) answers.typed = answer[1] end,
+            \\}
+            \\jig.ui.dialog {
+            \\  items = { { options = { "c" } } },
+            \\  execute = function(_, answer) answers.cancelled = answer == nil end,
+            \\}
+            \\jig.ui.dialog {
+            \\  items = { {
+            \\    multiple = true,
+            \\    options = { "x", { label = "y", value = 2 }, { label = "Other", input = true } },
+            \\  } },
+            \\  execute = function(_, answer) answers.many = table.concat(answer[1], ",") end,
+            \\}
+            \\jig.ui.dialog {
+            \\  items = {
+            \\    { options = { "red", "blue" } },
+            \\    { options = { "S", "M" }, multiple = true },
+            \\    { options = { "late" } },
+            \\  },
+            \\  execute = function(_, answer)
+            \\    answers.color, answers.sizes, answers.late = answer[1], #answer[2], answer[3]
+            \\  end,
+            \\}
+            \\jig.ui.dialog {
+            \\  items = { { options = { "e" } } },
+            \\  execute = function(_, answer) answers.oob = answer[1] == nil end,
+            \\}
         );
         deliver(&t, .{ .id = 1, .answer = pickOption(1) });
         deliver(&t, .{ .id = 2, .answer = .{ .chosen = &.{&.{.{ .index = 0, .text = "Ann" }}} } });
@@ -11317,7 +11332,7 @@ test "the dialogs answer through their function once" {
         try t.loadClean("assert(answers.count == 1 and answers.picked == 'bee')");
         try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
 
-        try t.loadClean("local d = jig.ui.dialog({ options = { 'note' } }); d:close(); d:close()");
+        try t.loadClean("local d = jig.ui.dialog { items = { { options = { 'note' } } } }; d:close(); d:close()");
         try testing.expectEqualDeep(@as([]const u32, &.{7}), fake.closed.items);
     }
 }
@@ -11344,7 +11359,10 @@ test "a dialog's function gets the context of the agent that opened the dialog" 
         t.host.core.agent_metadata = Agents.metadata;
         try t.loadClean(
             \\jig.tool { name = "ask", execute = function()
-            \\  jig.ui.dialog({ options = { "a" } }, function(ctx) seen = ctx.agent and ctx.agent.id end)
+            \\  jig.ui.dialog {
+            \\    items = { { options = { "a" } } },
+            \\    execute = function(ctx) seen = ctx.agent and ctx.agent.id end,
+            \\  }
             \\  return "asked"
             \\end }
         );
@@ -11371,16 +11389,19 @@ test "a tool waits for the answers of its dialogs" {
             \\jig.tool {
             \\  name = "pick",
             \\  execute = function()
-            \\    local letter = jig.ui.dialog({ options = { "a", { label = "b", value = "bee" } } }, function(_, value)
-            \\      heard = value
-            \\    end):wait()
-            \\    local name = jig.ui.dialog({ options = { { label = "Name", input = true } } }):wait()
-            \\    return tostring(letter) .. " " .. tostring(name)
+            \\    local letter = jig.ui.dialog({
+            \\      items = { { options = { "a", { label = "b", value = "bee" } } } },
+            \\      execute = function(_, answer) heard = answer[1] end,
+            \\    }):wait()
+            \\    local name = jig.ui.dialog({ items = { { options = { { label = "Name", input = true } } } } }):wait()
+            \\    return tostring(letter[1]) .. " " .. tostring(name)
             \\  end,
             \\}
             \\jig.tool {
             \\  name = "hold",
-            \\  execute = function() return tostring(jig.ui.dialog({ text = "Go?", options = { "Yes" } }):wait()) end,
+            \\  execute = function()
+            \\    return tostring(jig.ui.dialog({ items = { { text = "Go?", options = { "Yes" } } } }):wait())
+            \\  end,
             \\}
         );
         const Check = struct {
@@ -11427,13 +11448,13 @@ test "without a core, a dialog is cancelled at once" {
         defer t.deinit();
         try t.loadClean(
             \\local picked = "none"
-            \\jig.ui.dialog({ options = { "a" } }, function(_, value) picked = value end)
+            \\jig.ui.dialog { items = { { options = { "a" } } }, execute = function(_, answer) picked = answer end }
             \\assert(picked == nil)
         );
     }
 }
 
-test "the dialogs of jig send their semantic shape to the UI" {
+test "the dialogs of jig send their semantic shape and activity to the UI" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11447,15 +11468,24 @@ test "the dialogs of jig send their semantic shape to the UI" {
 
         try t.loadClean(
             \\local yes = function() end
-            \\jig.ui.dialog({ header = "T", options = { "a", "b" }, selected = 2 }, yes)
-            \\jig.ui.dialog({ text = { "Really ", { "now", { bold = true } } }, options = { "Yes" } }, yes)
-            \\jig.ui.dialog({
-            \\  { options = { { label = "Name", input = { value = "v", placeholder = "p" } } } },
-            \\  { options = { "x", "y", "z" }, multiple = true, selected = { 3, 9, 1 } },
-            \\}, yes)
+            \\jig.ui.dialog {
+            \\  items = { { header = "T", options = { "a", "b" }, selected = 2 } },
+            \\  activity = "Waiting for review",
+            \\  execute = yes,
+            \\}
+            \\jig.ui.dialog { items = { { text = { "Really ", { "now", { bold = true } } }, options = { "Yes" } } } }
+            \\jig.ui.dialog {
+            \\  items = {
+            \\    { options = { { label = "Name", input = { value = "v", placeholder = "p" } } } },
+            \\    { options = { "x", "y", "z" }, multiple = true, selected = { 3, 9, 1 } },
+            \\  },
+            \\  execute = yes,
+            \\}
         );
         const opened = fake.opened.items;
         try testing.expectEqual(@as(usize, 3), opened.len);
+        try testing.expectEqualStrings("Waiting for review", opened[0].activity);
+        try testing.expectEqualStrings("", opened[1].activity);
         const select = opened[0].questions[0];
         try testing.expectEqualStrings("T", select.header);
         try testing.expectEqual(@as(usize, 2), select.options.len);
@@ -11485,10 +11515,12 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
         t.host.core = fake.coreHooks();
         try t.loadClean(
             \\jig.on("tool_call", function(_, call)
-            \\  return jig.ui.dialog({ text = "Run " .. call.name .. "?", options = { "Yes", "No" } }, function(_,
-            \\    choice)
-            \\    if choice ~= "Yes" then return "the user said no" end
-            \\  end)
+            \\  return jig.ui.dialog {
+            \\    items = { { text = "Run " .. call.name .. "?", options = { "Yes", "No" } } },
+            \\    execute = function(_, answer)
+            \\      if not answer or answer[1] ~= "Yes" then return "the user said no" end
+            \\    end,
+            \\  }
             \\end)
         );
         const Check = struct {
@@ -11531,15 +11563,18 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         t.host.core = fake.coreHooks();
         try t.loadClean(
             \\ran, answered = 0, 0
-            \\act = { text = "Act?", options = { "Yes", "No" } }
+            \\act = { { text = "Act?", options = { "Yes", "No" } } }
             \\jig.tool { name = "act", execute = function() ran = ran + 1 return "acted" end }
             \\jig.on("tool_call", function(_, call)
             \\  if call.args.kind == "fails" then
-            \\    return jig.ui.dialog(act, function() answered = answered + 1 error("broken " .. call.args.key) end)
+            \\    return jig.ui.dialog {
+            \\      items = act,
+            \\      execute = function() answered = answered + 1 error("broken " .. call.args.key) end,
+            \\    }
             \\  elseif call.args.kind == "bare" then
-            \\    return jig.ui.dialog(act)
+            \\    return jig.ui.dialog { items = act }
             \\  end
-            \\  pending = jig.ui.dialog(act, function() answered = answered + 1 end)
+            \\  pending = jig.ui.dialog { items = act, execute = function() answered = answered + 1 end }
             \\  return pending
             \\end)
         );
@@ -11605,7 +11640,9 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
         t.host.core = fake.coreHooks();
         try t.loadClean(
             \\jig.tool { name = "act", execute = function() return "acted" end }
-            \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
+            \\jig.on("tool_call", function()
+            \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
+            \\end)
         );
         const Check = struct {
             fn run(host: *TestHost, out: *tools.Result) void {
@@ -11645,7 +11682,9 @@ test "a dialog opened from a tool_call hook carries the calling agent id" {
         t.host.core = fake.coreHooks();
         try t.loadClean(
             \\jig.tool { name = "act", execute = function() return "acted" end }
-            \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
+            \\jig.on("tool_call", function()
+            \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
+            \\end)
         );
         t.dir.metadata.agent_id = "s/2";
         const Check = struct {
@@ -11679,7 +11718,10 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
             \\ran = false
             \\jig.tool { name = "act", execute = function() ran = true end }
             \\jig.on("tool_call", function(_, call)
-            \\  local dialog = jig.ui.dialog({ text = "Act?", options = { "Yes" } }, function() end)
+            \\  local dialog = jig.ui.dialog {
+            \\    items = { { text = "Act?", options = { "Yes" } } },
+            \\    execute = function() end,
+            \\  }
             \\  if call.args.close then dialog:close() end
             \\  return dialog
             \\end)
@@ -11707,7 +11749,9 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
         try t.loadClean(
             \\ran = false
             \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
-            \\jig.on("tool_call", function() return jig.ui.dialog({ text = "Act?", options = { "Yes" } }) end)
+            \\jig.on("tool_call", function()
+            \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
+            \\end)
         );
         const gpa = t.host.gpa;
         var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
@@ -11784,7 +11828,7 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
             \\jig.tool { name = "act", execute = function() ran = true end }
             \\jig.on("tool_call", function()
             \\  pcall(function() while true do end end)
-            \\  return jig.ui.dialog({ text = "Act?", options = { "Yes" } })
+            \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
             \\end)
         );
         t.dir.abort.set(io);
@@ -12349,17 +12393,21 @@ test "sandbox command function can return a dialog with or without rules and clo
             \\    jj = function(_, run)
             \\      local mode = run.args[1]
             \\      if mode == "bad_rules" then
-            \\        return { jig.ui.dialog({ text = "Bad?", options = { "Yes" } }), "not-a-table" }
+            \\        return { jig.ui.dialog { items = { { text = "Bad?", options = { "Yes" } } } }, "not-a-table" }
             \\      end
             \\      if mode == "bad_field" then
-            \\        return { jig.ui.dialog({ text = "Bad?", options = { "Yes" } }), { unknown_key = true } }
+            \\        local dialog = jig.ui.dialog { items = { { text = "Bad?", options = { "Yes" } } } }
+            \\        return { dialog, { unknown_key = true } }
             \\      end
-            \\      local dialog = jig.ui.dialog({
-            \\        header = "Check " .. run.command,
-            \\        options = { { label = "Allow", value = "allow" }, { label = "Deny", value = "deny" } },
-            \\      }, function(_, choice)
-            \\        if choice ~= "allow" then return "denied by user" end
-            \\      end)
+            \\      local dialog = jig.ui.dialog {
+            \\        items = { {
+            \\          header = "Check " .. run.command,
+            \\          options = { { label = "Allow", value = "allow" }, { label = "Deny", value = "deny" } },
+            \\        } },
+            \\        execute = function(_, answer)
+            \\          if not answer or answer[1] ~= "allow" then return "denied by user" end
+            \\        end,
+            \\      }
             \\      if mode == "with_rules" then
             \\        return { dialog, { write = { allow = { "/w/.jj" } } } }
             \\      end

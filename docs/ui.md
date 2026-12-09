@@ -47,20 +47,27 @@ For UI-specific options:
 
 ## Dialogs
 
-`jig.ui.dialog(questions, fn?)` asks the user one question or several. Each question has a list of options:
+`jig.ui.dialog { items, activity?, execute? }` asks the user one question or several:
+
+- `items`: the list of questions.
+- `activity`: what the asking agent shows while it waits, such as `"Waiting for review"`. The default is `"Waiting for input"`.
+- `execute(ctx, answer)`: receives the answer, or `nil` on cancel.
 
 ```lua
-jig.ui.dialog({ header = "Size", options = { "small", "large" } }, function(_, value)
-  if value then jig.notify("picked " .. value) end
-end)
+jig.ui.dialog {
+  items = { { header = "Size", options = { "small", "large" } } },
+  execute = function(_, answer)
+    if answer then jig.notify("picked " .. answer[1]) end
+  end,
+}
 
-jig.ui.dialog({ text = "Delete the build directory?", options = { "Yes", "No" }, selected = 2 }, function(_, choice)
-  if choice == "Yes" then jig.notify("confirmed") end
-end)
-
-jig.ui.dialog({ header = "Branch name", options = { { label = "Branch", input = { value = "fix-" } } } }, function(_, text)
-  if text then jig.notify("branch " .. text) end
-end)
+jig.ui.dialog {
+  items = { { text = "Delete the build directory?", options = { "Yes", "No" }, selected = 2 } },
+  activity = "Waiting for confirmation",
+  execute = function(_, answer)
+    if answer and answer[1] == "Yes" then jig.notify("confirmed") end
+  end,
+}
 ```
 
 A question is a table with these fields:
@@ -72,19 +79,21 @@ A question is a table with these fields:
 - `multiple`: when `true`, the user can choose more than one option.
 - `selected`: the option, or the list of options, chosen at first. It counts from 1.
 
-`fn(ctx, answer)` receives the answer, or `nil` on cancel:
+The answer is a list with the answer to each question:
 
 - The answer to a question is the value of the chosen option, or the text that the user typed for an option with `input`.
-- When `multiple` is set, the answer is a list of those values.
-- Pass a list of questions to ask them together. The answer is then a list with the answer to each question.
+- When `multiple` is set, the answer to the question is a list of those values.
 
 ```lua
-jig.ui.dialog({
-  { header = "Color", options = { "red", "blue", { label = "Other", input = true } } },
-  { header = "Size", options = { "S", "M", "L" }, multiple = true },
-}, function(_, answers)
-  if answers then jig.notify(answers[1] .. ": " .. table.concat(answers[2], ", ")) end
-end)
+jig.ui.dialog {
+  items = {
+    { header = "Color", options = { "red", "blue", { label = "Other", input = true } } },
+    { header = "Size", options = { "S", "M", "L" }, multiple = true },
+  },
+  execute = function(_, answer)
+    if answer then jig.notify(answer[1] .. ": " .. table.concat(answer[2], ", ")) end
+  end,
+}
 ```
 
 Each UI shows a dialog in its own way. A dialog stays open while no UI is attached. A UI that attaches shows it.
@@ -92,8 +101,8 @@ Each UI shows a dialog in its own way. A dialog stays open while no UI is attach
 `jig.ui.dialog` returns a handle:
 
 - `handle:close()` closes the dialog without an answer.
-- `handle:wait()` waits for the user and returns the value that `fn` receives. It returns `nil` if the dialog is cancelled or closed. A tool's `execute` function can wait. A stop of the run stops the wait and closes the dialog.
+- `handle:wait()` waits for the user and returns the answer that `execute` receives. It returns `nil` if the dialog is cancelled or closed. A tool's `execute` function can wait. A stop of the run stops the wait and closes the dialog.
 
 [examples/tools/question.lua](../examples/tools/question.lua) is a tool that asks the user questions and waits for the answers.
 
-A `tool_call` hook may return a dialog handle. The tool call waits for the response. The callback's return value becomes the hook's result. Without a callback, any answer lets the call run. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
+A `tool_call` hook may return a dialog handle. The tool call waits for the response. The return value of the dialog's `execute` function becomes the hook's result. Without `execute`, any answer lets the call run. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).

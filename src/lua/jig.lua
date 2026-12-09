@@ -600,13 +600,17 @@ jig.ui = {}
 ---@class jig.Dialog Handle for an open dialog.
 ---@field id integer
 ---@field close fun(self: jig.Dialog) Closes the dialog without an answer.
----@field wait fun(self: jig.Dialog): any Waits for the user and returns the value that the dialog's function receives, or nil if the dialog is cancelled or closed.
+---@field wait fun(self: jig.Dialog): any[]? Waits for the user and returns the answer that `execute` receives, or nil if the dialog is cancelled or closed.
 
----Opens a dialog with one question, or with a list of questions that the user answers together. `fn` receives the answer, or nil on cancel. The answer to a question is the value of the chosen option, or a list of values when `multiple` is set. For a list of questions, the answer is a list with the answer to each question.
----@param questions jig.Question|jig.Question[]
----@param fn? fun(ctx: jig.Context, answer: any): string?
+---@class jig.DialogSpec Definition passed to `jig.ui.dialog`.
+---@field items jig.Question[] The questions that the user answers together.
+---@field activity? string What the asking agent shows while it waits, such as "Waiting for review". Defaults to "Waiting for input".
+---@field execute? fun(ctx: jig.Context, answer: any[]?): string? Receives the answer, or nil on cancel. The answer is a list with the answer to each item: the value of the chosen option, or a list of values when `multiple` is set.
+
+---Opens a dialog.
+---@param dialog jig.DialogSpec
 ---@return jig.Dialog
-function jig.ui.dialog(questions, fn) end
+function jig.ui.dialog(dialog) end
 
 ---Invokes a UI action named `"<ui>.<action>"` (such as `"tui.open_editor"`)
 ---with optional JSON-encodable `args`. Inside a `jig.action` callback invoked

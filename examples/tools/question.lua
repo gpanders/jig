@@ -1,21 +1,21 @@
 -- A tool that asks the user questions and waits for the answers.
 
 local function ask(questions)
-  local dialog = {}
+  local items = {}
   for i, question in ipairs(questions) do
     local options = {}
     for _, option in ipairs(question.options or {}) do
       options[#options + 1] = { label = option.label, detail = option.description }
     end
     options[#options + 1] = { label = "Other", input = { placeholder = "Type an answer" } }
-    dialog[i] = {
+    items[i] = {
       header = question.header,
       text = question.question,
       options = options,
       multiple = question.multiple,
     }
   end
-  return jig.ui.dialog(dialog):wait()
+  return jig.ui.dialog({ items = items, activity = "Waiting for an answer" }):wait()
 end
 
 jig.tool {
