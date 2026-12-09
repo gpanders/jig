@@ -61,7 +61,7 @@ pub const Source = struct {
         try add(arena, &parts, "docs", self.docs);
         try add(arena, &parts, "sandbox", self.sandbox);
         const found = try skills.find(arena, self.io, self.skill_cache, self.skills);
-        try add(arena, &parts, "skills", try skills.section(arena, found.skills));
+        try add(arena, &parts, "skills", try skills.section(arena, found.skills, self.cwd));
         return arena.dupe(
             Section,
             &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base_text}), .sections = parts.items }},

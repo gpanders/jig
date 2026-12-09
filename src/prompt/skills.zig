@@ -102,21 +102,47 @@ fn byName(_: void, a: Skill, b: Skill) bool {
 
 const Front = struct { name: ?[]const u8 = null, description: ?[]const u8 = null };
 
-/// Renders `skills` into the `skills` system prompt subsection, or `""` if empty.
-pub fn section(arena: Allocator, skills: []const Skill) Allocator.Error![]const u8 {
+/// Renders `skills` into the `skills` system prompt subsection, grouped into
+/// project skills under `cwd` and global skills elsewhere, or `""` if empty.
+pub fn section(arena: Allocator, skills: []const Skill, cwd: []const u8) Allocator.Error![]const u8 {
     if (skills.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(
         arena,
         "A skill tells how to do one kind of task. When a task matches the description of a skill, read its file " ++
-            "first and follow it.\n",
+            "first and follow it.",
     );
+    try appendGroup(arena, &out, "project", skills, cwd, true);
+    try appendGroup(arena, &out, "global", skills, cwd, false);
+    return out.items;
+}
+
+fn appendGroup(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    heading: []const u8,
+    skills: []const Skill,
+    cwd: []const u8,
+    in_project: bool,
+) Allocator.Error!void {
+    var wrote_heading = false;
     for (skills) |skill| {
+        if (isUnder(skill.path, cwd) != in_project) continue;
+        if (!wrote_heading) {
+            try out.print(arena, "\n\n## {s}\n", .{heading});
+            wrote_heading = true;
+        }
         var words = std.mem.tokenizeAny(u8, skill.description, " \n\t");
         try out.print(arena, "\n- {s} ({s}):", .{ skill.name, skill.path });
         while (words.next()) |word| try out.print(arena, " {s}", .{word});
     }
-    return out.items;
+}
+
+fn isUnder(path: []const u8, cwd: []const u8) bool {
+    const base = std.mem.trimEnd(u8, cwd, "/");
+    if (base.len == 0) return false;
+    if (!std.mem.startsWith(u8, path, base)) return false;
+    return path.len > base.len and path[base.len] == '/';
 }
 
 const testing = std.testing;
@@ -219,15 +245,41 @@ test "a skill with a long body is listed" {
     try testing.expectEqualStrings("PDF files.", found.skills[0].description);
 }
 
-test "the section lists each skill with its path and its description on one line" {
+test "the section segments project and global skills with paths and single-line descriptions" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expectEqualStrings("", try section(arena, &.{}));
-    const text = try section(
+    try testing.expectEqualStrings("", try section(arena, &.{}, "/work/app"));
+
+    const global_only = try section(
         arena,
-        &.{.{ .name = "pdf", .description = "  Read PDF\n  files.", .path = "/s/pdf/SKILL.md" }},
+        &.{.{ .name = "pdf", .description = "  Read PDF\n  files.", .path = "/home/u/.agents/skills/pdf/SKILL.md" }},
+        "/work/app",
     );
-    try testing.expect(std.mem.endsWith(u8, text, "\n- pdf (/s/pdf/SKILL.md): Read PDF files."));
+    try testing.expect(std.mem.find(u8, global_only, "## project") == null);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        global_only,
+        "\n\n## global\n\n- pdf (/home/u/.agents/skills/pdf/SKILL.md): Read PDF files.",
+    ));
+
+    const mixed = try section(
+        arena,
+        &.{
+            .{ .name = "local", .description = "Project skill.", .path = "/work/app/.agents/skills/local/SKILL.md" },
+            .{ .name = "other", .description = "Sibling dir.", .path = "/work/app2/.agents/skills/other/SKILL.md" },
+            .{ .name = "rex", .description = "Global skill.", .path = "/home/u/.agents/skills/rex/SKILL.md" },
+        },
+        "/work/app/",
+    );
+    try testing.expect(std.mem.endsWith(
+        u8,
+        mixed,
+        "\n\n## project\n\n" ++
+            "- local (/work/app/.agents/skills/local/SKILL.md): Project skill." ++
+            "\n\n## global\n\n" ++
+            "- other (/work/app2/.agents/skills/other/SKILL.md): Sibling dir.\n" ++
+            "- rex (/home/u/.agents/skills/rex/SKILL.md): Global skill.",
+    ));
 }
