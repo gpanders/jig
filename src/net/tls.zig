@@ -10,6 +10,11 @@
 
 const std = @import("std");
 const c = @import("mbedtls_c");
+const workaround = @import("../base/workaround.zig");
+
+comptime {
+    workaround.removeWhen(@hasDecl(std.crypto.ecc, "P521"), "std.crypto has no P-521 (ziglang/zig#36185)");
+}
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

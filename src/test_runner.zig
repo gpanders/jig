@@ -27,21 +27,14 @@ const test_backing: std.mem.Allocator = .{
     },
 };
 
-// =============================================================================
-// WORKAROUND(zig 0.17): DELETE ONCE ZIG FIXES MACOS STACK-TRACE CANCELLATION
-// =============================================================================
-// In Zig 0.17, `std.debug.SelfInfo.MachO.findModule` (MachO.zig:484) calls
-// cancelable `try si.mutex.lock(io)` (whereas Elf.zig uses `lockUncancelable`),
-// and `std.debug.captureCurrentStackTrace` (debug.zig:694) uses
-// `std.Options.debug_io` without blocking cancellation (unlike `lockStderr`).
-// Under `std.testing.allocator` (`SafeAllocator`), any allocation that contends
-// on `si.mutex` while its worker thread is `.canceling` consumes
-// `.canceling -> .canceled` and swallows `error.Canceled`, leaving every
-// subsequent `std.Io` syscall on that task permanently uncancelable (deadlock).
-//
-// Delete `std_options_debug_io`, `debug_io_vtable`, and `debugFutexWait` once
-// Zig makes `SelfInfo.MachO.findModule` / `captureCurrentStackTrace` uncancelable.
-// =============================================================================
+/// The `Io` for stack traces. Its futex waits block cancellation.
+///
+/// Workaround for a Zig bug on macOS. `std.debug.SelfInfo.MachO.findModule`
+/// locks its mutex with a cancelable lock.
+/// `std.debug.captureCurrentStackTrace` does not block cancellation.
+/// `std.testing.allocator` captures a stack trace for each allocation. If a
+/// canceling task waits on that mutex, the wait consumes the cancellation.
+/// The task then cannot be canceled, and the test deadlocks.
 pub const std_options_debug_io: Io = .{
     .userdata = Io.Threaded.global_single_threaded,
     .vtable = &debug_io_vtable,

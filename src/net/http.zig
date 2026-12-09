@@ -14,6 +14,14 @@ const builtin = @import("builtin");
 const std = @import("std");
 const logging = @import("../base/log.zig");
 const tls = @import("tls.zig");
+const workaround = @import("../base/workaround.zig");
+
+comptime {
+    workaround.recheckAfter(
+        "0.17.1",
+        "std.http.Client cannot use another TLS backend and reports TLS errors as error.TlsInitializationFailed",
+    );
+}
 
 const log = logging.Scoped(.http);
 

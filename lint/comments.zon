@@ -1,6 +1,6 @@
 .{
     .baseline = .{
-        .{ .path = "app/child.zig", .lines = 30 },
+        .{ .path = "app/child.zig", .lines = 28 },
         .{ .path = "app/remote.zig", .lines = 5 },
         .{ .path = "base/Latch.zig", .lines = 4 },
         .{ .path = "base/log.zig", .lines = 2 },
@@ -43,7 +43,6 @@
         .{ .path = "session/Store.zig", .lines = 2 },
         .{ .path = "session/dirs.zig", .lines = 25 },
         .{ .path = "session/list.zig", .lines = 1 },
-        .{ .path = "test_runner.zig", .lines = 15 },
         .{ .path = "testing.zig", .lines = 2 },
         .{ .path = "tools/bash.zig", .lines = 30 },
         .{ .path = "tools/bash/OutputFile.zig", .lines = 2 },

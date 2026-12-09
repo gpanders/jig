@@ -1,12 +1,24 @@
-//! Terminal attributes. On Linux, `std.posix.termios` is the kernel's struct
-//! even when libc is linked, but `std.posix.tcgetattr` and `tcsetattr` then
-//! call the C library, whose struct is larger. These functions use the kernel
-//! interface on Linux, so the struct is read and written at its own size.
+//! Terminal attributes.
+//!
+//! Workaround for a Zig bug. On Linux, `std.posix.termios` is the kernel's
+//! struct even when libc is linked. `std.posix.tcgetattr` and `tcsetattr`
+//! then call the C library, whose struct is larger. These functions use the
+//! kernel interface on Linux, so the struct is read and written at its own
+//! size.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const linux = std.os.linux;
+const workaround = @import("workaround.zig");
+
+comptime {
+    workaround.removeWhen(
+        builtin.os.tag == .linux and builtin.link_libc and
+            @typeInfo(@FieldType(std.c.termios, "cc")).array.len == std.c.NCCS,
+        "with libc on Linux, std.c.termios is the kernel's struct, which is smaller than the C library's",
+    );
+}
 
 /// Returns the attributes of the terminal `handle`.
 pub fn get(handle: posix.fd_t) posix.TermiosGetError!posix.termios {

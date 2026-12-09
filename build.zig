@@ -1,4 +1,5 @@
 const std = @import("std");
+const workaround = @import("src/base/workaround.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -133,6 +134,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }).module("marionette"));
+    comptime workaround.recheckAfter("0.17.1", "the x86-64 backend emits no coverage tables for the fuzzer");
+    comptime workaround.recheckAfter(
+        "0.17.1",
+        "on macOS, std.debug captures stack traces under a cancelable lock (src/test_runner.zig)",
+    );
     const tests = b.addTest(.{
         .root_module = test_module,
         .filters = test_filters,
@@ -685,5 +691,9 @@ fn mergedQuery(b: *std.Build, dep: *std.Build.Dependency, spec: GrammarSpec) ?st
         cat.addFileArg(extra.path(part.path));
     }
     cat.addFileArg(own);
+    comptime workaround.recheckAfter(
+        "0.17.1",
+        "under --fuzz, the hash naming a Run step's output directory leaves out its input files",
+    );
     return cat.captureStdOut(.{ .basename = b.fmt("{s}.scm", .{spec.name}) });
 }

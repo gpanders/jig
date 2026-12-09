@@ -4,6 +4,7 @@
 const std = @import("std");
 
 const builtin = @import("builtin");
+const workaround = @import("../base/workaround.zig");
 const protocol = @import("../protocol/protocol.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const shims = @import("../sandbox/shims.zig");
@@ -134,8 +135,10 @@ pub const Child = struct {
         self.process_lock.lockUncancelable(self.io);
         defer self.process_lock.unlock(self.io);
         if (self.stopping or self.process.id != null) return;
-        // std.process.Child.wait takes a process that is not a child for a
-        // bug, and std cannot ask without a wait; use std once it can.
+        comptime workaround.recheckAfter(
+            "0.17.1",
+            "std.process.Child.wait treats ECHILD as a bug and cannot wait without blocking",
+        );
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
             self.process.id = pid;
         }

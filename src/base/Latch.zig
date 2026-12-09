@@ -2,6 +2,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const workaround = @import("workaround.zig");
 
 const Latch = @This();
 
@@ -28,6 +29,10 @@ fn checkAddress(self: *Latch) void {
 /// multi-event or futex wait in `Io.Batch` would remove the need for
 /// listener fan-out.
 pub const Listener = struct {
+    comptime {
+        workaround.recheckAfter("0.17.1", "std.Io cannot wait on two Io.Event values without a task for each");
+    }
+
     event: ?*std.Io.Event = null,
     latch: ?*Latch = null,
     node: std.DoublyLinkedList.Node = .{},

@@ -85,7 +85,7 @@
             .{ .path = "app/commands.zig", .uses = 1 },
             .{ .path = "app/flags.zig", .uses = 3 },
             .{ .path = "base/log.zig", .uses = 7 },
-            .{ .path = "base/termios.zig", .uses = 13 },
+            .{ .path = "base/termios.zig", .uses = 15 },
             .{ .path = "base/trace.zig", .uses = 10 },
             .{ .path = "core/Loop.zig", .uses = 1 },
             .{ .path = "lua/library.zig", .uses = 3 },
