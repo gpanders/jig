@@ -52,6 +52,7 @@ pub const Text = struct {
     /// Subslice `[start, end)` with its source pieces.
     pub fn slice(self: Text, arena: Allocator, start: usize, end: usize) Allocator.Error!Text {
         if (self.pieces.len == 0) return .{ .text = self.text[start..end], .pieces = &.{} };
+        if (start == 0 and end == self.text.len) return self;
         var builder: Builder = .{};
         const first = firstAt(self.pieces, start);
         const last = if (end > start) firstAt(self.pieces, end - 1) + 1 else first;

@@ -139,31 +139,43 @@ pub const Block = struct {
     /// Copies `content`, replacing invalid UTF-8 with U+FFFD and normalizing CR
     /// / CRLF to LF.
     pub fn init(gpa: std.mem.Allocator, content: Content) std.mem.Allocator.Error!Block {
-        var out: std.ArrayList(u8) = .empty;
+        var total_len: usize = 0;
+        var non_empty: usize = 0;
+        for (content) |span| {
+            total_len += span.text.len;
+            non_empty += @intFromBool(span.text.len > 0);
+        }
+        if (total_len == 0) return .{};
+        var out: std.ArrayList(u8) = try .initCapacity(gpa, total_len);
         defer out.deinit(gpa);
-        var runs: std.ArrayList(Run) = try .initCapacity(gpa, content.len);
+        var runs: std.ArrayList(Run) = try .initCapacity(gpa, non_empty);
         defer runs.deinit(gpa);
         for (content) |span| {
+            if (span.text.len == 0) continue;
             const start = out.items.len;
-            try out.print(gpa, "{f}", .{std.unicode.fmtUtf8(span.text)});
-            var write = start;
-            var read = start;
-            while (read < out.items.len) : (read += 1) {
-                var byte = out.items[read];
-                if (byte == '\r') {
-                    if (read + 1 < out.items.len and out.items[read + 1] == '\n') {
-                        read += 1;
+            if (std.unicode.utf8ValidateSlice(span.text) and std.mem.findScalar(u8, span.text, '\r') == null) {
+                try out.appendSlice(gpa, span.text);
+            } else {
+                try out.print(gpa, "{f}", .{std.unicode.fmtUtf8(span.text)});
+                var write = start;
+                var read = start;
+                while (read < out.items.len) : (read += 1) {
+                    var byte = out.items[read];
+                    if (byte == '\r') {
+                        if (read + 1 < out.items.len and out.items[read + 1] == '\n') {
+                            read += 1;
+                        }
+                        byte = '\n';
                     }
-                    byte = '\n';
+                    out.items[write] = byte;
+                    write += 1;
                 }
-                out.items[write] = byte;
-                write += 1;
+                out.shrinkRetainingCapacity(write);
             }
-            out.shrinkRetainingCapacity(write);
-            if (write > start) {
+            if (out.items.len > start) {
                 runs.appendAssumeCapacity(.{
                     .start = @intCast(start),
-                    .len = @intCast(write - start),
+                    .len = @intCast(out.items.len - start),
                     .style = span.style,
                 });
             }

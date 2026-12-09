@@ -216,19 +216,28 @@ fn emitRecord(
             for (hidden.items) |id| {
                 if (std.mem.eql(u8, id, result.call_id)) return;
             }
-            var ui_parts: std.ArrayList(content.Part) = .empty;
-            defer ui_parts.deinit(gpa);
+            var stack_parts: [8]content.Part = undefined;
+            var heap_parts: std.ArrayList(content.Part) = .empty;
+            defer heap_parts.deinit(gpa);
+            var stack_len: usize = 0;
+            const use_stack = result.parts.len <= stack_parts.len;
             for (result.parts) |part| {
                 if (!part.audience.ui()) continue;
                 var shown = part;
                 shown.audience = .both;
-                try ui_parts.append(gpa, shown);
+                if (use_stack) {
+                    stack_parts[stack_len] = shown;
+                    stack_len += 1;
+                } else {
+                    try heap_parts.append(gpa, shown);
+                }
             }
+            const ui_body = if (use_stack) stack_parts[0..stack_len] else heap_parts.items;
             sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                 .call_id = result.call_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
-                .body = ui_parts.items,
+                .body = ui_body,
                 .time = result.time,
             }) });
         },

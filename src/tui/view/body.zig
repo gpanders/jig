@@ -39,6 +39,11 @@ const Out = struct {
         for (items) |span| try self.append(arena, span, null);
     }
 
+    fn ensureUnusedCapacity(self: *Out, arena: Allocator, count: usize) Allocator.Error!void {
+        try self.spans.ensureUnusedCapacity(arena, count);
+        try self.tokens.ensureUnusedCapacity(arena, count);
+    }
+
     fn shrink(self: *Out, len: usize) void {
         self.spans.shrinkRetainingCapacity(len);
         self.tokens.shrinkRetainingCapacity(len);
@@ -58,8 +63,16 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
                 };
             }
         }
+        if (body[0].bundle.entries.len == 1) {
+            if (body[0].bundle.plain()) |plain| {
+                if (plain.len == 0) return .{};
+                return .{ .block = try Block.init(gpa, &.{.{ .text = plain }}) };
+            }
+        }
     }
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var stack_buf: [4096]u8 = undefined;
+    var stack: std.heap.BufferFirstAllocator = .init(&stack_buf, gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(stack.allocator());
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -148,6 +161,9 @@ fn renderCode(
 
     const bash_prompt = !has_numbers and std.mem.eql(u8, code.language, "bash");
     const ranges = try highlightLines(arena, languages, code.language, lines, null);
+    try out.ensureUnusedCapacity(arena, lines.len * 3 + ranges.len * 2);
+    const prefix_width = width + 2;
+    const num_buf: []u8 = if (has_numbers) try arena.alloc(u8, lines.len * prefix_width) else &.{};
     var range_idx: usize = 0;
     var line_start: usize = 0;
 
@@ -157,11 +173,10 @@ fn renderCode(
             line_start += 1;
         }
         if (has_numbers) {
-            const prefix = if (line.number) |n|
-                try arena.print("{d: >[1]}  ", .{ n, width })
-            else
-                try spaces(arena, width + 2);
-            try out.append(arena, .{ .text = prefix, .style = .{ .role = .muted, .prefix = true } }, null);
+            const slot = num_buf[idx * prefix_width ..][0..prefix_width];
+            @memset(slot, ' ');
+            if (line.number) |n| formatRightAligned(slot[0..width], n);
+            try out.append(arena, .{ .text = slot, .style = .{ .role = .muted, .prefix = true } }, null);
         } else if (bash_prompt) {
             try out.append(arena, .{
                 .text = if (idx == 0) "$ " else "  ",
@@ -171,6 +186,18 @@ fn renderCode(
         const line_end = line_start + line.text.len;
         try appendHighlightedLine(arena, out, line.text, line_start, line_end, ranges, &range_idx, 0, 0);
         line_start = line_end;
+    }
+}
+
+fn formatRightAligned(dst: []u8, number: u32) void {
+    std.debug.assert(dst.len > 0);
+    var n = number;
+    var at = dst.len;
+    while (true) {
+        at -= 1;
+        dst[at] = '0' + @as(u8, @intCast(n % 10));
+        n /= 10;
+        if (n == 0) break;
     }
 }
 
@@ -187,7 +214,8 @@ const Line = struct {
 fn codeLines(arena: Allocator, code: content.Code) Allocator.Error![]const Line {
     if (code.text.len == 0) return &.{};
     const trimmed = std.mem.cutSuffix(u8, code.text, "\n") orelse code.text;
-    var lines: std.ArrayList(Line) = .empty;
+    const count = std.mem.count(u8, trimmed, "\n") + 1;
+    var lines: std.ArrayList(Line) = try .initCapacity(arena, count);
     var it = std.mem.splitScalar(u8, trimmed, '\n');
     if (code.diff) |diff| {
         var old_number = diff.old_start;
@@ -202,13 +230,13 @@ fn codeLines(arena: Allocator, code: content.Code) Allocator.Error![]const Line 
             old_number +|= @intFromBool(kind != '+');
             new_number +|= @intFromBool(kind != '-');
             const text = if (raw.len > 0) raw[1..] else raw;
-            try lines.append(arena, .{ .number = number, .text = text, .change = change });
+            lines.appendAssumeCapacity(.{ .number = number, .text = text, .change = change });
         }
         return lines.items;
     }
     var number = code.start;
     while (it.next()) |text| {
-        try lines.append(arena, .{ .number = number, .text = text });
+        lines.appendAssumeCapacity(.{ .number = number, .text = text });
         if (number) |n| number = n +| 1;
     }
     return lines.items;

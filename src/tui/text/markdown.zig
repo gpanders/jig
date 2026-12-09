@@ -84,11 +84,12 @@ pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Err
         parser.buffer = tabs.text;
         if (options.sources) parser.map = tabs.pieces;
     }
-    var lines: std.ArrayList([]const u8) = .empty;
+    const line_cap = if (parser.buffer.len > 0) std.mem.count(u8, parser.buffer, "\n") + 1 else 0;
+    var lines: std.ArrayList([]const u8) = try .initCapacity(arena, line_cap);
     var rest = parser.buffer;
     while (rest.len > 0) {
         const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-        try lines.append(arena, std.mem.trimEnd(u8, rest[0..end], "\r"));
+        lines.appendAssumeCapacity(std.mem.trimEnd(u8, rest[0..end], "\r"));
         rest = rest[@min(end + 1, rest.len)..];
     }
     var starts: std.ArrayList(usize) = .empty;
@@ -166,6 +167,7 @@ const Parser = struct {
     sources: bool,
     depth: u8 = 0,
     nodes: std.ArrayList(Node) = .empty,
+    inline_tokens: std.ArrayList(Token) = .empty,
 
     fn builder(self: *const Parser) Builder {
         return .{ .keep = self.sources };
@@ -242,7 +244,8 @@ const Parser = struct {
     }
 
     fn inlines(self: *Parser, input: Text) Allocator.Error![]const Inline {
-        var parser: Inlines = .{ .parser = self, .input = input };
+        self.inline_tokens.clearRetainingCapacity();
+        var parser: Inlines = .{ .parser = self, .input = input, .tokens = &self.inline_tokens };
         return parser.run();
     }
 };
@@ -904,11 +907,15 @@ fn isSpace(char: u8) bool {
 const Inlines = struct {
     parser: *Parser,
     input: Text,
-    tokens: std.ArrayList(Token) = .empty,
+    tokens: *std.ArrayList(Token),
 
     fn run(self: *Inlines) Allocator.Error![]const Inline {
         const arena = self.parser.arena;
         const text = self.input.text;
+        if (text.len == 0) return &.{};
+        if (std.mem.findAny(u8, text, "\\`*_~[]<&\n") == null) {
+            return arena.dupe(Inline, &.{.{ .text = self.input }});
+        }
         var plain_start: usize = 0;
         var index: usize = 0;
         while (index < text.len) {
@@ -1092,7 +1099,7 @@ const Inlines = struct {
     /// destination follows, else text. Returns where to go on.
     fn closeBracket(self: *Inlines, index: usize) Allocator.Error!usize {
         const arena = self.parser.arena;
-        const tokens = &self.tokens;
+        const tokens = self.tokens;
         var opener: ?usize = null;
         var at = tokens.items.len;
         while (at > 0) {
@@ -1132,7 +1139,7 @@ const Inlines = struct {
     /// strikethrough, as CommonMark's "process emphasis" does.
     fn processEmphasis(self: *Inlines, bottom: usize) Allocator.Error!void {
         const arena = self.parser.arena;
-        const tokens = &self.tokens;
+        const tokens = self.tokens;
         var closer = bottom;
         while (closer < tokens.items.len) {
             const closing = switch (tokens.items[closer]) {
@@ -1179,32 +1186,50 @@ const Inlines = struct {
             } else if (used == 2) .{ .strong = inner } else .{ .emphasis = inner };
             try self.node(opening.at + opening.len - used, closing.at + used, opening.at + opening.len, closing.at);
 
-            var replacement: std.ArrayList(Token) = .empty;
+            var replacement: [3]Token = undefined;
+            var replacement_len: usize = 0;
             if (opening.len > used) {
                 var left = opening;
                 left.len -= used;
-                try replacement.append(arena, .{ .delimiter = left });
+                replacement[replacement_len] = .{ .delimiter = left };
+                replacement_len += 1;
             }
-            try replacement.append(arena, .{ .node = node_value });
-            const node_at = open + replacement.items.len - 1;
+            const node_at = open + replacement_len;
+            replacement[replacement_len] = .{ .node = node_value };
+            replacement_len += 1;
             if (closing.len > used) {
                 var right = closing;
                 right.at += used;
                 right.len -= used;
-                try replacement.append(arena, .{ .delimiter = right });
+                replacement[replacement_len] = .{ .delimiter = right };
+                replacement_len += 1;
             }
-            try tokens.replaceRange(arena, open, closer + 1 - open, replacement.items);
+            try tokens.replaceRange(arena, open, closer + 1 - open, replacement[0..replacement_len]);
             closer = node_at + 1;
         }
     }
 
     fn toInlines(self: *Inlines, tokens: []const Token) Allocator.Error![]const Inline {
         const arena = self.parser.arena;
-        var out: std.ArrayList(Inline) = .empty;
+        var count: usize = 0;
+        var scan: usize = 0;
+        while (scan < tokens.len) {
+            if (tokens[scan] == .node) {
+                count += 1;
+                scan += 1;
+                continue;
+            }
+            count += 1;
+            while (scan < tokens.len and tokens[scan] != .node) : (scan += 1) {}
+        }
+        if (count == 0) return &.{};
+        const out = try arena.alloc(Inline, count);
+        var out_idx: usize = 0;
         var i: usize = 0;
         while (i < tokens.len) {
             if (tokens[i] == .node) {
-                try out.append(arena, tokens[i].node);
+                out[out_idx] = tokens[i].node;
+                out_idx += 1;
                 i += 1;
                 continue;
             }
@@ -1220,9 +1245,11 @@ const Inlines = struct {
                     .node => unreachable,
                 };
             }
-            try out.append(arena, .{ .text = try self.joinText(tokens[start..i], len) });
+            out[out_idx] = .{ .text = try self.joinText(tokens[start..i], len) };
+            out_idx += 1;
         }
-        return out.items;
+        std.debug.assert(out_idx == count);
+        return out;
     }
 
     fn joinText(self: *Inlines, tokens: []const Token, len: usize) Allocator.Error!Text {
