@@ -2006,7 +2006,8 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
     const text: []const u8 = switch (state) {
         .running => if (shown.reported) |*now| now.text() else "",
         .failed => shown.failure.?,
-        .idle, .waiting => "",
+        .waiting => self.open_dialogs.open.items[0].dialog.activity,
+        .idle => "",
     };
     return .{
         .id = id,

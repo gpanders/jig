@@ -218,8 +218,10 @@ test("agentless prompts_returned restores text to the focused pane and disconnec
   connection.handle({ method: "prompts_returned", params: { count: 1, text: "returned text" } });
   assert.equal(main.prompt, "returned text");
 
-  connection.handle({ method: "dialog_open", params: { id: 1, agent: "s", questions: [] } });
-  assert.equal(connection.dialogs.length, 1);
+  connection.handle({ method: "dialog_open", params: { id: 1, agent: "s", activity: "Waiting for review", questions: [] } });
+  connection.handle({ method: "dialog_open", params: { id: 2, agent: "s", activity: "Waiting for input", questions: [] } });
+  assert.equal(connection.dialogs.length, 2);
+  assert.equal(connection.run("s").waiting, "Waiting for review");
   connection.disconnect();
   assert.equal(connection.dialogs.length, 0);
   const before = sent.length;

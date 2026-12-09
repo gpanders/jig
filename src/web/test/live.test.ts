@@ -8,7 +8,7 @@ const reading = { ...running, activity: { text: "Reading", progress: null } };
 test("an agent's run gives its sidebar state and activity", () => {
   assert.deepEqual(liveOf(idleRun), { state: "idle", activity: null });
   assert.deepEqual(liveOf(reading), { state: "working", activity: "Reading" });
-  assert.deepEqual(liveOf({ ...reading, waiting: true }), { state: "blocked", activity: "Waiting for input" });
+  assert.deepEqual(liveOf({ ...reading, waiting: "Waiting for review" }), { state: "blocked", activity: "Waiting for review" });
   assert.deepEqual(liveOf({ ...idleRun, failure: "overloaded" }), { state: "error", activity: "overloaded" });
 });
 
@@ -16,7 +16,7 @@ test("an agent's state is waiting, running, failed, jobs, or idle", () => {
   assert.equal(agentState(idleRun), "idle");
   assert.equal(agentState(idleRun, true), "jobs");
   assert.equal(agentState(running), "running");
-  assert.equal(agentState({ ...running, waiting: true }), "waiting");
+  assert.equal(agentState({ ...running, waiting: "Waiting for review" }), "waiting");
   assert.equal(agentState({ ...idleRun, failure: "overloaded" }), "failed");
 });
 

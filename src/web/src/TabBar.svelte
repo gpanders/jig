@@ -5,7 +5,7 @@
     const panes = workspace.panesOf(index);
     const focused = workspace.panes.get(tab.focused);
     const agent = focused?.agent ?? "";
-    const blocked = panes.some((pane) => pane.connection.dialogs.length > 0);
+    const blocked = panes.find((pane) => pane.connection.dialogs.length > 0)?.connection.dialogs[0].activity ?? null;
     return {
       label: focused?.connection.title(agent) || focused?.connection.agents.get(agent)?.name || "Untitled",
       blocked,
@@ -26,7 +26,7 @@
           <span class="number">{index + 1}</span>
           <span class="label">{tab.label}</span>
           {#if tab.blocked}
-            <span class="blocked-dot" title="Waiting for input"></span>
+            <span class="blocked-dot" title={tab.blocked}></span>
           {:else if tab.running}
             <span class="running" title="Running"></span>
           {/if}

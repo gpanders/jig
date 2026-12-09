@@ -29,7 +29,7 @@
 
   const line = $derived.by(() => {
     if (connection.line) return connection.line;
-    if (run.waiting) return { text: "Waiting for input", kind: "blocked" };
+    if (run.waiting) return { text: run.waiting, kind: "blocked" };
     if (run.activity) {
       const { text, progress } = run.activity;
       return { text: progress == null ? text : `${text} ${progress}%`, kind: "working" };

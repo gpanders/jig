@@ -113,10 +113,10 @@ export class Connection {
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
   }
 
-  /** The agent's run, and whether one of its dialogs waits for an answer. */
+  /** The agent's run, and the activity of its oldest open dialog. */
   run(agent: string): AgentRun {
     const key = rootId(agent);
-    const waiting = this.dialogs.some((dialog) => rootId(dialog.agent) === key);
+    const waiting = this.dialogs.find((dialog) => rootId(dialog.agent) === key)?.activity ?? null;
     const run = this.runs.get(key) ?? idleRun;
     return waiting === run.waiting ? run : { ...run, waiting };
   }

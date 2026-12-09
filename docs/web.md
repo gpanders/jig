@@ -79,7 +79,7 @@ The client must attach before the core sends it messages. To skip a round trip, 
 - `mtime_ms`: the time of the last change, in milliseconds since the epoch
 - `locked`: whether a core holds the session
 - `live`: `working`, `idle`, `blocked`, `error`, or `null` without a live core
-- `activity`: the current activity or failure, or `null`
+- `activity`: the activity of the running agent or of the oldest open dialog, the error of a failed run, or `null`
 - `older_core`: whether a core that `jig web` cannot reach holds the session
 
 `GET /status?token=TOKEN` returns an object that maps the session ID of each live core to its `live` state and `activity`.

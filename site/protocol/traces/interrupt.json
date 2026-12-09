@@ -194,7 +194,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 0,
-    "time": 1767268800003
+    "time": 1767268800002
    }
   }
  },
@@ -225,7 +225,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800007
+    "time": 1767268800006
    }
   }
  },
@@ -282,7 +282,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-sleep",
-    "started_ms": 1767268800009,
+    "started_ms": 1767268800008,
     "actions": [
      {
       "name": "tool.stop",
@@ -479,7 +479,7 @@
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "reason": "interrupted",
-    "time": 1767268800017,
+    "time": 1767268800016,
     "error": null
    }
   }

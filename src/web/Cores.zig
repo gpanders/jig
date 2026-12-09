@@ -860,7 +860,7 @@ fn liveOf(info: protocol.SessionInfo) Live {
     return switch (info.state) {
         .idle => .{ .state = .idle, .activity = null },
         .running => .{ .state = .working, .activity = text },
-        .waiting => .{ .state = .blocked, .activity = null },
+        .waiting => .{ .state = .blocked, .activity = text },
         .failed => .{ .state = .@"error", .activity = text },
     };
 }
@@ -980,7 +980,7 @@ fn gitRoot(arena: Allocator, io: Io, at: []const u8) Allocator.Error!?[]const u8
 const testing = std.testing;
 const helpers = @import("../testing.zig");
 
-test "web: a live session shows its activity while it runs and its error after it fails" {
+test "web: a live session shows its activity while it runs or waits, and its error after it fails" {
     const working = liveOf(.{ .state = .running, .activity = "Reading" });
     try testing.expectEqual(.working, working.state);
     try testing.expectEqualStrings("Reading", working.activity.?);
@@ -989,7 +989,9 @@ test "web: a live session shows its activity while it runs and its error after i
     try testing.expectEqual(.@"error", failed.state);
     try testing.expectEqualStrings("upstream overloaded", failed.activity.?);
 
-    try testing.expectEqual(null, liveOf(.{ .state = .waiting }).activity);
+    const waiting = liveOf(.{ .state = .waiting, .activity = "Waiting for review" });
+    try testing.expectEqual(.blocked, waiting.state);
+    try testing.expectEqualStrings("Waiting for review", waiting.activity.?);
 }
 
 test "web: projectRoot resolves jj workspaces, git worktrees, subdirectories, and non-repos" {

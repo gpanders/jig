@@ -43,6 +43,9 @@ pub const Dialog = struct {
     /// The id of the agent that asks. Empty when no agent asks, and then
     /// the dialog holds up every agent.
     agent: []const u8 = "",
+    /// What the asking agent shows while it waits for the answer, such as
+    /// "Waiting for permission". The core always sets it.
+    activity: []const u8 = "",
     questions: []const Question,
 
     pub fn dupe(self: Dialog, gpa: Allocator) Allocator.Error!Dialog {

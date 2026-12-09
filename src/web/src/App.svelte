@@ -60,7 +60,8 @@
     const overrides: Record<string, LiveStatus> = {};
     for (const [id, connection] of workspace.connections) {
       if (!id) continue;
-      if (connection.dialogs.length > 0) overrides[id] = { state: "blocked", activity: "Waiting for input" };
+      const dialog = connection.dialogs[0];
+      if (dialog) overrides[id] = { state: "blocked", activity: dialog.activity };
     }
     sidebar.liveOverrides = overrides;
   });

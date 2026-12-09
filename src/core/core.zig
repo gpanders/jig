@@ -1993,8 +1993,9 @@ pub const Core = struct {
     }
 
     /// Opens a dialog and returns its id. Callable from any task. Copies
-    /// `dialog` (ignoring its id). `handler` receives one reply or cancel, or
-    /// an immediate cancel if no UI is attached or the core is stopping.
+    /// `dialog` (ignoring its id). A dialog with no activity shows "Waiting
+    /// for input". `handler` receives one reply or cancel, or an immediate
+    /// cancel if no UI is attached or the core is stopping.
     pub fn openDialog(self: *Core, dialog: dialogs.Dialog, handler: DialogHandler) std.mem.Allocator.Error!u32 {
         const id = self.next_dialog.fetchAdd(1, .monotonic);
         try self.openDialogAs(id, dialog, handler);
@@ -2007,7 +2008,9 @@ pub const Core = struct {
         dialog: dialogs.Dialog,
         handler: DialogHandler,
     ) std.mem.Allocator.Error!void {
-        var copy = try dialog.dupe(self.gpa);
+        var shown = dialog;
+        if (shown.activity.len == 0) shown.activity = "Waiting for input";
+        var copy = try shown.dupe(self.gpa);
         copy.id = id;
         const open: Event = .{ .dialog_open = .{ .dialog = copy, .handler = handler } };
         self.events.putUncancelable(self.io, open) catch unreachable;
@@ -2019,12 +2022,18 @@ pub const Core = struct {
     }
 
     /// Shows a confirmation dialog for `question` from the agent `agent`
-    /// and waits for the answer. Callable from any task outside the core's
-    /// own tasks. Returns false on rejection, on cancel or if a latch in
-    /// `ends` is set first.
-    pub fn confirm(self: *Core, agent: []const u8, question: []const u8, ends: []const *const Latch) bool {
+    /// and waits for the answer. The agent shows `activity` while it waits.
+    /// Callable from any task outside the core's own tasks. Returns false on
+    /// rejection, on cancel or if a latch in `ends` is set first.
+    pub fn confirm(
+        self: *Core,
+        agent: []const u8,
+        question: []const u8,
+        activity: []const u8,
+        ends: []const *const Latch,
+    ) bool {
         const options: []const dialogs.Option = &.{ .{ .label = "Yes" }, .{ .label = "No" } };
-        return self.ask(agent, question, options, 1, ends) == 0;
+        return self.ask(agent, question, activity, options, 1, ends) == 0;
     }
 
     /// Shows `question` with `options`, `selected` chosen at first, and
@@ -2034,6 +2043,7 @@ pub const Core = struct {
         self: *Core,
         agent: []const u8,
         question: []const u8,
+        activity: []const u8,
         options: []const dialogs.Option,
         selected: u32,
         ends: []const *const Latch,
@@ -2044,7 +2054,7 @@ pub const Core = struct {
         var waiter: Pending(u32, ?u32).Waiter = .{};
         self.confirms.put(self.gpa, self.io, id, &waiter) catch return null;
         defer _ = self.confirms.remove(self.io, id, &waiter);
-        const dialog: dialogs.Dialog = .{ .id = id, .agent = agent, .questions = &.{.{
+        const dialog: dialogs.Dialog = .{ .id = id, .agent = agent, .activity = activity, .questions = &.{.{
             .text = block,
             .options = options,
             .selected = &.{selected},
@@ -8813,7 +8823,7 @@ fn lastDialogClose(log: *const EventLog) ?u32 {
     return null;
 }
 
-test "the session waits while a dialog is open" {
+test "the session waits while a dialog is open, and its status holds the oldest dialog's activity" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8834,14 +8844,24 @@ test "the session waits while a dialog is open" {
             else => {},
         } else unreachable;
         try testing.expectEqualStrings("s/7", shown.agent);
+        try testing.expectEqualStrings("Waiting for input", shown.activity);
+        var reviewing = picked_dialog;
+        reviewing.activity = "Waiting for review";
+        const second = try harness.core.openDialog(reviewing, received.handler());
+        try harness.log.waitFor(.dialog_open, 2);
         var probe: EventLog = .{ .io = io };
         defer probe.deinit();
         try harness.sendFrom(probe.deliveries(), .status);
         try probe.waitFor(.response, 1);
-        try testing.expectEqual(.waiting, probe.events.items[0].response.outcome.result.status.state);
+        const status = probe.events.items[0].response.outcome.result.status;
+        try testing.expectEqual(.waiting, status.state);
+        try testing.expectEqualStrings("Waiting for input", status.activity);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = second, .answer = pick(0) })));
+        try harness.log.waitFor(.dialog_close, 1);
 
         try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = first, .answer = pick(0) })));
-        try harness.log.waitFor(.dialog_close, 1);
+        try harness.log.waitFor(.dialog_close, 2);
         try harness.sendFrom(probe.deliveries(), .status);
         try probe.waitFor(.response, 2);
         try testing.expectEqual(.idle, probe.events.items[1].response.outcome.result.status.state);
@@ -9999,7 +10019,7 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
 
 const ConfirmAsk = struct {
     fn run(core: *Core, answer: *?bool, abandoned: ?*const Latch) void {
-        answer.* = core.confirm("s", "Run jj?", if (abandoned) |latch| &.{latch} else &.{});
+        answer.* = core.confirm("s", "Run jj?", "Waiting for permission", if (abandoned) |latch| &.{latch} else &.{});
     }
 };
 
@@ -10026,6 +10046,7 @@ test "confirm maps yes, no and cancel dialog answers" {
             try harness.log.waitFor(.dialog_open, round);
             const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
             try testing.expectEqualStrings("Run jj?", shown.questions[0].text.text);
+            try testing.expectEqualStrings("Waiting for permission", shown.activity);
             try testing.expectEqual(
                 .ok,
                 try harness.roundTrip(try replying(.{ .id = shown.id, .answer = case[0] })),
@@ -10129,7 +10150,7 @@ test "confirm answers while the function of an action runs" {
             const Self = @This();
 
             fn run(self: *Self, core: *Core) void {
-                self.answer = core.confirm("s", "Run jj?", &.{});
+                self.answer = core.confirm("s", "Run jj?", "Waiting for permission", &.{});
                 self.done.set(self.io);
             }
         };

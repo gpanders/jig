@@ -281,8 +281,8 @@
     <span class="live {live.state}" class:jobs={live.state === "idle" && hasJobs} title={stateLabel(agentState(run, hasJobs))}></span>
     <span class="text">
       <span class="name">{row.agent.title || row.agent.name}</span>
-      {#if live.activity || live.state === "blocked"}
-        <span class="activity" class:error={live.state === "error"} class:blocked={live.state === "blocked"}>{live.activity || "Waiting for input"}</span>
+      {#if live.activity}
+        <span class="activity" class:error={live.state === "error"} class:blocked={live.state === "blocked"}>{live.activity}</span>
       {/if}
     </span>
   </button>
@@ -441,8 +441,8 @@
                     <span class="name" class:untitled={!entry.title && !entry.preview}
                       >{entry.title || entry.preview || "Untitled"}</span
                     >
-                    {#if status?.activity || status?.state === "blocked"}
-                      <span class="activity" class:error={status.state === "error"} class:blocked={status.state === "blocked"}>{status.activity || "Waiting for input"}</span>
+                    {#if status?.activity}
+                      <span class="activity" class:error={status.state === "error"} class:blocked={status.state === "blocked"}>{status.activity}</span>
                     {/if}
                     {#if snippet}
                       <span class="snippet" title={snippet}>{snippet}</span>

@@ -817,7 +817,7 @@ pub const Tui = struct {
     /// What jig does now, for the terminal.
     pub fn programStatus(self: *const Tui) ProgramStatus {
         const agent = self.agentOf(self.pane.feed);
-        if (self.waitsOn(agent)) return .{ .state = .blocked, .app = app_name };
+        if (self.waitingOn(agent)) |text| return .{ .state = .blocked, .msg = text, .app = app_name };
         if (self.runOf(agent).started_ms != null) return self.working();
         if (self.pane.feed.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.unseen) return .{ .state = .done, .app = app_name };
@@ -2399,7 +2399,7 @@ pub const Tui = struct {
         const title = self.agentLabel(feed);
         const has_jobs = self.hasRunningJobs(self.agentOf(feed));
         const agent_run = self.feedRun(feed);
-        const state = if (self.waitsOn(self.agentOf(feed)))
+        const state = if (self.waitingOn(self.agentOf(feed)) != null)
             "waiting"
         else if (agent_run.started_ms != null)
             "running"
@@ -3118,8 +3118,8 @@ pub const Tui = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const agent_run = self.runOf(agent.id);
-        const state = if (self.waitsOn(agent.id))
-            "waiting"
+        const state = if (self.waitingOn(agent.id)) |text|
+            text
         else if (agent_run.started_ms != null)
             if (agent_run.activity) |activity| activity.text else "running"
         else if (agent_run.failure != null)
@@ -3930,14 +3930,15 @@ pub const Tui = struct {
         return self.runOf(self.agentOf(feed));
     }
 
-    /// Whether an open dialog of the core holds up the agent `id`.
-    fn waitsOn(self: *const Tui, id: []const u8) bool {
+    /// The activity of the oldest open dialog of the core that holds up the
+    /// agent `id`, or null when none does.
+    fn waitingOn(self: *const Tui, id: []const u8) ?[]const u8 {
         for (self.dialogs.open.items) |shown| {
             if (shown.source != .core) continue;
             const asker = shown.dialog.agent;
-            if (asker.len == 0 or std.mem.eql(u8, protocol.bareId(asker), id)) return true;
+            if (asker.len == 0 or std.mem.eql(u8, protocol.bareId(asker), id)) return shown.dialog.activity;
         }
-        return false;
+        return null;
     }
 
     /// The run state of the agent `id`, which it adds when missing.
@@ -4162,7 +4163,7 @@ pub const Tui = struct {
         const entries = try arena.alloc(Entry, self.agents.items.len);
         for (self.agents.items, entries, 0..) |agent, *dst, order| {
             const agent_run = self.runOf(agent.id);
-            const tier: u8 = if (self.waitsOn(agent.id))
+            const tier: u8 = if (self.waitingOn(agent.id) != null)
                 0
             else if (agent_run.started_ms != null)
                 1
@@ -9120,8 +9121,8 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     ));
     try harness.key(vaxis.Key.escape);
 
-    try harness.apply(.{ .dialog_open = .{ .id = 1, .questions = &.{} } });
-    try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked }));
+    try harness.apply(.{ .dialog_open = .{ .id = 1, .activity = try dupe("Waiting for review"), .questions = &.{} } });
+    try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .msg = "Waiting for review" }));
     try harness.apply(.{ .dialog_close = 1 });
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
 

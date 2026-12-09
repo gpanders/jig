@@ -12,7 +12,7 @@ export interface AgentRow {
 function isSelfActive(agent: Agent, run: AgentRun, viewing: string | null, busyAgents: ReadonlySet<string>): boolean {
   return (
     run.started_ms !== null ||
-    run.waiting ||
+    run.waiting !== null ||
     run.retry !== null ||
     run.failure !== null ||
     busyAgents.has(rootId(agent.id)) ||

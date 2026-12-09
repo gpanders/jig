@@ -298,7 +298,7 @@ pub const SessionEnv = struct {
 
 fn confirmFor(ctx: *anyopaque, agent: []const u8, question: []const u8, ends: []const *const Latch) bool {
     const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.confirm(agent, question, ends);
+    return core.confirm(agent, question, "Waiting for permission", ends);
 }
 
 pub fn isFake(name: []const u8) bool {

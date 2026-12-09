@@ -51,7 +51,7 @@ export interface Usage { input: number; output: number; cache_read: number; cach
 
 export interface Spent { usd: number; unpriced: number }
 
-export interface Dialog { id: number; agent: string; questions: Array<Question> }
+export interface Dialog { id: number; agent: string; activity: string; questions: Array<Question> }
 
 export interface Question { header: string; text: Block; options: Array<Option>; multiple: boolean; selected: Array<number> }
 

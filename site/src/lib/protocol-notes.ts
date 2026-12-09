@@ -74,7 +74,7 @@ export const messages: Record<string, { group: MessageGroup; text: string }> = {
   models: { group: "State", text: "The list of models that can be selected changed." },
   usage: { group: "State", text: "The tokens and the cost of the agent's requests so far." },
   actions: { group: "State", text: "The actions that the agent offers now, such as interrupt during a run. It replaces the list before." },
-  dialog_open: { group: "Dialogs and UI actions", text: "A question for the user opens, such as whether a command may run." },
+  dialog_open: { group: "Dialogs and UI actions", text: "A question for the user opens, such as whether a command may run. Its activity is what the asking agent shows while it waits." },
   dialog_close: { group: "Dialogs and UI actions", text: "A dialog closed: it was answered, cancelled or ended." },
   agent_start: { group: "Agents and jobs", text: "A new agent joined the session's tree of agents." },
   agent_update: { group: "Agents and jobs", text: "An agent's details changed, such as its title or status. Every subscriber gets it." },

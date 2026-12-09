@@ -516,8 +516,8 @@ pub const SessionInfo = struct {
     title: []const u8 = "",
     preview: []const u8 = "",
     state: State = .idle,
-    /// The activity of a running agent, or the error of a failed run.
-    /// Empty when there is none.
+    /// The activity of a running agent, the activity of the oldest open
+    /// dialog, or the error of a failed run. Empty when there is none.
     activity: []const u8 = "",
 
     pub const State = enum {

@@ -46,7 +46,7 @@ test("treats busy, blocked, retrying, failed, and currently viewed children as a
     makeAgent(6, "s1"),
   ];
   const runs = runsOf({
-    "s1/2": { ...idleRun, waiting: true },
+    "s1/2": { ...idleRun, waiting: "Waiting for input" },
     "s1/3": { ...idleRun, retry: { attempt: 1, max_attempts: 3, next_attempt_ms: 500, reason: "429", compaction: false } },
     "s1/4": { ...idleRun, failure: "boom" },
   });

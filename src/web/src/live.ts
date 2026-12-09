@@ -15,14 +15,14 @@ export interface AgentRun {
   retry: Retry | null;
   /** The error of the last run when it failed. */
   failure: string | null;
-  /** Whether a dialog of the agent waits for an answer. */
-  waiting: boolean;
+  /** The activity of the agent's oldest open dialog, or null when none is open. */
+  waiting: string | null;
 }
 
-export const idleRun: AgentRun = { started_ms: null, activity: null, retry: null, failure: null, waiting: false };
+export const idleRun: AgentRun = { started_ms: null, activity: null, retry: null, failure: null, waiting: null };
 
 export function liveOf(run: AgentRun): LiveStatus {
-  if (run.waiting) return { state: "blocked", activity: "Waiting for input" };
+  if (run.waiting) return { state: "blocked", activity: run.waiting };
   if (run.started_ms != null) return { state: "working", activity: run.activity?.text ?? null };
   if (run.failure) return { state: "error", activity: run.failure };
   return { state: "idle", activity: null };

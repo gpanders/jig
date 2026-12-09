@@ -1648,7 +1648,8 @@ fn mayEnter(self: *Session, cwd: []const u8) !bool {
         .{ .label = "Yes, for this session" },
         .{ .label = "No" },
     };
-    const choice = self.core.ask(self.id, title, options, 0, &.{&self.abort}) orelse return false;
+    const asked = self.core.ask(self.id, title, "Waiting for permission", options, 0, &.{&self.abort});
+    const choice = asked orelse return false;
     if (choice == 1) try self.core.allowEntering(cwd);
     return choice < 2;
 }
