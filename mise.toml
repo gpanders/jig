@@ -83,7 +83,11 @@ run = "pnpm --dir site run test"
 # Runs each benchmark under Cachegrind and writes the counts for JIG_COMMIT to zig-out/bench.json.
 [tasks.bench-record]
 depends = ["web-deps"]
-run = ["zig build install-bench -Dcpu=baseline", "zig-out/bin/bench --record ${JIG_COMMIT:-HEAD} > zig-out/bench.json"]
+run = [
+  "zig build install-bench -Dcpu=baseline",
+  "zig build -Doptimize=ReleaseSafe -Dfake-model -Dcpu=baseline --prefix zig-out/release",
+  "zig-out/bin/bench --record ${JIG_COMMIT:-HEAD} --jig zig-out/release/bin/jig > zig-out/bench.json",
+]
 
 [tasks.site-deploy]
 depends = ["site-deps", "review-facts", "wasm"]

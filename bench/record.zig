@@ -7,6 +7,9 @@
 //! - `families`: the `name` and `description` of each family.
 //! - `benchmarks`: the `name`, `family`, `instructions`, `allocations`,
 //!   `frees`, `bytes` and `peak` of each benchmark.
+//! - `programs`, with a `jig` executable: the `name`, `description`,
+//!   `instructions`, `wall_ns` and `rss` of each program benchmark.
+//! - `size`, with a `jig` executable: its size in bytes.
 //!
 //! It reads the commit time and subject with `git`. Set `GIT_DIR` when the
 //! working directory has no repository.
@@ -14,6 +17,7 @@
 const std = @import("std");
 
 const harness = @import("harness.zig");
+const program = @import("program.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -44,12 +48,21 @@ const Benchmark = struct {
     peak: u64,
 };
 
+const Program = struct {
+    name: []const u8,
+    description: []const u8,
+    instructions: u64,
+    wall_ns: u64,
+    rss: u64,
+};
+
 pub fn record(
     gpa: Allocator,
     arena: Allocator,
     io: Io,
     writer: *Io.Writer,
     families: []const harness.Family,
+    jig: ?[]const u8,
     revision: []const u8,
 ) !void {
     const log = try run(arena, io, &.{ "git", "log", "-1", "--format=%H%x00%cI%x00%s", revision });
@@ -60,10 +73,23 @@ pub fn record(
 
     try Io.Dir.cwd().createDirPath(io, "zig-out");
     const self = try std.process.executablePathAlloc(io, arena);
+    const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const counts_arg = try std.mem.concat(arena, u8, &.{
+        "--cachegrind-out-file=",
+        try Io.Dir.path.join(arena, &.{ cwd, counts_path }),
+    });
     defer Io.Dir.cwd().deleteFile(io, counts_path) catch {};
+    const cachegrind: []const []const u8 = &.{
+        "valgrind",
+        "--tool=cachegrind",
+        "--cache-sim=no",
+        "--quiet",
+        counts_arg,
+    };
 
     const described = try arena.alloc(FamilyMeta, families.len);
-    const benchmarks = try recordBenchmarks(gpa, arena, io, self, families, described);
+    const benchmarks = try recordBenchmarks(gpa, arena, io, self, cachegrind, families, described);
+    const programs = if (jig) |path| try recordPrograms(gpa, arena, io, cachegrind, path) else null;
 
     try std.json.Stringify.value(.{
         .commit = commit,
@@ -71,7 +97,9 @@ pub fn record(
         .subject = subject,
         .families = described,
         .benchmarks = benchmarks,
-    }, .{}, writer);
+        .programs = programs,
+        .size = if (jig) |path| try program.size(io, path) else null,
+    }, .{ .emit_null_optional_fields = false }, writer);
     try writer.writeByte('\n');
 }
 
@@ -80,6 +108,7 @@ fn recordBenchmarks(
     arena: Allocator,
     io: Io,
     self: []const u8,
+    cachegrind: []const []const u8,
     families: []const harness.Family,
     described: []FamilyMeta,
 ) ![]const Benchmark {
@@ -87,19 +116,10 @@ fn recordBenchmarks(
     for (families, described) |family, *entry| {
         entry.* = .{ .name = family.name, .description = family.description };
         for (family.benchmarks) |benchmark| {
-            const output = try run(arena, io, &.{
-                "valgrind",
-                "--tool=cachegrind",
-                "--instr-at-start=no",
-                "--cache-sim=no",
-                "--cachegrind-out-file=" ++ counts_path,
-                "--quiet",
-                self,
-                "--once",
-                "--json",
-                "--name",
-                benchmark.name,
-            });
+            const output = try run(arena, io, try std.mem.concat(arena, []const u8, &.{
+                cachegrind,
+                &.{ "--instr-at-start=no", self, "--once", "--json", "--name", benchmark.name },
+            }));
             const row = try std.json.parseFromSliceLeaky(Row, arena, output, .{ .ignore_unknown_fields = true });
             const counts = try Io.Dir.cwd().readFileAlloc(io, counts_path, gpa, .limited(counts_bytes_max));
             defer gpa.free(counts);
@@ -115,6 +135,30 @@ fn recordBenchmarks(
         }
     }
     return benchmarks.items;
+}
+
+fn recordPrograms(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    cachegrind: []const []const u8,
+    path: []const u8,
+) ![]const Program {
+    var programs: std.ArrayList(Program) = .empty;
+    for (program.programs) |p| {
+        _ = try program.runOnce(gpa, io, cachegrind, path, p);
+        const counts = try Io.Dir.cwd().readFileAlloc(io, counts_path, gpa, .limited(counts_bytes_max));
+        defer gpa.free(counts);
+        const measured = try program.measure(gpa, io, path, p);
+        try programs.append(arena, .{
+            .name = p.name,
+            .description = p.description,
+            .instructions = try instructions(counts),
+            .wall_ns = measured.wall_ns,
+            .rss = measured.rss,
+        });
+    }
+    return programs.items;
 }
 
 fn run(arena: Allocator, io: Io, argv: []const []const u8) ![]const u8 {

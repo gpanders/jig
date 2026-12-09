@@ -189,6 +189,17 @@ pub fn build(b: *std.Build) void {
     run_bench.addPassthruArgs();
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
     b.step("install-bench", "Install the benchmark executable").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
+    const bench_test_module = b.createModule(.{
+        .root_source_file = b.path("bench.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+    });
+    bench_test_module.addImport("bench_options", bench_options.createModule());
+    wireModule(bench_test_module, build_options_mod, lua_c_mod, lua_library, mbedtls_build, ts_build);
+    addWebUiImports(bench_test_module, web_ui);
+    const bench_tests = b.addTest(.{ .root_module = bench_test_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(bench_tests).step);
 
     const lint_module = b.createModule(.{
         .root_source_file = b.path("lint/main.zig"),

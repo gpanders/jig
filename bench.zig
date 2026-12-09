@@ -10,6 +10,10 @@
 //! `bench/harness.zig`). `--record REV` runs each benchmark under Cachegrind
 //! and prints the counts for commit REV (see `bench/record.zig`).
 //!
+//! `--jig PATH` also runs the program benchmarks on the `jig` executable at
+//! PATH (see `bench/program.zig`). Build it with
+//! `-Doptimize=ReleaseSafe -Dfake-model`.
+//!
 //! `--write-session STATE CWD MB` runs no benchmark. It writes a synthetic
 //! session of about MB megabytes for the project in CWD, under the state
 //! directory STATE (the value of `XDG_STATE_HOME` that jig then reads).
@@ -19,6 +23,7 @@ const std = @import("std");
 const bench_harness = @import("bench/harness.zig");
 const workloads = @import("bench/workloads.zig");
 const replay = @import("bench/replay.zig");
+const program = @import("bench/program.zig");
 const record = @import("bench/record.zig");
 const session = @import("bench/session.zig");
 const session_dirs = @import("src/session/dirs.zig");
@@ -105,6 +110,7 @@ const Args = struct {
     name: ?[]const u8 = null,
     json: bool = false,
     mode: bench_harness.Mode = .sample,
+    jig: ?[]const u8 = null,
     revision: ?[]const u8 = null,
     write_session: ?struct {
         state: []const u8,
@@ -130,6 +136,10 @@ fn parseArgs(argv: []const []const u8) !Args {
             args.json = true;
         } else if (std.mem.eql(u8, arg, "--once")) {
             args.mode = .once;
+        } else if (std.mem.eql(u8, arg, "--jig")) {
+            index += 1;
+            if (index == argv.len) return error.MissingPath;
+            args.jig = argv[index];
         } else if (std.mem.eql(u8, arg, "--record")) {
             index += 1;
             if (index == argv.len) return error.MissingRevision;
@@ -167,11 +177,15 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (args.revision) |rev| {
-        try record.record(init.gpa, arena, init.io, out, &families, rev);
+        try record.record(init.gpa, arena, init.io, out, &families, args.jig, rev);
         return out.flush();
     }
 
-    const ran = try runFamilies(init.gpa, init.io, out, args);
+    var ran = try runFamilies(init.gpa, init.io, out, args);
+    if (args.jig) |path| {
+        if (try runPrograms(init.gpa, init.io, out, args, path)) ran = true;
+    }
+
     try out.flush();
     if (args.name != null and !ran) return error.UnknownBenchmark;
 }
@@ -197,6 +211,33 @@ fn runFamilies(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: Ar
         }
     }
     return ran;
+}
+
+fn runPrograms(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: Args, path: []const u8) !bool {
+    var ran = false;
+    if (selected(program.size_name, args.filter, args.name)) {
+        const bytes = try program.size(io, path);
+        if (args.json) try program.printSizeJson(out, bytes) else try program.printSize(out, bytes);
+        try out.flush();
+        ran = true;
+    }
+    var header_printed = false;
+    for (program.programs) |p| {
+        if (!selected(p.name, args.filter, args.name)) continue;
+        if (!args.json and !header_printed) {
+            try program.printHeader(out);
+            header_printed = true;
+        }
+        const result = try program.measure(gpa, io, path, p);
+        if (args.json) try program.printJson(out, p, result) else try program.printRow(out, p, result);
+        try out.flush();
+        ran = true;
+    }
+    return ran;
+}
+
+test {
+    _ = program;
 }
 
 fn selected(benchmark: []const u8, filter: []const u8, name: ?[]const u8) bool {
