@@ -8,7 +8,8 @@
 //! - `benchmarks`: the `name`, `family`, `instructions`, `allocations`,
 //!   `frees`, `bytes` and `peak` of each benchmark.
 //! - `programs`, with a `jig` executable: the `name`, `description`,
-//!   `instructions`, `wall_ns` and `rss` of each program benchmark.
+//!   `instructions`, `wall_ns`, `cpu_ns` and `rss` of each program
+//!   benchmark.
 //! - `size`, with a `jig` executable: its size in bytes.
 //!
 //! It reads the commit time and subject with `git`. Set `GIT_DIR` when the
@@ -53,6 +54,7 @@ const Program = struct {
     description: []const u8,
     instructions: u64,
     wall_ns: u64,
+    cpu_ns: u64,
     rss: u64,
 };
 
@@ -155,6 +157,7 @@ fn recordPrograms(
             .description = p.description,
             .instructions = try instructions(counts),
             .wall_ns = measured.wall_ns,
+            .cpu_ns = measured.cpu_ns,
             .rss = measured.rss,
         });
     }

@@ -90,6 +90,9 @@ pub const programs = [_]Program{
 pub const Result = struct {
     /// Wall time from process start to exit, minimum across runs.
     wall_ns: u64,
+    /// User and system CPU time summed across threads, minimum across runs.
+    /// Zero when the system does not report it.
+    cpu_ns: u64,
     /// Peak resident memory, median across runs.
     rss: u64,
 };
@@ -97,14 +100,20 @@ pub const Result = struct {
 /// Runs `program` several times with the `jig` executable at `jig`.
 pub fn measure(gpa: Allocator, io: Io, jig: []const u8, program: Program) !Result {
     var walls: [sample_count]u64 = undefined;
+    var cpus: [sample_count]u64 = undefined;
     var rsses: [sample_count]u64 = undefined;
-    for (&walls, &rsses) |*wall, *rss| {
+    for (&walls, &cpus, &rsses) |*wall, *cpu, *rss| {
         const run = try runOnce(gpa, io, &.{}, jig, program);
         wall.* = run.wall_ns;
+        cpu.* = run.cpu_ns;
         rss.* = run.rss;
     }
     std.mem.sort(u64, &rsses, {}, std.sort.asc(u64));
-    return .{ .wall_ns = std.mem.min(u64, &walls), .rss = rsses[sample_count / 2] };
+    return .{
+        .wall_ns = std.mem.min(u64, &walls),
+        .cpu_ns = std.mem.min(u64, &cpus),
+        .rss = rsses[sample_count / 2],
+    };
 }
 
 const RunEnv = struct {
@@ -214,6 +223,7 @@ pub fn runOnce(gpa: Allocator, io: Io, prefix: []const []const u8, jig: []const 
     if (!term.success()) return error.ProgramFailed;
     return .{
         .wall_ns = wall_ns,
+        .cpu_ns = cpuNs(child.resource_usage_statistics),
         .rss = child.resource_usage_statistics.getMaxRss() orelse 0,
     };
 }
@@ -242,6 +252,15 @@ fn exchange(arena: Allocator, reader: *Io.Reader, writer: *Io.Writer, steps: []c
     }
 }
 
+fn timevalNs(time: anytype) u64 {
+    return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.usec)) * std.time.ns_per_us;
+}
+
+fn cpuNs(statistics: std.process.Child.ResourceUsageStatistics) u64 {
+    const usage = statistics.rusage orelse return 0;
+    return timevalNs(usage.utime) + timevalNs(usage.stime);
+}
+
 fn send(writer: *Io.Writer, line: []const u8) !void {
     try writer.writeAll(line);
     try writer.writeByte('\n');
@@ -266,7 +285,7 @@ pub fn size(io: Io, path: []const u8) !u64 {
 }
 
 pub fn printHeader(writer: *Io.Writer) !void {
-    try writer.print("\n{s:<32} {s:>13} {s:>12}\n", .{ "program", "wall ms", "rss" });
+    try writer.print("\n{s:<32} {s:>13} {s:>13} {s:>12}\n", .{ "program", "wall ms", "cpu ms", "rss" });
 }
 
 pub fn printSize(writer: *Io.Writer, bytes: u64) !void {
@@ -280,9 +299,10 @@ pub fn printSizeJson(writer: *Io.Writer, bytes: u64) !void {
 
 pub fn printRow(writer: *Io.Writer, program: Program, result: Result) !void {
     try writer.print("\n{s}: {s}\n", .{ program.name, program.description });
-    try writer.print("{s:<32} {d:>13.2} {d:>12}\n", .{
+    try writer.print("{s:<32} {d:>13.2} {d:>13.2} {d:>12}\n", .{
         program.name,
         @as(f64, @floatFromInt(result.wall_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(result.cpu_ns)) / std.time.ns_per_ms,
         result.rss,
     });
 }
@@ -292,9 +312,22 @@ pub fn printJson(writer: *Io.Writer, program: Program, result: Result) !void {
         .name = program.name,
         .description = program.description,
         .wall_ns = result.wall_ns,
+        .cpu_ns = result.cpu_ns,
         .rss = result.rss,
     }, .{}, writer);
     try writer.writeByte('\n');
+}
+
+test "cpuNs sums user and system CPU time in nanoseconds" {
+    const testing = std.testing;
+    try testing.expectEqual(0, cpuNs(.{}));
+    const Rusage = @typeInfo(@FieldType(std.process.Child.ResourceUsageStatistics, "rusage")).optional.child;
+    var usage = std.mem.zeroes(Rusage);
+    usage.utime.sec = 1;
+    usage.utime.usec = 250_000;
+    usage.stime.sec = 0;
+    usage.stime.usec = 500_000;
+    try testing.expectEqual(1_750_000_000, cpuNs(.{ .rusage = usage }));
 }
 
 test "exchange rejects an error response to submit instead of hanging" {

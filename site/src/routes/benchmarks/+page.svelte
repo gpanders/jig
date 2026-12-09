@@ -25,6 +25,7 @@
 
   const programMetrics = [
     { key: "wall_ns", label: "Wall time", format: time, threshold: 0.05 },
+    { key: "cpu_ns", label: "CPU time", format: time, threshold: 0.02 },
     { key: "rss", label: "Peak memory", format: bytes, threshold: 0.01 },
     { key: "instructions", label: "Instructions", format: count, threshold: 0.01 },
   ] as const;
@@ -32,8 +33,12 @@
   let metric: (typeof metrics)[number] = $state(metrics[0]);
   let programMetric: (typeof programMetrics)[number] = $state(programMetrics[0]);
   const parts = $derived(groups(data.history));
-  const programs = $derived(series(data.history, (r) => r.programs));
-  const size = $derived(series(data.history, (r) => (r.size === undefined ? [] : [{ name: "Executable size", size: r.size }])));
+  const programs = $derived(
+    series(data.history, (r) => r.programs?.filter((p) => p[programMetric.key] !== undefined)),
+  );
+  const sizes = $derived(
+    series(data.history, (r) => (r.size === undefined ? [] : [{ name: "Executable size", size: r.size }])),
+  );
   const latest = $derived(data.history.at(-1));
 </script>
 
@@ -49,9 +54,9 @@
       <code>jig</code> executable. The other benchmarks run one part of jig at a time. Lower is better for every result.
     </p>
     <p>
-      A dot marks each notable change from the previous commit (5% for wall time, 1% for other metrics): orange for an
-      increase, green for a decrease. Point at a chart, or focus it and use the arrow keys, to read the value at each
-      commit.
+      A dot marks each notable change from the previous commit (5% for wall time, 2% for CPU time, 1% for other
+      metrics): orange for an increase, green for a decrease. Point at a chart, or focus it and use the arrow keys, to
+      read the value at each commit.
     </p>
   </div>
 
@@ -65,7 +70,12 @@
           <p>
             Each benchmark starts a core with <code>jig serve</code> on a fake model and attaches one UI to it. The fake
             model replies at once, so the results show jig's own cost. The executable is a <code>ReleaseSafe</code> build
-            with the fake model. Wall time varies with the load on the CI machine. Memory and instructions vary less.
+            with the fake model.
+          </p>
+          <p>
+            Wall time varies with the load on the CI machine. CPU time leaves out waits for a free CPU, so it varies less.
+            It sums CPU time across all threads. Instructions and memory vary the least. Instructions count only jig's own
+            code. Kernel work for jig, such as file writes, is not counted.
           </p>
         </div>
 
@@ -79,7 +89,10 @@
           {#each latest.programs as p (p.name)}
             <div>
               <dt>{p.name}</dt>
-              <dd><strong>{time(p.wall_ns)}</strong> · {bytes(p.rss)}</dd>
+              <dd>
+                <strong>{time(p.wall_ns)}</strong>
+                {#if p.cpu_ns !== undefined}· {time(p.cpu_ns)} CPU{/if} · {bytes(p.rss)}
+              </dd>
               <dd class="description">{p.description}</dd>
             </div>
           {/each}
@@ -102,7 +115,7 @@
               threshold={programMetric.threshold}
             />
           {/each}
-          {#each size as s (s.name)}
+          {#each sizes as s (s.name)}
             <BenchChart series={s} metric="size" format={bytes} />
           {/each}
         </div>

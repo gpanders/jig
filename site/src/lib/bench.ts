@@ -18,6 +18,8 @@ export type Program = {
   description: string;
   instructions: number;
   wall_ns: number;
+  /** Missing in records from before CPU time was measured. */
+  cpu_ns?: number;
   rss: number;
 };
 
