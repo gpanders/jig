@@ -168,6 +168,19 @@ export class Connection {
     this.#selection = { model: result.session.model, level: result.session.level };
     for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
     this.jobs = new SvelteMap(result.jobs.map((job) => [job.id, { ...job }]));
+    this.runs.clear();
+    for (const run of result.runs) {
+      this.#updateRun(run.agent, {
+        started_ms: run.reason ? null : run.time,
+        activity: run.activity,
+        retry: run.retry,
+        failure: run.reason === "failed" ? firstLine(run.error ?? "") || "failed" : null,
+      });
+    }
+    for (const feed of this.feeds.values()) {
+      const running = this.runs.get(feed.agent)?.started_ms != null;
+      if (feed.running !== running) feed.setRunning(running);
+    }
     const main = this.feeds.get(result.session.id);
     if (main) main.usage = result.usage;
     for (const dialog of result.dialogs) this.#openDialog(dialog);

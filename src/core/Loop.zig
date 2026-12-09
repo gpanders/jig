@@ -1933,15 +1933,43 @@ fn sendIdle(self: *Loop, agent: *const Node) void {
 fn sendRunStates(self: *Loop) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
-        if (agent.run_started_ms != null) {
-            self.sendRunning(agent);
-            if (agent.retry != null) self.sendRetry(agent);
-        } else if (agent.ended != null) {
-            self.sendIdle(agent);
-        }
-        if (agent.reported != null) self.sendActivity(agent);
+    for (self.tree.all()) |agent| self.sendRunState(agent);
+}
+
+fn sendRunState(self: *Loop, agent: *const Node) void {
+    if (agent.run_started_ms != null) {
+        self.sendRunning(agent);
+        if (agent.retry != null) self.sendRetry(agent);
+    } else if (agent.ended != null) {
+        self.sendIdle(agent);
     }
+    if (agent.reported != null) self.sendActivity(agent);
+}
+
+/// The run state of each agent that ran in this core, as copies owned by
+/// the caller.
+fn describeRuns(self: *Loop) Allocator.Error![]const protocol.RunState {
+    const gpa = self.core.gpa;
+    var list: std.ArrayList(protocol.RunState) = .empty;
+    errdefer {
+        for (list.items) |run| deep.deinit(gpa, run);
+        list.deinit(gpa);
+    }
+    for (self.tree.all()) |agent| {
+        var run: protocol.RunState = .{ .agent = agent.id, .time = 0 };
+        if (agent.run_started_ms) |started| {
+            run.time = started;
+            run.retry = agent.retry;
+        } else if (agent.ended) |ended| {
+            run.time = ended.time;
+            run.reason = ended.reason;
+            run.@"error" = agent.failure;
+        } else continue;
+        if (agent.reported) |*shown| run.activity = .{ .text = shown.text(), .progress = shown.progress };
+        try list.ensureUnusedCapacity(gpa, 1);
+        list.appendAssumeCapacity(try wire.own(protocol.RunState, gpa, run));
+    }
+    return list.toOwnedSlice(gpa);
 }
 
 /// Updates `agent.reported` and returns whether it changed.
@@ -2103,6 +2131,7 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
     attached.usage = self.core.usageReport(self.core.id);
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
+    attached.runs = self.describeRuns() catch &.{};
     attached.jobs = self.describeJobs(accept) catch &.{};
     return attached;
 }
@@ -5151,8 +5180,8 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
                 self.sendCopy(self.rootAgent(), .agent_start, each.describe());
             }
         }
+        self.sendRunState(agent);
     }
-    if (fresh) self.sendRunStates();
     if (self.core.usageReport(agent.id)) |report| self.send(.{ .usage = report });
     self.sendActions(agent);
     if (!fresh) self.sendUnseenTo(peer, agent.id);

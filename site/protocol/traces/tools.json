@@ -45,6 +45,7 @@
       "active_ms": 0
      }
     ],
+    "runs": [],
     "jobs": [],
     "usage": null
    }
@@ -278,7 +279,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-command",
-    "started_ms": 1767268800008,
+    "started_ms": 1767268800009,
     "actions": [
      {
       "name": "tool.stop",
@@ -334,7 +335,7 @@
       }
      }
     ],
-    "time": 1767268800012,
+    "time": 1767268800013,
     "elapsed_ms": null
    }
   }
@@ -345,7 +346,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800014
+    "time": 1767268800015
    }
   }
  },
@@ -379,7 +380,7 @@
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "reason": "completed",
-    "time": 1767268800014,
+    "time": 1767268800015,
     "error": null
    }
   }

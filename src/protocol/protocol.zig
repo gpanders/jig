@@ -273,6 +273,9 @@ pub const Attached = struct {
     /// The agents in the tree, the root first and each child agent after the
     /// agent that started it.
     agents: []const Agent = &.{},
+    /// The run state of each agent that ran in this core, in the order of
+    /// `agents`. An agent that is not listed is idle.
+    runs: []const RunState = &.{},
     /// Background jobs currently in the job table (running and ended), oldest first.
     jobs: []const Job = &.{},
     /// Null before the first request of the session.
@@ -479,6 +482,22 @@ pub const SessionDetails = struct {
     }
 };
 
+/// An agent's run state, as `running`, `idle`, `activity` and `retry`
+/// report it.
+pub const RunState = struct {
+    agent: []const u8,
+    /// When the current run started, or when the last run ended, in Unix
+    /// milliseconds.
+    time: i64,
+    /// How the last run ended. Null while the agent runs.
+    reason: ?Idle.Reason = null,
+    /// The first error of the last run. Null when it had none or while the
+    /// agent runs.
+    @"error": ?[]const u8 = null,
+    activity: ?Activity = null,
+    retry: ?Retry = null,
+};
+
 /// An agent's run ended and the agent waits for input.
 pub const Idle = struct {
     agent: []const u8,
@@ -669,19 +688,15 @@ pub const Message = union(enum) {
     vars: Json,
     /// The agent `agent` started a run at `time`, in Unix milliseconds.
     /// Comes before the run's `prompt_start`. Every subscriber receives it.
-    /// A client's first subscription receives it for each running agent.
     running: struct { agent: []const u8, time: i64 },
     /// The run of `agent` ended, which ends its activity and its retry.
-    /// Every subscriber receives it. A client's first subscription receives
-    /// it for each idle agent that ran in this core.
+    /// Every subscriber receives it.
     idle: Idle,
     /// The current activity of `agent`, such as "Working". Empty `text`
-    /// ends it. Every subscriber receives it when it changes. A client's
-    /// first subscription receives it for each agent with an activity.
+    /// ends it. Every subscriber receives it when it changes.
     activity: struct { agent: []const u8, text: []const u8 = "", progress: ?u8 = null },
     /// `agent` retries a failed model request. A null `retry` ends the
-    /// retry. Every subscriber receives it when it changes. A client's first
-    /// subscription receives it for each agent that retries.
+    /// retry. Every subscriber receives it when it changes.
     retry: struct { agent: []const u8, retry: ?Retry = null },
     /// The queued prompt `id` left the subscribed agent's queue and entered
     /// the conversation. `time` is when the session recorded it, in Unix
@@ -750,8 +765,8 @@ pub const Request = struct {
         /// Subscribes the sender to live events for a live agent: its actions
         /// and future transcript messages. Does not replay past history (use
         /// `replay` for that). A client with a subscription is a subscriber
-        /// and receives session-wide messages once. Its first subscription
-        /// starts with the lifecycle state of every agent. An agent's id is
+        /// and receives session-wide messages once. A client that is not
+        /// attached first receives the agent's run state. An agent's id is
         /// `<session id>/<n>`, or `<session id>` alone for the root.
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.

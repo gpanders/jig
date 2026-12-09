@@ -48,7 +48,7 @@ Three requests serve distinct roles:
 
 A message for the subscribers of an agent is tagged with that agent. A child agent's tool calls stay in its own transcript. `tool_call.parent` identifies the enclosing call for nested calls (such as tool calls made inside a `lua` script), while `Agent.call` records the tool call that spawned a child agent. Prompt messages carry `from` (the sender's agent id, or empty for the user).
 
-Lifecycle messages name their agent and go to every connection, so a UI can show each agent's state without a subscription. A UI derives that an agent waits for the user from its open dialogs. A connection that subscribes receives the current lifecycle state of every agent first. `agent_update` carries an agent's metadata, such as its title, model, and call count. Usage aggregates an agent and its descendants. Every dialog identifies its target agent.
+Lifecycle messages name their agent and go to every connection, so a UI can show each agent's state without a subscription. A UI derives that an agent waits for the user from its open dialogs. The attach response holds the current run state of every agent. `agent_update` carries an agent's metadata, such as its title, model, and call count. Usage aggregates an agent and its descendants. Every dialog identifies its target agent.
 
 ## Outbox
 

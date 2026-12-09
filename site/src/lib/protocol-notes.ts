@@ -1,6 +1,6 @@
 /** Plain descriptions of the protocol's requests, keyed by method. */
 export const requests: Record<string, string> = {
-  attach: "Join the session as a UI. The response holds everything the UI needs to draw it: the session, agents, jobs and open dialogs.",
+  attach: "Join the session as a UI. The response holds everything the UI needs to draw it: the session, agents, their run states, jobs and open dialogs.",
   detach: "Leave the session as a UI. The connection can stay open.",
   subscribe: "Start to receive the live messages of one agent: its actions and its transcript as it happens.",
   unsubscribe: "Stop receiving the live messages of one agent.",

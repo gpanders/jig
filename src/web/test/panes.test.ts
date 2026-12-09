@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
+import type { RunState } from "../src/protocol.ts";
 import { app } from "../src/state.svelte.ts";
 
 function setup() {
@@ -20,7 +21,7 @@ function setup() {
     panes.push(pane);
     return pane;
   };
-  const attach = () => connection.attached({
+  const attach = (runs: RunState[] = []) => connection.attached({
     session: { id: "s", model: "m", level: null, cwd: "/", models: [], vars: null },
     options: {},
     dialogs: [],
@@ -28,11 +29,27 @@ function setup() {
       { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null },
       { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low" },
     ],
+    runs,
     jobs: [],
     usage: null,
   });
   return { connection, sent, dones, panes, open, attach };
 }
+
+test("a pane follows the run state that the attach result holds for its agent", () => {
+  const { connection, open, attach } = setup();
+  const main = open("s");
+  const child = open("s/1");
+  attach([
+    { agent: "s", time: 3, reason: "failed", error: "boom\nmore", activity: null, retry: null },
+    { agent: "s/1", time: 5, reason: null, error: null, activity: { text: "Reading", progress: null }, retry: null },
+  ]);
+  assert.equal(main.feed.running, false);
+  assert.equal(connection.run("s").failure, "boom");
+  assert.equal(child.feed.running, true);
+  assert.equal(connection.run("s/1").started_ms, 5);
+  assert.equal(connection.run("s/1").activity?.text, "Reading");
+});
 
 function texts(pane: Pane) {
   return pane.feed.transcript.items.map((item) => ("text" in item ? item.text : item.kind));

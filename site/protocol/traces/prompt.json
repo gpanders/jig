@@ -45,6 +45,7 @@
       "active_ms": 0
      }
     ],
+    "runs": [],
     "jobs": [],
     "usage": null
    }
@@ -221,7 +222,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800007
+    "time": 1767268800006
    }
   }
  },

@@ -1701,6 +1701,7 @@ pub const Tui = struct {
         try self.agents.appendSlice(gpa, rest.agents);
         gpa.free(rest.agents);
         rest.agents = &.{};
+        for (rest.runs) |state| try self.useRun(state);
         self.clearJobs();
         try self.jobs.appendSlice(gpa, rest.jobs);
         gpa.free(rest.jobs);
@@ -3992,6 +3993,22 @@ pub const Tui = struct {
             if (std.mem.eql(u8, self.agentOf(feed), id)) _ = try self.showActivity(feed);
         }
         try self.showRunLine(id);
+    }
+
+    /// Applies the run state that an attach response reports for one agent.
+    fn useRun(self: *Tui, state: protocol.RunState) !void {
+        if (state.reason) |reason| {
+            try self.onIdle(.{
+                .agent = state.agent,
+                .reason = reason,
+                .time = state.time,
+                .@"error" = state.@"error",
+            });
+        } else {
+            try self.onRunning(state.agent, state.time);
+            if (state.retry) |retry| try self.onRetry(state.agent, try owned.dupe(self.gpa, retry));
+        }
+        if (state.activity) |activity| try self.onActivity(state.agent, activity.text, activity.progress);
     }
 
     /// Takes ownership of `retry`.
@@ -7266,6 +7283,41 @@ test "draining a full event queue wakes all blocked producers" {
     try testing.expect(first.done.isSet());
     try testing.expect(second.done.isSet());
     try testing.expectEqual(@as(usize, 2), drained_keys);
+}
+
+test "the TUI takes each agent's run state from the attach response" {
+    var harness: Harness = undefined;
+    harness.sent = .{};
+    harness.answered = 0;
+    harness.tui = try Tui.init(testing.allocator, testing.io);
+    defer harness.deinit();
+    try harness.tui.attach(harness.sent.sink());
+    const runs = try testing.allocator.alloc(protocol.RunState, 2);
+    runs[0] = .{
+        .agent = try dupe("s"),
+        .time = 3,
+        .reason = .failed,
+        .@"error" = try dupe("boom\nmore"),
+    };
+    runs[1] = .{
+        .agent = try dupe("s/1"),
+        .time = 5,
+        .activity = .{ .text = try dupe("Reading"), .progress = 40 },
+        .retry = .{ .attempt = 1, .max_attempts = 3, .reason = try dupe("busy") },
+    };
+    try harness.respond(.{ .attach = .{
+        .session = .{ .id = try dupe("s"), .model = try dupe("fake"), .cwd = try dupe("/tmp") },
+        .runs = runs,
+    } });
+
+    const root = harness.tui.runOf("s");
+    try testing.expectEqual(null, root.started_ms);
+    try testing.expectEqualStrings("boom", root.failure.?);
+    const child = harness.tui.runOf("s/1");
+    try testing.expectEqual(5, child.started_ms.?);
+    try testing.expectEqualStrings("Reading", child.activity.?.text);
+    try testing.expectEqual(40, child.activity.?.progress.?);
+    try testing.expectEqualStrings("busy", child.retry.?.reason);
 }
 
 test "an activity shows and hides at once" {
