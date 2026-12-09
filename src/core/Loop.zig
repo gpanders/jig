@@ -2906,6 +2906,15 @@ fn shouldResumeHistory(self: *const Loop) bool {
 }
 
 fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
+    if (req.cancel) {
+        if (self.restart_forced) return self.fail(reply, .busy);
+        if (self.restart_pending) {
+            self.clearRestartState();
+            self.broadcastUis(.{ .restart_pending = "" }, null);
+        }
+        self.answer(reply, .{ .restart = .{ .cancelled = true } });
+        return;
+    }
     if (self.core.restart == null) return self.fail(reply, .restart_failed);
     if (self.atSafePoint()) {
         self.beginRestart(reply);
@@ -3080,15 +3089,21 @@ fn clearRestartState(self: *Loop) void {
     self.restart_forced = false;
     self.restart_resume = false;
     self.restart_reason_len = 0;
-    const root = self.rootAgent();
-    root.machine.pausing = false;
-    root.machine.paused_for_restart = false;
     {
         self.core.status_lock.lockUncancelable(self.core.io);
         defer self.core.status_lock.unlock(self.core.io);
         for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
     }
-    if (root.queued.items.len > 0) self.advanceAgent(root, .{ .prompted = 0 });
+    const root = self.rootAgent();
+    const was_paused = root.machine.paused_for_restart;
+    root.machine.pausing = false;
+    root.machine.paused_for_restart = false;
+    if (root.queued.items.len > 0) {
+        self.advanceAgent(root, .{ .prompted = 0 });
+    } else if (was_paused) {
+        self.advanceAgent(root, .resume_run);
+    }
+    self.wakeHeld();
 }
 
 fn selection(self: *Loop) Core.Selection {

@@ -79,7 +79,7 @@ pub const CoreEnd = struct {
                     self.stopped.store(true, .release);
                     self.readOn();
                 },
-                .restart => |r| if (r.pending) self.readOn(),
+                .restart => |r| if (r.pending or r.cancelled) self.readOn(),
                 else => {},
             },
         };
@@ -168,8 +168,9 @@ pub const CoreEnd = struct {
                 return false;
             },
         };
-        const settles = request.method == .restart or request.method == .stop;
-        if (request.method == .restart and in.bufferedLen() > 0) {
+        const is_restart = request.method == .restart and !request.method.restart.cancel;
+        const settles = is_restart or request.method == .stop;
+        if (is_restart and in.bufferedLen() > 0) {
             request.deinit(self.gpa);
             const busy: protocol.Response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } };
             _ = self.sink().send(.{ .message = .{ .response = busy } });
@@ -371,7 +372,8 @@ pub const ClientEnd = struct {
             const restarting_now = message == .restarting or (message == .response and
                 message.response.outcome == .result and
                 message.response.outcome.result == .restart and
-                !message.response.outcome.result.restart.pending);
+                !message.response.outcome.result.restart.pending and
+                !message.response.outcome.result.restart.cancelled);
             if (restarting_now) {
                 self.lock.lockUncancelable(self.io);
                 defer self.lock.unlock(self.io);
@@ -883,6 +885,28 @@ test "restart followed by trailing input answers busy and continues serving" {
         "{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"\"}}\n",
         fixture.out.written(),
     );
+}
+
+test "cancel restart does not reject trailing input or pause reading" {
+    var fixture: CoreFixture = undefined;
+    fixture.init(testing.io);
+    defer fixture.deinit();
+    var requests: Requests = .{ .io = testing.io };
+    defer requests.deinit();
+
+    var in: Io.Reader = .fixed(
+        \\{"id":1,"method":"restart","params":{"cancel":true}}
+        \\{"id":2,"method":"interrupt","params":"a"}
+        \\
+    );
+    try fixture.end.serve(&in, requests.nonblockingSink());
+
+    requests.collect();
+    try testing.expectEqual(2, requests.events.items.len);
+    try testing.expectEqual(1, requests.events.items[0].id);
+    try testing.expect(requests.events.items[0].method.restart.cancel);
+    try testing.expectEqual(2, requests.events.items[1].id);
+    try testing.expectEqualStrings("", fixture.out.written());
 }
 
 test "a second client reaches the core through its socket and gets the transcript" {

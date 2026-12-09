@@ -17,7 +17,7 @@
   } from "../sidebar/store.svelte.ts";
   import { agentHint } from "../live.ts";
   import { app, levels, small } from "../state.svelte.ts";
-  import { openSession, reloadAll, showSidebar, unloadSession, view, workspace } from "../stream.ts";
+  import { cancelReload, openSession, reloadAll, showSidebar, unloadSession, view, workspace } from "../stream.ts";
 
   interface Command {
     label: string;
@@ -156,6 +156,9 @@
     add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => (app.options.timestamps = !app.options.timestamps));
     add("Jump to bottom", () => (pane.pinned = true));
     add("Settings", () => (app.settingsOpen = true));
+    if (connection?.restartPending && connection.restartPending !== "forcing restart") {
+      add("Cancel reload", () => cancelReload(connection));
+    }
     add("Reload", () => reloadAll());
     return result;
   }

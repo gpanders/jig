@@ -1609,6 +1609,10 @@ pub const Tui = struct {
                 },
                 .restart => |r| {
                     defer self.gpa.free(r.reason);
+                    if (r.cancelled) {
+                        self.clearRestartPending();
+                        return false;
+                    }
                     if (!r.pending) {
                         self.clearRestartPending();
                         return true;
@@ -2471,12 +2475,17 @@ pub const Tui = struct {
         }
     }
 
+    fn canCancelRestart(self: *const Tui) bool {
+        const reason = self.restart_pending orelse return false;
+        return !std.mem.eql(u8, reason, "forcing restart");
+    }
+
     fn formatRestartPending(arena: std.mem.Allocator, reason: []const u8) ![]const u8 {
         if (std.mem.eql(u8, reason, "forcing restart")) return "Forcing restart…";
         if (std.mem.eql(u8, reason, "end of turn")) {
-            return "Restarting at end of turn (Ctrl+Shift+R again to force)";
+            return "Restarting at end of turn (Ctrl+Shift+R to force · Esc to cancel)";
         }
-        return arena.print("Restarting after {s} (Ctrl+Shift+R again to force)", .{reason});
+        return arena.print("Restarting after {s} (Ctrl+Shift+R to force · Esc to cancel)", .{reason});
     }
 
     fn formatRetry(
@@ -4400,6 +4409,7 @@ pub const Tui = struct {
             .multi_panes = self.workspace.panes.items.len > 1,
             .split_tab = self.currentTab().layout.count() > 1,
             .multi_tabs = self.workspace.tabs.items.len > 1,
+            .restart_pending = self.canCancelRestart(),
             .available = if (self.pane.feed.available) |message| message.actions else &.{},
         };
     }
@@ -5148,6 +5158,10 @@ pub const Tui = struct {
                 const force = self.restart_pending != null;
                 try self.tryRequest(.{ .restart = .{ .force = force } });
                 if (self.next_id != id) self.restart_id = id;
+            },
+            .cancel_restart => {
+                if (!self.canCancelRestart()) return .passed;
+                try self.tryRequest(.{ .restart = .{ .cancel = true } });
             },
             .@"suspend" => return .@"suspend",
             .open_editor => try self.openEditor(args),
@@ -8440,6 +8454,43 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     try testing.expect(!dead.tui.canRequest());
     try testing.expect(!try dead.tui.handle(.{ .core_ended = try testing.allocator.dupe(u8, "") }));
     try testing.expect(dead.tui.canRequest());
+}
+
+test "esc cancels a pending restart before interrupting and leaves TUI running" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try testing.expect(try tui.handle(restart_key));
+    const first = harness.sent.requests.items[harness.sent.requests.items.len - 1];
+    try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
+        .id = first.id,
+        .outcome = .{ .result = .{ .restart = .{
+            .pending = true,
+            .reason = try testing.allocator.dupe(u8, "1 background job"),
+        } } },
+    } } } }));
+    try testing.expectEqualStrings("1 background job", tui.restart_pending.?);
+
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(2, harness.sent.count(.restart));
+    const cancel_req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
+    try testing.expect(cancel_req.method.restart.cancel);
+    try testing.expect(!cancel_req.method.restart.force);
+    try testing.expect(tui.canRequest());
+
+    try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
+        .id = cancel_req.id,
+        .outcome = .{ .result = .{ .restart = .{ .cancelled = true } } },
+    } } } }));
+    try testing.expect(tui.outcome != .restart);
+    try testing.expect(tui.restart_pending == null);
+
+    try harness.apply(.{ .restart_pending = try testing.allocator.dupe(u8, "forcing restart") });
+    const restarts_before = harness.sent.count(.restart);
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(restarts_before, harness.sent.count(.restart));
 }
 
 test "ctrl z suspends the TUI, which runs on after it and asks nothing of the core" {

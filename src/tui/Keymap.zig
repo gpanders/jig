@@ -153,6 +153,7 @@ pub const UiAction = enum {
     cycle_level,
     command_palette,
     restart,
+    cancel_restart,
     @"suspend",
     open_editor,
     paste_image,
@@ -195,6 +196,7 @@ pub const TuiActionSpec = struct {
         /// More than one pane in the current tab.
         split_tab,
         multi_tabs,
+        restart_pending,
     };
 
     pub fn name(self: TuiActionSpec) []const u8 {
@@ -305,6 +307,13 @@ pub const tui_actions = [_]TuiActionSpec{
     },
     .{ .action = .command_palette, .hint = "Command palette" },
     .{ .action = .restart, .label = "Restart", .description = "Restart the core process" },
+    .{
+        .action = .cancel_restart,
+        .label = "Cancel restart",
+        .hint = "Cancel restart",
+        .description = "Cancel a pending core restart",
+        .when = .restart_pending,
+    },
     .{ .action = .@"suspend", .label = "Suspend", .description = "Background jig" },
     .{
         .action = .open_editor,
@@ -403,6 +412,7 @@ pub const HintContext = struct {
     multi_panes: bool = false,
     split_tab: bool = false,
     multi_tabs: bool = false,
+    restart_pending: bool = false,
     available: []const protocol.Available = &.{},
 
     pub fn applies(self: HintContext, when: TuiActionSpec.When) bool {
@@ -416,6 +426,7 @@ pub const HintContext = struct {
             .multi_panes => self.multi_panes,
             .split_tab => self.split_tab,
             .multi_tabs => self.multi_tabs,
+            .restart_pending => self.restart_pending,
         };
     }
 };

@@ -83,7 +83,7 @@ export interface Choice { index: number; text?: string | null }
 
 export interface SandboxRun { command: string; args?: Array<string>; cwd?: string; call?: number }
 
-export interface RestartRequest { force?: boolean }
+export interface RestartRequest { force?: boolean; cancel?: boolean }
 
 export interface Attached { session: Session; options: unknown; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
 
@@ -101,7 +101,7 @@ export interface Checked { verdict: CheckedVerdict; path: string; profile: strin
 
 export type CheckedVerdict = "allow" | "deny";
 
-export interface RestartResult { pending: boolean; reason: string }
+export interface RestartResult { pending: boolean; cancelled: boolean; reason: string }
 
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string }
 

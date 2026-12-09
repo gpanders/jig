@@ -3,7 +3,7 @@
   import Jobs from "./Jobs.svelte";
   import Queue from "./Queue.svelte";
   import { usePane } from "../context.ts";
-  import { reloadAll } from "../stream.ts";
+  import { cancelReload, reloadAll } from "../stream.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
 
   const pane = usePane();
@@ -52,6 +52,7 @@
         <span>Restarting now…</span>
       {:else}
         <span>Pending restart ({connection.restartPending})</span>
+        <button type="button" onclick={() => cancelReload(connection)}>Cancel</button>
         <button type="button" onclick={() => reloadAll(true, connection)}>Restart now</button>
       {/if}
     </div>

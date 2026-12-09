@@ -499,6 +499,8 @@ pub const RestartRequest = struct {
     /// Interrupt running work and restart immediately instead of waiting for
     /// the next safe point.
     force: bool = false,
+    /// Cancel a latched restart that has not started replacing the core.
+    cancel: bool = false,
 };
 
 /// Result of `restart`.
@@ -506,6 +508,8 @@ pub const RestartResult = struct {
     /// True when the restart is latched for the next safe point rather than
     /// replacing the process right away.
     pending: bool = false,
+    /// True when a latched restart was cancelled or none was pending.
+    cancelled: bool = false,
     /// Why the restart is waiting when `pending` is true.
     reason: []const u8 = "",
 };

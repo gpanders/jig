@@ -7452,6 +7452,101 @@ test "prompts submitted while a restart waits on a background job stay queued an
     }
 }
 
+test "cancelling a pending restart clears status, runs queued prompts, and does not restart" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, "20261202T190006-01234567", tmp.path());
+
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = "20261202T190006-01234567";
+        options.session_dir = tmp.dir;
+        options.registry = &registry;
+        options.restart = restart.hook();
+        options.journal = journal;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+            .{ .text = &.{"resumed"}, .prompt = "after cancel" },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = helpers.isActionState;
+        kinds.spawner = harness.core.spawner();
+
+        try harness.run("go");
+        const prompts_before = harness.log.count(.prompt_start);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try harness.log.waitFor(.restart_pending, 1);
+
+        try harness.submit("after cancel");
+        _ = try harness.roundTrip(.status);
+        try testing.expectEqual(prompts_before, harness.log.count(.prompt_start));
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .cancel = true } }));
+        try harness.log.waitFor(.restart_pending, 2);
+        var last_reason: []const u8 = "unchanged";
+        for (harness.log.events.items) |event| switch (event) {
+            .restart_pending => |r| last_reason = r,
+            else => {},
+        };
+        try testing.expectEqualStrings("", last_reason);
+        try harness.log.waitFor(.prompt_start, prompts_before + 1);
+
+        harness.script.release();
+        try harness.waitIdle("");
+        _ = try harness.roundTrip(.status);
+        try testing.expect(!restart.asked);
+    }
+}
+
+test "cancelling a pending restart while idle is idempotent and cancelling a forced restart is busy" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"partial"}, .hold = true },
+        }, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .cancel = true } }));
+        try testing.expect(!restart.asked);
+
+        try harness.submit("hello");
+        try harness.log.waitFor(.text_delta, 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = true } }));
+        try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{ .cancel = true } }));
+        harness.script.release();
+        try restart.called.waitTimeout(
+            io,
+            .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        );
+        try testing.expect(restart.asked);
+    }
+}
+
 test "forced restart interrupts an active reply with interrupted by restart and logs resume in journal" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();

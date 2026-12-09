@@ -198,6 +198,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "jobs/esc", .action = "tui.exit_mode" },
     .{ .key = "ctrl+c", .action = "interrupt" },
     .{ .key = "esc", .action = "interrupt" },
+    .{ .key = "esc", .action = "tui.cancel_restart" },
     .{ .key = "alt+up", .action = "recall" },
     .{ .key = "alt+enter", .action = "send_now" },
     .{ .key = "alt+enter", .action = "tui.submit_now" },

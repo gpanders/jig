@@ -633,6 +633,7 @@ test "every request is one line and reads back as the same request" {
         } } },
         .{ .id = 9, .method = .{ .restart = .{} } },
         .{ .id = 17, .method = .{ .restart = .{ .force = true } } },
+        .{ .id = 18, .method = .{ .restart = .{ .cancel = true } } },
         .{ .id = 16, .method = .stop },
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .submit = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },

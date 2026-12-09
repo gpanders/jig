@@ -169,12 +169,25 @@ export function reloadAll(
   }
   connection.request("restart", { force }, (result, error) => {
     if (error && error.code !== "detached") return;
+    if (result?.cancelled) {
+      connection.restartPending = "";
+      return;
+    }
     if (result?.pending) {
       connection.restartPending = result.reason || "safe point";
       return;
     }
     connection.restartPending = "";
     reloadProxy();
+  });
+}
+
+/** Cancels a latched restart on `connection`'s core. */
+export function cancelReload(connection: Connection | undefined = focusedConnection()) {
+  if (!connection?.session || !connection.restartPending) return;
+  connection.request("restart", { cancel: true }, (result, error) => {
+    if (error) return;
+    if (result?.cancelled) connection.restartPending = "";
   });
 }
 
