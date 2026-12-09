@@ -59,6 +59,19 @@ pub const Event = union(enum) {
     focus_out,
 };
 
+/// The action `name` of `tool` when the call runs and offers it.
+fn offeredAction(tool: *const transcripts.ToolResult, name: []const u8) ?protocol.Action {
+    if (tool.state != .running) return null;
+    for (tool.actions) |action| {
+        if (std.mem.eql(u8, action.name, name)) return action;
+    }
+    return null;
+}
+
+fn offers(tool: *const transcripts.ToolResult, name: []const u8) bool {
+    return offeredAction(tool, name) != null;
+}
+
 /// The one queue the TUI reads: input, core messages and timers all arrive here.
 pub const Queue = std.Io.Queue(Event);
 const event_queue_capacity: usize = 512;
@@ -72,10 +85,18 @@ const PaletteEntry = union(enum) {
     tui: []const u8,
     core: []const u8,
     compact,
+    /// The action `name` of the running call `call_id`.
+    call: struct { name: []const u8, call_id: []const u8 },
+    /// The action with this name on each running call that offers it.
+    all_calls: []const u8,
 
     fn deinit(self: PaletteEntry, gpa: std.mem.Allocator) void {
         switch (self) {
-            .core => |name| gpa.free(name),
+            .core, .all_calls => |name| gpa.free(name),
+            .call => |call| {
+                gpa.free(call.name);
+                gpa.free(call.call_id);
+            },
             .tui, .compact => {},
         }
     }
@@ -984,8 +1005,6 @@ pub const Tui = struct {
     fn isActionHint(self: *const Tui, action: protocol.Available) bool {
         if (action.source != .core) return false;
         if (std.mem.eql(u8, action.name, actions.interrupt.name)) return false;
-        if (std.mem.eql(u8, action.name, actions.tool_stop.name) or
-            std.mem.eql(u8, action.name, actions.tool_background.name)) return true;
         return self.keyForAction(action.name) != null;
     }
 
@@ -1028,43 +1047,23 @@ pub const Tui = struct {
     }
 
     fn syncToolActionHints(self: *Tui, feed: *Feed) !void {
-        const running = feed.transcript.runningTools();
-        var newest: ?*const transcripts.ToolResult = null;
-        for (running) |tool| {
-            if (tool.state == .running and tool.actions.len > 0) newest = tool;
-        }
-        var has_tool_stop = false;
-        for (feed.hints) |hint| {
-            if (hint.source == .core and std.mem.eql(u8, hint.name, actions.tool_stop.name)) {
-                has_tool_stop = true;
-                break;
-            }
-        }
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const generation = feed.transcript.generation;
+        const running = feed.transcript.runningTools();
         for (running) |tool| {
-            if (tool.state != .running or tool.actions.len == 0) {
-                try feed.transcript.setActionHints(tool, &.{});
-                continue;
-            }
-            const is_newest = newest == tool;
             var built: std.ArrayList(transcripts.ToolResult.ActionHint) = .empty;
-            for (tool.actions) |tool_action| {
-                const is_generic_stop = std.mem.eql(u8, tool_action.name, actions.tool_stop.name);
-                const is_generic_bg = std.mem.eql(u8, tool_action.name, actions.tool_background.name);
-                const advertised = for (feed.hints) |hint| {
-                    if (hint.source == .core and std.mem.eql(u8, hint.name, tool_action.name)) break hint;
-                } else null;
-                if (advertised) |hint| {
-                    const key: []const u8 = if (is_newest) (self.keyForAction(hint.name) orelse "") else "";
-                    if (!is_generic_stop and !is_generic_bg and key.len == 0) continue;
-                    try built.append(arena, .{ .name = hint.name, .label = hint.label, .key = key });
-                } else if (!is_newest and has_tool_stop and (is_generic_stop or is_generic_bg)) {
-                    try built.append(arena, .{ .name = tool_action.name, .label = tool_action.label, .key = "" });
-                }
-            }
+            if (tool.state == .running) for (tool.actions) |action| {
+                const generic = std.mem.eql(u8, action.name, actions.tool_stop.name) or
+                    std.mem.eql(u8, action.name, actions.tool_background.name);
+                const bound = self.keyForAction(action.name);
+                if (!generic and bound == null) continue;
+                var offering: usize = 0;
+                for (running) |other| offering += @intFromBool(offers(other, action.name));
+                const key = if (offering == 1) bound orelse "" else "";
+                try built.append(arena, .{ .name = action.name, .label = action.label, .key = key });
+            };
             try feed.transcript.setActionHints(tool, built.items);
         }
         if (feed.transcript.generation == generation) return;
@@ -3003,13 +3002,7 @@ pub const Tui = struct {
         var chrome_changed = false;
         for (self.workspace.panes.items) |pane| {
             if (pane.feed.transcript.takeToolActionClick()) |action_click| {
-                const args_json = try std.json.Stringify.valueAlloc(
-                    self.gpa,
-                    .{ .call_id = action_click.call_id },
-                    .{},
-                );
-                defer self.gpa.free(args_json);
-                try self.runCoreActionFor(pane.feed, action_click.action, args_json);
+                try self.runCallAction(pane.feed, action_click.action, action_click.call_id);
             }
             if (pane.view.job_click) |job_click| {
                 pane.view.job_click = null;
@@ -3775,6 +3768,10 @@ pub const Tui = struct {
                     }
                     return .{ .done = result };
                 }
+                if (!dialog_open and try self.runCallKey(act.name)) {
+                    self.cancelPendingKeys();
+                    return .{ .done = .handled };
+                }
                 if (dialog_open or !self.canRun(act.name)) {
                     self.keymap.pending_keys_len = saved_len;
                     continue;
@@ -3939,6 +3936,10 @@ pub const Tui = struct {
                     },
                     .core => |name| try self.runCoreAction(name, ""),
                     .compact => try self.openCompactInput(),
+                    .call => |call| try self.runCallAction(self.pane.feed, call.name, call.call_id),
+                    .all_calls => |name| for (self.pane.feed.transcript.runningTools()) |tool| {
+                        if (offers(tool, name)) try self.runCallAction(self.pane.feed, name, tool.id);
+                    },
                 }
             },
             .compact_input => {
@@ -4264,6 +4265,70 @@ pub const Tui = struct {
         return &.{};
     }
 
+    /// Runs the call action `name` on the only running call that offers it,
+    /// or opens a picker of the calls when several offer it. Returns false
+    /// when no running call offers it.
+    fn runCallKey(self: *Tui, name: []const u8) !bool {
+        const feed = self.pane.feed;
+        var only: ?*const transcripts.ToolResult = null;
+        var count: usize = 0;
+        for (feed.transcript.runningTools()) |tool| {
+            if (!offers(tool, name)) continue;
+            only = tool;
+            count += 1;
+        }
+        switch (count) {
+            0 => return false,
+            1 => try self.runCallAction(feed, name, only.?.id),
+            else => try self.openCallPicker(name),
+        }
+        return true;
+    }
+
+    fn runCallAction(self: *Tui, feed: *Feed, name: []const u8, call_id: []const u8) !void {
+        const args_json = try std.json.Stringify.valueAlloc(self.gpa, .{ .call_id = call_id }, .{});
+        defer self.gpa.free(args_json);
+        try self.runCoreActionFor(feed, name, args_json);
+    }
+
+    /// Opens a picker with an entry for each running call that offers the
+    /// action `name`, and one entry for all of them.
+    fn openCallPicker(self: *Tui, name: []const u8) !void {
+        self.clearPaletteEntries();
+        errdefer self.clearPaletteEntries();
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+        var options: std.ArrayList(dialogs_ui.Option) = .empty;
+        var label: []const u8 = name;
+        for (self.pane.feed.transcript.runningTools()) |tool| {
+            const action = offeredAction(tool, name) orelse continue;
+            label = action.label;
+            const text = try arena.print("{s} \u{b7} {s} {s}", .{ label, tool.name, tool.call.text });
+            try options.append(arena, .{ .label = text });
+            try self.appendPaletteEntry(try self.callEntry(name, tool.id));
+        }
+        try options.append(arena, .{ .label = try arena.print("{s} \u{b7} all calls", .{label}) });
+        try self.appendPaletteEntry(.{ .all_calls = try self.gpa.dupe(u8, name) });
+        try self.showDialog(
+            .{ .id = 0, .questions = &.{.{ .header = label, .options = options.items }} },
+            .command_palette,
+        );
+    }
+
+    fn callEntry(self: *Tui, name: []const u8, call_id: []const u8) !PaletteEntry {
+        const owned_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned_name);
+        return .{ .call = .{ .name = owned_name, .call_id = try self.gpa.dupe(u8, call_id) } };
+    }
+
+    fn appendPaletteEntry(self: *Tui, entry: PaletteEntry) !void {
+        self.palette_entries.append(self.gpa, entry) catch |err| {
+            entry.deinit(self.gpa);
+            return err;
+        };
+    }
+
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
         return self.runCoreActionFor(self.pane.feed, name, args_json);
     }
@@ -4354,8 +4419,32 @@ pub const Tui = struct {
             });
         }
 
+        const running = self.pane.feed.transcript.runningTools();
+        for (running) |tool| {
+            if (tool.state != .running) continue;
+            for (tool.actions) |action| {
+                var offering: usize = 0;
+                for (running) |other| offering += @intFromBool(offers(other, action.name));
+                const entry = try self.callEntry(action.name, tool.id);
+                rows.append(arena, .{
+                    .option = .{
+                        .label = try arena.print("{s} \u{b7} {s} {s}", .{ action.label, tool.name, tool.call.text }),
+                        .hint = if (offering == 1) self.keyForAction(action.name) orelse "" else "",
+                    },
+                    .entry = entry,
+                }) catch |err| {
+                    entry.deinit(self.gpa);
+                    return err;
+                };
+            }
+        }
+
         if (self.pane.feed.available) |message| {
             for (message.actions) |action| {
+                const offered_by_call = for (running) |tool| {
+                    if (offers(tool, action.name)) break true;
+                } else false;
+                if (offered_by_call) continue;
                 const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
                 const entry: PaletteEntry = if (is_compact)
                     .compact
@@ -6963,9 +7052,10 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     choices[0] = .{ .name = try dupe("fake/a"), .levels = levels };
     tui.session.?.models = choices;
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .medium } });
+    try startCall(&harness, "c1", "bash", "sleep 10", &.{"tool.background"});
     try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
         actions.compact,
-        .{ .name = "tool.background", .label = "Run in background" },
+        .{ .name = "tool.background", .label = "tool.background" },
         .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
     }) });
 
@@ -6980,7 +7070,8 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
             try testing.expect(std.ascii.orderIgnoreCase(palette_opts[i - 1].label, item.label) != .gt);
         }
         if (std.mem.eql(u8, item.label, "Compact")) saw_compact = true;
-        if (std.mem.eql(u8, item.label, "Run in background")) saw_bg = true;
+        try testing.expect(!std.mem.eql(u8, item.label, "tool.background"));
+        if (std.mem.eql(u8, item.label, "tool.background \u{b7} bash sleep 10")) saw_bg = true;
     }
     try testing.expect(saw_compact);
     try testing.expect(saw_bg);
@@ -6989,6 +7080,12 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     const custom_req = lastMethod(&harness).run_action;
     try testing.expectEqualStrings("git.status", custom_req.name);
     try testing.expectEqualStrings("", custom_req.args.text);
+    try harness.respond(.ok);
+
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "bash sleep");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("{\"call_id\":\"c1\"}", lastMethod(&harness).run_action.args.text);
     try harness.respond(.ok);
 
     // Compact with empty instructions sends compact with empty args.
@@ -7408,18 +7505,6 @@ test "action hints show inline on running tools, queued prompts, and background 
 
     try harness.allow(&.{"interrupt"});
     try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
-    try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
-
-    try harness.allow(&.{ "tool.stop", "interrupt" });
-    try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
-    const first_hints = harness.tui.pane.feed.transcript.items.items[0].tool.action_hints;
-    try testing.expectEqual(@as(usize, 1), first_hints.len);
-    try testing.expectEqualStrings("tool.stop", first_hints[0].name);
-    try testing.expectEqualStrings("alt+x", first_hints[0].key);
-
-    try harness.allow(&.{ "tool.stop", "tool.background", "interrupt" });
-    try testing.expectEqual(@as(usize, 1), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
-    try harness.applyUntilTick();
     const both_hints = harness.tui.pane.feed.transcript.items.items[0].tool.action_hints;
     try testing.expectEqual(@as(usize, 2), both_hints.len);
     try testing.expectEqualStrings("tool.stop", both_hints[0].name);
@@ -7439,10 +7524,13 @@ test "action hints show inline on running tools, queued prompts, and background 
         .started_ms = 1100,
         .actions = second_actions,
     } });
-    try testing.expectEqual(@as(usize, 2), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
-    try testing.expectEqualStrings("", harness.tui.pane.feed.transcript.items.items[0].tool.action_hints[0].key);
-    try testing.expectEqual(@as(usize, 1), harness.tui.pane.feed.transcript.items.items[1].tool.action_hints.len);
-    try testing.expectEqualStrings("alt+x", harness.tui.pane.feed.transcript.items.items[1].tool.action_hints[0].key);
+    const first = harness.tui.pane.feed.transcript.items.items[0].tool;
+    const second = harness.tui.pane.feed.transcript.items.items[1].tool;
+    try testing.expectEqual(@as(usize, 2), first.action_hints.len);
+    try testing.expectEqualStrings("", first.action_hints[0].key);
+    try testing.expectEqualStrings("alt+b", first.action_hints[1].key);
+    try testing.expectEqual(@as(usize, 1), second.action_hints.len);
+    try testing.expectEqualStrings("", second.action_hints[0].key);
 
     try harness.apply(.{ .tool_result = .{
         .call_id = try dupe("c2"),
@@ -7452,10 +7540,10 @@ test "action hints show inline on running tools, queued prompts, and background 
         .elapsed_ms = 400,
     } });
     try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items[1].tool.action_hints.len);
+    try testing.expectEqualStrings("alt+x", harness.tui.pane.feed.transcript.items.items[0].tool.action_hints[0].key);
 
     try harness.apply(.{ .queued_prompt = .{ .id = 2, .text = try dupe("next task") } });
     try harness.allow(&.{ "recall", "send_now", "interrupt" });
-    try harness.applyUntilTick();
     try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
     try testing.expectEqualStrings(
         "alt+up recall \u{b7} alt+enter send_now",
@@ -8579,7 +8667,7 @@ test "resync mid-replay clears replaying and restores chrome updates" {
     try testing.expect(harness.tui.needsFrame());
 }
 
-test "tool action hints follow tool_start order across sibling and nested calls" {
+test "two running calls that offer the same action show it without a key" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -8606,7 +8694,7 @@ test "tool action hints follow tool_start order across sibling and nested calls"
 
     const c1 = harness.tui.pane.feed.transcript.items.items[0].tool;
     const c2 = harness.tui.pane.feed.transcript.items.items[1].tool;
-    try testing.expect(c1.action_hints.len == 1 and c1.action_hints[0].key.len > 0);
+    try testing.expect(c1.action_hints.len == 1 and c1.action_hints[0].key.len == 0);
     try testing.expect(c2.action_hints.len == 1 and c2.action_hints[0].key.len == 0);
 }
 
@@ -10088,7 +10176,19 @@ test "clicking open call icon toggles between full output and row limit" {
     }
 }
 
-test "tool action key triggers action when offered and goes to editor otherwise" {
+/// Shows the call `id` of `name` with the text `text` as running with `offered` actions.
+fn startCall(harness: *Harness, id: []const u8, name: []const u8, text: []const u8, offered: []const []const u8) !void {
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe(id),
+        .name = try dupe(name),
+        .summary = try .init(testing.allocator, &.{.{ .text = text }}),
+    } });
+    const list = try testing.allocator.alloc(protocol.Action, offered.len);
+    for (offered, list) |action, *dst| dst.* = .{ .name = try dupe(action), .label = try dupe(action) };
+    try harness.apply(.{ .tool_start = .{ .call_id = try dupe(id), .started_ms = 1000, .actions = list } });
+}
+
+test "a call action key acts on the only running call that offers it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -10097,7 +10197,6 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     const stop_key: Event = .{ .key_press = .{ .codepoint = 'x', .mods = .{ .alt = true } } };
     const background_key: Event = .{ .key_press = .{ .codepoint = 'b', .mods = .{ .alt = true } } };
 
-    // No call runs: Alt+B moves the cursor a word, and Alt+X sends nothing.
     try harness.tui.pane.editor.insert("one two");
     try testing.expect(try harness.tui.handle(background_key));
     try harness.tui.pane.editor.insert("X");
@@ -10105,17 +10204,51 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     try testing.expect(try harness.tui.handle(stop_key));
     try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
 
-    try harness.allow(&.{ "tool.stop", "tool.background", "interrupt" });
+    try startCall(&harness, "c1", "bash", "sleep 10", &.{ "tool.stop", "tool.background" });
     try testing.expect(try harness.tui.handle(background_key));
+    const sent = lastMethod(&harness).run_action;
+    try testing.expectEqualStrings("tool.background", sent.name);
+    try testing.expectEqualStrings("{\"call_id\":\"c1\"}", sent.args.text);
     try harness.respond(.ok);
-    try testing.expect(try harness.tui.handle(stop_key));
-    try harness.respond(.{ .err = .unknown_action });
     try testing.expectEqualStrings("one Xtwo", harness.tui.pane.editor.slice());
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "tool.background", "tool.stop" }),
-        try harness.ran(arena_state.allocator()),
-    );
-    try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items.len);
+}
+
+test "a call action key that several running calls offer opens a picker of those calls" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const stop_key: Event = .{ .key_press = .{ .codepoint = 'x', .mods = .{ .alt = true } } };
+    const background_key: Event = .{ .key_press = .{ .codepoint = 'b', .mods = .{ .alt = true } } };
+
+    try startCall(&harness, "c1", "bash", "sleep 10", &.{ "tool.stop", "tool.background" });
+    try startCall(&harness, "c2", "read", "slow.txt", &.{"tool.stop"});
+
+    try testing.expect(try tui.handle(stop_key));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
+    try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
+    const picked = tui.dialogs.top().?.dialog.questions[0].options;
+    try testing.expectEqual(@as(usize, 3), picked.len);
+    try testing.expectEqualStrings("tool.stop \u{b7} bash sleep 10", picked[0].label);
+    try testing.expectEqualStrings("tool.stop \u{b7} read slow.txt", picked[1].label);
+    try testing.expectEqualStrings("tool.stop \u{b7} all calls", picked[2].label);
+    try harness.key(vaxis.Key.down);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("{\"call_id\":\"c2\"}", lastMethod(&harness).run_action.args.text);
+    try harness.respond(.ok);
+
+    try testing.expect(try tui.handle(stop_key));
+    try harness.key(vaxis.Key.down);
+    try harness.key(vaxis.Key.down);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(@as(usize, 3), harness.sent.count(.run_action));
+    const requests = harness.sent.requests.items;
+    try testing.expectEqualStrings("{\"call_id\":\"c1\"}", requests[requests.len - 2].method.run_action.args.text);
+    try testing.expectEqualStrings("{\"call_id\":\"c2\"}", requests[requests.len - 1].method.run_action.args.text);
+
+    try testing.expect(try tui.handle(background_key));
+    try testing.expectEqual(@as(usize, 4), harness.sent.count(.run_action));
+    try testing.expectEqualStrings("tool.background", lastMethod(&harness).run_action.name);
 }
 
 /// Shows a reply of two paragraphs and selects both.

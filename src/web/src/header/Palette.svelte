@@ -70,7 +70,17 @@
     const { feed, agent, connection } = pane;
     const request = connection.request;
     const choices = levels(connection.models, feed.selection.model);
-    for (const action of feed.available.values()) add(action.label, () => pane.run(action.name), action.description);
+    const calls = [...feed.transcript.tools.values()].filter((tool) => tool.state === "running");
+    const offered = new Set(calls.flatMap((tool) => tool.actions.map((action) => action.name)));
+    for (const action of feed.available.values()) {
+      if (!offered.has(action.name)) add(action.label, () => pane.run(action.name), action.description);
+    }
+    for (const tool of calls) {
+      for (const action of tool.actions) {
+        const label = `${action.label} · ${tool.call.name} ${tool.call.summary.text}`;
+        add(label, () => pane.run(action.name, { call_id: tool.call.id }));
+      }
+    }
     add("New session", () => openSession("new"));
     add("New session in directory…", () => (app.dirPickerOpen = true));
     const known = connection.known(agent);

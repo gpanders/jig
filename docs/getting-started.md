@@ -102,8 +102,8 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `ctrl+t` | Switch to the next thinking level. |
 | `ctrl+o` | Cycle the tools display: one row for the calls between two replies, one row for each call, or every call open. |
 | `shift+tab` | Cycle thinking blocks: hidden, one label each, or in full. |
-| `alt+b` | Move a running `bash` command to the background. |
-| `alt+x` | Stop a running `bash` command. |
+| `alt+b` | Move a running call to the background. When several calls offer this, pick one. |
+| `alt+x` | Stop a running call. When several calls offer this, pick one. |
 | `ctrl+shift+r` | Restart Jig and reload `init.lua`. |
 | `ctrl+z` | Suspend Jig and return to the shell. Run `fg` to resume it. |
 | `ctrl+s>t` | Enter `transcript` mode (navigate, expand, and copy transcript items). |
