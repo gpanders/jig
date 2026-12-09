@@ -1,17 +1,27 @@
-<script lang="ts">
+<script lang="ts" generics="T extends { name: string }">
   import type { Point, Series } from "#lib/bench.ts";
   import { commitAt } from "#lib/links.ts";
 
-  type Metric = "instructions" | "allocations" | "bytes" | "peak";
+  type NumericKey<U> = { [K in keyof U]: U[K] extends number | undefined ? K : never }[keyof U];
 
-  let { series, metric, format }: { series: Series; metric: Metric; format: (n: number) => string } = $props();
+  let {
+    series,
+    metric,
+    format,
+    threshold = 0.01,
+  }: {
+    series: Series<T>;
+    metric: NumericKey<Point<T>>;
+    format: (n: number) => string;
+    /** The smallest change from the previous commit that gets a dot. */
+    threshold?: number;
+  } = $props();
 
   const width = 320;
   const height = 110;
   const pad = { top: 8, right: 8, bottom: 8, left: 8 };
-  const threshold = 0.01;
 
-  const values = $derived(series.points.map((p) => p[metric]));
+  const values = $derived(series.points.map((p) => Number(p[metric])));
   const range = $derived.by(() => {
     const low = Math.min(...values);
     const high = Math.max(...values);
@@ -37,7 +47,7 @@
 
   let active: number | null = $state(null);
   const shown = $derived(active ?? values.length - 1);
-  const point: Point = $derived(series.points[shown]);
+  const point: Point<T> = $derived(series.points[shown]);
 
   const first = $derived(values[0]);
   const last = $derived(values[values.length - 1]);
