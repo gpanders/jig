@@ -11438,7 +11438,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     }
 }
 
-test "a subscriber to a child agent gets the child agent's run state and selection, and no other agent's" {
+test "a subscriber to a child agent gets the child agent's start, run state and selection, and no other agent's" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11472,6 +11472,10 @@ test "a subscriber to a child agent gets the child agent's run state and selecti
         try sub.waitFor(.actions, 1);
         try testing.expectEqual(.running, sub.lastState(id));
         try testing.expectEqual(null, sub.lastState(harness.core.id));
+        try testing.expectEqual(1, sub.count(.agent_start));
+        for (sub.events.items) |event| if (event == .agent_start) {
+            try testing.expectEqualStrings(id, event.agent_start.id);
+        };
         const activity = for (sub.events.items) |event| switch (event) {
             .activity => |activity| if (std.mem.eql(u8, activity.agent, id)) break activity,
             else => {},

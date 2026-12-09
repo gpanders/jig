@@ -766,7 +766,8 @@ pub const Request = struct {
         /// and future transcript messages. Does not replay past history (use
         /// `replay` for that). A client with a subscription is a subscriber
         /// and receives session-wide messages once. A client that is not
-        /// attached first receives the agent's run state. An agent's id is
+        /// attached first receives the agent's start and run state, and the
+        /// start of each agent below it. An agent's id is
         /// `<session id>/<n>`, or `<session id>` alone for the root.
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.

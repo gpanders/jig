@@ -5165,18 +5165,20 @@ fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
 }
 
 /// Sends `agent`'s initial live state to `peer` only. When `fresh`,
-/// welcomes `peer` first and sends the tree's state unless `peer` is
-/// attached or attaching.
+/// welcomes `peer` first. Unless `peer` is attached or attaching, also
+/// sends `agent`'s start, run state and selection, and the start of each
+/// agent below it.
 fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
     if (fresh) self.welcome(peer);
     const before = self.clients.focus(peer, agent.id);
     defer self.clients.unfocus(before);
     if (!self.clients.isAttached(peer)) {
         if (self.core.selectionWith(agent.id)) |selected| self.announce(agent.id, selected);
-        if (fresh) {
+        {
             self.tree.list.lockPointers();
             defer self.tree.list.unlockPointers();
             for (self.tree.all()) |each| {
+                if (each != agent and !isBelow(each, agent)) continue;
                 self.sendCopy(self.rootAgent(), .agent_start, each.describe());
             }
         }
