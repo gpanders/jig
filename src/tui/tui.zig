@@ -1572,19 +1572,16 @@ pub const Tui = struct {
                     .tool_call,
                     .tool_start,
                     .tool_result,
-                    .job_start,
-                    .job_end,
-                    .job_remove,
                     .status,
                     .replay_end,
                     => if (!feed.replaying) try self.animate(),
+                    .job_start,
+                    .job_end,
+                    .job_remove,
+                    => if (!self.pane.feed.replaying) try self.animate(),
                     else => {},
                 }
                 switch (tag) {
-                    .response,
-                    .session,
-                    .selection,
-                    .models,
                     .usage,
                     .tool_start,
                     .tool_result,
@@ -1593,14 +1590,19 @@ pub const Tui = struct {
                     .prompt_start,
                     .actions,
                     .status,
+                    .replay_end,
+                    => if (!feed.replaying) try self.showChrome(),
+                    .response,
+                    .session,
+                    .selection,
+                    .models,
                     .vars,
                     .agent_update,
                     .job_start,
                     .job_end,
                     .job_remove,
                     .resync,
-                    .replay_end,
-                    => try self.showChrome(),
+                    => if (!self.pane.feed.replaying) try self.showChrome(),
                     else => {},
                 }
             },
@@ -1790,6 +1792,7 @@ pub const Tui = struct {
 
     fn resetTranscript(self: *Tui, feed: *Feed, mode: enum { all, keep_notices }) void {
         feed.discardPrepend(self.gpa);
+        feed.replaying = false;
         feed.replay_cursor = null;
         feed.loading_replay_id = null;
         // The memo and the last frame point into the items.
@@ -1946,6 +1949,10 @@ pub const Tui = struct {
             pane.view.retry_text = null;
         }
         for (self.workspace.feeds.items) |feed| {
+            feed.discardPrepend(self.gpa);
+            feed.replaying = false;
+            feed.replay_cursor = null;
+            feed.loading_replay_id = null;
             feed.status.deinit(self.gpa);
             feed.status = .{};
         }
@@ -8411,6 +8418,46 @@ test "a replay takes the place of the queue" {
     try harness.apply(.{ .replay_end = .{} });
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
+}
+
+test "a replay updates running tools' action hints only on replay_end" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    try harness.allow(&.{ "tool.stop", "interrupt" });
+
+    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
+    } });
+    const tool_actions = try testing.allocator.alloc(protocol.Action, 1);
+    tool_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
+    try harness.apply(.{ .tool_start = .{
+        .call_id = try dupe("c1"),
+        .started_ms = 1000,
+        .actions = tool_actions,
+    } });
+    const tool = &harness.tui.pane.feed.transcript.items.items[0].tool;
+    try testing.expectEqual(0, tool.action_hints.len);
+
+    try harness.apply(.{ .replay_end = .{} });
+    try testing.expectEqual(1, tool.action_hints.len);
+    try testing.expectEqualStrings("tool.stop", tool.action_hints[0].name);
+}
+
+test "resync mid-replay clears replaying and restores chrome updates" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+
+    try harness.apply(.{ .replay_start = .{} });
+    try testing.expect(harness.tui.pane.feed.replaying);
+
+    try harness.apply(.resync);
+    try testing.expect(!harness.tui.pane.feed.replaying);
+    try testing.expect(harness.tui.needsFrame());
 }
 
 test "replay_start replaces pre-replay transcript items without dropping notices" {
