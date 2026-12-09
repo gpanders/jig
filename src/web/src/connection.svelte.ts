@@ -163,18 +163,22 @@ export class Connection {
     this.line = null;
     this.session = result.session;
     this.connecting = result.session.id;
-    this.agents = new SvelteMap(result.agents.map((agent) => [rootId(agent.id), agent]));
+    const states = result.agents.map(({ started_ms, ended, activity, retry, ...agent }) => ({
+      agent,
+      state: { started_ms, ended, activity, retry },
+    }));
+    this.agents = new SvelteMap(states.map(({ agent }) => [rootId(agent.id), agent]));
     this.models = result.session.models;
     this.#selection = { model: result.session.model, level: result.session.level };
     for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
     this.jobs = new SvelteMap(result.jobs.map((job) => [job.id, { ...job }]));
     this.runs.clear();
-    for (const run of result.runs) {
-      this.#updateRun(run.agent, {
-        started_ms: run.reason ? null : run.time,
-        activity: run.activity,
-        retry: run.retry,
-        failure: run.reason === "failed" ? firstLine(run.error ?? "") || "failed" : null,
+    for (const { agent, state } of states) {
+      this.#updateRun(agent.id, {
+        started_ms: state.started_ms,
+        activity: state.activity,
+        retry: state.retry,
+        failure: state.ended?.reason === "failed" ? firstLine(state.ended.error ?? "") || "failed" : null,
       });
     }
     for (const feed of this.feeds.values()) {

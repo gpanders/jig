@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
-import type { RunState } from "../src/protocol.ts";
+import type { AgentSnapshot } from "../src/protocol.ts";
 import { app } from "../src/state.svelte.ts";
 
 function setup() {
@@ -21,15 +21,15 @@ function setup() {
     panes.push(pane);
     return pane;
   };
-  const attach = (runs: RunState[] = []) => connection.attached({
+  const idle = { started_ms: null, ended: null, activity: null, retry: null };
+  const attach = (states: AgentSnapshot[] = []) => connection.attached({
     session: { id: "s", model: "m", level: null, cwd: "/", models: [], vars: null },
     options: {},
     dialogs: [],
-    agents: [
-      { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null },
-      { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low" },
+    agents: states.length > 0 ? states : [
+      { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null, ...idle },
+      { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low", ...idle },
     ],
-    runs,
     jobs: [],
     usage: null,
   });
@@ -41,8 +41,14 @@ test("a pane follows the run state that the attach result holds for its agent", 
   const main = open("s");
   const child = open("s/1");
   attach([
-    { agent: "s", time: 3, reason: "failed", error: "boom\nmore", activity: null, retry: null },
-    { agent: "s/1", time: 5, reason: null, error: null, activity: { text: "Reading", progress: null }, retry: null },
+    {
+      id: "s", parent: "", call: "", name: "main", title: "", cwd: "/", model: "m", level: null, calls: 0, active_ms: 0,
+      started_ms: null, ended: { reason: "failed", time: 3, error: "boom\nmore" }, activity: null, retry: null,
+    },
+    {
+      id: "s/1", parent: "s", call: "c1", name: "child", title: "", cwd: "/", model: "n", level: null, calls: 0, active_ms: 0,
+      started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null,
+    },
   ]);
   assert.equal(main.feed.running, false);
   assert.equal(connection.run("s").failure, "boom");

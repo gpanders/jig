@@ -42,10 +42,13 @@
       "model": "fake/fake",
       "level": null,
       "calls": 0,
-      "active_ms": 0
+      "active_ms": 0,
+      "started_ms": null,
+      "ended": null,
+      "activity": null,
+      "retry": null
      }
     ],
-    "runs": [],
     "jobs": [],
     "usage": null
    }
@@ -256,7 +259,7 @@
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "reason": "completed",
-    "time": 1767268800007,
+    "time": 1767268800006,
     "error": null
    }
   }

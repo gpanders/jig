@@ -1946,32 +1946,6 @@ fn sendRunState(self: *Loop, agent: *const Node) void {
     if (agent.reported != null) self.sendActivity(agent);
 }
 
-/// The run state of each agent that ran in this core, as copies owned by
-/// the caller.
-fn describeRuns(self: *Loop) Allocator.Error![]const protocol.RunState {
-    const gpa = self.core.gpa;
-    var list: std.ArrayList(protocol.RunState) = .empty;
-    errdefer {
-        for (list.items) |run| deep.deinit(gpa, run);
-        list.deinit(gpa);
-    }
-    for (self.tree.all()) |agent| {
-        var run: protocol.RunState = .{ .agent = agent.id, .time = 0 };
-        if (agent.run_started_ms) |started| {
-            run.time = started;
-            run.retry = agent.retry;
-        } else if (agent.ended) |ended| {
-            run.time = ended.time;
-            run.reason = ended.reason;
-            run.@"error" = agent.failure;
-        } else continue;
-        if (agent.reported) |*shown| run.activity = .{ .text = shown.text(), .progress = shown.progress };
-        try list.ensureUnusedCapacity(gpa, 1);
-        list.appendAssumeCapacity(try wire.own(protocol.RunState, gpa, run));
-    }
-    return list.toOwnedSlice(gpa);
-}
-
 /// Updates `agent.reported` and returns whether it changed.
 fn syncActivity(self: *Loop, agent: *Node) bool {
     const wanted: ?protocol.Activity = switch (self.catalog) {
@@ -2131,7 +2105,6 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
     attached.usage = self.core.usageReport(self.core.id);
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
-    attached.runs = self.describeRuns() catch &.{};
     attached.jobs = self.describeJobs(accept) catch &.{};
     return attached;
 }
@@ -2161,20 +2134,35 @@ fn describeJobs(self: *Loop, accept: []const []const u8) Allocator.Error![]const
 
 /// Copies of what UIs learn of every agent in the tree, the root first and
 /// each child agent in the order it started.
-fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
+fn describeAgents(self: *Loop) Allocator.Error![]const protocol.AgentSnapshot {
     const gpa = self.core.gpa;
     const all = self.tree.all();
-    const list = try gpa.alloc(protocol.Agent, all.len);
+    const list = try gpa.alloc(protocol.AgentSnapshot, all.len);
     var made: usize = 0;
     errdefer {
         for (list[0..made]) |agent| agent.deinit(gpa);
         gpa.free(list);
     }
     for (all) |agent| {
-        list[made] = try wire.own(protocol.Agent, gpa, agent.describe());
+        list[made] = try wire.own(protocol.AgentSnapshot, gpa, .{
+            .agent = agent.describe(),
+            .state = runStateOf(agent),
+        });
         made += 1;
     }
     return list;
+}
+
+/// The run state of `agent`. The result shares memory with `agent`.
+fn runStateOf(agent: *const Node) protocol.AgentState {
+    var state: protocol.AgentState = .{ .started_ms = agent.run_started_ms };
+    if (agent.run_started_ms != null) {
+        state.retry = agent.retry;
+    } else if (agent.ended) |ended| {
+        state.ended = .{ .reason = ended.reason, .time = ended.time, .@"error" = agent.failure };
+    }
+    if (agent.reported) |*shown| state.activity = .{ .text = shown.text(), .progress = shown.progress };
+    return state;
 }
 
 fn parseTreeNumber(session_id: []const u8, raw: []const u8) ?u32 {

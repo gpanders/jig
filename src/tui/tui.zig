@@ -1698,10 +1698,13 @@ pub const Tui = struct {
             rest.usage = null;
         };
         self.clearAgents();
-        try self.agents.appendSlice(gpa, rest.agents);
-        gpa.free(rest.agents);
+        const snapshots = rest.agents;
         rest.agents = &.{};
-        for (rest.runs) |state| try self.useRun(state);
+        defer gpa.free(snapshots);
+        try self.agents.ensureUnusedCapacity(gpa, snapshots.len);
+        for (snapshots) |snapshot| self.agents.appendAssumeCapacity(snapshot.agent);
+        defer for (snapshots) |snapshot| snapshot.state.deinit(gpa);
+        for (snapshots) |snapshot| try self.useState(snapshot.agent.id, snapshot.state);
         self.clearJobs();
         try self.jobs.appendSlice(gpa, rest.jobs);
         gpa.free(rest.jobs);
@@ -3995,20 +3998,15 @@ pub const Tui = struct {
         try self.showRunLine(id);
     }
 
-    /// Applies the run state that an attach response reports for one agent.
-    fn useRun(self: *Tui, state: protocol.RunState) !void {
-        if (state.reason) |reason| {
-            try self.onIdle(.{
-                .agent = state.agent,
-                .reason = reason,
-                .time = state.time,
-                .@"error" = state.@"error",
-            });
-        } else {
-            try self.onRunning(state.agent, state.time);
-            if (state.retry) |retry| try self.onRetry(state.agent, try owned.dupe(self.gpa, retry));
+    /// Applies the run state of the agent `id`. Copies what it keeps.
+    fn useState(self: *Tui, id: []const u8, state: protocol.AgentState) !void {
+        if (state.started_ms) |started| {
+            try self.onRunning(id, started);
+            if (state.retry) |retry| try self.onRetry(id, try owned.dupe(self.gpa, retry));
+        } else if (state.ended) |ended| {
+            try self.onIdle(.{ .agent = id, .reason = ended.reason, .time = ended.time, .@"error" = ended.@"error" });
         }
-        if (state.activity) |activity| try self.onActivity(state.agent, activity.text, activity.progress);
+        if (state.activity) |activity| try self.onActivity(id, activity.text, activity.progress);
     }
 
     /// Takes ownership of `retry`.
@@ -7292,22 +7290,22 @@ test "the TUI takes each agent's run state from the attach response" {
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
     try harness.tui.attach(harness.sent.sink());
-    const runs = try testing.allocator.alloc(protocol.RunState, 2);
-    runs[0] = .{
-        .agent = try dupe("s"),
-        .time = 3,
-        .reason = .failed,
-        .@"error" = try dupe("boom\nmore"),
+    const agents = try testing.allocator.alloc(protocol.AgentSnapshot, 2);
+    agents[0] = .{
+        .agent = .{ .id = try dupe("s"), .parent = "", .call = "", .name = "", .title = "", .cwd = "" },
+        .state = .{ .ended = .{ .reason = .failed, .time = 3, .@"error" = try dupe("boom\nmore") } },
     };
-    runs[1] = .{
-        .agent = try dupe("s/1"),
-        .time = 5,
-        .activity = .{ .text = try dupe("Reading"), .progress = 40 },
-        .retry = .{ .attempt = 1, .max_attempts = 3, .reason = try dupe("busy") },
+    agents[1] = .{
+        .agent = .{ .id = try dupe("s/1"), .parent = try dupe("s"), .call = "", .name = "", .title = "", .cwd = "" },
+        .state = .{
+            .started_ms = 5,
+            .activity = .{ .text = try dupe("Reading"), .progress = 40 },
+            .retry = .{ .attempt = 1, .max_attempts = 3, .reason = try dupe("busy") },
+        },
     };
     try harness.respond(.{ .attach = .{
         .session = .{ .id = try dupe("s"), .model = try dupe("fake"), .cwd = try dupe("/tmp") },
-        .runs = runs,
+        .agents = agents,
     } });
 
     const root = harness.tui.runOf("s");

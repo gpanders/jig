@@ -42,10 +42,13 @@
       "model": "fake/fake",
       "level": null,
       "calls": 0,
-      "active_ms": 0
+      "active_ms": 0,
+      "started_ms": null,
+      "ended": null,
+      "activity": null,
+      "retry": null
      }
     ],
-    "runs": [],
     "jobs": [],
     "usage": null
    }
@@ -191,7 +194,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 0,
-    "time": 1767268800002
+    "time": 1767268800003
    }
   }
  },
@@ -222,7 +225,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800006
+    "time": 1767268800007
    }
   }
  },

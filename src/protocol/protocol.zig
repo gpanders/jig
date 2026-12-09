@@ -226,6 +226,92 @@ pub const Agent = struct {
     }
 };
 
+/// An agent's run state, as `running`, `idle`, `activity` and `retry`
+/// report it.
+pub const AgentState = struct {
+    /// When the current run started, in Unix milliseconds. Null while the
+    /// agent is idle.
+    started_ms: ?i64 = null,
+    /// How the last run ended. Null while the agent runs, and before its
+    /// first run in this core.
+    ended: ?Ended = null,
+    activity: ?Activity = null,
+    retry: ?Retry = null,
+
+    pub const Ended = struct {
+        reason: Idle.Reason,
+        /// When the run ended, in Unix milliseconds.
+        time: i64,
+        /// The first error of the run. Null when the run had none.
+        @"error": ?[]const u8 = null,
+    };
+
+    pub fn deinit(self: AgentState, gpa: std.mem.Allocator) void {
+        owned.deinit(gpa, self);
+    }
+};
+
+/// An agent and its run state. The wire carries the fields of both in one
+/// object.
+pub const AgentSnapshot = struct {
+    agent: Agent,
+    state: AgentState = .{},
+
+    comptime {
+        for (@typeInfo(AgentState).@"struct".field_names) |name| {
+            std.debug.assert(!@hasField(Agent, name));
+        }
+    }
+
+    pub fn jsonStringify(self: AgentSnapshot, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        try writeFields(json, self.agent);
+        try writeFields(json, self.state);
+        try json.endObject();
+    }
+
+    fn writeFields(json: *std.json.Stringify, value: anytype) std.Io.Writer.Error!void {
+        inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+            const field = @field(value, name);
+            const skip = @typeInfo(@TypeOf(field)) == .optional and field == null and
+                !json.options.emit_null_optional_fields;
+            if (!skip) {
+                try json.objectField(name);
+                try json.write(field);
+            }
+        }
+    }
+
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!AgentSnapshot {
+        const value = try std.json.innerParse(std.json.Value, arena, source, options);
+        return jsonParseFromValue(arena, value, options) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.UnexpectedToken,
+        };
+    }
+
+    pub fn jsonParseFromValue(
+        arena: std.mem.Allocator,
+        value: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!AgentSnapshot {
+        var shared = options;
+        shared.ignore_unknown_fields = true;
+        return .{
+            .agent = try std.json.innerParseFromValue(Agent, arena, value, shared),
+            .state = try std.json.innerParseFromValue(AgentState, arena, value, shared),
+        };
+    }
+
+    pub fn deinit(self: AgentSnapshot, gpa: std.mem.Allocator) void {
+        owned.deinit(gpa, self);
+    }
+};
+
 /// A background job managed by the core (a backgrounded tool call or child agent).
 pub const Job = struct {
     /// `<session id>/<number>`, where the number is the job's number. Job
@@ -270,12 +356,9 @@ pub const Attached = struct {
     options: Json = .{},
     /// The open dialogs, oldest first.
     dialogs: []const Dialog = &.{},
-    /// The agents in the tree, the root first and each child agent after the
-    /// agent that started it.
-    agents: []const Agent = &.{},
-    /// The run state of each agent that ran in this core, in the order of
-    /// `agents`. An agent that is not listed is idle.
-    runs: []const RunState = &.{},
+    /// The agents in the tree and their run states, the root first and each
+    /// child agent after the agent that started it.
+    agents: []const AgentSnapshot = &.{},
     /// Background jobs currently in the job table (running and ended), oldest first.
     jobs: []const Job = &.{},
     /// Null before the first request of the session.
@@ -480,22 +563,6 @@ pub const SessionDetails = struct {
     pub fn deinit(self: SessionDetails, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
-};
-
-/// An agent's run state, as `running`, `idle`, `activity` and `retry`
-/// report it.
-pub const RunState = struct {
-    agent: []const u8,
-    /// When the current run started, or when the last run ended, in Unix
-    /// milliseconds.
-    time: i64,
-    /// How the last run ended. Null while the agent runs.
-    reason: ?Idle.Reason = null,
-    /// The first error of the last run. Null when it had none or while the
-    /// agent runs.
-    @"error": ?[]const u8 = null,
-    activity: ?Activity = null,
-    retry: ?Retry = null,
 };
 
 /// An agent's run ended and the agent waits for input.
@@ -1005,4 +1072,26 @@ test "the tail of output starts at a line, or inside a line longer than the tail
     try testing.expectEqualStrings("é\n", long[outputTail(long, 3)..]);
     try testing.expectEqualStrings("\n", long[outputTail(long, 2)..]);
     try testing.expectEqualStrings("xxé\n", long[outputTail(long, 5)..]);
+}
+
+test "an agent snapshot is one JSON object that holds the agent's fields and its run state" {
+    const snapshot: AgentSnapshot = .{
+        .agent = .{ .id = "s/1", .parent = "s", .call = "c", .name = "n", .title = "t", .cwd = "/w", .calls = 2 },
+        .state = .{
+            .ended = .{ .reason = .failed, .time = 7, .@"error" = "boom" },
+            .activity = .{ .text = "Reading" },
+        },
+    };
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    const text = try std.json.Stringify.valueAlloc(testing.allocator, snapshot, options);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\{"id":"s/1","parent":"s","call":"c","name":"n","title":"t","cwd":"/w","model":"","calls":2,"active_ms":0,
+    ++
+        \\"ended":{"reason":"failed","time":7,"error":"boom"},"activity":{"text":"Reading"}}
+    , text);
+
+    const parsed = try std.json.parseFromSlice(AgentSnapshot, testing.allocator, text, .{});
+    defer parsed.deinit();
+    try testing.expectEqualDeep(snapshot, parsed.value);
 }

@@ -42,10 +42,13 @@
       "model": "fake/fake",
       "level": null,
       "calls": 0,
-      "active_ms": 0
+      "active_ms": 0,
+      "started_ms": null,
+      "ended": null,
+      "activity": null,
+      "retry": null
      }
     ],
-    "runs": [],
     "jobs": [],
     "usage": null
    }

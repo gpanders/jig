@@ -30,6 +30,10 @@ const custom = .{
 /// default value. Their fields with defaults are optional anyway.
 const omit_defaults = .{ content.Style, content.Block.Run, content.Code, content.Part };
 
+/// Types whose custom JSON encoding joins the fields of their fields into
+/// one object.
+const flattened = .{protocol.AgentSnapshot};
+
 /// Every container type that the core sends to a UI.
 const incoming = reachable(.{ protocol.Message, protocol.Response.Result }) ++ proxied;
 
@@ -80,6 +84,14 @@ fn declare(w: *Writer, comptime T: type) Writer.Error!void {
     const name = comptime typeName(T);
     if (comptime customType(T)) |text| {
         return w.print("export type {s} = {s};\n\n", .{ name, text });
+    }
+    if (comptime isFlattened(T)) {
+        try w.print("export type {s} = ", .{name});
+        inline for (@typeInfo(T).@"struct".field_types, 0..) |Field, index| {
+            if (index > 0) try w.writeAll(" & ");
+            try expression(w, Field);
+        }
+        return w.writeAll(";\n\n");
     }
     switch (@typeInfo(T)) {
         .@"struct" => {
@@ -154,6 +166,7 @@ fn customType(comptime T: type) ?[]const u8 {
         if (entry[0] == T) return entry[1];
     }
     if (omitsDefaults(T)) return null;
+    if (isFlattened(T)) return null;
     if (mapValue(T) != null) return null;
     if (std.meta.hasFn(T, "jsonStringify")) {
         @compileError(@typeName(T) ++ " has a custom JSON encoding: add it to `custom` in protocol_ts.zig");
@@ -184,6 +197,13 @@ fn typeName(comptime T: type) []const u8 {
         if (std.ascii.isUpper(part[0])) name = name ++ part;
     }
     return name;
+}
+
+fn isFlattened(comptime T: type) bool {
+    inline for (flattened) |Flat| {
+        if (Flat == T) return true;
+    }
+    return false;
 }
 
 fn omitsDefaults(comptime T: type) bool {

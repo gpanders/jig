@@ -85,11 +85,15 @@ export interface SandboxRun { command: string; args?: Array<string>; cwd?: strin
 
 export interface RestartRequest { force?: boolean }
 
-export interface Attached { session: Session; options: unknown; dialogs: Array<Dialog>; agents: Array<Agent>; runs: Array<RunState>; jobs: Array<Job>; usage: UsageReport | null }
+export interface Attached { session: Session; options: unknown; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
 
 export interface Session { id: string; model: string; level: Level | null; cwd: string; models: Array<SessionChoice>; vars: unknown }
 
-export interface RunState { agent: string; time: number; reason: IdleReason | null; error: string | null; activity: Activity | null; retry: Retry | null }
+export type AgentSnapshot = Agent & AgentState;
+
+export interface AgentState { started_ms: number | null; ended: AgentStateEnded | null; activity: Activity | null; retry: Retry | null }
+
+export interface AgentStateEnded { reason: IdleReason; time: number; error: string | null }
 
 export interface Activity { text: string; progress: number | null }
 

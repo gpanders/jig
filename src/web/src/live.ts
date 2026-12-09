@@ -28,10 +28,10 @@ export function liveOf(run: AgentRun): LiveStatus {
   return { state: "idle", activity: null };
 }
 
-export type AgentState = "waiting" | "running" | "failed" | "jobs" | "idle";
+export type AgentStatus = "waiting" | "running" | "failed" | "jobs" | "idle";
 
 /** "waiting" while a dialog waits for the user, else "running" during a run, else "failed" after a failed run, else "jobs" when idle with running jobs, else "idle". */
-export function agentState(run: AgentRun, hasJobs = false): AgentState {
+export function agentState(run: AgentRun, hasJobs = false): AgentStatus {
   if (run.waiting) return "waiting";
   if (run.started_ms != null) return "running";
   if (run.failure) return "failed";

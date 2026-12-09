@@ -3588,11 +3588,20 @@ fn expectActivityOf(log: *EventLog, wanted: ?protocol.Activity, check_progress: 
 }
 
 /// The run state of agent `id` in the attach response that `log` got first.
-fn attachedRun(log: *EventLog, id: []const u8) ?protocol.RunState {
+fn attachedRun(log: *EventLog, id: []const u8) ?protocol.AgentState {
     log.collect();
     const attached = log.events.items[0].response.outcome.result.attach;
-    for (attached.runs) |run| if (std.mem.eql(u8, run.agent, id)) return run;
+    for (attached.agents) |snapshot| if (std.mem.eql(u8, snapshot.agent.id, id)) return snapshot.state;
     return null;
+}
+
+/// The agents in the attach response that `log` got first.
+fn attachedAgents(arena: std.mem.Allocator, log: *EventLog) ![]protocol.Agent {
+    log.collect();
+    const snapshots = log.events.items[0].response.outcome.result.attach.agents;
+    const listed = try arena.alloc(protocol.Agent, snapshots.len);
+    for (snapshots, listed) |snapshot, *agent| agent.* = snapshot.agent;
+    return listed;
 }
 
 /// The last `idle` of the root agent that `log` got.
@@ -4342,11 +4351,10 @@ test "attach holds each agent's run state, and a replay starts with the actions 
 
         try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
         try second.waitFor(.response, 1);
-        const runs = second.events.items[0].response.outcome.result.attach.runs;
-        try testing.expectEqual(1, runs.len);
-        try testing.expectEqualStrings(harness.core.id, runs[0].agent);
-        try testing.expectEqual(null, runs[0].reason);
-        try testing.expectEqualStrings("Working", runs[0].activity.?.text);
+        const root = attachedRun(&second, harness.core.id).?;
+        try testing.expect(root.started_ms != null);
+        try testing.expectEqual(null, root.ended);
+        try testing.expectEqualStrings("Working", root.activity.?.text);
         for (second.events.items[1..]) |event| switch (event) {
             .actions, .queued_prompt => return error.TestUnexpectedResult,
             else => {},
@@ -15609,7 +15617,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
 
         try harness.sendFrom(listing.deliveries(), .{ .attach = .{} });
         try listing.waitFor(.response, 1);
-        const listed = try arena.dupe(protocol.Agent, listing.events.items[0].response.outcome.result.attach.agents);
+        const listed = try attachedAgents(arena, &listing);
         for (listed, 0..) |*agent, idx| {
             if (idx > 0) try testing.expect(agent.active_ms > 0);
             agent.model = "";
@@ -15783,8 +15791,8 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
         try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
         try second.waitFor(.response, 1);
         try harness.subscribeFrom(second.deliveries());
-        const listed = try arena.dupe(protocol.Agent, second.events.items[0].response.outcome.result.attach.agents);
-        try testing.expectEqual(null, attachedRun(&second, listed[2].id).?.reason);
+        const listed = try attachedAgents(arena, &second);
+        try testing.expect(attachedRun(&second, listed[2].id).?.started_ms != null);
         try testing.expectEqualDeep(&[_]protocol.Agent{
             .{
                 .id = "s",
@@ -15884,9 +15892,9 @@ test "set_title updates an agent's title for every UI, updates status, persists 
             try harness.subscribeFrom(second.deliveries());
             const attached = second.events.items[0].response.outcome.result.attach;
             try testing.expectEqual(@as(usize, 1), attached.agents.len);
-            try testing.expectEqualStrings(sid, attached.agents[0].id);
-            try testing.expectEqualStrings("", attached.agents[0].parent);
-            try testing.expectEqualStrings("", attached.agents[0].title);
+            try testing.expectEqualStrings(sid, attached.agents[0].agent.id);
+            try testing.expectEqualStrings("", attached.agents[0].agent.parent);
+            try testing.expectEqualStrings("", attached.agents[0].agent.title);
 
             try testing.expectEqual(
                 .unknown_agent,
