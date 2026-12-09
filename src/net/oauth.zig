@@ -1176,6 +1176,7 @@ fn buildBasicAuth(arena: Allocator, client_id: []const u8, client_secret: []cons
 }
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 test "parseChallenge extracts Bearer parameters including custom resource_metadata and scopes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1569,4 +1570,18 @@ test "OAuth 2.1 rejects foreign PRM resource, missing S256, and iss mismatch" {
     try testing.expectError(error.OAuth, flow.waitAndExchange(arena, 0, .fromSeconds(5), &diagnostics));
     bg.await(testing.io);
     try testing.expect(std.mem.find(u8, diagnostics.message(), "issuer mismatch") != null);
+}
+
+test "any WWW-Authenticate value parses to a challenge or to none" {
+    try helpers.fuzzBytes(1024, parseAnyChallenge, &.{
+        "Bearer realm=\"OAuth\", error=\"invalid_token\", resource_metadata=\"https://a.example/.well-known/r\"",
+        "Basic realm=\"x\", Bearer scope=\"read write\"",
+        "bearer",
+    });
+}
+
+fn parseAnyChallenge(header_value: []const u8) anyerror!void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    _ = try parseChallenge(arena_state.allocator(), header_value);
 }
