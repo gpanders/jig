@@ -1725,7 +1725,7 @@ test "closed groups count non-failed calls in order while failed calls show on s
     try namedCall(gpa, &transcript, "6", "read", .ok);
     try namedCall(gpa, &transcript, "7", "read", .ok);
 
-    try testing.expectEqualSlices(u16, &.{ 1, 0, 2, 1, 2, 1, 0 }, try heightsOf(arena, &transcript));
+    try testing.expectEqualSlices(u16, &.{ 1, 0, 1, 1, 1, 1, 0 }, try heightsOf(arena, &transcript));
     const group_row = try surfaceOf(arena, &transcript, 0);
     try testing.expectEqualStrings("  \u{2713} read, edit \u{25b8}", try rowOf(arena, group_row, 0));
     const first_failed = try surfaceOf(arena, &transcript, 2);

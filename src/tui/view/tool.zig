@@ -20,7 +20,6 @@ const view_markdown = @import("markdown.zig");
 const view_picture = @import("picture.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
-const Prefixed = view_text.Prefixed;
 const Column = view_text.Column;
 const text = view_text.text;
 const segmentsOfBase = view_text.segmentsOfBase;
@@ -47,8 +46,7 @@ pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark
 /// Lays out a tool call to the right of the gutter: one row when collapsed, or
 /// a boxed call and result when expanded (including while running). Expanded
 /// bodies clamp to `options.rows` from the call's scroll offset unless toggled
-/// to show all rows. Collapsed failures append the first error line; running
-/// calls show elapsed time at `now_ms`.
+/// to show all rows. Running calls show elapsed time at `now_ms`.
 pub fn widget(
     arena: std.mem.Allocator,
     tool: *const transcripts.ToolResult,
@@ -64,7 +62,6 @@ pub fn widget(
         .children = options.children,
         .place = options.place,
     };
-    var body: std.ArrayList(vxfw.Widget) = .empty;
     if (tool.open) {
         const call = try arena.create(OpenCall);
         call.* = .{ .header = header, .region = .{
@@ -83,23 +80,7 @@ pub fn widget(
         } };
         return call.widget();
     }
-    if (tool.state == .failed) {
-        const first = std.mem.sliceTo(tool.expanded.text, '\n');
-        if (first.len > 0) {
-            const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = first, .style = theme.role(.err) }});
-            try body.append(arena, try text(arena, segments, .{}, true));
-        }
-    }
-    if (body.items.len == 0) {
-        return header.widget();
-    }
-    const column = try arena.create(Column);
-    column.* = .{ .children = body.items };
-    const gutter = try arena.create(Prefixed);
-    gutter.* = .{ .prefix = "│ ", .style = theme.decoration, .child = column.widget() };
-    const whole = try arena.create(Column);
-    whole.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), gutter.widget() }) };
-    return whole.widget();
+    return header.widget();
 }
 
 /// Memoized layout parts for an expanded call: result body and call header.
@@ -1558,19 +1539,29 @@ test "an open call shows the pictures of its result below its text" {
     try testing.expectEqual(placed.items[0].row + 1, placed.items[1].row);
 }
 
-test "a failed call shows the first line of its error while collapsed" {
+test "a failed call hides its error text until expanded" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const failed = try TestTool.init(arena, .failed, "cat x", &.{}, "x: FileNotFound\ntrace", false);
-    const surface = try failed.draw(arena, 30);
-    try testing.expectEqual(@as(u16, 2), surface.size.height);
-    try testing.expectEqualStrings("\u{2717} bash  cat x \u{25b8}", try rowText(arena, surface, 0));
-    try testing.expectEqual(default_theme.failed.fg, cellAt(surface, 0, 0).?.style.fg);
-    try testing.expectEqualStrings("  \u{2502} x: FileNotFound", try rowText(arena, surface, 1));
-    try testing.expectEqual(default_theme.role(.err).fg, cellAt(surface, 4, 1).?.style.fg);
+    var failed = try TestTool.init(arena, .failed, "cat x", &.{}, "x: FileNotFound\ntrace", false);
+    const collapsed = try failed.draw(arena, 30);
+    try testing.expectEqual(@as(u16, 1), collapsed.size.height);
+    try testing.expectEqualStrings("\u{2717} bash  cat x \u{25b8}", try rowText(arena, collapsed, 0));
+    try testing.expectEqual(default_theme.failed.fg, cellAt(collapsed, 0, 0).?.style.fg);
+
+    failed.tool.open = true;
+    const expanded = try failed.draw(arena, 30);
+    try testing.expect(expanded.size.height > 1);
+    var found = false;
+    for (1..expanded.size.height) |row| {
+        if (std.mem.find(u8, try rowText(arena, expanded, @intCast(row)), "x: FileNotFound") != null) {
+            found = true;
+            break;
+        }
+    }
+    try testing.expect(found);
 }
 
 test "a parent call shows its nested call count and stays expandable even with empty bodies" {

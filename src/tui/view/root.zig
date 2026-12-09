@@ -1625,7 +1625,7 @@ test "the calls of an open group take one row each, dimming completed calls and 
     try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(10, 3));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2713} read  b.txt"));
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(4, arena), "    \u{2502} boom"));
+    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(4, arena), " "));
 }
 
 test "a click on a group's row opens the group, and a click on a call opens only that call" {
