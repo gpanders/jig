@@ -624,12 +624,18 @@ const ToolPool = struct {
         return replies.items;
     }
 
+    fn drainActive(self: *ToolPool, reply_arena: Allocator) Allocator.Error!void {
+        var replies: std.ArrayList(PoolReply) = .empty;
+        while (self.active > 0) try self.drainDone(reply_arena, &replies, 1);
+    }
+
     fn dispatchQueued(
         self: *ToolPool,
         reply_arena: Allocator,
         replies: *std.ArrayList(PoolReply),
     ) Allocator.Error!void {
         while (self.queued_head < self.queued.items.len) {
+            if (self.runner.ctx.restart) |rp| if (rp.didYield()) break;
             const item = self.queued.items[self.queued_head];
             if (self.runner.ctx.abort.isSet()) {
                 self.queued_head += 1;
@@ -689,11 +695,11 @@ const ToolPool = struct {
                 .sleep => |seconds| {
                     const gpa = self.gpa orelse {
                         self.queued_head += 1;
-                        const ok = library.sleepInterruptible(
+                        const ok = sleepAtRestartPoint(
                             self.runner.ctx.io,
                             seconds,
                             self.runner.ctx.abort,
-                            null,
+                            self.runner.ctx.restart,
                         );
                         try replies.append(reply_arena, .{ .token = item.token, .payload = .{ .sleep = ok } });
                         break;
@@ -841,11 +847,11 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
             slot.nested = outcome.nested;
         },
         .sleep => {
-            slot.sleep_ok = library.sleepInterruptible(
+            slot.sleep_ok = sleepAtRestartPoint(
                 io,
                 slot.sleep_seconds,
                 pool.runner.ctx.abort,
-                null,
+                pool.runner.ctx.restart,
             );
         },
         .model => {
@@ -2405,6 +2411,9 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
+                    if (run_ctx.restart) |rp| if (rp.didYield()) {
+                        return yieldScriptForRestart(&runner);
+                    };
                     var payload: PushResult = .{ .thread = thread.state, .arena = call_alloc, .result = result };
                     vm.protect(PushResult, pushToolResult, &payload) catch {
                         return failProtected(vm, &runner, thread.state);
@@ -2413,10 +2422,13 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                 } else if (is_sleep_call) {
                     const seconds = lua.c.lua_tonumberx(thread.state, -1, null);
                     lua.c.lua_settop(thread.state, -3);
-                    const ok = library.sleepInterruptible(run_ctx.io, seconds, run_ctx.abort, null);
+                    const ok = sleepAtRestartPoint(run_ctx.io, seconds, run_ctx.abort, run_ctx.restart);
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
+                    if (run_ctx.restart) |rp| if (rp.didYield()) {
+                        return yieldScriptForRestart(&runner);
+                    };
                     lua.c.lua_pushboolean(thread.state, @intFromBool(ok));
                     resume_args = 1;
                 } else if (is_model_call) {
@@ -2454,6 +2466,10 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
+                    if (run_ctx.restart) |rp| if (rp.didYield()) {
+                        try pool.drainActive(step_alloc);
+                        return yieldScriptForRestart(&runner);
+                    };
                     var payload: PushPoolReplies = .{ .thread = thread.state, .arena = step_alloc, .replies = replies };
                     vm.protect(PushPoolReplies, pushPoolReplies, &payload) catch {
                         return failProtected(vm, &runner, thread.state);
@@ -2536,6 +2552,32 @@ fn suggestUnknownTool(
         try out.appendSlice(arena, hit.tool.name);
     }
     return out.items;
+}
+
+fn sleepAtRestartPoint(
+    io: std.Io,
+    seconds: f64,
+    abort: *const Latch,
+    restart: ?*tools.Context.RestartPoint,
+) bool {
+    if (restart) |rp| rp.enterSafeWait();
+    defer if (restart) |rp| rp.leaveSafeWait();
+    const restart_latch = if (restart) |rp| rp.pending else null;
+    const ok = library.sleepInterruptible(io, seconds, abort, restart_latch);
+    if (!ok and !abort.isSet()) {
+        if (restart) |rp| if (rp.isPending()) rp.markYielded(io, "jig.time.sleep");
+    }
+    return ok;
+}
+
+fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
+    const note = "jig.store state was preserved.";
+    const prefix = try runner.errorPrefix();
+    const text = if (prefix.len > 0)
+        try std.mem.concat(runner.arena, u8, &.{ prefix, "\n", note })
+    else
+        note;
+    return .{ .text = text, .is_error = false, .nested = runner.nested.items };
 }
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
@@ -4704,6 +4746,96 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     });
     try testing.expect(interrupted.is_error);
     try testing.expect(std.mem.find(u8, interrupted.text, "interrupted") != null);
+
+    var restart_latch: Latch = .{};
+    var restart_point: tools.Context.RestartPoint = .{ .pending = &restart_latch };
+    var restart_ctx = ctx;
+    restart_ctx.restart = &restart_point;
+    var rsetter = try testing.io.concurrent(Setter.run, .{ testing.io, &restart_latch });
+    defer rsetter.cancel(testing.io);
+    const yielded = try execute(restart_ctx, arena, .{
+        .script = .{ .value = "print('before-sleep')\njig.time.sleep(10)\nprint('after-sleep')" },
+    });
+    try testing.expect(!yielded.is_error);
+    try testing.expect(restart_point.didYield());
+    var where_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("jig.time.sleep", restart_point.where(testing.io, &where_buf));
+    try testing.expect(std.mem.find(u8, yielded.text, "before-sleep") != null);
+    try testing.expect(std.mem.find(u8, yielded.text, "after-sleep") == null);
+    try testing.expect(std.mem.find(u8, yielded.text, "jig.store state was preserved.") != null);
+
+    var sibling_entered: std.Io.Event = .unset;
+    var sibling_release: std.Io.Event = .unset;
+    var sibling_completed = std.atomic.Value(bool).init(false);
+    const Sibling = struct {
+        const Self = @This();
+        entered: *std.Io.Event,
+        release: *std.Io.Event,
+        completed: *std.atomic.Value(bool),
+        fn run(self: *const Self, c: tools.Context, _: Allocator, _: []const u8) tools.Result {
+            self.entered.set(c.io);
+            self.release.waitUncancelable(c.io);
+            if (!c.abort.isSet()) self.completed.store(true, .release);
+            return .{ .text = "sibling-ok" };
+        }
+    };
+    var sibling: Sibling = .{
+        .entered = &sibling_entered,
+        .release = &sibling_release,
+        .completed = &sibling_completed,
+    };
+    const sibling_tool: tools.Tool = .{
+        .name = "sibling",
+        .description = "Sibling.",
+        .parameters_json = "{}",
+        .execute = struct {
+            fn exec(t: *const tools.Tool, c: tools.Context, a: Allocator, j: []const u8) tools.Result {
+                const s: *const Sibling = @ptrCast(@alignCast(t.ctx.?));
+                return s.run(c, a, j);
+            }
+        }.exec,
+        .ctx = &sibling,
+    };
+    var par_builder: Registry.Builder = try .init(arena);
+    try par_builder.register(sibling_tool);
+    const par_registry = par_builder.registry();
+    var par_restart_latch: Latch = .{};
+    var par_restart_point: tools.Context.RestartPoint = .{ .pending = &par_restart_latch };
+    var par_ctx = ctx;
+    par_ctx.restart = &par_restart_point;
+    par_ctx.tools = .{ .registry = &par_registry };
+    const Coordinator = struct {
+        fn run(
+            io: std.Io,
+            entered: *std.Io.Event,
+            latch: *Latch,
+            point: *const tools.Context.RestartPoint,
+            release: *std.Io.Event,
+        ) void {
+            entered.waitUncancelable(io);
+            latch.set(io);
+            var waited_ms: usize = 0;
+            while (!point.didYield() and waited_ms < 2000) : (waited_ms += 1) {
+                io.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
+                    error.Canceled => return,
+                };
+            }
+            release.set(io);
+        }
+    };
+    var coord = try testing.io.concurrent(
+        Coordinator.run,
+        .{ testing.io, &sibling_entered, &par_restart_latch, &par_restart_point, &sibling_release },
+    );
+    defer coord.cancel(testing.io);
+    const par_yielded = try execute(par_ctx, arena, .{
+        .script = .{
+            .value = "jig.parallel(function() jig.time.sleep(10) end, function() jig.tools.sibling({}) end)",
+        },
+    });
+    try testing.expect(!par_yielded.is_error);
+    try testing.expect(par_restart_point.didYield());
+    try testing.expect(sibling_completed.load(.acquire));
 }
 
 test "lua tool persists JSON data and reusable Lua helpers via jig.store" {

@@ -123,7 +123,8 @@ pub const wait_tool = struct {
         const seconds = if (args.timeout) |given| given.value else default_seconds;
         const timeout_ms: u64 = @intCast(seconds * std.time.ms_per_s);
         const agent_id = ctx.metadata.agent_id orelse "";
-        const outcome = try jobs.wait(arena, agent_id, id, timeout_ms, ctx.abort) orelse return missing(ctx, arena, id);
+        const outcome = try jobs.wait(arena, agent_id, id, timeout_ms, ctx.abort, ctx.restart) orelse
+            return missing(ctx, arena, id);
         const note: ?[]const u8 = if (outcome.aborted)
             try arena.print("[wait interrupted; job {d} is still running]", .{id})
         else if (outcome.timed_out)
@@ -287,6 +288,11 @@ pub const Jobs = struct {
     ended: ?Ended = null,
     /// How many end reports are on their way to `ended`.
     sending: usize = 0,
+    /// Set during graceful restart once non-yieldable work is clear so
+    /// yieldable jobs unwind cleanly at their next leaf wait primitive.
+    restart_yield: Latch = .{},
+    /// Set while a non-forced restart waits for jobs to reach safe wait points.
+    watch_safe_wait: std.atomic.Value(bool) = .init(false),
     sending_done: Io.Condition = .init,
 
     /// Callbacks invoked on job lifecycle events. Callbacks must copy any
@@ -330,6 +336,7 @@ pub const Jobs = struct {
             ended_ms: i64,
         ) void = null,
         on_remove: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+        on_safe_wait: ?*const fn (ctx: *anyopaque) void = null,
         nested: ?NestedCallbacks = null,
     };
 
@@ -387,6 +394,7 @@ pub const Jobs = struct {
     pub const Handoff = struct {
         label: ?[]const u8 = null,
         sandbox_call: u64 = 0,
+        restart_point: ?*const tools.Context.RestartPoint = null,
         spill_fn: ?*const fn (
             state: *anyopaque,
             arena: Allocator,
@@ -465,6 +473,8 @@ pub const Jobs = struct {
         /// True when this job only tracks a child agent (`Core.Work`) whose
         /// state persists across restarts.
         agent_tracker: bool = false,
+        /// Optional restart yield point checked dynamically for safe waits.
+        restart_point: ?*const tools.Context.RestartPoint = null,
         tool: []const u8,
         label: []const u8,
         call_id: []const u8 = "",
@@ -600,11 +610,16 @@ pub const Jobs = struct {
             .tool = tool,
             .ctx = undefined,
             .args_json = "",
+            .restart_point = .{
+                .pending = &self.restart_yield,
+                .on_safe_wait = .{ .ctx = self, .notify = notifySafeWait },
+            },
         };
         errdefer state.arena.deinit();
         try snapshotCall(self.io, state, ctx, args_json);
 
         return self.startTask(agent_id, .{
+            .restart_point = &state.restart_point,
             .tool = tool.name,
             .label = if (ctx.call_summary.len > 0) ctx.call_summary else tool.name,
             .call_id = ctx.call_id,
@@ -627,7 +642,10 @@ pub const Jobs = struct {
         const detach = ctx.detach orelse return tool.execute(tool, ctx, arena, args_json);
         const state = self.gpa.create(DetachState) catch return tools.fail(arena, "out of memory", .{});
         const started = Io.Clock.awake.now(self.io);
-        state.init(self.gpa, self.io, tool, ctx, args_json) catch {
+        state.init(self.gpa, self.io, tool, ctx, args_json, &self.restart_yield, .{
+            .ctx = self,
+            .notify = notifySafeWait,
+        }) catch {
             self.gpa.destroy(state);
             return tools.fail(arena, "out of memory", .{});
         };
@@ -718,6 +736,7 @@ pub const Jobs = struct {
         defer self.gpa.free(seen_copy);
 
         const id = try self.startTask(ctx.metadata.agent_id orelse "", .{
+            .restart_point = &state.call.restart_point,
             .tool = tool.name,
             .label = if (ctx.call_summary.len > 0) ctx.call_summary else tool.name,
             .call_id = ctx.call_id,
@@ -763,6 +782,7 @@ pub const Jobs = struct {
             .jobs = self,
             .id = task.id orelse 0,
             .agent_tracker = task.agent_tracker,
+            .restart_point = task.restart_point,
             .agent_id = owner,
             .call_id = call_id,
             .tool = tool_name,
@@ -944,6 +964,7 @@ pub const Jobs = struct {
         id: u32,
         timeout_ms: u64,
         abort: *Latch,
+        restart: ?*tools.Context.RestartPoint,
     ) Allocator.Error!?WaitOutcome {
         self.mutex.lockUncancelable(self.io);
         const job = self.findFor(agent_id, id) orelse {
@@ -964,10 +985,15 @@ pub const Jobs = struct {
         var wake: Io.Event = .unset;
         var on_done: Latch.Listener = .{ .event = &wake };
         var on_abort: Latch.Listener = .{ .event = &wake };
+        var on_restart: Latch.Listener = .{ .event = &wake };
         job.done.listen(self.io, &on_done);
         defer job.done.unlisten(self.io, &on_done);
         abort.listen(self.io, &on_abort);
         defer abort.unlisten(self.io, &on_abort);
+        if (restart) |rp| rp.pending.listen(self.io, &on_restart);
+        defer if (restart) |rp| rp.pending.unlisten(self.io, &on_restart);
+        if (restart) |rp| rp.enterSafeWait();
+        defer if (restart) |rp| rp.leaveSafeWait();
 
         const timeout: Io.Timeout = .{
             .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake },
@@ -982,10 +1008,13 @@ pub const Jobs = struct {
             defer self.mutex.unlock(self.io);
             job.waiters -= 1;
             const report = try job.readLocked(arena, self.io);
+            const restarted = report.status == null and !abort.isSet() and
+                if (restart) |rp| rp.isPending() else false;
+            if (restarted) restart.?.markYielded(self.io, "job__wait");
             break :blk .{
                 .report = report,
-                .timed_out = timed_out and report.status == null,
-                .aborted = abort.isSet() and report.status == null,
+                .timed_out = timed_out and report.status == null and !restarted,
+                .aborted = (abort.isSet() or restarted) and report.status == null,
             };
         };
         if (result.report.status != null) self.evictAgent(agent_id, null);
@@ -1188,8 +1217,46 @@ pub const Jobs = struct {
         return .stopped;
     }
 
-    /// How many jobs still run across all agents (including ones whose end
-    /// event is still being delivered).
+    /// Signals yieldable background jobs to unwind cleanly at their next leaf
+    /// wait primitive when `active` is true, or clears the signal when false.
+    pub fn setRestartYield(self: *Jobs, active: bool) void {
+        if (active) {
+            self.restart_yield.set(self.io);
+        } else {
+            self.restart_yield.clear(self.io);
+        }
+    }
+
+    /// Enables or disables `on_safe_wait` notifications when running jobs enter
+    /// a restart-safe wait primitive.
+    pub fn setWatchSafeWait(self: *Jobs, active: bool) void {
+        self.watch_safe_wait.store(active, .release);
+    }
+
+    fn notifySafeWait(raw: *anyopaque) void {
+        const self: *Jobs = @ptrCast(@alignCast(raw));
+        if (!self.watch_safe_wait.load(.acquire) or self.restart_yield.isSet()) return;
+        self.mutex.lockUncancelable(self.io);
+        const listener = self.ended;
+        self.mutex.unlock(self.io);
+        if (listener) |l| if (l.on_safe_wait) |cb| cb(l.ctx);
+    }
+
+    /// Running jobs that neither persist as agent trackers nor are currently
+    /// parked in a restart-safe wait primitive.
+    pub fn runningNonYieldable(self: *Jobs) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var count: usize = 0;
+        for (self.entries.values()) |job| {
+            if (job.status != null and !job.notifying) continue;
+            if (job.agent_tracker) continue;
+            if (job.status == null) if (job.restart_point) |rp| if (rp.inSafeWait()) continue;
+            count += 1;
+        }
+        return count;
+    }
+
     /// Marks a tracker job as delivering its completion event so
     /// `runningNonAgent` waits until its end event is handled by the loop.
     pub fn markDelivering(self: *Jobs, id: u32) void {
@@ -1198,6 +1265,8 @@ pub const Jobs = struct {
         if (self.entries.get(id)) |job| job.delivering = true;
     }
 
+    /// How many jobs still run across all agents (including ones whose end
+    /// event is still being delivered).
     pub fn running(self: *Jobs) usize {
         return self.runningCount(null, false);
     }
@@ -1262,6 +1331,7 @@ const CallState = struct {
     ctx: tools.Context,
     args_json: []const u8,
     allowed: []const []const u8 = &.{},
+    restart_point: tools.Context.RestartPoint,
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
         const self: *const CallState = @ptrCast(@alignCast(ctx.?));
@@ -1274,6 +1344,7 @@ const CallState = struct {
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *CallState = @ptrCast(@alignCast(raw));
         self.ctx.abort = handle.abort();
+        self.ctx.restart = &self.restart_point;
         self.ctx.background = true;
         self.ctx.job = handle;
         self.ctx.output = .{ .ctx = handle.job, .send = Job.sendOutput };
@@ -1291,6 +1362,24 @@ const CallState = struct {
             self.ctx.tools.?.allows = allows;
         }
         const result = self.tool.execute(self.tool, self.ctx, self.arena.allocator(), self.args_json);
+        return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
+    }
+
+    fn outcome(
+        arena: Allocator,
+        handle: Jobs.Handle,
+        restart_point: *tools.Context.RestartPoint,
+        result: tools.Result,
+    ) Jobs.Outcome {
+        if (!handle.abort().isSet() and restart_point.didYield()) {
+            const header = formatRestartYieldHeader(arena, handle.io(), handle.job, restart_point);
+            return .{
+                .status = .stopped,
+                .text = result.text,
+                .body = result.body,
+                .event_header = header,
+            };
+        }
         const status: Jobs.Status = if (handle.abort().isSet())
             .stopped
         else if (result.is_error)
@@ -1345,6 +1434,8 @@ const DetachState = struct {
         tool: *const tools.Tool,
         ctx: tools.Context,
         args_json: []const u8,
+        restart_pending: *const Latch,
+        on_safe_wait: tools.Context.RestartPoint.WaitHook,
     ) Allocator.Error!void {
         self.* = .{
             .gpa = gpa,
@@ -1354,6 +1445,10 @@ const DetachState = struct {
                 .tool = tool,
                 .ctx = undefined,
                 .args_json = "",
+                .restart_point = .{
+                    .pending = restart_pending,
+                    .on_safe_wait = on_safe_wait,
+                },
             },
             .fg_output = ctx.output,
             .fg_progress = ctx.progress,
@@ -1369,6 +1464,7 @@ const DetachState = struct {
         self.call.ctx.background_mode = ctx.background_mode;
         self.call.ctx.abort = &self.abort;
         self.call.ctx.stopped = &self.stopped;
+        self.call.ctx.restart = &self.call.restart_point;
         if (ctx.actions != null) {
             self.actions = .init(&self.actions_buf);
             self.has_actions = true;
@@ -1500,13 +1596,7 @@ const DetachState = struct {
             self.has_worker = false;
         }
         const res = self.result orelse return .{ .status = .failed, .text = "out of memory" };
-        const status: Jobs.Status = if (handle.abort().isSet())
-            .stopped
-        else if (res.is_error)
-            .failed
-        else
-            .completed;
-        return .{ .status = status, .text = res.text, .body = res.body };
+        return CallState.outcome(self.call.arena.allocator(), handle, &self.call.restart_point, res);
     }
 
     fn sendOutput(raw: *anyopaque, call_id: []const u8, text: []const u8) void {
@@ -1704,10 +1794,36 @@ const DetachState = struct {
     }
 };
 
+fn formatRestartYieldHeader(
+    arena: Allocator,
+    io: Io,
+    job: *const Job,
+    restart: *tools.Context.RestartPoint,
+) ?[]const u8 {
+    var where_buf: [64]u8 = undefined;
+    const where = restart.where(io, &where_buf);
+    var out: std.ArrayList(u8) = .empty;
+    out.print(arena, "Background job #{d} ({s}", .{ job.id, job.tool }) catch return null;
+    if (job.label.len > 0 and !std.mem.eql(u8, job.label, job.tool)) {
+        out.print(arena, ": {s}", .{job.label}) catch return null;
+    }
+    if (job.call_id.len > 0) {
+        out.print(arena, ", call {s}", .{job.call_id}) catch return null;
+    }
+    if (where.len > 0) {
+        out.print(arena, ") stopped at a safe point ({s}) for restart. Restart it if still needed.", .{where}) catch
+            return null;
+    } else {
+        out.appendSlice(arena, ") stopped at a safe point for restart. Restart it if still needed.") catch return null;
+    }
+    return out.items;
+}
+
 const Job = struct {
     jobs: *Jobs,
     id: u32,
     agent_tracker: bool = false,
+    restart_point: ?*const tools.Context.RestartPoint = null,
     delivering: bool = false,
     agent_id: []const u8,
     call_id: []const u8,
@@ -2034,6 +2150,7 @@ const Job = struct {
                     self.handoff_label = null;
                 }
                 self.sandbox_call = next.sandbox_call;
+                self.restart_point = next.restart_point;
                 self.spill_fn = next.spill_fn;
                 self.state = next.state;
                 self.run_fn = next.run;
@@ -2576,7 +2693,7 @@ test "a wait on a running job times out and job__stop ends it" {
     };
 
     try testing.expect(!reg.call(ctx, arena, "hold", "{\"background\":true}").is_error);
-    const timed = (try jobs.wait(arena, "s", 1, 20, &abort)).?;
+    const timed = (try jobs.wait(arena, "s", 1, 20, &abort, null)).?;
     try testing.expect(timed.timed_out);
     try testing.expect(timed.report.status == null);
 
@@ -2762,7 +2879,7 @@ test "Jobs.Handle.handoff transfers a running call to a replacement task without
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
 
-    const waited = (try jobs.wait(arena, "s", 1, 5000, &abort)).?;
+    const waited = (try jobs.wait(arena, "s", 1, 5000, &abort, null)).?;
     try testing.expectEqual(Jobs.Status{ .exited = 7 }, waited.report.status.?);
     try testing.expectEqualStrings("from handoff\n", waited.report.text);
     const list = try jobs.list(arena, "s");
@@ -3008,7 +3125,7 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
     const seq2 = watcher.last_seq;
     done.set(testing.io);
     var abort: Latch = .{};
-    try testing.expect((try jobs.wait(arena, "a1", id, 5000, &abort)) != null);
+    try testing.expect((try jobs.wait(arena, "a1", id, 5000, &abort, null)) != null);
 
     jobs.setDisplay(id, seq2, stale);
     const snaps3 = try jobs.snapshot(arena);
@@ -3061,13 +3178,12 @@ test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on comp
 
     release.set(testing.io);
     var abort: Latch = .{};
-    try testing.expect((try jobs.wait(arena, "a", id1, 5000, &abort)) != null);
-    try testing.expect((try jobs.wait(arena, "a", id2, 5000, &abort)) != null);
+    try testing.expect((try jobs.wait(arena, "a", id1, 5000, &abort, null)) != null);
+    try testing.expect((try jobs.wait(arena, "a", id2, 5000, &abort, null)) != null);
     try testing.expect(jobs.hasCapacity());
 
-    // Starting another job succeeds once running jobs complete; null removes the cap.
     const id3 = try jobs.startTask("a", waiter.task());
-    try testing.expect((try jobs.wait(arena, "a", id3, 5000, &abort)) != null);
+    try testing.expect((try jobs.wait(arena, "a", id3, 5000, &abort, null)) != null);
     jobs.setMaxRunning(null);
     try testing.expect(jobs.hasCapacity());
 }
@@ -3196,7 +3312,7 @@ test "Jobs.runDetachable moves a running tool to a background job with its outpu
     try testing.expect(std.mem.find(u8, moved.text, "job 1") != null);
 
     state.release.set(testing.io);
-    const waited = (try jobs.wait(arena, "s", 1, 5000, &abort)).?;
+    const waited = (try jobs.wait(arena, "s", 1, 5000, &abort, null)).?;
     try testing.expectEqual(Jobs.Status.completed, waited.report.status.?);
     try testing.expect(std.mem.find(u8, waited.report.text, "after\n") != null);
     try testing.expect(std.mem.find(u8, waited.report.text, "finished in background") != null);
@@ -3288,7 +3404,7 @@ test "Jobs.runDetachable stops a running tool before detach and after detach" {
         const res = jobs.runDetachable(ctx, arena, &tool, "{}");
         try testing.expect(!res.is_error);
         try testing.expectEqual(Jobs.StopResult.stopped, jobs.stop("s", 1));
-        const waited = (try jobs.wait(arena, "s", 1, 5000, &abort)).?;
+        const waited = (try jobs.wait(arena, "s", 1, 5000, &abort, null)).?;
         try testing.expectEqual(Jobs.Status.stopped, waited.report.status.?);
     }
 }

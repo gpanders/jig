@@ -53,6 +53,9 @@ pub const Context = struct {
     stopped: ?*const Latch = null,
     /// Set when the user requests moving this running foreground call to a background job.
     detach: ?*Latch = null,
+    /// Shared restart yield signal propagated down tool call chains so leaf wait
+    /// primitives can unwind cleanly at safe points on graceful restart.
+    restart: ?*RestartPoint = null,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
     notify: ?Notify = null,
@@ -114,6 +117,61 @@ pub const Context = struct {
     lua_runtime: ?lua.Runtime = null,
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
+
+    pub const RestartPoint = struct {
+        pending: *const Latch,
+        on_safe_wait: ?WaitHook = null,
+        lock: std.Io.Mutex = .init,
+        safe_waits: std.atomic.Value(u32) = .init(0),
+        yielded: std.atomic.Value(bool) = .init(false),
+        where_buf: [64]u8 = undefined,
+        where_len: usize = 0,
+
+        pub const WaitHook = struct {
+            ctx: *anyopaque,
+            notify: *const fn (ctx: *anyopaque) void,
+        };
+
+        pub fn isPending(self: *const RestartPoint) bool {
+            return self.pending.isSet();
+        }
+
+        pub fn enterSafeWait(self: *RestartPoint) void {
+            _ = self.safe_waits.fetchAdd(1, .acq_rel);
+            if (self.on_safe_wait) |hook| hook.notify(hook.ctx);
+        }
+
+        pub fn leaveSafeWait(self: *RestartPoint) void {
+            const prev = self.safe_waits.fetchSub(1, .acq_rel);
+            std.debug.assert(prev > 0);
+        }
+
+        pub fn inSafeWait(self: *const RestartPoint) bool {
+            return self.safe_waits.load(.acquire) > 0;
+        }
+
+        pub fn didYield(self: *const RestartPoint) bool {
+            return self.yielded.load(.acquire);
+        }
+
+        pub fn markYielded(self: *RestartPoint, io: std.Io, label: []const u8) void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            if (self.where_len == 0 and label.len > 0) {
+                const len = @min(label.len, self.where_buf.len);
+                @memcpy(self.where_buf[0..len], label[0..len]);
+                self.where_len = len;
+            }
+            self.yielded.store(true, .release);
+        }
+
+        pub fn where(self: *RestartPoint, io: std.Io, buf: *[64]u8) []const u8 {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            @memcpy(buf[0..self.where_len], self.where_buf[0..self.where_len]);
+            return buf[0..self.where_len];
+        }
+    };
 
     pub const Skills = struct {
         dirs: []const []const u8,
@@ -232,6 +290,7 @@ pub const Context = struct {
                 .actions,
                 .stopped,
                 .detach,
+                .restart,
                 .cd,
                 .display,
                 .seen,

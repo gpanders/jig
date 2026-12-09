@@ -2771,7 +2771,9 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
             work.request.finish = ToolRun.finish;
             host.lua_actor.call(&work.request);
             // The model gets the traceback too: it may have written the tool.
-            var result = if (work.request.failure) |failure|
+            var result = if (ctx.restart != null and ctx.restart.?.didYield())
+                tools.Result{ .text = "" }
+            else if (work.request.failure) |failure|
                 tools.fail(arena, "{s}", .{failure})
             else if (run.problem) |problem|
                 tools.fail(arena, "{s}: {s}", .{ self.name, problem })
@@ -3772,6 +3774,11 @@ const NestedCall = struct {
 fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
     const state = state_or_null.?;
     const nested: *NestedCall = @ptrFromInt(@as(usize, @intCast(context)));
+    if (nested.replaced != .itself) {
+        if (nested.ctx.restart) |rp| if (rp.didYield()) {
+            return lua.raise(state, "restarting", .{});
+        };
+    }
     const result = nested.result;
     const arena = nested.running.arena;
     nested.running.last = result;
@@ -15006,4 +15013,88 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         try log.waitForState("s/2", .idle);
         try t.loadClean("assert(action_stop_result == 'stopped agent 2')");
     }
+}
+
+test "extension tool calling ctx.tools.job__wait unwinds cleanly on restart yield" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\after_wait = false
+        \\jig.tool({
+        \\  name = "ext_waiter",
+        \\  description = "waits on a job",
+        \\  parameters = { type = "object", properties = {} },
+        \\  execute = function(ctx)
+        \\    ctx.tools.job__wait.execute({ id = 1, timeout = 30 })
+        \\    after_wait = true
+        \\    return "done"
+        \\  end,
+        \\})
+    );
+
+    const reg = t.builder.registry();
+    var jobs: tools.job.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+
+    const Blocker = struct {
+        const Self = @This();
+        io: Io,
+        gate: Io.Event = .unset,
+
+        fn run(_: tools.job.Jobs.Handle, raw: *anyopaque) tools.job.Jobs.Outcome {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.gate.waitUncancelable(self.io);
+            return .{ .status = .completed, .text = "ok" };
+        }
+        fn noop(_: Allocator, _: Io, _: *anyopaque) void {}
+    };
+    var blocker: Blocker = .{ .io = testing.io };
+    const id = try jobs.startTask("a", .{
+        .tool = "bash",
+        .label = "hold",
+        .started = Io.Clock.awake.now(testing.io),
+        .state = &blocker,
+        .run = Blocker.run,
+        .deinit = Blocker.noop,
+    });
+    try testing.expectEqual(1, id);
+
+    var abort: Latch = .{};
+    var restart_latch: Latch = .{};
+    var restart_point: tools.Context.RestartPoint = .{ .pending = &restart_latch };
+    const Signaler = struct {
+        fn run(io: Io, point: *const tools.Context.RestartPoint, latch: *Latch) void {
+            var waited: usize = 0;
+            while (!point.inSafeWait() and waited < 2000) : (waited += 1) {
+                io.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
+                    error.Canceled => return,
+                };
+            }
+            latch.set(io);
+        }
+    };
+    var sig = try testing.io.concurrent(Signaler.run, .{ testing.io, &restart_point, &restart_latch });
+    defer sig.cancel(testing.io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const ext = reg.find("ext_waiter").?;
+    const result = ext.execute(ext, .{
+        .io = testing.io,
+        .environ = .empty,
+        .abort = &abort,
+        .restart = &restart_point,
+        .jobs = &jobs,
+        .tools = .{ .registry = &reg },
+        .metadata = .{ .agent_id = "a", .cwd = t.dir.root },
+    }, arena_state.allocator(), "{}");
+    blocker.gate.set(testing.io);
+
+    try testing.expect(!result.is_error);
+    try testing.expect(restart_point.didYield());
+    var where_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("job__wait", restart_point.where(testing.io, &where_buf));
+    try t.loadClean("assert(after_wait == false)");
 }

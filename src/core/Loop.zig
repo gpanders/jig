@@ -1592,6 +1592,7 @@ pub fn main(core: *Core, root: *Session) void {
             .actions_changed => {
                 if (self.refreshCustomActions()) self.publishForced();
             },
+            .job_safe_wait => self.maybeSignalRestartYield(),
             .published => if (core.vars) |vars| {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
@@ -2894,8 +2895,15 @@ fn busy(self: *Loop) bool {
     return self.anyRuns() or self.rootAgent().queued.items.len > 0 or jobs_run or self.childCount() > 0;
 }
 
+fn anyCompacting(self: *const Loop) bool {
+    for (self.tree.all()) |agent| {
+        if (agent.manual_compact) return true;
+    }
+    return false;
+}
+
 /// Whether the core is at a safe point to exec a replacement core.
-/// Queued root prompts and waiting root events are flushed to the journal
+/// Queued prompts and waiting events are flushed to the journal
 /// right before exec and do not block the safe point.
 fn atSafePoint(self: *const Loop) bool {
     return !self.anyRuns() and
@@ -2946,6 +2954,8 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
         for (self.tree.all()) |agent| {
             self.advanceAgent(agent, .pause_for_restart);
         }
+        self.core.jobs.setWatchSafeWait(true);
+        self.maybeSignalRestartYield();
     }
 
     var reason_buf: [128]u8 = undefined;
@@ -2966,6 +2976,7 @@ fn forceForRestart(self: *Loop) void {
         root.resume_on_restart = true;
     }
     self.restart_forced = true;
+    core.jobs.setWatchSafeWait(false);
     self.cancelDialogs();
     {
         core.status_lock.lockUncancelable(core.io);
@@ -2996,9 +3007,17 @@ fn forceForRestart(self: *Loop) void {
     }
 }
 
+fn maybeSignalRestartYield(self: *Loop) void {
+    if (!self.restart_pending or self.restart_forced or self.isRestarting() or self.stopping) return;
+    if (self.anyRuns() or self.anyCompacting()) return;
+    if (self.core.jobs.runningNonYieldable() > 0) return;
+    self.core.jobs.setRestartYield(true);
+}
+
 fn tryPendingRestart(self: *Loop) void {
     if (!self.restart_pending or self.isRestarting() or self.stopping) return;
     if (!self.atSafePoint()) {
+        self.maybeSignalRestartYield();
         var reason_buf: [128]u8 = undefined;
         self.broadcastRestartPending(self.formatRestartReason(&reason_buf));
         return;
@@ -3007,6 +3026,8 @@ fn tryPendingRestart(self: *Loop) void {
 }
 
 fn beginRestart(self: *Loop, reply: ?Reply) void {
+    self.core.jobs.setWatchSafeWait(false);
+    self.core.jobs.setRestartYield(false);
     self.flushPendingForRestart();
     self.restart_pending = false;
     self.restart_reason_len = 0;
@@ -3141,6 +3162,8 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
     self.restart_pending = false;
     self.restart_forced = false;
     self.restart_reason_len = 0;
+    self.core.jobs.setWatchSafeWait(false);
+    self.core.jobs.setRestartYield(false);
     {
         self.core.status_lock.lockUncancelable(self.core.io);
         defer self.core.status_lock.unlock(self.core.io);

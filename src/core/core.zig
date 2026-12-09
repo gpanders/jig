@@ -223,6 +223,8 @@ pub const Core = struct {
         progress_rendered: ?JobOutput,
         /// The `run_end` hooks of this agent's run ran.
         done: *Loop.Node,
+        /// A running background job entered a restart-safe wait primitive.
+        job_safe_wait,
         /// A worker's answer to a command.
         run: Loop.Answer,
         /// A worker ran the current step of a session's batch of calls.
@@ -705,6 +707,7 @@ pub const Core = struct {
             .on_progress = jobProgress,
             .on_end = jobFinished,
             .on_remove = jobRemoved,
+            .on_safe_wait = jobSafeWait,
             .nested = .{
                 .on_call = jobNestedCall,
                 .on_start = jobNestedStart,
@@ -1523,6 +1526,11 @@ pub const Core = struct {
         _ = self.postEvent(.{ .message = .{ .job_remove = wire_id } });
     }
 
+    fn jobSafeWait(ctx: *anyopaque) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        _ = self.postEvent(.job_safe_wait);
+    }
+
     fn postAgentMessage(self: *Core, agent_id: []const u8, message: protocol.Message) void {
         const owner = self.gpa.dupe(u8, agent_id) catch {
             message.deinit(self.gpa);
@@ -1691,7 +1699,17 @@ pub const Core = struct {
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| prompt.deinit(self.gpa),
             .chosen, .titled, .stop_agent => |agent| self.gpa.free(agent),
-            .done, .run, .batch, .end, .actions_changed, .published, .resume_run, .started, .jobs_changed => {},
+            .done,
+            .job_safe_wait,
+            .run,
+            .batch,
+            .end,
+            .actions_changed,
+            .published,
+            .resume_run,
+            .started,
+            .jobs_changed,
+            => {},
             .send => |sending| {
                 sending.failure = "not sent: jig is stopping";
                 sending.answered.set(self.io);
@@ -7566,6 +7584,374 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
         };
         try testing.expect(saw_job_end);
         try testing.expect(saw_parent_reply);
+    }
+}
+
+test "background lua job yields at sleep safe point on restart and records generic event in journal" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261202T190010-01234567";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, tmp.path());
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var builder: Registry.Builder = try .init(arena);
+        for (tools.builtin) |t| try builder.register(t.*);
+        const registry = builder.registry();
+
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.session_dir = tmp.dir;
+        options.journal = journal;
+        options.registry = &registry;
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall(
+                    "call-watch",
+                    "lua",
+                    "{\"script\":\"jig.time.sleep(60)\",\"background\":true}",
+                )},
+                .finish = .tool_calls,
+                .prompt = "watch",
+            },
+            .{ .text = &.{"watching"}, .prompt = "watch" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("watch");
+        try testing.expectEqual(1, harness.core.jobs.running());
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try restart.called.waitTimeout(
+            io,
+            .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        );
+        try testing.expect(restart.asked);
+        try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+        const snap = try harness.core.root.journal.?.snapshot(arena);
+        const expected = "Background job #1 (lua: jig.time.sleep(60), call call-watch) " ++
+            "stopped at a safe point (jig.time.sleep) for restart.";
+        try testing.expect(std.mem.find(u8, snap, expected) != null);
+        try testing.expect(std.mem.find(u8, snap, "jig.store state was preserved.") != null);
+    }
+}
+
+test "background lua job waiting in job__wait yields on restart once child pauses at turn boundary" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261202T190011-01234567";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, tmp.path());
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(.{
+            .name = "echo",
+            .description = "Echoes.",
+            .parameters_json = "{\"type\":\"object\"}",
+            .execute = echoTool,
+        });
+        for (tools.builtin) |t| try builder.register(t.*);
+        try builder.register(kinds.tool());
+        const registry = builder.registry();
+
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.session_dir = tmp.dir;
+        options.journal = journal;
+        options.registry = &registry;
+        options.agents = &kinds;
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"work\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{
+                .calls = &.{toolCall(
+                    "call-waiter",
+                    "lua",
+                    "{\"script\":\"jig.tools.job__wait({ id = 1, timeout = 60 })\",\"background\":true}",
+                )},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{
+                .calls = &.{toolCall("c1", "echo", "{\"text\":\"step1\"}")},
+                .finish = .tool_calls,
+                .hold = true,
+                .prompt = "work",
+            },
+            .{ .text = &.{"should not run before restart"}, .prompt = "work" },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+
+        try harness.run("go");
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try harness.log.waitFor(.restart_pending, 1);
+        try testing.expect(!restart.asked);
+
+        harness.script.release();
+        try restart.called.waitTimeout(
+            io,
+            .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        );
+        try testing.expect(restart.asked);
+        try testing.expect(harness.script.answered(4) == null);
+        const snap = try harness.core.root.journal.?.snapshot(arena);
+        const expected = "Background job #2 (lua: jig.tools.job__wait({ id = 1, timeout = 60 }), " ++
+            "call call-waiter) stopped at a safe point (job__wait) for restart.";
+        try testing.expect(std.mem.find(u8, snap, expected) != null);
+    }
+}
+
+test "pending restart waits for non-yieldable job before yielding sleeping lua job so cancel preserves both" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261202T190012-01234567";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, tmp.path());
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var builder: Registry.Builder = try .init(arena);
+        for (tools.builtin) |t| try builder.register(t.*);
+        const registry = builder.registry();
+
+        const NonYieldable = struct {
+            const Self = @This();
+            io: std.Io,
+            gate: std.Io.Event = .unset,
+
+            fn run(_: tools.job.Jobs.Handle, raw: *anyopaque) tools.job.Jobs.Outcome {
+                const self: *Self = @ptrCast(@alignCast(raw));
+                self.gate.waitUncancelable(self.io);
+                return .{ .status = .completed, .text = "blocker done" };
+            }
+            fn noop(_: std.mem.Allocator, _: std.Io, _: *anyopaque) void {}
+        };
+        var blocker: NonYieldable = .{ .io = io };
+
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.session_dir = tmp.dir;
+        options.journal = journal;
+        options.registry = &registry;
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall(
+                    "call-watch",
+                    "lua",
+                    "{\"script\":\"jig.time.sleep(60)\",\"background\":true}",
+                )},
+                .finish = .tool_calls,
+                .prompt = "watch",
+            },
+            .{ .text = &.{"watching"}, .prompt = "watch" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("watch");
+        _ = try harness.core.jobs.startTask(harness.core.root.id, .{
+            .tool = "bash",
+            .label = "long build",
+            .started = std.Io.Clock.awake.now(io),
+            .state = &blocker,
+            .run = NonYieldable.run,
+            .deinit = NonYieldable.noop,
+        });
+        try testing.expectEqual(2, harness.core.jobs.running());
+        try testing.expectEqual(1, harness.core.jobs.runningNonYieldable());
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try harness.log.waitFor(.restart_pending, 1);
+        try testing.expect(!harness.core.jobs.restart_yield.isSet());
+        try testing.expectEqual(2, harness.core.jobs.running());
+
+        const cancelled = try harness.roundTrip(.{ .restart = .{ .cancel = true } });
+        try testing.expectEqual(.ok, cancelled);
+        try testing.expectEqual(2, harness.core.jobs.running());
+
+        blocker.gate.set(io);
+        _ = harness.core.jobs.stop(harness.core.root.id, 1);
+    }
+}
+
+test "pending restart waits for a non-yieldable startCall tool before yielding a sleeping lua job" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261202T190014-01234567";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, tmp.path());
+
+        const BusyTool = struct {
+            const Self = @This();
+            io: std.Io,
+            entered: std.Io.Event = .unset,
+            release: std.Io.Event = .unset,
+
+            fn execute(tool: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
+                const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+                self.entered.set(self.io);
+                self.release.waitUncancelable(self.io);
+                return .{ .text = "busy done" };
+            }
+        };
+        var busy: BusyTool = .{ .io = io };
+        const busy_tool: tools.Tool = .{
+            .name = "busy_mcp",
+            .description = "Non-yieldable background tool",
+            .parameters_json = "{}",
+            .background = .allowed,
+            .execute = BusyTool.execute,
+            .ctx = &busy,
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var builder: Registry.Builder = try .init(arena);
+        for (tools.builtin) |t| try builder.register(t.*);
+        try builder.register(busy_tool);
+        const registry = builder.registry();
+
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.session_dir = tmp.dir;
+        options.journal = journal;
+        options.registry = &registry;
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{
+                    toolCall("call-watch", "lua", "{\"script\":\"jig.time.sleep(60)\",\"background\":true}"),
+                    toolCall("call-mcp", "busy_mcp", "{\"background\":true}"),
+                },
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"running"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("go");
+        busy.entered.waitUncancelable(io);
+        var waited: usize = 0;
+        while (harness.core.jobs.runningNonYieldable() != 1 and waited < 500) : (waited += 1) {
+            io.sleep(.fromMilliseconds(1), .awake) catch {}; // ziglint-ignore: Z026
+        }
+        try testing.expectEqual(2, harness.core.jobs.running());
+        try testing.expectEqual(1, harness.core.jobs.runningNonYieldable());
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try harness.log.waitFor(.restart_pending, 1);
+        try testing.expect(!harness.core.jobs.restart_yield.isSet());
+        try testing.expectEqual(2, harness.core.jobs.running());
+
+        busy.release.set(io);
+        try restart.called.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try testing.expect(restart.asked);
+    }
+}
+
+test "second non-force restart returns busy while an in-place reload is preparing" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const SlowReload = struct {
+            const Self = @This();
+            io: std.Io,
+            entered: std.Io.Event = .unset,
+            release: std.Io.Event = .unset,
+
+            fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.entered.set(self.io);
+                self.release.waitUncancelable(self.io);
+                return .needs_exec;
+            }
+            fn noop(_: *anyopaque, _: *anyopaque) void {}
+        };
+        var reload: SlowReload = .{ .io = io };
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.reload = .{
+            .ctx = &reload,
+            .prepare = SlowReload.prepare,
+            .activate = SlowReload.noop,
+            .discard = SlowReload.noop,
+        };
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        _ = try harness.send(.{ .restart = .{} });
+        reload.entered.waitUncancelable(io);
+
+        try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{} }));
+        try testing.expect(!restart.asked);
+
+        reload.release.set(io);
+        try restart.called.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try testing.expect(restart.asked);
+    }
+}
+
+test "Session.refreshPlace retains the old place in left and updates seen.cwd" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const options = testOptions(&.{});
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        const old = harness.core.root.place;
+        var next_place: Place = .{ .cwd = "/tmp/refreshed-place" };
+        harness.core.invalidatePlaces(&next_place);
+        harness.core.root.refreshPlace();
+
+        try testing.expect(harness.core.root.place == &next_place);
+        try testing.expectEqualStrings("/tmp/refreshed-place", harness.core.root.seen.cwd);
+        try testing.expectEqual(1, harness.core.root.left.items.len);
+        try testing.expect(harness.core.root.left.items[0] == old);
     }
 }
 

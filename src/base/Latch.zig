@@ -89,6 +89,14 @@ pub fn reset(self: *Latch) void {
     self.event.reset();
 }
 
+/// Clears the signal under lock while listeners may still be registered.
+pub fn clear(self: *Latch, io: std.Io) void {
+    self.lock.lockUncancelable(io);
+    defer self.lock.unlock(io);
+    self.checkAddress();
+    self.event.reset();
+}
+
 /// Returns true when the signal is set, false when the timeout expired or the
 /// wait was canceled first.
 pub fn wait(self: *Latch, io: std.Io, timeout: std.Io.Timeout) bool {
