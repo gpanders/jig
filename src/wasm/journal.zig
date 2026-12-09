@@ -89,7 +89,7 @@ fn run(seed: u64, ops: u64, percent: u32) !void {
     const finished = try sim.control.disk.disarmCrash();
     if (finished) try sim.control.disk.crash();
     try sim.control.disk.restart();
-    try sim.restartProcess(0);
+    try sim.control.process.restart(0);
 
     var result: Result = .{
         .created = created,
