@@ -25,7 +25,6 @@ export type MessageGroup =
   | "Responses"
   | "Transcript"
   | "Tool calls"
-  | "Runs"
   | "Replay"
   | "State"
   | "Agents and jobs"
@@ -37,7 +36,6 @@ export const groups: MessageGroup[] = [
   "Responses",
   "Transcript",
   "Tool calls",
-  "Runs",
   "State",
   "Agents and jobs",
   "Dialogs and UI actions",
@@ -76,16 +74,15 @@ export const messages: Record<string, { group: MessageGroup; text: string }> = {
   actions: { group: "State", text: "The actions that the agent offers now, such as interrupt during a run. It replaces the list before." },
   dialog_open: { group: "Dialogs and UI actions", text: "A question for the user opens, such as whether a command may run. Its activity is what the asking agent shows while it waits." },
   dialog_close: { group: "Dialogs and UI actions", text: "A dialog closed: it was answered, cancelled or ended." },
-  agent_start: { group: "Agents and jobs", text: "A new agent joined the session's tree of agents." },
-  agent_update: { group: "Agents and jobs", text: "An agent's details changed, such as its title or status. Every subscriber gets it." },
+  agent_start: { group: "Agents and jobs", text: "A new agent joined the session's tree of agents. It holds the agent's details and run state." },
+  agent_update: {
+    group: "Agents and jobs",
+    text: "An agent's details or run state changed, such as its title, the start or end of a run, its activity or a retry. It holds all of them. Every subscriber gets it.",
+  },
   job_start: { group: "Agents and jobs", text: "A background job started." },
   job_end: { group: "Agents and jobs", text: "A background job ended." },
   job_remove: { group: "Agents and jobs", text: "A job was removed from the list of jobs." },
   vars: { group: "State", text: "Values that extensions published changed." },
-  running: { group: "Runs", text: "A run started on an agent. Every connection receives it." },
-  idle: { group: "Runs", text: "An agent's run ended. It holds the reason: completed, interrupted, failed, or paused for a restart, and the error of a failed run." },
-  activity: { group: "Runs", text: "What a running agent does now, with its progress when known." },
-  retry: { group: "Runs", text: "A request of the agent failed and waits to be retried, or the retry ended." },
   prompt_start: { group: "Transcript", text: "The queued prompt with this id left the queue and entered the conversation." },
   prompts_returned: { group: "Transcript", text: "An interrupt took prompts off the queue. The UI puts their text back in the editor." },
   ui_options: { group: "Restart", text: "Refreshed UI options after an in-place reload re-ran ui_attach hooks." },

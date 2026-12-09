@@ -124,6 +124,27 @@ test("a pane on a child agent starts with and follows that agent's selection", (
   assert.deepEqual(child.feed.selection, { model: "n", level: "high" });
 });
 
+test("an agent update sets the agent's run, its activity and how it ended", () => {
+  const { connection, open, attach } = setup();
+  const main = open("s");
+  attach();
+  const agent = { id: "s", parent: "", call: "", name: "main", title: "", cwd: "/", model: "m", level: null, calls: 1, active_ms: 5 };
+  connection.handle({
+    method: "agent_update",
+    params: { ...agent, started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null },
+  });
+  assert.equal(connection.run("s").started_ms, 5);
+  assert.equal(connection.run("s").activity?.text, "Reading");
+  assert.equal(main.feed.running, true);
+  connection.handle({
+    method: "agent_update",
+    params: { ...agent, started_ms: null, ended: { reason: "failed", time: 6, error: "boom\nmore" }, activity: null, retry: null },
+  });
+  assert.equal(connection.run("s").activity, null);
+  assert.equal(connection.run("s").failure, "boom");
+  assert.equal(main.feed.running, false);
+});
+
 test("a dialog names the agent that asks when the session has child agents", () => {
   const { connection, attach } = setup();
   attach();

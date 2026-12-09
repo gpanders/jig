@@ -20,9 +20,11 @@ export type Kind = "request" | "response" | "error" | "message";
 /**
  * A line of a trace and its role. `method` is the request's method for a
  * response or an error. `request` is the index of the request that a
- * response belongs to.
+ * response belongs to. `repeats` is true for a message that repeats state
+ * the UI already shows: `actions`, and an `agent_update` that neither starts
+ * nor ends a run.
  */
-export type Step = Entry & { index: number; kind: Kind; method: string; request?: number };
+export type Step = Entry & { index: number; kind: Kind; method: string; request?: number; repeats: boolean };
 
 export type Scenario = { name: string; title: string; text: string };
 
@@ -50,23 +52,30 @@ export const scenarios: Scenario[] = [
   },
 ];
 
-/** Messages that repeat state the UI already shows, hidden unless asked for. */
-export const repeated = new Set(["actions", "agent_update"]);
-
 /** Gives each line of a trace its role and pairs each response with its request. */
 export function steps(entries: Entry[]): Step[] {
   const requests = new Map<number, number>();
+  const running = new Map<string, boolean>();
   return entries.map((entry, index) => {
     const { line } = entry;
     if (entry.from === "ui") {
       requests.set(line.id ?? -1, index);
-      return { ...entry, index, kind: "request", method: line.method ?? "" };
+      return { ...entry, index, kind: "request", method: line.method ?? "", repeats: false };
     }
 
-    if (line.method !== undefined) return { ...entry, index, kind: "message", method: line.method };
+    if (line.method !== undefined) {
+      let repeats = line.method === "actions";
+      if (line.method === "agent_start" || line.method === "agent_update") {
+        const { id, started_ms } = line.params as { id: string; started_ms?: number | null };
+        const now = started_ms != null;
+        repeats = line.method === "agent_update" && running.get(id) === now;
+        running.set(id, now);
+      }
+      return { ...entry, index, kind: "message", method: line.method, repeats };
+    }
     const request = requests.get(line.id ?? -1);
     const method = request === undefined ? "" : (entries[request].line.method ?? "");
-    return { ...entry, index, kind: line.error ? "error" : "response", method, request };
+    return { ...entry, index, kind: line.error ? "error" : "response", method, request, repeats: false };
   });
 }
 

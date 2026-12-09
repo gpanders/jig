@@ -1154,8 +1154,10 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
         var ended = false;
         while (!ended) {
             const event = try tui.events.getOne(io);
-            if (event == .core and event.core.message == .running) running = true;
-            if (event == .core and event.core.message == .idle) ended = running;
+            if (event == .core) if (helpers.runStateOf(event.core.message)) |now| switch (now.state) {
+                .running => running = true,
+                .idle => ended = running,
+            };
             try testing.expect(try tui.handle(event));
         }
     }

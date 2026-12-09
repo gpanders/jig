@@ -10,7 +10,7 @@
     { kind: "thinking", name: "Thinking delta" },
     { kind: "tool_one", name: "Output of call 1" },
     { kind: "tool_two", name: "Output of call 2" },
-    { kind: "activity", name: "Activity" },
+    { kind: "activity", name: "Agent update" },
     { kind: "response", name: "Response" },
   ];
   const speeds = [

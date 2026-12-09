@@ -2322,10 +2322,11 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
             const event = try ui.events.getOne(io);
             if (prompt == null) {
                 ended = event == .core and event.core.message == .replay_end;
-            } else if (event == .core and event.core.message == .running) {
-                running = true;
-            } else if (event == .core and event.core.message == .idle) {
-                ended = running;
+            } else if (event == .core) {
+                if (helpers.runStateOf(event.core.message)) |now| switch (now.state) {
+                    .running => running = true,
+                    .idle => ended = running,
+                };
             }
             _ = try ui.handle(event);
         }

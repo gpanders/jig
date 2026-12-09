@@ -59,17 +59,23 @@ export interface Option { label: string; detail: string; hint: string; input: In
 
 export interface Input { value: string; placeholder: string }
 
-export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string; model: string; level: Level | null; calls: number; active_ms: number }
+export type AgentSnapshot = Agent & AgentState;
+
+export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string; model: string; level: Level | null }
+
+export interface AgentState { started_ms: number | null; ended: AgentStateEnded | null; activity: Activity | null; retry: Retry | null; calls: number; active_ms: number }
+
+export interface AgentStateEnded { reason: AgentStateEndedReason; time: number; error: string | null }
+
+export type AgentStateEndedReason = "completed" | "interrupted" | "failed" | "paused";
+
+export interface Activity { text: string; progress: number | null }
+
+export interface Retry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
 
 export interface Job { id: string; agent: string; call: string; tool: string; summary: string; progress: string; display: Block; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
 
 export type JobStatus = "completed" | "failed" | "stopped" | "exited" | "signal";
-
-export interface Idle { agent: string; reason: IdleReason; time: number; error: string | null }
-
-export type IdleReason = "completed" | "interrupted" | "failed" | "paused";
-
-export interface Retry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
 
 export interface RestartPending { state: RestartPendingState; reason: string }
 
@@ -94,14 +100,6 @@ export type RestartRequestMode = "auto" | "force" | "cancel";
 export interface Attached { session: Session; options: unknown; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
 
 export interface Session { id: string; model: string; level: Level | null; cwd: string; models: Array<SessionChoice>; vars: unknown }
-
-export type AgentSnapshot = Agent & AgentState;
-
-export interface AgentState { started_ms: number | null; ended: AgentStateEnded | null; activity: Activity | null; retry: Retry | null }
-
-export interface AgentStateEnded { reason: IdleReason; time: number; error: string | null }
-
-export interface Activity { text: string; progress: number | null }
 
 export interface Checked { verdict: CheckedVerdict; path: string; profile: string; reason: string; env: Array<string> }
 
@@ -153,16 +151,12 @@ export interface Notifications {
   actions: Array<Available>;
   dialog_open: Dialog;
   dialog_close: number;
-  agent_start: Agent;
-  agent_update: Agent;
+  agent_start: AgentSnapshot;
+  agent_update: AgentSnapshot;
   job_start: Job;
   job_end: { id: string; status: JobStatus; code: number | null; result: Array<Part>; ended_ms: number };
   job_remove: string;
   vars: unknown;
-  running: { agent: string; time: number };
-  idle: Idle;
-  activity: { agent: string; text: string; progress: number | null };
-  retry: { agent: string; retry: Retry | null };
   prompt_start: { id: number; time: number };
   prompts_returned: { count: number; text: string; images: Array<Image> };
   ui_options: unknown;

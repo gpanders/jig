@@ -16,8 +16,6 @@ function makeAgent(num: number, parent = "s1"): Agent {
     cwd: "/work",
     model: "test/m",
     level: null,
-    calls: 0,
-    active_ms: 0,
   };
 }
 

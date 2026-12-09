@@ -475,13 +475,6 @@ test "every message is one line and reads back as the same message" {
             },
         },
         .{ .actions = &.{} },
-        .{ .retry = .{ .agent = "s", .retry = .{
-            .attempt = 2,
-            .max_attempts = 3,
-            .next_attempt_ms = 1_700_000_005_000,
-            .reason = tricky,
-            .compaction = true,
-        } } },
         .{ .dialog_open = .{ .id = 4, .questions = &.{.{ .text = block, .options = &.{.{ .label = "Yes" }} }} } },
         .{ .dialog_open = .{ .id = 5, .questions = &.{
             .{
@@ -493,16 +486,40 @@ test "every message is one line and reads back as the same message" {
             .{ .options = &.{.{ .label = "Name", .input = .{ .value = "x", .placeholder = tricky } }} },
         } } },
         .{ .dialog_close = 4 },
-        .{ .agent_start = .{
+        .{ .agent_start = .{ .agent = .{
             .id = "s/2",
             .parent = "s/1",
             .call = "s/1/b",
             .name = "reviewer",
             .title = tricky,
             .cwd = tricky,
+        } } },
+        .{ .agent_start = .{
+            .agent = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" },
         } },
-        .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" } },
-        .{ .agent_update = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = tricky, .cwd = "/w" } },
+        .{ .agent_update = .{
+            .agent = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = tricky, .cwd = "/w" },
+        } },
+        .{ .agent_update = .{
+            .agent = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/w" },
+            .state = .{
+                .started_ms = 1_700_000_000_000,
+                .activity = .{ .text = tricky, .progress = 40 },
+                .retry = .{
+                    .attempt = 2,
+                    .max_attempts = 3,
+                    .next_attempt_ms = 1_700_000_005_000,
+                    .reason = tricky,
+                    .compaction = true,
+                },
+                .calls = 3,
+                .active_ms = 1_700_000_000_000,
+            },
+        } },
+        .{ .agent_update = .{
+            .agent = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" },
+            .state = .{ .ended = .{ .reason = .failed, .time = 1_700_000_002_000, .@"error" = tricky } },
+        } },
         .{ .job_start = .{
             .id = "s/1",
             .agent = "s",
@@ -534,12 +551,6 @@ test "every message is one line and reads back as the same message" {
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .{ .prompt_start = .{ .id = 0, .time = -1 } },
         .{ .prompt_start = .{ .id = 4_294_967_295, .time = 0 } },
-        .{ .running = .{ .agent = "s", .time = 1_700_000_000_000 } },
-        .{ .idle = .{ .agent = "s/1", .reason = .completed, .time = 1_700_000_002_000 } },
-        .{ .idle = .{ .agent = "s", .reason = .failed, .time = 1_700_000_002_000, .@"error" = tricky } },
-        .{ .activity = .{ .agent = "s", .text = tricky, .progress = 40 } },
-        .{ .activity = .{ .agent = "s" } },
-        .{ .retry = .{ .agent = "s" } },
         .{ .queued_prompt = .{ .id = 1, .text = "queued follow-up", .from = "s" } },
         .{ .queued_prompt = .{ .id = 2, .text = "x", .images = &.{.{ .media_type = "image/png", .data = "aGk=" }} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
@@ -951,7 +962,7 @@ fn readAnyRequest(line: []const u8) anyerror!void {
 test "any line reads as a delivery or fails with Invalid" {
     try helpers.fuzzBytes(4096, readAnyDelivery, &.{
         "{\"method\":\"text_delta\",\"params\":\"hi\"}",
-        "{\"method\":\"idle\",\"params\":{\"agent\":\"s/1\",\"reason\":\"completed\",\"time\":1}}",
+        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s/1\",\"ended\":{\"reason\":\"completed\",\"time\":1}}}",
         "{\"id\":1,\"result\":{}}",
         "{\"id\":2,\"error\":{\"code\":\"invalid\",\"message\":\"bad\"}}",
     });

@@ -215,19 +215,13 @@ pub const Agent = struct {
     model: []const u8 = "",
     /// Its reasoning level. Null when its model does not reason.
     level: ?Level = null,
-    /// The tool calls of its current run, or of its last run when it is idle.
-    /// A call that another call makes is not counted.
-    calls: u32 = 0,
-    /// Unix milliseconds when the agent was last active. 0 when unknown.
-    active_ms: i64 = 0,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
 };
 
-/// An agent's run state, as `running`, `idle`, `activity` and `retry`
-/// report it.
+/// An agent's run state.
 pub const AgentState = struct {
     /// When the current run started, in Unix milliseconds. Null while the
     /// agent is idle.
@@ -235,15 +229,31 @@ pub const AgentState = struct {
     /// How the last run ended. Null while the agent runs, and before its
     /// first run in this core.
     ended: ?Ended = null,
+    /// What the agent does now, such as "Working". Null when it shows
+    /// none.
     activity: ?Activity = null,
+    /// The retry of a failed model request. Null when the agent does not
+    /// retry.
     retry: ?Retry = null,
+    /// The number of tool calls in its current run, or in its last run when
+    /// it is idle. Calls made inside other calls are not counted.
+    calls: u32 = 0,
+    /// Unix milliseconds when the agent was last active. 0 when unknown.
+    active_ms: i64 = 0,
 
     pub const Ended = struct {
-        reason: Idle.Reason,
+        reason: Reason,
         /// When the run ended, in Unix milliseconds.
         time: i64,
         /// The first error of the run. Null when the run had none.
         @"error": ?[]const u8 = null,
+
+        pub const Reason = enum {
+            completed,
+            interrupted,
+            failed,
+            paused,
+        };
     };
 
     pub fn deinit(self: AgentState, gpa: std.mem.Allocator) void {
@@ -592,22 +602,6 @@ pub const SessionDetails = struct {
 };
 
 /// An agent's run ended and the agent waits for input.
-pub const Idle = struct {
-    agent: []const u8,
-    reason: Reason,
-    /// When the run ended, in Unix milliseconds.
-    time: i64,
-    /// The first error of the run. Null when the run had none.
-    @"error": ?[]const u8 = null,
-
-    pub const Reason = enum {
-        completed,
-        interrupted,
-        failed,
-        paused,
-    };
-};
-
 /// A user's prompt and the time it was recorded.
 pub const Prompt = struct {
     text: []const u8,
@@ -761,9 +755,10 @@ pub const Message = union(enum) {
     dialog_close: u32,
     /// An agent joined the tree. Agents stay in the tree for the life of
     /// the core. Sent to each subscriber.
-    agent_start: Agent,
-    /// An agent's metadata (such as its title) changed. Sent to each subscriber.
-    agent_update: Agent,
+    agent_start: AgentSnapshot,
+    /// An agent's metadata or run state changed. Sent to each subscriber.
+    /// The update that starts a run comes before the run's `prompt_start`.
+    agent_update: AgentSnapshot,
     /// A background job started (or was re-activated). Sent to each subscriber.
     job_start: Job,
     /// A background job ended. Sent to each subscriber.
@@ -779,18 +774,6 @@ pub const Message = union(enum) {
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
-    /// The agent `agent` started a run at `time`, in Unix milliseconds.
-    /// Comes before the run's `prompt_start`. Every subscriber receives it.
-    running: struct { agent: []const u8, time: i64 },
-    /// The run of `agent` ended, which ends its activity and its retry.
-    /// Every subscriber receives it.
-    idle: Idle,
-    /// The current activity of `agent`, such as "Working". Empty `text`
-    /// ends it. Every subscriber receives it when it changes.
-    activity: struct { agent: []const u8, text: []const u8 = "", progress: ?u8 = null },
-    /// `agent` retries a failed model request. A null `retry` ends the
-    /// retry. Every subscriber receives it when it changes.
-    retry: struct { agent: []const u8, retry: ?Retry = null },
     /// The queued prompt `id` left the subscribed agent's queue and entered
     /// the conversation. `time` is when the session recorded it, in Unix
     /// milliseconds.
@@ -1104,19 +1087,20 @@ test "the tail of output starts at a line, or inside a line longer than the tail
 
 test "an agent snapshot is one JSON object that holds the agent's fields and its run state" {
     const snapshot: AgentSnapshot = .{
-        .agent = .{ .id = "s/1", .parent = "s", .call = "c", .name = "n", .title = "t", .cwd = "/w", .calls = 2 },
+        .agent = .{ .id = "s/1", .parent = "s", .call = "c", .name = "n", .title = "t", .cwd = "/w" },
         .state = .{
             .ended = .{ .reason = .failed, .time = 7, .@"error" = "boom" },
             .activity = .{ .text = "Reading" },
+            .calls = 2,
         },
     };
     const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     const text = try std.json.Stringify.valueAlloc(testing.allocator, snapshot, options);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\{"id":"s/1","parent":"s","call":"c","name":"n","title":"t","cwd":"/w","model":"","calls":2,"active_ms":0,
+        \\{"id":"s/1","parent":"s","call":"c","name":"n","title":"t","cwd":"/w","model":"",
     ++
-        \\"ended":{"reason":"failed","time":7,"error":"boom"},"activity":{"text":"Reading"}}
+        \\"ended":{"reason":"failed","time":7,"error":"boom"},"activity":{"text":"Reading"},"calls":2,"active_ms":0}
     , text);
 
     const parsed = try std.json.parseFromSlice(AgentSnapshot, testing.allocator, text, .{});

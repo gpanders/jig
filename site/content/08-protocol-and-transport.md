@@ -37,7 +37,6 @@ Three requests serve distinct roles:
 ## Messages
 
 - Transcript: `user_message`, `queued_prompt`, `prompt_start`, `prompts_returned`, `reply_start`, `text_delta`, `thinking_delta`, `stream_discard`, `tool_call`, `tool_start`, `tool_output`, `tool_progress`, `tool_result`, `event`, `display`, `notice`, `compaction`.
-- Run lifecycle: `running`, `idle`, `activity`, `retry`.
 - Replay: `replay_start`, `replay_end`, `resync`.
 - State: `session`, `selection`, `models`, `usage`, `actions`, `vars`.
 - Agents: `agent_start`, `agent_update`.
@@ -48,11 +47,11 @@ Three requests serve distinct roles:
 
 A message for the subscribers of an agent is tagged with that agent. A child agent's tool calls stay in its own transcript. `tool_call.parent` identifies the enclosing call for nested calls (such as tool calls made inside a `lua` script), while `Agent.call` records the tool call that spawned a child agent. Prompt messages carry `from` (the sender's agent id, or empty for the user).
 
-Lifecycle messages name their agent and go to every connection, so a UI can show each agent's state without a subscription. A UI derives that an agent waits for the user from its open dialogs. The attach response holds the current run state of every agent. `agent_update` carries an agent's metadata, such as its title, model, and call count. Usage aggregates an agent and its descendants. Every dialog identifies its target agent.
+Agent messages go to every connection, so a UI can show each agent's state without a subscription. `agent_start` and `agent_update` carry an agent's metadata, such as its title and model, and its run state: when its run started or how it ended, its activity, its retry and its call count. Each change to any of these sends a full `agent_update`. A UI derives that an agent waits for the user from its open dialogs. The attach response holds the same metadata and run state for every agent. Usage aggregates an agent and its descendants. Every dialog identifies its target agent.
 
 ## Outbox
 
-Each connection owns an `Outbox`. The core enqueues messages with `put` without blocking, while a dedicated writer task drains the queue to the client. Consecutive stream deltas merge in place. Above `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up, then sends `resync` followed by full state and a fresh replay. Messages that a resync cannot restore are never dropped: responses, returned prompts, dialogs, agent and job updates, restart notices, and UI actions. The state that a resync sends does not count toward the limit. At 32 times the limit, the Outbox closes the client connection.
+Each connection owns an `Outbox`. The core enqueues messages with `put` without blocking, while a dedicated writer task drains the queue to the client. Consecutive stream deltas merge in place. Above `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up, then sends `resync` followed by full state and a fresh replay. Messages that a resync cannot restore are never dropped: responses, returned prompts, dialogs, new agents, job updates, restart notices, and UI actions. A resync sends an `agent_update` for every agent. The state that a resync sends does not count toward the limit. At 32 times the limit, the Outbox closes the client connection.
 
 The figure below runs the `Outbox` compiled to WebAssembly, on one thread. Its limit is 128 bytes instead of 8 MiB. Press play to stream a reply. Slow the client down to see the outbox drop messages and resync the client.
 

@@ -4,4 +4,4 @@
 {"until":"tool_start"}
 {"method":"submit","params":{"agent":"SESSION","text":"ping"}}
 {"method":"interrupt","params":"SESSION"}
-{"until":"idle"}
+{"idle":"SESSION"}

@@ -1173,7 +1173,7 @@ pub const Node = struct {
 
     const State = enum { idle, running };
 
-    const Ended = struct { reason: protocol.Idle.Reason, time: i64 };
+    const Ended = struct { reason: protocol.AgentState.Ended.Reason, time: i64 };
 
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
@@ -1229,8 +1229,6 @@ pub const Node = struct {
             .name = self.name,
             .title = self.title,
             .cwd = self.cwd,
-            .calls = self.calls,
-            .active_ms = self.active_ms,
         };
         const core = self.loop.core;
         const selected = core.selectionWith(self.id) orelse return agent;
@@ -1802,7 +1800,7 @@ fn resync(self: *Loop, serial: u32) void {
     const before = self.clients.focus(ui, null);
     defer self.clients.unfocus(before);
     self.send(.resync);
-    self.sendRunStates();
+    self.sendAgents();
     self.greet(ui);
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
@@ -1964,54 +1962,18 @@ fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
 fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Retry) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = retry;
-    self.sendRetry(agent);
+    self.sendAgent(agent);
 }
 
-fn sendRetry(self: *Loop, agent: *const Node) void {
-    const Retry = @FieldType(protocol.Message, "retry");
-    self.sendCopy(self.rootAgent(), .retry, Retry{ .agent = agent.id, .retry = agent.retry });
+fn sendAgent(self: *Loop, agent: *const Node) void {
+    self.sendCopy(self.rootAgent(), .agent_update, snapshotOf(agent));
 }
 
-fn sendActivity(self: *Loop, agent: *const Node) void {
-    const Activity = @FieldType(protocol.Message, "activity");
-    var now: Activity = .{ .agent = agent.id };
-    if (agent.reported) |*shown| {
-        now.text = shown.text();
-        now.progress = shown.progress;
-    }
-    self.sendCopy(self.rootAgent(), .activity, now);
-}
-
-fn sendRunning(self: *Loop, agent: *const Node) void {
-    const Running = @FieldType(protocol.Message, "running");
-    self.sendCopy(self.rootAgent(), .running, Running{ .agent = agent.id, .time = agent.run_started_ms.? });
-}
-
-fn sendIdle(self: *Loop, agent: *const Node) void {
-    const ended = agent.ended.?;
-    self.sendCopy(self.rootAgent(), .idle, protocol.Idle{
-        .agent = agent.id,
-        .reason = ended.reason,
-        .time = ended.time,
-        .@"error" = agent.failure,
-    });
-}
-
-/// Sends the run state of each agent in the tree.
-fn sendRunStates(self: *Loop) void {
+/// Sends an update of each agent in the tree.
+fn sendAgents(self: *Loop) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| self.sendRunState(agent);
-}
-
-fn sendRunState(self: *Loop, agent: *const Node) void {
-    if (agent.run_started_ms != null) {
-        self.sendRunning(agent);
-        if (agent.retry != null) self.sendRetry(agent);
-    } else if (agent.ended != null) {
-        self.sendIdle(agent);
-    }
-    if (agent.reported != null) self.sendActivity(agent);
+    for (self.tree.all()) |agent| self.sendAgent(agent);
 }
 
 /// Updates `agent.reported` and returns whether it changed.
@@ -2030,9 +1992,9 @@ fn syncActivity(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-/// Sends the activity of `agent` when it changed.
+/// Sends an update of `agent` when its activity changed.
 fn showActivity(self: *Loop, agent: *Node) void {
-    if (self.syncActivity(agent)) self.sendActivity(agent);
+    if (self.syncActivity(agent)) self.sendAgent(agent);
 }
 
 /// The first agent of the tree that runs, or the root when none runs.
@@ -2214,18 +2176,25 @@ fn describeAgents(self: *Loop) Allocator.Error![]const protocol.AgentSnapshot {
         gpa.free(list);
     }
     for (all) |agent| {
-        list[made] = try wire.own(protocol.AgentSnapshot, gpa, .{
-            .agent = agent.describe(),
-            .state = runStateOf(agent),
-        });
+        list[made] = try wire.own(protocol.AgentSnapshot, gpa, snapshotOf(agent));
         made += 1;
     }
     return list;
 }
 
+/// The metadata and run state of `agent`. The result shares memory with
+/// `agent`.
+fn snapshotOf(agent: *const Node) protocol.AgentSnapshot {
+    return .{ .agent = agent.describe(), .state = runStateOf(agent) };
+}
+
 /// The run state of `agent`. The result shares memory with `agent`.
 fn runStateOf(agent: *const Node) protocol.AgentState {
-    var state: protocol.AgentState = .{ .started_ms = agent.run_started_ms };
+    var state: protocol.AgentState = .{
+        .started_ms = agent.run_started_ms,
+        .calls = agent.calls,
+        .active_ms = agent.active_ms,
+    };
     if (agent.run_started_ms != null) {
         state.retry = agent.retry;
     } else if (agent.ended) |ended| {
@@ -2289,7 +2258,7 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
 
 fn countCall(self: *Loop, agent: *Node) void {
     agent.calls += 1;
-    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
+    self.sendAgent(agent);
 }
 
 fn sendUsageAbove(self: *Loop, agent: *const Node) void {
@@ -2639,7 +2608,7 @@ fn showState(self: *Loop, agent: *Node) void {
         self.finishWork(agent);
         if (agent.parent != null) self.unload_pending = true;
     }
-    if (activity_changed) self.sendActivity(agent);
+    if (activity_changed) self.sendAgent(agent);
     if (state_changed or quiescence_changed) self.publishFor(agent, false);
 }
 
@@ -3495,7 +3464,7 @@ fn syncCwd(self: *Loop, agent: *Node) void {
     const latest = (self.core.cwdOf(agent.id, gpa) catch return) orelse return;
     gpa.free(agent.cwd);
     agent.cwd = latest;
-    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
+    self.sendAgent(agent);
     if (agent.parent == null) self.sendSession();
 }
 
@@ -3507,7 +3476,7 @@ fn syncTitle(self: *Loop, agent: *Node) void {
     gpa.free(agent.title);
     agent.title = latest;
     if (agent.session) |session| session.flushTitle();
-    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
+    self.sendAgent(agent);
 }
 
 fn pick(
@@ -3539,7 +3508,7 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     const level = if (models.reasons(entry)) selected.level else null;
     self.send(.{ .selection = .{ .agent = id, .model = model, .level = level } });
     const node = self.agentWith(agent) orelse return;
-    self.sendCopy(self.rootAgent(), .agent_update, node.describe());
+    self.sendAgent(node);
 }
 
 /// Replays `agent`'s history (bounded by `before` and `limit`) and, when
@@ -4424,7 +4393,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.cwd = child_cwd;
     child.active_ms = std.Io.Clock.real.now(core.io).toMilliseconds();
     session.out = child.directSink();
-    const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
+    const added = wire.own(protocol.AgentSnapshot, core.gpa, snapshotOf(child)) catch {
         core.gpa.free(child.title);
         core.gpa.free(child.cwd);
         core.gpa.destroy(child);
@@ -4691,8 +4660,8 @@ fn startActivity(self: *Loop, agent: *Node) void {
         agent.calls = 0;
     }
     self.publish();
-    self.sendRunning(agent);
-    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
+    _ = self.syncActivity(agent);
+    self.sendAgent(agent);
     self.showState(agent);
 }
 
@@ -4712,7 +4681,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     agent.run_started_ms = null;
     agent.active_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
     agent.return_to = null;
-    const reason: protocol.Idle.Reason = if (agent.machine.paused_for_restart)
+    const reason: protocol.AgentState.Ended.Reason = if (agent.machine.paused_for_restart)
         .paused
     else if (agent.machine.waiting_for_user or agent.machine.stopping)
         .interrupted
@@ -4723,8 +4692,8 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     agent.ended = .{ .reason = reason, .time = self.clock() };
     agent.reported = null;
     self.publish();
-    self.sendIdle(agent);
-    self.sendCopy(self.rootAgent(), .agent_update, agent.describe());
+    _ = self.syncActivity(agent);
+    self.sendAgent(agent);
     self.showState(agent);
 }
 
@@ -5522,10 +5491,9 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
             defer self.tree.list.unlockPointers();
             for (self.tree.all()) |each| {
                 if (each != agent and !isBelow(each, agent)) continue;
-                self.sendCopy(self.rootAgent(), .agent_start, each.describe());
+                self.sendCopy(self.rootAgent(), .agent_start, snapshotOf(each));
             }
         }
-        self.sendRunState(agent);
     }
     if (self.core.usageReport(agent.id)) |report| self.send(.{ .usage = report });
     self.sendActions(agent);

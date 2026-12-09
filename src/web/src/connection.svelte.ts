@@ -3,7 +3,7 @@ import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
-import type { Agent, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice } from "./protocol.ts";
+import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
@@ -121,6 +121,17 @@ export class Connection {
     return waiting === run.waiting ? run : { ...run, waiting };
   }
 
+  /** Applies an agent's metadata and run state. */
+  #useAgent({ started_ms, ended, activity, retry, calls: _calls, active_ms: _active, ...agent }: AgentSnapshot) {
+    this.agents.set(rootId(agent.id), agent);
+    this.#updateRun(agent.id, {
+      started_ms,
+      activity: activity?.text ? activity : null,
+      retry,
+      failure: ended?.reason === "failed" ? firstLine(ended.error ?? "") || "failed" : null,
+    });
+  }
+
   #updateRun(agent: string, change: Partial<AgentRun>) {
     const key = rootId(agent);
     const run = { ...(this.runs.get(key) ?? idleRun), ...change };
@@ -163,24 +174,13 @@ export class Connection {
     this.line = null;
     this.session = result.session;
     this.connecting = result.session.id;
-    const states = result.agents.map(({ started_ms, ended, activity, retry, ...agent }) => ({
-      agent,
-      state: { started_ms, ended, activity, retry },
-    }));
-    this.agents = new SvelteMap(states.map(({ agent }) => [rootId(agent.id), agent]));
+    this.agents = new SvelteMap();
     this.models = result.session.models;
     this.#selection = { model: result.session.model, level: result.session.level };
-    for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
     this.jobs = new SvelteMap(result.jobs.map((job) => [job.id, { ...job }]));
     this.runs.clear();
-    for (const { agent, state } of states) {
-      this.#updateRun(agent.id, {
-        started_ms: state.started_ms,
-        activity: state.activity,
-        retry: state.retry,
-        failure: state.ended?.reason === "failed" ? firstLine(state.ended.error ?? "") || "failed" : null,
-      });
-    }
+    for (const snapshot of result.agents) this.#useAgent(snapshot);
+    for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
     for (const feed of this.feeds.values()) {
       const running = this.runs.get(feed.agent)?.started_ms != null;
       if (feed.running !== running) feed.setRunning(running);
@@ -241,30 +241,6 @@ export class Connection {
         this.jobs.clear();
         this.runs.clear();
         break;
-      case "running":
-        this.#updateRun(message.params.agent, {
-          started_ms: message.params.time,
-          activity: null,
-          retry: null,
-          failure: null,
-        });
-        this.line = null;
-        break;
-      case "idle":
-        this.#updateRun(message.params.agent, {
-          started_ms: null,
-          activity: null,
-          retry: null,
-          failure: message.params.reason === "failed" ? firstLine(message.params.error ?? "") || "failed" : null,
-        });
-        if (!message.params.agent.includes("/")) listSessions();
-        break;
-      case "activity": {
-        const { text, progress } = message.params;
-        this.#updateRun(message.params.agent, { activity: text ? { text, progress } : null });
-        break;
-      }
-      case "retry": this.#updateRun(message.params.agent, { retry: message.params.retry }); break;
       case "session":
         if (this.session) this.session = { ...this.session, ...message.params };
         listSessions();
@@ -293,10 +269,15 @@ export class Connection {
       case "agent_start":
       case "agent_update": {
         const key = rootId(message.params.id);
-        this.agents.set(key, message.params);
+        const known = this.agents.get(key);
+        const wasRunning = this.runs.get(key)?.started_ms != null;
+        this.#useAgent(message.params);
+        const running = message.params.started_ms != null;
+        if (running && !wasRunning) this.line = null;
+        const changed = !known || known.title !== message.params.title || (wasRunning && !running);
+        if (!message.params.parent && changed) listSessions();
         const feed = this.feeds.get(key);
         if (feed) feed.selection = this.#selectionOf(key);
-        if (!message.params.parent) listSessions();
         break;
       }
       case "job_start": this.jobs.set(message.params.id, { ...message.params }); break;

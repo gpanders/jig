@@ -200,14 +200,16 @@ fn state(arena: Allocator, io: Io, dir: []const u8) ![]const u8 {
 /// Sends the requests of the script at `path` on one new connection and
 /// returns each line that the connection carries, in order, as JSON lines
 /// of the form `{"from":"ui"|"core","line":LINE}`. Each script line is a
-/// request without an `id`, or `{"until":METHOD}`, which waits for a message
-/// with that method. `SESSION` in the script stands for the session id.
+/// request without an `id`, `{"until":METHOD}`, which waits for a message
+/// with that method, or `{"idle":AGENT}`, which waits until a run of the
+/// agent AGENT ends. `SESSION` in the script stands for the session id.
 fn record(arena: Allocator, io: Io, dir: []const u8, path: []const u8) ![]const u8 {
     const text = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
     const script = try std.mem.replaceOwned(u8, arena, text, "SESSION", try sessionOf(arena, io, dir));
     const connection = try Connection.connect(arena, io, dir);
     defer connection.close(io);
     var out: Io.Writer.Allocating = .init(arena);
+    var running: std.StringHashMapUnmanaged(bool) = .empty;
     var lines = std.mem.tokenizeScalar(u8, script, '\n');
     while (lines.next()) |line| {
         const step = std.json.parseFromSliceLeaky(Value, arena, line, .{}) catch return error.InvalidRequest;
@@ -215,10 +217,14 @@ fn record(arena: Allocator, io: Io, dir: []const u8, path: []const u8) ![]const 
         if (step.object.get("until")) |until| {
             if (until != .string) return error.InvalidRequest;
             while (true) {
-                const got = try connection.readLine(arena);
-                try out.writer.print("{{\"from\":\"core\",\"line\":{s}}}\n", .{got});
+                const got = try readRecorded(arena, connection, &out, &running);
                 if (methodOf(arena, got)) |method| if (std.mem.eql(u8, method, until.string)) break;
             }
+            continue;
+        }
+        if (step.object.get("idle")) |agent| {
+            if (agent != .string) return error.InvalidRequest;
+            while (running.get(agent.string) != false) _ = try readRecorded(arena, connection, &out, &running);
             continue;
         }
 
@@ -230,8 +236,7 @@ fn record(arena: Allocator, io: Io, dir: []const u8, path: []const u8) ![]const 
         try connection.writer.interface.flush();
         try out.writer.print("{{\"from\":\"ui\",\"line\":{s}}}\n", .{sent});
         while (true) {
-            const got = try connection.readLine(arena);
-            try out.writer.print("{{\"from\":\"core\",\"line\":{s}}}\n", .{got});
+            const got = try readRecorded(arena, connection, &out, &running);
             const reply = std.json.parseFromSliceLeaky(Value, arena, got, .{}) catch continue;
             if (reply != .object) continue;
             const answered = reply.object.get("id") orelse continue;
@@ -240,6 +245,28 @@ fn record(arena: Allocator, io: Io, dir: []const u8, path: []const u8) ![]const 
     }
 
     return std.mem.trimEnd(u8, out.written(), "\n");
+}
+
+/// Reads a line, records it in `out`, and notes in `running` whether an
+/// agent message reports its agent running.
+fn readRecorded(
+    arena: Allocator,
+    connection: *Connection,
+    out: *Io.Writer.Allocating,
+    running: *std.StringHashMapUnmanaged(bool),
+) ![]const u8 {
+    const got = try connection.readLine(arena);
+    try out.writer.print("{{\"from\":\"core\",\"line\":{s}}}\n", .{got});
+    const method = methodOf(arena, got) orelse return got;
+    if (!std.mem.eql(u8, method, "agent_start") and !std.mem.eql(u8, method, "agent_update")) return got;
+    const message = std.json.parseFromSliceLeaky(Value, arena, got, .{}) catch return got;
+    const params = message.object.get("params") orelse return got;
+    if (params != .object) return got;
+    const id = params.object.get("id") orelse return got;
+    if (id != .string) return got;
+    const started = params.object.get("started_ms") orelse Value.null;
+    try running.put(arena, id.string, started != .null);
+    return got;
 }
 
 fn methodOf(arena: Allocator, line: []const u8) ?[]const u8 {
@@ -583,7 +610,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
         \\{"method":"attach","params":{"version":1,"name":"recorder"}}
         \\{"method":"subscribe","params":"SESSION"}
         \\{"method":"submit","params":{"agent":"SESSION","text":"ping"}}
-        \\{"until":"idle"}
+        \\{"idle":"SESSION"}
     });
     const recorded = try record(arena, io, dir, script);
     var lines = std.mem.splitScalar(u8, recorded, '\n');
@@ -595,7 +622,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     try testing.expect(std.mem.find(u8, recorded, "{\"from\":\"core\",\"line\":{\"id\":3,\"result\":null}}") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"method\":\"text_delta\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"params\":\"pong\"") != null);
-    try testing.expect(std.mem.endsWith(u8, recorded, "}}") and std.mem.find(u8, lines.rest(), "\"idle\"") != null);
+    try testing.expect(std.mem.endsWith(u8, recorded, "}}") and std.mem.find(u8, lines.rest(), "\"ended\":{") != null);
 
     const shown = try screen(arena, io, dir, driver_options.jig_exe, parseSize("60x20").?, "pong");
     try testing.expect(std.mem.find(u8, shown, "ping") != null);

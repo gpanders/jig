@@ -41,12 +41,12 @@
       "cwd": "/home/ada/project",
       "model": "fake/fake",
       "level": null,
-      "calls": 0,
-      "active_ms": 0,
       "started_ms": null,
       "ended": null,
       "activity": null,
-      "retry": null
+      "retry": null,
+      "calls": 0,
+      "active_ms": 0
      }
     ],
     "jobs": [],
@@ -151,16 +151,6 @@
  {
   "from": "core",
   "line": {
-   "method": "running",
-   "params": {
-    "agent": "20260101T120000-5e55a1d0",
-    "time": 1767268800000
-   }
-  }
- },
- {
-  "from": "core",
-  "line": {
    "method": "agent_update",
    "params": {
     "id": "20260101T120000-5e55a1d0",
@@ -171,19 +161,15 @@
     "cwd": "/home/ada/project",
     "model": "fake/fake",
     "level": null,
+    "started_ms": 1767268800000,
+    "ended": null,
+    "activity": {
+     "text": "Working",
+     "progress": null
+    },
+    "retry": null,
     "calls": 0,
     "active_ms": 1767268800000
-   }
-  }
- },
- {
-  "from": "core",
-  "line": {
-   "method": "activity",
-   "params": {
-    "agent": "20260101T120000-5e55a1d0",
-    "text": "Working",
-    "progress": null
    }
   }
  },
@@ -255,12 +241,26 @@
  {
   "from": "core",
   "line": {
-   "method": "idle",
+   "method": "agent_update",
    "params": {
-    "agent": "20260101T120000-5e55a1d0",
-    "reason": "completed",
-    "time": 1767268800006,
-    "error": null
+    "id": "20260101T120000-5e55a1d0",
+    "parent": "",
+    "call": "",
+    "name": "default",
+    "title": "",
+    "cwd": "/home/ada/project",
+    "model": "fake/fake",
+    "level": null,
+    "started_ms": null,
+    "ended": {
+     "reason": "completed",
+     "time": 1767268800006,
+     "error": null
+    },
+    "activity": null,
+    "retry": null,
+    "calls": 0,
+    "active_ms": 1767268800006
    }
   }
  }

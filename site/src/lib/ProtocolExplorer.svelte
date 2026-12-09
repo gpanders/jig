@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import facts from "$facts";
-  import { recipient, repeated, scenarios, steps, type Entry, type Step } from "./protocol.ts";
+  import { recipient, scenarios, steps, type Entry, type Step } from "./protocol.ts";
   import * as notes from "./protocol-notes.ts";
   import Icon from "./Icon.svelte";
 
@@ -20,8 +20,8 @@
 
   const scenario = $derived(scenarios.find((s) => s.name === name) ?? scenarios[0]);
   const all = $derived(trace(scenario.name));
-  const visible = $derived(everything ? all : all.filter((s) => !repeated.has(s.method)));
-  const extra = $derived(all.filter((s) => repeated.has(s.method)).length);
+  const visible = $derived(everything ? all : all.filter((s) => !s.repeats));
+  const extra = $derived(all.filter((s) => s.repeats).length);
   const step = $derived(visible[Math.min(selected, visible.length - 1)]);
 
   function choose(next: string) {
@@ -61,7 +61,7 @@
   function toggle() {
     const index = step?.index;
     everything = !everything;
-    const kept = (everything ? all : all.filter((s) => !repeated.has(s.method))).filter((s) => s.index <= (index ?? 0));
+    const kept = (everything ? all : all.filter((s) => !s.repeats)).filter((s) => s.index <= (index ?? 0));
     shown = Math.max(1, kept.length);
     selected = shown - 1;
   }
@@ -160,7 +160,7 @@
       </ol>
       <label class="every">
         <input type="checkbox" checked={everything} onchange={toggle} />
-        Show the {extra} <code>actions</code> and <code>agent_update</code> messages, which repeat state
+        Show the {extra} <code>actions</code> and <code>agent_update</code> messages that repeat state
       </label>
     </div>
 

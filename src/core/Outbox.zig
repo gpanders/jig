@@ -386,7 +386,6 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
         .dialog_open,
         .dialog_close,
         .agent_start,
-        .agent_update,
         .job_start,
         .job_end,
         .job_remove,

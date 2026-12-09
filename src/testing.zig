@@ -295,16 +295,61 @@ pub fn isActionState(message: protocol.Message) bool {
 }
 
 /// Returns true for session state and lifecycle notifications: agent updates,
-/// the queue, active actions, activity, retries, and run boundaries.
+/// the queue and active actions.
 pub fn isState(message: protocol.Message) bool {
     return switch (message) {
-        .actions, .agent_update, .queued_prompt, .running, .idle, .activity, .retry => true,
+        .actions, .agent_update, .queued_prompt => true,
         else => false,
     };
 }
 
-/// Whether an agent runs, as `running` and `idle` report it.
+/// Whether an agent runs, as its `agent_start` and `agent_update` report it.
 pub const State = enum { idle, running };
+
+/// An agent's id and its run state.
+pub const AgentRunState = struct { agent: []const u8, state: State };
+
+/// The agent and the run state that `message` reports. Null for a message
+/// that is not an agent message, and for an agent that has not run.
+pub fn runStateOf(message: protocol.Message) ?AgentRunState {
+    const snapshot = switch (message) {
+        .agent_start, .agent_update => |snapshot| snapshot,
+        else => return null,
+    };
+    const state: State = if (snapshot.state.started_ms != null)
+        .running
+    else if (snapshot.state.ended != null)
+        .idle
+    else
+        return null;
+    return .{ .agent = snapshot.agent.id, .state = state };
+}
+
+/// The last run state of each agent, to find the messages that change it.
+const Transitions = struct {
+    seen: std.ArrayList(AgentRunState) = .empty,
+
+    fn deinit(self: *Transitions, gpa: std.mem.Allocator) void {
+        for (self.seen.items) |entry| gpa.free(entry.agent);
+        self.seen.deinit(gpa);
+        self.* = undefined;
+    }
+
+    /// The new run state of the agent in `message`, or null when `message`
+    /// does not change it.
+    fn change(self: *Transitions, gpa: std.mem.Allocator, message: protocol.Message) error{OutOfMemory}!?AgentRunState {
+        const now = runStateOf(message) orelse return null;
+        for (self.seen.items) |*entry| if (std.mem.eql(u8, entry.agent, now.agent)) {
+            if (entry.state == now.state) return null;
+            entry.state = now.state;
+            return now;
+        };
+        const id = try gpa.dupe(u8, now.agent);
+        errdefer gpa.free(id);
+        try self.seen.append(gpa, .{ .agent = id, .state = now.state });
+        return now;
+    }
+};
 
 /// Whether `id` names a root agent.
 fn isRoot(id: []const u8) bool {
@@ -326,8 +371,10 @@ pub fn EventLog(comptime T: type) type {
         /// event that names none, or that came through `sink`.
         agents: std.ArrayList(?[]const u8) = .empty,
         arrived: std.Io.Event = .unset,
-        /// Drops the events it matches, except `running` and `idle`.
+        /// Drops the events it matches, except an agent message that
+        /// changes its agent's run state.
         skip: ?*const fn (event: T) bool = null,
+        transitions: Transitions = .{},
         /// Whether the other end closed the log's connection.
         hung_up: bool = false,
 
@@ -354,6 +401,7 @@ pub fn EventLog(comptime T: type) type {
             self.clearAgents();
             self.agents.deinit(std.testing.allocator);
             self.incoming_agents.deinit(std.testing.allocator);
+            self.transitions.deinit(std.testing.allocator);
         }
 
         /// A sink of deliveries that keeps each event's agent in `agents`.
@@ -403,7 +451,7 @@ pub fn EventLog(comptime T: type) type {
             return self.waitUntil(StateQuery{ .id = id, .state = state }, 1);
         }
 
-        /// The state that the last `running` or `idle` of agent `id`
+        /// The run state that the last agent message of agent `id`
         /// reported, or null before one came.
         pub fn lastState(self: *const Self, id: []const u8) ?State {
             var index = self.events.items.len;
@@ -414,23 +462,20 @@ pub fn EventLog(comptime T: type) type {
             return null;
         }
 
-        /// The states that the `running` and `idle` of agent `id` reported,
-        /// in arrival order.
+        /// The run states of agent `id`, in the order they changed.
         pub fn states(self: *const Self, arena: std.mem.Allocator, id: []const u8) error{OutOfMemory}![]const State {
             var out: std.ArrayList(State) = .empty;
             for (self.events.items) |event| {
-                if (stateOf(event, id)) |state| try out.append(arena, state);
+                const state = stateOf(event, id) orelse continue;
+                if (out.last() != state) try out.append(arena, state);
             }
             return out.items;
         }
 
         fn stateOf(event: T, id: []const u8) ?State {
             if (T != protocol.Message) return null;
-            return switch (event) {
-                .running => |running| if (std.mem.eql(u8, running.agent, id)) .running else null,
-                .idle => |idle| if (std.mem.eql(u8, idle.agent, id)) .idle else null,
-                else => null,
-            };
+            const now = runStateOf(event) orelse return null;
+            return if (std.mem.eql(u8, now.agent, id)) now.state else null;
         }
 
         /// Counts events with a tag, all events for null, or run ends for
@@ -487,13 +532,13 @@ pub fn EventLog(comptime T: type) type {
         /// ended so far.
         pub fn runEndsOf(self: *const Self, id: ?[]const u8) usize {
             if (T != protocol.Message) return 0;
+            var transitions: Transitions = .{};
+            defer transitions.deinit(std.testing.allocator);
             var total: usize = 0;
             for (self.events.items) |event| {
-                const agent = switch (event) {
-                    .idle => |idle| idle.agent,
-                    else => continue,
-                };
-                const matches = if (id) |wanted| std.mem.eql(u8, agent, wanted) else isRoot(agent);
+                const now = (transitions.change(std.testing.allocator, event) catch @panic("OOM")) orelse continue;
+                if (now.state != .idle) continue;
+                const matches = if (id) |wanted| std.mem.eql(u8, now.agent, wanted) else isRoot(now.agent);
                 total += @intFromBool(matches);
             }
             return total;
@@ -548,7 +593,10 @@ pub fn EventLog(comptime T: type) type {
         /// Takes `event` and `agent`, or neither when it returns false.
         fn keep(self: *Self, event: T, agent: ?[]const u8) bool {
             self.mutex.lockUncancelable(self.io);
-            const kept = if (T == protocol.Message) event == .running or event == .idle else false;
+            const kept = if (T == protocol.Message)
+                (self.transitions.change(std.testing.allocator, event) catch null) != null
+            else
+                false;
             if (!kept) if (self.skip) |skip| if (skip(event)) {
                 self.mutex.unlock(self.io);
                 event.deinit(std.testing.allocator);
