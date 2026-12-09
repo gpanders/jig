@@ -836,31 +836,40 @@ const helpers = @import("../testing.zig");
 const megabyte = 1024 * 1024;
 
 test "a VM runs Lua code and reports an error with its message" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
 
-    try vm.run("answer = 1 + 1", "=test");
-    _ = c.lua_getglobal(vm.state, "answer");
-    try testing.expectEqual(2, c.lua_tointegerx(vm.state, -1, null));
-    c.lua_settop(vm.state, 0);
+        try vm.run("answer = 1 + 1", "=test");
+        _ = c.lua_getglobal(vm.state, "answer");
+        try testing.expectEqual(2, c.lua_tointegerx(vm.state, -1, null));
+        c.lua_settop(vm.state, 0);
 
-    try testing.expectError(error.Lua, vm.run("error('boom')", "=test"));
-    try testing.expectEqualStrings("test:1: boom", vm.takeMessage());
-    try testing.expectError(error.Lua, vm.run("x = = 1", "=test"));
-    try testing.expect(std.mem.startsWith(u8, vm.takeMessage(), "test:1:"));
-    try testing.expectEqual(0, c.lua_gettop(vm.state));
+        try testing.expectError(error.Lua, vm.run("error('boom')", "=test"));
+        try testing.expectEqualStrings("test:1: boom", vm.takeMessage());
+        try testing.expectError(error.Lua, vm.run("x = = 1", "=test"));
+        try testing.expect(std.mem.startsWith(u8, vm.takeMessage(), "test:1:"));
+        try testing.expectEqual(0, c.lua_gettop(vm.state));
 
-    // The VM works after an error.
-    try vm.run("answer = answer + 1", "=test");
+        try vm.run("answer = answer + 1", "=test");
+    }
 }
 
 test "an error carries a traceback after its first line" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
-    try testing.expectError(error.Lua, vm.run("local function inner() error('deep') end\ninner()", "=test"));
-    const full = vm.takeError();
-    try testing.expect(std.mem.startsWith(u8, full, "test:1: deep\nstack traceback:"));
-    try testing.expect(std.mem.find(u8, full, "inner") != null);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        try testing.expectError(error.Lua, vm.run("local function inner() error('deep') end\ninner()", "=test"));
+        const full = vm.takeError();
+        try testing.expect(std.mem.startsWith(u8, full, "test:1: deep\nstack traceback:"));
+        try testing.expect(std.mem.find(u8, full, "inner") != null);
+    }
 }
 
 test "Lua stdlibs exclude io/os and block loading C modules" {
@@ -895,40 +904,50 @@ test "Lua stdlibs exclude io/os and block loading C modules" {
 }
 
 test "memory-limit error leaves Lua VM usable" {
-    const vm = try Vm.create(testing.allocator, testing.io, 512 * 1024);
-    defer vm.destroy();
-    const grow = "local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end";
-    try testing.expectError(error.Lua, vm.run(grow, "=test"));
-    try testing.expect(std.mem.find(u8, vm.takeMessage(), "not enough memory") != null);
-    try testing.expect(vm.used <= vm.limit);
-    try vm.run("collectgarbage() assert(1 + 1 == 2)", "=test");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 512 * 1024);
+        defer vm.destroy();
+        const grow = "local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end";
+        try testing.expectError(error.Lua, vm.run(grow, "=test"));
+        try testing.expect(std.mem.find(u8, vm.takeMessage(), "not enough memory") != null);
+        try testing.expect(vm.used <= vm.limit);
+        try vm.run("collectgarbage() assert(1 + 1 == 2)", "=test");
+    }
 }
 
 test "a loop without an end stops soon after the interrupt" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
-    var abort: Latch = .{};
-    vm.abort = &abort;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        vm.hook_cost = .fromMicroseconds(10);
+        var abort: Latch = .{};
+        vm.abort = &abort;
 
-    const Setter = struct {
-        fn run(io: Io, flag: *Latch) void {
-            Io.sleep(io, .fromMilliseconds(50), .awake) catch |err| switch (err) {
-                error.Canceled => return,
-            };
-            flag.set(io);
-        }
-    };
-    var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &abort });
-    defer setter.await(testing.io);
+        const Setter = struct {
+            fn run(setter_io: Io, flag: *Latch) void {
+                Io.sleep(setter_io, .fromMilliseconds(50), .awake) catch |err| switch (err) {
+                    error.Canceled => return,
+                };
+                flag.set(setter_io);
+            }
+        };
+        var setter = try io.concurrent(Setter.run, .{ io, &abort });
+        defer setter.await(io);
 
-    const started = Io.Timestamp.now(testing.io, .awake);
-    try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
-    try testing.expectEqualStrings("interrupted", vm.takeMessage());
-    try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
+        const started = Io.Timestamp.now(io, .awake);
+        try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
+        try testing.expectEqualStrings("interrupted", vm.takeMessage());
+        try testing.expect(started.untilNow(io, .awake).nanoseconds < 5 * std.time.ns_per_s);
 
-    // Without the flag, code runs again.
-    abort.reset();
-    try vm.run("local n = 0 for i = 1, 100000 do n = n + i end", "=test");
+        abort.reset();
+        try vm.run("local n = 0 for i = 1, 100000 do n = n + i end", "=test");
+    }
 }
 
 fn waitForValue(state: ?State) callconv(.c) c_int {
@@ -943,46 +962,61 @@ fn threadOf(vm: *Vm, source: []const u8) !Vm.Thread {
 }
 
 test "a thread waits in a C function and goes on with the values that resume it" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
-    c.lua_pushcclosure(vm.state, waitForValue, 0);
-    c.lua_setglobal(vm.state, "wait");
-    const thread = try threadOf(vm, "return wait() + 1");
-    defer vm.release(thread);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        c.lua_pushcclosure(vm.state, waitForValue, 0);
+        c.lua_setglobal(vm.state, "wait");
+        const thread = try threadOf(vm, "return wait() + 1");
+        defer vm.release(thread);
 
-    try testing.expectEqual(Vm.Resumed.yielded, try vm.resumeThread(thread, 0));
-    try testing.expectEqual(vm.main, vm.state);
-    c.lua_pushinteger(thread.state, 41);
-    try testing.expectEqual(Vm.Resumed{ .finished = 1 }, try vm.resumeThread(thread, 1));
-    try testing.expectEqual(42, c.lua_tointegerx(thread.state, -1, null));
+        try testing.expectEqual(Vm.Resumed.yielded, try vm.resumeThread(thread, 0));
+        try testing.expectEqual(vm.main, vm.state);
+        c.lua_pushinteger(thread.state, 41);
+        try testing.expectEqual(Vm.Resumed{ .finished = 1 }, try vm.resumeThread(thread, 1));
+        try testing.expectEqual(42, c.lua_tointegerx(thread.state, -1, null));
+    }
 }
 
 test "a thread that fails gives its message with a traceback, and the VM goes on" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
-    const thread = try threadOf(vm, "local function inner() error('deep') end\ninner()");
-    defer vm.release(thread);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        const thread = try threadOf(vm, "local function inner() error('deep') end\ninner()");
+        defer vm.release(thread);
 
-    try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
-    const full = vm.takeError();
-    try testing.expectStringStartsWith(full, "test:1: deep\nstack traceback:");
-    try testing.expect(std.mem.find(u8, full, "inner") != null);
-    try testing.expectEqual(vm.main, vm.state);
-    try vm.run("answer = 1", "=test");
+        try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
+        const full = vm.takeError();
+        try testing.expectStringStartsWith(full, "test:1: deep\nstack traceback:");
+        try testing.expect(std.mem.find(u8, full, "inner") != null);
+        try testing.expectEqual(vm.main, vm.state);
+        try vm.run("answer = 1", "=test");
+    }
 }
 
 test "a thread whose error cannot become text leaves the error for takeError" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
-    const thread = try threadOf(vm, "error(setmetatable({}, { __tostring = function() error('no text') end }))");
-    defer vm.release(thread);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        const thread = try threadOf(vm, "error(setmetatable({}, { __tostring = function() error('no text') end }))");
+        defer vm.release(thread);
 
-    const top = c.lua_gettop(vm.main);
-    try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
-    try testing.expectEqual(top + 1, c.lua_gettop(vm.main));
-    try testing.expect(c.lua_type(vm.main, -1) == c.LUA_TTABLE);
-    try testing.expectEqualStrings("error", vm.takeError());
-    try testing.expectEqual(top, c.lua_gettop(vm.main));
+        const top = c.lua_gettop(vm.main);
+        try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
+        try testing.expectEqual(top + 1, c.lua_gettop(vm.main));
+        try testing.expect(c.lua_type(vm.main, -1) == c.LUA_TTABLE);
+        try testing.expectEqualStrings("error", vm.takeError());
+        try testing.expectEqual(top, c.lua_gettop(vm.main));
+    }
 }
 
 test "Lua code that runs past its deadline stops with an error" {
@@ -1034,38 +1068,48 @@ test "Lua code with a hook cost runs past its deadline on a simulated Io" {
 }
 
 test "Lua code stops once its request is canceled" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
-    var cancel: Latch = .{};
-    cancel.set(testing.io);
-    vm.cancel = &cancel;
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        var cancel: Latch = .{};
+        cancel.set(io);
+        vm.cancel = &cancel;
 
-    try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
-    try testing.expectEqualStrings("interrupted", vm.takeMessage());
-    try testing.expectEqual(Vm.Stop.interrupted, vm.stopped.?);
-}
-
-test "Lua code that catches the stop error still stops" {
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
-    var cancel: Latch = .{};
-    cancel.set(testing.io);
-    vm.cancel = &cancel;
-
-    const loops = [_][]const u8{
-        "for _ = 1, 100 do pcall(function() while true do end end) end",
-        "for _ = 1, 100 do xpcall(function() while true do end end, tostring) end",
-        "for _ = 1, 100 do coroutine.resume(coroutine.create(function() while true do end end)) end",
-    };
-    for (loops) |source| {
-        vm.stopped = null;
-        try testing.expectError(error.Lua, vm.run(source, "=test"));
+        try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
         try testing.expectEqualStrings("interrupted", vm.takeMessage());
         try testing.expectEqual(Vm.Stop.interrupted, vm.stopped.?);
     }
+}
 
-    vm.cancel = null;
-    try vm.run("assert(not pcall(error))", "=test");
+test "Lua code that catches the stop error still stops" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
+        var cancel: Latch = .{};
+        cancel.set(io);
+        vm.cancel = &cancel;
+
+        const loops = [_][]const u8{
+            "for _ = 1, 100 do pcall(function() while true do end end) end",
+            "for _ = 1, 100 do xpcall(function() while true do end end, tostring) end",
+            "for _ = 1, 100 do coroutine.resume(coroutine.create(function() while true do end end)) end",
+        };
+        for (loops) |source| {
+            vm.stopped = null;
+            try testing.expectError(error.Lua, vm.run(source, "=test"));
+            try testing.expectEqualStrings("interrupted", vm.takeMessage());
+            try testing.expectEqual(Vm.Stop.interrupted, vm.stopped.?);
+        }
+
+        vm.cancel = null;
+        try vm.run("assert(not pcall(error))", "=test");
+    }
 }
 
 /// The JSON text of the Lua expression `expression`.
@@ -1081,69 +1125,78 @@ fn encoded(comptime expression: []const u8, arena: Allocator, vm: *Vm) ![]const 
 }
 
 test "JSON encoding maps empty tables to objects and 1-indexed tables to arrays" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
 
-    try vm.run("loop = {} loop.self = loop", "=test");
-    const cases = .{
-        .{ "{}", "{}" },
-        .{ "{1, 'two', true, 2.5}", "[1,\"two\",true,2.5]" },
-        .{ "{a = {b = {1}}}", "{\"a\":{\"b\":[1]}}" },
-        .{ "'line\\n\"quoted\"'", "\"line\\n\\\"quoted\\\"\"" },
-        .{ "nil", "null" },
-        .{ "-3", "-3" },
-        .{ "{[2] = 'x'}", "error: a key of an object must be a string" },
-        .{ "'\\255'", "error: a string that is not UTF-8 has no JSON form" },
-        .{ "{['\\255'] = 1}", "error: a key that is not UTF-8 has no JSON form" },
-        .{ "{1/0}", "error: a number that is not finite has no JSON form" },
-        .{ "{f = print}", "error: a function, a thread or a userdata has no JSON form" },
-        .{ "loop", "error: the table is nested too deep, or holds itself" },
-    };
-    inline for (cases) |case| {
-        try testing.expectEqualStrings(case[1], try encoded(case[0], arena, vm));
+        try vm.run("loop = {} loop.self = loop", "=test");
+        const cases = .{
+            .{ "{}", "{}" },
+            .{ "{1, 'two', true, 2.5}", "[1,\"two\",true,2.5]" },
+            .{ "{a = {b = {1}}}", "{\"a\":{\"b\":[1]}}" },
+            .{ "'line\\n\"quoted\"'", "\"line\\n\\\"quoted\\\"\"" },
+            .{ "nil", "null" },
+            .{ "-3", "-3" },
+            .{ "{[2] = 'x'}", "error: a key of an object must be a string" },
+            .{ "'\\255'", "error: a string that is not UTF-8 has no JSON form" },
+            .{ "{['\\255'] = 1}", "error: a key that is not UTF-8 has no JSON form" },
+            .{ "{1/0}", "error: a number that is not finite has no JSON form" },
+            .{ "{f = print}", "error: a function, a thread or a userdata has no JSON form" },
+            .{ "loop", "error: the table is nested too deep, or holds itself" },
+        };
+        inline for (cases) |case| {
+            try testing.expectEqualStrings(case[1], try encoded(case[0], arena, vm));
+        }
+        try testing.expectEqual(0, c.lua_gettop(vm.state));
     }
-    try testing.expectEqual(0, c.lua_gettop(vm.state));
 }
 
 test "JSON round-trip preserves empty arrays and null array elements" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
-    defer vm.destroy();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
+        defer vm.destroy();
 
-    const text =
-        \\{"list":[],"nested":{"items":[1,null,"x",{"deep":[true,false]}],"empty":{}},"n":1.5,"s":"é"}
-    ;
-    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
-    pushJson(vm.state, value);
-    c.lua_setglobal(vm.state, "value");
-    try vm.run(
-        \\assert(#value.list == 0)
-        \\assert(value.nested.items[1] == 1 and value.nested.items[3] == "x")
-        \\assert(#value.nested.items == 4)
-        \\assert(value.nested.items[4].deep[2] == false)
-        \\assert(math.type(value.nested.items[1]) == "integer")
-        \\assert(value.n == 1.5 and value.s == "é")
-    , "=test");
-    _ = c.lua_getglobal(vm.state, "value");
-    var problem: []const u8 = "";
-    const back = try toJson(arena, vm.state, -1, &problem);
-    c.lua_settop(vm.state, 0);
-    const again = try std.json.parseFromSliceLeaky(std.json.Value, arena, back, .{});
-    try testing.expectEqual(0, again.object.get("list").?.array.items.len);
-    try testing.expectEqual(0, again.object.get("nested").?.object.get("empty").?.object.count());
-    const items = again.object.get("nested").?.object.get("items").?.array.items;
-    try testing.expectEqual(4, items.len);
-    try testing.expect(items[1] == .null);
-    try testing.expectEqual(true, items[3].object.get("deep").?.array.items[0].bool);
-    try testing.expectEqualStrings("é", again.object.get("s").?.string);
+        const text =
+            \\{"list":[],"nested":{"items":[1,null,"x",{"deep":[true,false]}],"empty":{}},"n":1.5,"s":"é"}
+        ;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+        pushJson(vm.state, value);
+        c.lua_setglobal(vm.state, "value");
+        try vm.run(
+            \\assert(#value.list == 0)
+            \\assert(value.nested.items[1] == 1 and value.nested.items[3] == "x")
+            \\assert(#value.nested.items == 4)
+            \\assert(value.nested.items[4].deep[2] == false)
+            \\assert(math.type(value.nested.items[1]) == "integer")
+            \\assert(value.n == 1.5 and value.s == "é")
+        , "=test");
+        _ = c.lua_getglobal(vm.state, "value");
+        var problem: []const u8 = "";
+        const back = try toJson(arena, vm.state, -1, &problem);
+        c.lua_settop(vm.state, 0);
+        const again = try std.json.parseFromSliceLeaky(std.json.Value, arena, back, .{});
+        try testing.expectEqual(0, again.object.get("list").?.array.items.len);
+        try testing.expectEqual(0, again.object.get("nested").?.object.get("empty").?.object.count());
+        const items = again.object.get("nested").?.object.get("items").?.array.items;
+        try testing.expectEqual(4, items.len);
+        try testing.expect(items[1] == .null);
+        try testing.expectEqual(true, items[3].object.get("deep").?.array.items[0].bool);
+        try testing.expectEqualStrings("é", again.object.get("s").?.string);
 
-    // A null in an object is a missing field.
-    pushJson(vm.state, try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"a\":null,\"b\":1}", .{}));
-    c.lua_setglobal(vm.state, "value");
-    try vm.run("assert(value.a == nil and value.b == 1)", "=test");
+        pushJson(vm.state, try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"a\":null,\"b\":1}", .{}));
+        c.lua_setglobal(vm.state, "value");
+        try vm.run("assert(value.a == nil and value.b == 1)", "=test");
+    }
 }

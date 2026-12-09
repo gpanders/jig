@@ -1886,50 +1886,56 @@ fn tempOf(host: *const Host) []const u8 {
 }
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 const TestHost = extension.TestHost;
 
 test "path helpers join, split and resolve paths relative to cwd" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    var environ: std.process.Environ.Map = .init(testing.allocator);
-    defer environ.deinit();
-    try environ.put("HOME", "/home/me");
-    try environ.put("TMPDIR", "/tmp/x/");
-    t.host.cwd = "/work";
-    t.host.environ = &environ;
-    try t.loadClean(
-        \\local path = jig.fs.path
-        \\assert(path.join("a", "b", "c.txt") == "a/b/c.txt")
-        \\assert(path.resolve("src", "../lib") == "/work/lib")
-        \\assert(path.resolve("/etc", "hosts") == "/etc/hosts")
-        \\assert(path.relative("/work/a/b", "/work/c") == "../../c")
-        \\assert(path.relative("a", "b") == "../b")
-        \\assert(path.dirname("/a/b.txt") == "/a")
-        \\assert(path.dirname("b.txt") == nil)
-        \\assert(path.basename("/a/b.txt") == "b.txt")
-        \\assert(path.extname("/a/b.tar.gz") == ".gz")
-        \\assert(path.extname("Makefile") == "")
-        \\assert(path.isabsolute("/a") and not path.isabsolute("a"))
-        \\assert(path.expand("~/notes") == "/home/me/notes")
-        \\assert(path.expand("~") == "/home/me")
-        \\assert(path.expand("a/~") == "a/~")
-        \\assert(path.home() == "/home/me")
-        \\assert(path.temp() == "/tmp/x")
-        \\assert(path.match("src/*.zig", "src/main.zig"))
-        \\assert(not path.match("src/*.zig", "src/a/main.zig"))
-        \\assert(path.match("src/**.zig", "src/a/main.zig"))
-        \\assert(path.match("?.txt", "a.txt") and not path.match("?.txt", "ab.txt"))
-    );
-    try environ.put("HOME", "");
-    try environ.put("TMPDIR", "");
-    try t.loadClean(
-        \\local path = jig.fs.path
-        \\assert(path.home() == nil)
-        \\assert(path.expand("~/notes") == "~/notes", path.expand("~/notes"))
-        \\assert(path.expand("~") == "~", path.expand("~"))
-        \\assert(path.temp() == "/tmp", path.temp())
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var environ: std.process.Environ.Map = .init(testing.allocator);
+        defer environ.deinit();
+        try environ.put("HOME", "/home/me");
+        try environ.put("TMPDIR", "/tmp/x/");
+        t.host.cwd = "/work";
+        t.host.environ = &environ;
+        try t.loadClean(
+            \\local path = jig.fs.path
+            \\assert(path.join("a", "b", "c.txt") == "a/b/c.txt")
+            \\assert(path.resolve("src", "../lib") == "/work/lib")
+            \\assert(path.resolve("/etc", "hosts") == "/etc/hosts")
+            \\assert(path.relative("/work/a/b", "/work/c") == "../../c")
+            \\assert(path.relative("a", "b") == "../b")
+            \\assert(path.dirname("/a/b.txt") == "/a")
+            \\assert(path.dirname("b.txt") == nil)
+            \\assert(path.basename("/a/b.txt") == "b.txt")
+            \\assert(path.extname("/a/b.tar.gz") == ".gz")
+            \\assert(path.extname("Makefile") == "")
+            \\assert(path.isabsolute("/a") and not path.isabsolute("a"))
+            \\assert(path.expand("~/notes") == "/home/me/notes")
+            \\assert(path.expand("~") == "/home/me")
+            \\assert(path.expand("a/~") == "a/~")
+            \\assert(path.home() == "/home/me")
+            \\assert(path.temp() == "/tmp/x")
+            \\assert(path.match("src/*.zig", "src/main.zig"))
+            \\assert(not path.match("src/*.zig", "src/a/main.zig"))
+            \\assert(path.match("src/**.zig", "src/a/main.zig"))
+            \\assert(path.match("?.txt", "a.txt") and not path.match("?.txt", "ab.txt"))
+        );
+        try environ.put("HOME", "");
+        try environ.put("TMPDIR", "");
+        try t.loadClean(
+            \\local path = jig.fs.path
+            \\assert(path.home() == nil)
+            \\assert(path.expand("~/notes") == "~/notes", path.expand("~/notes"))
+            \\assert(path.expand("~") == "~", path.expand("~"))
+            \\assert(path.temp() == "/tmp", path.temp())
+        );
+    }
 }
 
 test "file helpers read, write, list, remove and return errors as values" {
@@ -1996,63 +2002,73 @@ test "file helpers read, write, list, remove and return errors as values" {
 }
 
 test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode or huge files" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    t.host.cwd = t.dir.root;
-    _ = try t.dir.write("mod.lua", "return x or 42");
-    try t.loadClean(
-        \\assert(dofile("mod.lua") == 42)
-        \\local fn = assert(loadfile("mod.lua", "t", { x = 7 }))
-        \\assert(fn() == 7)
-        \\assert(not pcall(dofile))
-        \\assert(not pcall(dofile, ""))
-        \\assert(not pcall(loadfile))
-        \\assert(not pcall(loadfile, ""))
-        \\assert(not pcall(loadfile, "mod.lua", "b"))
-        \\assert(not pcall(loadfile, "mod.lua", "bt"))
-        \\assert(jig.fs.write("bin.luac", string.dump(function() return 1 end)))
-        \\local chunk, err = loadfile("bin.luac")
-        \\assert(chunk == nil and err:match("binary"), err)
-    );
-    t.host.read_limit = 4;
-    try t.loadClean(
-        \\local chunk, err = loadfile("mod.lua")
-        \\assert(chunk == nil and err == "mod.lua: larger than 4 bytes", err)
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.cwd = t.dir.root;
+        _ = try t.dir.write("mod.lua", "return x or 42");
+        try t.loadClean(
+            \\assert(dofile("mod.lua") == 42)
+            \\local fn = assert(loadfile("mod.lua", "t", { x = 7 }))
+            \\assert(fn() == 7)
+            \\assert(not pcall(dofile))
+            \\assert(not pcall(dofile, ""))
+            \\assert(not pcall(loadfile))
+            \\assert(not pcall(loadfile, ""))
+            \\assert(not pcall(loadfile, "mod.lua", "b"))
+            \\assert(not pcall(loadfile, "mod.lua", "bt"))
+            \\assert(jig.fs.write("bin.luac", string.dump(function() return 1 end)))
+            \\local chunk, err = loadfile("bin.luac")
+            \\assert(chunk == nil and err:match("binary"), err)
+        );
+        t.host.read_limit = 4;
+        try t.loadClean(
+            \\local chunk, err = loadfile("mod.lua")
+            \\assert(chunk == nil and err == "mod.lua: larger than 4 bytes", err)
+        );
+    }
 }
 
 test "lines gives the lines of a file and closes it when the loop ends" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    t.host.cwd = t.dir.root;
-    _ = try t.dir.write("three.txt", "a\n\nc\n");
-    _ = try t.dir.write("open.txt", "a\nb");
-    try t.loadClean(
-        \\local fs = jig.fs
-        \\local got = {}
-        \\for line in fs.lines("three.txt") do got[#got + 1] = line end
-        \\assert(table.concat(got, "|") == "a||c", table.concat(got, "|"))
-        \\got = {}
-        \\for line in fs.lines("open.txt") do got[#got + 1] = line end
-        \\assert(table.concat(got, "|") == "a|b", table.concat(got, "|"))
-        \\collectgarbage("stop")
-        \\for _ = 1, 1000 do
-        \\  for _ in fs.lines("three.txt") do break end
-        \\end
-        \\local it = fs.lines("open.txt")
-        \\assert(it() == "a" and it() == "b" and it() == nil and it() == nil)
-        \\collectgarbage("restart")
-        \\assert(fs.remove("three.txt"))
-        \\local ok, err = fs.lines("none.txt")
-        \\assert(ok == nil and err == "none.txt: file not found", err)
-    );
-    t.host.read_limit = 1;
-    try t.loadClean(
-        \\local ok, err = pcall(function() for _ in jig.fs.lines("open.txt") do end end)
-        \\assert(not ok and err:match("open.txt: a line is longer than 1 byte"), err)
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.cwd = t.dir.root;
+        _ = try t.dir.write("three.txt", "a\n\nc\n");
+        _ = try t.dir.write("open.txt", "a\nb");
+        try t.loadClean(
+            \\local fs = jig.fs
+            \\local got = {}
+            \\for line in fs.lines("three.txt") do got[#got + 1] = line end
+            \\assert(table.concat(got, "|") == "a||c", table.concat(got, "|"))
+            \\got = {}
+            \\for line in fs.lines("open.txt") do got[#got + 1] = line end
+            \\assert(table.concat(got, "|") == "a|b", table.concat(got, "|"))
+            \\collectgarbage("stop")
+            \\for _ = 1, 1000 do
+            \\  for _ in fs.lines("three.txt") do break end
+            \\end
+            \\local it = fs.lines("open.txt")
+            \\assert(it() == "a" and it() == "b" and it() == nil and it() == nil)
+            \\collectgarbage("restart")
+            \\assert(fs.remove("three.txt"))
+            \\local ok, err = fs.lines("none.txt")
+            \\assert(ok == nil and err == "none.txt: file not found", err)
+        );
+        t.host.read_limit = 1;
+        try t.loadClean(
+            \\local ok, err = pcall(function() for _ in jig.fs.lines("open.txt") do end end)
+            \\assert(not ok and err:match("open.txt: a line is longer than 1 byte"), err)
+        );
+    }
 }
 
 test "exec passes stdin, cwd and env and ends its process group on timeout" {
@@ -2154,19 +2170,24 @@ test "exec waits without holding up other Lua code" {
 }
 
 test "crypto hashes text and makes random ids and bytes" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local crypto = jig.crypto
-        \\assert(crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        \\local id = crypto.randomuuid()
-        \\assert(id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-4%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"), id)
-        \\assert(id ~= crypto.randomuuid() and id == id:lower())
-        \\assert(#crypto.randombytes(0) == 0)
-        \\assert(#crypto.randombytes(16) == 16 and crypto.randombytes(16) ~= crypto.randombytes(16))
-        \\assert(not pcall(crypto.randombytes, 1024 * 1024 + 1))
-    );
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local crypto = jig.crypto
+            \\assert(crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            \\local id = crypto.randomuuid()
+            \\assert(id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-4%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"), id)
+            \\assert(id ~= crypto.randomuuid() and id == id:lower())
+            \\assert(#crypto.randombytes(0) == 0)
+            \\assert(#crypto.randombytes(16) == 16 and crypto.randombytes(16) ~= crypto.randombytes(16))
+            \\assert(not pcall(crypto.randombytes, 1024 * 1024 + 1))
+        );
+    }
 }
 
 test "time exposes now, monotonic, date, and interruptible sleep" {
@@ -2215,44 +2236,49 @@ test "time exposes now, monotonic, date, and interruptible sleep" {
 }
 
 test "time.sleep yields without blocking other Lua callbacks" {
-    var t: TestHost = undefined;
-    try t.init(testing.io, .{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local started = false
-        \\local flag = "waiting"
-        \\jig.tool { name = "nap", execute = function()
-        \\  started = true
-        \\  assert(jig.time.sleep(0.06) == true)
-        \\  return flag
-        \\end }
-        \\jig.tool { name = "poke", execute = function()
-        \\  if not started then return "not_started" end
-        \\  flag = "poked"
-        \\  return "ok"
-        \\end }
-    );
-    const reg = t.builder.registry();
-    var base_ctx = t.dir.context();
-    base_ctx.tools = .{ .registry = &reg };
-    const CallTask = struct {
-        fn run(r: *const @TypeOf(reg), ctx: tools.Context, a: std.mem.Allocator) tools.Result {
-            return r.call(ctx, a, "nap", "{}");
-        }
-    };
-    var nap_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer nap_arena.deinit();
-    var nap = try testing.io.concurrent(CallTask.run, .{ &reg, base_ctx, nap_arena.allocator() });
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\local started = false
+            \\local flag = "waiting"
+            \\jig.tool { name = "nap", execute = function()
+            \\  started = true
+            \\  assert(jig.time.sleep(0.06) == true)
+            \\  return flag
+            \\end }
+            \\jig.tool { name = "poke", execute = function()
+            \\  if not started then return "not_started" end
+            \\  flag = "poked"
+            \\  return "ok"
+            \\end }
+        );
+        const reg = t.builder.registry();
+        var base_ctx = t.dir.context();
+        base_ctx.tools = .{ .registry = &reg };
+        const CallTask = struct {
+            fn run(r: *const @TypeOf(reg), ctx: tools.Context, a: std.mem.Allocator) tools.Result {
+                return r.call(ctx, a, "nap", "{}");
+            }
+        };
+        var nap_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer nap_arena.deinit();
+        var nap = try io.concurrent(CallTask.run, .{ &reg, base_ctx, nap_arena.allocator() });
 
-    var poke_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer poke_arena.deinit();
-    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5));
-    while (true) {
-        _ = poke_arena.reset(.retain_capacity);
-        const poke = reg.call(base_ctx, poke_arena.allocator(), "poke", "{}");
-        if (std.mem.eql(u8, poke.text, "ok")) break;
-        try testing.expect(std.Io.Timestamp.now(testing.io, .awake).durationTo(deadline).nanoseconds > 0);
-        try testing.io.sleep(.fromMilliseconds(2), .awake);
+        var poke_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer poke_arena.deinit();
+        const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(5));
+        while (true) {
+            _ = poke_arena.reset(.retain_capacity);
+            const poke = reg.call(base_ctx, poke_arena.allocator(), "poke", "{}");
+            if (std.mem.eql(u8, poke.text, "ok")) break;
+            try testing.expect(std.Io.Timestamp.now(io, .awake).durationTo(deadline).nanoseconds > 0);
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        try testing.expectEqualStrings("poked", nap.await(io).text);
     }
-    try testing.expectEqualStrings("poked", nap.await(testing.io).text);
 }

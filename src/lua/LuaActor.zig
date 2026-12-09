@@ -10,6 +10,7 @@ const Latch = @import("../base/Latch.zig");
 const assert = std.debug.assert;
 const mem = std.mem;
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const c = lua.c;
@@ -388,161 +389,211 @@ fn finishRequest(state_or_null: ?State, _: c_int, context: c.lua_KContext) callc
 }
 
 test "a request runs its function and reads what it returns" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var script: Script = .{ .source = "return 40 + 2" };
-    t.run(&script);
+        var script: Script = .{ .source = "return 40 + 2" };
+        t.run(&script);
 
-    try testing.expectEqual(null, script.request.failure);
-    try testing.expectEqual(42, script.result.?);
+        try testing.expectEqual(null, script.request.failure);
+        try testing.expectEqual(42, script.result.?);
+    }
 }
 
 test "a request that fails gives its error with a traceback, and the next request runs" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var failing: Script = .{ .source = "local function inner() error('deep') end\ninner()" };
-    t.run(&failing);
-    try testing.expectStringStartsWith(failing.request.failure.?, "test:1: deep\nstack traceback:");
-    try testing.expectEqualStrings("test:1: deep", failing.request.message().?);
+        var failing: Script = .{ .source = "local function inner() error('deep') end\ninner()" };
+        t.run(&failing);
+        try testing.expectStringStartsWith(failing.request.failure.?, "test:1: deep\nstack traceback:");
+        try testing.expectEqualStrings("test:1: deep", failing.request.message().?);
 
-    var next: Script = .{ .source = "return 2" };
-    t.run(&next);
-    try testing.expectEqual(2, next.result.?);
+        var next: Script = .{ .source = "return 2" };
+        t.run(&next);
+        try testing.expectEqual(2, next.result.?);
+    }
 }
 
 test "a request that runs past its deadline fails, and the next request runs" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var endless: Script = .{ .source = "while true do end", .kind = .render };
-    t.run(&endless);
-    try testing.expectEqualStrings("timed out", endless.request.message().?);
-    try testing.expectEqual(lua.Vm.Stop.timed_out, endless.request.stopped.?);
+        var endless: Script = .{ .source = "while true do end", .kind = .render };
+        t.run(&endless);
+        try testing.expectEqualStrings("timed out", endless.request.message().?);
+        try testing.expectEqual(lua.Vm.Stop.timed_out, endless.request.stopped.?);
 
-    var next: Script = .{ .source = "return 2", .kind = .render };
-    t.run(&next);
-    try testing.expectEqual(2, next.result.?);
+        var next: Script = .{ .source = "return 2", .kind = .render };
+        t.run(&next);
+        try testing.expectEqual(2, next.result.?);
+    }
 }
 
 test "a request that is canceled before it starts does not run" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var canceled: Script = .{ .source = "ran = true" };
-    canceled.request.cancel.set(testing.io);
-    t.run(&canceled);
-    try testing.expectEqualStrings("interrupted", canceled.request.message().?);
+        var canceled: Script = .{ .source = "ran = true" };
+        canceled.request.cancel.set(io);
+        t.run(&canceled);
+        try testing.expectEqualStrings("interrupted", canceled.request.message().?);
 
-    var check: Script = .{ .source = "return ran and 1 or 0" };
-    t.run(&check);
-    try testing.expectEqual(0, check.result.?);
+        var check: Script = .{ .source = "return ran and 1 or 0" };
+        t.run(&check);
+        try testing.expectEqual(0, check.result.?);
+    }
 }
 
 test "a request stops when its abort is set while it runs" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var abort: Latch = .{};
-    var endless: Script = .{ .source = "while true do end" };
-    endless.request.abort = &abort;
-    var caller = try testing.io.concurrent(TestActor.run, .{ &t, &endless });
-    abort.set(testing.io);
-    caller.await(testing.io);
-    try testing.expectEqualStrings("interrupted", endless.request.message().?);
-    try testing.expectEqual(lua.Vm.Stop.interrupted, endless.request.stopped.?);
+        var abort: Latch = .{};
+        var endless: Script = .{ .source = "while true do end" };
+        endless.request.abort = &abort;
+        var caller = try io.concurrent(TestActor.run, .{ &t, &endless });
+        abort.set(io);
+        caller.await(io);
+        try testing.expectEqualStrings("interrupted", endless.request.message().?);
+        try testing.expectEqual(lua.Vm.Stop.interrupted, endless.request.stopped.?);
+    }
 }
 
 test "a request waits for work on another task while other requests run" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var waiting: Script = .{ .source = "return pause() + 1" };
-    var caller = try testing.io.concurrent(TestActor.run, .{ &t, &waiting });
-    t.pause.started.waitUncancelable(testing.io);
+        var waiting: Script = .{ .source = "return pause() + 1" };
+        var caller = try io.concurrent(TestActor.run, .{ &t, &waiting });
+        t.pause.started.waitUncancelable(io);
 
-    var other: Script = .{ .source = "return 2" };
-    t.run(&other);
-    try testing.expectEqual(2, other.result.?);
-    try testing.expect(!waiting.request.done.isSet());
+        var other: Script = .{ .source = "return 2" };
+        t.run(&other);
+        try testing.expectEqual(2, other.result.?);
+        try testing.expect(!waiting.request.done.isSet());
 
-    t.pause.gate.set(testing.io);
-    caller.await(testing.io);
-    try testing.expectEqual(null, waiting.request.failure);
-    try testing.expectEqual(8, waiting.result.?);
+        t.pause.gate.set(io);
+        caller.await(io);
+        try testing.expectEqual(null, waiting.request.failure);
+        try testing.expectEqual(8, waiting.result.?);
+    }
 }
 
 test "the time that a request waits does not count toward its deadline" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var waiting: Script = .{ .source = "return pause()", .kind = .render };
-    var caller = try testing.io.concurrent(TestActor.run, .{ &t, &waiting });
-    t.pause.started.waitUncancelable(testing.io);
-    try Io.sleep(testing.io, .fromMilliseconds(100), .awake);
-    t.pause.gate.set(testing.io);
-    caller.await(testing.io);
-    try testing.expectEqual(null, waiting.request.failure);
-    try testing.expectEqual(7, waiting.result.?);
+        var waiting: Script = .{ .source = "return pause()", .kind = .render };
+        var caller = try io.concurrent(TestActor.run, .{ &t, &waiting });
+        t.pause.started.waitUncancelable(io);
+        try Io.sleep(io, .fromMilliseconds(100), .awake);
+        t.pause.gate.set(io);
+        caller.await(io);
+        try testing.expectEqual(null, waiting.request.failure);
+        try testing.expectEqual(7, waiting.result.?);
+    }
 }
 
 test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var nested: Script = .{ .source = "return coroutine.wrap(function() return pause() end)()" };
-    t.run(&nested);
-    try testing.expect(mem.find(u8, nested.request.message().?, "cannot wait inside a coroutine") != null);
-    try testing.expect(!t.pause.started.isSet());
+        var nested: Script = .{ .source = "return coroutine.wrap(function() return pause() end)()" };
+        t.run(&nested);
+        try testing.expect(mem.find(u8, nested.request.message().?, "cannot wait inside a coroutine") != null);
+        try testing.expect(!t.pause.started.isSet());
 
-    var yielding: Script = .{ .source = "coroutine.yield(1)" };
-    t.run(&yielding);
-    try testing.expectEqualStrings("Lua code yielded outside a coroutine", yielding.request.message().?);
+        var yielding: Script = .{ .source = "coroutine.yield(1)" };
+        t.run(&yielding);
+        try testing.expectEqualStrings("Lua code yielded outside a coroutine", yielding.request.message().?);
 
-    var next: Script = .{ .source = "return 2" };
-    t.run(&next);
-    try testing.expectEqual(2, next.result.?);
+        var next: Script = .{ .source = "return 2" };
+        t.run(&next);
+        try testing.expectEqual(2, next.result.?);
+    }
 }
 
 test "a posted request runs while its caller goes on, and tells when it ended" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
-    defer t.deinit();
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
+        defer t.deinit();
 
-    var waiting: Script = .{ .source = "return pause() + 1" };
-    t.post(&waiting);
-    t.pause.started.waitUncancelable(testing.io);
+        var waiting: Script = .{ .source = "return pause() + 1" };
+        t.post(&waiting);
+        t.pause.started.waitUncancelable(io);
 
-    var other: Script = .{ .source = "return 2" };
-    t.run(&other);
-    try testing.expectEqual(2, other.result.?);
+        var other: Script = .{ .source = "return 2" };
+        t.run(&other);
+        try testing.expectEqual(2, other.result.?);
 
-    t.pause.gate.set(testing.io);
-    waiting.finished.waitUncancelable(testing.io);
-    try testing.expectEqual(null, waiting.request.failure);
-    try testing.expectEqual(8, waiting.result.?);
+        t.pause.gate.set(io);
+        waiting.finished.waitUncancelable(io);
+        try testing.expectEqual(null, waiting.request.failure);
+        try testing.expectEqual(8, waiting.result.?);
+    }
 }
 
 test "the actor ends once a posted request that waits ended" {
-    var t: TestActor = undefined;
-    try t.init(testing.io);
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestActor = undefined;
+        try t.init(io);
 
-    var waiting: Script = .{ .source = "return pause()" };
-    t.post(&waiting);
-    t.pause.started.waitUncancelable(testing.io);
-    var ending = try testing.io.concurrent(TestActor.deinitAfter, .{ &t, &t.pause.gate });
-    ending.await(testing.io);
-    try testing.expect(waiting.finished.isSet());
-    try testing.expectEqual(7, waiting.result.?);
+        var waiting: Script = .{ .source = "return pause()" };
+        t.post(&waiting);
+        t.pause.started.waitUncancelable(io);
+        var ending = try io.concurrent(TestActor.deinitAfter, .{ &t, &t.pause.gate });
+        ending.await(io);
+        try testing.expect(waiting.finished.isSet());
+        try testing.expectEqual(7, waiting.result.?);
+    }
 }
 
 const TestActor = struct {
@@ -568,6 +619,7 @@ const TestActor = struct {
         errdefer self.arena_state.deinit();
         self.vm = try lua.Vm.create(testing.allocator, io, 16 * 1024 * 1024);
         errdefer self.vm.destroy();
+        self.vm.hook_cost = .fromMicroseconds(10);
         self.pause = .{};
         self.pause.wait = .{ .ctx = &self.pause, .run = Pause.run };
         c.lua_pushlightuserdata(self.vm.state, self);
