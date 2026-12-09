@@ -1582,6 +1582,7 @@ fn escape(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator
 }
 
 const testing = std.testing;
+const helpers = @import("../../testing.zig");
 
 /// Markdown and the HTML that the CommonMark reference renderer, or GFM for
 /// tables and strikethrough, produces for it.
@@ -1932,4 +1933,75 @@ fn nodeSources(arena: Allocator, text: []const u8) ![]const u8 {
         );
     }
     return out.items;
+}
+
+test "any text parses to blocks and constructs within the text" {
+    try helpers.fuzzBytes(4096, parseAnyText, &.{
+        "# Title\n\nSome *em* and **strong** `code` [link](http://a \"t\") ~~gone~~\n",
+        "- one\n  - two\n\t- three\n1. first\n2) second\n> quote\n> > nested\n",
+        "```zig\nconst a = 1;\n```\n\n| a | b |\n|:--|--:|\n| 1 | 2 |\n",
+    });
+}
+
+fn checkTextSpans(shown: Text, input_len: usize) !void {
+    for (shown.pieces) |piece| {
+        try testing.expect(@as(usize, piece.at) + piece.len <= shown.text.len);
+        try testing.expect(piece.src.start <= piece.src.end);
+        try testing.expect(piece.src.end <= input_len);
+    }
+}
+
+fn checkInlineSpans(inlines: []const Inline, input_len: usize) !void {
+    for (inlines) |item| switch (item) {
+        .text, .code => |shown| try checkTextSpans(shown, input_len),
+        .emphasis, .strong, .strike => |children| try checkInlineSpans(children, input_len),
+        .link => |link| try checkInlineSpans(link.content, input_len),
+        .soft_break, .hard_break => |span| {
+            try testing.expect(span.start <= span.end);
+            try testing.expect(span.end <= input_len);
+        },
+    };
+}
+
+fn checkBlockSpans(blocks: []const Block, input_len: usize) !void {
+    for (blocks) |block| switch (block) {
+        .paragraph => |inlines| try checkInlineSpans(inlines, input_len),
+        .heading => |heading| try checkInlineSpans(heading.content, input_len),
+        .code => |code| {
+            try checkTextSpans(code.info, input_len);
+            try checkTextSpans(code.text, input_len);
+        },
+        .quote => |children| try checkBlockSpans(children, input_len),
+        .list => |list| for (list.items) |item| try checkBlockSpans(item, input_len),
+        .table => |table| {
+            for (table.head) |cell| try checkInlineSpans(cell, input_len);
+            for (table.rows) |row| for (row) |cell| try checkInlineSpans(cell, input_len);
+        },
+        .rule => {},
+    };
+}
+
+fn parseAnyText(text: []const u8) anyerror!void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const document = try parse(arena_state.allocator(), text, .{});
+
+    try testing.expectEqual(document.blocks.len, document.starts.len);
+    var previous: usize = 0;
+    for (document.starts) |start| {
+        try testing.expect(start >= previous);
+        try testing.expect(start <= text.len);
+        previous = start;
+    }
+    for (document.nodes) |node| {
+        try testing.expect(node.outer.start <= node.inner.start);
+        try testing.expect(node.inner.start <= node.inner.end);
+        try testing.expect(node.inner.end <= node.outer.end);
+        try testing.expect(node.outer.end <= text.len);
+    }
+    try checkBlockSpans(document.blocks, text.len);
+
+    const plain = try parse(arena_state.allocator(), text, .{ .sources = false });
+    try testing.expectEqualSlices(usize, document.starts, plain.starts);
+    try testing.expectEqual(0, plain.nodes.len);
 }
