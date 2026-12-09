@@ -67,6 +67,45 @@ pub const Protocol = enum {
     }
 };
 
+/// The most addresses a host name resolves to.
+pub const max_resolved = 16;
+
+/// Resolves `host_name` to at most `max_resolved` addresses with `port`.
+pub const Resolve = fn (
+    io: Io,
+    host_name: HostName,
+    port: u16,
+    out: *[max_resolved]Io.net.IpAddress,
+) HostName.LookupError![]Io.net.IpAddress;
+
+/// Resolves `host_name` through `io`. A simulated `Io` resolves the names
+/// of its hosts.
+pub fn resolveWithIo(
+    io: Io,
+    host_name: HostName,
+    port: u16,
+    out: *[max_resolved]Io.net.IpAddress,
+) HostName.LookupError![]Io.net.IpAddress {
+    var buffer: [32]HostName.LookupResult = undefined;
+    var queue: Io.Queue(HostName.LookupResult) = .init(&buffer);
+    var lookup = io.async(HostName.lookup, .{ host_name, io, &queue, .{ .port = port } });
+    defer lookup.cancel(io) catch {}; // ziglint-ignore: Z026
+    var len: usize = 0;
+    while (queue.getOne(io)) |result| switch (result) {
+        .address => |address| if (len < out.len) {
+            out[len] = address;
+            len += 1;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => {},
+    }
+    try lookup.await(io);
+    if (len == 0) return error.NoAddressReturned;
+    return out[0..len];
+}
+
 pub const Client = struct {
     allocator: Allocator,
     io: Io,
@@ -78,6 +117,10 @@ pub const Client = struct {
     max_idle_age: Io.Duration = .fromSeconds(60),
     /// Sets the options of each new TCP socket. Null keeps the system defaults.
     tune_socket: ?*const fn (Io.net.Socket.Handle) void = configureTcpSocket,
+    /// Resolves a host name to the addresses to connect to, in order. The
+    /// default runs the system resolver. A canceled request returns at once,
+    /// even while the system resolver waits on a name server.
+    resolve: *const Resolve = resolveHost,
 
     trust_mutex: Io.Mutex = .init,
     owned_trust: ?*tls.TrustStore = null,
@@ -182,7 +225,7 @@ pub const Client = struct {
 
         const trust: ?*const tls.TrustStore = if (protocol == .tls) try self.ensureTrustStore() else null;
         log.debug("connect host={s} port={d} tls={}", .{ host_name.bytes, port, protocol == .tls });
-        var stream = try connectHost(self.io, host_name, port);
+        var stream = try connectHost(self.io, self.resolve, host_name, port);
         errdefer stream.close(self.io);
         if (self.tune_socket) |tune| tune(stream.socket.handle);
 
@@ -261,13 +304,13 @@ fn setSockOptInt(fd: std.c.fd_t, level: i32, optname: u32, value: c_int) void {
     _ = std.c.setsockopt(fd, level, optname, &value, @sizeOf(c_int));
 }
 
-fn connectHost(io: Io, host_name: HostName, port: u16) HostName.ConnectError!Io.net.Stream {
+fn connectHost(io: Io, resolve: *const Resolve, host_name: HostName, port: u16) HostName.ConnectError!Io.net.Stream {
     if (Io.net.IpAddress.parse(host_name.bytes, port)) |ip| {
         return ip.connect(io, .{ .mode = .stream });
     } else |_| {}
 
-    var addrs: [LookupJob.max_addrs]Io.net.IpAddress = undefined;
-    const resolved = try resolveHost(io, host_name, port, &addrs);
+    var addrs: [max_resolved]Io.net.IpAddress = undefined;
+    const resolved = try resolve(io, host_name, port, &addrs);
     var last_err: Io.net.IpAddress.ConnectError = error.NetworkUnreachable;
     for (resolved) |*addr| {
         return addr.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
@@ -284,14 +327,12 @@ fn connectHost(io: Io, host_name: HostName, port: u16) HostName.ConnectError!Io.
 /// Runs `getaddrinfo` on a detached thread and wakes the caller via a pipe so
 /// `io` cancellation returns at once without waiting for an OS DNS timeout.
 const LookupJob = struct {
-    const max_addrs = 16;
-
     refs: std.atomic.Value(u32) = .init(2),
     done: std.atomic.Value(bool) = .init(false),
     write_fd: std.posix.fd_t,
     host_z: [HostName.max_len + 1]u8,
     port: u16,
-    addrs: [max_addrs]Io.net.IpAddress = undefined,
+    addrs: [max_resolved]Io.net.IpAddress = undefined,
     len: u8 = 0,
     err: ?HostName.LookupError = null,
 
@@ -334,7 +375,7 @@ const LookupJob = struct {
 
         var it = res;
         while (it) |info| : (it = info.next) {
-            if (self.len >= max_addrs) break;
+            if (self.len >= max_resolved) break;
             const addr = info.addr orelse continue;
             if (addr.family == std.posix.AF.INET) {
                 const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(addr));
@@ -363,7 +404,7 @@ fn resolveHost(
     io: Io,
     host_name: HostName,
     port: u16,
-    out: *[LookupJob.max_addrs]Io.net.IpAddress,
+    out: *[max_resolved]Io.net.IpAddress,
 ) HostName.LookupError![]Io.net.IpAddress {
     const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.SystemResources;
     const read_file: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
@@ -392,7 +433,7 @@ fn awaitLookup(
     io: Io,
     read_file: Io.File,
     job: *const LookupJob,
-    out: *[LookupJob.max_addrs]Io.net.IpAddress,
+    out: *[max_resolved]Io.net.IpAddress,
 ) HostName.LookupError![]Io.net.IpAddress {
     var byte: [1]u8 = undefined;
     _ = read_file.readStreaming(io, &.{&byte}) catch |err| switch (err) {
@@ -961,6 +1002,7 @@ pub const Diagnostics = struct {
 };
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 fn listenLoopback(io: Io) !Io.net.Server {
     const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
@@ -1893,9 +1935,46 @@ test "http.Client cancels promptly during stalled TLS handshake" {
     try testing.expect(elapsed_ms < 1000);
 }
 
+test "http.Client with resolveWithIo connects to a host name that the Io resolves" {
+    const mar = @import("marionette");
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var listener = try mar.AnyNetworkControl.hostIp4(0, 8080).listen(io, .{});
+        defer listener.deinit(io);
+        var task = try io.concurrent(servePong, .{ &listener, io });
+        defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+        var client: Client = .{
+            .allocator = testing.allocator,
+            .io = io,
+            .tune_socket = null,
+            .resolve = resolveWithIo,
+        };
+        defer client.deinit();
+        const body = try fetchBody(&client, "http://node0:8080/ping", null);
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("pong", body);
+        try task.await(io);
+    }
+}
+
+fn servePong(listener: *Io.net.Server, io: Io) !void {
+    var conn = try listener.accept(io);
+    defer conn.close(io);
+    var read_buffer: [4096]u8 = undefined;
+    var write_buffer: [4096]u8 = undefined;
+    var reader = conn.reader(io, &read_buffer);
+    var writer = conn.writer(io, &write_buffer);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try server.receiveHead();
+    try request.respond("pong", .{ .status = .ok, .keep_alive = false });
+}
+
 test "http.Client resolves localhost and cancels promptly during stalled DNS lookup" {
     const io = testing.io;
-    var addrs: [LookupJob.max_addrs]Io.net.IpAddress = undefined;
+    var addrs: [max_resolved]Io.net.IpAddress = undefined;
     const resolved = try resolveHost(io, try HostName.init("localhost"), 443, &addrs);
     try testing.expect(resolved.len > 0);
     for (resolved) |addr| try testing.expectEqual(@as(u16, 443), addr.getPort());
@@ -1908,13 +1987,13 @@ test "http.Client resolves localhost and cancels promptly during stalled DNS loo
     defer write_file.close(io);
 
     const job: LookupJob = .{ .write_fd = fds[1], .host_z = @splat(0), .port = 443 };
-    var out: [LookupJob.max_addrs]Io.net.IpAddress = undefined;
+    var out: [max_resolved]Io.net.IpAddress = undefined;
     const Waiter = struct {
         fn go(
             io_arg: Io,
             rf: Io.File,
             j: *const LookupJob,
-            buf: *[LookupJob.max_addrs]Io.net.IpAddress,
+            buf: *[max_resolved]Io.net.IpAddress,
         ) HostName.LookupError![]Io.net.IpAddress {
             return awaitLookup(io_arg, rf, j, buf);
         }
