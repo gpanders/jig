@@ -406,12 +406,11 @@ pub const Dialogs = struct {
         return .{ .source = open.source, .id = open.dialog.id };
     }
 
-    pub fn paste(self: *Dialogs, to: Focus, text: []const u8) !void {
-        if (!std.meta.eql(self.focused(), to)) return;
+    pub fn paste(self: *Dialogs, text: []const u8) !void {
         self.open.lockPointers();
         defer self.open.unlockPointers();
-        const open = self.top().?;
-        const raw = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+        const open = self.top() orelse return;
+        const raw = text[0 .. std.mem.findAny(u8, text, "\r\n") orelse text.len];
         if (raw.len == 0) return;
         const question = open.question();
         if (question.options.len == 0) return;
@@ -1975,12 +1974,12 @@ test "a pasted line wider than the screen draws clipped and keeps its whole text
         var set: Dialogs = .init(testing.allocator);
         defer set.deinit();
         try set.show(try owned(fruit), .core);
-        try set.paste(set.focused().?, wide);
+        try set.paste(wide);
         try drawAll(&set, 20, 8);
         try testing.expectEqualStrings(wide, set.open.items[0].asked[0].filter.slice());
 
         try set.show(try ownedField(8, .{}), .core);
-        try set.paste(set.focused().?, wide);
+        try set.paste(wide);
         try drawAll(&set, 20, 8);
         try testing.expectEqualStrings(wide, enteredText(try press(&set, enter)));
     }
@@ -2038,7 +2037,7 @@ test "a text field edits its value and answers its text, also when it is not UTF
     defer set.deinit();
     try set.show(try ownedField(4, .{ .value = "a\xe2", .placeholder = "who" }), .core);
     try testing.expectEqualStrings("a\u{FFFD}", enteredText(try press(&set, enter)));
-    try set.paste(set.focused().?, "b\xff\nc");
+    try set.paste("b\xff\nc");
     _ = try press(&set, typed("!"));
     try testing.expectEqual(Outcome.ignored, try press(&set, .{ .codepoint = 'o', .mods = .{ .ctrl = true } }));
     try testing.expectEqualStrings("a\u{FFFD}b\u{FFFD}!", enteredText(try press(&set, enter)));

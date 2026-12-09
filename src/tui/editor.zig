@@ -352,7 +352,7 @@ pub const Editor = struct {
     /// The marker that the next paste of `len` normalized bytes in `lines`
     /// lines gets, or null when the paste is inserted as text. The caller owns
     /// the marker.
-    pub fn pasteLabel(self: *const Editor, gpa: std.mem.Allocator, len: usize, lines: usize) !?[]u8 {
+    fn pasteLabel(self: *const Editor, gpa: std.mem.Allocator, len: usize, lines: usize) !?[]u8 {
         if (lines <= max_paste_lines and len <= max_paste_chars) return null;
         const id = self.next_paste_id;
 

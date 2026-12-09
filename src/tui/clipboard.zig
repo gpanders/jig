@@ -51,7 +51,7 @@ pub fn imageAtPath(gpa: Allocator, io: Io, text: []const u8) Allocator.Error!?Im
         single_quoted = raw[0] == '\'';
         raw = raw[1 .. raw.len - 1];
     }
-    if (raw.len == 0 or std.mem.findScalar(u8, raw, '\n') != null) return null;
+    if (raw.len == 0 or std.mem.findAny(u8, raw, "\r\n") != null) return null;
     const buffer = try gpa.alloc(u8, raw.len);
     defer gpa.free(buffer);
     const path = if (std.mem.startsWith(u8, raw, "file://localhost/"))
