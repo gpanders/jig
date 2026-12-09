@@ -262,21 +262,25 @@ pub const Http = struct {
             ) else try cleanErrorBody(arena, status, raw);
             const overflow = contextOverflow(status, raw);
             diagnostics.retryable = !overflow and isRetryableStatus(status);
+            const retry_after_ms: ?u64 = if (retry_after) |seconds|
+                seconds *| std.time.ms_per_s
+            else
+                retryAfterFromBody(status, value, message);
+            diagnostics.retry_after_ms = retry_after_ms;
             log.warn(
-                "request_http_error model={s} status={d} retryable={} overflow={} retry_after_s={?d}" ++
+                "request_http_error model={s} status={d} retryable={} overflow={} retry_after_ms={?d}" ++
                     " ttfb_ms={d} reused={}",
                 .{
                     request.model.name,
                     @backingInt(status),
                     diagnostics.retryable,
                     overflow,
-                    retry_after,
+                    retry_after_ms,
                     ttfb_ms,
                     reused,
                 },
             );
             if (retry_after) |seconds| {
-                diagnostics.retry_after_ms = seconds *| std.time.ms_per_s;
                 return diagnostics.fail("HTTP {d} (retry after {d}s): {s}", .{ @backingInt(status), seconds, message });
             }
             const failure = diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
@@ -461,8 +465,12 @@ fn isRetryableCode(code: i64) bool {
     };
 }
 
+fn isRetryAfterStatus(status: std.http.Status) bool {
+    return status == .too_many_requests or status == .service_unavailable;
+}
+
 fn retryAfter(head: http_client.ResponseHead) ?u64 {
-    if (head.status != .too_many_requests and head.status != .service_unavailable) return null;
+    if (!isRetryAfterStatus(head.status)) return null;
     var seconds: ?u64 = null;
     var headers = head.iterateHeaders();
     while (headers.next()) |header| {
@@ -472,6 +480,126 @@ fn retryAfter(head: http_client.ResponseHead) ?u64 {
         seconds = std.fmt.parseUnsigned(u64, header.value, 10) catch return null;
     }
     return seconds;
+}
+
+fn retryAfterFromBody(status: std.http.Status, value: ?std.json.Value, message: []const u8) ?u64 {
+    if (!isRetryAfterStatus(status)) return null;
+    if (value) |parsed| {
+        if (retryAfterFromJson(parsed)) |ms| return ms;
+    }
+    return retryAfterFromMessage(message);
+}
+
+fn retryAfterFromJson(value: std.json.Value) ?u64 {
+    var current = value;
+    for (0..32) |_| {
+        switch (current) {
+            .array => |array| if (array.items.len > 0) {
+                current = array.items[0];
+                continue;
+            },
+            .object => |object| {
+                if (object.get("details")) |details| {
+                    if (retryDelayFromDetails(details)) |ms| return ms;
+                }
+                if (object.get("error") orelse object.get("errors")) |inner| {
+                    current = inner;
+                    continue;
+                }
+            },
+            else => {},
+        }
+        break;
+    }
+    return null;
+}
+
+fn retryDelayFromDetails(details: std.json.Value) ?u64 {
+    if (details != .array) return null;
+    for (details.array.items) |item| {
+        if (item != .object) continue;
+        const delay = item.object.get("retryDelay") orelse continue;
+        if (delay != .string) continue;
+        if (parseDurationMs(delay.string)) |ms| return ms;
+    }
+    return null;
+}
+
+fn retryAfterFromMessage(message: []const u8) ?u64 {
+    const marker = "please retry in ";
+    var rest = message;
+    while (std.ascii.findIgnoreCase(rest, marker)) |pos| {
+        const after = rest[pos + marker.len ..];
+        if (parseLeadingDurationMs(after)) |ms| return ms;
+        rest = after;
+    }
+    return null;
+}
+
+fn parseLeadingDurationMs(text: []const u8) ?u64 {
+    var i: usize = 0;
+    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
+    if (i == 0) return null;
+    if (i < text.len and text[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
+        if (i == frac_start) return null;
+    }
+    const end: usize = if (std.mem.startsWith(u8, text[i..], "ms"))
+        i + 2
+    else if (std.mem.startsWith(u8, text[i..], "s"))
+        i + 1
+    else
+        return null;
+    if (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_')) return null;
+    return parseDurationMs(text[0..end]);
+}
+
+fn parseDurationMs(text: []const u8) ?u64 {
+    const Unit = enum { ms, s };
+    const unit: Unit, const number: []const u8 = if (std.mem.endsWith(u8, text, "ms"))
+        .{ .ms, text[0 .. text.len - 2] }
+    else if (std.mem.endsWith(u8, text, "s"))
+        .{ .s, text[0 .. text.len - 1] }
+    else
+        return null;
+
+    const dot = std.mem.findScalar(u8, number, '.');
+    const whole_str = if (dot) |pos| number[0..pos] else number;
+    const frac_str = if (dot) |pos| number[pos + 1 ..] else "";
+    if (whole_str.len == 0) return null;
+    if (dot != null and frac_str.len == 0) return null;
+
+    var whole: u64 = 0;
+    for (whole_str) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        whole = whole *| 10 +| (c - '0');
+    }
+
+    if (unit == .ms) {
+        var has_frac = false;
+        for (frac_str) |c| {
+            if (!std.ascii.isDigit(c)) return null;
+            if (c != '0') has_frac = true;
+        }
+        return whole +| @as(u64, @intFromBool(has_frac));
+    }
+
+    var frac_ms: u64 = 0;
+    var scale: u64 = 100;
+    var has_sub_ms = false;
+    for (frac_str, 0..) |c, i| {
+        if (!std.ascii.isDigit(c)) return null;
+        const digit: u64 = c - '0';
+        if (i < 3) {
+            frac_ms += digit * scale;
+            scale /= 10;
+        } else if (digit != 0) {
+            has_sub_ms = true;
+        }
+    }
+    return (whole *| std.time.ms_per_s) +| frac_ms +| @as(u64, @intFromBool(has_sub_ms));
 }
 
 /// Shortens HTML error pages (such as Cloudflare 524/502 pages) to their
@@ -1859,6 +1987,51 @@ test "retryAfter parses numeric Retry-After only on 429 and 503" {
     try testing.expectEqual(@as(?u64, 10), retryAfter(try .parse("HTTP/1.1 429 Limited\r\nRetry-After: 10\r\n\r\n")));
 }
 
+test "parseDurationMs parses seconds and milliseconds, rounds up, saturates, and rejects invalid input" {
+    const valid = [_]struct { input: []const u8, expected: u64 }{
+        .{ .input = "0s", .expected = 0 },
+        .{ .input = "0.000s", .expected = 0 },
+        .{ .input = "0.000000001s", .expected = 1 },
+        .{ .input = "0.001s", .expected = 1 },
+        .{ .input = "0.0011s", .expected = 2 },
+        .{ .input = "0.9991s", .expected = 1_000 },
+        .{ .input = "11s", .expected = 11_000 },
+        .{ .input = "11.5s", .expected = 11_500 },
+        .{ .input = "11.146000000s", .expected = 11_146 },
+        .{ .input = "11.146354381s", .expected = 11_147 },
+        .{ .input = "0ms", .expected = 0 },
+        .{ .input = "0.0ms", .expected = 0 },
+        .{ .input = "0.1ms", .expected = 1 },
+        .{ .input = "500ms", .expected = 500 },
+        .{ .input = "500.0ms", .expected = 500 },
+        .{ .input = "500.1ms", .expected = 501 },
+        .{ .input = "99999999999999999s", .expected = std.math.maxInt(u64) },
+        .{ .input = "99999999999999999999999s", .expected = std.math.maxInt(u64) },
+        .{ .input = "18446744073709551.615s", .expected = std.math.maxInt(u64) },
+        .{ .input = "18446744073709551.616s", .expected = std.math.maxInt(u64) },
+    };
+    for (valid) |case| {
+        try testing.expectEqual(@as(?u64, case.expected), parseDurationMs(case.input));
+    }
+    const invalid = [_][]const u8{
+        "",
+        "s",
+        "ms",
+        ".5s",
+        "11.s",
+        "-1s",
+        "-500ms",
+        "1_0s",
+        "11",
+        "11m",
+        "11s ",
+        "11.5.2s",
+    };
+    for (invalid) |input| {
+        try testing.expectEqual(@as(?u64, null), parseDurationMs(input));
+    }
+}
+
 test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sleeping" {
     const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nconnection: close\r\ncontent-length: " ++
         "4\r\n\r\nwait";
@@ -1879,6 +2052,110 @@ test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sle
     try testing.expectEqualStrings("HTTP 429 (retry after 5s): wait", diagnostics.message());
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     try testing.expectEqual(@as(usize, 1), requests);
+}
+
+test "HTTP 429 and 503 extract retry delay from JSON error body and message fallback" {
+    const rpc_retry_info = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"," ++
+            "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.Help\",\"links\":[]}," ++
+            "{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"11s\"}]}}",
+    );
+    const gemini_array_wrapped = rejection(
+        "429 Too Many Requests",
+        "[{\"error\":{\"code\":429,\"message\":\"Quota exceeded. Please retry in 11.146354381s.\"," ++
+            "\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":" ++
+            "\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"11.146354381s\"}]}}]",
+    );
+    const retry_delay_ms = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"Rate limited\",\"details\":[{\"retryDelay\":\"500ms\"}]}}",
+    );
+    const retry_delay_fractional = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"Rate limited\",\"details\":[{\"retryDelay\":\"11.5s\"}]}}",
+    );
+    const message_fallback_s = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"You exceeded your current quota. Please retry in 11.146354381s.\"}}",
+    );
+    const message_fallback_503_ms = rejection(
+        "503 Service Unavailable",
+        "{\"error\":{\"code\":503,\"message\":\"Backend overloaded. Please retry in 500ms.\"}}",
+    );
+    const header_body =
+        "{\"error\":{\"code\":429,\"message\":\"Rate limited\",\"details\":[{\"retryDelay\":\"30s\"}]}}";
+    const header_precedence = std.fmt.comptimePrint(
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\ncontent-type: application/json\r\n" ++
+            "connection: close\r\ncontent-length: {d}\r\n\r\n{s}",
+        .{ header_body.len, header_body },
+    );
+    const structured_precedence = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"Please retry in 25s.\"," ++
+            "\"details\":[{\"retryDelay\":\"11s\"}]}}",
+    );
+    const invalid_delay_fallback = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"Quota exceeded. Please retry in 2.5s.\"," ++
+            "\"details\":[{\"retryDelay\":\"soon\"}]}}",
+    );
+    const overflow_delay = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"Slow down\",\"details\":[{\"retryDelay\":\"99999999999999999s\"}]}}",
+    );
+    const non_retry_after_500 = rejection(
+        "500 Internal Server Error",
+        "{\"error\":{\"code\":500,\"message\":\"Please retry in 11s.\"," ++
+            "\"details\":[{\"retryDelay\":\"11s\"}]}}",
+    );
+    const non_retryable_400 = rejection(
+        "400 Bad Request",
+        "{\"error\":{\"code\":400,\"message\":\"Please retry in 11s.\"," ++
+            "\"details\":[{\"retryDelay\":\"11s\"}]}}",
+    );
+    const non_matching_message = rejection(
+        "429 Too Many Requests",
+        "{\"error\":{\"code\":429,\"message\":\"Please retry in 5seconds or -5s.\"}}",
+    );
+
+    const Case = struct {
+        response: []const u8,
+        retryable: bool,
+        retry_after_ms: ?u64,
+    };
+    const cases = [_]Case{
+        .{ .response = rpc_retry_info, .retryable = true, .retry_after_ms = 11_000 },
+        .{ .response = gemini_array_wrapped, .retryable = true, .retry_after_ms = 11_147 },
+        .{ .response = retry_delay_ms, .retryable = true, .retry_after_ms = 500 },
+        .{ .response = retry_delay_fractional, .retryable = true, .retry_after_ms = 11_500 },
+        .{ .response = message_fallback_s, .retryable = true, .retry_after_ms = 11_147 },
+        .{ .response = message_fallback_503_ms, .retryable = true, .retry_after_ms = 500 },
+        .{ .response = header_precedence, .retryable = true, .retry_after_ms = 5_000 },
+        .{ .response = structured_precedence, .retryable = true, .retry_after_ms = 11_000 },
+        .{ .response = invalid_delay_fallback, .retryable = true, .retry_after_ms = 2_500 },
+        .{ .response = overflow_delay, .retryable = true, .retry_after_ms = std.math.maxInt(u64) },
+        .{ .response = non_retry_after_500, .retryable = true, .retry_after_ms = null },
+        .{ .response = non_retryable_400, .retryable = false, .retry_after_ms = null },
+        .{ .response = non_matching_message, .retryable = true, .retry_after_ms = null },
+    };
+    for (cases) |case| {
+        var server = try listen(testing.io);
+        defer server.deinit(testing.io);
+        var requests: usize = 0;
+        var task = try testing.io.concurrent(serveResponses, .{ testing.io, &server, &.{case.response}, &requests });
+        defer task.cancel(testing.io) catch {};
+        var url_buffer: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Latch = .{};
+        var diagnostics: Diagnostics = .{};
+        try testing.expectError(error.Provider, streamPrompt(testing.io, &recorder, url, &abort, &diagnostics));
+        try testing.expectEqual(case.retryable, diagnostics.retryable);
+        try testing.expectEqual(case.retry_after_ms, diagnostics.retry_after_ms);
+        task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+    }
 }
 
 /// Serves `responses` sequentially (one per connection) while recording each

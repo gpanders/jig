@@ -544,8 +544,8 @@ pub const Core = struct {
         base_delay_ms: u64 = 1_000,
         /// Cap on exponential backoff delay.
         max_delay_ms: u64 = 30_000,
-        /// Maximum server `Retry-After` delay in milliseconds. Longer waits fail immediately.
-        max_retry_after_ms: u64 = 15_000,
+        /// Maximum server retry delay in milliseconds. Longer waits fail immediately.
+        max_retry_after_ms: u64 = 60_000,
         /// Whether to apply +/-25% jitter to exponential backoff delays.
         jitter: bool = true,
 
@@ -20014,8 +20014,8 @@ test "RetryPolicy computes exponential backoff, honors Retry-After and enforces 
         try testing.expectEqual(@as(?u64, null), fixed.delayMs(1, 61_000, io));
 
         const defaults: Core.RetryPolicy = .{};
-        try testing.expectEqual(@as(?u64, 15_000), defaults.delayMs(1, 15_000, io));
-        try testing.expectEqual(@as(?u64, null), defaults.delayMs(1, 60_000, io));
+        try testing.expectEqual(@as(?u64, 60_000), defaults.delayMs(1, 60_000, io));
+        try testing.expectEqual(@as(?u64, null), defaults.delayMs(1, 60_001, io));
 
         const jittered: Core.RetryPolicy = .{
             .max_retries = 3,
@@ -20096,8 +20096,8 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
             .{
                 .fail = error.Provider,
                 .retryable = true,
-                .retry_after_ms = 60_000,
-                .detail = "HTTP 429 (retry after 60s): slow down",
+                .retry_after_ms = 120_000,
+                .detail = "HTTP 429 (retry after 120s): slow down",
             },
             .{ .text = &.{"unreachable"} },
         });
@@ -20105,6 +20105,25 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
         try harness_cap.run("go");
         try testing.expectEqual(@as(usize, 1), harness_cap.script.count());
         try testing.expectEqual(@as(usize, 1), harness_cap.log.count(.notice));
+
+        var harness_within_cap: Harness = undefined;
+        try harness_within_cap.init(io, &.{
+            .{
+                .fail = error.Provider,
+                .retryable = true,
+                .retry_after_ms = 45_000,
+                .detail = "HTTP 429: Please retry in 45s.",
+            },
+            .{ .text = &.{"recovered"} },
+        });
+        defer harness_within_cap.deinit();
+        harness_within_cap.log.skip = null;
+        try harness_within_cap.submit("go");
+        const scheduled = (try expectRetry(&harness_within_cap.log, 1)).?;
+        try testing.expect(scheduled.next_attempt_ms != null);
+        try testing.expectEqual(@as(usize, 0), harness_within_cap.log.count(.notice));
+        try harness_within_cap.interrupt();
+        try harness_within_cap.log.waitForRunEnds(1);
 
         var options = testOptions(&.{});
         options.retry = .{ .max_retries = 2, .base_delay_ms = 0, .jitter = false };

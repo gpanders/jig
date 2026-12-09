@@ -104,7 +104,7 @@ URLs and header values expand variables:
 
 By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, or in `x-goog-api-key: <credential>` for `gemini`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
 
-Jig automatically retries transient provider failures up to 3 times per request with exponential backoff and jitter (honoring numeric `Retry-After` headers up to 60 seconds). Retried failures include HTTP 408, 429, 500, 502-504, 520-524, and 529, transient transport or stream truncations (such as `HttpChunkTruncated`), idle timeouts, premature SSE stream endings, and transient SSE error events.
+Jig automatically retries transient provider failures up to 3 times per request with exponential backoff and jitter (honoring numeric `Retry-After` headers and error-body retry delays up to 60 seconds). Retried failures include HTTP 408, 429, 500, 502-504, 520-524, and 529, transient transport or stream truncations (such as `HttpChunkTruncated`), idle timeouts, premature SSE stream endings, and transient SSE error events.
 
 ### Model fields
 
