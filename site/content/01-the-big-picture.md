@@ -12,6 +12,7 @@ The core and the UIs run as separate processes. They communicate over one JSON-l
 | `jig serve [--stdio]` | Runs a core. With `--stdio`, it serves its parent client on standard input and output. Every core also serves clients on the `sock` file in its runtime directory. |
 | `jig attach fd://N`, `unix://PATH`, or a session id | Runs a TUI on an existing connection or core. A restarted TUI starts this way. |
 | `jig web` | Runs an HTTP proxy that serves the bundled web UI and bridges each browser connection to a core. |
+| `jig session` | Inspects and controls live cores over their Unix sockets (`app/client.zig` and `app/session_cmd.zig`) without the TUI. |
 | `jig auth` | Manages provider and MCP credentials. |
 | `jig docs` | Searches the bundled documentation. |
 | A shim name | Runs as a shim for a sandboxed command. |

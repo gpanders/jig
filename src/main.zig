@@ -33,6 +33,7 @@ const attach = @import("app/attach.zig");
 const commands = @import("app/commands.zig");
 const flags = @import("app/flags.zig");
 const serve = @import("app/serve.zig");
+const session_cmd = @import("app/session_cmd.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .debug,
@@ -122,6 +123,9 @@ pub fn main(init: std.process.Init) !void {
         const code = try web.command(gpa, arena, io, init.environ_map, args);
         if (code != 0) std.process.exit(code);
         return;
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "session")) {
+        std.process.exit(try session_cmd.command(gpa, arena, io, init.environ_map, cwd, args[2..]));
     }
     if (std.mem.eql(u8, std.Io.Dir.path.basename(args[0]), sandbox.launcher_name)) {
         var detail: []const u8 = "";
@@ -696,6 +700,7 @@ test {
     _ = @import("core/Run.zig");
     _ = @import("app/attach.zig");
     _ = @import("app/child.zig");
+    _ = @import("app/client.zig");
     _ = @import("app/commands.zig");
     _ = @import("app/flags.zig");
     _ = @import("sandbox/denials.zig");
@@ -719,6 +724,7 @@ test {
     _ = @import("net/tls.zig");
     _ = @import("app/remote.zig");
     _ = @import("app/serve.zig");
+    _ = @import("app/session_cmd.zig");
     _ = @import("sandbox/sandbox.zig");
     _ = @import("session/Journal.zig");
     _ = @import("session/crash_test.zig");

@@ -39,6 +39,8 @@ pub const usage =
     \\                                 run only the core
     \\  jig attach SESSION|unix://PATH|fd://N [options]
     \\                                 attach the TUI to a running or saved session
+    \\  jig session SUBCOMMAND [options]
+    \\                                 inspect and control live cores (see jig session --help)
     \\  jig auth login|logout PROVIDER|mcp:SERVER
     \\                                 store or remove credentials
     \\  jig docs [TEXT...]             print or search the documentation
