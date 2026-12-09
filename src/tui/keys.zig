@@ -216,6 +216,7 @@ fn lower(buffer: *[16]u8, text: []const u8) ?[]const u8 {
 }
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 fn expectSpelling(expected: []const u8, text: []const u8) !void {
     var buffer: [64]u8 = undefined;
@@ -305,4 +306,19 @@ test "invalid sequences and mode names fail" {
     }) |text| {
         try testing.expectError(error.InvalidKey, parseSequence(text));
     }
+}
+
+test "a parsed key sequence formats to text that parses to the same sequence" {
+    try helpers.fuzzBytes(256, parseAnySequence, &.{ "ctrl+x>ctrl+s", "normal/g>g", "shift+alt+F12", "G" });
+}
+
+fn parseAnySequence(text: []const u8) anyerror!void {
+    const sequence = parseSequence(text) catch |err| switch (err) {
+        error.InvalidKey => return,
+    };
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try sequence.format(&writer);
+    const again = try parseSequence(writer.buffered());
+    try testing.expect(sequence.eql(again));
 }
