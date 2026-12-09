@@ -4261,3 +4261,48 @@ test "Journal.openPath closes storage and frees loaded history on repair write f
     try testing.expect(reopened.storage == .closed);
     reopened.close();
 }
+
+test "any session text parses to a valid prefix that parses alone, or fails" {
+    try helpers.fuzzBytes(4096, parseAnySession, &.{
+        \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":1}
+        \\{"type":"user","id":0,"parent":null,"time":2,"text":"root"}
+        \\{"type":"selection","id":1,"parent":0,"time":2,"model":"fake","level":"off"}
+        \\{"type":"assistant","id":2,"parent":1,"time":3,"model":"fake","text":"left"}
+        \\{"id":3,"parent":0,"type":"user","time":4,"text":"branch"}
+        \\{"type":"assistant","id":4,"parent":3,"time":5,"model":"fake","text":"right"}
+        \\
+        ,
+        "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/work\",\"time\":1}\n" ++
+            "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"hi\"}\n" ++
+            "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"m\",\"text\":\"ok\"," ++
+            "\"tool_calls\":[{\"id\":\"c1\",\"name\":\"r\",\"args\":\"{}\"}]}\n" ++
+            "{\"type\":\"tool_result\",\"id\":2,\"parent\":1,\"time\":4,\"call_id\":\"c1\",\"text\":\"out\"}\n" ++
+            "{\"type\":\"usage\",\"id\":3,\"parent\":2,\"time\":5,\"model\":\"m\"," ++
+            "\"input\":10,\"output\":5,\"cache_read\":0,\"cache_write\":0}\n" ++
+            "{\"type\":\"cwd\",\"id\":4,\"parent\":3,\"time\":6,\"path\":\"/work/sub\"}\n" ++
+            "{\"type\":\"title\",\"id\":5,\"parent\":4,\"time\":7,\"title\":\"demo\"}\n" ++
+            "{\"type\":\"compaction\",\"id\":6,\"parent\":5,\"time\":8,\"summary\":\"earlier\",\"first_kept\":2}\n" ++
+            "{\"type\":\"restart\",\"id\":7,\"parent\":6,\"time\":9,\"resume\":true}\n" ++
+            "{\"type\":\"user\",\"id\":8,\"parent\":7,\"time\":10,\"text\":\"trun",
+    });
+}
+
+fn parseAnySession(text: []const u8) anyerror!void {
+    const loaded = parse(testing.allocator, text) catch |err| switch (err) {
+        error.Invalid, error.UnsupportedVersion => return,
+        error.OutOfMemory => return err,
+    };
+    defer loaded.deinit(testing.allocator);
+    try testing.expect(loaded.valid_len <= text.len);
+
+    const prefix = try parse(testing.allocator, text[0..loaded.valid_len]);
+    defer prefix.deinit(testing.allocator);
+    try testing.expectEqual(loaded.valid_len, prefix.valid_len);
+    try testing.expectEqual(loaded.leaf, prefix.leaf);
+    try testing.expectEqual(loaded.added, prefix.added);
+    try testing.expectEqual(loaded.resume_run, prefix.resume_run);
+    try testing.expectEqualStrings(loaded.id, prefix.id);
+    try testing.expectEqualDeep(loaded.cwd, prefix.cwd);
+    try testing.expectEqualDeep(loaded.title, prefix.title);
+    try testing.expectEqualSlices(u32, loaded.history.items(.id), prefix.history.items(.id));
+}
