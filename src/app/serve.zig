@@ -16,9 +16,7 @@ const protocol = @import("../protocol/protocol.zig");
 const Registry = @import("../tools/registry.zig").Registry;
 const mcp = @import("../tools/mcp.zig");
 const http_client = @import("../net/http.zig");
-const builtin = @import("builtin");
 const fake_provider = @import("../providers/fake.zig");
-const allow_fake = builtin.is_test or builtin.mode == .debug;
 const remote = @import("remote.zig");
 const Journal = @import("../session/Journal.zig");
 const session_dirs = @import("../session/dirs.zig");
@@ -304,7 +302,7 @@ fn confirmFor(ctx: *anyopaque, agent: []const u8, question: []const u8, ends: []
 }
 
 pub fn isFake(name: []const u8) bool {
-    return allow_fake and models.indexOf((&fake_model)[0..1], name) != null;
+    return fake_provider.enabled and models.indexOf((&fake_model)[0..1], name) != null;
 }
 
 pub fn entriesFor(arena: std.mem.Allocator, loaded: *const config.Config, name: []const u8) ![]const models.Entry {

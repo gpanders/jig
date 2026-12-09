@@ -1,8 +1,13 @@
 //! A scripted provider for offline UI and loop work.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const provider = @import("provider.zig");
 const Latch = @import("../base/Latch.zig");
+
+/// Whether jig offers the fake model. The `fake-model` build option sets it.
+pub const enabled = builtin.is_test or build_options.fake_model;
 
 /// The picture that the `image` script writes.
 const png = @embedFile("fake.png");

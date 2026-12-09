@@ -9,6 +9,8 @@ pub fn build(b: *std.Build) void {
         "Run only the tests whose names contain this text",
     ) orelse &.{};
     const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
+    const fake_model = b.option(bool, "fake-model", "Offer the fake model (default: on in Debug)") orelse
+        (optimize == .debug);
     const single_cpu = b.option(bool, "single-cpu", "Run the tests on one CPU (Linux)") orelse false;
     const tsan = b.option(bool, "tsan", "Build tests with ThreadSanitizer") orelse false;
     const default_shards: usize = if (single_cpu or test_filters.len > 0)
@@ -54,6 +56,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
+    build_options.addOption(bool, "fake_model", fake_model);
     const build_options_mod = build_options.createModule();
     const lua_c_mod = lua_headers.createModule();
     for ([_]*std.Build.Module{ root_module, test_module }) |module| {

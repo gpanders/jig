@@ -12,10 +12,8 @@ const models = @import("providers/models.zig");
 const protocol = @import("protocol/protocol.zig");
 const Registry = @import("tools/registry.zig").Registry;
 const mcp = @import("tools/mcp.zig");
-const builtin = @import("builtin");
 const http_provider = @import("providers/http.zig");
 const fake_provider = @import("providers/fake.zig");
-const allow_fake = builtin.is_test or builtin.mode == .debug;
 const Journal = @import("session/Journal.zig");
 const session_dirs = @import("session/dirs.zig");
 const sandbox = @import("sandbox/sandbox.zig");
@@ -553,7 +551,8 @@ pub fn main(init: std.process.Init) !void {
         .stdio = .init(parsed.stdio),
     };
 
-    var fake: if (allow_fake) fake_provider.Fake else void = if (allow_fake) .{ .io = io, .cwd = cwd } else {};
+    const Fake = if (fake_provider.enabled) fake_provider.Fake else void;
+    var fake: Fake = if (fake_provider.enabled) .{ .io = io, .cwd = cwd } else {};
     var session_env: serve.SessionEnv = .{
         .gpa = gpa,
         .io = io,
@@ -567,7 +566,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer session_env.deinit();
     var table: std.ArrayList(Core.NamedProvider) = .empty;
-    if (allow_fake and entries.len > loaded.models.len) {
+    if (fake_provider.enabled and entries.len > loaded.models.len) {
         try table.append(arena, .{ .name = config.fake_provider, .provider = fake.asProvider() });
     }
     var auth_commands = try auth.Commands.init(
