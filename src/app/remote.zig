@@ -79,7 +79,7 @@ pub const CoreEnd = struct {
                     self.stopped.store(true, .release);
                     self.readOn();
                 },
-                .restart => |r| if (r.pending or r.cancelled) self.readOn(),
+                .restart => |r| if (r.outcome != .restarting) self.readOn(),
                 else => {},
             },
         };
@@ -168,7 +168,7 @@ pub const CoreEnd = struct {
                 return false;
             },
         };
-        const is_restart = request.method == .restart and !request.method.restart.cancel;
+        const is_restart = request.method == .restart and request.method.restart.mode != .cancel;
         const settles = is_restart or request.method == .stop;
         if (is_restart and in.bufferedLen() > 0) {
             request.deinit(self.gpa);
@@ -372,8 +372,7 @@ pub const ClientEnd = struct {
             const restarting_now = message == .restarting or (message == .response and
                 message.response.outcome == .result and
                 message.response.outcome.result == .restart and
-                !message.response.outcome.result.restart.pending and
-                !message.response.outcome.result.restart.cancelled);
+                message.response.outcome.result.restart.outcome == .restarting);
             if (restarting_now) {
                 self.lock.lockUncancelable(self.io);
                 defer self.lock.unlock(self.io);
@@ -669,6 +668,37 @@ test "the client's end forwards messages and stops on unreadable line" {
     try testing.expectEqual(protocol.Response{ .id = 3, .outcome = .{ .result = .interrupt } }, got[1].response);
 }
 
+test "an in-place reload response keeps concurrent waiting requests intact" {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    defer end.deinit();
+    var messages: Messages = .{ .io = testing.io };
+    defer messages.deinit();
+    try testing.expect(end.sink().send(.{ .id = 1, .method = .{ .interrupt = try testing.allocator.dupe(u8, "") } }));
+    try testing.expect(end.sink().send(.{ .id = 2, .method = .{ .restart = .{} } }));
+
+    var in: Io.Reader = .fixed(
+        \\{"id":2,"result":{"outcome":"reloaded","reason":""}}
+        \\{"id":1,"result":null}
+        \\
+    );
+    try end.pump(&in, messages.deliveries());
+
+    messages.collect();
+    const got = messages.events.items;
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 2, .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } } },
+        got[0].response,
+    );
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 1, .outcome = .{ .result = .interrupt } },
+        got[1].response,
+    );
+    try testing.expectEqual(0, end.waiting.count());
+}
+
 test "a restart result ends the wait for the requests that the old core did not answer" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -683,7 +713,7 @@ test "a restart result ends the wait for the requests that the old core did not 
     // A result that is not one fails only its request.
     var in: Io.Reader = .fixed(
         \\{"id":2,"result":true}
-        \\{"id":3,"result":{"pending":false,"reason":""}}
+        \\{"id":3,"result":{"outcome":"restarting","reason":""}}
         \\{"id":1,"result":null}
         \\
     );
@@ -895,7 +925,7 @@ test "cancel restart does not reject trailing input or pause reading" {
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
-        \\{"id":1,"method":"restart","params":{"cancel":true}}
+        \\{"id":1,"method":"restart","params":{"mode":"cancel"}}
         \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
@@ -904,7 +934,7 @@ test "cancel restart does not reject trailing input or pause reading" {
     requests.collect();
     try testing.expectEqual(2, requests.events.items.len);
     try testing.expectEqual(1, requests.events.items[0].id);
-    try testing.expect(requests.events.items[0].method.restart.cancel);
+    try testing.expectEqual(.cancel, requests.events.items[0].method.restart.mode);
     try testing.expectEqual(2, requests.events.items[1].id);
     try testing.expectEqualStrings("", fixture.out.written());
 }

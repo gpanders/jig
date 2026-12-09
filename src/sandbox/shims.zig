@@ -68,19 +68,28 @@ pub const Shims = struct {
     }
 };
 
+/// Immutable pair of command policies and their matching Lua judge.
+/// Both come from the same configuration generation so function refs always
+/// resolve against the Lua VM that created them.
+pub const Rules = struct {
+    commands: []const sandbox.Command = &.{},
+    judge: ?Judge = null,
+};
+
 /// Evaluates per-command sandbox policies against base rules.
 pub const Policies = struct {
     io: Io,
     base: []const sandbox.Spec,
-    commands: []const sandbox.Command,
+    /// Atomically swapped on in-place reload. Points into the active
+    /// generation's arena until retired generations are reclaimed.
+    rules: std.atomic.Value(*const Rules),
     places: sandbox.Places,
     /// Shim runtime root directory, hidden from all sandboxed commands.
     root: []const u8,
     bin: []const u8,
     env: *const std.process.Environ.Map,
     base_policy: *sandbox.Policy,
-    /// Evaluates function-valued command entries. Null denies them.
-    judge: ?Judge = null,
+    in_flight: std.atomic.Value(u32) = .init(0),
     asker: ?runtime.Asker = null,
     /// Ends a command's prompt when its bash call ends. Null leaves the
     /// prompt open until the command ends.
@@ -97,6 +106,16 @@ pub const Policies = struct {
         const calls = self.calls orelse return null;
         const limits = calls.limitsOf(self.io, call) orelse return null;
         return limits.places;
+    }
+
+    /// Publishes `next` for all subsequent policy evaluations without locking.
+    pub fn swapRules(self: *Policies, next: *const Rules) void {
+        self.rules.store(next, .release);
+    }
+
+    /// Number of policy checks currently reading `rules`.
+    pub fn inFlight(self: *const Policies) u32 {
+        return self.in_flight.load(.acquire);
     }
 
     pub fn decider(self: *Policies) runtime.Decider {
@@ -121,13 +140,16 @@ pub const Policies = struct {
         request: runtime.Check,
         abandoned: *const runtime.Abandoned,
     ) Allocator.Error!runtime.Checked {
-        const command = for (self.commands) |entry| {
+        _ = self.in_flight.fetchAdd(1, .acq_rel);
+        defer _ = self.in_flight.fetchSub(1, .acq_rel);
+        const active = self.rules.load(.acquire);
+        const command = for (active.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
         } else return denied(arena, "the sandbox has no entry for {s}", .{request.command});
         const agent = if (self.calls) |calls| try calls.agentOf(arena, self.io, request.call) else "";
         const decision = switch (command.decision) {
             .function => |function| decision: {
-                const judge = self.judge orelse return denied(arena, "nothing can decide for {s}", .{command.name});
+                const judge = active.judge orelse return denied(arena, "nothing can decide for {s}", .{command.name});
                 break :decision try judge.decide(judge.ctx, arena, function, request, agent, abandoned) orelse
                     return denied(arena, "{s} ended before jig decided", .{command.name});
             },
@@ -209,9 +231,12 @@ pub const Policies = struct {
         path: []const u8,
     ) Allocator.Error![]const []const u8 {
         const self: *Policies = @ptrCast(@alignCast(ctx));
+        _ = self.in_flight.fetchAdd(1, .acq_rel);
+        defer _ = self.in_flight.fetchSub(1, .acq_rel);
+        const active = self.rules.load(.acquire);
         const here = places orelse self.places;
         var names: std.ArrayList([]const u8) = .empty;
-        for (self.commands) |command| {
+        for (active.commands) |command| {
             // A function decides only at a run, so it has no rules to look at.
             const rules = switch (command.decision) {
                 .rules, .ask => |rules| rules,
@@ -536,10 +561,11 @@ test "shim ask entries run only on approval and respect abandonment" {
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
     var base_policy = try sandbox.build(arena, testing.io, base, places, &problems);
+    const rules: Rules = .{ .commands = &.{.{ .name = "tool", .decision = .{ .ask = .{} } }} };
     var policies: Policies = .{
         .io = testing.io,
         .base = base,
-        .commands = &.{.{ .name = "tool", .decision = .{ .ask = .{} } }},
+        .rules = .init(&rules),
         .places = places,
         .root = "/nowhere",
         .bin = "/nowhere/bin",
@@ -626,13 +652,16 @@ test "an ask prompt ends with its bash call while other entries outlive the call
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
     var base_policy = try sandbox.build(arena, testing.io, base, places, &problems);
-    var policies: Policies = .{
-        .io = testing.io,
-        .base = base,
+    const rules: Rules = .{
         .commands = &.{
             .{ .name = "tool", .decision = .{ .ask = .{} } },
             .{ .name = "free", .decision = .{ .rules = .{} } },
         },
+    };
+    var policies: Policies = .{
+        .io = testing.io,
+        .base = base,
+        .rules = .init(&rules),
         .places = places,
         .root = "/nowhere",
         .bin = "/nowhere/bin",
@@ -690,10 +719,13 @@ test "a check takes the rules of its call's place, or of the directory it runs i
         .places = other_places,
     };
     var calls: sandbox.Calls = .{};
+    const rules: Rules = .{
+        .commands = &.{.{ .name = "tool", .decision = .{ .rules = .{ .write = .{ .allow = &.{"."} } } } }},
+    };
     var policies: Policies = .{
         .io = testing.io,
         .base = base,
-        .commands = &.{.{ .name = "tool", .decision = .{ .rules = .{ .write = .{ .allow = &.{"."} } } } }},
+        .rules = .init(&rules),
         .places = places,
         .root = "/nowhere",
         .bin = "/nowhere/bin",
@@ -753,10 +785,15 @@ test "shim function entries decide each run dynamically" {
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
     var base_policy = try sandbox.build(arena, testing.io, base, places, &problems);
+    const no_judge: Rules = .{ .commands = &.{.{ .name = "gate", .decision = .{ .function = 7 } }} };
+    const with_judge: Rules = .{
+        .commands = &.{.{ .name = "gate", .decision = .{ .function = 7 } }},
+        .judge = .{ .ctx = &fakes, .decide = Fakes.decide },
+    };
     var policies: Policies = .{
         .io = testing.io,
         .base = base,
-        .commands = &.{.{ .name = "gate", .decision = .{ .function = 7 } }},
+        .rules = .init(&no_judge),
         .places = places,
         .root = "/nowhere",
         .bin = "/nowhere/bin",
@@ -770,7 +807,7 @@ test "shim function entries decide each run dynamically" {
         "nothing can decide for gate",
         (try policies.answer(arena, .{ .command = "gate" }, &live)).reason,
     );
-    policies.judge = .{ .ctx = &fakes, .decide = Fakes.decide };
+    policies.swapRules(&with_judge);
     try testing.expectEqualStrings(
         "only push",
         (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, &live)).reason,
@@ -779,6 +816,7 @@ test "shim function entries decide each run dynamically" {
         "the user did not allow gate push",
         (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, &live)).reason,
     );
+    try testing.expectEqual(@as(u32, 0), policies.inFlight());
 }
 
 test "a shim reports a missing answer" {

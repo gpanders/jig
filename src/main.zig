@@ -250,6 +250,7 @@ pub fn main(init: std.process.Init) !void {
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+    const fingerprint = serve.BinaryFingerprint.capture(io, exe) catch null;
     if (runtime.runtimeParent(arena, io, init.environ_map)) |parent| {
         runtime.removeOwned(gpa, io, parent);
     } else |_| {}
@@ -529,6 +530,8 @@ pub fn main(init: std.process.Init) !void {
 
     var context_cache: FileCache = .{ .gpa = gpa };
     defer context_cache.deinit();
+    const docs_section = if (docs_dir) |path| try docs.section(arena, path) else "";
+    const sandbox_section = if (limits) |found| try found.policy.describe(arena) else "";
     var prompt_source: system_prompt.Source = .{
         .io = io,
         .cwd = cwd,
@@ -538,8 +541,8 @@ pub fn main(init: std.process.Init) !void {
         .skills = skill_dirs,
         .skill_cache = &skill_cache,
         .agents = try agents.section(arena, found_agents.definitions),
-        .docs = if (docs_dir) |path| try docs.section(arena, path) else "",
-        .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
+        .docs = docs_section,
+        .sandbox = sandbox_section,
     };
     agent_kinds.definitions = found_agents.definitions;
     agent_kinds.root_agent = found_agents.root;
@@ -601,9 +604,35 @@ pub fn main(init: std.process.Init) !void {
         try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });
     }
 
+    var reloader: serve.Reloader = .{
+        .gpa = gpa,
+        .io = io,
+        .environ = init.environ_map,
+        .cwd = cwd,
+        .config_dir = config_dir,
+        .init_path = init_path,
+        .exe = exe,
+        .docs_dir = docs_dir,
+        .docs_section = docs_section,
+        .sandbox_section = sandbox_section,
+        .defaults = defaults,
+        .agent_dirs = agent_dirs,
+        .initial_settings = settings,
+        .fingerprint = fingerprint,
+        .skill_cache = &skill_cache,
+        .context_cache = &context_cache,
+        .limits = if (limits) |*found| found else null,
+        .servers = servers,
+        .session_env = &session_env,
+        .shim_set = shim_set,
+        .initial_host = host,
+    };
+    defer reloader.deinit();
+
     file_kept = false;
     try serve.runCore(init, .{
         .replacer = &replacer,
+        .reloader = &reloader,
         .auth_commands = if (auth_commands.entries.len > 0) &auth_commands else null,
         .catalogs = if (catalogs.states.len > 0) &catalogs else null,
         .models = entries,

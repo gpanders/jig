@@ -20,6 +20,9 @@ problems: []const Core.Problem = &.{},
 sandbox: ?*const Sandbox = null,
 /// How many sessions use the place. Guarded by `Core.places_lock`.
 users: u32 = 0,
+/// Set on reload so future lookups build a fresh place while existing users
+/// keep this pointer valid until they leave. Guarded by `Core.places_lock`.
+stale: bool = false,
 
 /// Makes and frees the places of directories. A place keeps its own copy
 /// of the `cwd` that `build` gets.

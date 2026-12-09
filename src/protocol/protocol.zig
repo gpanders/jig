@@ -496,21 +496,41 @@ pub const ReplayEnd = struct {
 
 /// Parameters for `restart`.
 pub const RestartRequest = struct {
-    /// Interrupt running work and restart immediately instead of waiting for
-    /// the next safe point.
-    force: bool = false,
-    /// Cancel a latched restart that has not started replacing the core.
-    cancel: bool = false,
+    pub const Mode = enum {
+        /// Reload in place when unchanged, or wait for the next safe point to exec.
+        auto,
+        /// Interrupt running work and exec immediately.
+        force,
+        /// Cancel a latched restart that has not started replacing the core.
+        cancel,
+    };
+
+    mode: Mode = .auto,
 };
 
 /// Result of `restart`.
 pub const RestartResult = struct {
-    /// True when the restart is latched for the next safe point rather than
-    /// replacing the process right away.
-    pending: bool = false,
-    /// True when a latched restart was cancelled or none was pending.
-    cancelled: bool = false,
-    /// Why the restart is waiting when `pending` is true.
+    pub const Outcome = enum {
+        /// The core is replacing itself with the binary on disk now.
+        restarting,
+        /// The restart is latched for the next safe point.
+        pending,
+        /// A latched restart was cancelled, or none was pending.
+        cancelled,
+        /// Configuration and extensions were reloaded in place without exec.
+        reloaded,
+    };
+
+    outcome: Outcome = .restarting,
+    /// Why the restart is waiting when `outcome` is `.pending`.
+    reason: []const u8 = "",
+};
+
+/// Payload of `restart_pending`.
+pub const RestartPending = struct {
+    pub const State = enum { none, waiting, forcing };
+
+    state: State = .none,
     reason: []const u8 = "",
 };
 
@@ -779,9 +799,11 @@ pub const Message = union(enum) {
     /// A `count` of 0 after an attach returns prompts interrupted while no
     /// UI was attached.
     prompts_returned: struct { count: u32, text: []const u8, images: []const ui_content.Image = &.{} },
-    /// A restart is latched and waiting for a safe point (`reason` non-empty),
-    /// or the latch was cleared (`reason` empty). Sent to every attached UI.
-    restart_pending: []const u8,
+    /// Refreshed UI options after an in-place reload re-ran `ui_attach` hooks.
+    ui_options: Json,
+    /// A restart is latched and waiting or forcing, or the latch was cleared
+    /// (`state = .none`). Sent to every attached UI.
+    restart_pending: RestartPending,
     /// The core is replacing itself with the binary on disk now. Attached UIs
     /// detach and re-attach on the same connection.
     restarting,
@@ -892,12 +914,12 @@ pub const Request = struct {
         /// Shim authorization request for a sandboxed command. May block
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,
-        /// Replaces the core process with the binary on disk while keeping
-        /// the session. Any attached UI may send it. When the core is at a
-        /// safe point, the response has `pending = false` and the core execs
-        /// right away. Otherwise the core latches the restart (`pending = true`)
-        /// and execs at the next safe point, or interrupts live work when
-        /// `force` is true.
+        /// Reloads in place when unchanged, or replaces the core process with
+        /// the binary on disk while keeping the session. Any attached UI may
+        /// send it. At a safe point the response has `outcome = .restarting`
+        /// and the core execs right away; otherwise the core latches the
+        /// restart (`outcome = .pending`), interrupts live work when
+        /// `mode = .force`, or cancels a latched wait when `mode = .cancel`.
         restart: RestartRequest,
         status,
         session_info: []const u8,

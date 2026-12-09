@@ -197,7 +197,8 @@ pub const Tui = struct {
     /// The id of the `restart` that the core did not answer yet.
     restart_id: ?protocol.RequestId = null,
     /// Non-null while the core latched a restart for its next safe point.
-    restart_pending: ?[]u8 = null,
+    restart_state: protocol.RestartPending.State = .none,
+    restart_reason: ?[]u8 = null,
     /// Why the last core ended, shown again after the replay of the next core.
     ended_notice: ?[]const u8 = null,
     /// Exit detail reported when the last core terminated.
@@ -481,7 +482,7 @@ pub const Tui = struct {
         self.chrome_arena.deinit();
         self.clearPending();
         self.backlog.deinit(self.gpa);
-        if (self.restart_pending) |reason| self.gpa.free(reason);
+        if (self.restart_reason) |reason| self.gpa.free(reason);
         if (self.ended_notice) |text| self.gpa.free(text);
         if (self.end_reason) |text| self.gpa.free(text);
         self.languages.deinit();
@@ -1254,9 +1255,14 @@ pub const Tui = struct {
                         feed.queued.replaceRangeAssumeCapacity(0, count, &.{});
                         try self.promptPane(feed).restore(returned.text, returned.images);
                     },
-                    .restart_pending => |reason| {
-                        defer self.gpa.free(reason);
-                        try self.setRestartPending(reason);
+                    .ui_options => |opts| {
+                        defer self.gpa.free(opts.text);
+                        try self.useOptions(opts.text);
+                        self.dirty = true;
+                    },
+                    .restart_pending => |pending| {
+                        defer self.gpa.free(pending.reason);
+                        try self.setRestartPending(pending.state, pending.reason);
                     },
                     .restarting => {
                         self.clearRestartPending();
@@ -1609,15 +1615,26 @@ pub const Tui = struct {
                 },
                 .restart => |r| {
                     defer self.gpa.free(r.reason);
-                    if (r.cancelled) {
-                        self.clearRestartPending();
-                        return false;
+                    switch (r.outcome) {
+                        .cancelled => {
+                            self.clearRestartPending();
+                            return false;
+                        },
+                        .reloaded => {
+                            self.clearRestartPending();
+                            self.restart_id = null;
+                            try self.note(self.pane.feed, .info, "Reloaded configuration and extensions.");
+                            return false;
+                        },
+                        .restarting => {
+                            self.clearRestartPending();
+                            return true;
+                        },
+                        .pending => {
+                            const state: protocol.RestartPending.State = if (r.reason.len == 0) .forcing else .waiting;
+                            try self.setRestartPending(state, r.reason);
+                        },
                     }
-                    if (!r.pending) {
-                        self.clearRestartPending();
-                        return true;
-                    }
-                    try self.setRestartPending(r.reason);
                 },
                 .detach,
                 .subscribe,
@@ -2337,8 +2354,8 @@ pub const Tui = struct {
             pane.view.queued_hint = try self.formatQueuedHints(arena, pane.feed);
             pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
             pane.bar = try self.paneBar(arena, pane.feed, status.now_ms, &changes_at);
-            pane.view.retry_text = if (self.restart_pending) |reason|
-                try formatRestartPending(arena, reason)
+            pane.view.retry_text = if (self.restart_state != .none)
+                try formatRestartPending(arena, self.restart_state, self.restart_reason orelse "")
             else if (self.feedRun(pane.feed).retry) |retry|
                 try formatRetry(arena, retry, status.now_ms, &changes_at)
             else
@@ -2455,33 +2472,38 @@ pub const Tui = struct {
         return arena.dupe(row_view.Segment, &.{ left, rest });
     }
 
-    fn setRestartPending(self: *Tui, reason: []const u8) !void {
-        if (reason.len == 0) {
+    fn setRestartPending(self: *Tui, state: protocol.RestartPending.State, reason: []const u8) !void {
+        if (state == .none) {
             self.clearRestartPending();
             return;
         }
-        if (self.restart_pending) |old| {
+        self.restart_state = state;
+        if (self.restart_reason) |old| {
             if (std.mem.eql(u8, old, reason)) return;
             self.gpa.free(old);
-            self.restart_pending = null;
+            self.restart_reason = null;
         }
-        self.restart_pending = try self.gpa.dupe(u8, reason);
+        if (reason.len > 0) self.restart_reason = try self.gpa.dupe(u8, reason);
     }
 
     fn clearRestartPending(self: *Tui) void {
-        if (self.restart_pending) |old| {
+        self.restart_state = .none;
+        if (self.restart_reason) |old| {
             self.gpa.free(old);
-            self.restart_pending = null;
+            self.restart_reason = null;
         }
     }
 
     fn canCancelRestart(self: *const Tui) bool {
-        const reason = self.restart_pending orelse return false;
-        return !std.mem.eql(u8, reason, "forcing restart");
+        return self.restart_state == .waiting;
     }
 
-    fn formatRestartPending(arena: std.mem.Allocator, reason: []const u8) ![]const u8 {
-        if (std.mem.eql(u8, reason, "forcing restart")) return "Forcing restart…";
+    fn formatRestartPending(
+        arena: std.mem.Allocator,
+        state: protocol.RestartPending.State,
+        reason: []const u8,
+    ) ![]const u8 {
+        if (state == .forcing) return "Forcing restart…";
         if (std.mem.eql(u8, reason, "end of turn")) {
             return "Restarting at end of turn (Ctrl+Shift+R to force · Esc to cancel)";
         }
@@ -5155,13 +5177,13 @@ pub const Tui = struct {
             },
             .restart => {
                 const id = self.next_id;
-                const force = self.restart_pending != null;
-                try self.tryRequest(.{ .restart = .{ .force = force } });
+                const mode: protocol.RestartRequest.Mode = if (self.restart_state != .none) .force else .auto;
+                try self.tryRequest(.{ .restart = .{ .mode = mode } });
                 if (self.next_id != id) self.restart_id = id;
             },
             .cancel_restart => {
                 if (!self.canCancelRestart()) return .passed;
-                try self.tryRequest(.{ .restart = .{ .cancel = true } });
+                try self.tryRequest(.{ .restart = .{ .mode = .cancel } });
             },
             .@"suspend" => return .@"suspend",
             .open_editor => try self.openEditor(args),
@@ -8428,21 +8450,22 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     defer latched.deinit();
     try testing.expect(try latched.tui.handle(restart_key));
     const first = latched.sent.requests.items[latched.sent.requests.items.len - 1];
-    try testing.expect(!first.method.restart.force);
+    try testing.expectEqual(.auto, first.method.restart.mode);
     try testing.expect(try latched.tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = first.id,
         .outcome = .{ .result = .{ .restart = .{
-            .pending = true,
+            .outcome = .pending,
             .reason = try testing.allocator.dupe(u8, "end of turn"),
         } } },
     } } } }));
     try testing.expect(latched.tui.outcome != .restart);
     try testing.expect(latched.tui.canRequest());
-    try testing.expectEqualStrings("end of turn", latched.tui.restart_pending.?);
+    try testing.expectEqual(.waiting, latched.tui.restart_state);
+    try testing.expectEqualStrings("end of turn", latched.tui.restart_reason.?);
 
     try testing.expect(try latched.tui.handle(restart_key));
     const second = latched.sent.requests.items[latched.sent.requests.items.len - 1];
-    try testing.expect(second.method.restart.force);
+    try testing.expectEqual(.force, second.method.restart.mode);
     try testing.expect(!try latched.tui.handle(.{ .core = .{ .message = .restarting } }));
     try testing.expectEqual(.restart, latched.tui.outcome);
 
@@ -8467,30 +8490,56 @@ test "esc cancels a pending restart before interrupting and leaves TUI running" 
     try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = first.id,
         .outcome = .{ .result = .{ .restart = .{
-            .pending = true,
+            .outcome = .pending,
             .reason = try testing.allocator.dupe(u8, "1 background job"),
         } } },
     } } } }));
-    try testing.expectEqualStrings("1 background job", tui.restart_pending.?);
+    try testing.expectEqual(.waiting, tui.restart_state);
+    try testing.expectEqualStrings("1 background job", tui.restart_reason.?);
 
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(2, harness.sent.count(.restart));
     const cancel_req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
-    try testing.expect(cancel_req.method.restart.cancel);
-    try testing.expect(!cancel_req.method.restart.force);
+    try testing.expectEqual(.cancel, cancel_req.method.restart.mode);
     try testing.expect(tui.canRequest());
 
     try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = cancel_req.id,
-        .outcome = .{ .result = .{ .restart = .{ .cancelled = true } } },
+        .outcome = .{ .result = .{ .restart = .{ .outcome = .cancelled } } },
     } } } }));
     try testing.expect(tui.outcome != .restart);
-    try testing.expect(tui.restart_pending == null);
+    try testing.expectEqual(.none, tui.restart_state);
+    try testing.expect(tui.restart_reason == null);
 
-    try harness.apply(.{ .restart_pending = try testing.allocator.dupe(u8, "forcing restart") });
+    try harness.apply(.{ .restart_pending = .{ .state = .forcing } });
     const restarts_before = harness.sent.count(.restart);
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(restarts_before, harness.sent.count(.restart));
+}
+
+test "TUI applies ui_options live and keeps running after in-place reload" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try testing.expect(tui.options.timestamps == false);
+    try harness.apply(.{ .ui_options = .{ .text = try testing.allocator.dupe(u8, "{\"timestamps\":true}") } });
+    try testing.expect(tui.options.timestamps == true);
+
+    try testing.expect(try tui.handle(.{ .key_press = .{
+        .codepoint = 'r',
+        .mods = .{ .ctrl = true, .shift = true },
+    } }));
+    const req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
+    try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
+        .id = req.id,
+        .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } },
+    } } } }));
+    try testing.expect(tui.outcome != .restart);
+    try testing.expect(tui.restart_id == null);
+    try testing.expectEqual(.none, tui.restart_state);
+    try testing.expect(tui.restart_reason == null);
 }
 
 test "ctrl z suspends the TUI, which runs on after it and asks nothing of the core" {

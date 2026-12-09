@@ -729,19 +729,20 @@ fn agentDefinition(self: *const Session) *const agents.Definition {
 }
 
 fn mayUse(self: *const Session, name: []const u8) bool {
+    const limits = self.core.currentLimits();
     if (std.mem.eql(u8, name, tools.agent.tool_name)) {
-        if (self.core.limits.depth) |limit| if (self.depth >= limit) return false;
+        if (limits.depth) |limit| if (self.depth >= limit) return false;
     }
-    if (std.mem.startsWith(u8, name, "agent__") and self.core.limits.depth == 0) return false;
+    if (std.mem.startsWith(u8, name, "agent__") and limits.depth == 0) return false;
     return self.agentDefinition().mayUse(name);
 }
 
 /// The set of tools that the run can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
-    const all = try self.core.registry.definitions(arena);
+    const all = try self.core.currentRegistry().definitions(arena);
     const agent = self.agentDefinition();
     const unlimited = agent.tools == null and agent.without.len == 0;
-    if (unlimited and self.mayUse(tools.agent.tool_name) and self.core.limits.depth != 0) return all;
+    if (unlimited and self.mayUse(tools.agent.tool_name) and self.core.currentLimits().depth != 0) return all;
     var kept: tools.Set = .empty;
     try kept.ensureTotalCapacity(arena, all.count());
     for (all.keys(), all.values()) |name, definition| {
@@ -772,8 +773,9 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .run = run,
         .abort = &self.abort,
     };
+    const reg = core.currentRegistry();
     const shown = if (run_hooks)
-        core.registry.turnStart(arena, initial, self.notifier())
+        reg.turnStart(arena, initial, self.notifier())
     else
         initial;
     var direct: tools.Set = .empty;
@@ -784,7 +786,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
     const has_lua = direct.contains(tools.lua.definition.name);
     if (direct.getPtr(tools.lua.definition.name)) |lua_def| {
         if (std.mem.eql(u8, lua_def.description, tools.lua.definition.description)) {
-            lua_def.description = try tools.lua.describe(arena, shown.tools, core.lua);
+            lua_def.description = try tools.lua.describe(arena, shown.tools, core.currentLua());
         }
     }
     var prompted: tools.Set = .empty;
@@ -792,7 +794,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
     for (shown.tools.keys(), shown.tools.values()) |name, definition| {
         if (definition.visibility.inDirect() or (has_lua and definition.visibility.inLua())) {
             var entry = definition;
-            if (core.registry.find(name)) |tool| {
+            if (reg.find(name)) |tool| {
                 if (tool.prompt_for) |build| {
                     entry.prompt = try build(tool, arena, entry.prompt, shown.tools);
                 }
@@ -883,7 +885,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         .record_summary => self.keepSummary(ctx),
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
-            core.registry.settle(&self.abort, tools_wait);
+            core.currentRegistry().settle(&self.abort, tools_wait);
             return .tools_ready;
         },
         .prepare => {
@@ -947,7 +949,8 @@ pub fn checkModel(self: *Session) Run.Model {
         }
     }
     ctx.now = now;
-    const over_limit = core.compaction.auto and compaction.overLimit(core.compaction, now.entry, self.context_tokens);
+    const comp = core.currentCompaction();
+    const over_limit = comp.auto and compaction.overLimit(comp, now.entry, self.context_tokens);
     return .{ .ready = .{ .over_limit = over_limit } };
 }
 
@@ -988,7 +991,7 @@ fn endTurn(self: *Session, ctx: *RunContext) void {
     defer hooks.end();
     const now = ctx.now;
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
-    core.registry.turnEnd(run, self.notifier());
+    core.currentRegistry().turnEnd(run, self.notifier());
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
@@ -1326,7 +1329,7 @@ pub const max_concurrent_calls: u32 = 16;
 /// as `agent`), up to `max_concurrent_calls`; otherwise one call.
 pub fn together(self: *const Session, calls: []const ToolCall) usize {
     if (calls.len == 0) return 0;
-    const registry = self.core.registry;
+    const registry = self.core.currentRegistry();
     const first = registry.find(calls[0].name) orelse return 1;
     const mode = first.concurrency();
     if (mode == .serial) return 1;
@@ -1370,14 +1373,14 @@ fn callContext(
         .call_summary = callSummary(batch.stream, call.id),
         .hidden = hidden,
         .depth = self.depth,
-        .tools = .{ .registry = core.registry, .ctx = batch, .allows = batchAllows },
+        .tools = .{ .registry = core.currentRegistry(), .ctx = batch, .allows = batchAllows },
         .seen = &self.seen,
         .agents = self.place.agents,
         .skills = if (self.place.prompt) |src| .{ .dirs = src.skills, .cache = src.skill_cache } else null,
         .output = if (hidden) null else self.outputSender(),
         .progress = if (hidden) null else self.progressSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),
-        .lua = core.lua,
+        .lua = core.currentLua(),
         .lua_runtime = core.luaRuntime(),
         .spill = self.core.spill,
         .metadata = run,
@@ -1416,8 +1419,9 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     const native_display = std.mem.eql(u8, item.mime, "image/png") or
         std.mem.eql(u8, item.mime, tools.content.mime_markdown) or
         std.mem.eql(u8, item.mime, tools.content.mime_plain);
-    if (!native_display and core.registry.hasConverter(item.mime, &display_targets)) {
-        if (core.registry.convert(
+    const reg = core.currentRegistry();
+    if (!native_display and reg.hasConverter(item.mime, &display_targets)) {
+        if (reg.convert(
             arena,
             self.metadata(),
             item.mime,
@@ -1562,7 +1566,7 @@ fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
     } else |_| {}
     const core = self.core;
     const change: DirectoryChange = .{ .old = old, .new = self.place.cwd };
-    core.registry.changeDirectory(self.metadata(), change, &self.abort, self.notifier());
+    core.currentRegistry().changeDirectory(self.metadata(), change, &self.abort, self.notifier());
 }
 
 fn realPathOf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
@@ -1605,6 +1609,39 @@ const left_places_max = 64;
 /// history of recently left places until the session ends.
 pub fn moveTo(self: *Session, cwd: []const u8) !void {
     if (std.mem.eql(u8, self.place.cwd, cwd)) return;
+    try self.swapPlace(cwd);
+}
+
+/// Replaces `self.place` with a fresh place for its current working directory,
+/// retaining the previous place in `self.left` for any active background jobs
+/// and updating `self.seen.cwd`.
+pub fn refreshPlace(self: *Session) void {
+    self.swapPlace(self.place.cwd) catch {}; // ziglint-ignore: Z026
+}
+
+/// Releases and removes stale places retained in `self.left`. Call only when
+/// no runs or background jobs can still reference them.
+pub fn pruneStaleLeft(self: *Session) void {
+    const core = self.core;
+    var dropped: [left_places_max]*Place = undefined;
+    var count: usize = 0;
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        var i: usize = 0;
+        while (i < self.left.items.len) {
+            if (self.left.items[i].stale) {
+                dropped[count] = self.left.orderedRemove(i);
+                count += 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for (dropped[0..count]) |place| core.leave(place);
+}
+
+fn swapPlace(self: *Session, cwd: []const u8) !void {
     const core = self.core;
     try self.left.ensureUnusedCapacity(core.gpa, 1);
     const place = try core.placeFor(cwd);
@@ -1927,7 +1964,7 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
         .run = ctx.metadata,
         .abort = ctx.abort,
     };
-    if (self.core.registry.checkCall(ctx.notify, arena, made)) |blocked| return .{ .done = blocked };
+    if (self.core.currentRegistry().checkCall(ctx.notify, arena, made)) |blocked| return .{ .done = blocked };
     return .allowed;
 }
 
@@ -1961,7 +1998,7 @@ pub const CallControls = struct {
         }
         for (batch.calls, batch.results, list) |call, outcome, *item| {
             const wire_id = try session.wireId(call.id);
-            const tool = core.registry.find(call.name);
+            const tool = core.currentRegistry().find(call.name);
             const can_bg = if (tool) |found| found.background != .never else false;
             item.* = .{
                 .wire_id = wire_id,
@@ -2052,7 +2089,7 @@ fn runCall(
     if (control) |ctrl| if (ctrl.stopped.isSet()) {
         return .{ .ran = tools.plainResult(arena, "[stopped by user]", true) };
     };
-    const found = core.registry.find(call.name);
+    const found = core.currentRegistry().find(call.name);
     const result = Registry.execute(ctx, arena, call.name, found, call.args_json);
     if (result.is_error and self.restart_interrupted.load(.acquire)) {
         return .{ .done = tools.plainResult(arena, restart_aborted, true) };
@@ -2074,7 +2111,7 @@ fn changeResult(
         .run = ctx.metadata,
         .abort = ctx.abort,
     };
-    return .{ .ran = self.core.registry.changeResult(ctx.notify, arena, made, result) };
+    return .{ .ran = self.core.currentRegistry().changeResult(ctx.notify, arena, made, result) };
 }
 
 /// `result` with a note at the end of its text, for the model, when files
@@ -2099,7 +2136,7 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     if (self.hides(stream, call.id)) return;
     const core = self.core;
     const gpa = core.gpa;
-    const tool = core.registry.find(call.name);
+    const tool = core.currentRegistry().find(call.name);
     const declared: []const tools.Action = if (tool) |found| found.actions else &.{};
     const can_bg = if (tool) |found| found.background != .never else false;
     const generic_count: usize = 1 + @as(usize, @intFromBool(can_bg));
@@ -2179,7 +2216,8 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const gpa = core.gpa;
     assert(ctx.summary == null);
     const now = ctx.now;
-    const limits = compaction.limits(core.compaction, now.entry);
+    const comp = core.currentCompaction();
+    const limits = compaction.limits(comp, now.entry);
     const at = compaction.cut(self.history.items(.message), limits.keep_recent) orelse {
         self.notify(
             if (why == .manual) .info else .err,
@@ -2189,7 +2227,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     };
     const writer = core.summaryWriter(now) orelse {
         var buffer: [256]u8 = undefined;
-        const model = core.compaction.model.?;
+        const model = comp.model.?;
         self.notify(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
             "cannot compact: its model is not available");
         return false;
@@ -2201,7 +2239,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const prompt = try self.buildPrompt(arena, self.metadataWith(writer), false);
     const messages = try arena.alloc(Message, at + 1);
     @memcpy(messages[0..at], self.history.items(.message)[0..at]);
-    messages[at] = .{ .user = .{ .text = try compaction.request(arena, core.compaction, ctx.instructions) } };
+    messages[at] = .{ .user = .{ .text = try compaction.request(arena, comp, ctx.instructions) } };
 
     core.setCompacting(self.id, true);
     defer core.setCompacting(self.id, false);
@@ -2635,9 +2673,9 @@ pub const Stream = struct {
         const ctx: tools.RenderContext = .{
             .cwd = session.place.cwd,
             .session = if (session.core.recorded()) session.core.id else null,
-            .tools = .{ .registry = core.registry, .ctx = session, .allows = Session.allows },
+            .tools = .{ .registry = core.currentRegistry(), .ctx = session, .allows = Session.allows },
         };
-        const rendered = try core.registry.renderCall(arena, ctx, name, args_json) orelse return .nothing;
+        const rendered = try core.currentRegistry().renderCall(arena, ctx, name, args_json) orelse return .nothing;
         const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;
         return .{ .view = .{
             .name = if (renamed) rendered.name else null,

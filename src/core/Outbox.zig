@@ -390,6 +390,7 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
         .job_start,
         .job_end,
         .job_remove,
+        .ui_options,
         .restart_pending,
         .restarting,
         .run_action,

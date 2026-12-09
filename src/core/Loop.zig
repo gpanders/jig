@@ -19,6 +19,7 @@ const Latch = @import("../base/Latch.zig");
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const wire = @import("../protocol/wire.zig");
 const replay_records = @import("replay.zig");
+const Vars = @import("Vars.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
 const ClientSink = protocol.Sink(protocol.Message, .blocking);
@@ -48,7 +49,12 @@ restarting_requester: ?u32 = null,
 restart_pending: bool = false,
 /// A forced restart is interrupting live work to exec immediately.
 restart_forced: bool = false,
-/// Last `restart_pending` reason sent to attached UIs.
+/// An in-place reload is currently being prepared on a worker task.
+reloading: bool = false,
+/// Retired reload generations wait for the next quiescent safe point.
+has_retired_reload: bool = false,
+/// Last `restart_pending` state and reason sent to attached UIs.
+restart_broadcast_state: protocol.RestartPending.State = .none,
 restart_reason_buf: [128]u8 = undefined,
 restart_reason_len: usize = 0,
 /// Every agent of the tree, the root first.
@@ -128,6 +134,10 @@ const Clients = struct {
         accept: []const []const u8 = &.{},
         /// UI actions declared in `attach.actions`. Owned.
         actions: []const actions.UiAction = &.{},
+        /// Default options JSON from `attach.options.text` for live reload. Owned.
+        raw_options: []const u8 = "",
+        /// Option map paths from `attach.option_maps` for live reload. Owned.
+        option_maps: []const []const u8 = &.{},
         /// Notices from its attach, for its first subscription. Owned.
         notes: []const Notice = &.{},
 
@@ -142,6 +152,8 @@ const Clients = struct {
             gpa.free(self.name);
             freeAccept(gpa, self.accept);
             actions.freeUiActions(gpa, self.actions);
+            gpa.free(self.raw_options);
+            freeAccept(gpa, self.option_maps);
             freeNotes(gpa, self.notes);
         }
     };
@@ -180,11 +192,17 @@ const Clients = struct {
         accept: []const []const u8 = &.{},
         /// UI actions declared in `attach.actions`. Owned until moved into `Ui`.
         actions: []const actions.UiAction = &.{},
+        /// Default options JSON from `attach.options.text`. Owned until moved into `Ui`.
+        raw_options: []const u8 = "",
+        /// Option map paths from `attach.option_maps`. Owned until moved into `Ui`.
+        option_maps: []const []const u8 = &.{},
 
         fn deinit(self: PendingAttach, gpa: Allocator) void {
             gpa.free(self.name);
             freeAccept(gpa, self.accept);
             actions.freeUiActions(gpa, self.actions);
+            gpa.free(self.raw_options);
+            freeAccept(gpa, self.option_maps);
         }
     };
 
@@ -270,11 +288,25 @@ const Clients = struct {
         name: []const u8,
         accept: []const []const u8,
         ui_actions: []const actions.UiAction,
+        raw_options: []const u8,
+        option_maps: []const []const u8,
     ) Allocator.Error!u32 {
         const owned_name = try gpa.dupe(u8, name);
         errdefer gpa.free(owned_name);
         const owned_actions = try actions.dupeUiActions(gpa, ui_actions);
         errdefer actions.freeUiActions(gpa, owned_actions);
+        const owned_options = try gpa.dupe(u8, raw_options);
+        errdefer gpa.free(owned_options);
+        const owned_maps = try gpa.alloc([]const u8, option_maps.len);
+        var copied_maps: usize = 0;
+        errdefer {
+            for (owned_maps[0..copied_maps]) |entry| gpa.free(entry);
+            gpa.free(owned_maps);
+        }
+        for (option_maps, owned_maps) |entry, *dst| {
+            dst.* = try gpa.dupe(u8, entry);
+            copied_maps += 1;
+        }
         const seq = self.attach_seq +% 1;
         try self.pending.append(gpa, .{
             .id = id,
@@ -283,6 +315,8 @@ const Clients = struct {
             .name = owned_name,
             .accept = accept,
             .actions = owned_actions,
+            .raw_options = owned_options,
+            .option_maps = owned_maps,
         });
         self.attach_seq = seq;
         return seq;
@@ -1109,6 +1143,8 @@ pub const Node = struct {
     resume_on_restart: bool = false,
     /// Whether this restored child agent must resume once startup completes.
     pending_resume: bool = false,
+    /// Whether this agent's `session.place` should be refreshed before its next turn.
+    pending_place_refresh: bool = false,
     activity_text: ?[]const u8 = null,
     retry: ?protocol.Retry = null,
     /// The activity that its last `activity` reported.
@@ -1437,6 +1473,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.publish();
     while (self.shouldContinue()) {
         self.unloadQuiescent();
+        self.maybeReclaimReload();
         const queues = .{ .requests = &core.inbox, .events = &core.events };
         const taken = core.doorbell.select(core.io, queues) catch |err| switch (err) {
             error.Canceled => unreachable,
@@ -1494,6 +1531,15 @@ pub fn main(core: *Core, root: *Session) void {
                 };
                 self.received(target, posted.message);
             },
+            .reload_ready => |ready| {
+                self.workers.ended();
+                self.finishReload(ready);
+            },
+            .ui_reloaded => |reloaded| {
+                defer reloaded.deinit(core.gpa);
+                self.workers.ended();
+                self.finishUiReload(reloaded);
+            },
             .attached => |attached| {
                 defer attached.deinit(core.gpa);
                 self.workers.ended();
@@ -1549,6 +1595,10 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 const moved = self.moving.?;
                 self.moving = null;
+                if (moved.pending_place_refresh) {
+                    moved.pending_place_refresh = false;
+                    if (moved.session) |session| session.refreshPlace();
+                }
                 if (!self.stopping and !moved.manual_compact) {
                     if (moved.queued.items.len > 0) {
                         self.advanceAgent(moved, .{ .prompted = @intCast(moved.queued.items.len) });
@@ -1889,7 +1939,7 @@ fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
     if (jid == 0) return;
     const updated = self.core.jobs.updateProgress(self.core.gpa, jid, text) orelse return;
     if (updated.call_id.len == 0) return updated.deinit(self.core.gpa);
-    if (self.core.registry.hasRenderProgress(updated.tool)) {
+    if (self.core.currentRegistry().hasRenderProgress(updated.tool)) {
         self.dispatchRenderProgress(.{
             .agent = updated.agent,
             .job_id = updated.job_id,
@@ -2547,7 +2597,7 @@ fn childCount(self: *const Loop) usize {
 
 /// Whether non-quiescent child agents have reached `jig.limits.agents`.
 fn atAgentLimit(self: *const Loop) bool {
-    const limit = self.core.limits.agents orelse return false;
+    const limit = self.core.currentLimits().agents orelse return false;
     return self.childCount() >= limit;
 }
 
@@ -2930,15 +2980,33 @@ fn shouldResumeAgent(agent: *const Node) bool {
 }
 
 fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
-    if (req.cancel) {
-        if (self.restart_forced) return self.fail(reply, .busy);
-        if (self.restart_pending) {
-            self.clearRestartState(true);
-            self.broadcastUis(.{ .restart_pending = "" }, null);
-        }
-        self.answer(reply, .{ .restart = .{ .cancelled = true } });
-        return;
+    switch (req.mode) {
+        .cancel => {
+            if (self.restart_forced) return self.fail(reply, .busy);
+            if (self.restart_pending) {
+                self.clearRestartState(true);
+                self.broadcastUis(.{ .restart_pending = .{ .state = .none } }, null);
+            }
+            self.answer(reply, .{ .restart = .{ .outcome = .cancelled } });
+            return;
+        },
+        .auto => {
+            if (self.reloading) return self.fail(reply, .busy);
+            if (!self.restart_pending and !self.isRestarting()) {
+                if (self.core.reload != null) {
+                    if (self.workers.start(self.core.io, Core.prepareReload, .{ self.core, reply })) {
+                        self.reloading = true;
+                        return;
+                    } else |_| {}
+                }
+            }
+            self.handleRestartExec(reply, false);
+        },
+        .force => self.handleRestartExec(reply, true),
     }
+}
+
+fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (self.core.restart == null) return self.fail(reply, .restart_failed);
     if (self.atSafePoint()) {
         self.beginRestart(reply);
@@ -2946,7 +3014,7 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
     }
 
     self.restart_pending = true;
-    if (req.force) {
+    if (force) {
         self.forceForRestart();
     } else {
         self.tree.list.lockPointers();
@@ -2959,10 +3027,133 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
     }
 
     var reason_buf: [128]u8 = undefined;
+    const state: protocol.RestartPending.State = if (self.restart_forced) .forcing else .waiting;
     const reason = self.formatRestartReason(&reason_buf);
     const copy = self.core.gpa.dupe(u8, reason) catch "";
-    self.answer(reply, .{ .restart = .{ .pending = true, .reason = copy } });
-    self.broadcastRestartPending(reason);
+    self.answer(reply, .{ .restart = .{ .outcome = .pending, .reason = copy } });
+    self.broadcastRestartPending(state, reason);
+}
+
+fn finishReload(self: *Loop, event: Core.ReloadReady) void {
+    self.reloading = false;
+    const reload = self.core.reload orelse {
+        self.handleRestartExec(event.reply, false);
+        return;
+    };
+    const ready = switch (event.outcome) {
+        .needs_exec => {
+            if (self.stopping) return self.fail(event.reply, .busy);
+            self.handleRestartExec(event.reply, false);
+            return;
+        },
+        .ready => |value| value,
+    };
+    if (self.stopping) {
+        reload.discard(reload.ctx, ready.token);
+        return self.fail(event.reply, .busy);
+    }
+
+    const core = self.core;
+    const old_vars = core.vars;
+    if (core.caller) |old_caller| if (old_caller.set_changed) |set| set(old_caller.ctx, null);
+    if (old_vars) |vars| vars.changed = null;
+
+    core.setRegistry(ready.registry);
+    core.vars = ready.vars;
+    core.caller = ready.caller;
+    if (core.caller) |next_caller| if (next_caller.set_changed) |set| {
+        set(next_caller.ctx, .{ .ctx = core, .notify = Core.actionsChanged });
+    };
+    if (core.vars) |next_vars| next_vars.changed = .{ .ctx = core, .notify = Core.published };
+    core.setSettings(ready.compaction, ready.limits, ready.lua);
+    core.invalidatePlaces(ready.first_place);
+    reload.activate(reload.ctx, ready.token);
+    self.has_retired_reload = true;
+
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| {
+        if (agent.session) |session| {
+            if (agent.isActive() or agent.compacting or self.moving == agent) {
+                agent.pending_place_refresh = true;
+            } else {
+                agent.pending_place_refresh = false;
+                session.refreshPlace();
+            }
+        }
+    }
+
+    for (ready.notices) |notice| self.sendNotice(notice.kind, notice.text);
+    if (self.refreshCustomActions()) {
+        for (self.tree.all()) |agent| self.sendActions(agent);
+    }
+    if (Vars.diff(core.gpa, old_vars, core.vars)) |changed| {
+        if (changed.len > 0) self.send(.{ .vars = .{ .text = changed } }) else core.gpa.free(changed);
+    } else |_| {}
+
+    self.refreshAttachedUis();
+    self.answer(event.reply, .{ .restart = .{ .outcome = .reloaded } });
+}
+
+fn maybeReclaimReload(self: *Loop) void {
+    if (!self.has_retired_reload or !self.atSafePoint()) return;
+    const reload = self.core.reload orelse {
+        self.has_retired_reload = false;
+        return;
+    };
+    const reclaim = reload.reclaim orelse {
+        self.has_retired_reload = false;
+        return;
+    };
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
+    for (self.tree.all()) |agent| {
+        if (agent.pending_place_refresh) {
+            agent.pending_place_refresh = false;
+            if (agent.session) |session| session.refreshPlace();
+        }
+        if (agent.session) |session| session.pruneStaleLeft();
+    }
+    if (reclaim(reload.ctx)) self.has_retired_reload = false;
+}
+
+fn refreshAttachedUis(self: *Loop) void {
+    const core = self.core;
+    const gpa = core.gpa;
+    self.clients.uis.lockPointers();
+    defer self.clients.uis.unlockPointers();
+    for (self.clients.uis.items) |ui| {
+        if (ui.raw_options.len == 0 and ui.actions.len == 0) continue;
+        const task = Core.UiReload.create(
+            gpa,
+            ui.peer.serial,
+            ui.name,
+            ui.raw_options,
+            ui.option_maps,
+        ) catch continue;
+        if (self.workers.start(core.io, Core.runUiReload, .{ core, task })) |_| {} else |_| {
+            task.deinit(gpa);
+        }
+    }
+}
+
+fn finishUiReload(self: *Loop, reloaded: Core.UiReloaded) void {
+    const gpa = self.core.gpa;
+    if (reloaded.options.len == 0 and reloaded.notices.len == 0) return;
+    for (self.clients.uis.items) |ui| {
+        if (ui.peer.serial != reloaded.serial) continue;
+        if (reloaded.options.len > 0) {
+            if (gpa.dupe(u8, reloaded.options)) |copy| {
+                ui.peer.send(.{ .ui_options = .{ .text = copy } }, .exempt);
+            } else |_| ui.peer.lose(.ui_options);
+        }
+        for (reloaded.notices) |notice| {
+            if (gpa.dupe(u8, notice.text)) |text| {
+                ui.peer.send(.{ .notice = .{ .kind = notice.kind, .text = text } }, .exempt);
+            } else |_| ui.peer.lose(.notice);
+        }
+        return;
+    }
 }
 
 fn forceForRestart(self: *Loop) void {
@@ -3019,7 +3210,8 @@ fn tryPendingRestart(self: *Loop) void {
     if (!self.atSafePoint()) {
         self.maybeSignalRestartYield();
         var reason_buf: [128]u8 = undefined;
-        self.broadcastRestartPending(self.formatRestartReason(&reason_buf));
+        const state: protocol.RestartPending.State = if (self.restart_forced) .forcing else .waiting;
+        self.broadcastRestartPending(state, self.formatRestartReason(&reason_buf));
         return;
     }
     self.beginRestart(null);
@@ -3030,11 +3222,12 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
     self.core.jobs.setRestartYield(false);
     self.flushPendingForRestart();
     self.restart_pending = false;
+    self.restart_broadcast_state = .none;
     self.restart_reason_len = 0;
 
     if (self.core.restart.?.pause) |pause| pause(self.core.restart.?.ctx);
     if (reply) |direct| {
-        self.answer(direct, .{ .restart = .{ .pending = false } });
+        self.answer(direct, .{ .restart = .{ .outcome = .restarting } });
         self.broadcastUis(.restarting, direct.to.serial);
         self.restarting_requester = direct.to.serial;
     } else {
@@ -3073,7 +3266,7 @@ fn flushPendingForRestart(self: *Loop) void {
 }
 
 fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
-    if (self.restart_forced) return "forcing restart";
+    if (self.restart_forced) return "";
     const blocking_jobs = self.core.jobs.runningNonAgent();
     const busy_run = self.anyRuns() or self.anyCompacting();
     if (busy_run and blocking_jobs == 0) return "end of turn";
@@ -3086,12 +3279,17 @@ fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     return "current operation";
 }
 
-fn broadcastRestartPending(self: *Loop, reason: []const u8) void {
-    if (std.mem.eql(u8, self.restart_reason_buf[0..self.restart_reason_len], reason)) return;
+fn broadcastRestartPending(self: *Loop, state: protocol.RestartPending.State, reason: []const u8) void {
+    if (self.restart_broadcast_state == state and
+        std.mem.eql(u8, self.restart_reason_buf[0..self.restart_reason_len], reason))
+    {
+        return;
+    }
     const len = @min(reason.len, self.restart_reason_buf.len);
     @memcpy(self.restart_reason_buf[0..len], reason[0..len]);
     self.restart_reason_len = len;
-    self.broadcastUis(.{ .restart_pending = reason }, null);
+    self.restart_broadcast_state = state;
+    self.broadcastUis(.{ .restart_pending = .{ .state = state, .reason = reason } }, null);
 }
 
 fn broadcastUis(self: *Loop, message: protocol.Message, except_serial: ?u32) void {
@@ -3161,6 +3359,7 @@ fn recordRestartJournals(self: *Loop) void {
 fn clearRestartState(self: *Loop, resume_paused: bool) void {
     self.restart_pending = false;
     self.restart_forced = false;
+    self.restart_broadcast_state = .none;
     self.restart_reason_len = 0;
     self.core.jobs.setWatchSafeWait(false);
     self.core.jobs.setRestartYield(false);
@@ -3553,7 +3752,16 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
     }
     var req = request;
     const accept = req.accept;
-    const seq = self.clients.queueAttach(gpa, id, reply.to, req.name, accept, req.actions) catch {
+    const seq = self.clients.queueAttach(
+        gpa,
+        id,
+        reply.to,
+        req.name,
+        accept,
+        req.actions,
+        req.options.text,
+        req.option_maps,
+    ) catch {
         (Request{ .id = id, .method = .{ .attach = req } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
@@ -3653,12 +3861,17 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
         .name = pending.name,
         .accept = pending.accept,
         .actions = pending.actions,
+        .raw_options = pending.raw_options,
+        .option_maps = pending.option_maps,
         .notes = notes,
     });
     self.syncAttachedUis();
-    if (self.restart_pending and self.restart_reason_len > 0) {
+    if (self.restart_pending and self.restart_broadcast_state != .none) {
         if (gpa.dupe(u8, self.restart_reason_buf[0..self.restart_reason_len])) |copy| {
-            pending.peer.send(.{ .restart_pending = copy }, .exempt);
+            pending.peer.send(.{ .restart_pending = .{
+                .state = self.restart_broadcast_state,
+                .reason = copy,
+            } }, .exempt);
         } else |_| pending.peer.lose(.restart_pending);
     }
     if (self.clients.isSubscriber(pending.peer.serial)) {
@@ -4519,14 +4732,14 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
     for (commands, 0..) |command, index| switch (command) {
         .run_hooks => |hooks| switch (hooks) {
             .start => {
-                if (!core.registry.hasRunStart()) return .{ .hooks_ran = .start };
+                if (!core.currentRegistry().hasRunStart()) return .{ .hooks_ran = .start };
                 const session = agent.session.?;
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
                 return null;
             },
             .before_end => {
-                if (agent.machine.out_of_memory or !core.registry.hasBeforeRunEnd()) {
+                if (agent.machine.out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 }
                 const run = agent.session.?.metadata();
@@ -4536,7 +4749,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 return null;
             },
             .end => {
-                if (!core.registry.hasRunEnd()) return .{ .hooks_ran = .end };
+                if (!core.currentRegistry().hasRunEnd()) return .{ .hooks_ran = .end };
                 const session = agent.session.?;
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workEnd, args) catch return .{ .hooks_ran = .end };
@@ -4590,7 +4803,13 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 if (agent.parent == null) self.sendNotice(.err, "out of memory");
             },
         },
-        .quiesced => self.quiesced(agent),
+        .quiesced => {
+            if (agent.pending_place_refresh) {
+                agent.pending_place_refresh = false;
+                if (agent.session) |session| session.refreshPlace();
+            }
+            self.quiesced(agent);
+        },
         .run => |run_cmd| {
             if (self.executeRun(agent, run_cmd, commands[index + 1 ..])) |event| return event;
         },
@@ -4606,11 +4825,15 @@ fn executeRun(
 ) ?Agent.Event {
     switch (command) {
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
+            if (command == .prepare and agent.pending_place_refresh) {
+                agent.pending_place_refresh = false;
+                if (agent.session) |session| session.refreshPlace();
+            }
             if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
         .end_turn => {
-            if (!self.core.registry.hasTurnEnd()) return .{ .run = .turn_ended };
+            if (!self.core.currentRegistry().hasTurnEnd()) return .{ .run = .turn_ended };
             if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
@@ -4731,7 +4954,7 @@ fn workBatch(agent: *Node, session: *Session) void {
 }
 
 fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
-    core.registry.runStart(run, agent.abort, notify);
+    core.currentRegistry().runStart(run, agent.abort, notify);
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
 
@@ -4740,7 +4963,7 @@ fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Con
     defer arena_state.deinit();
     var returned: std.ArrayList([]const u8) = .empty;
     const arena = arena_state.allocator();
-    core.registry.beforeRunEnd(
+    core.currentRegistry().beforeRunEnd(
         arena,
         run,
         agent.abort,
@@ -4757,7 +4980,7 @@ fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Con
 }
 
 fn workEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
-    core.registry.runEnd(run, notify);
+    core.currentRegistry().runEnd(run, notify);
     core.events.putUncancelable(core.io, .{ .done = agent }) catch unreachable;
 }
 
@@ -5223,7 +5446,7 @@ fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) 
     };
     self.syncCwd(agent);
     self.answer(reply, .change_dir);
-    if (!core.registry.hasChangeDirectory()) return;
+    if (!core.currentRegistry().hasChangeDirectory()) return;
     const change: DirectoryChange = .{ .old = old, .new = session.place.cwd };
     self.change_dir_abort.reset();
     self.moving = agent;
@@ -5236,7 +5459,7 @@ fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) 
 /// Runs the `change_directory` hooks for an agent's move. Another `change_dir`
 /// cannot run until they end, so `change` stays valid.
 fn workChangeDirectory(core: *Core, session: *Session, change: DirectoryChange, abort: *const Latch) void {
-    core.registry.changeDirectory(session.metadata(), change, abort, session.notifier());
+    core.currentRegistry().changeDirectory(session.metadata(), change, abort, session.notifier());
     core.events.putUncancelable(core.io, .worked) catch unreachable;
 }
 

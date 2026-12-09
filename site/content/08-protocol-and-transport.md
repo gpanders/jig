@@ -43,7 +43,7 @@ Three requests serve distinct roles:
 - Agents: `agent_start`, `agent_update`.
 - Jobs: `job_start`, `job_end`, `job_remove`.
 - Dialogs: `dialog_open`, `dialog_close`.
-- Restart: `restart_pending`, `restarting`.
+- Restart: `ui_options`, `restart_pending`, `restarting`.
 - UI actions: `run_action`.
 
 A message for the subscribers of an agent is tagged with that agent. A child agent's tool calls stay in its own transcript. `tool_call.parent` identifies the enclosing call for nested calls (such as tool calls made inside a `lua` script), while `Agent.call` records the tool call that spawned a child agent. Prompt messages carry `from` (the sender's agent id, or empty for the user).

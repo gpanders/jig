@@ -236,6 +236,7 @@ fn reachable(comptime unions: anytype) []const type {
 }
 
 fn declarations(comptime types: []const type) []const type {
+    @setEvalBranchQuota(500_000);
     var named: []const type = &.{};
     for (types) |T| {
         if (!isNamed(T) and customType(T) == null) continue;

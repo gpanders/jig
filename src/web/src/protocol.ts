@@ -71,6 +71,10 @@ export type IdleReason = "completed" | "interrupted" | "failed" | "paused";
 
 export interface Retry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
 
+export interface RestartPending { state: RestartPendingState; reason: string }
+
+export type RestartPendingState = "none" | "waiting" | "forcing";
+
 export interface UiAction { name: string }
 
 export interface ReplayRequest { agent?: string; before?: number | null; limit?: number | null }
@@ -83,7 +87,9 @@ export interface Choice { index: number; text?: string | null }
 
 export interface SandboxRun { command: string; args?: Array<string>; cwd?: string; call?: number }
 
-export interface RestartRequest { force?: boolean; cancel?: boolean }
+export interface RestartRequest { mode?: RestartRequestMode }
+
+export type RestartRequestMode = "auto" | "force" | "cancel";
 
 export interface Attached { session: Session; options: unknown; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
 
@@ -101,7 +107,9 @@ export interface Checked { verdict: CheckedVerdict; path: string; profile: strin
 
 export type CheckedVerdict = "allow" | "deny";
 
-export interface RestartResult { pending: boolean; cancelled: boolean; reason: string }
+export interface RestartResult { outcome: RestartResultOutcome; reason: string }
+
+export type RestartResultOutcome = "restarting" | "pending" | "cancelled" | "reloaded";
 
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string }
 
@@ -157,7 +165,8 @@ export interface Notifications {
   retry: { agent: string; retry: Retry | null };
   prompt_start: { id: number; time: number };
   prompts_returned: { count: number; text: string; images: Array<Image> };
-  restart_pending: string;
+  ui_options: unknown;
+  restart_pending: RestartPending;
   restarting: null;
   run_action: { name: string; args: unknown };
 }

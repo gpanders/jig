@@ -46,12 +46,12 @@
 
 <footer>
   <Jobs />
-  {#if connection.restartPending}
+  {#if connection.restartPending.state !== "none"}
     <div class="restart">
-      {#if connection.restartPending === "forcing restart"}
+      {#if connection.restartPending.state === "forcing"}
         <span>Restarting now…</span>
       {:else}
-        <span>Pending restart ({connection.restartPending})</span>
+        <span>Pending restart ({connection.restartPending.reason})</span>
         <button type="button" onclick={() => cancelReload(connection)}>Cancel</button>
         <button type="button" onclick={() => reloadAll(true, connection)}>Restart now</button>
       {/if}

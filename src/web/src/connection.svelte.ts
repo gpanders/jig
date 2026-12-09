@@ -3,7 +3,7 @@ import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
-import type { Agent, Attached, Dialog, Job, Level, Session, SessionChoice } from "./protocol.ts";
+import type { Agent, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
@@ -31,7 +31,7 @@ export class Connection {
   runs = $state(new SvelteMap<string, AgentRun>());
   /** Replaces the status line, for states of the connection. */
   line = $state<{ text: string; kind: string } | null>({ text: "connecting", kind: "" });
-  restartPending = $state("");
+  restartPending = $state<RestartPending>({ state: "none", reason: "" });
   /** The feeds by agent ID, one for each agent that a pane shows. */
   readonly feeds = new SvelteMap<string, Feed>();
   /** Whether the core attached, so that subscriptions go to it. */
@@ -148,7 +148,7 @@ export class Connection {
   /** Starts again before the core attaches, as on a new event stream. */
   reset() {
     this.#live = false;
-    this.restartPending = "";
+    this.restartPending = { state: "none", reason: "" };
     this.dialogs = [];
     for (const feed of this.feeds.values()) feed.clear();
   }
@@ -282,7 +282,14 @@ export class Connection {
       }
       case "dialog_open": this.#openDialog(message.params); break;
       case "dialog_close": this.dialogs = this.dialogs.filter((dialog) => dialog.id !== message.params); break;
-      case "restart_pending": this.restartPending = message.params || ""; break;
+      case "ui_options": {
+        const { options, invalid } = readOptions(message.params);
+        app.options = options;
+        app.optionsLoaded = true;
+        for (const text of invalid) this.note("err", text);
+        break;
+      }
+      case "restart_pending": this.restartPending = message.params; break;
       case "agent_start":
       case "agent_update": {
         const key = rootId(message.params.id);

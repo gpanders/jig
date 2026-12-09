@@ -503,17 +503,18 @@ pub fn sandboxFor(
         );
         const base_policy = try arena.create(sandbox.Policy);
         base_policy.* = policy;
+        const initial_rules = try arena.create(shims.Rules);
+        initial_rules.* = .{ .commands = commands, .judge = inputs.judge };
         const policies = try arena.create(shims.Policies);
         policies.* = .{
             .io = io,
             .base = base_specs,
-            .commands = commands,
+            .rules = .init(initial_rules),
             .places = places,
             .root = dir,
             .bin = try std.Io.Dir.path.join(arena, &.{ dir, "bin" }),
             .env = inputs.environ,
             .base_policy = base_policy,
-            .judge = inputs.judge,
             .calls = calls,
         };
         if (shims.Shims.create(gpa, io, staged, policies.bin, resolved.names, policies.decider())) |set| {
@@ -642,6 +643,387 @@ pub fn commandEnviron(
     try copy.put("PATH", if (path.len == 0) dir else try arena.print("{s}:{s}", .{ dir, path }));
     return sandbox.environ(arena, &copy, policy);
 }
+
+pub const BinaryFingerprint = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime_ns: i96,
+    hash: [std.crypto.hash.sha2.Sha256.digest_length]u8,
+
+    pub fn capture(io: std.Io, path: []const u8) !BinaryFingerprint {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        const st = try file.stat(io);
+        return .{
+            .inode = st.inode,
+            .size = st.size,
+            .mtime_ns = st.mtime.nanoseconds,
+            .hash = try hashFile(io, file),
+        };
+    }
+
+    pub fn matches(self: BinaryFingerprint, io: std.Io, path: []const u8) bool {
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+        defer file.close(io);
+        const st = file.stat(io) catch return false;
+        if (st.inode != self.inode or st.size != self.size) return false;
+        if (st.mtime.nanoseconds == self.mtime_ns) return true;
+        const current = hashFile(io, file) catch return false;
+        return std.mem.eql(u8, &self.hash, &current);
+    }
+
+    fn hashFile(io: std.Io, file: std.Io.File) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var buf: [64 * 1024]u8 = undefined;
+        var reader = file.reader(io, &buf);
+        while (true) {
+            const slice = reader.interface.take(buf.len) catch |err| switch (err) {
+                error.EndOfStream => {
+                    const rest = reader.interface.buffered();
+                    if (rest.len > 0) hasher.update(rest);
+                    break;
+                },
+                error.ReadFailed => return reader.err orelse error.ReadFailed,
+            };
+            hasher.update(slice);
+        }
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        return digest;
+    }
+};
+
+pub fn processSettingsEqual(a: extension.Host.Settings, b: extension.Host.Settings) bool {
+    return deepEql(a.sandbox, b.sandbox) and
+        deepEql(a.providers, b.providers) and
+        deepEql(a.auth, b.auth) and
+        deepEql(a.mcp, b.mcp);
+}
+
+fn deepEql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    if (T == config.Catalog) {
+        return std.mem.eql(u8, a.url, b.url) and (a.parse != null) == (b.parse != null);
+    }
+    if (T == sandbox.Command) {
+        return std.mem.eql(u8, a.name, b.name) and (a.decision == .deny) == (b.decision == .deny);
+    }
+    switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum", .void => return a == b,
+        .optional => {
+            if (a == null and b == null) return true;
+            if (a == null or b == null) return false;
+            return deepEql(a.?, b.?);
+        },
+        .pointer => |ptr| {
+            if (ptr.size == .slice) {
+                if (ptr.child == u8) return std.mem.eql(u8, a, b);
+                if (a.len != b.len) return false;
+                for (a, b) |x, y| if (!deepEql(x, y)) return false;
+                return true;
+            }
+            return a == b;
+        },
+        .array => {
+            for (a, b) |x, y| if (!deepEql(x, y)) return false;
+            return true;
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names) |field_name| {
+                if (!deepEql(@field(a, field_name), @field(b, field_name))) return false;
+            }
+            return true;
+        },
+        .@"union" => |info| {
+            const Tag = info.tag_type.?;
+            const tag_a: Tag = a;
+            const tag_b: Tag = b;
+            if (tag_a != tag_b) return false;
+            switch (a) {
+                inline else => |val_a, tag| {
+                    return deepEql(val_a, @field(b, @tagName(tag)));
+                },
+            }
+        },
+        else => @compileError("unsupported type in deepEql: " ++ @typeName(T)),
+    }
+}
+
+pub const Reloader = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    cwd: []const u8,
+    config_dir: ?[]const u8,
+    init_path: ?[]const u8,
+    exe: []const u8,
+    docs_dir: ?[]const u8,
+    docs_section: []const u8,
+    sandbox_section: []const u8,
+    defaults: extension.Host.Settings,
+    agent_dirs: []const []const u8,
+    initial_settings: extension.Host.Settings,
+    fingerprint: ?BinaryFingerprint,
+    skill_cache: *FileCache,
+    context_cache: *FileCache,
+    limits: ?*const sandbox.Sandbox = null,
+    servers: ?*mcp.Servers = null,
+    session_env: *SessionEnv,
+    shim_set: ?*shims.Shims = null,
+    initial_host: ?*extension.Host = null,
+    core: ?*Core = null,
+    active_gen: ?*Generation = null,
+    retired: std.ArrayList(*Generation) = .empty,
+
+    pub const max_retired_generations: usize = 16;
+
+    const Generation = struct {
+        arena: std.heap.ArenaAllocator,
+        host: ?*extension.Host = null,
+        registry: Registry = undefined,
+        prompt_source: system_prompt.Source = undefined,
+        agent_kinds: tools.agent.Agents = .{},
+        first_place: Place = undefined,
+        shim_rules: shims.Rules = .{},
+        skill_specs: []const []const u8 = &.{},
+        agent_settings: []const agents.Named = &.{},
+        notices: []const protocol.Notice = &.{},
+
+        fn stopHost(self: *Generation) void {
+            if (self.host) |h| {
+                h.stopTimers();
+                h.sink = null;
+                h.core = .{};
+                h.jobs = null;
+                h.tool_registry = null;
+            }
+        }
+
+        fn destroy(self: *Generation, gpa: std.mem.Allocator) void {
+            if (self.host) |h| {
+                self.stopHost();
+                h.destroy();
+            }
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
+    };
+
+    pub fn hook(self: *Reloader) Core.Reload {
+        return .{
+            .ctx = self,
+            .prepare = prepare,
+            .activate = activate,
+            .discard = discard,
+            .reclaim = reclaim,
+        };
+    }
+
+    pub fn stop(self: *Reloader) void {
+        if (self.active_gen) |gen| gen.stopHost();
+        for (self.retired.items) |gen| gen.stopHost();
+    }
+
+    pub fn deinit(self: *Reloader) void {
+        if (self.active_gen) |gen| gen.destroy(self.gpa);
+        for (self.retired.items) |gen| gen.destroy(self.gpa);
+        self.retired.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
+        const self: *Reloader = @ptrCast(@alignCast(ctx));
+        const fp = self.fingerprint orelse return .needs_exec;
+        if (!fp.matches(self.io, self.exe)) return .needs_exec;
+        const core = self.core orelse return .needs_exec;
+        if (self.retired.items.len >= max_retired_generations) return .needs_exec;
+
+        try self.retired.ensureUnusedCapacity(self.gpa, 1);
+        const gen = try self.gpa.create(Generation);
+        gen.* = .{ .arena = .init(self.gpa) };
+        errdefer gen.destroy(self.gpa);
+        const arena = gen.arena.allocator();
+
+        const settings = (try self.loadGenerationHost(gen, arena)) orelse {
+            gen.destroy(self.gpa);
+            return .needs_exec;
+        };
+        if (!processSettingsEqual(self.initial_settings, settings)) {
+            gen.destroy(self.gpa);
+            return .needs_exec;
+        }
+        try self.populateGenerationPrompt(gen, arena, core, settings);
+
+        return .{ .ready = .{
+            .token = gen,
+            .registry = &gen.registry,
+            .first_place = &gen.first_place,
+            .vars = if (gen.host) |h| &h.vars else null,
+            .caller = if (gen.host) |h| h.caller() else null,
+            .compaction = settings.compaction,
+            .limits = settings.limits,
+            .lua = settings.lua,
+            .notices = gen.notices,
+        } };
+    }
+
+    fn loadGenerationHost(
+        self: *Reloader,
+        gen: *Generation,
+        arena: std.mem.Allocator,
+    ) anyerror!?extension.Host.Settings {
+        const init_source: ?[]const u8 = if (self.init_path) |path| std.Io.Dir.cwd().readFileAlloc(
+            self.io,
+            path,
+            arena,
+            .limited(16 * 1024 * 1024),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => null,
+            else => return null,
+        } else null;
+
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(gen.agent_kinds.tool());
+        try builder.register(gen.agent_kinds.messageTool());
+        try builder.register(gen.agent_kinds.interruptTool());
+
+        var settings = self.defaults;
+        if (init_source) |source| {
+            const lua_host = try bootstrapHost(
+                self.gpa,
+                arena,
+                self.io,
+                self.environ,
+                self.cwd,
+                self.config_dir.?,
+                self.exe,
+                self.docs_dir,
+                &builder,
+                self.defaults,
+                source,
+            );
+            gen.host = lua_host;
+            settings = try lua_host.readSettings(arena, self.defaults);
+        }
+        gen.registry = builder.registry();
+        if (self.servers) |found| gen.registry.dynamic = found.dynamic();
+        if (gen.host) |lua_host| lua_host.tool_registry = &gen.registry;
+        return settings;
+    }
+
+    fn populateGenerationPrompt(
+        self: *Reloader,
+        gen: *Generation,
+        arena: std.mem.Allocator,
+        core: *Core,
+        settings: extension.Host.Settings,
+    ) anyerror!void {
+        var notices: std.ArrayList(protocol.Notice) = .empty;
+        if (gen.host) |lua_host| for (lua_host.notices.items) |notice| {
+            try notices.append(arena, .{
+                .kind = switch (notice.level) {
+                    .info => .info,
+                    .warning => .warning,
+                    .err => .err,
+                },
+                .text = try arena.dupe(u8, notice.text),
+            });
+        };
+
+        const found_agents = try findAgents(
+            arena,
+            self.io,
+            self.environ,
+            self.cwd,
+            self.agent_dirs,
+            settings.agents,
+        );
+        for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+
+        const skill_dirs = try resources.expand(arena, self.environ, self.cwd, settings.resources.skills);
+        const found_skills = try skills.find(arena, self.io, self.skill_cache, skill_dirs);
+        for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+
+        gen.prompt_source = .{
+            .io = self.io,
+            .cwd = self.cwd,
+            .config_dir = self.config_dir,
+            .context = settings.resources.context,
+            .context_cache = self.context_cache,
+            .skills = skill_dirs,
+            .skill_cache = self.skill_cache,
+            .agents = try agents.section(arena, found_agents.definitions),
+            .docs = self.docs_section,
+            .sandbox = self.sandbox_section,
+        };
+        gen.agent_kinds.definitions = found_agents.definitions;
+        gen.agent_kinds.root_agent = found_agents.root;
+        gen.agent_kinds.spawner = core.spawner();
+        gen.first_place = .{
+            .cwd = self.cwd,
+            .prompt = &gen.prompt_source,
+            .agents = &gen.agent_kinds,
+            .sandbox = self.limits,
+            .users = 0,
+        };
+        gen.skill_specs = settings.resources.skills;
+        gen.agent_settings = settings.agents;
+        gen.shim_rules = .{
+            .commands = if (settings.sandbox) |spec| spec.commands else &.{},
+            .judge = if (gen.host) |h| h.judge() else null,
+        };
+        gen.notices = notices.items;
+
+        if (gen.host) |lua_host| {
+            lua_host.sink = core.notifier();
+            lua_host.core = .from(core);
+            lua_host.jobs = core.jobs;
+            const sock = try core.socketPath(arena);
+            if (sock.len > 0) try lua_host.setPath("socket", sock);
+        }
+    }
+
+    fn activate(ctx: *anyopaque, token: *anyopaque) void {
+        const self: *Reloader = @ptrCast(@alignCast(ctx));
+        const gen: *Generation = @ptrCast(@alignCast(token));
+        if (self.active_gen) |prev| {
+            if (prev.host) |h| h.stopTimers();
+            self.retired.appendAssumeCapacity(prev);
+        } else if (self.initial_host) |h| {
+            h.stopTimers();
+        }
+        self.active_gen = gen;
+        const core = self.core.?;
+        core.places_lock.lockUncancelable(self.io);
+        self.session_env.prompt_source = &gen.prompt_source;
+        self.session_env.skill_specs = gen.skill_specs;
+        self.session_env.agent_settings = gen.agent_settings;
+        core.places_lock.unlock(self.io);
+        if (self.shim_set) |set| {
+            const policies: *shims.Policies = @ptrCast(@alignCast(set.decider.ctx));
+            policies.swapRules(&gen.shim_rules);
+        }
+        if (gen.host) |h| h.startTimers();
+    }
+
+    fn reclaim(ctx: *anyopaque) bool {
+        const self: *Reloader = @ptrCast(@alignCast(ctx));
+        if (self.shim_set) |set| {
+            const policies: *shims.Policies = @ptrCast(@alignCast(set.decider.ctx));
+            if (policies.inFlight() > 0) return false;
+        }
+        for (self.retired.items) |gen| gen.destroy(self.gpa);
+        self.retired.clearRetainingCapacity();
+        return true;
+    }
+
+    fn discard(ctx: *anyopaque, token: *anyopaque) void {
+        const self: *Reloader = @ptrCast(@alignCast(ctx));
+        const gen: *Generation = @ptrCast(@alignCast(token));
+        gen.destroy(self.gpa);
+    }
+};
 
 pub const Replacer = struct {
     io: std.Io,
@@ -973,6 +1355,7 @@ pub const Catalogs = struct {
 
 pub const CoreSetup = struct {
     replacer: *Replacer,
+    reloader: ?*Reloader = null,
     auth_commands: ?*auth.Commands = null,
     catalogs: ?*Catalogs = null,
     models: []const models.Entry,
@@ -1034,6 +1417,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .used = if (options.earlier.*) |loaded_session| loaded_session.used else .{},
         .last_request = if (options.earlier.*) |loaded_session| loaded_session.last_request else null,
         .restart = options.replacer.hook(),
+        .reload = if (options.reloader) |reloader| reloader.hook() else null,
         .problems = options.problems,
         .events = options.events,
         .vars = if (options.host) |host| &host.vars else null,
@@ -1049,6 +1433,10 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         options.earlier.* = null;
     }
     defer core.deinit();
+    if (options.reloader) |reloader| reloader.core = core;
+    defer if (options.reloader) |reloader| {
+        reloader.core = null;
+    };
     if (options.root_cwd) |cwd| core.root.restoreCwd(cwd) catch |err| {
         const text = try init.arena.allocator().print(
             "cannot work in {s}, the last directory of the session: {t}",
@@ -1062,6 +1450,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.core = .{};
         host.jobs = null;
     };
+    defer if (options.reloader) |reloader| reloader.stop();
     if (policies) |found| found.asker = .{ .ctx = core, .ask = confirmFor };
     defer if (policies) |found| {
         found.asker = null;
@@ -1092,6 +1481,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     defer core.stop();
     if (options.host) |host| host.startTimers();
     defer if (options.host) |host| host.stopTimers();
+    defer if (options.reloader) |reloader| reloader.stop();
     if (options.servers) |servers| servers.start(core.notifier());
     defer if (options.servers) |servers| servers.stop();
     if (options.auth_commands) |commands| commands.start(authFailure(core));
@@ -1171,6 +1561,70 @@ test "a restart that cannot start the program lets the core's end read on" {
 
     try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, "", null, .low));
     try testing.expect(end.settled.isSet());
+}
+
+test "BinaryFingerprint detects unchanged, replaced, and modified files" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = "version-1" });
+    const bin_path = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "bin" });
+    const fp = try BinaryFingerprint.capture(io, bin_path);
+    try testing.expect(fp.matches(io, bin_path));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin2", .data = "version-1" });
+    try tmp.dir.rename("bin2", tmp.dir, "bin", io);
+    try testing.expect(!fp.matches(io, bin_path));
+
+    const fp2 = try BinaryFingerprint.capture(io, bin_path);
+    try testing.expect(fp2.matches(io, bin_path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = "version-22" });
+    try testing.expect(!fp2.matches(io, bin_path));
+
+    try tmp.dir.deleteFile(io, "bin");
+    try testing.expect(!fp2.matches(io, bin_path));
+}
+
+test "processSettingsEqual detects process-level changes and ignores reloadable settings" {
+    const a: extension.Host.Settings = .{};
+    var b: extension.Host.Settings = .{};
+    try testing.expect(processSettingsEqual(a, b));
+
+    b.compaction.reserve = 9999;
+    b.limits.agents = 3;
+    b.lua.calls = 50;
+    try testing.expect(processSettingsEqual(a, b));
+
+    b.sandbox = .{};
+    try testing.expect(!processSettingsEqual(a, b));
+    b.sandbox = null;
+    try testing.expect(processSettingsEqual(a, b));
+
+    b.mcp = &.{.{ .name = "srv", .transport = .{ .stdio = .{ .command = &.{"echo"} } } }};
+    try testing.expect(!processSettingsEqual(a, b));
+
+    var sa: extension.Host.Settings = .{
+        .sandbox = .{ .commands = &.{.{ .name = "git", .decision = .{ .function = 1 } }} },
+    };
+    var sb: extension.Host.Settings = .{
+        .sandbox = .{ .commands = &.{.{ .name = "git", .decision = .{ .function = 2 } }} },
+    };
+    try testing.expect(processSettingsEqual(sa, sb));
+    sb.sandbox.?.commands = &.{.{ .name = "git", .decision = .{ .ask = .{} } }};
+    try testing.expect(processSettingsEqual(sa, sb));
+    sb.sandbox.?.commands = &.{.{ .name = "git", .decision = .{ .deny = "nope" } }};
+    try testing.expect(!processSettingsEqual(sa, sb));
+    sa.sandbox.?.commands = &.{.{ .name = "git", .decision = .{ .deny = "a" } }};
+    try testing.expect(processSettingsEqual(sa, sb));
+    sb.sandbox.?.commands = &.{
+        .{ .name = "curl", .decision = .{ .deny = "nope" } },
+        .{ .name = "git", .decision = .{ .deny = "nope" } },
+    };
+    try testing.expect(!processSettingsEqual(sa, sb));
 }
 
 const Loaded = struct {

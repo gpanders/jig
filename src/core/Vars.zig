@@ -91,6 +91,48 @@ pub fn snapshot(self: *Vars, gpa: Allocator) Allocator.Error![]u8 {
     return self.write(gpa, self.values.keys());
 }
 
+/// A JSON object holding every value in `next` plus `null` for each key
+/// present in `previous` and absent from `next`. Empty when both are empty.
+pub fn diff(gpa: Allocator, previous: ?*Vars, next: ?*Vars) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    var count: usize = 0;
+
+    if (next) |cur| {
+        cur.lock.lockUncancelable(cur.io);
+        defer cur.lock.unlock(cur.io);
+        var entries = cur.values.iterator();
+        while (entries.next()) |entry| {
+            if (count == 0) json.beginObject() catch return error.OutOfMemory;
+            count += 1;
+            json.objectField(entry.key_ptr.*) catch return error.OutOfMemory;
+            json.beginWriteRaw() catch return error.OutOfMemory;
+            out.writer.writeAll(entry.value_ptr.*) catch return error.OutOfMemory;
+            json.endWriteRaw();
+        }
+    }
+    if (previous) |old| {
+        old.lock.lockUncancelable(old.io);
+        defer old.lock.unlock(old.io);
+        for (old.values.keys()) |name| {
+            const kept = if (next) |cur| blk: {
+                cur.lock.lockUncancelable(cur.io);
+                defer cur.lock.unlock(cur.io);
+                break :blk cur.values.contains(name);
+            } else false;
+            if (kept) continue;
+            if (count == 0) json.beginObject() catch return error.OutOfMemory;
+            count += 1;
+            json.objectField(name) catch return error.OutOfMemory;
+            json.write(null) catch return error.OutOfMemory;
+        }
+    }
+    if (count == 0) return gpa.alloc(u8, 0);
+    json.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
 fn write(self: *const Vars, gpa: Allocator, names: []const []const u8) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
@@ -130,6 +172,26 @@ test "changes holds each value set since the last call and null for a removed on
     const all = try vars.snapshot(testing.allocator);
     defer testing.allocator.free(all);
     try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":2}", all);
+}
+
+test "diff includes next values and null tombstones for removed keys" {
+    var prev: Vars = .init(testing.allocator, testing.io);
+    defer prev.deinit();
+    var next: Vars = .init(testing.allocator, testing.io);
+    defer next.deinit();
+
+    try prev.set("kept", "\"old\"");
+    try prev.set("dropped", "1");
+    try next.set("kept", "\"new\"");
+    try next.set("added", "true");
+
+    const both = try Vars.diff(testing.allocator, &prev, &next);
+    defer testing.allocator.free(both);
+    try testing.expectEqualStrings("{\"kept\":\"new\",\"added\":true,\"dropped\":null}", both);
+
+    const cleared = try Vars.diff(testing.allocator, &prev, null);
+    defer testing.allocator.free(cleared);
+    try testing.expectEqualStrings("{\"kept\":null,\"dropped\":null}", cleared);
 }
 
 const Counter = struct {

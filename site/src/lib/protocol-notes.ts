@@ -88,6 +88,7 @@ export const messages: Record<string, { group: MessageGroup; text: string }> = {
   retry: { group: "Runs", text: "A request of the agent failed and waits to be retried, or the retry ended." },
   prompt_start: { group: "Transcript", text: "The queued prompt with this id left the queue and entered the conversation." },
   prompts_returned: { group: "Transcript", text: "An interrupt took prompts off the queue. The UI puts their text back in the editor." },
+  ui_options: { group: "Restart", text: "Refreshed UI options after an in-place reload re-ran ui_attach hooks." },
   restart_pending: { group: "Restart", text: "A restart waits for a safe moment, or the wait was cancelled." },
   restarting: { group: "Restart", text: "The core replaces itself now. UIs attach again on the same connection." },
   run_action: { group: "Dialogs and UI actions", text: "The core asks the UI to run one of the UI's own actions." },

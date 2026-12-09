@@ -67,9 +67,11 @@ pub const Core = struct {
     owned_jobs: ?*Jobs = null,
     providers: []const NamedProvider,
     base_prompt: []const u8,
-    registry: *const Registry,
+    registry: std.atomic.Value(*const Registry),
     /// The place of the directory where the core starts.
     first_place: Place,
+    /// Current place used for the root directory. Guarded by `places_lock`.
+    current_first_place: *Place = undefined,
     /// The places that `place_builder` made.
     places: std.ArrayList(*Place) = .empty,
     places_lock: std.Io.Mutex = .init,
@@ -109,6 +111,7 @@ pub const Core = struct {
     /// stops it.
     ending: std.Io.Event = .unset,
     restart: ?Restart,
+    reload: ?Reload,
     compaction: compaction.Settings,
     limits: agents.Limits,
     lua: tools.lua.Limits,
@@ -287,6 +290,10 @@ pub const Core = struct {
         /// The loop owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
+        /// Background reload preparation finished.
+        reload_ready: ReloadReady,
+        /// `ui_attach` hooks re-ran for an already-attached UI after reload.
+        ui_reloaded: UiReloaded,
         /// The ui_attach hooks ran. The loop owns it.
         attached: Attached,
         /// The loop ends once its work ended.
@@ -319,6 +326,73 @@ pub const Core = struct {
         items: []const tools.lua.AgentSummary = &.{},
         oom: bool = false,
         done: std.Io.Event = .unset,
+    };
+
+    pub const ReloadReady = struct {
+        reply: Loop.Reply,
+        outcome: union(enum) {
+            needs_exec,
+            ready: Reload.Ready,
+        },
+    };
+
+    pub const UiReloaded = struct {
+        serial: u32,
+        options: []const u8,
+        notices: []const Notice = &.{},
+
+        pub fn deinit(self: UiReloaded, gpa: std.mem.Allocator) void {
+            gpa.free(self.options);
+            for (self.notices) |notice| gpa.free(notice.text);
+            gpa.free(self.notices);
+        }
+    };
+
+    pub const UiReload = struct {
+        serial: u32,
+        name: []const u8,
+        options: []const u8,
+        option_maps: []const []const u8 = &.{},
+
+        pub fn create(
+            gpa: std.mem.Allocator,
+            ui_serial: u32,
+            name: []const u8,
+            options: []const u8,
+            option_maps: []const []const u8,
+        ) std.mem.Allocator.Error!*UiReload {
+            const self = try gpa.create(UiReload);
+            errdefer gpa.destroy(self);
+            const owned_name = try gpa.dupe(u8, name);
+            errdefer gpa.free(owned_name);
+            const owned_options = try gpa.dupe(u8, options);
+            errdefer gpa.free(owned_options);
+            const owned_maps = try gpa.alloc([]const u8, option_maps.len);
+            var copied: usize = 0;
+            errdefer {
+                for (owned_maps[0..copied]) |entry| gpa.free(entry);
+                gpa.free(owned_maps);
+            }
+            for (option_maps, owned_maps) |entry, *dst| {
+                dst.* = try gpa.dupe(u8, entry);
+                copied += 1;
+            }
+            self.* = .{
+                .serial = ui_serial,
+                .name = owned_name,
+                .options = owned_options,
+                .option_maps = owned_maps,
+            };
+            return self;
+        }
+
+        pub fn deinit(self: *UiReload, gpa: std.mem.Allocator) void {
+            gpa.free(self.name);
+            gpa.free(self.options);
+            for (self.option_maps) |item| gpa.free(item);
+            gpa.free(self.option_maps);
+            gpa.destroy(self);
+        }
     };
 
     /// Resolved UI options after `ui_attach` hooks, its actions and notices.
@@ -437,6 +511,9 @@ pub const Core = struct {
         last_request: ?Journal.Request = null,
         /// Makes `restart` possible.
         restart: ?Restart = null,
+        /// Makes in-place reload on `restart` possible when binary and
+        /// process-level settings are unchanged.
+        reload: ?Reload = null,
         /// The problems at the start, which each client gets when it
         /// first subscribes until their source is read again. Must outlive the core.
         problems: []const Problem = &.{},
@@ -490,6 +567,35 @@ pub const Core = struct {
             const offset = std.mem.readInt(u64, &rand_bytes, .little) % (span + 1);
             return @min(capped - capped / 4 +| offset, self.max_delay_ms);
         }
+    };
+
+    /// Callback to reload configuration, extensions, prompts, and skills in
+    /// place when the binary on disk and process-level settings are unchanged.
+    pub const Reload = struct {
+        ctx: *anyopaque,
+        prepare: *const fn (ctx: *anyopaque) anyerror!Prepared,
+        activate: *const fn (ctx: *anyopaque, token: *anyopaque) void,
+        discard: *const fn (ctx: *anyopaque, token: *anyopaque) void,
+        /// Frees retired generations once the loop reaches a quiescent safe
+        /// point. Returns true when no retired generations remain.
+        reclaim: ?*const fn (ctx: *anyopaque) bool = null,
+
+        pub const Prepared = union(enum) {
+            needs_exec,
+            ready: Ready,
+        };
+
+        pub const Ready = struct {
+            token: *anyopaque,
+            registry: *const Registry,
+            first_place: *Place,
+            vars: ?*Vars = null,
+            caller: ?actions.Caller = null,
+            compaction: compaction.Settings = .{},
+            limits: agents.Limits = .{},
+            lua: tools.lua.Limits = .{},
+            notices: []const Notice = &.{},
+        };
     };
 
     /// A problem that holds until its source is read again.
@@ -623,7 +729,7 @@ pub const Core = struct {
             .problems = options.problems,
             .startup_events = options.events,
             .base_prompt = options.base_prompt,
-            .registry = options.registry,
+            .registry = .init(options.registry),
             .first_place = .{
                 .cwd = place_cwd,
                 .prompt = options.prompt,
@@ -642,6 +748,7 @@ pub const Core = struct {
             .unload_quiescent = options.unload_quiescent,
             .on_ending = options.on_ending,
             .restart = options.restart,
+            .reload = options.reload,
             .sessions = sessions,
             .compaction = options.compaction,
             .limits = options.limits,
@@ -655,6 +762,7 @@ pub const Core = struct {
             .vars = options.vars,
             .caller = options.caller,
         };
+        self.current_first_place = &self.first_place;
         const root_title = try gpa.dupe(u8, options.title);
         errdefer gpa.free(root_title);
         self.root = .{
@@ -1263,15 +1371,62 @@ pub const Core = struct {
         return selected;
     }
 
+    pub fn currentRegistry(self: *const Core) *const Registry {
+        return self.registry.load(.acquire);
+    }
+
+    pub fn setRegistry(self: *Core, next: *const Registry) void {
+        self.registry.store(next, .release);
+    }
+
+    pub fn currentCompaction(self: *Core) compaction.Settings {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return self.compaction;
+    }
+
+    pub fn currentLimits(self: *Core) agents.Limits {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return self.limits;
+    }
+
+    pub fn currentLua(self: *Core) tools.lua.Limits {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return self.lua;
+    }
+
+    pub fn setSettings(
+        self: *Core,
+        next_compaction: compaction.Settings,
+        next_limits: agents.Limits,
+        next_lua: tools.lua.Limits,
+    ) void {
+        self.status_lock.lockUncancelable(self.io);
+        self.compaction = next_compaction;
+        self.limits = next_limits;
+        self.lua = next_lua;
+        self.status_lock.unlock(self.io);
+        self.jobs.setMaxRunning(next_limits.jobs);
+    }
+
+    pub fn invalidatePlaces(self: *Core, next_first: *Place) void {
+        self.places_lock.lockUncancelable(self.io);
+        defer self.places_lock.unlock(self.io);
+        self.current_first_place = next_first;
+        for (self.places.items) |place| place.stale = true;
+    }
+
     /// Returns the place for `cwd` with its reference count incremented.
     /// Call `leave` to release the reference.
     pub fn placeFor(self: *Core, cwd: []const u8) !*Place {
         self.places_lock.lockUncancelable(self.io);
         defer self.places_lock.unlock(self.io);
         const found = for (self.places.items) |place| {
-            if (std.mem.eql(u8, place.cwd, cwd)) break place;
-        } else if (self.place_builder == null or std.mem.eql(u8, self.first_place.cwd, cwd))
-            &self.first_place
+            if (!place.stale and std.mem.eql(u8, place.cwd, cwd)) break place;
+        } else if (self.place_builder == null or std.mem.eql(u8, self.current_first_place.cwd, cwd))
+            self.current_first_place
         else blk: {
             const builder = self.place_builder.?;
             try self.places.ensureUnusedCapacity(self.gpa, 1);
@@ -1297,8 +1452,8 @@ pub const Core = struct {
         defer self.places_lock.unlock(self.io);
         std.debug.assert(place.users > 0);
         place.users -= 1;
-        if (place.users > 0 or place == &self.first_place) return;
-        const index = std.mem.findScalar(*Place, self.places.items, place).?;
+        if (place.users > 0) return;
+        const index = std.mem.findScalar(*Place, self.places.items, place) orelse return;
         _ = self.places.swapRemove(index);
         const builder = self.place_builder.?;
         builder.free(builder.ctx, place);
@@ -1665,6 +1820,12 @@ pub const Core = struct {
 
     fn discardEvent(self: *Core, unread: Event) void {
         switch (unread) {
+            .reload_ready => |ready| {
+                if (ready.outcome == .ready) {
+                    if (self.reload) |reload| reload.discard(reload.ctx, ready.outcome.ready.token);
+                }
+            },
+            .ui_reloaded => |reloaded| reloaded.deinit(self.gpa),
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .posted => |out| out.deinit(self.gpa),
@@ -1810,12 +1971,12 @@ pub const Core = struct {
         self.gpa.destroy(self);
     }
 
-    fn actionsChanged(ctx: *anyopaque) void {
+    pub fn actionsChanged(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .actions_changed) catch unreachable;
     }
 
-    fn published(ctx: *anyopaque) void {
+    pub fn published(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .published) catch unreachable;
     }
@@ -2134,7 +2295,7 @@ pub const Core = struct {
         const arena = self.gpa.create(std.heap.ArenaAllocator) catch return .{ .seq = seq, .arena = null };
         arena.* = .init(self.gpa);
         var notes: Notes = .{ .arena = arena.allocator() };
-        const changed = self.registry.uiAttach(
+        const changed = self.currentRegistry().uiAttach(
             notes.arena,
             .{ .name = name, .options_json = attach.options },
             notes.notify(),
@@ -2179,6 +2340,73 @@ pub const Core = struct {
         self.events.put(self.io, .{ .resume_run = resume_root }) catch {};
     }
 
+    pub fn prepareReload(self: *Core, reply: Loop.Reply) void {
+        const reload = self.reload orelse {
+            self.events.putUncancelable(self.io, .{ .reload_ready = .{
+                .reply = reply,
+                .outcome = .needs_exec,
+            } }) catch unreachable;
+            return;
+        };
+        const prepared = reload.prepare(reload.ctx) catch {
+            self.events.putUncancelable(self.io, .{ .reload_ready = .{
+                .reply = reply,
+                .outcome = .needs_exec,
+            } }) catch unreachable;
+            return;
+        };
+        self.events.putUncancelable(self.io, .{ .reload_ready = .{
+            .reply = reply,
+            .outcome = switch (prepared) {
+                .needs_exec => .needs_exec,
+                .ready => |ready| .{ .ready = ready },
+            },
+        } }) catch unreachable;
+    }
+
+    pub fn runUiReload(self: *Core, work: *UiReload) void {
+        defer work.deinit(self.gpa);
+        const result = self.buildUiReload(work) catch UiReloaded{
+            .serial = work.serial,
+            .options = &.{},
+        };
+        self.events.putUncancelable(self.io, .{ .ui_reloaded = result }) catch unreachable;
+    }
+
+    fn buildUiReload(self: *Core, work: *const UiReload) std.mem.Allocator.Error!UiReloaded {
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        var notes: Notes = .{ .arena = arena_state.allocator() };
+        const changed = self.currentRegistry().uiAttach(
+            notes.arena,
+            .{ .name = work.name, .options_json = work.options },
+            notes.notify(),
+        );
+        const unknown = ui_options.unknown(
+            notes.arena,
+            work.options,
+            changed.options_json,
+            work.option_maps,
+        ) catch &.{};
+        for (unknown) |path| notes.add(
+            .err,
+            notes.arena.print("the UI {s} has no option {s}", .{ work.name, path }) catch continue,
+        );
+        const options = try self.gpa.dupe(u8, changed.options_json);
+        errdefer self.gpa.free(options);
+        const copied_notes = try self.gpa.alloc(Notice, notes.list.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (copied_notes[0..copied]) |done| self.gpa.free(done.text);
+            self.gpa.free(copied_notes);
+        }
+        for (notes.list.items, copied_notes) |item, *dst| {
+            dst.* = .{ .kind = item.kind, .text = try self.gpa.dupe(u8, item.text) };
+            copied += 1;
+        }
+        return .{ .serial = work.serial, .options = options, .notices = copied_notes };
+    }
+
     /// Shows the output of a running call, on any task. The tool never waits
     /// for the loop: output that finds the queue full is dropped.
     pub fn postProgress(
@@ -2193,7 +2421,7 @@ pub const Core = struct {
     ) void {
         if (call_id.len == 0) return;
         const clean = std.mem.trim(u8, std.mem.sliceTo(text, '\n'), " \t\r");
-        if (self.registry.hasRenderProgress(tool)) {
+        if (self.currentRegistry().hasRenderProgress(tool)) {
             const owner = self.gpa.dupe(u8, agent) catch return;
             errdefer self.gpa.free(owner);
             const cid = self.gpa.dupe(u8, call_id) catch return;
@@ -2237,10 +2465,10 @@ pub const Core = struct {
         const render_ctx: tools.RenderContext = .{
             .cwd = cwd,
             .session = if (self.recorded()) self.id else null,
-            .tools = .{ .registry = self.registry },
+            .tools = .{ .registry = self.currentRegistry() },
         };
         const block: protocol.Block = blk: {
-            const shown = self.registry.renderProgress(arena, render_ctx, work.tool, .{
+            const shown = self.currentRegistry().renderProgress(arena, render_ctx, work.tool, .{
                 .summary = work.summary,
                 .progress = work.text,
             }) catch null;
@@ -2759,7 +2987,8 @@ pub const Core = struct {
 
     fn createChildSession(self: *Core, arena: std.mem.Allocator, opts: ChildSessionOptions) ChildSession {
         const out_of_memory = "the child agent ran out of memory";
-        if (self.limits.depth) |limit| {
+        const limits = self.currentLimits();
+        if (limits.depth) |limit| {
             if (opts.depth >= limit) return .{ .err = "not run: maximum agent depth reached" };
         }
         var above = (opts.parent.agent orelse if (opts.place.agents) |set| set.root() else &agents.default).*;
@@ -3422,13 +3651,13 @@ pub const Core = struct {
 
     /// Model and level used for compaction summaries, or null if unavailable.
     pub fn summaryWriter(self: *Core, now: Chosen) ?Writer {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
         const name = self.compaction.model orelse return .{
             .entry = now.entry,
             .name = now.name,
             .level = if (self.compaction.thinking) |level| models.clamp(now.entry, level) else now.selection.level,
         };
-        self.status_lock.lockUncancelable(self.io);
-        defer self.status_lock.unlock(self.io);
         const index = models.indexOf(self.models, name) orelse return null;
         const entry = &self.models[index];
         if (!self.usable(entry)) return null;
@@ -7326,8 +7555,8 @@ test "a second restart without force does not interrupt a running turn" {
 
         try harness.submit("ping");
         try harness.log.waitFor(.text_delta, 1);
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = false } }));
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = false } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .auto } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .auto } }));
         try testing.expect(!restart.asked);
 
         harness.script.release();
@@ -7453,12 +7682,13 @@ test "restart while a child agent runs latches until the child finishes and logs
         try harness.run("go");
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
         try harness.log.waitFor(.restart_pending, 1);
-        var reason: ?[]const u8 = null;
+        var last_pending: ?protocol.RestartPending = null;
         for (harness.log.events.items) |event| switch (event) {
-            .restart_pending => |r| reason = r,
+            .restart_pending => |r| last_pending = r,
             else => {},
         };
-        try testing.expectEqualStrings("end of turn", reason orelse "");
+        try testing.expectEqual(.waiting, last_pending.?.state);
+        try testing.expectEqualStrings("end of turn", last_pending.?.reason);
         try testing.expect(!restart.asked);
         harness.script.release();
 
@@ -7796,7 +8026,7 @@ test "pending restart waits for non-yieldable job before yielding sleeping lua j
         try testing.expect(!harness.core.jobs.restart_yield.isSet());
         try testing.expectEqual(2, harness.core.jobs.running());
 
-        const cancelled = try harness.roundTrip(.{ .restart = .{ .cancel = true } });
+        const cancelled = try harness.roundTrip(.{ .restart = .{ .mode = .cancel } });
         try testing.expectEqual(.ok, cancelled);
         try testing.expectEqual(2, harness.core.jobs.running());
 
@@ -7952,6 +8182,80 @@ test "Session.refreshPlace retains the old place in left and updates seen.cwd" {
         try testing.expectEqualStrings("/tmp/refreshed-place", harness.core.root.seen.cwd);
         try testing.expectEqual(1, harness.core.root.left.items.len);
         try testing.expect(harness.core.root.left.items[0] == old);
+
+        old.stale = true;
+        harness.core.root.pruneStaleLeft();
+        try testing.expectEqual(0, harness.core.root.left.items.len);
+    }
+}
+
+test "in-place reload reclaims retired generations once the loop reaches a safe point" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const TrackingReload = struct {
+            const Self = @This();
+            registry: *const Registry,
+            place: Place = .{ .cwd = "/tmp/reloaded" },
+            activated: usize = 0,
+            reclaimed: usize = 0,
+
+            fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                return .{ .ready = .{
+                    .token = self,
+                    .registry = self.registry,
+                    .first_place = &self.place,
+                } };
+            }
+
+            fn activate(ctx: *anyopaque, _: *anyopaque) void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.activated += 1;
+            }
+
+            fn discard(_: *anyopaque, _: *anyopaque) void {}
+
+            fn reclaim(ctx: *anyopaque) bool {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.reclaimed += 1;
+                return true;
+            }
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        const reg = builder.registry();
+        var tracker: TrackingReload = .{ .registry = &reg };
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        options.reload = .{
+            .ctx = &tracker,
+            .prepare = TrackingReload.prepare,
+            .activate = TrackingReload.activate,
+            .discard = TrackingReload.discard,
+            .reclaim = TrackingReload.reclaim,
+        };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"busy"}, .hold = true },
+        }, options);
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try testing.expectEqual(1, tracker.activated);
+        try testing.expectEqual(0, tracker.reclaimed);
+
+        harness.script.release();
+        try harness.waitIdle("");
+        _ = try harness.roundTrip(.status);
+        try testing.expectEqual(1, tracker.reclaimed);
+        try testing.expectEqual(0, harness.core.root.left.items.len);
     }
 }
 
@@ -8062,14 +8366,15 @@ test "cancelling a pending restart clears status, runs queued prompts, and does 
         _ = try harness.roundTrip(.status);
         try testing.expectEqual(prompts_before, harness.log.count(.prompt_start));
 
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .cancel = true } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .cancel } }));
         try harness.log.waitFor(.restart_pending, 2);
-        var last_reason: []const u8 = "unchanged";
+        var last_pending: protocol.RestartPending = .{ .state = .waiting, .reason = "unchanged" };
         for (harness.log.events.items) |event| switch (event) {
-            .restart_pending => |r| last_reason = r,
+            .restart_pending => |r| last_pending = r,
             else => {},
         };
-        try testing.expectEqualStrings("", last_reason);
+        try testing.expectEqual(.none, last_pending.state);
+        try testing.expectEqualStrings("", last_pending.reason);
         try harness.log.waitFor(.prompt_start, prompts_before + 1);
 
         harness.script.release();
@@ -8093,13 +8398,13 @@ test "cancelling a pending restart while idle is idempotent and cancelling a for
         }, options);
         defer harness.deinit();
 
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .cancel = true } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .cancel } }));
         try testing.expect(!restart.asked);
 
         try harness.submit("hello");
         try harness.log.waitFor(.text_delta, 1);
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = true } }));
-        try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{ .cancel = true } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .force } }));
+        try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{ .mode = .cancel } }));
         harness.script.release();
         try restart.called.waitTimeout(
             io,
@@ -8131,7 +8436,7 @@ test "forced restart interrupts an active reply with interrupted by restart and 
 
         try harness.submit("ping");
         try harness.log.waitFor(.text_delta, 1);
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = true } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .force } }));
 
         try restart.called.waitTimeout(
             io,
@@ -21128,7 +21433,7 @@ test "idle reports interrupted, failed, and paused reasons" {
 
             try harness.submit("go");
             try harness.log.waitFor(.tool_call, 1);
-            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = false } }));
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .auto } }));
             harness.script.release();
             try harness.log.waitForRunEnds(1);
 

@@ -1605,7 +1605,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try tc.attachAndRun("ping");
     const first = tc.messages.events.items[0].response.outcome.result.attach.session;
 
-    try testing.expect(core.send(.{ .id = 2, .method = .{ .restart = .{} } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .restart = .{ .mode = .force } } }));
     try tc.messages.waitFor(.response, 5);
     tc.messages.collect();
     const before = tc.messages.events.items.len;
@@ -1696,7 +1696,7 @@ test "a core that restarts before the first prompt keeps the model that it start
 
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
         // A core without a session file restarts only without its conversation.
-        try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{} } }));
+        try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{ .mode = .force } } }));
         try messages.waitFor(.response, 2);
         messages.collect();
         const before = messages.events.items.len;
@@ -1877,6 +1877,142 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
             try testing.expectEqualStrings(case[1], event.response.outcome.result.attach.options.text);
         };
     }
+}
+
+test "built jig reloads init.lua and ui_attach options in place when binary is unchanged" {
+    var tc: TestCore = undefined;
+    try tc.init(testing.io);
+    defer tc.deinit();
+    try tc.writeInit(
+        \\jig.var.phase = "v1"
+        \\jig.var.stale = "gone"
+        \\jig.on("ui_attach", function(_, ui)
+        \\  ui.options.phase = "v1"
+        \\end)
+    );
+    try tc.start(&.{ "serve", "--stdio", "--model", "fake" });
+    const core = tc.child.?.sink();
+
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{
+        .name = try testing.allocator.dupe(u8, "tui"),
+        .options = .{ .text = try testing.allocator.dupe(u8, "{\"phase\":\"default\"}") },
+    } } }));
+    try subscribeRoot(core, &tc.messages);
+    try testing.expectEqualStrings(
+        "{\"phase\":\"v1\"}",
+        tc.messages.events.items[0].response.outcome.result.attach.options.text,
+    );
+
+    try tc.writeInit(
+        \\jig.var.phase = "v2"
+        \\jig.every(0.02, function() jig.var.tick = 1 end)
+        \\jig.on("ui_attach", function(_, ui)
+        \\  ui.options.phase = "v2"
+        \\end)
+    );
+    try testing.expect(core.send(.{ .id = 9, .method = .{ .restart = .{} } }));
+    try tc.messages.waitFor(.ui_options, 1);
+    tc.messages.collect();
+
+    var saw_reloaded = false;
+    var saw_options = false;
+    var saw_removed_var = false;
+    for (tc.messages.events.items) |msg| switch (msg) {
+        .response => |resp| if (resp.id == 9) {
+            try testing.expectEqualDeep(
+                protocol.Response{ .id = 9, .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } } },
+                resp,
+            );
+            saw_reloaded = true;
+        },
+        .ui_options => |opts| {
+            try testing.expectEqualStrings("{\"phase\":\"v2\"}", opts.text);
+            saw_options = true;
+        },
+        .vars => |vars| {
+            if (std.mem.find(u8, vars.text, "\"stale\":null") != null) saw_removed_var = true;
+        },
+        else => {},
+    };
+    try testing.expect(saw_reloaded);
+    try testing.expect(saw_options);
+    try testing.expect(saw_removed_var);
+}
+
+test "built jig reloads in place without disrupting a running background job" {
+    var tc: TestCore = undefined;
+    try tc.init(testing.io);
+    defer tc.deinit();
+    try tc.writeInit("jig.var.tag = 'before'\n");
+    try tc.start(&.{ "serve", "--stdio", "--model", "fake" });
+    const core = tc.child.?.sink();
+
+    try tc.attachAndRun("agent");
+    try tc.messages.waitFor(.job_start, 1);
+
+    try tc.writeInit("jig.var.tag = 'after'\n");
+    try testing.expect(core.send(.{ .id = 9, .method = .{ .restart = .{} } }));
+    try tc.messages.waitFor(.response, 5);
+    tc.messages.collect();
+    var saw_reloaded = false;
+    var saw_job_end = false;
+    for (tc.messages.events.items) |msg| switch (msg) {
+        .response => |resp| if (resp.id == 9) {
+            try testing.expectEqualDeep(
+                protocol.Response{ .id = 9, .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } } },
+                resp,
+            );
+            saw_reloaded = true;
+        },
+        .job_end => saw_job_end = true,
+        else => {},
+    };
+    try testing.expect(saw_reloaded);
+    try testing.expect(!saw_job_end);
+}
+
+test "built jig falls back to exec restart when binary on disk is replaced" {
+    const io = testing.io;
+    var temp = try tools.TestDir.init(io);
+    defer temp.deinit();
+    const arena = temp.arena();
+    const dir = temp.tmp.dir;
+    const built = try builtJig(io);
+    defer testing.allocator.free(built);
+    const exe = try temp.path("program");
+    try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
+    const environ = try temp.tmp.env(arena);
+
+    var messages: Messages = .{ .io = io, .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{ .io = io };
+    defer ending.deinit();
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
+        .{ .dir = dir },
+        &environ,
+        null,
+        messages.deliveries(),
+        ending.sink(),
+    );
+    defer child.stop();
+    const core = child.sink();
+
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try messages.waitFor(.response, 1);
+
+    try dir.rename("program", dir, "old-program", io);
+    try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
+
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{} } }));
+    try messages.waitFor(.response, 2);
+    messages.collect();
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .{ .outcome = .restarting } } } },
+        messages.events.items[messages.events.items.len - 1].response,
+    );
 }
 
 fn expectSigned(arena: Allocator, io: Io, path: []const u8) !void {

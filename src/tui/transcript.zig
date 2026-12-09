@@ -525,6 +525,7 @@ pub const Transcript = struct {
             .activity,
             .retry,
             .prompts_returned,
+            .ui_options,
             .restart_pending,
             .restarting,
             .run_action,

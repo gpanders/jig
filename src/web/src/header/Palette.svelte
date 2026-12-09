@@ -156,10 +156,12 @@
     add(app.options.timestamps ? "Hide timestamps" : "Show timestamps", () => (app.options.timestamps = !app.options.timestamps));
     add("Jump to bottom", () => (pane.pinned = true));
     add("Settings", () => (app.settingsOpen = true));
-    if (connection?.restartPending && connection.restartPending !== "forcing restart") {
-      add("Cancel reload", () => cancelReload(connection));
+    if (connection?.restartPending.state === "waiting") {
+      add("Cancel restart", () => cancelReload(connection));
+      add("Force restart", () => reloadAll(true, connection));
+    } else {
+      add("Restart", () => reloadAll(false, connection));
     }
-    add("Reload", () => reloadAll());
     return result;
   }
 
