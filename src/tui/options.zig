@@ -4,6 +4,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const content = @import("../protocol/content.zig");
+const ui_spinner = @import("spinner.zig");
 const syntax = @import("text/syntax.zig");
 const gutters = @import("view/gutter.zig");
 const themes = @import("view/theme.zig");
@@ -447,8 +448,8 @@ pub const Syntax = struct {
 pub const Span = struct {
     span: content.Span,
     role_template: ?[]const u8 = null,
-    /// Shows the lines of the text in turn, each for this many milliseconds.
-    spinner_ms: ?u16 = null,
+    /// Optional frame-sequence or color-pulse animation.
+    animation: ui_spinner.Animation = .none,
 };
 
 pub const Segment = []const Span;
@@ -493,8 +494,10 @@ pub const Marks = struct {
     assistant: Mark = .{ .span = .{ .text = " " } },
     /// Something that happened outside the conversation. The model gets it as an event.
     event: Mark = .{ .span = .{ .text = "\u{25c6}" } },
-    /// A tool call that runs. A spinner turns.
-    running: Mark = .{ .span = .{ .text = "\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}" }, .spinner_ms = 100 },
+    /// A tool call that runs. Defaults to a pulsing dot.
+    running: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
+    /// A running background job in the jobs strip. Defaults to a pulsing dot.
+    job: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
     /// A tool call whose background job still runs.
     background: Mark = .{ .span = .{ .text = "\u{25cc}" } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
@@ -517,20 +520,26 @@ pub const Cursor = struct {
 };
 
 /// A span as Lua code writes it: a string, or `[text, attrs]` with `role`,
-/// `bold`, `italic` and `spinner` seconds.
+/// `bold`, `italic`, `spinner` seconds, or `pulse` seconds.
 pub const Mark = struct {
     span: content.Span,
-    /// Shows the lines of the text in turn, each for this many milliseconds.
-    spinner_ms: ?u16 = null,
+    /// Optional frame-sequence or color-pulse animation.
+    animation: ui_spinner.Animation = .none,
 
     pub fn jsonStringify(self: Mark, jws: anytype) !void {
-        return writeTemplateSpan(jws, .{ .span = self.span, .spinner_ms = self.spinner_ms });
+        return writeTemplateSpan(jws, .{
+            .span = self.span,
+            .animation = self.animation,
+        });
     }
 };
 
 fn writeTemplateSpan(jws: anytype, item: Span) !void {
     const style = item.span.style;
-    if (item.role_template == null and item.spinner_ms == null and std.meta.eql(style, content.Style{})) {
+    if (item.role_template == null and
+        item.animation == .none and
+        std.meta.eql(style, content.Style{}))
+    {
         return jws.write(item.span.text);
     }
     try jws.beginArray();
@@ -547,9 +556,16 @@ fn writeTemplateSpan(jws: anytype, item: Span) !void {
         try jws.objectField(field);
         try jws.write(true);
     };
-    if (item.spinner_ms) |ms| {
-        try jws.objectField("spinner");
-        try jws.write(@as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
+    switch (item.animation) {
+        .none => {},
+        .frames => |ms| {
+            try jws.objectField("spinner");
+            try jws.write(@as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
+        },
+        .pulse => |ms| {
+            try jws.objectField("pulse");
+            try jws.write(@as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
+        },
     }
     try jws.endObject();
     try jws.endArray();
@@ -607,7 +623,7 @@ fn readInto(
                 value,
                 false,
             ) orelse return bad.at(arena, problem, path, "a string or a span such as { \"x\", { role = \"accent\" } }");
-            out.* = .{ .span = parsed.span, .spinner_ms = parsed.spinner_ms };
+            out.* = .{ .span = parsed.span, .animation = parsed.animation };
             for (try frames(arena, out.*)) |frame| {
                 if (vaxis.gwidth.gwidth(frame, .unicode) != 1) return bad.at(arena, problem, path, "one cell wide");
             }
@@ -858,13 +874,23 @@ fn readSpan(value: std.json.Value, allow_role_template: bool) error{OutOfMemory}
                     if (inner != .bool) return null;
                     if (key[0] == 'b') out.span.style.bold = inner.bool else out.span.style.italic = inner.bool;
                 } else if (std.mem.eql(u8, key, "spinner")) {
+                    if (out.animation != .none) return null;
                     const seconds: f64 = switch (inner) {
                         .float => |number| number,
                         .integer => |number| @floatFromInt(number),
                         else => return null,
                     };
                     if (!(seconds >= 0.05 and seconds <= 60)) return null;
-                    out.spinner_ms = @intFromFloat(@round(seconds * std.time.ms_per_s));
+                    out.animation = .{ .frames = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
+                } else if (std.mem.eql(u8, key, "pulse")) {
+                    if (out.animation != .none) return null;
+                    const seconds: f64 = switch (inner) {
+                        .float => |number| number,
+                        .integer => |number| @floatFromInt(number),
+                        else => return null,
+                    };
+                    if (!(seconds >= 0.2 and seconds <= 60)) return null;
+                    out.animation = .{ .pulse = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
                 } else return null;
             }
             return out;
@@ -875,12 +901,56 @@ fn readSpan(value: std.json.Value, allow_role_template: bool) error{OutOfMemory}
 
 /// The frames of a mark: its lines when it spins, else its text.
 fn frames(arena: std.mem.Allocator, given: Mark) error{OutOfMemory}![]const []const u8 {
-    if (given.spinner_ms == null) return arena.dupe([]const u8, &.{given.span.text});
+    if (given.animation != .frames) return arena.dupe([]const u8, &.{given.span.text});
     var list: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, given.span.text, '\n');
     while (lines.next()) |line| try list.append(arena, line);
     return list.items;
 }
+
+/// A gutter or job mark with an optional frame-sequence or color-pulse animation.
+pub const AnimMark = struct {
+    text: []const u8,
+    animation: ui_spinner.Animation = .none,
+    style: vaxis.Style,
+
+    pub fn animated(self: AnimMark) bool {
+        return self.animation != .none;
+    }
+
+    pub fn redrawInterval(self: AnimMark, palette: *const ui_spinner.Palette) ?u16 {
+        return switch (self.animation) {
+            .none => null,
+            .frames => |ms| ms,
+            .pulse => |ms| ui_spinner.pulseInterval(ms, palette, self.style.fg),
+        };
+    }
+
+    pub fn resolve(self: AnimMark, now_ms: i64, palette: *const ui_spinner.Palette) gutters.Mark {
+        return switch (self.animation) {
+            .none => .{ .glyph = self.text, .style = self.style },
+            .frames => |ms| .{ .glyph = ui_spinner.frameAt(self.text, ms, now_ms), .style = self.style },
+            .pulse => |ms| .{
+                .glyph = self.text,
+                .style = ui_spinner.pulseStyle(self.style, ms, now_ms, palette),
+            },
+        };
+    }
+
+    pub fn eql(a: AnimMark, b: AnimMark) bool {
+        return std.mem.eql(u8, a.text, b.text) and
+            a.animation.eql(b.animation) and
+            a.style.eql(b.style);
+    }
+
+    pub fn clone(self: AnimMark, arena: std.mem.Allocator) std.mem.Allocator.Error!AnimMark {
+        return .{
+            .text = try arena.dupe(u8, self.text),
+            .animation = self.animation,
+            .style = self.style,
+        };
+    }
+};
 
 /// Resolved visual styling derived from `Options`.
 pub const Look = struct {
@@ -890,11 +960,12 @@ pub const Look = struct {
     done: gutters.Mark,
     failed: gutters.Mark,
     focus: gutters.Mark,
-    /// Spinner frames (one per line) and redraw interval for a running call.
-    /// Static marks still redraw every second to update elapsed time.
-    running: struct { text: []const u8, interval_ms: u16, style: vaxis.Style },
-    /// Mark (or optional spinner frames) for a call whose background job still runs.
-    background: struct { text: []const u8, interval_ms: ?u16, style: vaxis.Style },
+    /// Mark for a running tool call.
+    running: AnimMark,
+    /// Mark for a running background job in the jobs strip.
+    job: AnimMark,
+    /// Mark for a call whose background job still runs.
+    background: AnimMark,
     cursor: vaxis.Cell.CursorShape,
     open_call_rows: u16,
     /// The pause before a prompt that shows a rule, in milliseconds. 0
@@ -905,12 +976,18 @@ pub const Look = struct {
 
     pub const default: Look = of(.{});
 
+    fn animMark(given: Mark, base: vaxis.Style, theme: *const themes.Theme) AnimMark {
+        return .{
+            .text = if (given.animation == .frames) given.span.text else firstLine(given.span.text),
+            .animation = given.animation,
+            .style = styleOf(given.span.style, base, theme),
+        };
+    }
+
     /// Resolves marks, cursor, limits, and theme from `options`.
     pub fn of(options: Options) Look {
         const resolved = options.theme.resolve();
         const marks = options.marks;
-        const spin = marks.running.spinner_ms;
-        const bg_spin = marks.background.spinner_ms;
         return .{
             .user = mark(marks.user, resolved.user_mark, &resolved),
             .assistant = mark(marks.assistant, resolved.assistant_mark, &resolved),
@@ -918,16 +995,9 @@ pub const Look = struct {
             .done = mark(marks.done, resolved.done, &resolved),
             .failed = mark(marks.failed, resolved.failed, &resolved),
             .focus = mark(marks.focus, resolved.focus, &resolved),
-            .running = .{
-                .text = if (spin != null) marks.running.span.text else firstLine(marks.running.span.text),
-                .interval_ms = spin orelse std.time.ms_per_s,
-                .style = styleOf(marks.running.span.style, resolved.running, &resolved),
-            },
-            .background = .{
-                .text = if (bg_spin != null) marks.background.span.text else firstLine(marks.background.span.text),
-                .interval_ms = bg_spin,
-                .style = styleOf(marks.background.span.style, resolved.running, &resolved),
-            },
+            .running = animMark(marks.running, resolved.running, &resolved),
+            .job = animMark(marks.job, resolved.running, &resolved),
+            .background = animMark(marks.background, resolved.running, &resolved),
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
             .divider_ms = @as(i64, options.divider) * std.time.ms_per_s,
@@ -942,12 +1012,9 @@ pub const Look = struct {
             markEql(a.done, b.done) and
             markEql(a.failed, b.failed) and
             markEql(a.focus, b.focus) and
-            std.mem.eql(u8, a.running.text, b.running.text) and
-            a.running.interval_ms == b.running.interval_ms and
-            a.running.style.eql(b.running.style) and
-            std.mem.eql(u8, a.background.text, b.background.text) and
-            a.background.interval_ms == b.background.interval_ms and
-            a.background.style.eql(b.background.style) and
+            a.running.eql(b.running) and
+            a.job.eql(b.job) and
+            a.background.eql(b.background) and
             a.cursor == b.cursor and
             a.open_call_rows == b.open_call_rows and
             a.divider_ms == b.divider_ms and
@@ -962,16 +1029,9 @@ pub const Look = struct {
             .done = .{ .glyph = try arena.dupe(u8, self.done.glyph), .style = self.done.style },
             .failed = .{ .glyph = try arena.dupe(u8, self.failed.glyph), .style = self.failed.style },
             .focus = .{ .glyph = try arena.dupe(u8, self.focus.glyph), .style = self.focus.style },
-            .running = .{
-                .text = try arena.dupe(u8, self.running.text),
-                .interval_ms = self.running.interval_ms,
-                .style = self.running.style,
-            },
-            .background = .{
-                .text = try arena.dupe(u8, self.background.text),
-                .interval_ms = self.background.interval_ms,
-                .style = self.background.style,
-            },
+            .running = try self.running.clone(arena),
+            .job = try self.job.clone(arena),
+            .background = try self.background.clone(arena),
             .cursor = self.cursor,
             .open_call_rows = self.open_call_rows,
             .divider_ms = self.divider_ms,
@@ -1065,15 +1125,19 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expect(options.marks.done.span.style.bold);
     try testing.expectEqual(content.Role.err, options.marks.failed.span.style.role);
     try testing.expectEqualStrings("\u{25c6}", options.marks.event.span.text);
-    try testing.expectEqual(@as(u16, 200), options.marks.running.spinner_ms.?);
-    try testing.expectEqual(@as(u16, 250), options.marks.background.spinner_ms.?);
+    try testing.expectEqual(ui_spinner.Animation{ .frames = 200 }, options.marks.running.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .frames = 250 }, options.marks.background.animation);
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     try testing.expect(std.mem.find(u8, written, "\"role\":\"error\"") != null);
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
 
     try testing.expectEqualStrings("\u{25cc}", Look.default.background.text);
-    try testing.expectEqual(@as(?u16, null), Look.default.background.interval_ms);
+    try testing.expect(!Look.default.background.animated());
     try testing.expectEqual(themes.default.running, Look.default.background.style);
+    try testing.expectEqualStrings("\u{25cf}", Look.default.running.text);
+    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.running.animation);
+    try testing.expectEqualStrings("\u{25cf}", Look.default.job.text);
+    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.job.animation);
 
     const look: Look = .of(options);
     try testing.expectEqualStrings("+", look.done.glyph);
@@ -1082,9 +1146,9 @@ test "mark parses string or span while omitted options keep defaults" {
     // Without a role, a mark keeps the style of its kind.
     try testing.expectEqual(themes.default.user_mark.fg, look.user.style.fg);
     try testing.expectEqualStrings("a\nb", look.running.text);
-    try testing.expectEqual(@as(u16, 200), look.running.interval_ms);
+    try testing.expectEqual(ui_spinner.Animation{ .frames = 200 }, look.running.animation);
     try testing.expectEqualStrings("c\nd", look.background.text);
-    try testing.expectEqual(@as(?u16, 250), look.background.interval_ms);
+    try testing.expectEqual(ui_spinner.Animation{ .frames = 250 }, look.background.animation);
     try testing.expectEqual(vaxis.Cell.CursorShape.block, look.cursor);
     try testing.expectEqual(@as(u16, 8), look.open_call_rows);
 }
@@ -1110,7 +1174,7 @@ test "the footer and the borders of the editor read as rows of segments" {
     try testing.expectEqualStrings("b", second[2][1].span.text);
     const top = options.editor.?.top.segments;
     try testing.expectEqual(1, top.len);
-    try testing.expectEqual(100, top[0][1].spinner_ms.?);
+    try testing.expectEqual(ui_spinner.Animation{ .frames = 100 }, top[0][1].animation);
     try testing.expectEqual(0, options.editor.?.bottom.segments.len);
 
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
@@ -1126,10 +1190,11 @@ test "the interval of a spinner reads back as the milliseconds it was written fr
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
     var options: Options = .{};
-    options.marks.running.spinner_ms = 1001;
+    options.marks.running.animation = .{ .frames = 1001 };
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     const back = try read(arena, written, &problem);
-    try testing.expectEqual(@as(u16, 1001), back.marks.running.spinner_ms.?);
+    try testing.expectEqual(ui_spinner.Animation{ .frames = 1001 }, back.marks.running.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, back.marks.job.animation);
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {

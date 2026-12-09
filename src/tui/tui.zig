@@ -45,6 +45,8 @@ pub const Event = union(enum) {
     winsize: vaxis.Winsize,
     /// Bracketed or OSC 52 paste text. The TUI frees it.
     paste: []const u8,
+    /// Terminal RGB color report from an OSC 4/10/11 query.
+    color_report: vaxis.Color.Report,
     /// A message from the core. The TUI frees it.
     core: protocol.Delivery,
     /// The core is gone. The text is the last that it wrote about its
@@ -248,12 +250,15 @@ pub const Tui = struct {
     title_pushed: bool = false,
     /// Last OSC 2 title written to the terminal. Owned.
     window_title: ?[]u8 = null,
+    /// Terminal RGB palette discovered via OSC 4/10/11 color reports.
+    palette: ui_spinner.Palette = .{},
 
     const TtyEvent = union(enum) {
         key_press: vaxis.Key,
         mouse: vaxis.Mouse,
         winsize: vaxis.Winsize,
         paste: []const u8,
+        color_report: vaxis.Color.Report,
     };
 
     const max_editor_bytes: usize = 16 * 1024 * 1024;
@@ -522,6 +527,9 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
+        self.palette.rgb = self.vx.caps.rgb or hasTrueColor(env_map);
+        self.screen.palette = &self.palette;
+        if (self.palette.rgb) self.queryPalette(writer);
         // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
         self.signal_resize = !self.vx.state.in_band_resize;
         if (self.signal_resize) {
@@ -533,6 +541,22 @@ pub const Tui = struct {
 
         try self.timers.start(&self.events);
         self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
+    }
+
+    fn hasTrueColor(env_map: *const std.process.Environ.Map) bool {
+        const value = env_map.get("COLORTERM") orelse return false;
+        return std.mem.eql(u8, value, "truecolor") or std.mem.eql(u8, value, "24bit");
+    }
+
+    fn queryPalette(self: *const Tui, writer: *std.Io.Writer) void {
+        // ziglint-ignore: Z026
+        self.vx.queryColor(writer, .bg) catch return;
+        // ziglint-ignore: Z026
+        self.vx.queryColor(writer, .fg) catch return;
+        for (0..16) |idx| {
+            // ziglint-ignore: Z026
+            self.vx.queryColor(writer, .{ .index = @intCast(idx) }) catch return;
+        }
     }
 
     fn startTtyInput(self: *Tui) !void {
@@ -561,6 +585,7 @@ pub const Tui = struct {
                 .mouse => |m| .{ .mouse = m },
                 .winsize => |w| .{ .winsize = w },
                 .paste => |text| .{ .paste = text },
+                .color_report => |report| .{ .color_report = report },
             };
             self.events.putOne(self.io, mapped) catch {
                 if (mapped == .paste) self.gpa.free(mapped.paste);
@@ -977,11 +1002,6 @@ pub const Tui = struct {
         ctx.redraw = true;
     }
 
-    fn onGroupTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
-        ctx.redraw = true;
-        try self.armGroupReveal();
-    }
-
     fn onKeyHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         if (self.keymap.onHintsTick(now_ms, !self.dialogs.isEmpty())) try self.showChrome();
@@ -1191,6 +1211,12 @@ pub const Tui = struct {
             .paste => |text| {
                 defer self.gpa.free(text);
                 try self.applyPaste(text);
+            },
+            .color_report => |report| {
+                self.palette.record(report);
+                self.screen.palette = &self.palette;
+                self.dirty = true;
+                try self.animate();
             },
             .core => |delivery| {
                 defer if (delivery.agent) |agent| self.gpa.free(agent);
@@ -2564,10 +2590,9 @@ pub const Tui = struct {
         return status;
     }
 
-    /// Redraws as often as the fastest spinner that shows needs, or stops.
+    /// Redraws as often as the fastest animation that shows needs, or stops.
     fn animate(self: *Tui) !void {
         if (self.screen.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
-        try self.armGroupReveal();
         try self.armJobsReveal();
     }
 
@@ -2585,35 +2610,24 @@ pub const Tui = struct {
         try self.armTimer(at - now_ms, onJobsTick);
     }
 
-    fn armGroupReveal(self: *Tui) !void {
-        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        var earliest: ?i64 = null;
-        for (self.workspace.panes.items) |pane| {
-            if (!self.shows(pane)) continue;
-            const at = pane.feed.transcript.nextGroupRevealAt(now_ms) orelse continue;
-            earliest = @min(at, earliest orelse at);
-        }
-        try self.armTimer((earliest orelse return) - now_ms, onGroupTick);
-    }
-
-    /// How often the fastest spinner turns: one in a widget, or the mark of a
+    /// How often the fastest animation turns: one in a widget, or the mark of a
     /// call that runs. Null when none shows.
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
-        for (self.screen.footer_rows) |row| fastest = fastestIn(row, fastest);
+        for (self.screen.footer_rows) |row| fastest = self.fastestIn(row, fastest);
         for (self.workspace.panes.items) |pane| {
-            if (self.shows(pane)) fastest = paneSpinInterval(pane, fastest);
+            if (self.shows(pane)) fastest = self.paneSpinInterval(pane, fastest);
         }
         return fastest;
     }
 
-    fn paneSpinInterval(pane: *const Pane, faster: ?u16) ?u16 {
+    fn paneSpinInterval(self: *const Tui, pane: *const Pane, faster: ?u16) ?u16 {
         var fastest = faster;
         const view = &pane.view;
-        for (view.borders) |row| fastest = fastestIn(row, fastest);
-        for (view.job_rows) |row| fastest = fastestIn(row.segments, fastest);
+        for (view.borders) |row| fastest = self.fastestIn(row, fastest);
+        for (view.job_rows) |row| fastest = self.fastestIn(row.segments, fastest);
         const running = pane.feed.transcript.runningTools();
-        if (view.look.background.interval_ms) |bg_ms| {
+        if (view.look.background.redrawInterval(&self.palette)) |bg_ms| {
             for (running) |tool| {
                 if (tool.visualState() != .background) continue;
                 fastest = @min(bg_ms, fastest orelse bg_ms);
@@ -2623,16 +2637,23 @@ pub const Tui = struct {
         if (!pane.feed.transcript.running) return fastest;
         for (running) |tool| {
             if (tool.state != .running) continue;
-            const ms = view.look.running.interval_ms;
+            const ms = view.look.running.redrawInterval(&self.palette) orelse std.time.ms_per_s;
             return @min(ms, fastest orelse ms);
         }
         return fastest;
     }
 
-    fn fastestIn(row: chrome.Row, faster: ?u16) ?u16 {
+    fn fastestIn(self: *const Tui, row: chrome.Row, faster: ?u16) ?u16 {
         var fastest = faster;
         for (row) |segment| for (segment) |span| {
-            const ms = span.spinner_ms orelse continue;
+            const ms = switch (span.animation) {
+                .none => continue,
+                .frames => |s| s,
+                .pulse => |p| blk: {
+                    const fg = if (span.resolved) |style| style.fg else vaxis.Color.default;
+                    break :blk ui_spinner.pulseInterval(p, &self.palette, fg);
+                },
+            };
             fastest = @min(ms, fastest orelse ms);
         };
         return fastest;
@@ -3216,6 +3237,7 @@ pub const Tui = struct {
             .segments = try formatJobRow(
                 arena,
                 &pane.view.theme,
+                &pane.view.look,
                 job,
                 now_ms,
                 in_jobs_mode,
@@ -3296,7 +3318,13 @@ pub const Tui = struct {
 
         std.debug.assert(ordered.len >= 2);
         const summary: View.JobRow = .{
-            .segments = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded),
+            .segments = try formatJobsSummaryRow(
+                arena,
+                &pane.view.theme,
+                &pane.view.look,
+                ordered.len,
+                pane.jobs_expanded,
+            ),
             .kind = .toggle,
         };
         if (!pane.jobs_expanded) {
@@ -3322,15 +3350,16 @@ pub const Tui = struct {
     fn formatJobsSummaryRow(
         arena: std.mem.Allocator,
         theme: *const view_theme.Theme,
+        look: *const tui_options.Look,
         count: usize,
         expanded: bool,
     ) std.mem.Allocator.Error!chrome.Row {
         std.debug.assert(count >= 2);
         const left = try arena.dupe(row_view.Span, &.{
             .{
-                .text = ui_spinner.default.frames,
-                .resolved = theme.running,
-                .spinner_ms = ui_spinner.default.interval_ms,
+                .text = look.job.text,
+                .resolved = look.job.style,
+                .animation = look.job.animation,
             },
             .{
                 .text = try arena.print(" {d} background jobs running", .{count}),
@@ -3347,6 +3376,7 @@ pub const Tui = struct {
     fn formatJobRow(
         arena: std.mem.Allocator,
         theme: *const view_theme.Theme,
+        look: *const tui_options.Look,
         job: *const protocol.Job,
         now_ms: i64,
         in_jobs_mode: bool,
@@ -3366,9 +3396,9 @@ pub const Tui = struct {
         }
         if (job.status == null) {
             try left.append(arena, .{
-                .text = ui_spinner.default.frames,
-                .resolved = theme.running,
-                .spinner_ms = ui_spinner.default.interval_ms,
+                .text = look.job.text,
+                .resolved = look.job.style,
+                .animation = look.job.animation,
             });
         } else {
             const glyph, const mark_style = jobStatusGlyph(job.status.?, job.code, theme);
@@ -7545,7 +7575,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.tui.timers.start(&harness.tui.events);
     const gpa = testing.allocator;
     const animation = &harness.tui.screen.animation;
-    const running_ms = harness.tui.pane.view.look.running.interval_ms;
+    const running_ms = harness.tui.pane.view.look.running.redrawInterval(&harness.tui.palette).?;
 
     try harness.startRun();
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
@@ -7591,7 +7621,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
 }
 
-test "a running call in a closed group schedules a redraw at the 200 ms reveal delay" {
+test "color reports enable smooth RGB pulsing and update spinInterval" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
@@ -7602,45 +7632,22 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
     try harness.tui.timers.start(&harness.tui.events);
     const gpa = testing.allocator;
 
-    try harness.setOptions("{\"marks\":{\"running\":\"*\"}}");
     const now = std.Io.Clock.real.now(io).toMilliseconds();
     try harness.runAgent(harness.tui.rootId(), now, "");
     try harness.apply(.{
         .tool_call = .{
             .id = try dupe("c1"),
-            .name = try dupe("read"),
-            .summary = try .init(gpa, &.{.{ .text = "a.zig" }}),
-        },
-    });
-    try harness.apply(.{
-        .tool_result = .{
-            .call_id = try dupe("c1"),
-            .is_error = false,
-            .summary = try .init(gpa, &.{}),
-            .time = 0,
-        },
-    });
-    try harness.apply(.{
-        .tool_call = .{
-            .id = try dupe("c2"),
             .name = try dupe("bash"),
             .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
         },
     });
-    try harness.apply(.{
-        .tool_start = .{
-            .call_id = try dupe("c2"),
-            .started_ms = now - 160,
-            .actions = &.{},
-        },
-    });
-    try testing.expectEqual(@as(?u16, 1000), harness.tui.screen.animation.interval_ms);
-    harness.tui.ctx.redraw = false;
-    try harness.applyUntilTick();
-    try testing.expect(harness.tui.ctx.redraw);
-    const after = std.Io.Clock.real.now(io).toMilliseconds();
-    try testing.expectEqual(40, after - now);
-    try testing.expectEqual(@as(?i64, null), harness.tui.pane.feed.transcript.nextGroupRevealAt(after));
+    try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
+
+    harness.tui.palette.rgb = true;
+    try testing.expect(try harness.tui.handle(.{ .color_report = .{ .kind = .bg, .value = .{ 20, 24, 30 } } }));
+    const blue: vaxis.Color.Report = .{ .kind = .{ .index = 4 }, .value = .{ 110, 175, 255 } };
+    try testing.expect(try harness.tui.handle(.{ .color_report = blue }));
+    try testing.expectEqual(@as(?u16, ui_spinner.pulse_redraw_ms), harness.tui.spinInterval());
 }
 
 test "a notice shows in the feeds of the agents it lists, or in every feed" {
@@ -11020,6 +11027,11 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try tui.showChrome();
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expect(tui.pane.view.job_rows[0].kind == .job);
+    const job_span = tui.pane.view.job_rows[0].segments[0][0];
+    const default_job = tui_options.Look.default.job;
+    try testing.expectEqualStrings(default_job.text, job_span.text);
+    try testing.expectEqual(default_job.animation, job_span.animation);
+    try testing.expectEqual(default_job.redrawInterval(&tui.palette), tui.spinInterval());
     const row0 = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, row0, "#1") != null);
 
@@ -11033,8 +11045,11 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     }
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expect(tui.pane.view.job_rows[0].kind == .toggle);
+    const summary_span = tui.pane.view.job_rows[0].segments[0][0];
+    try testing.expectEqualStrings(default_job.text, summary_span.text);
+    try testing.expectEqual(default_job.animation, summary_span.animation);
     try testing.expectEqualStrings(
-        " 4 background jobs running \u{25b8}",
+        "\u{25cf} 4 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
@@ -11056,7 +11071,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try testing.expectEqual(@as(usize, 5), tui.pane.view.job_rows.len);
     try testing.expect(tui.pane.view.job_rows[0].kind == .toggle);
     try testing.expectEqualStrings(
-        " 4 background jobs running \u{25be}",
+        "\u{25cf} 4 background jobs running \u{25be}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
     try testing.expect(std.mem.startsWith(u8, try row_view.plain(arena, tui.pane.view.job_rows[1].segments[0]), "  "));
@@ -11074,7 +11089,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     _ = try tui.handle(.{ .mouse = .{ .col = 60, .row = expanded_y, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
-        " 4 background jobs running \u{25b8}",
+        "\u{25cf} 4 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
@@ -11098,7 +11113,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/5", "c5", "bash", "work", now_ms - 500) });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
-        " 2 background jobs running \u{25b8}",
+        "\u{25cf} 2 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 

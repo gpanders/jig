@@ -23,17 +23,26 @@ pub const Span = struct {
     style: content.Style = .{},
     /// Resolved theme style, overriding `style` when set.
     resolved: ?vaxis.Style = null,
-    /// Shows the lines of the text in turn, each for this many milliseconds.
-    spinner_ms: ?u16 = null,
+    /// Optional frame-sequence or color-pulse animation.
+    animation: ui_spinner.Animation = .none,
+
+    /// The static display text of this span, or null when `text` is a
+    /// multi-frame animation table rather than literal text.
+    pub fn plainText(self: Span) ?[]const u8 {
+        return switch (self.animation) {
+            .frames => null,
+            .none, .pulse => self.text,
+        };
+    }
 };
 
 /// Spans that a row lays out as one piece.
 pub const Segment = []const Span;
 
-/// The text of `segment` apart from its spinners.
+/// The static display text of `segment`, omitting multi-frame animations.
 pub fn plain(arena: std.mem.Allocator, segment: Segment) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (segment) |span| if (span.spinner_ms == null) try out.appendSlice(arena, span.text);
+    for (segment) |span| if (span.plainText()) |text| try out.appendSlice(arena, text);
     return out.items;
 }
 
@@ -46,6 +55,8 @@ pub const Frame = struct {
     pad: u16 = 0,
     /// The time, in Unix milliseconds, that picks the frame of a spinner.
     now_ms: i64 = 0,
+    /// Terminal RGB palette for smooth color pulsing.
+    palette: *const ui_spinner.Palette = &.{},
     /// The look of the fill and of the segments that bring no color.
     style: vaxis.Style = .{},
 };
@@ -73,7 +84,7 @@ pub fn row(
     var pieces: std.ArrayList(Piece) = try .initCapacity(arena, segments.len);
     var total: usize = 0;
     for (segments) |segment| {
-        const piece = try pieceOf(ctx, theme, segment, frame.now_ms, frame.style);
+        const piece = try pieceOf(ctx, theme, segment, frame.now_ms, frame.palette, frame.style);
         pieces.appendAssumeCapacity(piece);
         total += piece.width;
     }
@@ -129,6 +140,7 @@ fn pieceOf(
     theme: *const Theme,
     segment: Segment,
     now_ms: i64,
+    palette: *const ui_spinner.Palette,
     base: vaxis.Style,
 ) std.mem.Allocator.Error!Piece {
     // A spinner can take two segments: its frame, and the room it pads.
@@ -142,23 +154,30 @@ fn pieceOf(
             .italic = span.style.italic,
         } else styleOf(theme, span.style);
         const style = merge(base, over);
-        if (span.spinner_ms) |interval_ms| {
-            const frames = span.text;
-            const shown = ui_spinner.frameAt(frames, interval_ms, now_ms);
-            // Each frame takes the room of the widest, so the text after it stays put.
-            var widest: usize = 0;
-            var each = std.mem.splitScalar(u8, frames, '\n');
-            while (each.next()) |one| widest = @max(widest, ctx.stringWidth(one));
-            text.appendAssumeCapacity(.{ .text = shown, .style = merge(style, theme.spinner) });
-            const pad = widest - ctx.stringWidth(shown);
-            if (pad > 0) text.appendAssumeCapacity(.{ .text = try blank(ctx.arena, pad), .style = style });
-            width += widest;
-            continue;
+        switch (span.animation) {
+            .frames => |interval_ms| {
+                const frames = span.text;
+                const shown = ui_spinner.frameAt(frames, interval_ms, now_ms);
+                // Each frame takes the room of the widest, so the text after it stays put.
+                var widest: usize = 0;
+                var each = std.mem.splitScalar(u8, frames, '\n');
+                while (each.next()) |one| widest = @max(widest, ctx.stringWidth(one));
+                text.appendAssumeCapacity(.{ .text = shown, .style = merge(style, theme.spinner) });
+                const pad = widest - ctx.stringWidth(shown);
+                if (pad > 0) text.appendAssumeCapacity(.{ .text = try blank(ctx.arena, pad), .style = style });
+                width += widest;
+                continue;
+            },
+            .none, .pulse => {},
         }
+        const rendered_style = switch (span.animation) {
+            .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, now_ms, palette),
+            .none, .frames => style,
+        };
         const whole = span.text;
         const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
-            text.appendAssumeCapacity(.{ .text = line, .style = style });
+            text.appendAssumeCapacity(.{ .text = line, .style = rendered_style });
             width += ctx.stringWidth(line);
         }
         if (line.len < whole.len) break;
@@ -175,7 +194,7 @@ test "spinner span renders current frame in widest-frame width" {
     vxfw.DrawContext.init(.wcwidth);
     var theme = themes.default;
     theme.spinner = .{ .fg = .{ .index = 2 } };
-    const working: Segment = &.{ .{ .text = "x\nyy", .spinner_ms = 100 }, .{ .text = " Working" } };
+    const working: Segment = &.{ .{ .text = "x\nyy", .animation = .{ .frames = 100 } }, .{ .text = " Working" } };
     const ctx: vxfw.DrawContext = .{
         .arena = arena,
         .min = .{},
@@ -211,7 +230,7 @@ test "a spinner whose frames differ widely in width keeps the text after it in p
     vxfw.DrawContext.init(.wcwidth);
     const theme = themes.default;
     const working: Segment = &.{
-        .{ .text = "x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", .spinner_ms = 100 },
+        .{ .text = "x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", .animation = .{ .frames = 100 } },
         .{ .text = " Working" },
     };
     const ctx: vxfw.DrawContext = .{

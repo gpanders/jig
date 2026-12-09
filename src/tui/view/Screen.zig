@@ -14,6 +14,7 @@ const themes = @import("theme.zig");
 const editors = @import("../editor.zig");
 const transcripts = @import("../transcript.zig");
 const tui_options = @import("../options.zig");
+const ui_spinner = @import("../spinner.zig");
 const Look = tui_options.Look;
 const layout = @import("../layout.zig");
 
@@ -21,6 +22,7 @@ io: std.Io,
 arena: std.heap.ArenaAllocator,
 theme: themes.Theme = themes.default,
 look: Look = .default,
+palette: *const ui_spinner.Palette = &.{},
 animation: Animation,
 /// Footer rows of segments.
 footer_rows: []const []const row_view.Segment = &.{},
@@ -129,6 +131,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     var focused = &panes[0];
     for (panes) |*pane| {
         const rect = clip(pane.rect, self.area(win.width, win.height));
+        pane.view.builder.palette = self.palette;
         try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
         pane.view.overlaid = covered;
         pane.view.prompt.cursor = self.look.cursor;
@@ -274,6 +277,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
                     .fill = " ",
                     .pad = 1,
                     .now_ms = pane.view.builder.now_ms,
+                    .palette = self.palette,
                     .style = style,
                 }),
             });
@@ -317,7 +321,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
                 &self.theme,
                 size.width,
                 self.footer_rows[index],
-                .{ .now_ms = now_ms, .style = self.theme.footer },
+                .{ .now_ms = now_ms, .palette = self.palette, .style = self.theme.footer },
             ),
         });
     }

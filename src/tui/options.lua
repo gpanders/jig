@@ -20,11 +20,12 @@
 ---@field jobs jig.ui.TuiJobs Background jobs strip options.
 ---@field key_hints integer Milliseconds before a pending key sequence shows a popup of next keys (`0` turns it off). Defaults to `500`.
 
----@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running` and `background` animate a spinner when `spinner` is set.
+---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running`, `job`, and `background` animate when `spinner` or `pulse` is set.
 ---@field user jig.Span User prompt.
 ---@field assistant jig.Span Assistant reply.
 ---@field event jig.Span Session event.
 ---@field running jig.ui.TuiSpan Running tool call.
+---@field job jig.ui.TuiSpan Running background job in the jobs strip.
 ---@field background jig.ui.TuiSpan Tool call whose background job still runs.
 ---@field done jig.Span Completed tool call.
 ---@field failed jig.Span Failed tool call.
@@ -134,6 +135,7 @@
 ---@field max_rows integer Running job rows shown directly above the editor before collapsing into one expandable summary row (`0` hides the strip). Defaults to `1`.
 
 ---@class jig.ui.TuiAttrs: jig.Attrs
----@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds.
+---@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds. Mutually exclusive with `pulse`.
+---@field pulse? number Seconds from `0.2` to `60`. The TUI modulates the span's color across a breathing cycle of `pulse` seconds. Mutually exclusive with `spinner`.
 
 ---@alias jig.ui.TuiSpan string|{ [1]: string, [2]: jig.ui.TuiAttrs? }

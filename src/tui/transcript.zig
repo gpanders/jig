@@ -843,7 +843,7 @@ pub const Transcript = struct {
     }
 
     fn groupable(tool: *const ToolResult) bool {
-        return tool.parent == null and tool.visualState() != .failed;
+        return tool.parent == null and tool.visualState() != .failed and tool.visualState() != .running;
     }
 
     fn findGroups(self: *const Transcript, out: []Place) void {
@@ -866,7 +866,7 @@ pub const Transcript = struct {
         var next = index + 1;
         while (next < items.len) : (next += 1) switch (items[next]) {
             .tool => |tool| if (tool.parent == null) {
-                if (tool.visualState() == .failed) break;
+                if (!groupable(tool)) break;
                 last = next;
             },
             .notice, .event => {},
@@ -874,43 +874,6 @@ pub const Transcript = struct {
             .user, .assistant, .compaction, .display => break,
         };
         return last;
-    }
-
-    pub const running_delay_ms: i64 = 200;
-
-    pub fn nextGroupRevealAt(self: *const Transcript, now_ms: i64) ?i64 {
-        if (self.tools != .coalesced) return null;
-        var earliest: ?i64 = null;
-        for (self.running_tools.items) |tool| {
-            if (tool.parent != null or tool.state != .running) continue;
-            const started = tool.started_ms orelse continue;
-            if (now_ms >= started +| running_delay_ms) continue;
-            const index = self.indexOfTool(tool) orelse continue;
-            const at = self.groupRevealAt(self.groupHead(index), now_ms) orelse continue;
-            earliest = @min(earliest orelse at, at);
-        }
-        return earliest;
-    }
-
-    /// Returns the time at which the closed group at `head` shows its running
-    /// calls. Returns null if the group shows them now or is not closed.
-    fn groupRevealAt(self: *const Transcript, head: usize, now_ms: i64) ?i64 {
-        const items = self.items.items;
-        std.debug.assert(head < items.len);
-        std.debug.assert(items[head] == .tool);
-        const last = self.groupEnd(head);
-        if (last == head or items[head].tool.group_open) return null;
-        var waiting: ?i64 = null;
-        for (items[head .. last + 1]) |entry| switch (entry) {
-            .tool => |tool| if (tool.parent == null and tool.state == .running) {
-                const started = tool.started_ms orelse continue;
-                const reveal = started +| running_delay_ms;
-                if (now_ms >= reveal) return null;
-                waiting = @min(waiting orelse reveal, reveal);
-            },
-            else => {},
-        };
-        return waiting;
     }
 
     /// Returns the index of the first call in the group containing `index`.
@@ -924,7 +887,7 @@ pub const Transcript = struct {
             at -= 1;
             switch (items[at]) {
                 .tool => |tool| if (tool.parent == null) {
-                    if (tool.visualState() == .failed) break;
+                    if (!groupable(tool)) break;
                     head = at;
                 },
                 .notice, .event => {},
@@ -1655,7 +1618,9 @@ test "nested calls arriving after assistant text for a coalesced parent stay nes
     const arena = arena_state.allocator();
 
     transcript.apply(try nestedCall(gpa, "l1", null));
+    transcript.apply(try makeResult(gpa, "l1", "ok", "ok", false));
     transcript.apply(try nestedCall(gpa, "l2", null));
+    transcript.apply(try makeResult(gpa, "l2", "ok", "ok", false));
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "running in background") });
     transcript.apply(try nestedCall(gpa, "l2/1", "l2"));
     transcript.apply(try nestedCall(gpa, "s/1/r1", "l2/1"));
@@ -1709,16 +1674,22 @@ test "the calls between two replies make one group, which a reply ends" {
     const arena = arena_state.allocator();
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "one") });
-    transcript.apply(try makeCall(gpa, "a"));
-    transcript.apply(try makeCall(gpa, "b"));
+    for ([_][]const u8{ "a", "b" }) |id| {
+        transcript.apply(try makeCall(gpa, id));
+        transcript.apply(try makeResult(gpa, id, "ok", "ok", false));
+    }
     transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
     transcript.apply(try makeCall(gpa, "c"));
+    transcript.apply(try makeResult(gpa, "c", "ok", "ok", false));
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "two") });
     transcript.apply(try makeCall(gpa, "d"));
+    transcript.apply(try makeResult(gpa, "d", "ok", "ok", false));
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hm") });
     transcript.apply(try makeCall(gpa, "e"));
+    transcript.apply(try makeResult(gpa, "e", "ok", "ok", false));
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "three") });
     transcript.apply(try makeCall(gpa, "f"));
+    transcript.apply(try makeResult(gpa, "f", "ok", "ok", false));
 
     // one, a, b, event, c, two, d, thinking, e, three, f
     try testing.expectEqualSlices(Place, &.{
@@ -2213,34 +2184,29 @@ test "prepend replay preserves running_tools order, newest-wins tools_by_id, and
     try testing.expectEqual(@as(?usize, 3), if (transcript.tool_action_hover) |h| h.index else null);
 }
 
-test "nextGroupRevealAt respects failed group splits, notices, nested calls, and hidden thinking" {
+test "running tool calls stay outside coalesced groups and fold in once completed" {
     const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
+    transcript.setTools(.coalesced);
 
     transcript.apply(try makeCall(gpa, "c1"));
-    transcript.apply(try makeResult(gpa, "c1", "fail", "fail", true));
+    transcript.apply(try makeResult(gpa, "c1", "ok", "ok", false));
     transcript.apply(try makeCall(gpa, "c2"));
     transcript.apply(try makeResult(gpa, "c2", "ok", "ok", false));
-    transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "note") } });
-    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hmm") });
     transcript.apply(try makeCall(gpa, "c3"));
-    transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "c3"), .started_ms = 1000, .actions = &.{} } });
-    transcript.apply(.{ .tool_call = .{
-        .id = try gpa.dupe(u8, "nested"),
-        .parent = try gpa.dupe(u8, "c3"),
-        .name = try gpa.dupe(u8, "read"),
-        .summary = try .init(gpa, &.{.{ .text = "nested" }}),
-    } });
-    transcript.apply(.{ .tool_start = .{
-        .call_id = try gpa.dupe(u8, "nested"),
-        .started_ms = 1050,
-        .actions = &.{},
-    } });
 
-    try testing.expectEqual(@as(?i64, 1000 + Transcript.running_delay_ms), transcript.nextGroupRevealAt(1010));
-    try testing.expectEqual(@as(?i64, null), transcript.nextGroupRevealAt(1000 + Transcript.running_delay_ms));
+    const during = try transcript.places(arena);
+    try testing.expectEqual(@as(?usize, 1), if (during[0].group) |g| g.last else null);
+    try testing.expectEqual(@as(?Group, null), during[2].group);
+    try testing.expect(!during[2].hidden);
 
-    transcript.thinking = .collapsed;
-    try testing.expectEqual(@as(?i64, null), transcript.nextGroupRevealAt(1010));
+    transcript.apply(try makeResult(gpa, "c3", "ok", "ok", false));
+    const after = try transcript.places(arena);
+    try testing.expectEqual(@as(?usize, 2), if (after[0].group) |g| g.last else null);
+    try testing.expect(after[2].hidden);
 }

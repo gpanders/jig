@@ -1111,7 +1111,7 @@ test "examples/tui set the footer with cache hit rate and add run time to the ed
     running.run_started_ms = 1_000_000;
     const expanded_top = try tui_chrome.expandRow(arena, editor.top, running);
     try testing.expectEqualStrings("  Working 1m 23s ", try tui_row.plain(arena, expanded_top[0]));
-    try testing.expect(expanded_top[0][1].spinner_ms != null);
+    try testing.expect(expanded_top[0][1].animation == .frames);
     const idle = try tui_chrome.expandRow(arena, editor.top, sample_status);
     try expectSameRow(
         arena,

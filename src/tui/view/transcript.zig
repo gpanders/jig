@@ -58,6 +58,7 @@ pub const Builder = struct {
     memo: ?*Memo = null,
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
+    palette: *const ui_spinner.Palette = &.{},
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
@@ -96,6 +97,7 @@ pub const Builder = struct {
             .focused = self.focused,
             .memo = self.memo,
             .now_ms = self.now_ms,
+            .palette = self.palette,
             .look = self.look,
             .theme = self.theme,
             .whole = self.whole,
@@ -512,11 +514,10 @@ const Item = struct {
     separator: bool,
     place: transcripts.Place = .{},
     focused: ?Focus = null,
-    /// Shows a call as its one row, even when it is open.
-    one_line: bool = false,
     memo: ?*Memo = null,
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
+    palette: *const ui_spinner.Palette = &.{},
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Whether an open call shows all of its body.
@@ -623,15 +624,14 @@ const Item = struct {
 
     /// Whether a click on the item opens or closes it.
     fn opens(self: *const Item) bool {
-        return !self.one_line and (openState(self.item()) != null or self.place.children > 0);
+        return openState(self.item()) != null or self.place.children > 0;
     }
 
     fn hidden(self: *const Item) bool {
         return self.place.hidden or self.transcript.hides(self.item());
     }
 
-    /// The group's row and, below it, the first call while the group is
-    /// open, or the running call's row while it is closed.
+    /// The group's row and, below it, the first call while the group is open.
     fn drawGroup(
         self: *const Item,
         ctx: vxfw.DrawContext,
@@ -644,19 +644,16 @@ const Item = struct {
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
         ));
-        const shown: ?usize = if (group.open) self.index else self.runningIn(group);
         var below: vxfw.Surface = .{ .size = .{}, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
-        if (shown) |index| {
+        if (group.open) {
             const call = try arena.create(Item);
             call.* = self.*;
-            call.index = index;
+            call.index = self.index;
             call.separator = false;
             call.place = .{
                 .depth = self.place.depth + 1,
-                .children = if (index == self.index) self.place.children else self.transcript.directChildren(index),
+                .children = self.place.children,
             };
-            call.one_line = !group.open;
-            if (call.one_line) call.memo = null;
             below = try call.draw(ctx);
         }
         const top: u16 = @intFromBool(self.separator);
@@ -672,20 +669,6 @@ const Item = struct {
             .buffer = &.{},
             .children = children.items,
         };
-    }
-
-    /// The index of the group's running call once it has run for `running_delay_ms`,
-    /// or null when none qualifies.
-    fn runningIn(self: *const Item, group: transcripts.Group) ?usize {
-        const items = self.transcript.items.items;
-        for (items[self.index .. group.last + 1], self.index..) |entry, index| switch (entry) {
-            .tool => |tool| if (tool.parent == null and tool.state == .running) {
-                const started = tool.started_ms orelse continue;
-                if (self.now_ms - started >= transcripts.Transcript.running_delay_ms) return index;
-            },
-            else => {},
-        };
-        return null;
     }
 
     fn visualDepth(self: *const Item) u8 {
@@ -704,20 +687,13 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Widget {
         const Count = struct { name: []const u8, calls: u32 };
         var counts: std.ArrayList(Count) = .empty;
-        var failed: u32 = 0;
-        var running = false;
         var background = false;
         for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
             const tool = switch (entry) {
                 .tool => |tool| if (tool.parent == null) tool else continue,
                 else => continue,
             };
-            switch (tool.visualState()) {
-                .running => running = true,
-                .background => background = true,
-                .failed => failed += 1,
-                .ok => {},
-            }
+            if (tool.visualState() == .background) background = true;
             const count = for (counts.items) |*known| {
                 if (std.mem.eql(u8, known.name, tool.name)) break known;
             } else added: {
@@ -727,10 +703,8 @@ const Item = struct {
             };
             count.calls += 1;
         }
-        const row_style, const name_style = if (running or background)
+        const row_style, const name_style = if (background)
             .{ self.theme.tool_running, self.theme.tool_running_name }
-        else if (failed > 0)
-            .{ self.theme.tool_failed, self.theme.tool_failed_name }
         else
             .{ self.theme.tool_done, self.theme.tool_done_name };
         var segments: std.ArrayList(vaxis.Segment) = .empty;
@@ -742,31 +716,14 @@ const Item = struct {
                 .style = row_style,
             });
         }
-        if (failed > 0) {
-            try segments.append(arena, .{ .text = " \u{b7} " });
-            try segments.append(arena, .{
-                .text = try arena.print("{d} failed", .{failed}),
-                .style = self.theme.role(.err),
-            });
-        }
         try segments.append(arena, .{
             .text = if (group.open) " \u{25be}" else " \u{25b8}",
             .style = self.theme.decoration,
         });
-        const mark: gutters.Mark = if (running)
-            .{
-                .glyph = ui_spinner.frameAt(self.look.running.text, self.look.running.interval_ms, self.now_ms),
-                .style = self.look.running.style,
-            }
-        else if (background)
-            .{
-                .glyph = if (self.look.background.interval_ms) |ms|
-                    ui_spinner.frameAt(self.look.background.text, ms, self.now_ms)
-                else
-                    self.look.background.text,
-                .style = self.look.background.style,
-            }
-        else if (failed > 0) self.look.failed else self.look.done;
+        const mark: gutters.Mark = if (background)
+            self.look.background.resolve(self.now_ms, self.palette)
+        else
+            self.look.done;
         return nest(
             arena,
             try gutters.gutter(arena, mark, try view_text.text(arena, segments.items, .{}, false)),
@@ -778,7 +735,7 @@ const Item = struct {
         // A scroll view leaves the width open for scrolling sideways, and sets it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0 or self.hidden()) return vxfw.Surface.empty(self.widget());
-        if (self.item().* == .tool and self.item().tool.open and !self.one_line) self.transcript.highlight(self.index);
+        if (self.item().* == .tool and self.item().tool.open) self.transcript.highlight(self.index);
         const stamp = self.stampTime(width);
         const text_width = if (stamp != null) width - stamp_width else width;
         const surface = if (self.place.group) |group|
@@ -914,8 +871,8 @@ const Item = struct {
         };
     }
 
-    /// A running call with the frame of its spinner as its mark. It goes over
-    /// the surface, so the call is not laid out again for each frame.
+    /// Overlays a running or background call's animated mark on its cached
+    /// surface so the call body is not laid out again for each frame.
     fn withSpinner(
         self: *const Item,
         arena: std.mem.Allocator,
@@ -926,18 +883,15 @@ const Item = struct {
             else => return surface,
         };
         if (surface.size.height == 0) return surface;
-        const text, const interval_ms, const style = switch (tool.visualState()) {
-            .running => .{ self.look.running.text, self.look.running.interval_ms, self.look.running.style },
-            .background => .{
-                self.look.background.text,
-                self.look.background.interval_ms orelse return surface,
-                self.look.background.style,
-            },
+        const anim = switch (tool.visualState()) {
+            .running => self.look.running,
+            .background => self.look.background,
             .ok, .failed => return surface,
         };
+        if (!anim.animated()) return surface;
+        const resolved = anim.resolve(self.now_ms, self.palette);
         const cell = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
-        const frame = ui_spinner.frameAt(text, interval_ms, self.now_ms);
-        cell.writeCell(0, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = style });
+        cell.writeCell(0, 0, .{ .char = .{ .grapheme = resolved.glyph, .width = 1 }, .style = resolved.style });
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
@@ -1050,13 +1004,7 @@ const Item = struct {
                     try view_text.text(arena, segments, style, true),
                 );
             },
-            .tool => |shown| {
-                const tool = if (self.one_line and shown.open) closed: {
-                    const copy = try arena.create(transcripts.ToolResult);
-                    copy.* = shown.*;
-                    copy.open = false;
-                    break :closed copy;
-                } else shown;
+            .tool => |tool| {
                 return try nest(
                     arena,
                     try gutters.gutter(
@@ -1811,7 +1759,7 @@ test "closed groups count non-failed calls in order while failed calls show on s
     try testing.expectEqual(default_theme.failed, cellAt(bg_fail_row, 2, 0).?.style);
 }
 
-test "a running call shows below a closed group only after 200 ms, while an open group shows it at once" {
+test "a running call stays standalone outside a completed group and folds in once it finishes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1821,34 +1769,20 @@ test "a running call shows below a closed group only after 200 ms, while an open
     var transcript = transcripts.Transcript.init(gpa);
     defer transcript.deinit();
     try namedCall(gpa, &transcript, "1", "read", .ok);
-    try namedCall(gpa, &transcript, "2", "bash", .running);
+    try namedCall(gpa, &transcript, "2", "read", .ok);
+    try namedCall(gpa, &transcript, "3", "bash", .running);
 
-    // Without started_ms, a closed group hides the running call's line but still shows the running mark.
-    const no_start = try surfaceOfAt(arena, &transcript, 0, 5_000);
-    try testing.expectEqual(1, no_start.size.height);
-    const spin_frame = ui_spinner.frameAt(Look.default.running.text, Look.default.running.interval_ms, 5_000);
-    try testing.expectEqualStrings(spin_frame, cellAt(no_start, 2, 0).?.char.grapheme);
+    try testing.expectEqualSlices(u16, &.{ 1, 0, 1 }, try heightsOf(arena, &transcript));
+    const group_row = try surfaceOfAt(arena, &transcript, 0, 5_000);
+    try testing.expectEqualStrings("  \u{2713} read \u{d7}2 \u{25b8}", try rowOf(arena, group_row, 0));
+    const running_row = try surfaceOfAt(arena, &transcript, 2, 5_000);
+    try testing.expectEqualStrings(Look.default.running.text, cellAt(running_row, 2, 0).?.char.grapheme);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, running_row, 0), "bash  3") != null);
 
-    // At 100 ms, the closed group still hides the running call's line.
-    transcript.items.items[1].tool.started_ms = 5_000;
-    const early = try surfaceOfAt(arena, &transcript, 0, 5_100);
-    try testing.expectEqual(1, early.size.height);
-    const early_frame = ui_spinner.frameAt(Look.default.running.text, Look.default.running.interval_ms, 5_100);
-    try testing.expectEqualStrings(early_frame, cellAt(early, 2, 0).?.char.grapheme);
-
-    // An open group shows the running call immediately, before 200 ms.
-    transcript.toggleGroup(0);
-    try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
-    transcript.toggleGroup(0);
-
-    // At 200 ms, the closed group shows the running call's line below its summary row.
-    const running = try surfaceOfAt(arena, &transcript, 0, 5_200);
-    try testing.expectEqual(2, running.size.height);
-    try testing.expect(std.mem.find(u8, try rowOf(arena, running, 1), "bash  2") != null);
-
-    // Once the call ends, the line disappears.
-    transcript.items.items[1].tool.state = .ok;
-    try testing.expectEqual(1, (try surfaceOfAt(arena, &transcript, 0, 5_300)).size.height);
+    transcript.items.items[2].tool.state = .ok;
+    try testing.expectEqualSlices(u16, &.{ 1, 0, 0 }, try heightsOf(arena, &transcript));
+    const folded = try rowOf(arena, try surfaceOf(arena, &transcript, 0), 0);
+    try testing.expectEqualStrings("  \u{2713} read \u{d7}2, bash \u{25b8}", folded);
 }
 
 test "an open group shows each call's row, and an open call shows its body" {
@@ -2342,7 +2276,7 @@ test "running tool call relays once per second without extra work between" {
     try testing.expectEqualStrings("1", cellAt(later, 20, 0).?.char.grapheme);
 }
 
-test "running call updates spinner mark without re-laying out its body" {
+test "running call updates animated mark without re-laying out its body" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2358,21 +2292,20 @@ test "running call updates spinner mark without re-laying out its body" {
     });
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
-    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
+    var palette: ui_spinner.Palette = .{ .rgb = true };
+    palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
+    palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
+    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .palette = &palette };
     const running = Look.default.running;
 
     const first = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings(
-        ui_spinner.frameAt(running.text, running.interval_ms, 0),
-        cellAt(first, 2, 0).?.char.grapheme,
-    );
-    item.now_ms = running.interval_ms;
+    try testing.expectEqualStrings(running.text, cellAt(first, 2, 0).?.char.grapheme);
+    try testing.expectEqual(running.resolve(0, &palette).style, cellAt(first, 2, 0).?.style);
+    item.now_ms = running.animation.pulse / 2;
     const next = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings(
-        ui_spinner.frameAt(running.text, running.interval_ms, running.interval_ms),
-        cellAt(next, 2, 0).?.char.grapheme,
-    );
-    try testing.expect(!std.mem.eql(u8, cellAt(first, 2, 0).?.char.grapheme, cellAt(next, 2, 0).?.char.grapheme));
+    try testing.expectEqualStrings(running.text, cellAt(next, 2, 0).?.char.grapheme);
+    try testing.expectEqual(running.resolve(item.now_ms, &palette).style, cellAt(next, 2, 0).?.style);
+    try testing.expect(!cellAt(first, 2, 0).?.style.eql(cellAt(next, 2, 0).?.style));
     try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
 }
 

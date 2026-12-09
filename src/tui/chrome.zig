@@ -39,11 +39,11 @@ pub fn expandSegment(arena: Allocator, segment: tui_options.Segment, status: Sta
             const resolved = if (role_spans.items.len == 1) role_spans.items[0].text else "";
             style.role = content.Role.parse(resolved) orelse .normal;
         }
-        if (item.spinner_ms != null) {
+        if (item.animation != .none) {
             try spans.append(arena, .{
                 .text = try arena.dupe(u8, item.span.text),
                 .style = style,
-                .spinner_ms = item.spinner_ms,
+                .animation = item.animation,
             });
         } else {
             try expandText(arena, item.span.text, style, status, &spans);
@@ -105,8 +105,7 @@ pub fn expandTitle(
     try expandText(arena, template, .{}, status, &spans);
     var raw: std.ArrayList(u8) = .empty;
     for (spans.items) |span| {
-        if (span.spinner_ms != null) continue;
-        try raw.appendSlice(arena, span.text);
+        if (span.plainText()) |text| try raw.appendSlice(arena, text);
     }
     const candidate = if (raw.items.len > 0) raw.items else if (status.cwd.len > 0) blk: {
         const base = std.Io.Dir.path.basename(status.cwd);
@@ -215,7 +214,7 @@ fn evalSlice(
                             var span: Span = .{
                                 .text = item.span.text,
                                 .style = item.span.style,
-                                .spinner_ms = item.spinner_ms,
+                                .animation = item.animation,
                             };
                             if (span.style.role == .normal) span.style.role = base_style.role;
                             span.style.bold = span.style.bold or base_style.bold;
@@ -229,7 +228,7 @@ fn evalSlice(
                         try spans.append(arena, .{
                             .text = ui_spinner.default.frames,
                             .style = base_style,
-                            .spinner_ms = ui_spinner.default.interval_ms,
+                            .animation = .{ .frames = ui_spinner.default.interval_ms },
                         });
                     },
                 }
@@ -262,7 +261,7 @@ fn appendSpans(
     added: []const Span,
 ) Allocator.Error!void {
     for (added) |span| {
-        if (span.spinner_ms == null and std.meta.eql(span.style, base_style)) {
+        if (span.animation == .none and std.meta.eql(span.style, base_style)) {
             try literal.appendSlice(arena, span.text);
         } else {
             try flushLiteral(arena, literal, base_style, spans);
@@ -270,7 +269,7 @@ fn appendSpans(
                 .text = try arena.dupe(u8, span.text),
                 .style = span.style,
                 .resolved = span.resolved,
-                .spinner_ms = span.spinner_ms,
+                .animation = span.animation,
             });
         }
     }
@@ -513,7 +512,7 @@ test "the default footer is empty and default borders show only activity and spi
     try expectEditor(&.{"  Working "}, &.{}, status);
     const working = (try expandRow(arena, tui_options.default_editor.top, status))[0];
     try testing.expectEqual(@as(usize, 3), working.len);
-    try testing.expect(working[1].spinner_ms != null and working[0].spinner_ms == null);
+    try testing.expect(working[1].animation == .frames and working[0].animation == .none);
 
     status.activity = .{ .text = "Downloading model catalog", .progress = 45 };
     try expectEditor(&.{"  Downloading model catalog (45%) "}, &.{}, status);
@@ -681,6 +680,10 @@ test "title template variable and expandTitle fallback and sanitization" {
     var dirty = sample;
     dirty.title = "a\x00\x1b\x07\n\r\x7f\xc2\x9bb";
     try testing.expectEqualStrings("ab", (try expandTitle(arena, "$title", dirty)).?);
+
+    var pulsed = titled;
+    try pulsed.vars.put(arena, "badge", "[[\"LIVE\",{\"pulse\":1.4}]]");
+    try testing.expectEqualStrings("LIVE Ship titles", (try expandTitle(arena, "$var.badge $spinner$title", pulsed)).?);
 }
 
 test "a template inserts a published value by its name" {

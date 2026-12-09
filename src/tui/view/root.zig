@@ -680,6 +680,7 @@ pub const View = struct {
             .fill = "─",
             .pad = 1,
             .now_ms = self.builder.now_ms,
+            .palette = self.builder.palette,
             .style = self.theme.editor_border,
         };
 
@@ -756,7 +757,7 @@ pub const View = struct {
                 &self.theme,
                 row_w,
                 job_row.segments,
-                .{ .now_ms = self.builder.now_ms },
+                .{ .now_ms = self.builder.now_ms, .palette = self.builder.palette },
             );
             const row_hovered = if (self.job_hover) |hover| hover.row == idx else false;
             if (row_hovered) try self.highlightJobRow(ctx.arena, owner, &row_surface);
@@ -1604,7 +1605,8 @@ test "the calls of an open group take one row each, dimming completed calls and 
     var draw_state: Draw = undefined;
     try draw_state.init(testing.io, 24, 34);
     defer draw_state.deinit();
-    draw_state.tool("read", "a.txt", .running, "", "", false);
+    draw_state.tool("read", "a.txt", .ok, "1 line", "", false);
+    draw_state.transcript.items.items[0].tool.job_running = true;
     draw_state.tool("read", "b.txt", .ok, "2 lines", "", false);
     draw_state.tool("bash", "false", .failed, "", "boom", false);
     draw_state.transcript.toggleGroup(0);
@@ -1929,7 +1931,7 @@ test "prompt borders render segments over a rule with spinner frames" {
     defer draw_state.deinit();
     const working: row_view.Segment = &.{
         .{ .text = " " },
-        .{ .text = "*", .spinner_ms = 100 },
+        .{ .text = "*", .animation = .{ .frames = 100 } },
         .{ .text = " Working " },
     };
     const hints: row_view.Segment = &.{.{ .text = " esc interrupt ", .style = .{ .role = .hint } }};

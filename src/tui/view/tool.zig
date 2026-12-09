@@ -28,11 +28,14 @@ const segmentsOfBase = view_text.segmentsOfBase;
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
-/// The mark of a tool call's state, for the gutter. It is blank while a spinner animates over it.
+/// The mark of a tool call's state, for the gutter. It is blank while an animation overlays it.
 pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark {
     return switch (tool.visualState()) {
-        .running => .{ .glyph = " ", .style = look.running.style },
-        .background => if (look.background.interval_ms != null)
+        .running => if (look.running.animated())
+            .{ .glyph = " ", .style = look.running.style }
+        else
+            .{ .glyph = look.running.text, .style = look.running.style },
+        .background => if (look.background.animated())
             .{ .glyph = " ", .style = look.background.style }
         else
             .{ .glyph = look.background.text, .style = look.background.style },

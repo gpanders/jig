@@ -23,7 +23,8 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `marks.user` | `┃` | Gutter mark for user prompts. Vertical bar glyphs span every row of the prompt. |
 | `marks.assistant` | `" "` | Gutter mark for assistant replies. |
 | `marks.event` | `◆` | Gutter mark for session events. |
-| `marks.running` | Spinner | Gutter mark for running tool calls. |
+| `marks.running` | Pulsing `●` | Gutter mark for running tool calls. |
+| `marks.job` | Pulsing `●` | Mark for running background jobs in the jobs strip. |
 | `marks.background` | `◌` | Gutter mark for tool calls whose background job still runs. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
 | `marks.focus` | `▎` | Indicator mark for the focused transcript item. |
@@ -44,9 +45,9 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `jobs.max_rows` | `1` | Running background job rows shown directly above a pane's editor before they collapse into one expandable summary row. Each job row shows clickable open (`↗`) and stop (`■`) buttons, and `jobs` mode shows the bound open and stop keys on the selected row. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
-Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. `marks.running` and `marks.background` animate a spinner when `spinner` is set.
+Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. `marks.running`, `marks.job`, and `marks.background` animate when `spinner` or `pulse` is set.
 
-A span in the TUI options can also set `spinner`, a number of seconds from `0.05` to `60`. The TUI then shows each line of the span text as a frame, and a new frame every `spinner` seconds.
+A span in the TUI options can set `spinner` (seconds from `0.05` to `60`, showing each line of text as a frame) or `pulse` (seconds from `0.2` to `60`, modulating the span's color across a breathing cycle). Setting both on the same span is an error.
 
 ## Footer and editor borders
 
