@@ -20380,9 +20380,13 @@ const RandomRequests = struct {
     }
 };
 
-fn answerRandomRequests(io: std.Io, smith: *testing.Smith) anyerror!void {
+fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
+    errdefer std.debug.print("failed with -Dsim-seed={d}\n", .{seed});
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .seed = seed });
+    defer sim.deinit();
     var harness: Harness = undefined;
-    try harness.init(io, &.{});
+    try harness.init(sim.io(0), &.{});
     defer harness.deinit();
 
     const random: RandomRequests = .{ .smith = smith, .agent = harness.core.id };
@@ -20422,14 +20426,9 @@ fn answerRandomRequests(io: std.Io, smith: *testing.Smith) anyerror!void {
 }
 
 test "each random request gets exactly one response" {
-    var seeds: helpers.Sim.Seeds = .selected;
-    defer seeds.deinit();
-    while (try seeds.next()) |sim| {
-        const io = sim.io(0);
-        try testing.fuzz(io, answerRandomRequests, .{ .corpus = &.{
-            "\x00\x01",
-            "\x05\x00\x00\x00\x01\x02",
-            "\xff\xff\xff\xff\xff\xff\xff\xff",
-        } });
-    }
+    try testing.fuzz(helpers.Sim.Seeds.selected.next_seed, answerRandomRequests, .{ .corpus = &.{
+        "\x00\x01",
+        "\x05\x00\x00\x00\x01\x02",
+        "\xff\xff\xff\xff\xff\xff\xff\xff",
+    } });
 }
