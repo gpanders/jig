@@ -314,6 +314,7 @@ fn fromValue(comptime T: type, arena: Allocator, value: std.json.Value) ReadErro
 }
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 /// The methods that the requests of the tests have, by their id.
 fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
@@ -921,4 +922,56 @@ test "wire response settles request once and fails on unreadable result" {
         }
     }
     for (lines) |line| try testing.expectError(error.Invalid, readMessage(testing.allocator, line, methods));
+}
+
+test "any line reads as a request that survives a round trip, or as an error" {
+    try helpers.fuzzBytes(4096, readAnyRequest, &.{
+        "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"tui\"}}",
+        "{\"id\":2,\"method\":\"submit\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}",
+        "{\"id\":3,\"method\":\"restart\",\"params\":null}",
+        "{\"id\":4,\"method\":\"run_action\",\"params\":{\"name\":\"tool.stop\",\"args\":{\"call_id\":\"c1\"}}}",
+        "{\"id\":13,\"method\":\"dialog_reply\",\"params\":{\"id\":7,\"answer\":\"cancel\"}}",
+        "{\"id\":22,\"method\":\"status\"}",
+    });
+}
+
+fn readAnyRequest(line: []const u8) anyerror!void {
+    const request = readRequest(testing.allocator, line) catch |err| switch (err) {
+        error.Invalid => return,
+        error.OutOfMemory => return err,
+    };
+    defer request.deinit(testing.allocator);
+
+    var encoded: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer encoded.deinit();
+    try writeRequest(&encoded.writer, request);
+    const again = try readRequest(testing.allocator, try oneLine(encoded.written()));
+    defer again.deinit(testing.allocator);
+    try testing.expectEqualDeep(request, again);
+}
+
+test "any line reads as a delivery or fails with Invalid" {
+    try helpers.fuzzBytes(4096, readAnyDelivery, &.{
+        "{\"method\":\"text_delta\",\"params\":\"hi\"}",
+        "{\"agent\":\"s/1\",\"method\":\"run_end\",\"params\":{\"reason\":\"completed\"}}",
+        "{\"id\":1,\"result\":{}}",
+        "{\"id\":2,\"error\":{\"code\":\"invalid\",\"message\":\"bad\"}}",
+    });
+}
+
+fn readAnyDelivery(line: []const u8) anyerror!void {
+    const lookup = struct {
+        fn call(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
+            return switch (id) {
+                1 => .status,
+                2 => .submit,
+                else => null,
+            };
+        }
+    }.call;
+    const delivery = readDelivery(testing.allocator, line, .{ .of = lookup }) catch |err| switch (err) {
+        error.Invalid => return,
+        error.OutOfMemory => return err,
+    };
+    defer delivery.deinit(testing.allocator);
 }

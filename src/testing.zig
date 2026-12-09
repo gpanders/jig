@@ -582,6 +582,33 @@ pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) provide
     return .{ .id = id, .name = name, .args_json = args_json };
 }
 
+/// Runs a byte-slice fuzz target with a bounded input buffer and verifies at
+/// compile time that every corpus entry fits within `max_len`.
+pub fn fuzzBytes(
+    comptime max_len: u32,
+    comptime testOne: fn ([]const u8) anyerror!void,
+    comptime corpus: []const []const u8,
+) !void {
+    const encoded = comptime blk: {
+        var out: [corpus.len][]const u8 = undefined;
+        for (corpus, 0..) |entry, i| {
+            if (entry.len > max_len) {
+                @compileError("fuzz corpus entry exceeds max_len");
+            }
+            const len: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, @intCast(entry.len)));
+            out[i] = &len ++ entry;
+        }
+        break :blk out;
+    };
+    const runner = struct {
+        fn call(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buffer: [max_len]u8 = undefined;
+            try testOne(buffer[0..smith.slice(&buffer)]);
+        }
+    }.call;
+    try std.testing.fuzz({}, runner, .{ .corpus = &encoded });
+}
+
 /// Path to the installed `jig` binary for tests that spawn it.
 pub fn builtJig(gpa: std.mem.Allocator, io: std.Io) ![:0]u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(
