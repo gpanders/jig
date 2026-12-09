@@ -78,6 +78,41 @@
     text-decoration: underline;
   }
 
+  :global(:where(button)) {
+    font: inherit;
+    color: var(--fg);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.3rem 0.8rem;
+    cursor: pointer;
+    transition:
+      background-color 0.12s,
+      border-color 0.12s;
+  }
+
+  :global(:where(button:hover:not(:disabled))) {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  }
+
+  :global(:where(button:focus-visible)) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  :global(:where(button:disabled)) {
+    color: var(--muted);
+    cursor: default;
+  }
+
+  :global(:where(button.icon)) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.45rem 0.75rem;
+  }
+
   :global(code) {
     font-family: ui-monospace, "SF Mono", Menlo, monospace;
     font-size: 0.9em;

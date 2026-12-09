@@ -54,7 +54,7 @@ Each agent publishes `status` to its subscribers when its state changes and send
 
 Each connection owns an `Outbox`. The core enqueues messages with `put` without blocking, while a dedicated writer task drains the queue to the client. Consecutive stream deltas merge in place. Above `outbox_bytes` (8 MiB), the Outbox drops droppable messages until the writer catches up, then sends `resync` followed by full state and a fresh replay. Messages that a resync cannot restore are never dropped: responses, returned prompts, dialogs, agent and job updates, restart notices, and UI actions. The state that a resync sends does not count toward the limit. At 32 times the limit, the Outbox closes the client connection.
 
-The figure below runs the `Outbox` compiled to WebAssembly, on one thread. Its limit is 128 bytes instead of 8 MiB. Stream a reply, and slow the client down to see the outbox drop messages and resync the client.
+The figure below runs the `Outbox` compiled to WebAssembly, on one thread. Its limit is 128 bytes instead of 8 MiB. Press play to stream a reply. Slow the client down to see the outbox drop messages and resync the client.
 
 <!-- figure outbox -->
 

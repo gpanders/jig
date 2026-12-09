@@ -290,19 +290,6 @@
 
   <aside>
     <section>
-      <h2>State <code>{current}</code></h2>
-      <p class="note">{notes.states[current]}</p>
-      <div class="controls">
-        <button onclick={reset} disabled={log.length === 0}>Reset</button>
-        <label><input type="checkbox" checked={agent.has_jobs} onchange={toggleJobs} /> A background job still runs</label>
-      </div>
-      <p class="hint">
-        The Loop sets this before each event, while a job that the agent started, such as a long shell command, runs.
-        An agent that becomes idle with a job running does not report <code>quiesced</code>.
-      </p>
-    </section>
-
-    <section>
       <h2>Play a run</h2>
       <p class="hint">
         Play steps through a normal run: a prompt, a reply with one tool call, then a reply without calls. Inject a fault
@@ -341,6 +328,19 @@
           <span class="hint">none can happen in this state.</span>
         {/each}
       </div>
+    </section>
+
+    <section>
+      <h2>State <code>{current}</code></h2>
+      <p class="note">{notes.states[current]}</p>
+      <div class="controls">
+        <button onclick={reset} disabled={log.length === 0}>Reset</button>
+        <label><input type="checkbox" checked={agent.has_jobs} onchange={toggleJobs} /> A background job still runs</label>
+      </div>
+      <p class="hint">
+        The Loop sets this before each event, while a job that the agent started, such as a long shell command, runs.
+        An agent that becomes idle with a job running does not report <code>quiesced</code>.
+      </p>
     </section>
 
     {#if last}
@@ -530,6 +530,11 @@
     stroke: var(--accent);
   }
 
+  .node:not(.current):hover rect {
+    fill: color-mix(in srgb, var(--accent) 12%, var(--node));
+    stroke: var(--accent);
+  }
+
   .node text {
     text-anchor: middle;
     font-size: 15px;
@@ -616,13 +621,6 @@
     margin: 0 0 0.5rem;
   }
 
-  button.icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0.4rem 0.7rem;
-  }
-
   .controls {
     display: flex;
     flex-wrap: wrap;
@@ -632,25 +630,9 @@
     font-size: 0.9rem;
   }
 
-  button {
-    font: inherit;
+  button:not(.icon) {
     font-size: 0.85rem;
-    color: var(--fg);
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 6px;
     padding: 0.25rem 0.55rem;
-    cursor: pointer;
-  }
-
-  button:hover:not(:disabled),
-  button:focus-visible {
-    border-color: var(--accent);
-  }
-
-  button:disabled {
-    opacity: 0.45;
-    cursor: default;
   }
 
   .fields {

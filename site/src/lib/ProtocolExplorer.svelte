@@ -3,6 +3,7 @@
   import facts from "$facts";
   import { recipient, repeated, scenarios, steps, type Entry, type Step } from "./protocol.ts";
   import * as notes from "./protocol-notes.ts";
+  import Icon from "./Icon.svelte";
 
   let { scenario: initial = "prompt", inline = false }: { scenario?: string; inline?: boolean } = $props();
 
@@ -122,6 +123,30 @@
 
   <div class="body">
     <div class="sequence">
+      <div class="controls">
+        <button class="icon" onclick={() => show(shown - 1)} disabled={shown <= 1} title="Step back" aria-label="Step back">
+          <Icon name="back" />
+        </button>
+        <button
+          class="icon"
+          onclick={play}
+          title={playing ? "Pause" : shown >= visible.length ? "Play again" : "Play"}
+          aria-label={playing ? "Pause" : shown >= visible.length ? "Play again" : "Play"}
+        >
+          <Icon name={playing ? "pause" : "play"} />
+        </button>
+        <button
+          class="icon"
+          onclick={() => show(shown + 1)}
+          disabled={shown >= visible.length}
+          title="Step forward"
+          aria-label="Step forward"
+        >
+          <Icon name="forward" />
+        </button>
+        <button onclick={() => show(visible.length)} disabled={shown >= visible.length}>All</button>
+        <span class="count">{shown} of {visible.length}</span>
+      </div>
       <div class="ends" aria-hidden="true"><span>UI</span><span>Core</span></div>
       <ol bind:this={list}>
         {#each lines(Math.min(shown, visible.length)) as i (visible[i].index)}
@@ -133,13 +158,6 @@
           </li>
         {/each}
       </ol>
-      <div class="controls">
-        <button onclick={() => show(shown - 1)} disabled={shown <= 1}>Back</button>
-        <button onclick={play}>{playing ? "Pause" : shown >= visible.length ? "Replay" : "Play"}</button>
-        <button onclick={() => show(shown + 1)} disabled={shown >= visible.length}>Next</button>
-        <button onclick={() => show(visible.length)} disabled={shown >= visible.length}>All</button>
-        <span class="count">{shown} of {visible.length}</span>
-      </div>
       <label class="every">
         <input type="checkbox" checked={everything} onchange={toggle} />
         Show the {extra} <code>actions</code> and <code>agent_update</code> messages, which repeat state
@@ -190,21 +208,6 @@
     display: flex;
     flex-wrap: wrap;
     gap: 0.4rem;
-  }
-
-  button {
-    font: inherit;
-    color: var(--fg);
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 0.3rem 0.8rem;
-    cursor: pointer;
-  }
-
-  button:disabled {
-    color: var(--muted);
-    cursor: default;
   }
 
   [role="tab"][aria-selected="true"] {
@@ -366,7 +369,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 0.4rem;
-    margin-top: 0.6rem;
+    margin-bottom: 0.6rem;
   }
 
   .count,

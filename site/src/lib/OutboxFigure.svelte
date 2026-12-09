@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import wasm from "$outboxWasm?url";
+  import Icon from "./Icon.svelte";
   import { Outbox, type Kind, type View } from "./outbox.ts";
 
   const limit = 128;
@@ -115,6 +116,24 @@
   {:else if !view}
     <p>Loading the outbox…</p>
   {:else}
+    <div class="controls">
+      <button
+        class="icon"
+        onclick={toggleStream}
+        disabled={view.gave_up}
+        title={streaming ? "Pause the reply" : "Stream a reply"}
+        aria-label={streaming ? "Pause the reply" : "Stream a reply"}
+      >
+        <Icon name={streaming ? "pause" : "play"} />
+      </button>
+      <label>
+        The client reads
+        <select bind:value={speed} onchange={schedule}>
+          {#each speeds as option, i (i)}<option value={i}>{option.name}</option>{/each}
+        </select>
+      </label>
+      <button onclick={reset}>Reset</button>
+    </div>
     <div class="stage">
       <section>
         <h4>Core</h4>
@@ -167,16 +186,6 @@
       </section>
     </div>
 
-    <div class="controls">
-      <button onclick={toggleStream} disabled={view.gave_up}>{streaming ? "Stop" : "Stream a reply"}</button>
-      <label>
-        The client reads
-        <select bind:value={speed} onchange={schedule}>
-          {#each speeds as option, i (i)}<option value={i}>{option.name}</option>{/each}
-        </select>
-      </label>
-      <button onclick={reset}>Reset</button>
-    </div>
     <p class="what">{what}</p>
   {/if}
 </figure>
@@ -232,7 +241,6 @@
     gap: 0.3rem;
   }
 
-  button,
   select {
     font: inherit;
     font-size: 0.85rem;
@@ -242,12 +250,12 @@
     border-radius: 6px;
     padding: 0.25rem 0.7rem;
     cursor: pointer;
-    text-align: left;
   }
 
-  button:disabled {
-    color: var(--muted);
-    cursor: default;
+  button {
+    font-size: 0.85rem;
+    padding: 0.25rem 0.7rem;
+    text-align: left;
   }
 
   .meter {
@@ -350,7 +358,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
-    margin-top: 0.8rem;
+    margin-bottom: 0.8rem;
   }
 
   .what {

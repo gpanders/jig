@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import wasm from "$journalWasm?url";
+  import Icon from "./Icon.svelte";
   import { Disk, holds, operations, sectorSize, type Fate, type Op, type Outcome } from "./journal.ts";
 
   const all = 1_000_000;
@@ -132,8 +133,23 @@
     <p>Loading the journal…</p>
   {:else}
     <div class="controls">
-      <button onclick={play}>{playing ? "Pause" : outcome || step >= plan.length ? "Write again" : "Write"}</button>
-      <button onclick={advance} disabled={playing || !!outcome || step >= plan.length}>Step</button>
+      <button
+        class="icon"
+        onclick={play}
+        title={playing ? "Pause" : outcome || step >= plan.length ? "Write again" : "Write"}
+        aria-label={playing ? "Pause" : outcome || step >= plan.length ? "Write again" : "Write"}
+      >
+        <Icon name={playing ? "pause" : "play"} />
+      </button>
+      <button
+        class="icon"
+        onclick={advance}
+        disabled={playing || !!outcome || step >= plan.length}
+        title="Step forward"
+        aria-label="Step forward"
+      >
+        <Icon name="forward" />
+      </button>
       <button class="plug" onclick={pull} disabled={!!outcome}>Pull the plug</button>
       <button onclick={restart} disabled={step === 0 && !outcome}>Reset</button>
       <label>
@@ -243,21 +259,6 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 0.4rem;
-  }
-
-  button {
-    font: inherit;
-    color: var(--fg);
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 0.3rem 0.8rem;
-    cursor: pointer;
-  }
-
-  button:disabled {
-    color: var(--muted);
-    cursor: default;
   }
 
   .plug:not(:disabled) {

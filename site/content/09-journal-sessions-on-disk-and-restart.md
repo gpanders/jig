@@ -6,7 +6,7 @@ A journal is an append-only JSONL file storing a conversation tree. Line 1 is th
 
 The journal syncs its file after each record, and syncs the directories when it creates a file. A power loss or system crash then damages at most the record being written. Opening a journal cuts a damaged last line: one that ends without a newline, or one that holds a NUL byte, which JSON never does.
 
-The figure below runs the real journal on a simulated disk. The disk writes in 16-byte sectors and can lose power after any operation. A write is pending until the next sync, and a crash can lose, tear or reorder each pending write. After the crash, the disk restarts and jig opens the journal again. Write the four prompts, pull the plug at any point, and check that every acknowledged prompt survives. The same scenario runs in jig's tests, for every crash point.
+The figure below runs the real journal on a simulated disk. The disk writes in 16-byte sectors and can lose power after any operation. A write is pending until the next sync, and a crash can lose, tear or reorder each pending write. After the crash, the disk restarts and jig opens the journal again. Press play to write the four prompts. Pull the plug at any point, and check that every acknowledged prompt survives. The same scenario runs in jig's tests, for every crash point.
 
 <!-- figure journal-crash -->
 

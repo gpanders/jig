@@ -75,6 +75,37 @@
   {:else if !machine}
     <p>Loading the state machine…</p>
   {:else}
+    <div class="controls">
+      <button class="icon" onclick={back} disabled={log.length === 0} title="Step back" aria-label="Step back">
+        <Icon name="back" />
+      </button>
+      <button
+        class="icon"
+        onclick={toggle}
+        title={playing ? "Pause" : done ? "Play again" : "Play"}
+        aria-label={playing ? "Pause" : done ? "Play again" : "Play"}
+      >
+        <Icon name={playing ? "pause" : "play"} />
+      </button>
+      <button
+        class="icon"
+        onclick={step}
+        disabled={playing || done}
+        title="Step forward"
+        aria-label="Step forward"
+      >
+        <Icon name="forward" />
+      </button>
+      <button onclick={reset} disabled={log.length === 0}>Reset</button>
+      <span class="hint">
+        {#if last}
+          Step {log.length}: {notes.events[group(last.label)]}
+        {:else}
+          Play or step forward to send the first event: a prompt.
+        {/if}
+      </span>
+    </div>
+
     <div class="stage">
       <div class="box loop">
         <h4>The Loop</h4>
@@ -117,37 +148,6 @@
         <p class="state"><code>{short(current)}</code></p>
         <p class="note">{notes.states[current]}</p>
       </div>
-    </div>
-
-    <div class="controls">
-      <button class="icon" onclick={back} disabled={log.length === 0} title="Step back" aria-label="Step back">
-        <Icon name="back" />
-      </button>
-      <button
-        class="icon"
-        onclick={toggle}
-        title={playing ? "Pause" : done ? "Play again" : "Play"}
-        aria-label={playing ? "Pause" : done ? "Play again" : "Play"}
-      >
-        <Icon name={playing ? "pause" : "play"} />
-      </button>
-      <button
-        class="icon"
-        onclick={step}
-        disabled={playing || done}
-        title="Step forward"
-        aria-label="Step forward"
-      >
-        <Icon name="forward" />
-      </button>
-      <button onclick={reset} disabled={log.length === 0}>Reset</button>
-      <span class="hint">
-        {#if last}
-          Step {log.length}: {notes.events[group(last.label)]}
-        {:else}
-          Play or step forward to send the first event: a prompt.
-        {/if}
-      </span>
     </div>
 
     <ol class="path">
@@ -274,28 +274,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 0.4rem;
-    margin-top: 0.8rem;
-  }
-
-  button {
-    font: inherit;
-    color: var(--fg);
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 0.3rem 0.8rem;
-    cursor: pointer;
-  }
-
-  button.icon {
-    display: inline-flex;
-    align-items: center;
-    padding: 0.45rem 0.75rem;
-  }
-
-  button:disabled {
-    color: var(--muted);
-    cursor: default;
+    margin-bottom: 0.8rem;
   }
 
   .path {
