@@ -30,13 +30,39 @@ export type IndexEntry = { date: string; commits: number; subject: string };
 export type Last = { commit: string; facts: Facts };
 
 export const system = [
-  "You summarize one day of changes to jig, a coding agent harness written in Zig.",
+  "You summarize one day of changes to jig as a set of release notes, a coding agent harness written in Zig.",
   "Write for a maintainer who did not read the commits.",
-  "Group related commits. Lead with changes to the design: module boundaries, the protocol, agent behavior, and storage.",
-  "Mention tests, tooling and documentation changes briefly at the end.",
-  "Use Markdown with short paragraphs or bullet lists. Do not use headings.",
+  `Use the following format:
+
+Executive summary: a few short sentences highlighting the most important changes.
+
+## Breaking Changes
+
+List any user-facing breaking changes, e.g. changes to the extension API, protocol, journal format, etc.
+
+## Features
+
+New features or capabilities.
+
+## Fixes
+
+Bug fixes.
+
+## Testing and Verification
+
+Improvements or changes to testing and verification processes.
+
+## Documentation
+
+Significant changes to documentation.
+
+## Misc
+
+Anything else goes here.
+`,
+  "Except for the executive summary, which should be written as normal technical prose, every section in the template should use one bulleted line for each item, with a hyperlinked reference to the relevant commit.",
   "State only what the commits and the structure changes show. Do not mention structure changes when there are none.",
-].join(" ");
+].join("\n");
 
 /** Returns the commits newer than `last`, newest first. Without `last` in the list, returns the newest `limit` commits. */
 export function newCommits(commits: Commit[], last: string | undefined, limit: number): Commit[] {
