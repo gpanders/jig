@@ -17,6 +17,7 @@ const Journal = @import("../session/Journal.zig");
 const session_dirs = @import("../session/dirs.zig");
 const tools = @import("../tools/tools.zig");
 const Latch = @import("../base/Latch.zig");
+const Borrowed = @import("../base/Borrowed.zig").Borrowed;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const wire = @import("../protocol/wire.zig");
 const replay_records = @import("replay.zig");
@@ -1174,8 +1175,8 @@ const Queued = struct {
 
 pub const Node = struct {
     loop: *Loop,
-    /// Null while a worker holds the session.
-    session: ?*Session,
+    /// Owned by the loop except while borrowed by a worker task.
+    session: Borrowed(*Session),
     machine: Agent = .{},
     /// Its id, as `Session.id` holds it.
     id: []const u8,
@@ -1248,7 +1249,10 @@ pub const Node = struct {
     }
 
     fn flushDisplays(self: *Node) void {
-        const session = self.session orelse return;
+        const session = switch (self.session.state) {
+            .owned => |s| s,
+            .borrowed => return,
+        };
         const gpa = self.loop.core.gpa;
         for (self.pending_displays.items) |disp| {
             session.recordDisplay(disp.parts, disp.time);
@@ -1273,7 +1277,7 @@ pub const Node = struct {
     fn init(loop: *Loop, session: *Session, parent: ?*Node) Node {
         return .{
             .loop = loop,
-            .session = session,
+            .session = .init(session),
             .machine = .{ .max_retries = loop.core.retry.max_retries },
             .id = session.id,
             .number = session.number,
@@ -1368,7 +1372,7 @@ const PendingDisplay = struct {
     }
 };
 
-pub const Returned = struct { agent: *Node, session: *Session };
+pub const Returned = struct { agent: *Node, session: Borrowed(*Session).Ref };
 
 /// A message from the session of `agent`, which a worker holds.
 pub const AgentMessage = struct { agent: *Node, message: protocol.Message };
@@ -1584,14 +1588,17 @@ pub fn main(core: *Core, root: *Session) void {
                     disp.message.deinit(core.gpa);
                     continue;
                 };
-                if (target.session) |session| {
-                    session.recordDisplay(disp.parts, disp.message.display.time);
-                    Journal.freeDisplayParts(core.gpa, disp.parts);
-                } else {
-                    target.pending_displays.append(core.gpa, .{
-                        .parts = disp.parts,
-                        .time = disp.message.display.time,
-                    }) catch Journal.freeDisplayParts(core.gpa, disp.parts);
+                switch (target.session.state) {
+                    .owned => |session| {
+                        session.recordDisplay(disp.parts, disp.message.display.time);
+                        Journal.freeDisplayParts(core.gpa, disp.parts);
+                    },
+                    .borrowed => {
+                        target.pending_displays.append(core.gpa, .{
+                            .parts = disp.parts,
+                            .time = disp.message.display.time,
+                        }) catch Journal.freeDisplayParts(core.gpa, disp.parts);
+                    },
                 }
                 self.received(target, disp.message);
             },
@@ -1715,7 +1722,7 @@ pub fn main(core: *Core, root: *Session) void {
                 if (self.refreshCustomActions()) self.publishForced();
             },
             .job_safe_wait => self.maybeSignalRestartYield(),
-            .published => if (core.vars) |vars| {
+            .published => if (core.currentVars()) |vars| {
                 core.flushPersistedVars();
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
@@ -1795,7 +1802,7 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(asked.agent);
                 defer core.gpa.free(asked.instructions);
                 const target = self.agentWith(asked.agent) orelse continue;
-                if (target.isActive() or target.session == null or self.stopping) continue;
+                if (target.isActive() or target.session.isBorrowed() or self.stopping) continue;
                 if (self.selectionOf(target).isNone()) continue;
                 _ = self.startCompactWith(target, asked.instructions);
             },
@@ -1880,7 +1887,7 @@ fn resync(self: *Loop, serial: u32) void {
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
     self.announce(self.core.id, self.selection());
-    if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
+    if (self.core.currentVars()) |vars| if (vars.snapshot(self.core.gpa)) |all| {
         if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
     } else |_| self.lose(self.rootAgent(), .vars);
 }
@@ -2145,19 +2152,22 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     var tool_calls: u32 = 0;
     var tool_results: u32 = 0;
     var compactions: u32 = 0;
-    if (agent.session) |session| {
-        session.history_lock.lockUncancelable(self.core.io);
-        defer session.history_lock.unlock(self.core.io);
-        for (session.history.items(.message)) |message| switch (message) {
-            .user => user_messages += 1,
-            .assistant => |assistant| {
-                assistant_messages += 1;
-                tool_calls += @intCast(assistant.tool_calls.len);
-            },
-            .tool_result => tool_results += 1,
-            .summary => compactions += 1,
-            .event => {},
-        };
+    switch (agent.session.state) {
+        .owned => |session| {
+            session.history_lock.lockUncancelable(self.core.io);
+            defer session.history_lock.unlock(self.core.io);
+            for (session.history.items(.message)) |message| switch (message) {
+                .user => user_messages += 1,
+                .assistant => |assistant| {
+                    assistant_messages += 1;
+                    tool_calls += @intCast(assistant.tool_calls.len);
+                },
+                .tool_result => tool_results += 1,
+                .summary => compactions += 1,
+                .event => {},
+            };
+        },
+        .borrowed => {},
     }
 
     var active_agents: u32 = 0;
@@ -2229,7 +2239,7 @@ fn status(self: *Loop, reply: Reply, req: protocol.StatusRequest) void {
     if (req.models) result.models = self.choices() catch &.{};
     if (req.usage) result.usage = self.core.usageReport(target.id);
     if (req.vars) result.vars = .{
-        .text = if (self.core.vars) |vars| vars.snapshot(self.core.gpa) catch "" else "",
+        .text = if (self.core.currentVars()) |vars| vars.snapshot(self.core.gpa) catch "" else "",
     };
     self.answer(reply, .{ .status = result });
 }
@@ -2635,7 +2645,7 @@ fn runAction(
         return self.steer(agent);
     }
     if (std.mem.eql(u8, name, actions.compact.name)) {
-        if (agent.isActive() or agent.session == null or self.stopping) return false;
+        if (agent.isActive() or agent.session.isBorrowed() or self.stopping) return false;
         if (self.selectionOf(agent).isNone()) return false;
         return self.startCompact(agent, args_json);
     }
@@ -2693,7 +2703,7 @@ fn atAgentLimit(self: *const Loop) bool {
 
 /// Whether `agent` runs, runs hooks or compacts.
 fn isBusy(agent: *const Node) bool {
-    return agent.isActive() or agent.session == null;
+    return agent.isActive() or agent.session.isBorrowed();
 }
 
 fn isWaiting(self: *const Loop, agent: *const Node) bool {
@@ -2743,7 +2753,7 @@ fn showStates(self: *Loop) void {
 fn interrupt(self: *Loop, agent: *Node) bool {
     if (!isBusy(agent)) return false;
     agent.abort.set(self.core.io);
-    if (agent.session != null) {
+    if (agent.session.isOwned()) {
         agent.pending_interrupt = null;
         self.advanceAgent(agent, .{ .interrupt = .stop });
     } else {
@@ -2757,7 +2767,7 @@ fn interrupt(self: *Loop, agent: *Node) bool {
 fn stopAgent(self: *Loop, agent: *Node) void {
     if (agent.machine.stopping or self.isQuiescent(agent)) return;
     agent.abort.set(self.core.io);
-    if (agent.session != null) return self.advanceAgent(agent, .stop);
+    if (agent.session.isOwned()) return self.advanceAgent(agent, .stop);
     agent.machine.stopping = true;
     agent.machine.queued = 0;
     agent.machine.waiting_for_user = true;
@@ -2771,7 +2781,7 @@ fn steer(self: *Loop, agent: *Node) bool {
     const steerable = agent.manual_compact or agent.machine.state == .running or agent.machine.state == .before_end;
     if (!steerable) return false;
     agent.abort.set(self.core.io);
-    if (agent.session != null) {
+    if (agent.session.isOwned()) {
         agent.pending_interrupt = null;
         self.advanceAgent(agent, .{ .interrupt = .steer });
     } else if (agent.pending_interrupt == null) {
@@ -3060,7 +3070,10 @@ fn rootAgentConst(self: *const Loop) *const Node {
 }
 
 fn shouldResumeAgent(agent: *const Node) bool {
-    const session = agent.session orelse return false;
+    const session = switch (agent.session.state) {
+        .owned => |s| s,
+        .borrowed => return false,
+    };
     const messages = session.history.items(.message);
     if (messages.len == 0) return false;
     return switch (messages[messages.len - 1]) {
@@ -3169,7 +3182,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| {
-        if (agent.session != null and !agent.isActive() and !agent.compacting and self.moving != agent) {
+        if (agent.session.isOwned() and !agent.isActive() and !agent.compacting and self.moving != agent) {
             _ = ensureFreshPlace(agent);
         }
     }
@@ -3184,7 +3197,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     if (self.refreshCustomActions()) {
         for (self.tree.all()) |agent| self.sendActions(agent);
     }
-    if (Vars.diff(core.gpa, old_vars, core.vars)) |changed| {
+    if (Vars.diff(core.gpa, old_vars, core.currentVars())) |changed| {
         if (changed.len > 0) self.send(.{ .vars = .{ .text = changed } }) else core.gpa.free(changed);
     } else |_| {}
 
@@ -3193,7 +3206,10 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
 }
 
 fn ensureFreshPlace(agent: *Node) bool {
-    const session = agent.session orelse return false;
+    const session = switch (agent.session.state) {
+        .owned => |s| s,
+        .borrowed => return false,
+    };
     if (!session.place.isStale()) return true;
     session.refreshPlace() catch return false;
     return !session.place.isStale();
@@ -3212,7 +3228,10 @@ fn maybeReclaimReload(self: *Loop) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| {
-        const session = agent.session orelse return;
+        const session = switch (agent.session.state) {
+            .owned => |s| s,
+            .borrowed => return,
+        };
         if (!ensureFreshPlace(agent)) return;
         session.pruneStaleLeft();
         assert(!session.place.isStale());
@@ -3290,7 +3309,7 @@ fn forceForRestart(self: *Loop) void {
             }
             if (agent.stop_reason) |old| gpa.free(old);
             agent.stop_reason = gpa.dupe(u8, Session.restart_aborted) catch null;
-            if (agent.session != null) {
+            if (agent.session.isOwned()) {
                 self.advanceAgent(agent, .pause_for_restart);
                 self.advanceAgent(agent, .{ .interrupt = .stop });
             } else {
@@ -3458,10 +3477,13 @@ fn recordRestartJournals(self: *Loop) void {
         }
         if (agent.parent != null and !agent.resume_on_restart and trackers.items.len == 0) continue;
         if (!self.load(agent)) continue;
-        if (agent.session) |session| if (session.journal) |journal| {
-            // ziglint-ignore: Z026
-            journal.restart(agent.resume_on_restart, trackers.items) catch {};
-        };
+        switch (agent.session.state) {
+            .owned => |session| if (session.journal) |journal| {
+                // ziglint-ignore: Z026
+                journal.restart(agent.resume_on_restart, trackers.items) catch {};
+            },
+            .borrowed => {},
+        }
     }
 }
 
@@ -3614,7 +3636,10 @@ fn syncTitle(self: *Loop, agent: *Node) void {
     const latest = (self.core.titleOf(agent.id, gpa) catch return) orelse return;
     gpa.free(agent.title);
     agent.title = latest;
-    if (agent.session) |session| session.flushTitle();
+    switch (agent.session.state) {
+        .owned => |session| session.flushTitle(),
+        .borrowed => {},
+    }
     self.sendAgent(agent);
 }
 
@@ -3778,11 +3803,14 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
 fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32, stream: bool) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
-    if (agent.session) |session| if (!session.loaded) {
-        const file = self.agentFile(agent.id) orelse return null;
-        defer file.close(self.core.io);
-        return try self.replayFromFile(file, before, limit, stream);
-    };
+    switch (agent.session.state) {
+        .owned => |session| if (!session.loaded) {
+            const file = self.agentFile(agent.id) orelse return null;
+            defer file.close(self.core.io);
+            return try self.replayFromFile(file, before, limit, stream);
+        },
+        .borrowed => {},
+    }
     const journal = (if (agent.parent == null) self.core.root.journal else agent.journal) orelse return null;
     if (journal.openFile()) |file| {
         return try self.replayFromFile(file, before, limit, stream);
@@ -4078,7 +4106,7 @@ fn describeSession(self: *Loop) protocol.Session {
         .level = if (entry) |known| if (models.reasons(known)) selected.level else null else null,
         .cwd = cwd,
         .models = self.choices() catch &.{},
-        .vars = .{ .text = if (self.core.vars) |vars| vars.snapshot(gpa) catch "" else "" },
+        .vars = .{ .text = if (self.core.currentVars()) |vars| vars.snapshot(gpa) catch "" else "" },
     };
 }
 
@@ -4589,13 +4617,13 @@ fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: Core
         return err;
     };
     if (hook_prompts.len > 0) {
-        agent.session.?.addPrompts(hook_prompts.items(), hook_prompts.time) catch |err| {
+        agent.session.require().addPrompts(hook_prompts.items(), hook_prompts.time) catch |err| {
             for (queued.items()) |prompt| prompt.deinit(gpa);
             return err;
         };
     }
     if (queued.len > 0) {
-        try agent.session.?.addPrompts(queued.items(), queued.time);
+        try agent.session.require().addPrompts(queued.items(), queued.time);
     }
 }
 
@@ -4608,7 +4636,7 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     defer waiting.unlockPointers();
     for (waiting.items, 0..) |pending, index| {
         defer tools.content.deinitBody(gpa, pending.body);
-        agent.session.?.addEvent(pending.event, pending.body) catch |err| {
+        agent.session.require().addEvent(pending.event, pending.body) catch |err| {
             for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
@@ -4766,7 +4794,7 @@ fn freeChild(self: *Loop, agent: *Node) void {
     agent.clearDisplays(gpa);
     gpa.free(agent.title);
     gpa.free(agent.cwd);
-    agent.session.?.destroy();
+    agent.session.require().destroy();
     gpa.destroy(agent);
 }
 
@@ -4800,7 +4828,10 @@ fn finishWork(self: *Loop, agent: *Node) void {
 }
 
 fn load(self: *Loop, agent: *Node) bool {
-    const session = agent.session orelse return true;
+    const session = switch (agent.session.state) {
+        .owned => |s| s,
+        .borrowed => return true,
+    };
     if (session.loaded) return true;
     session.load() catch |err| {
         var buffer: [128]u8 = undefined;
@@ -4817,7 +4848,10 @@ fn unloadQuiescent(self: *Loop) void {
     self.unload_pending = false;
     if (self.core.unload_quiescent == .never or self.stopping) return;
     for (self.tree.all()[1..]) |agent| {
-        const session = agent.session orelse continue;
+        const session = switch (agent.session.state) {
+            .owned => |s| s,
+            .borrowed => continue,
+        };
         if (!session.canUnload() or !self.isQuiescent(agent)) continue;
         session.unload();
     }
@@ -4841,7 +4875,7 @@ const WorkOutcome = struct {
 /// its run ended.
 fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
     const oom = agent.machine.out_of_memory;
-    const session = agent.session.?;
+    const session = agent.session.require();
     const reply = lastText(session);
     const ending: []const u8 = if (oom)
         "the child agent ran out of memory"
@@ -4898,7 +4932,10 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
 }
 
 fn startActivity(self: *Loop, agent: *Node) void {
-    if (agent.session) |session| session.problem.clearRetainingCapacity();
+    switch (agent.session.state) {
+        .owned => |session| session.problem.clearRetainingCapacity(),
+        .borrowed => {},
+    }
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
     if (agent.failure) |old| self.core.gpa.free(old);
@@ -4919,8 +4956,9 @@ fn startActivity(self: *Loop, agent: *Node) void {
 
 fn stopActivity(self: *Loop, agent: *Node) void {
     self.calls.endRun(self.core.gpa, agent);
-    if (agent.session) |session| {
-        if (session.run_context != null) session.release();
+    switch (agent.session.state) {
+        .owned => |session| if (session.run_context != null) session.release(),
+        .borrowed => {},
     }
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
@@ -4956,7 +4994,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             .start => {
                 if (!core.currentRegistry().hasRunStart()) return .{ .hooks_ran = .start };
                 _ = ensureFreshPlace(agent);
-                const session = agent.session.?;
+                const session = agent.session.require();
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
                 return null;
@@ -4966,7 +5004,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 }
                 _ = ensureFreshPlace(agent);
-                const session = agent.session.?;
+                const session = agent.session.require();
                 const run = session.metadata();
                 self.workers.start(core.io, workBeforeEnd, .{ core, agent, session.notifier(), run }) catch {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
@@ -4976,7 +5014,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             .end => {
                 if (!core.currentRegistry().hasRunEnd()) return .{ .hooks_ran = .end };
                 _ = ensureFreshPlace(agent);
-                const session = agent.session.?;
+                const session = agent.session.require();
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workEnd, args) catch return .{ .hooks_ran = .end };
                 return null;
@@ -4995,7 +5033,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         .take_input => {
             const hook_prompts = agent.hook_prompts;
             agent.hook_prompts.len = 0;
-            const session = agent.session.?;
+            const session = agent.session.require();
             agent.abort.reset();
             if (session.run_context == null) {
                 session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
@@ -5023,7 +5061,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 const reason = agent.stop_reason;
                 agent.stop_reason = null;
                 defer if (reason) |text| core.gpa.free(text);
-                agent.session.?.notify(.warning, reason orelse "interrupted");
+                agent.session.require().notify(.warning, reason orelse "interrupted");
             },
             .out_of_memory => {
                 if (agent.parent == null) self.sendNotice(.err, "out of memory");
@@ -5077,7 +5115,7 @@ fn executeRun(
             // After an interrupt, queued prompts return to the user instead of steering.
             if (!agent.abort.isSet()) {
                 const taken = self.takeQueued(agent);
-                agent.session.?.addPrompts(taken.items(), taken.time) catch
+                agent.session.require().addPrompts(taken.items(), taken.time) catch
                     return self.runOutOfMemory(agent, remaining);
             }
         },
@@ -5085,14 +5123,15 @@ fn executeRun(
         .drop_shown => {
             self.clients.dropping = true;
             defer self.clients.dropping = false;
-            _ = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            _ = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
         },
         .keep_reply, .keep_text => {
-            _ = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            _ = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
             self.sendReply(agent, command == .keep_reply);
         },
         .record_interrupted => {
-            agent.session.?.recordInterrupted(agent.stop_reason) catch return self.runOutOfMemory(agent, remaining);
+            agent.session.require().recordInterrupted(agent.stop_reason) catch
+                return self.runOutOfMemory(agent, remaining);
         },
         .notice => |problem| {
             if (problem == .interrupted) if (agent.stop_reason) |reason| {
@@ -5100,10 +5139,10 @@ fn executeRun(
                     self.core.gpa.free(reason);
                     agent.stop_reason = null;
                 }
-                agent.session.?.notify(.warning, reason);
+                agent.session.require().notify(.warning, reason);
                 return null;
             };
-            const event = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            const event = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
             if (event) |answered| return .{ .run = answered };
         },
         .end => {
@@ -5111,11 +5150,11 @@ fn executeRun(
                 self.core.gpa.free(reason);
                 agent.stop_reason = null;
             }
-            agent.session.?.release();
+            agent.session.require().release();
             agent.streaming.clear(self.core.gpa);
         },
         else => {
-            const event = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            const event = agent.session.require().execute(command) catch return self.runOutOfMemory(agent, remaining);
             if (event) |answered| return .{ .run = answered };
         },
     }
@@ -5167,48 +5206,48 @@ fn runOutOfMemory(self: *Loop, agent: *Node, remaining: []const Agent.Command) ?
 
 fn runCommand(self: *Loop, agent: *Node, command: Run.Command) ?Run.Event {
     const io = self.core.io;
-    const session = handOff(agent);
-    self.workers.start(io, worker, .{ agent, session, command }) catch {
-        restore(.{ .agent = agent, .session = session });
-        session.notify(.err, "no task is free to run the request");
+    const ref = handOff(agent);
+    self.workers.start(io, worker, .{ agent, ref, command }) catch {
+        restore(.{ .agent = agent, .session = ref });
+        ref.value.notify(.err, "no task is free to run the request");
         return .out_of_memory;
     };
     return null;
 }
 
-/// Moves `agent`'s session to a worker. The loop cannot reach it until
-/// `restore` puts it back.
-fn handOff(agent: *Node) *Session {
-    const session = agent.session.?;
-    agent.session = null;
-    session.out = agent.workerSink();
-    return session;
+/// Borrows `agent`'s session for a worker. The loop cannot reach it until
+/// `restore` releases the `Ref`.
+fn handOff(agent: *Node) Borrowed(*Session).Ref {
+    const ref = agent.session.borrow();
+    ref.value.out = agent.workerSink();
+    return ref;
 }
 
 fn restore(returned: Returned) void {
-    assert(returned.agent.session == null);
-    returned.session.out = returned.agent.directSink();
-    returned.agent.session = returned.session;
-    returned.session.flushTitle();
+    returned.session.value.out = returned.agent.directSink();
+    returned.agent.session.release(returned.session);
+    returned.session.value.flushTitle();
     returned.agent.flushDisplays();
     _ = ensureFreshPlace(returned.agent);
 }
 
-fn worker(agent: *Node, session: *Session, command: Run.Command) void {
+fn worker(agent: *Node, ref: Borrowed(*Session).Ref, command: Run.Command) void {
+    const session = ref.value;
     const core = session.core;
     const event: Run.Event = if (session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
-    const answered: Answer = .{ .returned = .{ .agent = agent, .session = session }, .event = event };
+    const answered: Answer = .{ .returned = .{ .agent = agent, .session = ref }, .event = event };
     core.events.putUncancelable(core.io, .{ .run = answered }) catch unreachable;
 }
 
-fn workBatch(agent: *Node, session: *Session) void {
+fn workBatch(agent: *Node, ref: Borrowed(*Session).Ref) void {
+    const session = ref.value;
     const core = session.core;
     session.runStep(&session.batch.?);
-    const returned: Returned = .{ .agent = agent, .session = session };
+    const returned: Returned = .{ .agent = agent, .session = ref };
     core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
 
@@ -5251,7 +5290,7 @@ fn abortAll(self: *Loop) void {
 }
 
 fn startCalls(self: *Loop, agent: *Node, index: u32) ?Run.Event {
-    const session = agent.session.?;
+    const session = agent.session.require();
     assert(session.batch == null);
     assert(index < session.run_context.?.stream.?.kept_calls.len);
     session.batch = Session.Batch.init(session, index) catch return .out_of_memory;
@@ -5260,7 +5299,7 @@ fn startCalls(self: *Loop, agent: *Node, index: u32) ?Run.Event {
 
 fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event {
     const core = self.core;
-    const session = agent.session.?;
+    const session = agent.session.require();
     const batch = &session.batch.?;
     batch.step = step;
     if (step == .run and batch.busy()) {
@@ -5284,15 +5323,15 @@ fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event
 /// step has no work.
 fn startStep(self: *Loop, agent: *Node) ?Run.Event {
     const core = self.core;
-    const session = agent.session.?;
+    const session = agent.session.require();
     const batch = &session.batch.?;
     if (!batch.busy()) {
         if (batch.step == .change) batch.answer(session.abortMessage());
         return stepEnded(agent);
     }
-    _ = handOff(agent);
-    self.workers.start(core.io, workBatch, .{ agent, session }) catch {
-        restore(.{ .agent = agent, .session = session });
+    const ref = handOff(agent);
+    self.workers.start(core.io, workBatch, .{ agent, ref }) catch {
+        restore(.{ .agent = agent, .session = ref });
         batch.answer(switch (batch.step) {
             .check, .run => "not run: no task is free to run the call",
             .change => "the result is withheld: no task is free to run the hooks",
@@ -5303,7 +5342,7 @@ fn startStep(self: *Loop, agent: *Node) ?Run.Event {
 }
 
 fn stepEnded(agent: *Node) Run.Event {
-    const session = agent.session.?;
+    const session = agent.session.require();
     var batch = session.batch.?;
     switch (batch.step) {
         .check => return .checked,
@@ -5336,7 +5375,7 @@ fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
             self.advanceAgent(agent, .{ .interrupt = kind });
             if (agent.machine.state != .running) return;
         }
-    } else if (agent.session.?.abort.isSet() and
+    } else if (agent.session.require().abort.isSet() and
         !agent.machine.interrupted and
         !(if (agent.currentRunConst()) |run| run.interrupted != null else false) and
         event != .out_of_memory)
@@ -5356,11 +5395,11 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     agent.manual_compact = false;
     var oom = event == .out_of_memory;
     if (!oom) {
-        _ = agent.session.?.execute(.record_summary) catch {
+        _ = agent.session.require().execute(.record_summary) catch {
             oom = true;
         };
     }
-    const aborted = agent.session.?.abort.isSet();
+    const aborted = agent.session.require().abort.isSet();
     const kind = agent.pending_interrupt;
     agent.pending_interrupt = null;
     const steered = aborted and kind == .steer and !self.stopping;
@@ -5372,7 +5411,7 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     } else if (aborted and !steered) {
         self.sendNoticeTo(agent, .warning, reason orelse "interrupted");
     }
-    agent.session.?.release();
+    agent.session.require().release();
     agent.streaming.clear(self.core.gpa);
     self.stopActivity(agent);
     if (agent.machine.stopping and !self.stopping) return self.advanceAgent(agent, .stop);
@@ -5402,7 +5441,7 @@ fn checkModelAgain(self: *Loop) void {
         for (self.tree.all()) |agent| {
             const run = agent.currentRunConst() orelse continue;
             if (run.state != .waiting_model) continue;
-            self.advanceAgent(agent, .{ .run = .{ .model = agent.session.?.checkModel() } });
+            self.advanceAgent(agent, .{ .run = .{ .model = agent.session.require().checkModel() } });
         }
     }
 }
@@ -5429,13 +5468,14 @@ fn startCompact(self: *Loop, agent: *Node, args_json: []const u8) bool {
 fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool {
     assert(!agent.isActive());
     if (!self.load(agent)) return false;
-    assert(agent.session.?.run_context == null);
+    const session = agent.session.require();
+    assert(session.run_context == null);
     const core = self.core;
     const instructions = core.gpa.dupe(u8, instructions_in) catch return false;
     agent.abort.reset();
-    agent.session.?.run_context = .{
+    session.run_context = .{
         .waited = null,
-        .now = agent.session.?.chosen(),
+        .now = session.chosen(),
         .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };
@@ -5540,7 +5580,7 @@ fn stop(self: *Loop) void {
         self.tree.list.lockPointers();
         defer self.tree.list.unlockPointers();
         for (self.tree.all()) |agent| {
-            if (agent.session == null) continue;
+            if (agent.session.isBorrowed()) continue;
             self.advanceAgent(agent, .stop);
         }
     }
@@ -5685,7 +5725,10 @@ fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) 
     const gpa = core.gpa;
     const agent = self.agentWith(agent_id) orelse return self.fail(reply, .unknown_agent);
     if (!self.canChangeDir()) return self.fail(reply, .busy);
-    const session = agent.session orelse return self.fail(reply, .busy);
+    const session = switch (agent.session.state) {
+        .owned => |s| s,
+        .borrowed => return self.fail(reply, .busy),
+    };
     if (!self.load(agent)) return self.fail(reply, .busy);
     const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ session.place.cwd, path }) catch {
         return self.fail(reply, .busy);
@@ -5850,7 +5893,7 @@ var test_abort: Latch = .{};
 test "the root takes no heap memory" {
     var root_agent: Node = .{
         .loop = undefined,
-        .session = null,
+        .session = .{ .state = .borrowed },
         .id = "",
         .abort = &test_abort,
         .call_controls = undefined,
@@ -5865,7 +5908,7 @@ test "the root takes no heap memory" {
 test "agents keep the order that they started in" {
     var nodes: [20]Node = @splat(.{
         .loop = undefined,
-        .session = null,
+        .session = .{ .state = .borrowed },
         .id = "",
         .abort = &test_abort,
         .call_controls = undefined,
@@ -5882,7 +5925,7 @@ test "agents keep the order that they started in" {
 test "a full inline list reports running out of memory" {
     var nodes: [9]Node = @splat(.{
         .loop = undefined,
-        .session = null,
+        .session = .{ .state = .borrowed },
         .id = "",
         .abort = &test_abort,
         .call_controls = undefined,

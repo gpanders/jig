@@ -15,6 +15,7 @@ const Ui = @import("../tools/registry.zig").Ui;
 const Converter = @import("../tools/registry.zig").Converter;
 const system_prompt = @import("../prompt/prompt.zig");
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const Pending = @import("../base/pending.zig").Pending;
 const sandbox = @import("../sandbox/sandbox.zig");
 const Sandbox = sandbox.Sandbox;
@@ -136,7 +137,7 @@ pub const Core = struct {
     attached_uis: []const AttachedUi = &.{},
     /// The session variables store. Points to the active extension host's
     /// `Vars` or `owned_vars` when no host is attached.
-    vars: ?*Vars,
+    vars: Locked(?*Vars),
     /// Fallback `Vars` used when no extension host supplies one.
     owned_vars: Vars,
     /// Runs the functions of extension actions.
@@ -764,13 +765,13 @@ pub const Core = struct {
             .events = .init(&self.doorbell, &self.events_buffer),
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
-            .vars = options.vars,
+            .vars = .init(options.vars),
             .owned_vars = .init(gpa, io),
             .caller = options.caller,
         };
         errdefer self.owned_vars.deinit();
-        if (self.vars == null) self.vars = &self.owned_vars;
-        if (options.initial_vars.len > 0) try self.vars.?.seedFromJson(options.initial_vars);
+        if (self.vars.load(io) == null) _ = self.vars.swap(io, &self.owned_vars);
+        if (options.initial_vars.len > 0) try self.vars.load(io).?.seedFromJson(options.initial_vars);
         self.current_first_place = &self.first_place;
         const root_title = try gpa.dupe(u8, options.title);
         errdefer gpa.free(root_title);
@@ -798,7 +799,7 @@ pub const Core = struct {
         if (self.caller) |caller| if (caller.set_changed) |set| {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
         };
-        if (self.vars) |vars| vars.setChanged(.{ .ctx = self, .notify = published });
+        if (self.currentVars()) |vars| vars.setChanged(.{ .ctx = self, .notify = published });
         self.flushPersistedVars();
         if (options.last_request) |last| {
             const total = last.usage.total();
@@ -1422,17 +1423,11 @@ pub const Core = struct {
     }
 
     pub fn currentVars(self: *Core) ?*Vars {
-        self.status_lock.lockUncancelable(self.io);
-        defer self.status_lock.unlock(self.io);
-        return self.vars;
+        return self.vars.load(self.io);
     }
 
     pub fn swapVars(self: *Core, next: ?*Vars) ?*Vars {
-        self.status_lock.lockUncancelable(self.io);
-        defer self.status_lock.unlock(self.io);
-        const old = self.vars;
-        self.vars = next;
-        return old;
+        return self.vars.swap(self.io, next);
     }
 
     pub fn invalidatePlaces(self: *Core, next_first: *Place) void {
