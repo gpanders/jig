@@ -145,11 +145,12 @@ jig = {}
 ---@field tools table<string, jig.PromptTool> Tools offered on this turn, keyed by name.
 
 ---@class jig.Tool
----@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`).
+---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `result`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`).
 ---@field name? string Tool name. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
 ---@field parameters? table JSON Schema object for tool arguments.
+---@field result? table JSON Schema of the result that `execute` returns. Lua scripts see it in the tool's stubs.
 ---@field actions? jig.ToolAction[] Interactive actions available while the call runs (keys and hints). Using the replaced tool's name forwards its actions in the same order when invoked via `ctx.tools`.
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
@@ -681,6 +682,7 @@ jig.platform.arch = ""
 ---@field description string
 ---@field prompt string[]|fun(ctx: jig.PromptContext): string[]?
 ---@field parameters table The JSON schema of the arguments.
+---@field result? table The JSON schema of the result that Lua callers receive.
 ---@field actions jig.ToolAction[]
 ---@field read_only boolean Whether the tool is marked read-only.
 ---@field visibility jig.ToolVisibility Where the tool is offered (`"both"`, `"direct"`, `"lua"`, or `"deferred"`).

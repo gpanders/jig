@@ -2417,6 +2417,13 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         }
         break :parameters encode(state, arena, -1, who);
     };
+    const result_schema = result_schema: {
+        const kind = c.lua_getfield(state, 1, "result");
+        defer c.lua_settop(state, -2);
+        if (kind == c.LUA_TNIL) break :result_schema if (base) |b| b.result_json else "";
+        if (kind != c.LUA_TTABLE) lua.raise(state, who ++ ": result must be a table", .{});
+        break :result_schema encode(state, arena, -1, who);
+    };
     const offered = offered: {
         const kind = c.lua_getfield(state, 1, "actions");
         defer c.lua_settop(state, -2);
@@ -2474,6 +2481,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .name = name,
         .description = description,
         .parameters_json = parameters,
+        .result_json = result_schema,
         .prompt = guidelines,
         .prompt_for = if (prompt_ref != null or (prompt_inherited and base != null and base.?.prompt_for != null))
             buildPrompt
@@ -3888,9 +3896,9 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     }
 }
 
-/// `jig.tools.<name>`: `{ name, description, prompt, parameters, actions,
-/// read_only, visibility, background, annotations }` for the tool registered
-/// as `name`, constructed fresh, or nil.
+/// `jig.tools.<name>`: `{ name, description, prompt, parameters, result,
+/// actions, read_only, visibility, background, annotations }` for the tool
+/// registered as `name`, constructed fresh, or nil.
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -3912,6 +3920,10 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     });
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
+    if (described.result_json.len > 0) {
+        lua.pushJson(state, jsonOrNull(state, host.jobArena(), described.result_json));
+        c.lua_setfield(state, -2, "result");
+    }
     if (described.prompt_for != null) {
         var at: ?*const tools.Tool = described;
         while (at) |cur| {
@@ -7551,6 +7563,31 @@ test "a Lua tool's execute and ctx.tools calls return the result first and the m
         const probe = t.call("probe", "{}");
         try testing.expect(!probe.is_error);
         try testing.expectEqualStrings("probed", probe.text);
+    }
+}
+
+test "a Lua tool declares a result schema that jig.tools and its definition report" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "counted",
+            \\  result = { type = "object", properties = { count = { type = "integer" } } },
+            \\  execute = function() return { count = 3 } end }
+            \\jig.tool { name = "recounted", extends = "counted" }
+            \\assert(jig.tools.counted.result.properties.count.type == "integer")
+            \\assert(jig.tools.read.result.properties.content.type == "string")
+            \\local ok, err = pcall(jig.tool, { name = "bad", result = "x", execute = function() end })
+            \\assert(not ok and err:find("result must be a table"), err)
+        );
+        const made = t.builder.registry();
+        const counted = made.find("counted").?.result_json;
+        try testing.expect(std.mem.find(u8, counted, "\"count\":{\"type\":\"integer\"}") != null);
+        try testing.expectEqualStrings(counted, made.find("recounted").?.result_json);
     }
 }
 

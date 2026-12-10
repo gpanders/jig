@@ -23,6 +23,7 @@ jig.tool {
 | `description` | No | Description shown to the model. Default: `""`. |
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that turn to `{ description, visibility, background }`. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
+| `result` | No | JSON Schema of the result that `execute` returns. The Lua tool's stubs describe the result with it. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: `false`. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
@@ -174,11 +175,11 @@ Jig tracks text files read with `read` or modified with `write` or `edit` (inclu
 
 ## Extend or replace a built-in tool
 
-Set `extends = "<name>"` to extend an existing registered tool. Every omitted field inherits from that tool (`name`, `description`, `prompt`, `parameters`, `actions`, `read_only`, annotations, `visibility`, `background`, `execute`, `rendercall`, and `renderresult`). Leaving `name` out replaces the extended tool in place. Setting a different `name` registers a derived tool. Inside the extending tool, `ctx.tools[base_name]` calls the extended tool directly as part of the same call without running hooks again.
+Set `extends = "<name>"` to extend an existing registered tool. Every omitted field inherits from that tool (`name`, `description`, `prompt`, `parameters`, `result`, `actions`, `read_only`, annotations, `visibility`, `background`, `execute`, `rendercall`, and `renderresult`). Leaving `name` out replaces the extended tool in place. Setting a different `name` registers a derived tool. Inside the extending tool, `ctx.tools[base_name]` calls the extended tool directly as part of the same call without running hooks again.
 
 Registering a tool with an existing `name` and no `extends` replaces that tool from scratch without inheriting fields or renderers.
 
-`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, actions, read_only, visibility, background, annotations }` for any registered tool (including `agent__spawn` and connected MCP tools), or `nil` if unregistered. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
+`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, result, actions, read_only, visibility, background, annotations }` for any registered tool (including `agent__spawn` and connected MCP tools), or `nil` if unregistered. `result` is the JSON Schema of the tool's result, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
 
 ```lua
 local bash = jig.tools.bash
