@@ -585,7 +585,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
 
     const session = try sessionOf(arena, io, dir);
     const submit = try arena.print(
-        "{{\"method\":\"submit\",\"params\":{{\"agent\":\"{s}\",\"text\":\"ping\"}}}}",
+        "{{\"method\":\"send_prompt\",\"params\":{{\"agent\":\"{s}\",\"text\":\"ping\"}}}}",
         .{session},
     );
     const accepted = try send(arena, io, dir, submit);
@@ -611,7 +611,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data =
         \\{"method":"attach","params":{"version":1,"name":"recorder"}}
         \\{"method":"subscribe","params":"SESSION"}
-        \\{"method":"submit","params":{"agent":"SESSION","text":"ping"}}
+        \\{"method":"send_prompt","params":{"agent":"SESSION","text":"ping"}}
         \\{"idle":"SESSION"}
     });
     const recorded = try record(arena, io, dir, script);

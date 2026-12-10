@@ -2,7 +2,7 @@
 
 This section traces a single prompt from the UI to the model and back. Later sections describe each stage in detail.
 
-1. The user submits a prompt. The UI sends `submit` with the target agent id, prompt text, and any images.
+1. The user submits a prompt. The UI sends `send_prompt` with the target agent id, prompt text, and any images.
 2. The request enters the Loop inbox. [`Doorbell.select`](core/core.zig:Doorbell.select) reads the inbox before the event queue.
 3. An unknown agent id returns `unknown_agent`. If the target is a quiescent child whose history was unloaded, the Loop reloads its history from its journal first (section 5).
 4. The Loop queues the prompt on that agent and sends `queued_prompt` to its subscribers. It then advances the agent state machine with `prompted`.

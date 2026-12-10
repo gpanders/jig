@@ -133,7 +133,7 @@ export class Pane {
       this.prompt = "";
       this.attachments = [];
       request(
-        "submit",
+        "send_prompt",
         { agent, text, ...(images.length > 0 && { images }), ...(interrupt && { interrupt }) },
         (_result, error) => {
           if (error) {

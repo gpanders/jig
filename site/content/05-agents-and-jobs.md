@@ -20,7 +20,7 @@ Spawning a child follows four steps:
 3. [`Core.launchChild`](core/core.zig:Core.launchChild) opens the tracking job for the returned work record.
 4. The tool call returns immediately: `"started agent N; job M tracks it"`.
 
-`startChild` rejects spawns while the core is stopping, when `jig.limits.agents` active (non-quiescent) children already exist (default 64), or on allocation failure. Quiescent child agents do not count toward `jig.limits.agents`, and waking a quiescent child via `agent/message` or `submit` enforces the same cap. `jig.limits.depth` caps nesting depth (default 2). `jig.limits.jobs` caps concurrent running jobs (default 64). A `nil` limit disables the cap. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
+`startChild` rejects spawns while the core is stopping, when `jig.limits.agents` active (non-quiescent) children already exist (default 64), or on allocation failure. Quiescent child agents do not count toward `jig.limits.agents`, and waking a quiescent child via `agent/message` or `send_prompt` enforces the same cap. `jig.limits.depth` caps nesting depth (default 2). `jig.limits.jobs` caps concurrent running jobs (default 64). A `nil` limit disables the cap. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
 
 ## Work and ownership jobs
 

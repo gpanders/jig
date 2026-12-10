@@ -59,7 +59,7 @@ pub const programs = [_]Program{
                 .expect = "\"result\":",
             },
             .{
-                .request = "{\"id\":3,\"method\":\"submit\",\"params\":{\"agent\":\"SESSION\",\"text\":\"ping\"}}",
+                .request = "{\"id\":3,\"method\":\"send_prompt\",\"params\":{\"agent\":\"SESSION\",\"text\":\"ping\"}}",
                 .until = "{\"id\":3,",
                 .expect = "\"result\":",
             },

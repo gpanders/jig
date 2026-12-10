@@ -521,7 +521,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
     outbox.put(null, .{ .notice = .{ .kind = .info, .text = dupe("dropped") } }, .limited);
     outbox.put(null, .{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
@@ -587,7 +587,7 @@ test "a client that refuses a message is reported gone once" {
     defer reports.deinit();
     const nowhere: ClientSink = .{ .ctx = undefined, .sendFn = refuse };
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
     outbox.put(null, .{ .replay_end = .{} }, .limited);
     outbox.put(null, .{ .notice = .{ .kind = .info, .text = dupe("lost") } }, .limited);
     outbox.close();
@@ -631,7 +631,7 @@ test "a message that the client needs and that cannot be queued abandons the cli
     defer reports.deinit();
     var failing: testing.FailingAllocator = undefined;
     const outbox = try createFailing(&failing, &log, &reports);
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
     outbox.put(null, .{ .replay_end = .{} }, .limited);
     outbox.close();
     outbox.write();
@@ -699,7 +699,7 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
     defer outbox.destroy();
     var sent: u32 = 0;
     while (!outbox.gave_up and sent < 2_000) : (sent += 1) {
-        outbox.put(null, .{ .response = .{ .id = sent, .outcome = .{ .result = .submit } } }, .limited);
+        outbox.put(null, .{ .response = .{ .id = sent, .outcome = .{ .result = .send_prompt } } }, .limited);
         outbox.put(null, .{ .user_message = .{ .text = dupe("a prompt from the replay"), .time = 0 } }, .exempt);
     }
     try testing.expect(outbox.gave_up);

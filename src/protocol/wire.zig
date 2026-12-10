@@ -1,6 +1,6 @@
 //! JSON-lines wire encoding for core-client IPC (one JSON object per line).
 //!
-//! Request: `{"id":1,"method":"submit","params":{"agent":"id","text":"text"}}`.
+//! Request: `{"id":1,"method":"send_prompt","params":{"agent":"id","text":"text"}}`.
 //! Response: method result (`{"id":1,"result":null}` for void methods) or error
 //! (`{"id":1,"error":{"code":"refused","message":""}}`).
 //! Notification: `{"method":"text_delta","params":"text"}`.
@@ -40,7 +40,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     try json.objectField("method");
     try json.write(@tagName(request.method));
     switch (request.method) {
-        .submit => |prompt| {
+        .send_prompt => |prompt| {
             try json.objectField("params");
             try json.beginObject();
             try json.objectField("agent");
@@ -326,7 +326,7 @@ const helpers = @import("../testing.zig");
 fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
     return switch (id) {
         1, 3, 7, 8 => .attach,
-        2 => .submit,
+        2 => .send_prompt,
         12, 13 => .sandbox_run,
         17 => .status,
         20 => .run_action,
@@ -396,7 +396,7 @@ test "every message is one line and reads back as the same message" {
                 },
             },
         } } } } },
-        .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
+        .{ .response = .{ .id = 2, .outcome = .{ .result = .send_prompt } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{
             .verdict = .allow,
             .path = "/usr/bin/jj",
@@ -666,9 +666,9 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 18, .method = .{ .restart = .{ .mode = .cancel } } },
         .{ .id = 16, .method = .stop },
         .{ .id = 1, .method = .detach },
-        .{ .id = 2, .method = .{ .submit = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
-        .{ .id = 3, .method = .{ .submit = .{ .agent = "", .text = "", .interrupt = true } } },
-        .{ .id = 3, .method = .{ .submit = .{
+        .{ .id = 2, .method = .{ .send_prompt = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
+        .{ .id = 3, .method = .{ .send_prompt = .{ .agent = "", .text = "", .interrupt = true } } },
+        .{ .id = 3, .method = .{ .send_prompt = .{
             .agent = "s",
             .text = "see",
             .images = &.{.{ .media_type = "image/png", .data = "aGk=" }},
@@ -723,8 +723,8 @@ test "the lines have the documented form" {
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings(
-        "{\"id\":1,\"method\":\"submit\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
-        try encodeRequest(arena, .{ .id = 1, .method = .{ .submit = .{ .agent = "s", .text = "hi" } } }),
+        "{\"id\":1,\"method\":\"send_prompt\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        try encodeRequest(arena, .{ .id = 1, .method = .{ .send_prompt = .{ .agent = "s", .text = "hi" } } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n",
@@ -732,7 +732,7 @@ test "the lines have the documented form" {
     );
     try testing.expectEqualStrings(
         "{\"id\":1,\"result\":null}\n",
-        try encodeMessage(arena, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }),
+        try encodeMessage(arena, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":2,\"error\":{\"code\":\"refused\",\"message\":\"\"}}\n",
@@ -843,8 +843,8 @@ test "a line that is not a message is invalid and leaks nothing" {
         "{\"method\":\"interrupt\"}",
         "{\"id\":1}",
         "{\"id\":1,\"method\":\"nope\"}",
-        "{\"id\":1,\"method\":\"submit\"}",
-        "{\"id\":1,\"method\":\"submit\",\"params\":{}}",
+        "{\"id\":1,\"method\":\"send_prompt\"}",
+        "{\"id\":1,\"method\":\"send_prompt\",\"params\":{}}",
         "{\"id\":1,\"method\":\"attach\"}",
         "{\"id\":1,\"method\":\"attach\",\"params\":{}}",
     };
@@ -899,7 +899,10 @@ test "a failed allocation while a message is read leaks nothing" {
 const Waiting = struct {
     methods: [11]?std.meta.Tag(
         Request.Method,
-    ) = .{ .submit, .attach, .interrupt, .restart, .restart, .submit, .submit, .attach, .restart, .submit, .submit },
+    ) = .{
+        .send_prompt, .attach, .interrupt, .restart,     .restart,     .send_prompt,
+        .send_prompt, .attach, .restart,   .send_prompt, .send_prompt,
+    },
 
     fn of(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
         const self: *Waiting = @ptrCast(@alignCast(ctx.?));
@@ -955,7 +958,7 @@ test "wire response settles request once and fails on unreadable result" {
 test "any line reads as a request that survives a round trip, or as an error" {
     try helpers.fuzzBytes(4096, readAnyRequest, &.{
         "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"tui\"}}",
-        "{\"id\":2,\"method\":\"submit\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}",
+        "{\"id\":2,\"method\":\"send_prompt\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}",
         "{\"id\":3,\"method\":\"restart\",\"params\":null}",
         "{\"id\":4,\"method\":\"run_action\",\"params\":{\"agent\":\"s\",\"name\":\"tool.stop\",\"call_id\":\"c1\"}}",
         "{\"id\":13,\"method\":\"dialog_reply\",\"params\":{\"id\":7,\"answer\":\"cancel\"}}",
@@ -992,7 +995,7 @@ fn readAnyDelivery(line: []const u8) anyerror!void {
         fn call(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
             return switch (id) {
                 1 => .status,
-                2 => .submit,
+                2 => .send_prompt,
                 else => null,
             };
         }

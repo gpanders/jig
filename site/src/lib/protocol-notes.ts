@@ -5,7 +5,7 @@ export const requests: Record<string, string> = {
   subscribe: "Start to receive the live messages of one agent: its actions and its transcript as it happens.",
   unsubscribe: "Stop receiving the live messages of one agent.",
   replay: "Send the past transcript of one agent, framed by replay_start and replay_end.",
-  submit: "Send a prompt to an agent. It waits in a queue while the agent runs. With interrupt set, it redirects the current run.",
+  send_prompt: "Send a prompt to an agent. It waits in a queue while the agent runs. With interrupt set, it redirects the current run.",
   interrupt: "End the current run of an agent. Its queued prompts come back to the user.",
   set_model: "Select the model for an agent.",
   set_thinking: "Select how much the model reasons for an agent.",

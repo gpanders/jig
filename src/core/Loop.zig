@@ -2882,7 +2882,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
-        .submit => |prompt| {
+        .send_prompt => |prompt| {
             defer self.core.gpa.free(prompt.agent);
             const queued: provider.Prompt = .{ .text = prompt.text, .images = prompt.images };
             if (validatePromptImages(prompt.images)) |reason| {
@@ -5189,7 +5189,7 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, inte
         prompt.deinit(self.core.gpa);
         return self.fail(reply, .refused);
     }
-    self.answer(reply, .submit);
+    self.answer(reply, .send_prompt);
     self.prompted(agent);
     if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }

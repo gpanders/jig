@@ -90,7 +90,7 @@ fn message(kind: Kind) Message {
             },
             .state = .{ .started_ms = 0, .activity = .{ .text = dupe(word) } },
         } },
-        .response => .{ .response = .{ .id = count, .outcome = .{ .result = .submit } } },
+        .response => .{ .response = .{ .id = count, .outcome = .{ .result = .send_prompt } } },
         .resync => .resync,
     };
 }

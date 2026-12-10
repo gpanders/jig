@@ -425,14 +425,14 @@ pub const Response = struct {
     };
 
     /// Per-method result payload. Void variants confirm completion (for
-    /// `submit`, that the prompt is queued behind earlier prompts).
+    /// `send_prompt`, that the prompt is queued behind earlier prompts).
     pub const Result = union(std.meta.Tag(Request.Method)) {
         attach: Attached,
         detach,
         subscribe,
         unsubscribe,
         replay,
-        submit,
+        send_prompt,
         interrupt,
         set_model,
         set_thinking,
@@ -475,11 +475,11 @@ pub const Response = struct {
             /// To `run_action` and `dialog_reply`: the
             /// sender is not attached.
             not_attached,
-            /// To `submit`: the core had no room for the prompt.
+            /// To `send_prompt`: the core had no room for the prompt.
             refused,
             /// To `set_model`: no model with this name can be selected.
             unknown_model,
-            /// To `submit` and `set_thinking`: no model can be used yet.
+            /// To `send_prompt` and `set_thinking`: no model can be used yet.
             no_model,
             /// To `restart`: the core cannot restart now, or the UI sent
             /// more before the response. To another method: the core
@@ -490,7 +490,7 @@ pub const Response = struct {
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
-            /// To `subscribe`, `replay`, `submit`, `interrupt`,
+            /// To `subscribe`, `replay`, `send_prompt`, `interrupt`,
             /// `run_action`, `set_model`, `set_thinking` and `set_title`: no
             /// agent of the session has this id.
             unknown_agent,
@@ -897,7 +897,7 @@ pub const Request = struct {
         /// notice and sends the prompt immediately in the same run.
         /// `images` go to the model with the text when the model reads
         /// images. Otherwise the model gets a note in their place.
-        submit: struct {
+        send_prompt: struct {
             agent: []const u8,
             text: []const u8,
             images: []const ui_content.Image = &.{},

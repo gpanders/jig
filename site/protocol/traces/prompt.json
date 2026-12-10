@@ -15,7 +15,7 @@
   "line": {
    "id": 1,
    "result": {
-    "hash": "cea679267ded0777",
+    "hash": "0d0922a3279dae9a",
     "options": null,
     "snapshot": {
      "session": {
@@ -76,7 +76,7 @@
   "from": "ui",
   "line": {
    "id": 3,
-   "method": "submit",
+   "method": "send_prompt",
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "text": "ping"
@@ -183,7 +183,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 0,
-    "time": 1767268800003
+    "time": 1767268800002
    }
   }
  },
@@ -214,7 +214,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800008
+    "time": 1767268800006
    }
   }
  },
@@ -257,13 +257,13 @@
     "started_ms": null,
     "ended": {
      "reason": "completed",
-     "time": 1767268800009,
+     "time": 1767268800007,
      "error": null
     },
     "activity": null,
     "retry": null,
     "calls": 0,
-    "active_ms": 1767268800009
+    "active_ms": 1767268800007
    }
   }
  }

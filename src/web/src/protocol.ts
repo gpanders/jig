@@ -1,7 +1,7 @@
 // Generated from the Zig protocol types by src/web/protocol_ts.zig.
 // Run `mise run web-types` after changing them.
 
-export const protocolHash = "cea679267ded0777";
+export const protocolHash = "0d0922a3279dae9a";
 
 export interface ReplayStart { prepend: boolean }
 
@@ -177,7 +177,7 @@ export interface Requests {
   subscribe: string;
   unsubscribe: string;
   replay: ReplayRequest;
-  submit: { agent: string; text: string; images?: Array<Image>; interrupt?: boolean };
+  send_prompt: { agent: string; text: string; images?: Array<Image>; interrupt?: boolean };
   interrupt: string;
   set_model: { agent: string; model: string };
   set_thinking: { agent: string; level: Level };
@@ -198,7 +198,7 @@ export interface Results {
   subscribe: null;
   unsubscribe: null;
   replay: null;
-  submit: null;
+  send_prompt: null;
   interrupt: null;
   set_model: null;
   set_thinking: null;

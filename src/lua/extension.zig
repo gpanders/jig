@@ -12231,7 +12231,7 @@ test "Lua tool and hook participate in an agent run" {
         );
         try testing.expect(
             link.requests().send(
-                .{ .id = 2, .method = .{ .submit = .{
+                .{ .id = 2, .method = .{ .send_prompt = .{
                     .agent = try testing.allocator.dupe(u8, "s"),
                     .text = try testing.allocator.dupe(u8, "go"),
                 } } },
@@ -12747,7 +12747,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
     );
     try testing.expect(link.requests().send(.{
         .id = 2,
-        .method = .{ .submit = .{
+        .method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, sid),
             .text = try testing.allocator.dupe(u8, "first prompt"),
         } },
@@ -12768,7 +12768,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
 
     try testing.expect(link.requests().send(.{
         .id = 4,
-        .method = .{ .submit = .{
+        .method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, sid),
             .text = try testing.allocator.dupe(u8, "second prompt"),
         } },
@@ -12859,7 +12859,7 @@ test "turn_start event.events appends ephemeral events to one request without en
     );
     try testing.expect(link.requests().send(.{
         .id = 2,
-        .method = .{ .submit = .{
+        .method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, sid),
             .text = try testing.allocator.dupe(u8, "go"),
         } },
@@ -13021,7 +13021,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
-                .method = .{ .submit = .{
+                .method = .{ .send_prompt = .{
                     .agent = try testing.allocator.dupe(u8, sid),
                     .text = try testing.allocator.dupe(u8, "go"),
                 } },
@@ -13105,7 +13105,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
-                .method = .{ .submit = .{
+                .method = .{ .send_prompt = .{
                     .agent = try testing.allocator.dupe(u8, sid),
                     .text = try testing.allocator.dupe(u8, "first"),
                 } },
@@ -13115,7 +13115,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             try t.host.vm.run("progress.enabled = false", "=test");
             try testing.expect(link.requests().send(.{
                 .id = 3,
-                .method = .{ .submit = .{
+                .method = .{ .send_prompt = .{
                     .agent = try testing.allocator.dupe(u8, sid),
                     .text = try testing.allocator.dupe(u8, "second"),
                 } },
@@ -13196,7 +13196,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
-                .method = .{ .submit = .{
+                .method = .{ .send_prompt = .{
                     .agent = try testing.allocator.dupe(u8, sid),
                     .text = try testing.allocator.dupe(u8, "root prompt"),
                 } },
@@ -13277,7 +13277,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 for (prompts, 0..) |prompt, idx| {
                     try testing.expect(link.requests().send(.{
                         .id = @intCast(idx + 2),
-                        .method = .{ .submit = .{
+                        .method = .{ .send_prompt = .{
                             .agent = try testing.allocator.dupe(u8, sid),
                             .text = try testing.allocator.dupe(u8, prompt),
                         } },
@@ -13462,7 +13462,7 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
     );
     try testing.expect(link.requests().send(.{
         .id = 2,
-        .method = .{ .submit = .{
+        .method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, sid),
             .text = try testing.allocator.dupe(u8, "stop me"),
         } },
@@ -14144,7 +14144,7 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
         );
         try testing.expect(link.requests().send(.{
             .id = 2,
-            .method = .{ .submit = .{
+            .method = .{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, sid),
                 .text = try testing.allocator.dupe(u8, "hello widget"),
             } },
@@ -14229,7 +14229,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
-                .method = .{ .submit = .{
+                .method = .{ .send_prompt = .{
                     .agent = try testing.allocator.dupe(u8, sid),
                     .text = try testing.allocator.dupe(u8, "first prompt"),
                 } },
@@ -14240,7 +14240,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             t.host.lua_actor.wake();
             try testing.expect(link.requests().send(.{
                 .id = 3,
-                .method = .{ .submit = .{
+                .method = .{ .send_prompt = .{
                     .agent = try testing.allocator.dupe(u8, sid),
                     .text = try testing.allocator.dupe(u8, "second prompt"),
                 } },
@@ -14719,7 +14719,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
 
                 try testing.expect(link.requests().send(.{
                     .id = 2,
-                    .method = .{ .submit = .{
+                    .method = .{ .send_prompt = .{
                         .agent = try testing.allocator.dupe(u8, "s"),
                         .text = try testing.allocator.dupe(u8, "go"),
                     } },
@@ -14939,7 +14939,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         try t.loadClean("fire_hook = true");
         try testing.expect(link.requests().send(.{
             .id = 10,
-            .method = .{ .submit = .{
+            .method = .{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, "s"),
                 .text = try testing.allocator.dupe(u8, "check-root"),
             } },
@@ -14966,7 +14966,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         }));
         try testing.expect(link.requests().send(.{
             .id = 14,
-            .method = .{ .submit = .{
+            .method = .{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, "s/1"),
                 .text = try testing.allocator.dupe(u8, "check-child"),
             } },
@@ -14982,7 +14982,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
 
         try testing.expect(link.requests().send(.{
             .id = 15,
-            .method = .{ .submit = .{
+            .method = .{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, "s/3"),
                 .text = try testing.allocator.dupe(u8, "check-depth"),
             } },
@@ -14997,7 +14997,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
 
         try testing.expect(link.requests().send(.{
             .id = 16,
-            .method = .{ .submit = .{
+            .method = .{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, "s/2"),
                 .text = try testing.allocator.dupe(u8, "hang"),
             } },

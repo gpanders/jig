@@ -815,7 +815,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 
     const res = opened.conn.callTracking(
         ctx.gpa,
-        .{ .submit = .{
+        .{ .send_prompt = .{
             .agent = opened.agent_id,
             .text = text,
             .interrupt = opts.interrupt,

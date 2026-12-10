@@ -4336,7 +4336,7 @@ const Harness = struct {
     fn rootPrompt(self: *Harness, text: []const u8) !Request.Method {
         const agent = try testing.allocator.dupe(u8, self.core.id);
         errdefer testing.allocator.free(agent);
-        return .{ .submit = .{ .agent = agent, .text = try testing.allocator.dupe(u8, text) } };
+        return .{ .send_prompt = .{ .agent = agent, .text = try testing.allocator.dupe(u8, text) } };
     }
 
     /// Sends a request and returns its response (owned by `self.log`).
@@ -4588,7 +4588,7 @@ test "a submitted prompt queues, starts, and streams text while active" {
                 try order.append(arena, event);
             },
             .response => |resp| {
-                try testing.expectEqual(protocol.Response{ .id = 1, .outcome = .{ .result = .submit } }, resp);
+                try testing.expectEqual(protocol.Response{ .id = 1, .outcome = .{ .result = .send_prompt } }, resp);
                 try order.append(arena, event);
             },
             .agent_update => |snapshot| if (active_started == null) {
@@ -4648,7 +4648,7 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
         const images = try gpa.alloc(ui_content.Image, 1);
         images[0] = .{ .media_type = try gpa.dupe(u8, "image/png"), .data = try gpa.dupe(u8, "aGk=") };
         var method = try harness.rootPrompt("look");
-        method.submit.images = images;
+        method.send_prompt.images = images;
         harness.log.collect();
         const ends = harness.log.runEnds();
         try harness.send(method);
@@ -8920,7 +8920,7 @@ test "a prompt or an action for an agent that does not run fails" {
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
-        const nobody: Request.Method = .{ .submit = .{
+        const nobody: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, "nobody"),
             .text = try testing.allocator.dupe(u8, "go"),
         } };
@@ -12301,7 +12301,7 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
         try harness.sendFrom(sub.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
         try sub.waitFor(.replay_end, 1);
 
-        const prompt: Request.Method = .{ .submit = .{
+        const prompt: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, id),
             .text = try testing.allocator.dupe(u8, "more"),
         } };
@@ -12413,7 +12413,7 @@ fn promptQuiescentChild(io: std.Io, unload: Core.Unload) !PromptedChild {
     try testing.expect(harness.core.canRun(id, actions.compact.name));
     try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
 
-    const prompt: Request.Method = .{ .submit = .{
+    const prompt: Request.Method = .{ .send_prompt = .{
         .agent = try testing.allocator.dupe(u8, id),
         .text = try testing.allocator.dupe(u8, "again"),
     } };
@@ -12509,7 +12509,7 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
         try harness.script.waitForCount(6);
 
         parent_finish.set(io);
-        const outcome = try harness.roundTrip(.{ .submit = .{
+        const outcome = try harness.roundTrip(.{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, grandchild_id),
             .text = try testing.allocator.dupe(u8, "follow up"),
         } });
@@ -13083,7 +13083,7 @@ test "jig.limits.agents caps active child agents and jig.limits.jobs caps concur
             try testing.expect(blocked_wake.is_error);
             try testing.expectEqualStrings("not sent to agent 1: maximum active agents reached", blocked_wake.text);
 
-            const refused = try harness.roundTrip(.{ .submit = .{
+            const refused = try harness.roundTrip(.{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, "s/1"),
                 .text = try testing.allocator.dupe(u8, "wake"),
             } });
@@ -14870,7 +14870,7 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
         try harness.submit("go");
         try harness.script.waitForStep(2);
         try harness.log.waitForState("s", .idle);
-        const typed: Request.Method = .{ .submit = .{
+        const typed: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, "s/1"),
             .text = try testing.allocator.dupe(u8, "typed"),
         } };
@@ -15164,7 +15164,7 @@ fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !
     gate.set(io);
     for ([_]usize{ 5, 6, 7 }) |step| try harness.script.waitForStep(step);
     try harness.log.waitForState(s0, .idle);
-    try harness.send(.{ .submit = .{
+    try harness.send(.{ .send_prompt = .{
         .agent = try testing.allocator.dupe(u8, s2),
         .text = try testing.allocator.dupe(u8, "more"),
     } });
@@ -15234,7 +15234,7 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     try harness.submit("go");
     try harness.script.waitForStep(2);
     try harness.log.waitForState(UnloadDir.sid, .idle);
-    const typed: Request.Method = .{ .submit = .{
+    const typed: Request.Method = .{ .send_prompt = .{
         .agent = try testing.allocator.dupe(u8, UnloadDir.sid ++ "/1"),
         .text = try testing.allocator.dupe(u8, "typed"),
     } };
@@ -15306,7 +15306,7 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
         try harness.script.waitForStep(2);
         try harness.log.waitForState(UnloadDir.sid, .idle);
 
-        const follow: Request.Method = .{ .submit = .{
+        const follow: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, UnloadDir.sid ++ "/1"),
             .text = try testing.allocator.dupe(u8, "follow up"),
         } };
@@ -15676,7 +15676,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
         child_asked.set(io);
         try harness.log.waitForRunEnds(1);
         const child_id = try std.mem.concat(arena, u8, &.{ harness.core.id, "/1" });
-        const mine: Request.Method = .{ .submit = .{
+        const mine: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, child_id),
             .text = try testing.allocator.dupe(u8, "mine"),
         } };
@@ -16813,7 +16813,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
         try later.waitFor(.replay_end, 1);
         try testing.expectEqualStrings("deep", try later.text(arena));
 
-        const prompt: Request.Method = .{ .submit = .{
+        const prompt: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, second_id),
             .text = try testing.allocator.dupe(u8, "more"),
         } };
@@ -19063,7 +19063,7 @@ test "prompts queued during the last reply of a run continue the run" {
             try harness.log.tags(arena),
         );
         try testing.expectEqual(
-            protocol.Response{ .id = 2, .outcome = .{ .result = .submit } },
+            protocol.Response{ .id = 2, .outcome = .{ .result = .send_prompt } },
             harness.log.events.items[5].response,
         );
         try testing.expectEqual(2, harness.script.requests.items.len);
@@ -19719,7 +19719,7 @@ test "submit with interrupt redirects a stream mid-turn without an interrupted n
         try harness.submit("first");
         try harness.log.waitFor(.text_delta, 1);
 
-        const req: Request.Method = .{ .submit = .{
+        const req: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
             .text = try testing.allocator.dupe(u8, "actually do B"),
             .interrupt = true,
@@ -19820,7 +19820,7 @@ test "submit with interrupt starts a normal run when idle" {
         try harness.init(io, &.{.{ .text = &.{"ok"} }});
         defer harness.deinit();
 
-        const req: Request.Method = .{ .submit = .{
+        const req: Request.Method = .{ .send_prompt = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
             .text = try testing.allocator.dupe(u8, "hello"),
             .interrupt = true,
@@ -19936,9 +19936,10 @@ test "a full queue refuses a prompt" {
         try harness.submit("refused");
         const events = harness.log.events.items;
         var queued: usize = 0;
-        for (events) |message| queued += @intFromBool(
-            message == .response and message.response.outcome == .result and message.response.outcome.result == .submit,
-        );
+        for (events) |message| {
+            if (message != .response or message.response.outcome != .result) continue;
+            queued += @intFromBool(message.response.outcome.result == .send_prompt);
+        }
         try testing.expectEqual(Core.max_queued + 1, queued);
         try testing.expect(events[events.len - 1].response.outcome.err.code == .refused);
     }
@@ -20721,7 +20722,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
 
         try testing.expect(link_a.requests().send(.{
             .id = 3,
-            .method = .{ .submit = .{
+            .method = .{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, core.id),
                 .text = try testing.allocator.dupe(u8, "go"),
             } },

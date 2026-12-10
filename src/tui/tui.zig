@@ -1579,7 +1579,7 @@ pub const Tui = struct {
                     try self.useSnapshot(&rest);
                     for (self.workspace.feeds.items) |feed| try self.subscribe(feed);
                 },
-                .submit => sent.prompt.?.deinit(self.gpa),
+                .send_prompt => sent.prompt.?.deinit(self.gpa),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |reported| {
                     defer reported.deinit(self.gpa);
@@ -2269,7 +2269,12 @@ pub const Tui = struct {
             errdefer owned.deinit(self.gpa, kept_images);
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
-                .{ .submit = .{ .agent = agent, .text = copy, .images = attached, .interrupt = mode == .interrupt } },
+                .{ .send_prompt = .{
+                    .agent = agent,
+                    .text = copy,
+                    .images = attached,
+                    .interrupt = mode == .interrupt,
+                } },
                 .{ .text = prompt, .images = kept_images, .feed = self.pane.feed },
             )) {
                 self.pane.editor.clear();
@@ -5825,10 +5830,10 @@ const Harness = struct {
 
     /// Checks the prompts submitted so far.
     fn expectSubmitted(self: *Harness, prompts: []const []const u8) !void {
-        try testing.expectEqual(prompts.len, self.sent.count(.submit));
+        try testing.expectEqual(prompts.len, self.sent.count(.send_prompt));
         var index: usize = 0;
         for (self.sent.requests.items) |request| switch (request.method) {
-            .submit => |submit| {
+            .send_prompt => |submit| {
                 try testing.expectEqualStrings(prompts[index], submit.text);
                 index += 1;
             },
@@ -5936,7 +5941,7 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
     try testing.expectEqualStrings("a\n\nb", tui.pane.editor.slice());
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"a\n\nb"});
-    try testing.expect(!lastMethod(&harness).submit.interrupt);
+    try testing.expect(!lastMethod(&harness).send_prompt.interrupt);
 }
 
 test "subscriptions beyond the core's inbox wait for a free slot" {
@@ -6126,7 +6131,7 @@ test "a prompt from a child agent's pane is submitted to that agent" {
     try tui.pane.editor.insert("hi");
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"hi"});
-    try testing.expectEqualStrings("s/1", lastMethod(&harness).submit.agent);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).send_prompt.agent);
 }
 
 test "prompt_start moves the queued prompt with its id into the transcript" {
@@ -6179,7 +6184,7 @@ test "a pasted image path becomes a marker and its image goes with the prompt" {
 
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"see [image #1 png 1 KB]"});
-    const sent = lastMethod(&harness).submit;
+    const sent = lastMethod(&harness).send_prompt;
     try testing.expectEqual(1, sent.images.len);
     try testing.expectEqualStrings("image/png", sent.images[0].media_type);
     try testing.expectEqualStrings("iVBORw0KGgo=", sent.images[0].data);
@@ -6214,7 +6219,7 @@ test "alt+enter submits with interrupt when editor has text, and triggers send_n
     try tui.pane.editor.insert("urgent");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } } }));
     try harness.expectSubmitted(&.{"urgent"});
-    try testing.expect(lastMethod(&harness).submit.interrupt);
+    try testing.expect(lastMethod(&harness).send_prompt.interrupt);
 
     // Empty editor falls through to the queued `send_now` action when available.
     try harness.allow(&.{"send_now"});
@@ -8324,7 +8329,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try harness.key(vaxis.Key.escape);
 
     try testing.expectEqualStrings("last", tui.pane.editor.slice());
-    try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.submit));
+    try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.send_prompt));
     try testing.expectEqual(0, harness.sent.count(.run_action));
     try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
     try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[1].notice.text);
@@ -8671,11 +8676,11 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expect(try tui.handle(restart_key));
     try tui.pane.editor.insert("later");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
-    try testing.expectEqual(0, harness.sent.count(.submit));
+    try testing.expectEqual(0, harness.sent.count(.send_prompt));
     try harness.respond(.{ .err = .busy });
     try testing.expectEqualStrings("the agent is busy; try again", items.items[items.items.len - 1].notice.text);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
-    try testing.expectEqual(1, harness.sent.count(.submit));
+    try testing.expectEqual(1, harness.sent.count(.send_prompt));
     try testing.expect(tui.outcome != .restart);
 }
 
@@ -9053,8 +9058,8 @@ test "responses match requests by id out of order and ignore unknown ids" {
     const requests = harness.sent.requests.items;
 
     try harness.apply(.{ .response = .{ .id = requests[4].id, .outcome = .{ .err = .{ .code = .refused } } } });
-    try harness.apply(.{ .response = .{ .id = 999, .outcome = .{ .result = .submit } } });
-    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .result = .submit } } });
+    try harness.apply(.{ .response = .{ .id = 999, .outcome = .{ .result = .send_prompt } } });
+    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .result = .send_prompt } } });
 
     try testing.expectEqualStrings("b", tui.pane.editor.slice());
     try testing.expectEqual(0, tui.pane.feed.queued.items.len);

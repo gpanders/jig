@@ -15,7 +15,7 @@
   "line": {
    "id": 1,
    "result": {
-    "hash": "cea679267ded0777",
+    "hash": "0d0922a3279dae9a",
     "options": null,
     "snapshot": {
      "session": {
@@ -76,7 +76,7 @@
   "from": "ui",
   "line": {
    "id": 3,
-   "method": "submit",
+   "method": "send_prompt",
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "text": "sleep"
@@ -183,7 +183,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 0,
-    "time": 1767268800002
+    "time": 1767268800001
    }
   }
  },
@@ -300,7 +300,7 @@
   "from": "ui",
   "line": {
    "id": 4,
-   "method": "submit",
+   "method": "send_prompt",
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "text": "ping"
@@ -423,7 +423,7 @@
      ]
     },
     "body": [],
-    "time": 1767268800013,
+    "time": 1767268800012,
     "elapsed_ms": null
    }
   }

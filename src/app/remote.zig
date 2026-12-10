@@ -459,7 +459,7 @@ test "the core's end gives each request to the core in order" {
     var in: Io.Reader = .fixed(
         \\{"id":0,"method":"attach","params":{"version":1}}
         \\
-        \\{"id":1,"method":"submit","params":{"agent":"s","text":"hi\nthere"}}
+        \\{"id":1,"method":"send_prompt","params":{"agent":"s","text":"hi\nthere"}}
         \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
@@ -469,7 +469,7 @@ test "the core's end gives each request to the core in order" {
     const got = requests.events.items;
     try testing.expectEqual(3, got.len);
     try testing.expectEqual(1, got[1].id);
-    try testing.expectEqualStrings("hi\nthere", got[1].method.submit.text);
+    try testing.expectEqualStrings("hi\nthere", got[1].method.send_prompt.text);
     try testing.expectEqual(.interrupt, std.meta.activeTag(got[2].method));
     try testing.expectEqualStrings("", fixture.log.written());
 }
@@ -502,7 +502,7 @@ test "a request with a readable id but no valid method or params gets an error" 
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
-        \\{"id":3,"method":"submit","params":5}
+        \\{"id":3,"method":"send_prompt","params":5}
         \\{"id":4,"method":"fly"}
         \\{"method":"interrupt"}
         \\
@@ -525,7 +525,7 @@ test "a line longer than the limit is reported and the next line still arrives" 
 
     fixture.end.max_line = "{\"id\":1,\"method\":\"interrupt\",\"params\":\"a\"}".len;
     var in: Io.Reader = .fixed(
-        \\{"id":0,"method":"submit","params":"a prompt that is too long"}
+        \\{"id":0,"method":"send_prompt","params":"a prompt that is too long"}
         \\{"id":1,"method":"interrupt","params":"a"}
         \\
     );
@@ -629,7 +629,7 @@ test "the client's end writes each request as one line and frees it" {
     try testing.expect(
         end.sink().send(.{
             .id = 4,
-            .method = .{ .submit = .{
+            .method = .{ .send_prompt = .{
                 .agent = try testing.allocator.dupe(u8, "s"),
                 .text = try testing.allocator.dupe(u8, "hi"),
             } },
@@ -637,7 +637,7 @@ test "the client's end writes each request as one line and frees it" {
     );
 
     try testing.expectEqualStrings(
-        "{\"id\":4,\"method\":\"submit\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        "{\"id\":4,\"method\":\"send_prompt\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
         out.written(),
     );
 }
@@ -984,7 +984,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     const replay: Request.Method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, root) } };
     try testing.expect(client.sink().send(.{ .id = 8, .method = replay }));
     try watcher.waitFor(.replay_end, 1);
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = .{
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .send_prompt = .{
         .agent = try testing.allocator.dupe(u8, root),
         .text = try testing.allocator.dupe(u8, "ping"),
     } } }));
@@ -1120,7 +1120,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     const prompt = try testing.allocator.alloc(u8, 100_000);
     @memset(prompt, 'x');
     const agent = try testing.allocator.dupe(u8, session.id);
-    try testing.expect(core.send(.{ .id = 2, .method = .{ .submit = .{ .agent = agent, .text = prompt } } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .send_prompt = .{ .agent = agent, .text = prompt } } }));
     try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
     try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.text.len);

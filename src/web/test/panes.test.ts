@@ -177,7 +177,7 @@ test("a submit from a pane names its agent", async () => {
   attach();
   child.prompt = "hello";
   await child.submit(false);
-  assert.deepEqual(sent.at(-1), { method: "submit", params: { agent: "s/1", text: "hello" } });
+  assert.deepEqual(sent.at(-1), { method: "send_prompt", params: { agent: "s/1", text: "hello" } });
   assert.equal(child.prompt, "");
 });
 
@@ -189,7 +189,7 @@ test("a prompt sends its images and shows them in the transcript", async () => {
   pane.attach(new File(["x"], "shot.png", { type: "image/png" }), async () => image);
   pane.prompt = "see";
   await pane.submit(false);
-  assert.deepEqual(sent.at(-1), { method: "submit", params: { agent: "s", text: "see", images: [image] } });
+  assert.deepEqual(sent.at(-1), { method: "send_prompt", params: { agent: "s", text: "see", images: [image] } });
   assert.deepEqual(pane.attachments, []);
 
   connection.handle({ method: "queued_prompt", params: { id: 4, text: "see", from: "", images: [image] }, agent: "s" });
@@ -274,7 +274,7 @@ test("pane.submit ignores concurrent submits and aborts if the pane switched age
   pane.show("s/1");
   finishEncode({ media_type: "image/png", data: "iVBO" });
   await Promise.all([first, second]);
-  assert.equal(sent.filter((call) => call.method === "submit").length, 0);
+  assert.equal(sent.filter((call) => call.method === "send_prompt").length, 0);
 });
 
 test("prompts_returned restores returned images and failed submits keep attachments", async () => {
@@ -288,7 +288,7 @@ test("prompts_returned restores returned images and failed submits keep attachme
 
   pane.prompt = "   ";
   await pane.submit(false);
-  const idx = sent.findIndex((c) => c.method === "submit");
+  const idx = sent.findIndex((c) => c.method === "send_prompt");
   assert.ok(idx >= 0);
   assert.equal((sent[idx].params as { text: string }).text, "");
   // Simulate failed submit; prompt and attachment should be restored.
