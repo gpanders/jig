@@ -57,8 +57,68 @@ const Pending = struct {
     id: [id_len]u8,
     cwd: []u8,
     title: ?[]u8 = null,
+    vars: VarMap = .empty,
     time: i64,
+
+    fn deinit(self: *Pending) void {
+        self.gpa.free(self.cwd);
+        if (self.title) |t| self.gpa.free(t);
+        deinitVarMap(self.gpa, &self.vars);
+        self.* = undefined;
+    }
 };
+
+pub const VarMap = std.array_hash_map.String([]u8);
+
+/// Inserts, replaces, or removes (when `value_json` is empty) `name` in `map`.
+pub fn putVarEntry(gpa: Allocator, map: *VarMap, name: []const u8, value_json: []const u8) Allocator.Error!void {
+    if (value_json.len == 0) {
+        if (map.fetchOrderedRemove(name)) |removed| {
+            gpa.free(removed.key);
+            gpa.free(removed.value);
+        }
+        return;
+    }
+    const value_copy = try gpa.dupe(u8, value_json);
+    errdefer gpa.free(value_copy);
+    const gop = try map.getOrPut(gpa, name);
+    if (gop.found_existing) {
+        gpa.free(gop.value_ptr.*);
+    } else {
+        gop.key_ptr.* = gpa.dupe(u8, name) catch |err| {
+            map.swapRemoveAt(gop.index);
+            return err;
+        };
+    }
+    gop.value_ptr.* = value_copy;
+}
+
+pub fn deinitVarMap(gpa: Allocator, map: *VarMap) void {
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        gpa.free(entry.key_ptr.*);
+        gpa.free(entry.value_ptr.*);
+    }
+    map.deinit(gpa);
+}
+
+/// Encodes `map` as a JSON object in `gpa`, or returns an empty slice when empty.
+pub fn serializeVarMap(gpa: Allocator, map: *const VarMap) Allocator.Error![]u8 {
+    if (map.count() == 0) return gpa.alloc(u8, 0);
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        jw.objectField(entry.key_ptr.*) catch return error.OutOfMemory;
+        jw.beginWriteRaw() catch return error.OutOfMemory;
+        out.writer.writeAll(entry.value_ptr.*) catch return error.OutOfMemory;
+        jw.endWriteRaw();
+    }
+    jw.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
 
 pub const version = 1;
 
@@ -108,6 +168,8 @@ pub const Sealed = struct {
     title: ?[]const u8 = null,
     /// The first prompt, collapsed to a short single line.
     preview: ?[]const u8 = null,
+    /// Latest persisted session vars as a JSON object. Null when none are set.
+    vars: ?protocol.Json = null,
     /// Whether the file holds a prompt or a reply.
     has_message: bool = false,
 };
@@ -230,6 +292,16 @@ pub const Title = struct {
     parent: ?u32,
     time: i64,
     title: []const u8,
+};
+
+/// A persisted session variable update. Empty `value.text` clears `name`.
+pub const Var = struct {
+    type: []const u8 = "var",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    name: []const u8,
+    value: protocol.Json = .{},
 };
 
 /// The core restarted here. When `resume` is true, loading this journal
@@ -444,6 +516,8 @@ pub const Loaded = struct {
     /// The last title recorded in the file. Null when no `title` record was
     /// written; empty slice when cleared.
     title: ?[]const u8 = null,
+    /// Latest persisted session vars encoded as a JSON object, or empty when none.
+    vars: []const u8 = "",
     /// The initial working directory recorded in the journal header.
     header_cwd: []const u8 = "",
     /// Child agent metadata from the header, if this is a child agent journal.
@@ -469,6 +543,7 @@ pub const Loaded = struct {
         if (self.selection) |chosen| gpa.free(chosen.model);
         if (self.cwd) |cwd| gpa.free(cwd);
         if (self.title) |t| gpa.free(t);
+        if (self.vars.len > 0) gpa.free(self.vars);
         if (self.header_cwd.len > 0) gpa.free(self.header_cwd);
         if (self.meta.parent) |p| gpa.free(p);
         if (self.meta.agent) |a| gpa.free(a);
@@ -564,6 +639,7 @@ pub const Record = union(enum) {
     compaction: Compaction,
     cwd: Cwd,
     title: Title,
+    @"var": Var,
     restart: Restart,
 };
 
@@ -746,6 +822,8 @@ pub fn trim(
     var nodes: std.ArrayList(TrimNode) = .empty;
     var header: ?Header = null;
     var sealed: Sealed = .{};
+    var var_map: VarMap = .empty;
+    defer deinitVarMap(arena, &var_map);
     var reader = file.reader(io, &buffer);
     while (true) {
         defer _ = scratch_state.reset(.retain_capacity);
@@ -777,12 +855,18 @@ pub fn trim(
                 const record = try parseLine(struct { title: []const u8 }, scratch, line);
                 sealed.title = if (record.title.len > 0) try arena.dupe(u8, record.title) else null;
             },
+            .@"var" => {
+                const record = try parseLine(struct { name: []const u8, value: protocol.Json = .{} }, scratch, line);
+                try putVarEntry(arena, &var_map, record.name, record.value.text);
+            },
             .compaction => node.kept = (try parseLine(struct { kept: u32 }, scratch, line)).kept,
             else => {},
         }
         try nodes.append(arena, node);
     }
     var head = header orelse return error.Invalid;
+    const vars_json = try serializeVarMap(arena, &var_map);
+    sealed.vars = if (vars_json.len > 0) .{ .text = vars_json } else null;
     head.sealed = sealed;
 
     const keeps_state = try arena.alloc(bool, nodes.items.len);
@@ -922,7 +1006,7 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
             } } };
         },
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
-        .compaction, .selection, .cwd, .title, .usage, .nested_call, .display, .restart => null,
+        .compaction, .selection, .cwd, .title, .@"var", .usage, .nested_call, .display, .restart => null,
     };
 }
 
@@ -1164,7 +1248,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .nested_call, .display, .usage, .selection, .cwd, .title, .restart => {},
+        .tool_result, .nested_call, .display, .usage, .selection, .cwd, .title, .@"var", .restart => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -1310,6 +1394,8 @@ fn parseLinearReader(
     errdefer if (moved_cwd) |c| gpa.free(c);
     var renamed_title: ?[]u8 = null;
     errdefer if (renamed_title) |t| gpa.free(t);
+    var var_map: VarMap = .empty;
+    defer deinitVarMap(gpa, &var_map);
     var used: meter.Used = .{};
     errdefer meter.freeUsed(gpa, &used);
     var last_request_model: ?[]u8 = null;
@@ -1577,6 +1663,19 @@ fn parseLinearReader(
                 };
                 try replaceOwned(gpa, &renamed_title, record.title);
             },
+            .@"var" => {
+                const record = parseLine(Var, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try putVarEntry(gpa, &var_map, record.name, record.value.text);
+            },
             .restart => {
                 const record = parseLine(Restart, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
@@ -1612,6 +1711,9 @@ fn parseLinearReader(
     try addMissingResults(gpa, &history, next_id);
     const added = history.len - complete;
 
+    const vars_json = try serializeVarMap(gpa, &var_map);
+    errdefer if (vars_json.len > 0) gpa.free(vars_json);
+
     return .{
         .loaded = .{
             .last_request = if (last_request_model) |m| .{ .model = m, .usage = last_request_usage } else null,
@@ -1623,6 +1725,7 @@ fn parseLinearReader(
             .selection = if (chosen_model) |m| .{ .model = m, .level = chosen_level } else null,
             .cwd = moved_cwd,
             .title = renamed_title,
+            .vars = vars_json,
             .used = used,
             .leaf = leaf,
             .last_time_ms = last_time_ms,
@@ -1646,6 +1749,8 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     var chosen: ?Selection = null;
     var moved: ?Cwd = null;
     var renamed: ?Title = null;
+    var var_map: VarMap = .empty;
+    defer deinitVarMap(arena, &var_map);
     var resume_run = false;
     var trackers_view: []const Restart.Tracker = &.{};
     var last_time_ms: i64 = 0;
@@ -1659,6 +1764,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .selection => |r| r.time,
             .cwd => |r| r.time,
             .title => |r| r.time,
+            .@"var" => |r| r.time,
             .restart => |r| r.time,
             .usage => |r| r.time,
             .nested_call, .display => 0,
@@ -1677,6 +1783,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .selection => |record| chosen = record,
             .cwd => |record| moved = record,
             .title => |record| renamed = record,
+            .@"var" => |record| try putVarEntry(arena, &var_map, record.name, record.value.text),
             .restart => |record| {
                 resume_run = record.@"resume";
                 trackers_view = record.trackers;
@@ -1697,6 +1804,8 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     errdefer if (cwd) |path| gpa.free(path);
     const title = if (renamed) |record| try gpa.dupe(u8, record.title) else null;
     errdefer if (title) |t| gpa.free(t);
+    const vars_json = try serializeVarMap(gpa, &var_map);
+    errdefer if (vars_json.len > 0) gpa.free(vars_json);
     const added = history.len - complete;
     var used = try meter.cloneUsed(gpa, file.used);
     errdefer meter.freeUsed(gpa, &used);
@@ -1723,6 +1832,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
         .selection = if (chosen) |selected| .{ .model = model.?, .level = selected.level } else null,
         .cwd = cwd,
         .title = title,
+        .vars = vars_json,
         .used = used,
         .leaf = file.leaf,
         .last_time_ms = last_time_ms,
@@ -2417,7 +2527,7 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
         switch (self.storage) {
             .closed => return gpa.dupe(u8, ""),
             .memory => |*mem| return gpa.dupe(u8, mem.writer.written()),
-            .pending => |pending| {
+            .pending => |*pending| {
                 var out: Io.Writer.Allocating = .init(gpa);
                 errdefer out.deinit();
                 try writeLine(&out.writer, Header{
@@ -2427,8 +2537,27 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
                     .cwd = pending.cwd,
                     .time = pending.time,
                 });
+                var next_id: u32 = 0;
+                var leaf: ?u32 = null;
                 if (pending.title) |t| {
-                    try writeLine(&out.writer, Title{ .id = 0, .parent = null, .time = pending.time, .title = t });
+                    try writeLine(
+                        &out.writer,
+                        Title{ .id = next_id, .parent = leaf, .time = pending.time, .title = t },
+                    );
+                    leaf = next_id;
+                    next_id += 1;
+                }
+                var it = pending.vars.iterator();
+                while (it.next()) |entry| {
+                    try writeLine(&out.writer, Var{
+                        .id = next_id,
+                        .parent = leaf,
+                        .time = pending.time,
+                        .name = entry.key_ptr.*,
+                        .value = .{ .text = entry.value_ptr.* },
+                    });
+                    leaf = next_id;
+                    next_id += 1;
                 }
                 return out.toOwnedSlice();
             },
@@ -2464,10 +2593,7 @@ pub fn close(self: *Journal) void {
     switch (self.storage) {
         .closed => return,
         .memory => |*mem| mem.writer.deinit(),
-        .pending => |pending| {
-            pending.gpa.free(pending.cwd);
-            if (pending.title) |t| pending.gpa.free(t);
-        },
+        .pending => |*pending| pending.deinit(),
         .open => |open_file| open_file.file.close(self.io),
     }
     self.storage = .closed;
@@ -2808,6 +2934,24 @@ pub fn setTitle(self: *Journal, text: []const u8) Error!void {
     _ = try self.appendRecord(Title{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .title = text });
 }
 
+/// Records a persisted session variable update, or clears `name` when `value_json` is null.
+pub fn setVar(self: *Journal, name: []const u8, value_json: ?[]const u8) Error!void {
+    if (self.storage == .pending) {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const pending = &self.storage.pending;
+        putVarEntry(pending.gpa, &pending.vars, name, value_json orelse "") catch return error.WriteFailed;
+        return;
+    }
+    _ = try self.appendRecord(Var{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .name = name,
+        .value = .{ .text = value_json orelse "" },
+    });
+}
+
 pub fn compaction(
     self: *Journal,
     summary: []const u8,
@@ -2875,7 +3019,7 @@ fn materialize(self: *Journal) Error!void {
     return self.materializeWith(writePendingHeader);
 }
 
-fn writePendingHeader(self: *Journal, pending: Pending, out: *Io.Writer) Error!void {
+fn writePendingHeader(self: *Journal, pending: *const Pending, out: *Io.Writer) Error!void {
     try writeLine(out, Header{
         .type = "session",
         .version = version,
@@ -2893,19 +3037,31 @@ fn writePendingHeader(self: *Journal, pending: Pending, out: *Io.Writer) Error!v
         self.leaf = self.next_id;
         self.next_id += 1;
     }
+    var it = pending.vars.iterator();
+    while (it.next()) |entry| {
+        try writeLine(out, Var{
+            .id = self.next_id,
+            .parent = self.leaf,
+            .time = self.now(),
+            .name = entry.key_ptr.*,
+            .value = .{ .text = entry.value_ptr.* },
+        });
+        self.leaf = self.next_id;
+        self.next_id += 1;
+    }
 }
 
 fn materializeWith(
     self: *Journal,
-    comptime write_header: fn (*Journal, Pending, *Io.Writer) Error!void,
+    comptime write_header: fn (*Journal, *const Pending, *Io.Writer) Error!void,
 ) Error!void {
-    const pending = switch (self.storage) {
-        .pending => |p| p,
+    const target = switch (self.storage) {
+        .pending => |p| .{ .dir = p.dir, .id = p.id },
         else => return,
     };
     var name_buffer: [id_len + extension.len]u8 = undefined;
-    const name = fileName(&name_buffer, &pending.id) catch return error.WriteFailed;
-    const file = pending.dir.createFile(
+    const name = fileName(&name_buffer, &target.id) catch return error.WriteFailed;
+    const file = target.dir.createFile(
         self.io,
         name,
         .{
@@ -2919,21 +3075,21 @@ fn materializeWith(
     errdefer {
         file.close(self.io);
         // ziglint-ignore: Z026
-        pending.dir.deleteFile(self.io, name) catch {};
+        target.dir.deleteFile(self.io, name) catch {};
     }
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
+    var pending = self.storage.pending;
     var writer = file.writer(self.io, &self.buffer);
     writer.pos = 0;
-    try write_header(self, pending, &writer.interface);
+    try write_header(self, &pending, &writer.interface);
     file.sync(self.io) catch return error.WriteFailed;
-    syncParents(self.io, pending.dir, name) catch return error.WriteFailed;
+    syncParents(self.io, target.dir, name) catch return error.WriteFailed;
     const pos = writer.pos;
     self.storage = .{ .open = .{ .file = file, .writer = undefined } };
     self.storage.open.writer = file.writer(self.io, &self.buffer);
     self.storage.open.writer.pos = pos;
-    if (pending.title) |t| pending.gpa.free(t);
-    pending.gpa.free(pending.cwd);
+    pending.deinit();
 }
 
 fn write(self: *Journal, value: anytype) Error!void {
@@ -4007,7 +4163,7 @@ test "deferred journal recovers from a failed header write" {
     defer tmp.cleanup();
 
     const failHeader = struct {
-        fn write(_: *Journal, _: Pending, out: *Io.Writer) Error!void {
+        fn write(_: *Journal, _: *const Pending, out: *Io.Writer) Error!void {
             out.writeAll("{\"type\":\"session\"") catch return error.WriteFailed;
             out.flush() catch return error.WriteFailed;
             return error.WriteFailed;
@@ -4405,5 +4561,44 @@ fn parseAnySession(text: []const u8) anyerror!void {
     try testing.expectEqualStrings(loaded.id, prefix.id);
     try testing.expectEqualDeep(loaded.cwd, prefix.cwd);
     try testing.expectEqualDeep(loaded.title, prefix.title);
+    try testing.expectEqualStrings(loaded.vars, prefix.vars);
     try testing.expectEqualSlices(u32, loaded.history.items(.id), prefix.history.items(.id));
+}
+
+test "Journal persists vars lazily while pending, restores on open, and seals into trimmed headers" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sid = "20260102T030405-0123abcd";
+    var journal: Journal = undefined;
+    try journal.createDeferred(testing.allocator, io, tmp.dir, sid, "/work");
+    try journal.setVar("project", "\"/repo\"");
+    try journal.setVar("temp", "1");
+    try journal.setVar("temp", null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, sid ++ extension, .{}));
+
+    _ = try journal.user(.{ .text = "hello" }, 10);
+    try journal.setVar("ticket", "\"CC-1\"");
+    try journal.setVar("project", "\"/repo2\"");
+    try journal.setVar("ticket", null);
+    journal.close();
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, sid, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try testing.expectEqualStrings("{\"project\":\"/repo2\"}", loaded.vars);
+
+    var trimmed: Io.Writer.Allocating = .init(testing.allocator);
+    defer trimmed.deinit();
+    const file = try tmp.dir.openFile(io, sid ++ extension, .{});
+    defer file.close(io);
+    try trim(testing.allocator, io, file, &trimmed.writer);
+
+    var header_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer header_arena.deinit();
+    const first_nl = std.mem.findScalar(u8, trimmed.written(), '\n').?;
+    const head = try parseLine(Header, header_arena.allocator(), trimmed.written()[0..first_nl]);
+    try testing.expectEqualStrings("{\"project\":\"/repo2\"}", head.sealed.?.vars.?.text);
 }

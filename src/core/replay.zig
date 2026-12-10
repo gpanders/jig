@@ -289,21 +289,21 @@ fn emitRecord(
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .selection, .usage, .cwd, .title, .restart => {},
+        .selection, .usage, .cwd, .title, .@"var", .restart => {},
     }
 }
 
 fn isDisplayRecord(tag: RecordTag) bool {
     return switch (tag) {
         .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction => true,
-        .selection, .usage, .cwd, .title, .restart => false,
+        .selection, .usage, .cwd, .title, .@"var", .restart => false,
     };
 }
 
 fn isTurnBoundary(tag: RecordTag) bool {
     return switch (tag) {
         .user, .assistant, .event, .compaction => true,
-        .tool_result, .nested_call, .display, .selection, .usage, .cwd, .title, .restart => false,
+        .tool_result, .nested_call, .display, .selection, .usage, .cwd, .title, .@"var", .restart => false,
     };
 }
 

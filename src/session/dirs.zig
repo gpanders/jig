@@ -5,6 +5,7 @@ const std = @import("std");
 
 const Journal = @import("Journal.zig");
 const content = @import("../protocol/content.zig");
+const protocol = @import("../protocol/protocol.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -159,6 +160,8 @@ pub const Summary = struct {
     title: []const u8 = "",
     /// First user prompt, collapsed to a short single line.
     preview: []const u8,
+    /// Latest persisted session vars encoded as a JSON object, or empty when none.
+    vars: []const u8 = "",
     /// True if an exclusive lock is currently held on the file.
     locked: bool,
 
@@ -167,6 +170,7 @@ pub const Summary = struct {
         gpa.free(self.cwd);
         gpa.free(self.title);
         gpa.free(self.preview);
+        if (self.vars.len > 0) gpa.free(self.vars);
     }
 };
 
@@ -812,6 +816,10 @@ fn summarizeFile(
     errdefer gpa.free(title);
     var preview: []u8 = &.{};
     errdefer gpa.free(preview);
+    var sealed_vars: []u8 = &.{};
+    errdefer if (sealed_vars.len > 0) gpa.free(sealed_vars);
+    var var_map: Journal.VarMap = .empty;
+    defer Journal.deinitVarMap(gpa, &var_map);
 
     const compressed = std.mem.endsWith(u8, name, ".gz");
     if (compressed) {
@@ -819,6 +827,9 @@ fn summarizeFile(
             has_message = sealed.has_message;
             if (sealed.title) |text| title = try gpa.dupe(u8, text);
             if (sealed.preview) |text| preview = try gpa.dupe(u8, text);
+            if (sealed.vars) |v| if (v.text.len > 0) {
+                sealed_vars = try gpa.dupe(u8, v.text);
+            };
         }
     }
     const max_scan_lines: usize = if (compressed and header.sealed != null) 0 else 100_000;
@@ -866,14 +877,31 @@ fn summarizeFile(
                 gpa.free(title);
                 title = next;
             } else |_| {}
+        } else if (std.mem.eql(u8, kind, "var") and complete) {
+            var var_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer var_arena.deinit();
+            if (Journal.parseLine(
+                struct { name: []const u8, value: protocol.Json = .{} },
+                var_arena.allocator(),
+                line.written(),
+            )) |parsed| {
+                try Journal.putVarEntry(gpa, &var_map, parsed.name, parsed.value.text);
+            } else |_| {}
         }
     }
 
     if (!has_message) {
         gpa.free(title);
         gpa.free(preview);
+        if (sealed_vars.len > 0) gpa.free(sealed_vars);
         return null;
     }
+
+    const vars_json: []u8 = if (sealed_vars.len > 0)
+        sealed_vars
+    else
+        try Journal.serializeVarMap(gpa, &var_map);
+    errdefer if (sealed_vars.len == 0 and vars_json.len > 0) gpa.free(vars_json);
 
     const id_copy = try gpa.dupe(u8, header.id);
     errdefer gpa.free(id_copy);
@@ -886,6 +914,7 @@ fn summarizeFile(
         .mtime_ms = @intCast(@divTrunc(stat.mtime.nanoseconds, std.time.ns_per_ms)),
         .title = title,
         .preview = preview,
+        .vars = vars_json,
         .locked = isLocked(io, dir, name),
     };
 }
@@ -1726,4 +1755,35 @@ test "moveSession relocates journal and companion dir out of a deleted directory
         if (entry.kind == .directory) dir_count += 1;
     }
     try testing.expectEqual(@as(usize, 1), dir_count);
+}
+
+test "list returns persisted session vars from plain and sealed journals" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "ws" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    var j: Journal = undefined;
+    const sid = "20260102T060000-abcdef03";
+    try j.create(io, dir, sid, proj);
+    _ = try j.user(.{ .text = "hi" }, 10);
+    try j.setVar("project", "\"/repo\"");
+    try j.setVar("ephemeral", "true");
+    try j.setVar("ephemeral", null);
+    j.close();
+
+    const plain_items = try list(testing.allocator, io, state, proj);
+    defer freeSummaries(testing.allocator, plain_items);
+    try testing.expectEqual(@as(usize, 1), plain_items.len);
+    try testing.expectEqualStrings("{\"project\":\"/repo\"}", plain_items[0].vars);
 }
