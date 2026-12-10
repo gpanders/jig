@@ -337,7 +337,12 @@ pub const Conn = struct {
                     }
                     if (delivery.agent) |agent| gpa.free(agent);
                     switch (resp.outcome) {
-                        .result => |res| return res,
+                        .result => |res| {
+                            if (tracker) |t| if (method == .subscribe) {
+                                t.resyncing = false;
+                            };
+                            return res;
+                        },
                         .err => |rpc_err| {
                             self.last_error = .{
                                 .code = rpc_err.code,
@@ -675,6 +680,7 @@ const TrackedAgent = struct {
     parent: []const u8,
     running: bool,
     failed: bool,
+    ended_time: ?i64 = null,
     last_error: ?[]const u8 = null,
 };
 
@@ -687,7 +693,7 @@ pub const Tracker = struct {
     open_dialogs: std.AutoHashMapUnmanaged(u32, void) = .empty,
     reply_buf: std.ArrayList(u8) = .empty,
     saw_target_transition: bool = false,
-    /// Set by `resync` until the replay of the target ends, since the
+    /// Set by `resync` until the target's replay ends, since the
     /// replay can hold the reply that the core dropped.
     resyncing: bool = false,
 
@@ -714,14 +720,16 @@ pub const Tracker = struct {
         const bare = protocol.bareId(snap.agent.id);
         const running = snap.state.started_ms != null;
         const failed = if (snap.state.ended) |e| e.reason == .failed or e.@"error" != null else false;
+        const ended_time: ?i64 = if (snap.state.ended) |e| e.time else null;
         const err_copy: ?[]const u8 = if (snap.state.ended) |e|
             if (e.@"error") |msg| try self.arena.dupe(u8, msg) else null
         else
             null;
         if (self.findAgent(bare)) |agent| {
-            const changed = agent.running != running or agent.failed != failed;
+            const changed = agent.running != running or agent.failed != failed or agent.ended_time != ended_time;
             agent.running = running;
             agent.failed = failed;
+            agent.ended_time = ended_time;
             agent.last_error = err_copy;
             if (track_transition and changed and std.mem.eql(u8, bare, self.target)) {
                 self.saw_target_transition = true;
@@ -732,12 +740,17 @@ pub const Tracker = struct {
                 .parent = try self.arena.dupe(u8, protocol.bareId(snap.agent.parent)),
                 .running = running,
                 .failed = failed,
+                .ended_time = ended_time,
                 .last_error = err_copy,
             });
             if (track_transition and std.mem.eql(u8, bare, self.target)) {
                 self.saw_target_transition = true;
             }
         }
+    }
+
+    fn isTarget(self: *const Tracker, delivery_agent: []const u8) bool {
+        return delivery_agent.len == 0 or std.mem.eql(u8, delivery_agent, self.target);
     }
 
     pub fn apply(self: *Tracker, delivery: protocol.Delivery) Allocator.Error!void {
@@ -763,13 +776,13 @@ pub const Tracker = struct {
                 _ = self.open_dialogs.remove(id);
             },
             .reply => |reply| {
-                if (delivery_agent.len == 0 or std.mem.eql(u8, delivery_agent, self.target)) {
+                if (self.isTarget(delivery_agent)) {
                     self.reply_buf.clearRetainingCapacity();
                     try self.reply_buf.appendSlice(self.arena, reply.text);
                 }
             },
-            .prompt_start, .tool_result => {
-                if (delivery_agent.len == 0 or std.mem.eql(u8, delivery_agent, self.target)) {
+            .prompt_start, .user_message, .tool_result => {
+                if (self.isTarget(delivery_agent)) {
                     self.reply_buf.clearRetainingCapacity();
                 }
             },
@@ -778,7 +791,7 @@ pub const Tracker = struct {
                 self.reply_buf.clearRetainingCapacity();
             },
             .replay_end => {
-                if (std.mem.eql(u8, delivery_agent, self.target)) self.resyncing = false;
+                if (self.isTarget(delivery_agent)) self.resyncing = false;
             },
             else => {},
         }
@@ -1252,6 +1265,104 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
     const outcome = tracker.check(.idle, true).?;
     try testing.expectEqual(WaitReason.idle, outcome.reason);
     try testing.expectEqualStrings("final", outcome.reply_text);
+}
+
+test "Tracker clears reply on user_message and counts new ended time across resync" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root_agent: protocol.Agent = .{
+        .id = "s1",
+        .parent = "",
+        .call = "",
+        .name = "root",
+        .title = "",
+        .cwd = "/tmp",
+    };
+    const attached: protocol.Attached = .{ .snapshot = .{
+        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+        .agents = &.{.{ .agent = root_agent, .state = .{ .ended = .{ .reason = .completed, .time = 100 } } }},
+    } };
+    var tracker = try Tracker.init(arena, attached, "s1");
+
+    try tracker.apply(.{ .message = .resync });
+    try tracker.apply(.{ .message = .{ .agent_update = .{
+        .agent = root_agent,
+        .state = .{ .ended = .{ .reason = .completed, .time = 200 } },
+    } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_start = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 90, .thinking = "", .text = "prior" } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .user_message = .{ .text = "next", .time = 150 } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_end = .{} } });
+
+    const outcome = tracker.check(.idle, true).?;
+    try testing.expectEqual(WaitReason.idle, outcome.reason);
+    try testing.expectEqualStrings("", outcome.reply_text);
+}
+
+test "callTracking clears pre-subscribe resync when subscribe succeeds" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sub.sock" });
+    var server = try (try runtime.unixAddress(sock_path)).listen(io, .{});
+    defer server.deinit(io);
+
+    const Server = struct {
+        fn run(s_io: Io, srv: *Io.net.Server) !void {
+            const stream = try srv.accept(s_io);
+            defer stream.close(s_io);
+            var in_buf: [256]u8 = undefined;
+            var reader = stream.reader(s_io, &in_buf);
+            var line: Io.Writer.Allocating = .init(testing.allocator);
+            defer line.deinit();
+            _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(4096));
+            const req = try wire.readRequest(testing.allocator, line.written());
+            defer req.deinit(testing.allocator);
+            var out_buf: [512]u8 = undefined;
+            var writer = stream.writer(s_io, &out_buf);
+            try wire.writeDelivery(&writer.interface, .{ .message = .resync });
+            try wire.writeDelivery(&writer.interface, .{ .message = .{ .response = .{
+                .id = req.id,
+                .outcome = .{ .result = .subscribe },
+            } } });
+            try writer.interface.flush();
+        }
+    };
+
+    var srv_future = try io.concurrent(Server.run, .{ io, &server });
+    defer srv_future.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    const conn = try Conn.connect(testing.allocator, io, sock_path);
+    defer conn.close();
+    const attached: protocol.Attached = .{ .snapshot = .{
+        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+        .agents = &.{.{ .agent = .{
+            .id = "s1",
+            .parent = "",
+            .call = "",
+            .name = "root",
+            .title = "",
+            .cwd = "/tmp",
+        } }},
+    } };
+    var tracker = try Tracker.init(arena_state.allocator(), attached, "s1");
+    const res = try conn.callTracking(
+        testing.allocator,
+        .{ .subscribe = .{ .agent = "s1", .stream = false } },
+        &tracker,
+        5000,
+    );
+    owned.deinit(testing.allocator, res);
+    try srv_future.await(io);
+
+    try testing.expect(!tracker.resyncing);
+    try testing.expect(tracker.check(.idle, false) != null);
 }
 
 fn serveMockStatus(io: Io, server: *Io.net.Server, answer: bool) !void {
