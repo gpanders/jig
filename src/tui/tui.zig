@@ -5111,7 +5111,7 @@ pub const Tui = struct {
                     return .handled;
                 }
                 const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
-                if (!self.request(.{ .status = .{ .agent = agent } }, null)) {
+                if (!self.request(.{ .status = .{ .agent = agent, .details = true } }, null)) {
                     self.gpa.free(agent);
                     try self.notify(busy);
                 }
@@ -11838,6 +11838,8 @@ test "tui.session_info requests the agent's status and shows its details in a di
     const req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
     try testing.expect(req.method == .status);
     try testing.expectEqualStrings("s1", req.method.status.agent.?);
+    try testing.expect(req.method.status.details);
+    try testing.expect(!req.method.status.models);
 
     try harness.apply(.{ .response = .{
         .id = req.id,

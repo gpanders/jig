@@ -1682,7 +1682,7 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         "POST",
         rpc_url,
         host,
-        try arena.print("{{\"id\":9,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\"}}}}", .{sid}),
+        try arena.print("{{\"id\":9,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\",\"details\":true}}}}", .{sid}),
     );
     try testing.expectEqual(@as(u16, 204), info_before.status);
     const core_pid_before = pid: while (true) {
@@ -1735,7 +1735,10 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         "POST",
         rpc_after,
         host,
-        try arena.print("{{\"id\":10,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\"}}}}", .{sid}),
+        try arena.print(
+            "{{\"id\":10,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\",\"details\":true}}}}",
+            .{sid},
+        ),
     );
     try testing.expectEqual(@as(u16, 204), info_after.status);
     const core_pid_after = pid: while (true) {

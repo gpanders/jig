@@ -6583,6 +6583,48 @@ test "status returns live session info and state without attaching" {
     }
 }
 
+test "status returns only the optional fields requested" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{} });
+        try probe.waitFor(.response, 1);
+        const minimal = probe.events.items[0].response.outcome.result.status;
+        try testing.expect(minimal.details == null);
+        try testing.expect(minimal.agents == null);
+        try testing.expect(minimal.jobs == null);
+        try testing.expect(minimal.dialogs == null);
+        try testing.expect(minimal.models == null);
+        try testing.expect(minimal.usage == null);
+
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true, .models = true } });
+        try probe.waitFor(.response, 2);
+        const partial = probe.events.items[1].response.outcome.result.status;
+        try testing.expect(partial.details != null);
+        try testing.expectEqualStrings(harness.core.id, partial.details.?.agent);
+        try testing.expect(partial.models != null);
+        try testing.expect(partial.agents == null);
+        try testing.expect(partial.jobs == null);
+        try testing.expect(partial.dialogs == null);
+
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .agents = true, .jobs = true, .dialogs = true } });
+        try probe.waitFor(.response, 3);
+        const lists = probe.events.items[2].response.outcome.result.status;
+        try testing.expect(lists.details == null);
+        try testing.expect(lists.models == null);
+        try testing.expectEqual(@as(usize, 1), lists.agents.?.len);
+        try testing.expect(lists.jobs != null);
+        try testing.expect(lists.dialogs != null);
+    }
+}
+
 test "status shows a session as running while any of its agents runs" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -9052,7 +9094,8 @@ test "unattached restart is cancelled when the requester disconnects before rece
     while (try seeds.next()) |sim| {
         const io = sim.io(0);
         const Refuser = struct {
-            fn sink(self: *@This()) DeliverySink {
+            const Self = @This();
+            fn sink(self: *Self) DeliverySink {
                 return .{ .ctx = self, .sendFn = send };
             }
 

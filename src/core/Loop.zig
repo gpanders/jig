@@ -2199,16 +2199,18 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Snapshot {
     };
 }
 
-fn status(self: *Loop, reply: Reply, agent_id: ?[]const u8) void {
-    const agent = if (agent_id) |id|
+fn status(self: *Loop, reply: Reply, req: protocol.StatusRequest) void {
+    const target = if (req.agent) |id|
         self.agentWith(id) orelse return self.fail(reply, .unknown_agent)
     else
-        null;
+        self.rootAgent();
     var result: protocol.Status = .{ .session = self.sessionInfo() };
-    if (agent) |target| {
-        result.details = self.sessionDetails(target);
-        result.snapshot = self.snapshot(self.clients.acceptOf(reply.to.serial));
-    }
+    if (req.details) result.details = self.sessionDetails(target);
+    if (req.agents) result.agents = self.describeAgents() catch &.{};
+    if (req.jobs) result.jobs = self.describeJobs(self.clients.acceptOf(reply.to.serial)) catch &.{};
+    if (req.dialogs) result.dialogs = self.open_dialogs.copies(self.core.gpa);
+    if (req.models) result.models = self.choices() catch &.{};
+    if (req.usage) result.usage = self.core.usageReport(target.id);
     self.answer(reply, .{ .status = result });
 }
 
@@ -2881,7 +2883,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .status => |req| {
             defer if (req.agent) |id| self.core.gpa.free(id);
-            self.status(reply, req.agent);
+            self.status(reply, req);
         },
         .stop => {
             self.answer(reply, .stop);

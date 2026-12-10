@@ -658,18 +658,39 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
     const opts = parsed.options;
     const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
-        .ok => |v| v,
-        .exit => |code| return code,
-    };
-    defer opened.deinit(ctx.gpa);
+    const resolved = (try resolveTarget(ctx, parsed.positional(0).?)) orelse return exit_err;
+    const conn = (try connectTarget(ctx, resolved.socket)) orelse return exit_err;
+    defer conn.close();
 
-    const details = opened.conn.agentDetails(ctx.gpa, opened.agent_id, timeout_ms) catch |err|
-        return reportCallError(ctx, opened.conn, "status", err);
-    defer details.deinit(ctx.gpa);
+    const agent_num = client.effectiveAgentNum(opts.agent, resolved.agent_num);
+    const agent_id: ?[]const u8 = if (agent_num) |num| blk: {
+        if (num == 0) break :blk null;
+        if (resolved.id.len > 0) break :blk try client.agentIdFor(ctx.arena, resolved.id, num);
+        const info = conn.status(ctx.gpa, timeout_ms) catch |err| return reportCallError(ctx, conn, "status", err);
+        defer info.deinit(ctx.gpa);
+        break :blk try client.agentIdFor(ctx.arena, info.id, num);
+    } else null;
+
+    const reported = conn.statusFull(ctx.gpa, .{
+        .agent = agent_id,
+        .details = true,
+        .agents = true,
+        .jobs = true,
+        .dialogs = true,
+        .models = opts.full,
+    }, timeout_ms) catch |err| return reportCallError(ctx, conn, "status", err);
+    defer reported.deinit(ctx.gpa);
+
+    const details = reported.details orelse {
+        try ctx.stderr.writeAll("jig session inspect: core omitted agent details\n");
+        return exit_err;
+    };
+    const agents_list = reported.agents orelse &.{};
+    const jobs_list = reported.jobs orelse &.{};
+    const dialogs_list = reported.dialogs orelse &.{};
 
     if (opts.json) {
-        try writeInspectJson(ctx, &opened, details, opts.full);
+        try writeInspectJson(ctx, resolved.socket, reported, details, agents_list, jobs_list, dialogs_list, opts.full);
         return exit_ok;
     }
     try ctx.stdout.print("session:  {s} (pid {d})\nagent:    {s}\nmodel:    {s}\ncwd:      {s}\n", .{
@@ -684,13 +705,13 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
         details.active_agents,
         details.running_jobs,
         details.total_jobs,
-        opened.attached.snapshot.dialogs.len,
+        dialogs_list.len,
     });
-    for (opened.attached.snapshot.agents) |snap| {
+    for (agents_list) |snap| {
         const state_str = if (snap.state.started_ms != null) "running" else "idle";
         try ctx.stdout.print("  agent {s} [{s}] {s}\n", .{ snap.agent.id, state_str, snap.agent.title });
     }
-    for (opened.attached.snapshot.jobs) |job| {
+    for (jobs_list) |job| {
         const st = if (job.status) |s| @tagName(s) else "running";
         try ctx.stdout.print("  job   {s} [{s}] {s}: {s}\n", .{ job.id, st, job.tool, job.summary });
     }
@@ -699,23 +720,33 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
 
 fn writeInspectJson(
     ctx: *Context,
-    opened: *const AttachedTarget,
+    socket: []const u8,
+    reported: protocol.Status,
     details: protocol.AgentDetails,
+    agents_list: []const protocol.AgentSnapshot,
+    jobs_list: []const protocol.Job,
+    dialogs_list: []const protocol.Dialog,
     full: bool,
 ) !void {
     if (full) {
         try writeJsonLine(ctx.stdout, .{
-            .socket = opened.socket,
-            .session = opened.attached.snapshot.session,
+            .socket = socket,
+            .session = .{
+                .id = reported.session.id,
+                .cwd = reported.session.cwd,
+                .model = details.model,
+                .level = details.level,
+                .models = reported.models orelse &.{},
+            },
             .details = details,
-            .agents = opened.attached.snapshot.agents,
-            .jobs = opened.attached.snapshot.jobs,
-            .dialogs = opened.attached.snapshot.dialogs,
+            .agents = agents_list,
+            .jobs = jobs_list,
+            .dialogs = dialogs_list,
         });
         return;
     }
-    const compact_jobs = try ctx.arena.alloc(CompactJob, opened.attached.snapshot.jobs.len);
-    for (opened.attached.snapshot.jobs, compact_jobs) |job, *dst| {
+    const compact_jobs = try ctx.arena.alloc(CompactJob, jobs_list.len);
+    for (jobs_list, compact_jobs) |job, *dst| {
         dst.* = .{
             .id = job.id,
             .agent = job.agent,
@@ -730,17 +761,17 @@ fn writeInspectJson(
         };
     }
     try writeJsonLine(ctx.stdout, .{
-        .socket = opened.socket,
+        .socket = socket,
         .session = .{
-            .id = opened.attached.snapshot.session.id,
-            .cwd = opened.attached.snapshot.session.cwd,
-            .model = opened.attached.snapshot.session.model,
-            .level = opened.attached.snapshot.session.level,
+            .id = reported.session.id,
+            .cwd = reported.session.cwd,
+            .model = details.model,
+            .level = details.level,
         },
         .details = details,
-        .agents = opened.attached.snapshot.agents,
+        .agents = agents_list,
         .jobs = compact_jobs,
-        .dialogs = opened.attached.snapshot.dialogs,
+        .dialogs = dialogs_list,
     });
 }
 

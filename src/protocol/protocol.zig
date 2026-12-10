@@ -389,13 +389,34 @@ pub const Snapshot = struct {
     }
 };
 
+/// Parameters for `status`. `session` is always returned; other fields are
+/// included only when requested.
+pub const StatusRequest = struct {
+    /// Agent to inspect for `details` and `usage`. Defaults to the root agent.
+    agent: ?[]const u8 = null,
+    /// Include `AgentDetails` for `agent`.
+    details: bool = false,
+    /// Include all agents in the tree and their run states.
+    agents: bool = false,
+    /// Include background jobs in the job table.
+    jobs: bool = false,
+    /// Include open dialogs.
+    dialogs: bool = false,
+    /// Include selectable models.
+    models: bool = false,
+    /// Include the usage report for `agent`.
+    usage: bool = false,
+};
+
 /// The result of `status`.
 pub const Status = struct {
     session: SessionInfo,
-    /// The requested agent's details. Null without an agent id.
     details: ?AgentDetails = null,
-    /// Null without an agent id.
-    snapshot: ?Snapshot = null,
+    agents: ?[]const AgentSnapshot = null,
+    jobs: ?[]const Job = null,
+    dialogs: ?[]const Dialog = null,
+    models: ?[]const Session.Choice = null,
+    usage: ?UsageReport = null,
 
     pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
@@ -963,10 +984,10 @@ pub const Request = struct {
         /// restart (`outcome = .pending`), interrupts live work when
         /// `mode = .force`, or cancels a latched wait when `mode = .cancel`.
         restart: RestartRequest,
-        /// Reports the session's state. With an agent id, also reports
-        /// the agent's details and a snapshot of the session. Job bodies
-        /// in the snapshot are plain text unless the sender is attached.
-        status: struct { agent: ?[]const u8 = null },
+        /// Reports the session's state. Optional boolean flags select
+        /// additional fields (`details`, `agents`, `jobs`, `dialogs`,
+        /// `models`, `usage`). Job bodies are plain text unless attached.
+        status: StatusRequest,
         stop,
     };
 
@@ -1006,7 +1027,7 @@ pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
         .response => |*response| switch (response.outcome) {
             .result => |*result| switch (result.*) {
                 .attach => |attached| for (attached.snapshot.jobs) |*job| showToolName(gpa, @constCast(&job.tool)),
-                .status => |reported| if (reported.snapshot) |snapshot| for (snapshot.jobs) |*job| {
+                .status => |reported| if (reported.jobs) |jobs| for (jobs) |*job| {
                     showToolName(gpa, @constCast(&job.tool));
                 },
                 else => {},

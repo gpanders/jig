@@ -21,7 +21,7 @@
     const req = ++seq;
     loading = true;
     error = "";
-    pane.connection.request("status", { agent: pane.agent }, (result, err) => {
+    pane.connection.request("status", { agent: pane.agent, details: true }, (result, err) => {
       if (req !== seq) return;
       loading = false;
       if (err) {

@@ -367,17 +367,16 @@ pub const Conn = struct {
         };
     }
 
-    /// Queries `status` without an agent id and returns the session's state.
-    pub fn status(self: *Conn, gpa: Allocator, timeout_ms: ?u64) CallError!protocol.SessionInfo {
-        const res = try self.call(gpa, .{ .status = .{} }, timeout_ms);
+    /// Queries `status` with selective field flags and returns the full response.
+    pub fn statusFull(
+        self: *Conn,
+        gpa: Allocator,
+        req: protocol.StatusRequest,
+        timeout_ms: ?u64,
+    ) CallError!protocol.Status {
+        const res = try self.call(gpa, .{ .status = req }, timeout_ms);
         return switch (res) {
-            .status => |result| {
-                var rest = result;
-                const info = rest.session;
-                rest.session = .{};
-                rest.deinit(gpa);
-                return info;
-            },
+            .status => |result| result,
             else => {
                 owned.deinit(gpa, res);
                 return error.ProtocolError;
@@ -385,27 +384,13 @@ pub const Conn = struct {
         };
     }
 
-    /// Queries `status` for `agent_id` and returns the agent's details.
-    pub fn agentDetails(
-        self: *Conn,
-        gpa: Allocator,
-        agent_id: []const u8,
-        timeout_ms: ?u64,
-    ) CallError!protocol.AgentDetails {
-        const res = try self.call(gpa, .{ .status = .{ .agent = agent_id } }, timeout_ms);
-        return switch (res) {
-            .status => |result| {
-                var rest = result;
-                const details: protocol.AgentDetails = rest.details orelse .{};
-                rest.details = null;
-                rest.deinit(gpa);
-                return details;
-            },
-            else => {
-                owned.deinit(gpa, res);
-                return error.ProtocolError;
-            },
-        };
+    /// Queries `status` with default flags and returns the session's state.
+    pub fn status(self: *Conn, gpa: Allocator, timeout_ms: ?u64) CallError!protocol.SessionInfo {
+        var rest = try self.statusFull(gpa, .{}, timeout_ms);
+        const info = rest.session;
+        rest.session = .{};
+        rest.deinit(gpa);
+        return info;
     }
 
     /// Sends a raw JSON-RPC request and returns the raw matching response line.

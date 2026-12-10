@@ -99,6 +99,8 @@ export interface RestartRequest { mode?: RestartRequestMode }
 
 export type RestartRequestMode = "auto" | "force" | "cancel";
 
+export interface StatusRequest { agent?: string | null; details?: boolean; agents?: boolean; jobs?: boolean; dialogs?: boolean; models?: boolean; usage?: boolean }
+
 export interface Attached { options: unknown; snapshot: Snapshot }
 
 export interface Snapshot { session: Session; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
@@ -113,7 +115,7 @@ export interface RestartResult { outcome: RestartResultOutcome; reason: string }
 
 export type RestartResultOutcome = "restarting" | "pending" | "cancelled" | "reloaded";
 
-export interface Status { session: SessionInfo; details: AgentDetails | null; snapshot: Snapshot | null }
+export interface Status { session: SessionInfo; details: AgentDetails | null; agents: Array<AgentSnapshot> | null; jobs: Array<Job> | null; dialogs: Array<Dialog> | null; models: Array<SessionChoice> | null; usage: UsageReport | null }
 
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string; jobs: number }
 
@@ -190,7 +192,7 @@ export interface Requests {
   change_dir: { agent: string; path: string };
   sandbox_run: SandboxRun;
   restart: RestartRequest;
-  status: { agent?: string | null };
+  status: StatusRequest;
   stop: null;
 }
 
