@@ -454,8 +454,8 @@ pub const Response = struct {
         change_dir,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
-        /// The core restarts now (`pending = false`) or latched the restart
-        /// for the next safe point (`pending = true`, with `reason`).
+        /// Outcome of a restart request: `restarting`, `reloaded`, `pending`
+        /// (with `reason`), or `cancelled`.
         restart: RestartResult,
         status: Status,
         stop,
@@ -535,8 +535,9 @@ pub const ReplayRequest = struct {
     /// enclosing turn boundary so tool results stay paired with their calls.
     /// Null replays from the agent's first record.
     limit: ?u32 = null,
-    /// Whether replies come as `reply_start` and deltas. Otherwise each
-    /// reply comes as one `reply`.
+    /// Whether replies come as `reply_start` and deltas. When false, each
+    /// completed reply comes as one `reply`, while in-progress streamed
+    /// replies and `tool_output` are omitted.
     stream: bool = true,
 };
 
@@ -660,7 +661,6 @@ pub const AgentDetails = struct {
     }
 };
 
-/// An agent's run ended and the agent waits for input.
 /// A user's prompt and the time it was recorded.
 pub const Prompt = struct {
     text: []const u8,
@@ -880,9 +880,9 @@ pub const Request = struct {
     method: Method,
 
     pub const Method = union(enum) {
-        /// Registers a UI with the core. An attached UI can answer
-        /// dialogs, run actions, and restart or stop the core. Like any
-        /// client, it gets messages only while it subscribes.
+        /// Registers a UI with the core. An attached UI can answer dialogs
+        /// and receive UI options, restart notices, and UI actions. Like any
+        /// client, it receives live agent messages only while subscribed.
         /// `version` is the sender's protocol version. `name` names the UI.
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their

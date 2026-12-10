@@ -1906,7 +1906,7 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     try testing.expectEqualStrings("retrying", transcript.items.items[2].notice.text);
 }
 
-test "a whole reply shows its thinking and text, and an event after it shows at once" {
+test "a whole reply shows its thinking and text followed immediately by an event" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();

@@ -4,9 +4,10 @@
 //! The core queues messages with `put` without waiting while a dedicated
 //! writer task drains them to the client's sink. Adjacent text, thinking, and
 //! same-call tool output deltas coalesce in place. When queued bytes exceed
-//! `limit_bytes`, the outbox discards the messages that `canDrop` allows
-//! until the writer catches up and requests a full state resync. Responses,
-//! dialog messages, job messages and exempt state are kept.
+//! `limit_bytes`, the outbox discards droppable messages until the writer
+//! catches up and requests a full state resync. Responses, returned prompts,
+//! dialog, agent start, job, UI option, restart, and UI action messages are
+//! kept.
 //! A `resync` message marks the client current again.
 //! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
 //! frees it all and sets `gave_up`, so a client that never reads stays bounded.
@@ -377,8 +378,8 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Responses, returned prompts, dialog and agent messages cannot be reconstructed
-/// during resync.
+/// Responses, returned prompts, dialog, agent start, job, UI option, restart,
+/// and UI action messages cannot be reconstructed during resync.
 fn canDrop(tag: std.meta.Tag(Message)) bool {
     return switch (tag) {
         .response,
