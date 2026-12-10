@@ -23,7 +23,7 @@ jig.tool {
 | `description` | No | Description shown to the model. Default: `""`. |
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that turn to `{ description, visibility, background }`. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
-| `result` | No | JSON Schema of the result that `execute` returns. The Lua tool's stubs describe the result with it. |
+| `result` | No | JSON Schema for `execute`'s result, emitted in the tool's Lua stubs. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: `false`. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
@@ -52,10 +52,10 @@ jig.tool {
 }
 ```
 
-`execute` returns up to three values: `result, err, text`. Calls to a tool from Lua return the same three values, so a wrapper can return the values of the call that it wraps.
+`execute` returns up to three values: `result, err, text`. Calls to a tool from Lua return the same three values, so a wrapper can return the wrapped call's values directly.
 
 - Success: return `result` or `result, nil, text`. `result` is a string or any value that `jig.json.encode` accepts. Lua callers and `renderresult` receive it.
-- `text` is the text that the model receives. Without `text`, the model receives `result`: a string unchanged, other values encoded as JSON.
+- `text` is the text formatted for the model. Without `text`, the model receives `result`: a string unchanged, other values encoded as JSON.
 - Failure: return `nil, message` or `result, message`. Any non-nil second return value marks the call as failed and sends that value as the error text to the model.
 - Uncaught Lua errors also produce a failed result with a traceback and skip `renderresult`.
 
@@ -179,7 +179,7 @@ Set `extends = "<name>"` to extend an existing registered tool. Every omitted fi
 
 Registering a tool with an existing `name` and no `extends` replaces that tool from scratch without inheriting fields or renderers.
 
-`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, result, actions, read_only, visibility, background, annotations }` for any registered tool (including `agent__spawn` and connected MCP tools), or `nil` if unregistered. `result` is the JSON Schema of the tool's result, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
+`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, result, actions, read_only, visibility, background, annotations }` for any registered tool (including `agent__spawn` and connected MCP tools), or `nil` if unregistered. `result` is the tool's result JSON Schema, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
 
 ```lua
 local bash = jig.tools.bash
@@ -327,7 +327,7 @@ end)
 
 ### `tool_result`
 
-Runs after a tool finishes. `event` contains `call` (with `name` and `args`), `text`, and `is_error`. A new `text` resets the result's summary, details, and images. A change of `is_error` alone keeps them.
+Runs after a tool finishes. `event` contains `call` (with `name` and `args`), `text`, and `is_error`. A new `text` resets the tool's summary, result, and images. A change of `is_error` alone keeps them.
 
 ```lua
 jig.on("tool_result", function(_, event)

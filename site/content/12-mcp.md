@@ -6,4 +6,4 @@ When a server requires OAuth login, jig opens a localhost callback listener and 
 
 If a Streamable HTTP server drops a session, it responds with HTTP 404 to the stale `Mcp-Session-Id`. jig clears the session, sends a fresh `initialize` request, and retries the call once. A second 404 fails the call. After re-authenticating, jig also opens a fresh session in case the server binds sessions to credentials.
 
-jig exposes each MCP tool's annotations on `jig.tools[name]`. Consecutive calls marked with `readOnlyHint` run concurrently. MCP tools default to `lua` visibility so the model invokes them through the `lua` tool without bloating direct tool schemas in every request.
+jig exposes each MCP tool's annotations on `jig.tools[name]`. Consecutive calls marked with `readOnlyHint` run concurrently. Lua calls return an MCP tool's `structuredContent` as the result. Lua stubs describe that result from `outputSchema`. MCP tools default to `lua` visibility so the model invokes them through the `lua` tool without bloating direct tool schemas in every request.
