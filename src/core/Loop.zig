@@ -1144,6 +1144,8 @@ const PendingEvent = struct {
     body: tools.content.Body = &.{},
     /// Whether a job's completion raised it.
     job: bool = false,
+    /// Whether this event may start a run on an idle agent.
+    run_if_idle: bool = true,
 
     fn deinit(self: PendingEvent, gpa: Allocator) void {
         self.event.deinit(gpa);
@@ -2652,7 +2654,7 @@ fn isWaiting(self: *const Loop, agent: *const Node) bool {
 /// Whether `agent` has no active run, no running jobs, and no wakeable input.
 fn isQuiescent(self: *const Loop, agent: *const Node) bool {
     if (isBusy(agent) or agent.machine.paused_for_restart or agent.pending_resume) return false;
-    const wakeable_events = agent.events.items.len > 0 and !agent.machine.waiting_for_user and
+    const wakeable_events = wakingEvents(agent) > 0 and !agent.machine.waiting_for_user and
         !agent.machine.out_of_memory;
     return agent.queued.items.len == 0 and !wakeable_events and !self.isWaiting(agent);
 }
@@ -3200,7 +3202,7 @@ fn forceForRestart(self: *Loop) void {
     const gpa = core.gpa;
     const root = self.rootAgent();
     const jobs_run = core.jobs.running() > 0;
-    if (root.isActive() or root.queued.items.len > 0 or root.events.items.len > 0 or
+    if (root.isActive() or root.queued.items.len > 0 or wakingEvents(root) > 0 or
         self.childCount() > 0 or jobs_run)
     {
         root.resume_on_restart = true;
@@ -3221,7 +3223,7 @@ fn forceForRestart(self: *Loop) void {
         self.tree.list.lockPointers();
         defer self.tree.list.unlockPointers();
         for (self.tree.all()) |agent| {
-            if (agent.isActive() or agent.queued.items.len > 0 or agent.events.items.len > 0) {
+            if (agent.isActive() or agent.queued.items.len > 0 or wakingEvents(agent) > 0) {
                 agent.resume_on_restart = true;
             }
             if (agent.stop_reason) |old| gpa.free(old);
@@ -3302,10 +3304,11 @@ fn flushPendingForRestart(self: *Loop) void {
         if (agent.machine.paused_for_restart) agent.resume_on_restart = true;
         if (agent.events.items.len == 0 and agent.queued.items.len == 0) continue;
         if (!self.load(agent)) continue;
+        const should_resume = agent.queued.items.len > 0 or wakingEvents(agent) > 0;
         const queued = self.takeQueued(agent);
         // ziglint-ignore: Z026
         self.takeInput(agent, .{}, queued) catch {};
-        agent.resume_on_restart = true;
+        if (should_resume) agent.resume_on_restart = true;
     }
 }
 
@@ -4073,10 +4076,11 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
     return self.core.jobs.runningFor(agent.id) > 0;
 }
 
-/// Delivers the event of `sent` to each agent it names, or to none when one
-/// of them is unknown or has a full event list.
+/// Delivers `sent`'s event to each specified agent, or to none when any target
+/// is unknown, stopping, or at the pending-event limit.
 fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_event")) void {
     if (sent.agents.len == 0 or sent.source.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
+    if (self.stopping) return self.fail(reply, .busy);
     const gpa = self.core.gpa;
     const targets = gpa.alloc(*Node, sent.agents.len) catch return self.fail(reply, .busy);
     defer gpa.free(targets);
@@ -4090,13 +4094,20 @@ fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_e
     if (self.core.currentLimits().agents) |limit| {
         if (waking > 0 and self.childCount() + waking > limit) return self.fail(reply, .busy);
     }
+    const copies = gpa.alloc(provider.Event, targets.len) catch return self.fail(reply, .busy);
+    defer gpa.free(copies);
     const given: provider.Event = .{ .source = sent.source, .text = sent.text };
-    for (targets) |target| {
-        const event = given.dupe(gpa) catch {
-            self.sendNoticeTo(target, .err, "out of memory; an event was lost");
-            continue;
+    var cloned: usize = 0;
+    errdefer for (copies[0..cloned]) |copy| copy.deinit(gpa);
+    for (copies) |*copy| {
+        copy.* = given.dupe(gpa) catch {
+            for (copies[0..cloned]) |prev| prev.deinit(gpa);
+            return self.fail(reply, .busy);
         };
-        self.deliverEvent(target, .{ .event = event }, sent.run_if_idle);
+        cloned += 1;
+    }
+    for (targets, copies) |target, event| {
+        self.deliverEvent(target, .{ .event = event, .run_if_idle = sent.run_if_idle });
         if (sent.interrupt and target.events.items.len > 0) _ = self.steer(target);
     }
     self.answer(reply, .send_event);
@@ -4111,16 +4122,41 @@ fn sentEvents(agent: *const Node) usize {
     return count;
 }
 
-/// Delivers `pending` to `agent`. Without `run_if_idle`, an idle agent
-/// keeps the event in its history for its next run.
-fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent, run_if_idle: bool) void {
-    if (run_if_idle or isBusy(agent) or agent.manual_compact or !self.load(agent)) {
-        return self.wakeAgent(agent, pending);
+/// The waiting events for `agent` that may start a run.
+fn wakingEvents(agent: *const Node) u32 {
+    var count: u32 = 0;
+    for (agent.events.items) |pending| {
+        if (pending.run_if_idle) count += 1;
     }
+    return count;
+}
+
+/// Delivers `pending` to `agent`. Without `run_if_idle`, an idle agent
+/// records the event in its history without starting a run once holds clear.
+fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
+    const gpa = self.core.gpa;
     self.showEvent(agent, pending);
-    defer tools.content.deinitBody(self.core.gpa, pending.body);
-    agent.session.?.addEvent(pending.event, pending.body) catch {
+    if (self.stopping) return pending.deinit(gpa);
+    agent.events.append(gpa, pending) catch {
+        pending.deinit(gpa);
+        return self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
+    };
+    if (pending.run_if_idle) {
+        if (self.holdsEvents(agent)) return self.showState(agent);
+        return self.advanceAgent(agent, .event_added);
+    }
+    self.flushQuietEvents(agent);
+    self.showState(agent);
+}
+
+/// Writes queued non-waking events to `agent`'s session when idle and unheld.
+fn flushQuietEvents(self: *Loop, agent: *Node) void {
+    if (self.stopping or isBusy(agent) or self.holdsEvents(agent)) return;
+    if (agent.events.items.len == 0 or wakingEvents(agent) > 0) return;
+    if (!self.load(agent)) return;
+    self.addEvents(agent) catch {
         self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
+        return;
     };
     if (agent.parent != null and self.isQuiescent(agent)) self.unload_pending = true;
 }
@@ -4134,15 +4170,7 @@ fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
 }
 
 fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
-    const gpa = self.core.gpa;
-    self.showEvent(agent, pending);
-    if (self.stopping) return pending.deinit(gpa);
-    agent.events.append(gpa, pending) catch {
-        pending.deinit(gpa);
-        return self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
-    };
-    if (self.holdsEvents(agent)) return self.showState(agent);
-    self.advanceAgent(agent, .event_added);
+    self.deliverEvent(agent, pending);
 }
 
 /// The number of `agent` in its tree. The root is 0.
@@ -4226,7 +4254,12 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
         }
     }
     if (target.machine.stopping) return failed("agent {d} is stopping", arena, .{number});
-    if (target.parent != null and self.isQuiescent(target) and self.atAgentLimit()) {
+    const wakes_target = switch (sending.payload) {
+        .text => true,
+        .event => |raw| raw.run_if_idle,
+    };
+    const was_quiescent = self.isQuiescent(target);
+    if (wakes_target and target.parent != null and was_quiescent and self.atAgentLimit()) {
         return .{ .failed = "maximum active agents reached" };
     }
     if (sending.payload == .text and self.selectionOf(target).isNone()) {
@@ -4237,19 +4270,21 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
     }
 
     var outcome: Core.Sending.Outcome = .sent;
-    if (sender) |by| if (isBelow(target, by)) {
-        if (self.workOf(by, target)) |owned| {
-            owned.retain();
-            outcome = .{ .joined = owned };
-        } else {
-            const owned = Core.Work.create(self.core, by.id, target.id) catch return .{ .failed = "out of memory" };
-            self.works.append(gpa, owned) catch {
-                owned.release();
-                return .{ .failed = "out of memory" };
-            };
-            outcome = .{ .created = owned };
-        }
-    };
+    if (wakes_target or !was_quiescent) {
+        if (sender) |by| if (isBelow(target, by)) {
+            if (self.workOf(by, target)) |owned| {
+                owned.retain();
+                outcome = .{ .joined = owned };
+            } else {
+                const owned = Core.Work.create(self.core, by.id, target.id) catch return .{ .failed = "out of memory" };
+                self.works.append(gpa, owned) catch {
+                    owned.release();
+                    return .{ .failed = "out of memory" };
+                };
+                outcome = .{ .created = owned };
+            }
+        };
+    }
 
     switch (sending.payload) {
         .text => |raw_text| {
@@ -4289,7 +4324,7 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
                 return .{ .failed = "out of memory" };
             };
             if (outcome == .created) outcome.created.retain();
-            self.deliverEvent(target, .{ .event = copy }, raw_event.run_if_idle);
+            self.deliverEvent(target, .{ .event = copy, .run_if_idle = raw_event.run_if_idle });
             if (sending.interrupt and target.events.items.len > 0) _ = self.steer(target);
         },
     }
@@ -4462,12 +4497,19 @@ fn wakeHeld(self: *Loop) void {
     }
 }
 
-/// Starts a run of `agent` for the events that wait for it, when it is
-/// free.
+/// Starts a run for `agent` when waking events wait, or records non-waking
+/// events once holds clear.
 fn wakeHeldAgent(self: *Loop, agent: *Node) void {
-    if (agent.events.items.len == 0 or agent.isActive() or agent.machine.waiting_for_user) return;
+    if (agent.events.items.len == 0 or isBusy(agent)) return;
     if (self.stopping or self.holdsEvents(agent)) return;
-    agent.machine.events = @intCast(agent.events.items.len - 1);
+    const waking = wakingEvents(agent);
+    if (waking == 0) {
+        self.flushQuietEvents(agent);
+        self.showState(agent);
+        return;
+    }
+    if (agent.machine.waiting_for_user) return;
+    agent.machine.events = waking - 1;
     self.advanceAgent(agent, .event_added);
 }
 
@@ -4780,7 +4822,10 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
         agent.machine.handle(event, &out);
         if (!was_busy and agent.machine.busy()) self.startActivity(agent);
         next = self.executeAgent(agent, out.items);
-        if (was_busy and !agent.machine.busy()) self.stopActivity(agent);
+        if (was_busy and !agent.machine.busy()) {
+            self.stopActivity(agent);
+            self.flushQuietEvents(agent);
+        }
     }
     self.showState(agent);
 }

@@ -20267,6 +20267,146 @@ test "send_event reaches every agent it names" {
     }
 }
 
+test "sendPayloadFrom with run_if_idle false to a quiescent child ignores agent limit and creates no work" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.limits.agents = 1;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"child1 done"}, .prompt = "look", .hold = true },
+            .{ .text = &.{"root saw spawn"}, .prompt = "go" },
+            .{ .text = &.{"root saw child1"}, .prompt = "go" },
+            .{
+                .calls = &.{toolCall("b", "agent__spawn", "{\"title\":\"two\",\"prompt\":\"stay\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"child2 busy"}, .prompt = "stay", .hold = true },
+            .{ .text = &.{"root saw spawn2"}, .prompt = "go" },
+            .{ .text = &.{"root saw child2"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+
+        try harness.run("go");
+        try harness.script.waitForCount(3);
+        harness.script.release();
+        try harness.script.waitForCount(4);
+        try harness.log.waitForRunEndsOf(harness.core.id, 2);
+        harness.script.released.reset();
+
+        try harness.run("second");
+        try harness.script.waitForCount(7);
+        try harness.log.waitForRunEndsOf(harness.core.id, 3);
+
+        const quiet: Core.Sending.Payload = .{
+            .event = .{ .source = "watcher", .text = "quiet-note", .run_if_idle = false },
+        };
+        const res = harness.core.sendPayloadFrom(arena, harness.core.id, &.{1}, quiet, false, true);
+        try testing.expect(!res.is_error);
+        try testing.expect(std.mem.find(u8, res.text, "job ") == null);
+        try testing.expectEqual(7, harness.script.requests.items.len);
+
+        harness.script.release();
+        try harness.script.waitForCount(8);
+        try harness.log.waitForRunEndsOf(harness.core.id, 4);
+    }
+}
+
+test "send_event without run_if_idle during manual compaction does not start a run" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"first"} },
+            .{ .text = &.{"summary"}, .hold = true },
+            .{ .text = &.{"after"} },
+        }, compactingOptions());
+        defer harness.deinit();
+
+        try harness.run("hello");
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "compact"),
+        } }));
+        try harness.script.waitForCount(2);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(try sendEvent(&.{harness.core.id}, false, false)));
+        harness.script.release();
+        try harness.log.waitFor(.compaction, 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .status = .{} }));
+        try testing.expectEqual(2, harness.script.requests.items.len);
+
+        try harness.run("next");
+        try testing.expectEqual(3, harness.script.requests.items.len);
+        const msgs = harness.request(2).messages;
+        const saw_event = for (msgs) |m| {
+            if (m == .event and std.mem.eql(u8, m.event.text, "changed")) break true;
+        } else false;
+        try testing.expect(saw_event);
+    }
+}
+
+test "send_event without run_if_idle keeps FIFO order behind a held event" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{
+            .{ .text = &.{"partial"}, .wait_for_abort = true },
+            .{ .text = &.{"after"} },
+        });
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
+        try harness.log.waitForRunEnds(1);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_event = .{
+            .agents = try testing.allocator.dupe([]const u8, &.{try testing.allocator.dupe(u8, harness.core.id)}),
+            .source = try testing.allocator.dupe(u8, "first"),
+            .text = try testing.allocator.dupe(u8, "one"),
+            .run_if_idle = true,
+        } }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_event = .{
+            .agents = try testing.allocator.dupe([]const u8, &.{try testing.allocator.dupe(u8, harness.core.id)}),
+            .source = try testing.allocator.dupe(u8, "second"),
+            .text = try testing.allocator.dupe(u8, "two"),
+            .run_if_idle = false,
+        } }));
+        try testing.expectEqual(1, harness.script.requests.items.len);
+
+        try harness.run("resume");
+        var first_idx: ?usize = null;
+        var second_idx: ?usize = null;
+        for (harness.request(1).messages, 0..) |m, idx| {
+            if (m == .event and std.mem.eql(u8, m.event.source, "first")) first_idx = idx;
+            if (m == .event and std.mem.eql(u8, m.event.source, "second")) second_idx = idx;
+        }
+        try testing.expect(first_idx != null);
+        try testing.expect(second_idx != null);
+        try testing.expect(first_idx.? < second_idx.?);
+    }
+}
+
 test "an event sent to an agent whose event list is full is refused" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
