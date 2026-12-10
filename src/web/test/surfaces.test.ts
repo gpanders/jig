@@ -70,6 +70,26 @@ test("bundleView hides a single file's diff headers and numbers each hunk's line
   assert.match(view.html, /class="line added"><span class="muted prefix">10 <\/span>/);
 });
 
+test("bundleView prefers richer entries over a file plain caption", () => {
+  const htmlView = bundleView(
+    { "text/html": "<h1>Diagram</h1>", "text/plain": "Diagram caption" },
+    true,
+    { path: "/work/arch.html", start: 1 },
+  );
+  assert.ok(htmlView && "frame" in htmlView);
+  assert.equal(htmlView.caption, "Diagram caption");
+
+  const codeView = bundleView(
+    { "text/x-zig": "const x = 1;\n", "text/plain": "caption" },
+    false,
+    { path: "/work/a.zig", start: 5, highlights: [{ start: 5, note: "entry" }] },
+  );
+  assert.ok(codeView && "html" in codeView);
+  assert.match(codeView.html, /const/);
+  assert.doesNotMatch(codeView.html, /caption/);
+  assert.match(codeView.html, /class="code-note">entry<\/span>/);
+});
+
 test("surface_update auto-opens one companion split, preserves focus, reuses surface pane, and respects close", () => {
   const workspace = makeWorkspace();
   workspace.start("s1");

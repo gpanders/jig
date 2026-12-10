@@ -826,7 +826,7 @@ pub const Tui = struct {
             }
 
             if (self.languages.drainReady()) {
-                self.clearMemos();
+                self.onSyntaxReady();
                 self.dirty = true;
                 self.urgent_frame = true;
             }
@@ -1522,7 +1522,7 @@ pub const Tui = struct {
                 try self.runCommands();
             },
             .syntax_ready => {
-                if (self.languages.drainReady()) self.clearMemos();
+                if (self.languages.drainReady()) self.onSyntaxReady();
                 _ = self.drainSyntaxNotices();
             },
         }
@@ -2726,6 +2726,17 @@ pub const Tui = struct {
 
     fn clearMemos(self: *Tui) void {
         self.workspace.clearMemos();
+    }
+
+    fn onSyntaxReady(self: *Tui) void {
+        self.clearMemos();
+        for (self.surfaces.items) |surf| {
+            if (self.workspace.surfaceFeed(surf.id)) |feed| {
+                const heading = if (surf.title.len > 0) surf.title else surf.id;
+                feed.transcript.setSurface(heading, surf.parts);
+                self.workspace.dropFrames(feed);
+            }
+        }
     }
 
     /// Moves the notices that highlighting left into their transcripts.
@@ -12362,6 +12373,39 @@ test "surface_update opens a companion split, reuses it, and respects manual clo
     try tui.openSurface("diagram", .vertical);
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("diagram", tui.pane.feed.surface.?);
+}
+
+test "onSyntaxReady re-highlights open surface panes after grammars load" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 120;
+    tui.height = 40;
+
+    const parts = try content.dupeBody(testing.allocator, &.{.{
+        .title = "demo.zig",
+        .file = .{ .path = "/r/demo.zig", .start = 1 },
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "const x = 1;\n" } }} },
+    }});
+    errdefer content.deinitBody(testing.allocator, parts);
+    try harness.apply(.{ .surface_update = .{
+        .id = try testing.allocator.dupe(u8, "walkthrough"),
+        .agent = try testing.allocator.dupe(u8, "s1"),
+        .title = try testing.allocator.dupe(u8, "demo.zig"),
+        .parts = parts,
+        .version = 1,
+        .updated_ms = 1000,
+    } });
+    const surf_pane = tui.workspace.firstPaneOnSurface("walkthrough") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 0), surf_pane.feed.transcript.items.items[0].display.tokens.len);
+
+    var loaded = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer loaded.deinit();
+    tui.workspace.setLanguages(&loaded);
+    defer tui.workspace.setLanguages(&tui.languages);
+    tui.onSyntaxReady();
+    try testing.expect(surf_pane.feed.transcript.items.items[0].display.tokens.len > 0);
 }
 
 test {

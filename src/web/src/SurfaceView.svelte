@@ -13,7 +13,7 @@
     return surface.parts
       .map((part) => {
         const bundle = part.bundle ?? {};
-        const markdown = typeof bundle["text/markdown"] === "string" ? bundle["text/markdown"] : null;
+        const markdown = !part.file && typeof bundle["text/markdown"] === "string" ? bundle["text/markdown"] : null;
         return {
           title: part.title ?? "",
           markdown,

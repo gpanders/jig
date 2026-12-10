@@ -25,6 +25,14 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   "text/markdown": "markdown",
 };
 
+function languageAlias(hint: string): string | null {
+  if (!hint) return null;
+  let key = hint.trim().toLowerCase();
+  const semi = key.indexOf(";");
+  if (semi !== -1) key = key.slice(0, semi).trim();
+  return LANGUAGE_ALIASES[key] ?? null;
+}
+
 function resolveLanguage(hint: string): string | null {
   if (!hint || typeof hljs === "undefined") return null;
   let key = hint.trim().toLowerCase();
@@ -168,7 +176,7 @@ function codeHtml(code: Code): string | null {
     return parts.join("");
   }
 
-  const bashPrompt = !hasNumbers && resolveLanguage(language) === "bash";
+  const bashPrompt = !hasNumbers && (languageAlias(language) ?? resolveLanguage(language)) === "bash";
   const allHtml = highlightLines(lines.map((l) => l.text).join("\n"), language);
   const highlights = code.highlights ?? [];
   const hasHighlights = highlights.length > 0;
@@ -265,7 +273,7 @@ function diffHtml(diff: string, file: File | undefined) {
       parts.push(`<span class="line"><span class="muted">${escapeHtml(hunk.path)}</span></span>`);
     }
     parts.push(`<span class="line"><span class="muted">${escapeHtml(hunk.header)}</span></span>`);
-    const path = file?.path ?? hunk.path;
+    const path = hunk.path || file?.path || "";
     const html = codeHtml({
       language: path ? pathLanguage(path) : "",
       diff: { old_start: hunk.oldStart, new_start: hunk.newStart },
@@ -290,15 +298,6 @@ export type BundleView =
 export function bundleView(bundle: Record<string, unknown>, interactive = false, file?: File | null): BundleView | null {
   const diff = bundle["text/x-diff"];
   if (diff != null) return { html: diffHtml(String(diff), file ?? undefined) };
-  if (file && typeof bundle["text/plain"] === "string") {
-    const html = codeHtml({
-      language: pathLanguage(file.path),
-      start: file.start,
-      highlights: file.highlights,
-      text: bundle["text/plain"],
-    });
-    return html == null ? null : { html };
-  }
   const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
   if (segments) return { block: segments };
   const plain = typeof bundle["text/plain"] === "string" ? bundle["text/plain"] : "";
@@ -317,9 +316,20 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
     if (mime.startsWith("image/") && typeof value === "string") return { image: `data:${mime};base64,${value}`, alt: plain };
   }
   for (const [mime, value] of Object.entries(bundle)) {
-    if (mime === "text/plain" || typeof value !== "string" || !resolveLanguage(mime)) continue;
-    const html = codeHtml({ language: mime, start: file?.start, highlights: file?.highlights, text: value });
+    if (mime === "text/plain" || typeof value !== "string") continue;
+    const lang = languageAlias(mime) ?? resolveLanguage(mime);
+    if (!lang) continue;
+    const html = codeHtml({ language: lang, start: file?.start, highlights: file?.highlights, text: value });
     if (html) return { html };
+  }
+  if (file && typeof bundle["text/plain"] === "string") {
+    const html = codeHtml({
+      language: pathLanguage(file.path),
+      start: file.start,
+      highlights: file.highlights,
+      text: bundle["text/plain"],
+    });
+    return html == null ? null : { html };
   }
   if (plain) return { text: plain };
   for (const [mime, value] of Object.entries(bundle)) {

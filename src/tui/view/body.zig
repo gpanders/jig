@@ -113,6 +113,20 @@ fn renderPart(
     const bundle = part.bundle;
     const file: content.File = part.file orelse .{ .path = "" };
     if (bundle.diff()) |diff_text| return renderDiff(arena, languages, out, diff_text, part.file);
+    if (bundle.segments()) |seg| return appendBlock(arena, out, seg);
+    for (bundle.entries) |entry| {
+        if (entry.value != .text) continue;
+        if (std.mem.eql(u8, entry.mime, content.mime_plain)) continue;
+        if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
+        if (syntax.resolve(entry.mime)) |lang| {
+            return renderCode(arena, languages, out, .{
+                .language = lang,
+                .start = file.start,
+                .highlights = file.highlights,
+                .text = entry.value.text,
+            });
+        }
+    }
     if (part.file != null) {
         if (bundle.plain()) |text| {
             return renderCode(arena, languages, out, .{
@@ -121,22 +135,6 @@ fn renderPart(
                 .highlights = file.highlights,
                 .text = text,
             });
-        }
-    }
-    if (bundle.segments()) |seg| return appendBlock(arena, out, seg);
-    if (languages != null) {
-        for (bundle.entries) |entry| {
-            if (entry.value != .text) continue;
-            if (std.mem.eql(u8, entry.mime, content.mime_plain)) continue;
-            if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
-            if (syntax.resolve(entry.mime)) |lang| {
-                return renderCode(arena, languages, out, .{
-                    .language = lang,
-                    .start = file.start,
-                    .highlights = file.highlights,
-                    .text = entry.value.text,
-                });
-            }
         }
     }
     if (bundle.plain()) |plain_text| {
@@ -526,7 +524,7 @@ fn renderDiff(
         try out.append(arena, .{ .text = hunk.header, .style = .{ .role = .muted } }, null);
         if (hunk.lines.len == 0) continue;
         try out.append(arena, .{ .text = "\n" }, null);
-        const path = if (file) |f| f.path else hunk.path;
+        const path = if (hunk.path.len > 0) hunk.path else if (file) |f| f.path else "";
         const language = if (path.len > 0) try content.languageHint(arena, path) else "";
         try renderCodeDiff(arena, languages, out, language, hunk.lines, true, width);
     }
@@ -995,4 +993,32 @@ test "body.render marks highlighted lines of a file and appends their notes" {
     defer rendered.deinit(testing.allocator);
     try testing.expect(std.mem.find(u8, rendered.block.text, "11\u{2503} const b = 2;") != null);
     try testing.expect(std.mem.find(u8, rendered.block.text, "\u{21b3} Drain loop") != null);
+}
+
+test "body.render prefers language entries over file plain caption and preserves bash prefix without grammars" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bash = try content.textPart(arena, "text/x-shellscript", "echo hi");
+    const bash_rendered = try render(testing.allocator, null, &.{bash});
+    defer bash_rendered.deinit(testing.allocator);
+    try testing.expectEqualStrings("$ echo hi", bash_rendered.block.text);
+
+    const mixed: content.Part = .{
+        .file = .{
+            .path = "/r/a.zig",
+            .start = 5,
+            .highlights = &.{.{ .start = 5, .note = "entry" }},
+        },
+        .bundle = .{ .entries = &.{
+            .{ .mime = "text/x-zig", .value = .{ .text = "const x = 1;\n" } },
+            .{ .mime = content.mime_plain, .value = .{ .text = "fallback caption" } },
+        } },
+    };
+    const mixed_rendered = try render(testing.allocator, null, &.{mixed});
+    defer mixed_rendered.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, mixed_rendered.block.text, "const x = 1;") != null);
+    try testing.expect(std.mem.find(u8, mixed_rendered.block.text, "fallback caption") == null);
+    try testing.expect(std.mem.find(u8, mixed_rendered.block.text, "entry") != null);
 }
