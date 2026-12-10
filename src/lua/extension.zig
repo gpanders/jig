@@ -2544,7 +2544,9 @@ const ToolRun = struct {
         const is_error = c.lua_type(state, -2) != c.LUA_TNIL;
         const has_text = c.lua_type(state, -1) != c.LUA_TNIL;
         const kind = c.lua_type(state, -3);
-        const plain = kind == c.LUA_TSTRING and !has_text;
+        const same_text = kind == c.LUA_TSTRING and has_text and c.lua_type(state, -1) == c.LUA_TSTRING and
+            std.mem.eql(u8, lua.string(state, -3).?, lua.string(state, -1).?);
+        const plain = !is_error and kind == c.LUA_TSTRING and (!has_text or same_text);
         const details_json = if (kind == c.LUA_TNIL or plain) "" else encode(state, self.arena, -3, "execute");
         const shown: ?c_int = if (is_error) -2 else if (has_text) -1 else if (plain) -3 else null;
         const text = if (shown) |index| blk: {
@@ -2629,10 +2631,7 @@ const ResultShow = struct {
         const result: std.json.Value = if (self.details_json.len == 0)
             .{ .string = self.text }
         else
-            std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
-                error.OutOfMemory => outOfMemory(state),
-                else => .null,
-            };
+            jsonOrNull(state, self.arena, self.details_json);
         c.lua_createtable(state, 0, 2);
         setString(state, "text", self.text);
         lua.pushJson(state, result);
@@ -3177,10 +3176,10 @@ fn resolveTargetAgent(state: State, opt_idx: ?c_int, caller: ?[]const u8, fn_nam
     return std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch null;
 }
 
-/// `ctx.send{ to?, text? | event?, interrupt? }`: delivers a prompt or event
-/// from this context's agent (or the user when `ctx` has no agent). Omitting
-/// `to` delivers to this context's agent. Returns `text, nil, details` on
-/// success or `nil, err, details` on failure.
+/// `ctx.send{ to?, text? | event?, interrupt?, run_if_idle? }`: delivers a prompt or
+/// event from this context's agent (or the user when `ctx` has no agent). Omitting
+/// `to` delivers to this context's agent. Returns `result, nil, text` on success
+/// or `nil, err, text` on failure.
 fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
@@ -3217,15 +3216,7 @@ fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
 /// Pushes `result, err, text` for a tool call or a message. `result` is the
 /// decoded result data, or the text when there is none. A failure pushes nil.
 fn pushResult(state: State, arena: Allocator, result: tools.Result) c_int {
-    if (result.is_error) {
-        c.lua_pushnil(state);
-    } else if (result.details_json.len == 0) {
-        lua.pushString(state, result.text);
-    } else {
-        lua.pushJson(state, jsonOrNull(state, arena, result.details_json));
-    }
-    if (result.is_error) lua.pushString(state, result.text) else c.lua_pushnil(state);
-    lua.pushString(state, result.text);
+    lua.pushToolResult(state, arena, result.text, result.details_json, result.is_error);
     return 3;
 }
 
@@ -3730,8 +3721,8 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
 }
 
 /// `ctx.tools.<name>.execute(args)`: runs the tool through the hooks, with
-/// nothing of the call in a UI. Returns `text, nil, details`, or `nil, text,
-/// details` when the tool failed.
+/// nothing of the call in a UI. Returns `result, nil, text`, or `nil, err,
+/// text` when the tool failed.
 fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -3846,8 +3837,8 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
     }
 }
 
-/// `ctx.tools.<name>.renderresult(result)`: how the tool shows a result
-/// that did not fail, `{ text, details }`.
+/// `ctx.tools.<name>.renderresult(result)`: formats a tool result table
+/// `{ result, text }`.
 fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -3870,9 +3861,13 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
         },
         .tool => |found| {
             const text = stringField(state, arena, 1, who ++ ": result", "text", true).?;
-            const details = switch (c.lua_getfield(state, 1, "result")) {
-                c.LUA_TNIL, c.LUA_TNONE, c.LUA_TSTRING => "",
-                else => encode(state, arena, -1, who),
+            const details = blk: {
+                const kind = c.lua_getfield(state, 1, "result");
+                defer c.lua_settop(state, -2);
+                break :blk switch (kind) {
+                    c.LUA_TNIL, c.LUA_TNONE, c.LUA_TSTRING => "",
+                    else => encode(state, arena, -1, who),
+                };
             };
             const shown = found.render_result.?(found, arena, text, details) catch outOfMemory(state);
             pushShown(state, shown.summary);
@@ -7287,7 +7282,7 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
             .on_start = Recorder.onStart,
             .on_result = Recorder.onResult,
         };
-        const script = try arena.print("local text = jig.tools.read{{ path = \"{s}\" }}; print(text)", .{path});
+        const script = try arena.print("local res = jig.tools.read{{ path = \"{s}\" }}; print(res)", .{path});
         const args_json = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
         const result = made.call(ctx, arena, "lua", args_json);
         try testing.expect(!result.is_error);
@@ -7527,6 +7522,26 @@ test "a Lua tool's execute and ctx.tools calls return the result first and the m
             \\jig.tool { name = "said", execute = function() return "done" end }
             \\jig.tool { name = "both", execute = function() return { n = 1 }, nil, "one" end }
             \\jig.tool { name = "broken", execute = function() return nil, "failed" end }
+            \\jig.tool { name = "flag", execute = function() return false end }
+            \\jig.tool { name = "num", execute = function() return 42 end }
+            \\jig.tool { name = "str_both", execute = function() return "short", nil, "model text" end }
+            \\jig.tool { name = "text_only", execute = function() return nil, nil, "plain" end }
+            \\jig.tool { name = "wrap_said", execute = function(ctx) return ctx.tools.said.execute({}) end }
+            \\jig.tool {
+            \\  name = "partial_err",
+            \\  execute = function() return "partial", "failed" end,
+            \\  renderresult = function(_, r) return r.result .. ":" .. r.text end,
+            \\}
+            \\jig.tool {
+            \\  name = "obj_err",
+            \\  execute = function() return { id = 9 }, "boom" end,
+            \\  renderresult = function(_, r) return tostring(r.result.id) .. ":" .. r.text end,
+            \\}
+            \\jig.tool {
+            \\  name = "nil_err",
+            \\  execute = function() return nil, "oops" end,
+            \\  renderresult = function(_, r) return r.result .. ":" .. r.text end,
+            \\}
             \\jig.tool { name = "probe", execute = function(ctx)
             \\  local result, err, text = ctx.tools.counted.execute({})
             \\  assert(result.count == 3 and err == nil and text == '{"count":3}', tostring(text))
@@ -7536,6 +7551,14 @@ test "a Lua tool's execute and ctx.tools calls return the result first and the m
             \\  assert(result.n == 1 and err == nil and text == "one")
             \\  result, err, text = ctx.tools.broken.execute({})
             \\  assert(result == nil and err == "failed")
+            \\  result, err, text = ctx.tools.flag.execute({})
+            \\  assert(result == false and err == nil and text == "false")
+            \\  result, err, text = ctx.tools.num.execute({})
+            \\  assert(result == 42 and err == nil and text == "42")
+            \\  result, err, text = ctx.tools.str_both.execute({})
+            \\  assert(result == "short" and err == nil and text == "model text")
+            \\  result, err, text = ctx.tools.text_only.execute({})
+            \\  assert(result == "plain" and err == nil and text == "plain")
             \\  return "probed"
             \\end }
         );
@@ -7546,9 +7569,26 @@ test "a Lua tool's execute and ctx.tools calls return the result first and the m
         const said = t.call("said", "{}");
         try testing.expectEqualStrings("done", said.text);
         try testing.expectEqualStrings("", said.details_json);
+        const wrapped = t.call("wrap_said", "{}");
+        try testing.expectEqualStrings("done", wrapped.text);
+        try testing.expectEqualStrings("", wrapped.details_json);
         const both = t.call("both", "{}");
         try testing.expectEqualStrings("one", both.text);
         try testing.expectEqualStrings("{\"n\":1}", both.details_json);
+        const str_both = t.call("str_both", "{}");
+        try testing.expectEqualStrings("model text", str_both.text);
+        try testing.expectEqualStrings("\"short\"", str_both.details_json);
+        const partial_err = t.call("partial_err", "{}");
+        try testing.expect(partial_err.is_error);
+        try testing.expectEqualStrings("failed", partial_err.text);
+        try testing.expectEqualStrings("\"partial\"", partial_err.details_json);
+        try testing.expectEqualStrings("partial:failed", partial_err.summary[0].text);
+        const obj_err = t.call("obj_err", "{}");
+        try testing.expect(obj_err.is_error);
+        try testing.expectEqualStrings("9:boom", obj_err.summary[0].text);
+        const nil_err = t.call("nil_err", "{}");
+        try testing.expect(nil_err.is_error);
+        try testing.expectEqualStrings("oops:oops", nil_err.summary[0].text);
         const broken = t.call("broken", "{}");
         try testing.expect(broken.is_error);
         try testing.expectEqualStrings("failed", broken.text);
@@ -14033,7 +14073,9 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
                 };
                 self.interrupt = interrupt;
                 if (to[0] == 9) return tools.plainResult(arena, "not sent to agent 9: there is no agent 9", true);
-                return tools.plainResult(arena, "sent", false);
+                var result = tools.plainResult(arena, "sent", false);
+                result.details_json = "{\"recipients\":[{\"number\":2,\"sent\":true}]}";
+                return result;
             }
 
             fn reset(self: *Self) void {
@@ -14052,7 +14094,8 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
             \\jig.on("run_end", function(ctx)
             \\  step = step + 1
             \\  if step == 1 then
-            \\    assert(select(3, ctx.send({ to = 2, text = "one" })) == "sent")
+            \\    local res, err, text = ctx.send({ to = 2, text = "one" })
+            \\    assert(err == nil and res.recipients[1].number == 2 and res.recipients[1].sent and text == "sent")
             \\  elseif step == 2 then
             \\    assert(select(3, ctx.send({ to = { 1, 3 }, text = "two", interrupt = true })) == "sent")
             \\  elseif step == 3 then

@@ -2205,17 +2205,7 @@ fn executeNestedCall(
 }
 
 fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
-    if (result.is_error) {
-        lua.c.lua_pushnil(state);
-    } else if (result.details_json.len == 0) {
-        lua.pushString(state, result.text);
-    } else {
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch
-            std.json.Value{ .string = result.text };
-        lua.pushJson(state, value);
-    }
-    if (result.is_error) lua.pushString(state, result.text) else lua.c.lua_pushnil(state);
-    lua.pushString(state, result.text);
+    lua.pushToolResult(state, arena, result.text, result.details_json, result.is_error);
 }
 
 const PushPoolReplies = struct {

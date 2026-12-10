@@ -576,6 +576,31 @@ pub fn pushJson(state: State, value: std.json.Value) void {
     pushJsonDepth(state, value, 0);
 }
 
+/// Pushes `result, err, text` for a tool call or message. `result` is the
+/// decoded `details_json` value, or `text` when `details_json` is empty or
+/// invalid JSON. A failure pushes `nil, text, text`.
+pub fn pushToolResult(
+    state: State,
+    arena: Allocator,
+    text: []const u8,
+    details_json: []const u8,
+    is_error: bool,
+) void {
+    if (is_error) {
+        c.lua_pushnil(state);
+    } else if (details_json.len == 0) {
+        pushString(state, text);
+    } else {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, details_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => outOfMemory(state),
+            else => std.json.Value{ .string = text },
+        };
+        pushJson(state, value);
+    }
+    if (is_error) pushString(state, text) else c.lua_pushnil(state);
+    pushString(state, text);
+}
+
 fn pushJsonDepth(state: State, value: std.json.Value, depth: u8) void {
     if (depth >= json_depth_max) raise(state, "the JSON value is nested too deep", .{});
     c.luaL_checkstack(state, 4, "the JSON value is nested too deep");

@@ -13696,7 +13696,7 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
         options.registry = &registry;
 
         const lua_script =
-            \\local text, err, info = jig.tools.agent__spawn({
+            \\local info, err, text = jig.tools.agent__spawn({
             \\  title = "bg task", prompt = "look", background = true,
             \\})
             \\assert(err == nil, tostring(err))
@@ -13721,6 +13721,9 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
+        for (harness.log.events.items) |event| {
+            if (event == .tool_result) try testing.expect(!event.tool_result.is_error);
+        }
         harness.script.release();
         try harness.log.waitForRunEnds(2);
 
@@ -13752,9 +13755,9 @@ test "background lua nests its tool calls under the lua call and not its child a
         options.cwd = dir.root;
 
         const lua_script =
-            \\local reply, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note" })
+            \\local res, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note" })
             \\assert(err == nil, tostring(err))
-            \\return reply
+            \\return res
         ;
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{
             .script = lua_script,
@@ -13843,9 +13846,9 @@ test "a root replay during background lua shows the nested agent call and not th
         options.session_dir = dir.tmp.dir;
 
         const lua_script =
-            \\local reply, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note" })
+            \\local res, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note" })
             \\assert(err == nil, tostring(err))
-            \\return reply
+            \\return res
         ;
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{
             .script = lua_script,
@@ -13947,9 +13950,9 @@ test "a root replay while a detached agent from lua runs shows its nested call a
         options.session_dir = dir.tmp.dir;
 
         const lua_script =
-            \\local text, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note", background = true })
+            \\local res, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note", background = true })
             \\assert(err == nil, tostring(err))
-            \\return text
+            \\return res
         ;
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{
             .script = lua_script,
