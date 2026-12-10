@@ -288,3 +288,25 @@ test("prompts_returned restores returned images and failed submits keep attachme
   assert.equal(pane.attachments.length, 1);
   assert.deepEqual(pane.attachments[0].image, img);
 });
+
+test("connection tracks live state and only unsubscribes agents it subscribed to", () => {
+  const { sent, connection, open, attach } = setup();
+  const main = open("s");
+  assert.equal(connection.live, false);
+  attach();
+  assert.equal(connection.live, true);
+
+  const ended = open("s/ended");
+  assert.equal(sent.some((c) => c.method === "subscribe" && (c.params as { agent: string }).agent === "s/ended"), false);
+  assert.equal(sent.some((c) => c.method === "replay" && (c.params as { agent: string }).agent === "s/ended"), true);
+
+  sent.length = 0;
+  ended.close();
+  assert.deepEqual(sent, []);
+
+  main.close();
+  assert.deepEqual(sent, [{ method: "unsubscribe", params: "s" }]);
+
+  connection.disconnect();
+  assert.equal(connection.live, false);
+});

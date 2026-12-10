@@ -138,16 +138,10 @@ class Builder {
   handle(message: Built) {
     switch (message.method) {
       case "reply_start":
-        this.open = null;
-        this.release();
-        this.replyTime = message.params.time;
-        this.seen(this.replyTime);
+        this.#startReply(message.params.time);
         break;
       case "reply":
-        this.open = null;
-        this.release();
-        this.replyTime = message.params.time;
-        this.seen(this.replyTime);
+        this.#startReply(message.params.time);
         if (message.params.thinking) this.delta("thinking", message.params.thinking);
         if (message.params.text) this.delta("assistant", message.params.text);
         this.open = null;
@@ -182,6 +176,13 @@ class Builder {
         this.aside(new Divider(formatCompaction(message.params)));
         break;
     }
+  }
+
+  #startReply(time: number) {
+    this.open = null;
+    this.release();
+    this.replyTime = time;
+    this.seen(time);
   }
 
   seen(time: number) {

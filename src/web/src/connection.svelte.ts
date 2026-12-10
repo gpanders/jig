@@ -37,9 +37,15 @@ export class Connection {
   /** Whether the core attached, so that subscriptions go to it. */
   #live = false;
   #counts = new Map<string, number>();
+  #subscribed = new Set<string>();
   #selection = { model: "", level: null as Level | null };
 
   constructor(readonly request: Request, readonly host: PaneHost) {}
+
+  /** Whether the core is currently attached and accepting live requests. */
+  get live() {
+    return this.#live;
+  }
 
   /** The ID of the session's root agent. */
   get root() {
@@ -103,11 +109,12 @@ export class Connection {
     if (!feed) return;
     this.feeds.delete(key);
     feed.dispose();
-    if (this.#live) this.request("unsubscribe", key);
+    if (this.#live && this.#subscribed.delete(key)) this.request("unsubscribe", key);
   }
 
   #subscribe(feed: Feed) {
     if (this.agents.has(feed.agent)) {
+      this.#subscribed.add(feed.agent);
       this.request("subscribe", { agent: feed.agent });
     }
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
@@ -151,6 +158,7 @@ export class Connection {
   /** Marks the connection dead when the core ends. */
   disconnect() {
     this.#live = false;
+    this.#subscribed.clear();
     this.dialogs = [];
     this.runs.clear();
     for (const feed of this.feeds.values()) feed.setRunning(false);
@@ -159,6 +167,7 @@ export class Connection {
   /** Starts again before the core attaches, as on a new event stream. */
   reset() {
     this.#live = false;
+    this.#subscribed.clear();
     this.restartPending = { state: "none", reason: "" };
     this.dialogs = [];
     for (const feed of this.feeds.values()) feed.clear();
@@ -195,7 +204,9 @@ export class Connection {
       if (current) expandProject(sessionProject(current));
     });
     this.#live = true;
+    this.#subscribed.clear();
     const root = snapshot.session.id;
+    if (this.feeds.has(root)) this.#subscribed.add(root);
     for (const feed of this.feeds.values()) {
       if (feed.agent !== root) this.#subscribe(feed);
     }

@@ -163,7 +163,7 @@ export function reloadAll(
   force = focusedConnection()?.restartPending.state !== "none",
   connection: Connection | undefined = focusedConnection(),
 ) {
-  if (!connection?.session) {
+  if (!connection?.session || !connection.live) {
     reloadProxy();
     return;
   }
@@ -188,7 +188,7 @@ export function reloadAll(
 
 /** Cancels a latched restart on `connection`'s core. */
 export function cancelReload(connection: Connection | undefined = focusedConnection()) {
-  if (!connection?.session || connection.restartPending.state !== "waiting") return;
+  if (!connection?.session || !connection.live || connection.restartPending.state !== "waiting") return;
   connection.request("restart", { mode: "cancel" }, (result, error) => {
     if (error) return;
     if (result?.outcome === "cancelled") connection.restartPending = { state: "none", reason: "" };
@@ -222,6 +222,7 @@ class Stream {
     const applyAttach = (result: Attached | undefined, error?: RpcError) => {
       if (result) connection.attached(result);
       else if (error?.code === "incompatible") {
+        rpc.failPending(null);
         this.close();
         connection.disconnect();
         connection.line = { text: "The core uses a different protocol version than this UI. Restart jig.", kind: "" };
