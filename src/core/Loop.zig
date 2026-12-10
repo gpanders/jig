@@ -1089,6 +1089,8 @@ const Reported = struct {
 const PendingEvent = struct {
     event: provider.Event,
     body: tools.content.Body = &.{},
+    /// Whether a job's completion raised it.
+    job: bool = false,
 
     fn deinit(self: PendingEvent, gpa: Allocator) void {
         self.event.deinit(gpa);
@@ -3997,7 +3999,7 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
             } else |_| self.lose(self.rootAgent(), .job_remove);
         }
     }
-    const pending: PendingEvent = .{ .event = given.event, .body = given.body };
+    const pending: PendingEvent = .{ .event = given.event, .body = given.body, .job = given.job_id != 0 };
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
         break :target self.agentWith(id) orelse return pending.deinit(gpa);
@@ -4088,6 +4090,15 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     sending.lines = lines.items;
 }
 
+/// The events that wait for `agent`, apart from job completions.
+fn sentEvents(agent: *const Node) usize {
+    var count: usize = 0;
+    for (agent.events.items) |pending| {
+        if (!pending.job) count += 1;
+    }
+    return count;
+}
+
 /// Sends the message or event of `sending` from `sender` (null for the user)
 /// to the agent `number`.
 fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
@@ -4158,6 +4169,10 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
             if (sending.interrupt) _ = self.steer(target);
         },
         .event => |raw_event| {
+            if (sentEvents(target) >= Core.max_events) {
+                self.cancelSendOutcome(outcome);
+                return failed("the event list is full", arena, .{});
+            }
             const copy = raw_event.dupe(gpa) catch {
                 self.cancelSendOutcome(outcome);
                 return .{ .failed = "out of memory" };

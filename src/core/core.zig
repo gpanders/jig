@@ -3689,6 +3689,9 @@ pub const Core = struct {
 
     /// How many prompts can wait while the core is busy.
     pub const max_queued = 8;
+    /// How many events can wait for one agent. Job completions do not count
+    /// against it.
+    pub const max_events = 64;
 };
 
 /// Notices that the loop sends once a UI can get them.
@@ -19831,6 +19834,37 @@ test "submit with interrupt starts a normal run when idle" {
         try testing.expectEqual(0, harness.log.count(.notice));
         try testing.expectEqual(1, harness.script.requests.items.len);
         try expectMessages(&.{.{ .user = .{ .text = "hello" } }}, harness.request(0).messages);
+    }
+}
+
+test "an event sent to an agent whose event list is full is refused" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{
+            .{ .text = &.{"busy"}, .hold = true },
+            .{ .text = &.{"done"} },
+        });
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed" } };
+        for (0..Core.max_events) |_| {
+            try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, event, false, true).is_error);
+        }
+        const refused = harness.core.sendPayloadFrom(arena, null, &.{0}, event, false, true);
+        try testing.expect(refused.is_error);
+        try testing.expectEqualStrings("not sent to agent 0: the event list is full", refused.text);
+
+        harness.script.release();
+        try harness.log.waitForRunEnds(1);
+        try testing.expectEqual(Core.max_events, harness.log.count(.event));
     }
 }
 

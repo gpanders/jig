@@ -26,7 +26,7 @@ jig = {}
 ---@class jig.SendOptions Options passed to `ctx.send`. Set either `text` or `event`.
 ---@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent.
 ---@field text? string Non-empty message text.
----@field event? { source: string, text: string } Non-empty `source` and `text` delivered as `<event source="...">`.
+---@field event? { source: string, text: string } Non-empty `source` and `text` delivered as `<event source="...">`. Fails when 64 events already wait for a recipient.
 ---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
