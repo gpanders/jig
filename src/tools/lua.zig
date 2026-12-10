@@ -221,7 +221,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "function jig.progress(text) end\n" ++
             "---@param opts {{ to?: integer|integer[], event?: {{ source?: string, text: string }}, " ++
             "text?: string, interrupt?: boolean, run_if_idle?: boolean }}\n" ++
-            "---@return string? text, string? err, table? details\n" ++
+            "---@return any result, string? err, string? text\n" ++
             "function jig.send(opts) end\n" ++
             "---@return table results, table errors\n" ++
             "function jig.parallel(...) end\n" ++
@@ -1471,25 +1471,25 @@ const Runner = struct {
         if (self.calls_made >= self.limits.calls) {
             const msg = call_arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls}) catch
                 "tool call limit reached";
-            pushSendTriple(state, call_arena, tools.plainResult(call_arena, msg, true));
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, msg, true));
             return 3;
         }
         const rt = self.ctx.lua_runtime orelse {
-            pushSendTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
             return 3;
         };
         const ctx_ptr = rt.ctx orelse {
-            pushSendTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
             return 3;
         };
         const send_fn = rt.send orelse {
-            pushSendTriple(state, call_arena, tools.plainResult(call_arena, "not sent: unavailable", true));
+            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: unavailable", true));
             return 3;
         };
         self.calls_made += 1;
         const allow_self = payload == .event;
         const result = send_fn(ctx_ptr, call_arena, agent_id, to, payload, interrupt, allow_self);
-        pushSendTriple(state, call_arena, result);
+        pushResultTriple(state, call_arena, result);
         return 3;
     }
 
@@ -2169,17 +2169,6 @@ fn executeNestedCall(
             .elapsed_ms = elapsed_ms,
         },
     };
-}
-
-fn pushSendTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
-    const details: std.json.Value = if (result.details_json.len == 0)
-        .null
-    else
-        std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch .null;
-    if (result.is_error) lua.c.lua_pushnil(state);
-    lua.pushString(state, result.text);
-    if (!result.is_error) lua.c.lua_pushnil(state);
-    lua.pushJson(state, details);
 }
 
 fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
@@ -4914,17 +4903,17 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
 
     const ok_args = try std.json.Stringify.valueAlloc(arena, .{
         .script =
-        \\local t1, e1, d1 = jig.send({ event = { text = "ping" } })
-        \\assert(t1 == "sent" and e1 == nil and d1.ok == true)
-        \\local t2, e2 = jig.send({
+        \\local r1, e1, t1 = jig.send({ event = { text = "ping" } })
+        \\assert(r1.ok == true and e1 == nil and t1 == "sent")
+        \\local r2, e2, t2 = jig.send({
         \\  to = { 0, 1 }, event = { source = "watch", text = "done" },
         \\  interrupt = true, run_if_idle = false,
         \\})
-        \\assert(t2 == "sent" and e2 == nil)
-        \\local t3, e3 = jig.send({ to = 1, text = "hello" })
-        \\assert(t3 == "sent" and e3 == nil)
-        \\local t4, e4 = jig.send({ event = { text = "over budget" } })
-        \\assert(t4 == nil and e4:find("call limit", 1, true) ~= nil)
+        \\assert(r2.ok == true and e2 == nil and t2 == "sent")
+        \\local r3, e3, t3 = jig.send({ to = 1, text = "hello" })
+        \\assert(r3.ok == true and e3 == nil and t3 == "sent")
+        \\local r4, e4, t4 = jig.send({ event = { text = "over budget" } })
+        \\assert(r4 == nil and e4:find("call limit", 1, true) ~= nil and t4 == e4)
         \\return "ok"
         ,
     }, .{});

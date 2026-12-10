@@ -3207,25 +3207,26 @@ fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
     }
     c.lua_pop(state, 1);
 
-    const to = sendRecipients(state, arena, caller) orelse return pushFailure(state, "not sent: no agent");
-    const send = host.core.send orelse return pushFailure(state, "not sent: no agent runs");
-    const result = send(host.core.ctx, arena, caller, to, &payload, interrupt);
+    const to = sendRecipients(state, arena, caller) orelse
+        return pushResult(state, arena, tools.plainResult(arena, "not sent: no agent", true));
+    const send = host.core.send orelse
+        return pushResult(state, arena, tools.plainResult(arena, "not sent: no agent runs", true));
+    return pushResult(state, arena, send(host.core.ctx, arena, caller, to, &payload, interrupt));
+}
+
+/// Pushes `result, err, text` for a tool call or a message. `result` is the
+/// decoded result data, or the text when there is none. A failure pushes nil.
+fn pushResult(state: State, arena: Allocator, result: tools.Result) c_int {
     if (result.is_error) {
         c.lua_pushnil(state);
+    } else if (result.details_json.len == 0) {
         lua.pushString(state, result.text);
-        if (result.details_json.len > 0) {
-            lua.pushJson(state, jsonOrNull(state, arena, result.details_json));
-            return 3;
-        }
-        return 2;
-    }
-    lua.pushString(state, result.text);
-    if (result.details_json.len > 0) {
-        c.lua_pushnil(state);
+    } else {
         lua.pushJson(state, jsonOrNull(state, arena, result.details_json));
-        return 3;
     }
-    return 1;
+    if (result.is_error) lua.pushString(state, result.text) else c.lua_pushnil(state);
+    lua.pushString(state, result.text);
+    return 3;
 }
 
 fn pushFailure(state: State, text: []const u8) c_int {
@@ -3801,16 +3802,7 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     if (nested.replaced == .itself and result.nested.len > 0) {
         nested.running.nested.appendSlice(arena, result.nested) catch outOfMemory(state);
     }
-    if (result.is_error) {
-        c.lua_pushnil(state);
-    } else if (result.details_json.len == 0) {
-        lua.pushString(state, result.text);
-    } else {
-        lua.pushJson(state, jsonOrNull(state, arena, result.details_json));
-    }
-    if (result.is_error) lua.pushString(state, result.text) else c.lua_pushnil(state);
-    lua.pushString(state, result.text);
-    return 3;
+    return pushResult(state, arena, result);
 }
 
 /// `ctx.tools.<name>.rendercall(args)`: how the tool shows a call with
@@ -14060,12 +14052,12 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
             \\jig.on("run_end", function(ctx)
             \\  step = step + 1
             \\  if step == 1 then
-            \\    assert(ctx.send({ to = 2, text = "one" }) == "sent")
+            \\    assert(select(3, ctx.send({ to = 2, text = "one" })) == "sent")
             \\  elseif step == 2 then
-            \\    assert(ctx.send({ to = { 1, 3 }, text = "two", interrupt = true }) == "sent")
+            \\    assert(select(3, ctx.send({ to = { 1, 3 }, text = "two", interrupt = true })) == "sent")
             \\  elseif step == 3 then
-            \\    local sent, err = ctx.send({ to = 9, text = "three" })
-            \\    assert(sent == nil and err == "not sent to agent 9: there is no agent 9")
+            \\    local sent, err, text = ctx.send({ to = 9, text = "three" })
+            \\    assert(sent == nil and err == "not sent to agent 9: there is no agent 9" and text == err)
             \\  else
             \\    assert(not pcall(ctx.send, { to = "parent", text = "x" }))
             \\    assert(not pcall(ctx.send, { to = 1 }))
@@ -14887,7 +14879,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
             \\user_perms_ok = false
             \\jig.on("run_end", function(ctx)
             \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_job_result == nil then
-            \\    hook_job_result = ctx.send({ to = 1, text = "from hook" })
+            \\    hook_job_result = select(3, ctx.send({ to = 1, text = "from hook" }))
             \\  end
             \\end)
             \\jig.on("ui_attach", function(ctx)
