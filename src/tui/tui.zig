@@ -1582,7 +1582,7 @@ pub const Tui = struct {
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |reported| {
                     defer reported.deinit(self.gpa);
-                    if (reported.details) |details| try self.openSessionInfo(details);
+                    if (reported.details) |details| try self.openSessionInfo(details, reported.usage);
                 },
 
                 .restart => |r| {
@@ -4549,7 +4549,7 @@ pub const Tui = struct {
         }} }, .rename_session);
     }
 
-    fn openSessionInfo(self: *Tui, details: protocol.AgentDetails) !void {
+    fn openSessionInfo(self: *Tui, details: protocol.AgentDetails, usage: ?protocol.UsageReport) !void {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
@@ -4589,7 +4589,7 @@ pub const Tui = struct {
                 try w.print("Model:     {s}\n", .{details.model});
             }
         }
-        if (details.usage) |report| {
+        if (usage) |report| {
             if (report.context_window > 0) {
                 const pct = @as(f64, @floatFromInt(report.context_tokens)) * 100.0 /
                     @as(f64, @floatFromInt(report.context_window));
@@ -5111,7 +5111,7 @@ pub const Tui = struct {
                     return .handled;
                 }
                 const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
-                if (!self.request(.{ .status = .{ .agent = agent, .details = true } }, null)) {
+                if (!self.request(.{ .status = .{ .agent = agent, .details = true, .usage = true } }, null)) {
                     self.gpa.free(agent);
                     try self.notify(busy);
                 }
@@ -11839,6 +11839,7 @@ test "tui.session_info requests the agent's status and shows its details in a di
     try testing.expect(req.method == .status);
     try testing.expectEqualStrings("s1", req.method.status.agent.?);
     try testing.expect(req.method.status.details);
+    try testing.expect(req.method.status.usage);
     try testing.expect(!req.method.status.models);
 
     try harness.apply(.{ .response = .{
@@ -11857,6 +11858,12 @@ test "tui.session_info requests the agent's status and shows its details in a di
             .user_messages = 3,
             .assistant_messages = 3,
             .tool_calls = 5,
+        }, .usage = .{
+            .model = try dupe("fake/fake"),
+            .request = .{ .input = 3 },
+            .session = .{},
+            .context_tokens = 500,
+            .context_window = 1000,
         } } } },
     } });
     const top = tui.dialogs.top() orelse return error.TestUnexpectedResult;
@@ -11865,6 +11872,7 @@ test "tui.session_info requests the agent's status and shows its details in a di
     try testing.expect(std.mem.find(u8, text, "s1") != null);
     try testing.expect(std.mem.find(u8, text, "/tmp/s1.jsonl (2.0 KiB)") != null);
     try testing.expect(std.mem.find(u8, text, "3 prompts") != null);
+    try testing.expect(std.mem.find(u8, text, "Context:   500 / 1000 (50.0%)") != null);
 }
 
 test {

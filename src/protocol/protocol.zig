@@ -653,8 +653,6 @@ pub const AgentDetails = struct {
     tool_calls: u32 = 0,
     tool_results: u32 = 0,
     compactions: u32 = 0,
-    /// The usage of the agent's tree.
-    usage: ?UsageReport = null,
 
     pub fn deinit(self: AgentDetails, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);

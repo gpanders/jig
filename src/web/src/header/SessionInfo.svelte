@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { AgentDetails, Usage } from "../protocol.ts";
+  import type { AgentDetails, Usage, UsageReport } from "../protocol.ts";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
 
@@ -7,6 +7,7 @@
   let loading = $state(false);
   let error = $state("");
   let details = $state<AgentDetails | null>(null);
+  let report = $state<UsageReport | null>(null);
   let copied = $state("");
   let seq = 0;
 
@@ -14,6 +15,7 @@
     const pane = workspace.focused;
     if (!pane?.connection.session) {
       details = null;
+      report = null;
       error = "No active session";
       loading = false;
       return;
@@ -21,7 +23,7 @@
     const req = ++seq;
     loading = true;
     error = "";
-    pane.connection.request("status", { agent: pane.agent, details: true }, (result, err) => {
+    pane.connection.request("status", { agent: pane.agent, details: true, usage: true }, (result, err) => {
       if (req !== seq) return;
       loading = false;
       if (err) {
@@ -29,6 +31,7 @@
         return;
       }
       details = result?.details ?? null;
+      report = result?.usage ?? null;
     });
   }
 
@@ -77,19 +80,19 @@
     } catch {}
   }
 
-  const totalUsage = $derived(details?.usage ? sumUsage(details.usage.session) : null);
+  const totalUsage = $derived(report ? sumUsage(report.session) : null);
   const modelRows = $derived(
-    details?.usage
-      ? Object.entries(details.usage.session).map(([name, usage]) => ({
+    report
+      ? Object.entries(report.session).map(([name, usage]) => ({
           name,
           usage,
-          cost: details?.usage?.costs[name] ?? null,
+          cost: report?.costs[name] ?? null,
         }))
       : [],
   );
   const contextPct = $derived(
-    details?.usage && details.usage.context_window > 0
-      ? ((details.usage.context_tokens / details.usage.context_window) * 100).toFixed(1)
+    report && report.context_window > 0
+      ? ((report.context_tokens / report.context_window) * 100).toFixed(1)
       : null,
   );
 </script>
@@ -186,10 +189,10 @@
           <dd class="mono">{details.model}{#if details.level} · {details.level}{/if}</dd>
         {/if}
 
-        {#if details.usage && details.usage.context_window > 0}
+        {#if report && report.context_window > 0}
           <dt>Context</dt>
           <dd class="nums">
-            {formatCount(details.usage.context_tokens)} / {formatCount(details.usage.context_window)} ({contextPct}%)
+            {formatCount(report.context_tokens)} / {formatCount(report.context_window)} ({contextPct}%)
           </dd>
         {/if}
 
@@ -203,16 +206,16 @@
           {details.agents} {details.agents === 1 ? "agent" : "agents"} ({details.active_agents} active) · {details.total_jobs} {details.total_jobs === 1 ? "job" : "jobs"} ({details.running_jobs} running)
         </dd>
 
-        {#if totalUsage && details.usage}
+        {#if totalUsage && report}
           <dt>Tokens</dt>
           <dd class="nums">
             in {formatCount(totalUsage.input)} · out {formatCount(totalUsage.output)} · cache r {formatCount(totalUsage.cache_read)} / w {formatCount(totalUsage.cache_write)}
           </dd>
 
-          {#if details.usage.cost.usd > 0}
+          {#if report.cost.usd > 0}
             <dt>Cost</dt>
             <dd class="nums">
-              ${details.usage.cost.usd.toFixed(4)}{details.usage.cost.unpriced > 0 ? "+" : ""}
+              ${report.cost.usd.toFixed(4)}{report.cost.unpriced > 0 ? "+" : ""}
             </dd>
           {/if}
         {/if}

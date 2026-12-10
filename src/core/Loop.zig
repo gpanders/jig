@@ -2182,7 +2182,6 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
         .tool_calls = tool_calls,
         .tool_results = tool_results,
         .compactions = compactions,
-        .usage = self.core.usageReport(agent.id),
     };
 }
 
