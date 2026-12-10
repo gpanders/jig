@@ -367,10 +367,22 @@ pub const Job = struct {
 /// The response to `attach`: the state of the session when the UI
 /// attached. The messages after it change that state.
 pub const Attached = struct {
-    session: Session,
+    /// The core's `hash`.
+    hash: []const u8 = "",
     /// The options of the UI, after the `ui_attach` hooks. Empty when the
     /// UI sent none.
     options: Json = .{},
+    snapshot: Snapshot,
+
+    pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
+        owned.deinit(gpa, self);
+    }
+};
+
+/// The state of a session at the time of a response. The messages that
+/// follow the response change it.
+pub const Snapshot = struct {
+    session: Session,
     /// The open dialogs, oldest first.
     dialogs: []const Dialog = &.{},
     /// The agents in the tree and their run states, the root first and each
@@ -381,7 +393,22 @@ pub const Attached = struct {
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
 
-    pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: Snapshot, gpa: std.mem.Allocator) void {
+        owned.deinit(gpa, self);
+    }
+};
+
+/// The result of `status`.
+pub const Status = struct {
+    /// The core's `hash`.
+    hash: []const u8 = "",
+    session: SessionInfo,
+    /// The requested agent's details. Null without an agent id.
+    details: ?AgentDetails = null,
+    /// Null without an agent id.
+    snapshot: ?Snapshot = null,
+
+    pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
 };
@@ -419,8 +446,7 @@ pub const Response = struct {
         /// The core restarts now (`pending = false`) or latched the restart
         /// for the next safe point (`pending = true`, with `reason`).
         restart: RestartResult,
-        status: SessionInfo,
-        session_info: SessionDetails,
+        status: Status,
         stop,
 
         /// The result of a method that returns nothing.
@@ -579,7 +605,7 @@ pub const SessionInfo = struct {
     }
 };
 
-pub const SessionDetails = struct {
+pub const AgentDetails = struct {
     id: []const u8 = "",
     agent: []const u8 = "",
     agent_name: []const u8 = "",
@@ -601,9 +627,10 @@ pub const SessionDetails = struct {
     tool_calls: u32 = 0,
     tool_results: u32 = 0,
     compactions: u32 = 0,
+    /// The usage of the agent's tree.
     usage: ?UsageReport = null,
 
-    pub fn deinit(self: SessionDetails, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: AgentDetails, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
 };
@@ -913,8 +940,10 @@ pub const Request = struct {
         /// restart (`outcome = .pending`), interrupts live work when
         /// `mode = .force`, or cancels a latched wait when `mode = .cancel`.
         restart: RestartRequest,
-        status,
-        session_info: []const u8,
+        /// Reports the session's state. With an agent id, also reports
+        /// the agent's details and a snapshot of the session. Job bodies
+        /// in the snapshot are plain text unless the sender is attached.
+        status: struct { agent: ?[]const u8 = null },
         stop,
     };
 
@@ -953,7 +982,10 @@ pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
         .event => |*event| showToolName(gpa, &event.source),
         .response => |*response| switch (response.outcome) {
             .result => |*result| switch (result.*) {
-                .attach => |attached| for (attached.jobs) |*job| showToolName(gpa, @constCast(&job.tool)),
+                .attach => |attached| for (attached.snapshot.jobs) |*job| showToolName(gpa, @constCast(&job.tool)),
+                .status => |reported| if (reported.snapshot) |snapshot| for (snapshot.jobs) |*job| {
+                    showToolName(gpa, @constCast(&job.tool));
+                },
                 else => {},
             },
             .err => {},

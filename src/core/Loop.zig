@@ -2050,7 +2050,7 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
     };
 }
 
-fn sessionDetails(self: *Loop, agent: *const Node) protocol.SessionDetails {
+fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     const gpa = self.core.gpa;
     const described = agent.describe();
     const id = gpa.dupe(u8, self.core.id) catch return .{};
@@ -2131,14 +2131,29 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.SessionDetails {
 
 /// The state of the session for a UI that attaches. Leaves out what memory
 /// does not hold.
-fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
+fn snapshot(self: *Loop, accept: []const []const u8) protocol.Snapshot {
     const gpa = self.core.gpa;
-    var attached: protocol.Attached = .{ .session = self.describeSession() };
-    attached.usage = self.core.usageReport(self.core.id);
-    attached.dialogs = self.open_dialogs.copies(gpa);
-    attached.agents = self.describeAgents() catch &.{};
-    attached.jobs = self.describeJobs(accept) catch &.{};
-    return attached;
+    return .{
+        .session = self.describeSession(),
+        .usage = self.core.usageReport(self.core.id),
+        .dialogs = self.open_dialogs.copies(gpa),
+        .agents = self.describeAgents() catch &.{},
+        .jobs = self.describeJobs(accept) catch &.{},
+    };
+}
+
+fn status(self: *Loop, reply: Reply, agent_id: ?[]const u8) void {
+    const gpa = self.core.gpa;
+    var result: protocol.Status = .{ .hash = gpa.dupe(u8, protocol.hash) catch "", .session = self.sessionInfo() };
+    if (agent_id) |id| {
+        const agent = self.agentWith(id) orelse {
+            result.deinit(gpa);
+            return self.fail(reply, .unknown_agent);
+        };
+        result.details = self.sessionDetails(agent);
+        result.snapshot = self.snapshot(self.clients.acceptOf(reply.to.serial));
+    }
+    self.answer(reply, .{ .status = result });
 }
 
 fn describeJobs(self: *Loop, accept: []const []const u8) Allocator.Error![]const protocol.Job {
@@ -2809,11 +2824,9 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             defer self.core.gpa.free(req.agent);
             self.handleReplay(reply, req);
         },
-        .status => self.answer(reply, .{ .status = self.sessionInfo() }),
-        .session_info => |id| {
-            defer self.core.gpa.free(id);
-            const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
-            self.answer(reply, .{ .session_info = self.sessionDetails(agent) });
+        .status => |req| {
+            defer if (req.agent) |id| self.core.gpa.free(id);
+            self.status(reply, req.agent);
         },
         .stop => {
             self.answer(reply, .stop);
@@ -3821,8 +3834,11 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
         pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .busy } } } }, .exempt);
         return;
     };
-    var reply = self.snapshot(pending.accept);
-    reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
+    const reply: protocol.Attached = .{
+        .hash = gpa.dupe(u8, protocol.hash) catch "",
+        .options = .{ .text = gpa.dupe(u8, attached.options) catch "" },
+        .snapshot = self.snapshot(pending.accept),
+    };
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
     const notes = copyNotes(gpa, attached.notes) catch &.{};

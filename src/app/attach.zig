@@ -97,7 +97,7 @@ const SessionSlot = struct {
         if (claim_parent != null) self.claim_parent = null;
         self.lock.unlock(self.io);
         if (claim_parent) |parent| {
-            const sid = message.response.outcome.result.attach.session.id;
+            const sid = message.response.outcome.result.attach.snapshot.session.id;
             if (runtime.isSafeName(sid)) {
                 var buf: [std.fs.max_path_bytes]u8 = undefined;
                 if (std.mem.print(&buf, "{s}/{s}", .{ parent, sid })) |dir| {

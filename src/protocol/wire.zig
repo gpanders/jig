@@ -90,14 +90,12 @@ pub fn readRequest(
             const Payload = @FieldType(Request.Method, "attach");
             break :attach .{ .attach = try owned.dupe(gpa, try fromValue(Payload, arena, envelope.params)) };
         },
-        .restart => restart: {
-            if (envelope.params == .null) break :restart .{ .restart = .{} };
-            const Payload = @FieldType(Request.Method, "restart");
-            break :restart .{ .restart = try owned.dupe(gpa, try fromValue(Payload, arena, envelope.params)) };
-        },
         inline else => |known| blk: {
             const Payload = @FieldType(Request.Method, @tagName(known));
             if (Payload == void) break :blk @unionInit(Request.Method, @tagName(known), {});
+            if (comptime allDefault(Payload)) {
+                if (envelope.params == .null) break :blk @unionInit(Request.Method, @tagName(known), .{});
+            }
             break :blk @unionInit(
                 Request.Method,
                 @tagName(known),
@@ -106,6 +104,14 @@ pub fn readRequest(
         },
     };
     return .{ .id = id, .method = method };
+}
+
+fn allDefault(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    for (@typeInfo(T).@"struct".field_attrs) |attrs| {
+        if (attrs.default_value_ptr == null) return false;
+    }
+    return true;
 }
 
 /// Writes one response or notification as one line.
@@ -372,18 +378,24 @@ test "every message is one line and reads back as the same message" {
     } };
     const messages = [_]Message{
         .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{
-            .session = .{ .model = "kimi", .level = .high, .cwd = "/work dir" },
             .options = .{ .text = "{\"cursor\":{\"blink\":false}}" },
-        } } } } },
-        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .session = .{
-            .model = "plain",
-            .level = null,
-            .cwd = "/",
-            .models = &.{
-                .{ .name = "fake/plain" },
-                .{ .name = "fake/wide", .levels = &.{ .off, .high }, .cost = .{ .input = 1.5, .output = 6 } },
+            .snapshot = .{
+                .session = .{ .model = "kimi", .level = .high, .cwd = "/work dir" },
             },
-        } } } } } },
+        } } } } },
+        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{
+            .snapshot = .{
+                .session = .{
+                    .model = "plain",
+                    .level = null,
+                    .cwd = "/",
+                    .models = &.{
+                        .{ .name = "fake/plain" },
+                        .{ .name = "fake/wide", .levels = &.{ .off, .high }, .cost = .{ .input = 1.5, .output = 6 } },
+                    },
+                },
+            },
+        } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{
             .verdict = .allow,
@@ -396,12 +408,14 @@ test "every message is one line and reads back as the same message" {
             .reason = tricky,
         } } } } },
         .{ .response = .{ .id = 17, .outcome = .{ .result = .{ .status = .{
-            .id = "20260102T030405-0123abcd",
-            .cwd = "/work dir",
-            .preview = tricky,
-            .state = .running,
-            .activity = tricky,
-            .jobs = 2,
+            .session = .{
+                .id = "20260102T030405-0123abcd",
+                .cwd = "/work dir",
+                .preview = tricky,
+                .state = .running,
+                .activity = tricky,
+                .jobs = 2,
+            },
         } } } } },
         .{ .response = .{ .id = 20, .outcome = .{ .result = .run_action } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
@@ -613,7 +627,10 @@ test "options and action arguments are JSON values on the wire" {
         .id = 1,
         .outcome = .{
             .result = .{
-                .attach = .{ .session = .{ .model = "", .cwd = "/" }, .options = .{ .text = "{\"a\":[1]}" } },
+                .attach = .{
+                    .options = .{ .text = "{\"a\":[1]}" },
+                    .snapshot = .{ .session = .{ .model = "", .cwd = "/" } },
+                },
             },
         },
     } }));
@@ -683,8 +700,8 @@ test "every request is one line and reads back as the same request" {
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
         },
         .{ .id = 21, .method = .{ .change_dir = .{ .agent = "s", .path = "../work dir" } } },
-        .{ .id = 22, .method = .status },
-        .{ .id = 24, .method = .{ .session_info = "20260102T030405-0123abcd" } },
+        .{ .id = 22, .method = .{ .status = .{} } },
+        .{ .id = 24, .method = .{ .status = .{ .agent = "20260102T030405-0123abcd" } } },
         .{ .id = 23, .method = .{ .stop_job = .{ .id = "s/1" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
@@ -783,12 +800,12 @@ test "a field that the reader does not know is ignored" {
 
     const response = try readMessage(
         testing.allocator,
-        \\{"id":3,"result":{"session":{"model":"m","level":null,"cwd":"/","theme":"dark"}},"took_ms":4}
+        \\{"id":3,"result":{"snapshot":{"session":{"model":"m","level":null,"cwd":"/","theme":"dark"}}},"took_ms":4}
     ,
         test_methods,
     );
     defer response.deinit(testing.allocator);
-    try testing.expectEqualStrings("m", response.response.outcome.result.attach.session.model);
+    try testing.expectEqualStrings("m", response.response.outcome.result.attach.snapshot.session.model);
 
     const request = try readRequest(
         testing.allocator,
@@ -858,7 +875,9 @@ test "a failed allocation while a message is read leaks nothing" {
         .{
             .response = .{
                 .id = 1,
-                .outcome = .{ .result = .{ .attach = .{ .session = .{ .model = "m", .level = .low, .cwd = "/w" } } } },
+                .outcome = .{ .result = .{ .attach = .{
+                    .snapshot = .{ .session = .{ .model = "m", .level = .low, .cwd = "/w" } },
+                } } },
             },
         },
         .{

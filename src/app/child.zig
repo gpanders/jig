@@ -466,7 +466,7 @@ fn rootId(messages: *Messages) ![]const u8 {
     for (messages.events.items) |event| switch (event) {
         .response => |response| switch (response.outcome) {
             .result => |result| if (result == .attach) {
-                id = result.attach.session.id;
+                id = result.attach.snapshot.session.id;
             },
             .err => {},
         },
@@ -801,7 +801,7 @@ test "the built jig serve --stdio is a core that answers a prompt and ends on st
     try tc.attachAndRun("ping");
     try testing.expectEqualStrings(
         "fake/fake",
-        tc.messages.events.items[0].response.outcome.result.attach.session.model,
+        tc.messages.events.items[0].response.outcome.result.attach.snapshot.session.model,
     );
     try testing.expectEqualStrings("pong", try tc.messages.text(tc.arena()));
 
@@ -1333,7 +1333,9 @@ fn serveAttach(io: Io, server: *Io.net.Server) !void {
     var out_buffer: [256]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = .{
-        .session = .{ .id = "s1", .model = "", .cwd = "/" },
+        .snapshot = .{
+            .session = .{ .id = "s1", .model = "", .cwd = "/" },
+        },
     } } };
     try wire.writeMessage(&writer.interface, .{ .response = .{ .id = 0, .outcome = outcome } });
     try writer.interface.flush();
@@ -1427,7 +1429,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try subscribeRoot(core, &messages);
-    try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.session.model);
+    try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.snapshot.session.model);
     try testing.expectEqualStrings(
         "no model can be used; give a provider its key, or add a provider in init.lua",
         messages.events.items[2].notice.text,
@@ -1565,7 +1567,7 @@ test "a core compresses its session file when it ends and a new core goes on wit
         const core = child.sink();
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 1);
-        const session = messages.events.items[0].response.outcome.result.attach.session;
+        const session = messages.events.items[0].response.outcome.result.attach.snapshot.session;
         try testing.expectEqual(Journal.id_len, session.id.len);
         // The second core has no model flag: the session names the model.
         try testing.expectEqualStrings("fake/fake", session.model);
@@ -1603,7 +1605,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
     const core = tc.child.?.sink();
     try tc.attachAndRun("ping");
-    const first = tc.messages.events.items[0].response.outcome.result.attach.session;
+    const first = tc.messages.events.items[0].response.outcome.result.attach.snapshot.session;
 
     try testing.expect(core.send(.{ .id = 2, .method = .{ .restart = .{ .mode = .force } } }));
     try tc.messages.waitFor(.response, 5);
@@ -1621,8 +1623,8 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expect(core.send(.{ .id = 5, .method = .{ .replay = .{ .agent = rep } } }));
     try tc.messages.waitFor(.replay_end, 2);
     const after = tc.messages.events.items[before..];
-    try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.session.id);
-    try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.session.model);
+    try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.snapshot.session.id);
+    try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.snapshot.session.model);
     try testing.expectEqual(.response, std.meta.activeTag(after[1]));
     try testing.expectEqual(.response, std.meta.activeTag(after[2]));
     try testing.expectEqual(.replay_start, std.meta.activeTag(after[3]));
@@ -1648,7 +1650,7 @@ test "built jig reports unusable provider while working with another" {
     try subscribeRoot(core, &tc.messages);
     try testing.expectEqualStrings(
         "fake/fake",
-        tc.messages.events.items[0].response.outcome.result.attach.session.model,
+        tc.messages.events.items[0].response.outcome.result.attach.snapshot.session.model,
     );
     try testing.expectEqualStrings(
         "the provider hosted is not available: HOSTED_ACCOUNT is not set",
@@ -1710,7 +1712,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         messages.collect();
         try testing.expectEqualStrings(
             "fake/fake",
-            messages.events.items[before].response.outcome.result.attach.session.model,
+            messages.events.items[before].response.outcome.result.attach.snapshot.session.model,
         );
         try subscribeRoot(core, &messages);
         if (case == 0) {
@@ -1757,7 +1759,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try subscribeRoot(core, &tc.messages);
     try testing.expectEqualStrings(
         "fake/fake",
-        tc.messages.events.items[0].response.outcome.result.attach.session.model,
+        tc.messages.events.items[0].response.outcome.result.attach.snapshot.session.model,
     );
     try testing.expectEqualStrings("init.lua:7: the rest is skipped", tc.messages.events.items[2].notice.text);
     try testing.expectEqualStrings("loaded", tc.messages.events.items[3].notice.text);
@@ -2091,7 +2093,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try messages.waitFor(.response, 3);
     const sid2 = try arena.dupe(
         u8,
-        messages.events.items[messages.events.items.len - 1].response.outcome.result.attach.session.id,
+        messages.events.items[messages.events.items.len - 1].response.outcome.result.attach.snapshot.session.id,
     );
     const root2 = try arena.print("{s}/jig/{s}", .{ rt, sid2 });
     const launcher2 = try Io.Dir.path.join(arena, &.{ root2, sandbox.launcher_name });
@@ -2110,7 +2112,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try messages.waitFor(.response, 5);
     const sid3 = try arena.dupe(
         u8,
-        messages.events.items[messages.events.items.len - 1].response.outcome.result.attach.session.id,
+        messages.events.items[messages.events.items.len - 1].response.outcome.result.attach.snapshot.session.id,
     );
     const root3 = try arena.print("{s}/jig/{s}", .{ rt, sid3 });
     const launcher3 = try Io.Dir.path.join(arena, &.{ root3, sandbox.launcher_name });

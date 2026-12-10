@@ -199,7 +199,7 @@ pub const SpawnedCore = struct {
         };
         const info = switch (resp.outcome) {
             .result => |res| switch (res) {
-                .status => |s| s,
+                .status => |s| s.session,
                 else => return,
             },
             .err => return,
@@ -249,7 +249,7 @@ pub const SpawnedCore = struct {
         const stdin = self.stdin orelse return false;
         var buf: [128]u8 = undefined;
         var writer = stdin.writerStreaming(self.io, &buf);
-        wire.writeRequest(&writer.interface, .{ .id = req_id, .method = .status }) catch return false;
+        wire.writeRequest(&writer.interface, .{ .id = req_id, .method = .{ .status = .{} } }) catch return false;
         writer.interface.flush() catch return false;
         return true;
     }
@@ -1097,7 +1097,7 @@ const fake_core_script =
     \\n=0
     \\while IFS= read -r _line; do
     \\  n=$((n+1))
-    \\  printf '{"id":%d,"result":{"id":"s1","cwd":"","preview":"","status":{}}}\n' "$n"
+    \\  printf '{"id":%d,"result":{"hash":"","session":{"id":"s1","cwd":"","preview":""}}}\n' "$n"
     \\done
     \\
 ;
@@ -1178,7 +1178,7 @@ fn serveStop(io: Io, server: *Io.net.Server, stopped: *bool) !void {
     var out_buffer: [256]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
     for ([_]protocol.Response.Outcome{
-        .{ .result = .{ .attach = .{ .session = .{ .model = "", .cwd = "/" } } } },
+        .{ .result = .{ .attach = .{ .snapshot = .{ .session = .{ .model = "", .cwd = "/" } } } } },
         .{ .result = .stop },
     }, 1..) |outcome, id| {
         _ = try reader.interface.takeDelimiterInclusive('\n');

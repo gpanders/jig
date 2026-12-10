@@ -274,7 +274,7 @@ const AttachedTarget = struct {
 
         const agent_id = try client.agentIdFor(
             ctx.arena,
-            attached.session.id,
+            attached.snapshot.session.id,
             client.effectiveAgentNum(agent_flag, resolved.agent_num),
         );
         return .{ .ok = .{
@@ -638,8 +638,8 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
     };
     defer opened.deinit(ctx.gpa);
 
-    const details = opened.conn.sessionInfo(ctx.gpa, opened.agent_id, timeout_ms) catch |err|
-        return reportCallError(ctx, opened.conn, "session_info", err);
+    const details = opened.conn.agentDetails(ctx.gpa, opened.agent_id, timeout_ms) catch |err|
+        return reportCallError(ctx, opened.conn, "status", err);
     defer details.deinit(ctx.gpa);
 
     if (opts.json) {
@@ -658,13 +658,13 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
         details.active_agents,
         details.running_jobs,
         details.total_jobs,
-        opened.attached.dialogs.len,
+        opened.attached.snapshot.dialogs.len,
     });
-    for (opened.attached.agents) |snap| {
+    for (opened.attached.snapshot.agents) |snap| {
         const state_str = if (snap.state.started_ms != null) "running" else "idle";
         try ctx.stdout.print("  agent {s} [{s}] {s}\n", .{ snap.agent.id, state_str, snap.agent.title });
     }
-    for (opened.attached.jobs) |job| {
+    for (opened.attached.snapshot.jobs) |job| {
         const st = if (job.status) |s| @tagName(s) else "running";
         try ctx.stdout.print("  job   {s} [{s}] {s}: {s}\n", .{ job.id, st, job.tool, job.summary });
     }
@@ -674,22 +674,22 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
 fn writeInspectJson(
     ctx: *Context,
     opened: *const AttachedTarget,
-    details: protocol.SessionDetails,
+    details: protocol.AgentDetails,
     full: bool,
 ) !void {
     if (full) {
         try writeJsonLine(ctx.stdout, .{
             .socket = opened.socket,
-            .session = opened.attached.session,
+            .session = opened.attached.snapshot.session,
             .details = details,
-            .agents = opened.attached.agents,
-            .jobs = opened.attached.jobs,
-            .dialogs = opened.attached.dialogs,
+            .agents = opened.attached.snapshot.agents,
+            .jobs = opened.attached.snapshot.jobs,
+            .dialogs = opened.attached.snapshot.dialogs,
         });
         return;
     }
-    const compact_jobs = try ctx.arena.alloc(CompactJob, opened.attached.jobs.len);
-    for (opened.attached.jobs, compact_jobs) |job, *dst| {
+    const compact_jobs = try ctx.arena.alloc(CompactJob, opened.attached.snapshot.jobs.len);
+    for (opened.attached.snapshot.jobs, compact_jobs) |job, *dst| {
         dst.* = .{
             .id = job.id,
             .agent = job.agent,
@@ -706,15 +706,15 @@ fn writeInspectJson(
     try writeJsonLine(ctx.stdout, .{
         .socket = opened.socket,
         .session = .{
-            .id = opened.attached.session.id,
-            .cwd = opened.attached.session.cwd,
-            .model = opened.attached.session.model,
-            .level = opened.attached.session.level,
+            .id = opened.attached.snapshot.session.id,
+            .cwd = opened.attached.snapshot.session.cwd,
+            .model = opened.attached.snapshot.session.model,
+            .level = opened.attached.snapshot.session.level,
         },
         .details = details,
-        .agents = opened.attached.agents,
+        .agents = opened.attached.snapshot.agents,
         .jobs = compact_jobs,
-        .dialogs = opened.attached.dialogs,
+        .dialogs = opened.attached.snapshot.dialogs,
     });
 }
 
@@ -800,7 +800,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
     if (!opts.wait) {
         if (opts.json) {
             try writeJsonLine(ctx.stdout, .{
-                .id = opened.attached.session.id,
+                .id = opened.attached.snapshot.session.id,
                 .agent = opened.agent_id,
                 .submitted = true,
                 .bytes = text.len,
@@ -822,7 +822,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 
     if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
-            .id = opened.attached.session.id,
+            .id = opened.attached.snapshot.session.id,
             .agent = opened.agent_id,
             .submitted = true,
             .bytes = text.len,
@@ -1219,7 +1219,7 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
     };
     if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
-            .id = opened.attached.session.id,
+            .id = opened.attached.snapshot.session.id,
             .outcome = @tagName(restart.outcome),
             .reason = restart.reason,
         });
@@ -1227,12 +1227,12 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
     }
     if (restart.reason.len > 0) {
         try ctx.stdout.print("{s}: {s} ({s})\n", .{
-            opened.attached.session.id,
+            opened.attached.snapshot.session.id,
             @tagName(restart.outcome),
             restart.reason,
         });
     } else {
-        try ctx.stdout.print("{s}: {s}\n", .{ opened.attached.session.id, @tagName(restart.outcome) });
+        try ctx.stdout.print("{s}: {s}\n", .{ opened.attached.snapshot.session.id, @tagName(restart.outcome) });
     }
     return exit_ok;
 }
@@ -1275,10 +1275,10 @@ fn cmdStop(ctx: *Context, args: []const []const u8) !u8 {
     owned.deinit(ctx.gpa, res);
 
     if (opts.json) {
-        try writeJsonLine(ctx.stdout, .{ .id = opened.attached.session.id, .stopped = true });
+        try writeJsonLine(ctx.stdout, .{ .id = opened.attached.snapshot.session.id, .stopped = true });
         return exit_ok;
     }
-    try ctx.stdout.print("stopped {s}\n", .{opened.attached.session.id});
+    try ctx.stdout.print("stopped {s}\n", .{opened.attached.snapshot.session.id});
     return exit_ok;
 }
 

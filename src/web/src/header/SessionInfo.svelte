@@ -1,12 +1,12 @@
 <script lang="ts">
-  import type { SessionDetails, Usage } from "../protocol.ts";
+  import type { AgentDetails, Usage } from "../protocol.ts";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
 
   let dialog: HTMLDialogElement;
   let loading = $state(false);
   let error = $state("");
-  let details = $state<SessionDetails | null>(null);
+  let details = $state<AgentDetails | null>(null);
   let copied = $state("");
   let seq = 0;
 
@@ -21,14 +21,14 @@
     const req = ++seq;
     loading = true;
     error = "";
-    pane.connection.request("session_info", pane.agent, (result, err) => {
+    pane.connection.request("status", { agent: pane.agent }, (result, err) => {
       if (req !== seq) return;
       loading = false;
       if (err) {
         error = err.message || err.code;
         return;
       }
-      details = result ?? null;
+      details = result?.details ?? null;
     });
   }
 

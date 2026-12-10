@@ -23,15 +23,18 @@ function setup() {
   };
   const idle = { started_ms: null, ended: null, activity: null, retry: null };
   const attach = (states: AgentSnapshot[] = []) => connection.attached({
-    session: { id: "s", model: "m", level: null, cwd: "/", models: [], vars: null },
+    hash: "",
     options: {},
-    dialogs: [],
-    agents: states.length > 0 ? states : [
-      { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null, ...idle },
-      { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low", ...idle },
-    ],
-    jobs: [],
-    usage: null,
+    snapshot: {
+      session: { id: "s", model: "m", level: null, cwd: "/", models: [], vars: null },
+      dialogs: [],
+      agents: states.length > 0 ? states : [
+        { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null, ...idle },
+        { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low", ...idle },
+      ],
+      jobs: [],
+      usage: null,
+    },
   });
   return { connection, sent, dones, panes, open, attach };
 }

@@ -955,7 +955,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.session.id);
+    const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.snapshot.session.id);
 
     var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
@@ -1008,7 +1008,8 @@ test "after a restart that the core refuses, the core's end reads on" {
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    const root = try testing.allocator.dupe(u8, messages.events.items[0].response.outcome.result.attach.session.id);
+    const attached = messages.events.items[0].response.outcome.result.attach;
+    const root = try testing.allocator.dupe(u8, attached.snapshot.session.id);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{} } }));
     try messages.waitFor(.response, 2);
     try testing.expect(core.send(.{ .id = 2, .method = .{ .interrupt = root } }));
@@ -1110,7 +1111,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    const session = messages.events.items[0].response.outcome.result.attach.session;
+    const session = messages.events.items[0].response.outcome.result.attach.snapshot.session;
     try testing.expectEqualStrings("fake/model", session.model);
     try testing.expect(
         core.send(

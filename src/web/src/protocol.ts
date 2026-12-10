@@ -1,7 +1,7 @@
 // Generated from the Zig protocol types by src/web/protocol_ts.zig.
 // Run `mise run web-types` after changing them.
 
-export const protocolHash = "84b5e662b42be020";
+export const protocolHash = "cea679267ded0777";
 
 export interface ReplayStart { prepend: boolean }
 
@@ -99,7 +99,9 @@ export interface RestartRequest { mode?: RestartRequestMode }
 
 export type RestartRequestMode = "auto" | "force" | "cancel";
 
-export interface Attached { session: Session; options: unknown; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
+export interface Attached { hash: string; options: unknown; snapshot: Snapshot }
+
+export interface Snapshot { session: Session; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
 
 export interface Session { id: string; model: string; level: Level | null; cwd: string; models: Array<SessionChoice>; vars: unknown }
 
@@ -111,11 +113,13 @@ export interface RestartResult { outcome: RestartResultOutcome; reason: string }
 
 export type RestartResultOutcome = "restarting" | "pending" | "cancelled" | "reloaded";
 
+export interface Status { hash: string; session: SessionInfo; details: AgentDetails | null; snapshot: Snapshot | null }
+
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string; jobs: number }
 
 export type SessionInfoState = "idle" | "running" | "waiting" | "failed";
 
-export interface SessionDetails { id: string; agent: string; agent_name: string; title: string; cwd: string; journal_path: string; journal_bytes: number | null; socket_path: string; pid: number; model: string; level: Level | null; clients: number; agents: number; active_agents: number; running_jobs: number; total_jobs: number; user_messages: number; assistant_messages: number; tool_calls: number; tool_results: number; compactions: number; usage: UsageReport | null }
+export interface AgentDetails { id: string; agent: string; agent_name: string; title: string; cwd: string; journal_path: string; journal_bytes: number | null; socket_path: string; pid: number; model: string; level: Level | null; clients: number; agents: number; active_agents: number; running_jobs: number; total_jobs: number; user_messages: number; assistant_messages: number; tool_calls: number; tool_results: number; compactions: number; usage: UsageReport | null }
 
 export interface SessionEntry { id: string; cwd: string; project: string; mtime_ms: number; preview: string; title: string; locked: boolean; live: LiveState | null; activity: string | null; older_core: boolean }
 
@@ -184,8 +188,7 @@ export interface Requests {
   change_dir: { agent: string; path: string };
   sandbox_run: SandboxRun;
   restart: RestartRequest;
-  status: null;
-  session_info: string;
+  status: { agent?: string | null };
   stop: null;
 }
 
@@ -206,7 +209,6 @@ export interface Results {
   change_dir: null;
   sandbox_run: Checked;
   restart: RestartResult;
-  status: SessionInfo;
-  session_info: SessionDetails;
+  status: Status;
   stop: null;
 }

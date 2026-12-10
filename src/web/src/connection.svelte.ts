@@ -167,34 +167,35 @@ export class Connection {
   /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
   attached(result: Attached) {
     const { options, invalid } = readOptions(result.options);
+    const snapshot = result.snapshot;
     if (!app.optionsLoaded) {
       app.options = options;
       app.optionsLoaded = true;
     }
     this.line = null;
-    this.session = result.session;
-    this.connecting = result.session.id;
+    this.session = snapshot.session;
+    this.connecting = snapshot.session.id;
     this.agents = new SvelteMap();
-    this.models = result.session.models;
-    this.#selection = { model: result.session.model, level: result.session.level };
-    this.jobs = new SvelteMap(result.jobs.map((job) => [job.id, { ...job }]));
+    this.models = snapshot.session.models;
+    this.#selection = { model: snapshot.session.model, level: snapshot.session.level };
+    this.jobs = new SvelteMap(snapshot.jobs.map((job) => [job.id, { ...job }]));
     this.runs.clear();
-    for (const snapshot of result.agents) this.#useAgent(snapshot);
+    for (const agent of snapshot.agents) this.#useAgent(agent);
     for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
     for (const feed of this.feeds.values()) {
       const running = this.runs.get(feed.agent)?.started_ms != null;
       if (feed.running !== running) feed.setRunning(running);
     }
-    const main = this.feeds.get(result.session.id);
-    if (main) main.usage = result.usage;
-    for (const dialog of result.dialogs) this.#openDialog(dialog);
+    const main = this.feeds.get(snapshot.session.id);
+    if (main) main.usage = snapshot.usage;
+    for (const dialog of snapshot.dialogs) this.#openDialog(dialog);
     for (const text of invalid) this.note("err", text);
     listSessions().then(() => {
-      const current = sidebar.list.find((entry) => entry.id === result.session.id);
+      const current = sidebar.list.find((entry) => entry.id === snapshot.session.id);
       if (current) expandProject(sessionProject(current));
     });
     this.#live = true;
-    const root = result.session.id;
+    const root = snapshot.session.id;
     for (const feed of this.feeds.values()) {
       if (feed.agent !== root) this.#subscribe(feed);
     }

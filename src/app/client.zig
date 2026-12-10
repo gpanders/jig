@@ -367,11 +367,17 @@ pub const Conn = struct {
         };
     }
 
-    /// Queries the unattached `status` RPC.
+    /// Queries `status` without an agent id and returns the session's state.
     pub fn status(self: *Conn, gpa: Allocator, timeout_ms: ?u64) CallError!protocol.SessionInfo {
-        const res = try self.call(gpa, .status, timeout_ms);
+        const res = try self.call(gpa, .{ .status = .{} }, timeout_ms);
         return switch (res) {
-            .status => |info| info,
+            .status => |result| {
+                var rest = result;
+                const info = rest.session;
+                rest.session = .{};
+                rest.deinit(gpa);
+                return info;
+            },
             else => {
                 owned.deinit(gpa, res);
                 return error.ProtocolError;
@@ -379,16 +385,22 @@ pub const Conn = struct {
         };
     }
 
-    /// Queries `session_info` for `agent_id`.
-    pub fn sessionInfo(
+    /// Queries `status` for `agent_id` and returns the agent's details.
+    pub fn agentDetails(
         self: *Conn,
         gpa: Allocator,
         agent_id: []const u8,
         timeout_ms: ?u64,
-    ) CallError!protocol.SessionDetails {
-        const res = try self.call(gpa, .{ .session_info = agent_id }, timeout_ms);
+    ) CallError!protocol.AgentDetails {
+        const res = try self.call(gpa, .{ .status = .{ .agent = agent_id } }, timeout_ms);
         return switch (res) {
-            .session_info => |details| details,
+            .status => |result| {
+                var rest = result;
+                const details: protocol.AgentDetails = rest.details orelse .{};
+                rest.details = null;
+                rest.deinit(gpa);
+                return details;
+            },
             else => {
                 owned.deinit(gpa, res);
                 return error.ProtocolError;
@@ -707,15 +719,15 @@ pub const Tracker = struct {
             .arena = arena,
             .target = try arena.dupe(u8, protocol.bareId(target)),
         };
-        for (attached.agents) |snap| {
+        for (attached.snapshot.agents) |snap| {
             try self.upsertSnapshot(snap, false);
         }
-        for (attached.jobs) |job| {
+        for (attached.snapshot.jobs) |job| {
             if (job.status == null) {
                 try self.running_jobs.put(arena, try arena.dupe(u8, job.id), {});
             }
         }
-        for (attached.dialogs) |dialog| {
+        for (attached.snapshot.dialogs) |dialog| {
             try self.open_dialogs.put(arena, dialog.id, {});
         }
         return self;
@@ -960,7 +972,7 @@ pub fn startDetached(
         defer attached.deinit(gpa);
         const set_res = try conn.call(
             gpa,
-            .{ .set_title = .{ .agent = attached.session.id, .title = title } },
+            .{ .set_title = .{ .agent = attached.snapshot.session.id, .title = title } },
             default_rpc_timeout_ms,
         );
         owned.deinit(gpa, set_res);
@@ -1154,13 +1166,15 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
         .cwd = "/tmp",
     };
     const attached: protocol.Attached = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
-        .agents = &.{
-            .{ .agent = root_agent, .state = .{ .started_ms = 100 } },
-            .{ .agent = child_agent, .state = .{ .started_ms = 101 } },
-        },
-        .jobs = &.{
-            .{ .id = "s1/1", .agent = "s1", .tool = "bash", .started_ms = 102 },
+        .snapshot = .{
+            .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+            .agents = &.{
+                .{ .agent = root_agent, .state = .{ .started_ms = 100 } },
+                .{ .agent = child_agent, .state = .{ .started_ms = 101 } },
+            },
+            .jobs = &.{
+                .{ .id = "s1/1", .agent = "s1", .tool = "bash", .started_ms = 102 },
+            },
         },
     };
 
@@ -1229,11 +1243,13 @@ fn serveMockStatus(io: Io, server: *Io.net.Server, answer: bool) !void {
     try wire.writeMessage(&writer.interface, .{ .response = .{
         .id = req.id,
         .outcome = .{ .result = .{ .status = .{
-            .id = "mock-1",
-            .cwd = "/tmp",
-            .title = "hello",
-            .state = .idle,
-            .jobs = 2,
+            .session = .{
+                .id = "mock-1",
+                .cwd = "/tmp",
+                .title = "hello",
+                .state = .idle,
+                .jobs = 2,
+            },
         } } },
     } });
     try writer.interface.flush();

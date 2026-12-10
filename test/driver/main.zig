@@ -473,7 +473,8 @@ const Connection = struct {
         const reply = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
         if (reply.object.get("error")) |err| return replyError(err);
         const result = reply.object.get("result") orelse return error.InvalidReply;
-        const agents = result.object.get("agents") orelse return error.InvalidReply;
+        const snapshot = result.object.get("snapshot") orelse return error.InvalidReply;
+        const agents = snapshot.object.get("agents") orelse return error.InvalidReply;
         if (agents != .array) return error.InvalidReply;
         connection.agents = agents.array.items;
         return connection;
@@ -533,7 +534,8 @@ const Connection = struct {
             .{},
         );
         const result = reply.object.get("result") orelse return error.InvalidReply;
-        const current = result.object.get("state") orelse return error.InvalidReply;
+        const session = result.object.get("session") orelse return error.InvalidReply;
+        const current = session.object.get("state") orelse return error.InvalidReply;
         if (current != .string) return error.InvalidReply;
         return std.mem.eql(u8, current.string, "idle") or std.mem.eql(u8, current.string, "failed");
     }

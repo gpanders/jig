@@ -15,42 +15,45 @@
   "line": {
    "id": 1,
    "result": {
-    "session": {
-     "id": "20260101T120000-5e55a1d0",
-     "model": "fake/fake",
-     "level": null,
-     "cwd": "/home/ada/project",
-     "models": [
-      {
-       "name": "fake/fake",
-       "levels": [],
-       "cost": null
-      }
-     ],
-     "vars": null
-    },
+    "hash": "cea679267ded0777",
     "options": null,
-    "dialogs": [],
-    "agents": [
-     {
+    "snapshot": {
+     "session": {
       "id": "20260101T120000-5e55a1d0",
-      "parent": "",
-      "call": "",
-      "name": "default",
-      "title": "",
-      "cwd": "/home/ada/project",
       "model": "fake/fake",
       "level": null,
-      "started_ms": null,
-      "ended": null,
-      "activity": null,
-      "retry": null,
-      "calls": 0,
-      "active_ms": 0
-     }
-    ],
-    "jobs": [],
-    "usage": null
+      "cwd": "/home/ada/project",
+      "models": [
+       {
+        "name": "fake/fake",
+        "levels": [],
+        "cost": null
+       }
+      ],
+      "vars": null
+     },
+     "dialogs": [],
+     "agents": [
+      {
+       "id": "20260101T120000-5e55a1d0",
+       "parent": "",
+       "call": "",
+       "name": "default",
+       "title": "",
+       "cwd": "/home/ada/project",
+       "model": "fake/fake",
+       "level": null,
+       "started_ms": null,
+       "ended": null,
+       "activity": null,
+       "retry": null,
+       "calls": 0,
+       "active_ms": 0
+      }
+     ],
+     "jobs": [],
+     "usage": null
+    }
    }
   }
  },

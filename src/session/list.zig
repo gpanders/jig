@@ -261,7 +261,7 @@ fn hangUpLate(io: Io, stream: Io.net.Stream) void {
 fn askStatus(gpa: Allocator, io: Io, stream: Io.net.Stream) ?protocol.SessionInfo {
     var write_buf: [128]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
-    wire.writeRequest(&writer.interface, .{ .id = 0, .method = .status }) catch return null;
+    wire.writeRequest(&writer.interface, .{ .id = 0, .method = .{ .status = .{} } }) catch return null;
     writer.interface.flush() catch return null;
 
     var read_buf: [4096]u8 = undefined;
@@ -276,7 +276,13 @@ fn askStatus(gpa: Allocator, io: Io, stream: Io.net.Stream) ?protocol.SessionInf
     switch (message) {
         .response => |resp| switch (resp.outcome) {
             .result => |res| switch (res) {
-                .status => |info| return info,
+                .status => |result| {
+                    var rest = result;
+                    const info = rest.session;
+                    rest.session = .{};
+                    rest.deinit(gpa);
+                    return info;
+                },
                 else => {
                     message.deinit(gpa);
                     return null;
@@ -315,7 +321,7 @@ fn serveStatus(io: Io, server: *Io.net.Server, answers: bool) !void {
     }
     var out_buffer: [256]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
-    const outcome: protocol.Response.Outcome = .{ .result = .{ .status = .{ .id = "s1" } } };
+    const outcome: protocol.Response.Outcome = .{ .result = .{ .status = .{ .session = .{ .id = "s1" } } } };
     try wire.writeMessage(&writer.interface, .{ .response = .{ .id = 0, .outcome = outcome } });
     try writer.interface.flush();
 }

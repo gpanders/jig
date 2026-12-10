@@ -1552,29 +1552,29 @@ pub const Tui = struct {
             },
             .result => |result| switch (result) {
                 .attach => |attached| {
-                    var rest = attached;
+                    var rest = attached.snapshot;
                     rest.session = .{ .model = "", .cwd = "" };
-                    rest.options = .{};
                     defer rest.deinit(self.gpa);
                     defer self.gpa.free(attached.options.text);
+                    defer self.gpa.free(attached.hash);
                     self.core_answered = true;
                     const previous = self.session;
-                    self.session = attached.session;
+                    self.session = attached.snapshot.session;
                     defer if (previous) |old| old.deinit(self.gpa);
                     if (previous) |old| try self.showSession(old.id);
                     try self.useOptions(attached.options.text);
                     self.clearVars();
-                    try self.useVars(attached.session.vars.text);
+                    try self.useVars(attached.snapshot.session.vars.text);
                     try self.useSnapshot(&rest);
                     for (self.workspace.feeds.items) |feed| try self.subscribe(feed);
                 },
                 .submit => sent.prompt.?.deinit(self.gpa),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
-                .status => |info| info.deinit(self.gpa),
-                .session_info => |details| {
-                    defer details.deinit(self.gpa);
-                    try self.openSessionInfo(details);
+                .status => |reported| {
+                    defer reported.deinit(self.gpa);
+                    if (reported.details) |details| try self.openSessionInfo(details);
                 },
+
                 .restart => |r| {
                     defer self.gpa.free(r.reason);
                     switch (r.outcome) {
@@ -1695,7 +1695,7 @@ pub const Tui = struct {
 
     /// Shows the state of the session in an attach response, taking ownership
     /// of the fields it transfers from `rest`.
-    fn useSnapshot(self: *Tui, rest: *protocol.Attached) !void {
+    fn useSnapshot(self: *Tui, rest: *protocol.Snapshot) !void {
         const gpa = self.gpa;
         for (self.workspace.feeds.items) |feed| {
             if (feed.available) |old| old.deinit(gpa);
@@ -4533,7 +4533,7 @@ pub const Tui = struct {
         }} }, .rename_session);
     }
 
-    fn openSessionInfo(self: *Tui, details: protocol.SessionDetails) !void {
+    fn openSessionInfo(self: *Tui, details: protocol.AgentDetails) !void {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
@@ -5095,7 +5095,7 @@ pub const Tui = struct {
                     return .handled;
                 }
                 const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
-                if (!self.request(.{ .session_info = agent }, null)) {
+                if (!self.request(.{ .status = .{ .agent = agent } }, null)) {
                     self.gpa.free(agent);
                     try self.notify(busy);
                 }
@@ -5673,7 +5673,9 @@ const Harness = struct {
         self.tui.pane.feed.activity = .{ .timing = .{ .delay_ms = 0 } };
         self.tui.pane.feed.hints_timing = .{ .delay_ms = 0 };
         try self.tui.attach(self.sent.sink());
-        try self.respond(.{ .attach = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } } });
+        try self.respond(.{ .attach = .{
+            .snapshot = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } },
+        } });
         try self.respond(.ok);
         try self.respond(.ok);
     }
@@ -7379,8 +7381,10 @@ test "the TUI takes each agent's run state from the attach response" {
         },
     };
     try harness.respond(.{ .attach = .{
-        .session = .{ .id = try dupe("s"), .model = try dupe("fake"), .cwd = try dupe("/tmp") },
-        .agents = agents,
+        .snapshot = .{
+            .session = .{ .id = try dupe("s"), .model = try dupe("fake"), .cwd = try dupe("/tmp") },
+            .agents = agents,
+        },
     } });
 
     const root = harness.tui.runOf("s");
@@ -7916,11 +7920,15 @@ test "default chrome shows only activity and spinner, and options expand session
     try harness.tui.attach(harness.sent.sink());
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };
-    try harness.respond(.{ .attach = .{ .session = .{
-        .model = try dupe("fake/model"),
-        .cwd = try dupe("/home/u/src"),
-        .models = choices,
-    } } });
+    try harness.respond(.{ .attach = .{
+        .snapshot = .{
+            .session = .{
+                .model = try dupe("fake/model"),
+                .cwd = try dupe("/home/u/src"),
+                .models = choices,
+            },
+        },
+    } });
     try harness.withKey(false, "ctrl+g", "git.status", "");
 
     try expectChrome(arena, harness.tui, &.{}, &.{""});
@@ -8370,7 +8378,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
                 .core = .{ .message = .{
                     .response = .{
                         .id = next.requests.items[0].id,
-                        .outcome = .{ .result = .{ .attach = .{ .session = session } } },
+                        .outcome = .{ .result = .{ .attach = .{ .snapshot = .{ .session = session } } } },
                     },
                 } },
             },
@@ -8595,8 +8603,10 @@ test "TUI attaches with default options and renders with core-returned options" 
     try harness.respond(
         .{
             .attach = .{
-                .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
                 .options = .{ .text = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}") },
+                .snapshot = .{
+                    .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
+                },
             },
         },
     );
@@ -8618,8 +8628,10 @@ test "TUI attaches with default options and renders with core-returned options" 
     try harness.respond(
         .{
             .attach = .{
-                .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
                 .options = .{ .text = try dupe("{\"cursor\":{\"style\":\"square\"}}") },
+                .snapshot = .{
+                    .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
+                },
             },
         },
     );
@@ -8659,8 +8671,10 @@ test "an attach response shows the dialogs of the session" {
     const shown = try testing.allocator.alloc(protocol.Dialog, 1);
     shown[0] = (try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} })).dialog_open;
     try harness.respond(.{ .attach = .{
-        .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
-        .dialogs = shown,
+        .snapshot = .{
+            .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
+            .dialogs = shown,
+        },
     } });
 
     try testing.expect(!tui.dialogs.isEmpty());
@@ -9071,11 +9085,15 @@ fn reattach(harness: *Harness, id: []const u8) !void {
     tui.detach();
     harness.answered = harness.sent.requests.items.len;
     try tui.attach(harness.sent.sink());
-    try harness.respond(.{ .attach = .{ .session = .{
-        .id = try dupe(id),
-        .model = try dupe("fake"),
-        .cwd = try dupe("/tmp"),
-    } } });
+    try harness.respond(.{ .attach = .{
+        .snapshot = .{
+            .session = .{
+                .id = try dupe(id),
+                .model = try dupe("fake"),
+                .cwd = try dupe("/tmp"),
+            },
+        },
+    } });
 }
 
 /// The agents that `harness` subscribed to after its `from`th request.
@@ -11769,7 +11787,7 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
 }
 
-test "tui.session_info requests session details and shows them in a dialog" {
+test "tui.session_info requests the agent's status and shows its details in a dialog" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -11778,12 +11796,12 @@ test "tui.session_info requests session details and shows them in a dialog" {
 
     try testing.expectEqual(.handled, try tui.runUiAction("session_info", ""));
     const req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
-    try testing.expect(req.method == .session_info);
-    try testing.expectEqualStrings("s1", req.method.session_info);
+    try testing.expect(req.method == .status);
+    try testing.expectEqualStrings("s1", req.method.status.agent.?);
 
     try harness.apply(.{ .response = .{
         .id = req.id,
-        .outcome = .{ .result = .{ .session_info = .{
+        .outcome = .{ .result = .{ .status = .{ .session = .{}, .details = .{
             .id = try dupe("s1"),
             .agent = try dupe("s1"),
             .title = try dupe("Demo"),
@@ -11797,7 +11815,7 @@ test "tui.session_info requests session details and shows them in a dialog" {
             .user_messages = 3,
             .assistant_messages = 3,
             .tool_calls = 5,
-        } } },
+        } } } },
     } });
     const top = tui.dialogs.top() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(dialog_view.Source.session_info, top.source);

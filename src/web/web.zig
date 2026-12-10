@@ -1682,14 +1682,14 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         "POST",
         rpc_url,
         host,
-        try arena.print("{{\"id\":9,\"method\":\"session_info\",\"params\":\"{s}\"}}", .{sid}),
+        try arena.print("{{\"id\":9,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\"}}}}", .{sid}),
     );
     try testing.expectEqual(@as(u16, 204), info_before.status);
     const core_pid_before = pid: while (true) {
         const msg = try readSseEventData(arena, &sse_reader.interface, "message");
         if (std.mem.find(u8, msg, "\"id\":9") == null) continue;
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, msg, .{});
-        break :pid parsed.value.object.get("result").?.object.get("pid").?.integer;
+        break :pid parsed.value.object.get("result").?.object.get("details").?.object.get("pid").?.integer;
     };
     try testing.expect(core_pid_before > 0);
 
@@ -1735,14 +1735,14 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         "POST",
         rpc_after,
         host,
-        try arena.print("{{\"id\":10,\"method\":\"session_info\",\"params\":\"{s}\"}}", .{sid}),
+        try arena.print("{{\"id\":10,\"method\":\"status\",\"params\":{{\"agent\":\"{s}\"}}}}", .{sid}),
     );
     try testing.expectEqual(@as(u16, 204), info_after.status);
     const core_pid_after = pid: while (true) {
         const msg = try readSseEventData(arena, &sse_after_reader.interface, "message");
         if (std.mem.find(u8, msg, "\"id\":10") == null) continue;
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, msg, .{});
-        break :pid parsed.value.object.get("result").?.object.get("pid").?.integer;
+        break :pid parsed.value.object.get("result").?.object.get("details").?.object.get("pid").?.integer;
     };
     try testing.expectEqual(core_pid_before, core_pid_after);
 
