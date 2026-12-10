@@ -648,7 +648,6 @@ pub const BinaryFingerprint = struct {
     inode: std.Io.File.INode,
     size: u64,
     mtime_ns: i96,
-    hash: u64,
 
     pub fn capture(io: std.Io, path: []const u8) !BinaryFingerprint {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -658,7 +657,6 @@ pub const BinaryFingerprint = struct {
             .inode = st.inode,
             .size = st.size,
             .mtime_ns = st.mtime.nanoseconds,
-            .hash = try hashFile(io, file),
         };
     }
 
@@ -666,28 +664,7 @@ pub const BinaryFingerprint = struct {
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
         defer file.close(io);
         const st = file.stat(io) catch return false;
-        if (st.inode != self.inode or st.size != self.size) return false;
-        if (st.mtime.nanoseconds == self.mtime_ns) return true;
-        const current = hashFile(io, file) catch return false;
-        return self.hash == current;
-    }
-
-    fn hashFile(io: std.Io, file: std.Io.File) !u64 {
-        var hasher: std.hash.XxHash3 = .init(0);
-        var buf: [64 * 1024]u8 = undefined;
-        var reader = file.reader(io, &buf);
-        while (true) {
-            const slice = reader.interface.take(buf.len) catch |err| switch (err) {
-                error.EndOfStream => {
-                    const rest = reader.interface.buffered();
-                    if (rest.len > 0) hasher.update(rest);
-                    break;
-                },
-                error.ReadFailed => return reader.err orelse error.ReadFailed,
-            };
-            hasher.update(slice);
-        }
-        return hasher.final();
+        return st.inode == self.inode and st.size == self.size and st.mtime.nanoseconds == self.mtime_ns;
     }
 };
 
@@ -1561,7 +1538,7 @@ test "a restart that cannot start the program lets the core's end read on" {
     try testing.expect(end.settled.isSet());
 }
 
-test "BinaryFingerprint detects unchanged, replaced, and modified files" {
+test "BinaryFingerprint detects unchanged, replaced, modified, and touched files" {
     const io = testing.io;
     var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
@@ -1582,6 +1559,12 @@ test "BinaryFingerprint detects unchanged, replaced, and modified files" {
     try testing.expect(fp2.matches(io, bin_path));
     try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = "version-22" });
     try testing.expect(!fp2.matches(io, bin_path));
+
+    const fp3 = try BinaryFingerprint.capture(io, bin_path);
+    const touched = try tmp.dir.openFile(io, "bin", .{ .mode = .read_write });
+    try touched.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    touched.close(io);
+    try testing.expect(!fp3.matches(io, bin_path));
 
     try tmp.dir.deleteFile(io, "bin");
     try testing.expect(!fp2.matches(io, bin_path));
