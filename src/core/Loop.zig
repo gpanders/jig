@@ -2341,22 +2341,32 @@ fn sendUsageAbove(self: *Loop, agent: *const Node) void {
     }
 }
 
-/// Keeps a copy of `message` when it is part of the reply of `agent`.
+/// Keeps a copy of `message` when it is part of the reply of `agent`. Out
+/// of memory makes the subscribers without `stream` stale, so a resync
+/// replays the whole reply from the journal.
 fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
     switch (message) {
         .reply_start => |reply| streaming.time = reply.time,
-        .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch return,
-        .text_delta => |delta| streaming.text.appendSlice(gpa, delta) catch return,
+        .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch
+            self.clients.loseFinished(agent.id, .reply),
+        .text_delta => |delta| streaming.text.appendSlice(gpa, delta) catch
+            self.clients.loseFinished(agent.id, .reply),
         .stream_discard => |discard| {
             streaming.text.shrinkRetainingCapacity(streaming.text.items.len -| discard.text);
             streaming.thinking.shrinkRetainingCapacity(streaming.thinking.items.len -| discard.thinking);
         },
         .tool_call => |call| {
             if (call.parent != null) return;
-            const copy: protocol.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
-            streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
+            const copy: protocol.Message = .{
+                .tool_call = wire.own(@TypeOf(call), gpa, call) catch
+                    return self.clients.loseFinished(agent.id, .tool_call),
+            };
+            streaming.calls.append(gpa, copy) catch {
+                copy.deinit(gpa);
+                self.clients.loseFinished(agent.id, .tool_call);
+            };
         },
         else => {},
     }
