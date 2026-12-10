@@ -49,11 +49,11 @@ jig.tool {
     required = { "action" },
   },
 
-  -- The text for the model, or nil and a message, and details that only
-  -- renderresult gets.
+  -- The result for Lua callers and renderresult, a failure message, and the
+  -- text for the model.
   execute = function(_, args)
     local text, err = run(args)
-    return text, err, { open = open() }
+    return { open = open() }, err, text
   end,
 
   -- What the UI shows after the name of the tool, instead of the raw JSON.
@@ -66,7 +66,7 @@ jig.tool {
   -- The short summary beside the call, and the whole text once the user opens
   -- the call.
   renderresult = function(_, result)
-    if not result.details then return nil, result.text end
-    return string.format("%d open", result.details.open), result.text
+    if type(result.result) ~= "table" then return nil, result.text end
+    return string.format("%d open", result.result.open), result.text
   end,
 }

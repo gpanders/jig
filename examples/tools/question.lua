@@ -84,7 +84,7 @@ jig.tool {
       local prompt = (question.question or ""):gsub(":%s*$", "")
       lines[#lines + 1] = string.format("%s: %s", prompt, table.concat(chosen, ", "))
     end
-    return table.concat(lines, "\n"), nil, { count = #items, items = items }
+    return { count = #items, items = items }, nil, table.concat(lines, "\n")
   end,
 
   rendercall = function(_, args)
@@ -96,9 +96,9 @@ jig.tool {
   end,
 
   renderresult = function(_, result)
-    if not result.details then return nil, result.text end
-    local summary = string.format("%d answered", result.details.count)
-    local items = result.details.items
+    if type(result.result) ~= "table" then return nil, result.text end
+    local summary = string.format("%d answered", result.result.count)
+    local items = result.result.items
     if type(items) ~= "table" or #items == 0 then return summary, result.text end
 
     local spans = {}

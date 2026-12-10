@@ -2533,17 +2533,17 @@ const ToolRun = struct {
         const self: *ToolRun = @ptrCast(@alignCast(ctx));
         if (self.problem != null) return;
         c.lua_settop(state, c.lua_gettop(state) - results + 3);
-        const details_json = if (c.lua_type(state, -1) != c.LUA_TNIL)
-            encode(state, self.arena, -1, "execute")
-        else
-            "";
         const is_error = c.lua_type(state, -2) != c.LUA_TNIL;
-        const shown: c_int = if (is_error) -2 else -3;
-        const text = if (c.lua_type(state, shown) != c.LUA_TNIL) blk: {
+        const has_text = c.lua_type(state, -1) != c.LUA_TNIL;
+        const kind = c.lua_type(state, -3);
+        const plain = kind == c.LUA_TSTRING and !has_text;
+        const details_json = if (kind == c.LUA_TNIL or plain) "" else encode(state, self.arena, -3, "execute");
+        const shown: ?c_int = if (is_error) -2 else if (has_text) -1 else if (plain) -3 else null;
+        const text = if (shown) |index| blk: {
             var len: usize = 0;
-            const raw = c.luaL_tolstring(state, shown, &len);
+            const raw = c.luaL_tolstring(state, index, &len);
             break :blk self.arena.dupe(u8, raw[0..len]) catch outOfMemory(state);
-        } else "";
+        } else details_json;
         self.result = self.made(text, is_error, details_json);
     }
 
@@ -2618,19 +2618,17 @@ const ResultShow = struct {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, renderBase(self.ctx), 1);
         setTools(state, self.host, self.of, .render_result);
-        const details = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(
-            std.json.Value,
-            self.arena,
-            self.details_json,
-            .{},
-        ) catch |err| switch (err) {
-            error.OutOfMemory => outOfMemory(state),
-            else => .null,
-        };
+        const result: std.json.Value = if (self.details_json.len == 0)
+            .{ .string = self.text }
+        else
+            std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => outOfMemory(state),
+                else => .null,
+            };
         c.lua_createtable(state, 0, 2);
         setString(state, "text", self.text);
-        lua.pushJson(state, details);
-        c.lua_setfield(state, -2, "details");
+        lua.pushJson(state, result);
+        c.lua_setfield(state, -2, "result");
         c.lua_callk(state, 2, 2, 0, null);
         const who = "renderresult";
         self.shown = .{
@@ -3795,11 +3793,15 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     if (nested.replaced == .itself and result.nested.len > 0) {
         nested.running.nested.appendSlice(arena, result.nested) catch outOfMemory(state);
     }
-    const details = if (result.details_json.len == 0) .null else jsonOrNull(state, arena, result.details_json);
-    if (result.is_error) c.lua_pushnil(state);
+    if (result.is_error) {
+        c.lua_pushnil(state);
+    } else if (result.details_json.len == 0) {
+        lua.pushString(state, result.text);
+    } else {
+        lua.pushJson(state, jsonOrNull(state, arena, result.details_json));
+    }
+    if (result.is_error) lua.pushString(state, result.text) else c.lua_pushnil(state);
     lua.pushString(state, result.text);
-    if (!result.is_error) c.lua_pushnil(state);
-    lua.pushJson(state, details);
     return 3;
 }
 
@@ -3868,11 +3870,10 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
         },
         .tool => |found| {
             const text = stringField(state, arena, 1, who ++ ": result", "text", true).?;
-            const details = if (c.lua_getfield(
-                state,
-                1,
-                "details",
-            ) <= c.LUA_TNIL) "" else encode(state, arena, -1, who);
+            const details = switch (c.lua_getfield(state, 1, "result")) {
+                c.LUA_TNIL, c.LUA_TNONE, c.LUA_TSTRING => "",
+                else => encode(state, arena, -1, who),
+            };
             const shown = found.render_result.?(found, arena, text, details) catch outOfMemory(state);
             pushShown(state, shown.summary);
             pushBody(state, arena, shown.body);
@@ -6767,7 +6768,7 @@ test "Lua tool exposes schema, receives table args and returns text" {
     }
 }
 
-test "execute returns nil with message/details on soft failure and forwards ctx.tools" {
+test "a failed execute returns its message and keeps its result, and forwards ctx.tools" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -6776,7 +6777,7 @@ test "execute returns nil with message/details on soft failure and forwards ctx.
         try t.init(io, .{});
         defer t.deinit();
         try t.loadClean(
-            \\jig.tool { name = "refuse", execute = function() return nil, "no todo 9", { id = 9 } end }
+            \\jig.tool { name = "refuse", execute = function() return { id = 9 }, "no todo 9" end }
             \\jig.tool { name = "pass", execute = function(ctx, args) return ctx.tools.read.execute({ path =
             \\  "missing.txt"
             \\  }) end }
@@ -7013,8 +7014,8 @@ test "jig.tool extends inherits renderers and plain replacement does not" {
         const path = try t.dir.write("a.txt", "hello\n");
         try t.loadClean(
             \\jig.tool { extends = "read", execute = function(ctx, args)
-            \\  local text, err, details = ctx.tools.read.execute(args)
-            \\  return text and text:upper(), err, details
+            \\  local result, err, text = ctx.tools.read.execute(args)
+            \\  return result, err, text and text:upper()
             \\end }
             \\jig.tool { name = "loud", execute = function(ctx, args) return ctx.tools.read.execute(args) end }
             \\jig.tool { name = "write", execute = function(ctx, args) return ctx.tools.write.execute(args) end }
@@ -7128,7 +7129,7 @@ test "ctx.tools own name renders as replaced tool and defaults to raw without re
             \\  extends = "read",
             \\  rendercall = function(ctx, args) return join("[", ctx.tools.read.rendercall(args), "]") end,
             \\  renderresult = function(ctx, result)
-            \\    local _, body = ctx.tools.plain.renderresult({ text = "raw" })
+            \\    local _, body = ctx.tools.plain.renderresult({ result = "raw", text = "raw" })
             \\    return join(ctx.tools.read.renderresult(result), " ", body[1].bundle["text/plain"])
             \\  end,
             \\}
@@ -7203,13 +7204,13 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
             \\reads = 0
             \\jig.on("tool_call", function(_, call) if call.name == "read" then reads = reads + 1 end end)
             \\jig.tool { name = "read", description = "Reads, loudly.", execute = function(ctx, args)
-            \\  local text, err = ctx.tools.read.execute(args)
-            \\  if not text then return "could not read: " .. err end
+            \\  local _, err, text = ctx.tools.read.execute(args)
+            \\  if err then return "could not read: " .. err end
             \\  return text:upper()
             \\end }
             \\-- A second replacement runs the first one.
             \\jig.tool { name = "read", execute = function(ctx, args)
-            \\  return "[" .. ctx.tools.read.execute(args) .. "]"
+            \\  return "[" .. select(3, ctx.tools.read.execute(args)) .. "]"
             \\end }
         );
         const made = t.builder.registry();
@@ -7323,10 +7324,10 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
         try t.loadClean(
             \\jig.on("tool_call", function(_, call) if call.name == "write" then return "no writing" end end)
             \\jig.tool { name = "probe", execute = function(ctx, args)
-            \\  local text, err, details = ctx.tools.read.execute({ path = args.path })
-            \\  assert(text:find("hello") and err == nil and details.content:find("hello"), err)
-            \\  local failed, message, none = ctx.tools.read.execute({})
-            \\  assert(failed == nil and message:find("invalid arguments for read") and none == nil, message)
+            \\  local result, err, text = ctx.tools.read.execute({ path = args.path })
+            \\  assert(text:find("hello") and err == nil and result.content:find("hello"), err)
+            \\  local failed, message = ctx.tools.read.execute({})
+            \\  assert(failed == nil and message:find("invalid arguments for read"), message)
             \\  local blocked, why = ctx.tools.write.execute({ path = args.path, content = "" })
             \\  assert(blocked == nil and why == "no writing", why)
             \\  assert(ctx.tools.seen.execute() == "hidden {}", ctx.tools.seen.execute())
@@ -7467,7 +7468,7 @@ test "jig.tools returns a fresh schema copy on each access" {
         ),
     );
     try testing.expect(!ran.is_error);
-    try testing.expect(std.mem.find(u8, ran.text, "hi") != null);
+    try testing.expectStringStartsWith(ran.text, "hi\n[exit code 0, elapsed ");
     try testing.expect(std.mem.find(u8, ran.details_json, "\"code\":0") != null);
     try testing.expect(t.call("bash", "{\"command\":5}").is_error);
     const offered = t.builder.registry().find("lookup").?.actions;
@@ -7509,6 +7510,50 @@ fn noopTool(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const
     return tools.plainResult(arena, "", false);
 }
 
+test "a Lua tool's execute and ctx.tools calls return the result first and the model's text last" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.tool { name = "counted", execute = function() return { count = 3 } end }
+            \\jig.tool { name = "said", execute = function() return "done" end }
+            \\jig.tool { name = "both", execute = function() return { n = 1 }, nil, "one" end }
+            \\jig.tool { name = "broken", execute = function() return nil, "failed" end }
+            \\jig.tool { name = "probe", execute = function(ctx)
+            \\  local result, err, text = ctx.tools.counted.execute({})
+            \\  assert(result.count == 3 and err == nil and text == '{"count":3}', tostring(text))
+            \\  result, err, text = ctx.tools.said.execute({})
+            \\  assert(result == "done" and err == nil and text == "done")
+            \\  result, err, text = ctx.tools.both.execute({})
+            \\  assert(result.n == 1 and err == nil and text == "one")
+            \\  result, err, text = ctx.tools.broken.execute({})
+            \\  assert(result == nil and err == "failed")
+            \\  return "probed"
+            \\end }
+        );
+        const counted = t.call("counted", "{}");
+        try testing.expect(!counted.is_error);
+        try testing.expectEqualStrings("{\"count\":3}", counted.text);
+        try testing.expectEqualStrings("{\"count\":3}", counted.details_json);
+        const said = t.call("said", "{}");
+        try testing.expectEqualStrings("done", said.text);
+        try testing.expectEqualStrings("", said.details_json);
+        const both = t.call("both", "{}");
+        try testing.expectEqualStrings("one", both.text);
+        try testing.expectEqualStrings("{\"n\":1}", both.details_json);
+        const broken = t.call("broken", "{}");
+        try testing.expect(broken.is_error);
+        try testing.expectEqualStrings("failed", broken.text);
+        const probe = t.call("probe", "{}");
+        try testing.expect(!probe.is_error);
+        try testing.expectEqualStrings("probed", probe.text);
+    }
+}
+
 test "rendercall and renderresult customize collapsed, open, nil and default tool display" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -7520,15 +7565,15 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
         try t.loadClean(
             \\jig.tool {
             \\  name = "fetch",
-            \\  execute = function(_, args) return "line 1\nline 2", nil, { lines = 2 } end,
+            \\  execute = function(_, args) return { lines = 2 }, nil, "line 1\nline 2" end,
             \\  rendercall = function(ctx, args) return args.url .. " from " .. ctx.cwd end,
-            \\  renderresult = function(_, result) return result.details.lines .. " lines", "all: " .. result.text end,
+            \\  renderresult = function(_, result) return result.result.lines .. " lines", "all: " .. result.text end,
             \\}
             \\jig.tool { name = "plain", execute = function() return "a\nb" end }
             \\jig.tool { name = "both", execute = function() return "" end, rendercall = function(_, args) return
             \\  "a query", "SELECT " .. args.q end }
             \\jig.tool { name = "short", execute = function() return "x" end, renderresult = function(_, result) return
-            \\  result.details == nil and "1 line" end }
+            \\  result.result == result.text and "1 line" end }
             \\jig.tool { name = "quiet", execute = function() return "y" end, rendercall = function() end,
             \\  renderresult =
             \\  function() end }
@@ -9756,7 +9801,7 @@ test "Lua tools declare background mode, run in background as coroutines, and re
             \\  name = "always_bg",
             \\  background = "always",
             \\  execute = function(ctx, args)
-            \\    local text, err = ctx.tools.read.execute({ path = args.path })
+            \\    local _, err, text = ctx.tools.read.execute({ path = args.path })
             \\    if err then return nil, err end
             \\    return "read:" .. text
             \\  end,
@@ -9890,7 +9935,7 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
         \\  actions = bash.actions,
         \\  execute = function(ctx, args)
         \\    if args.check_read then
-        \\      local text, err = ctx.tools.read.execute({ path = args.check_read })
+        \\      local _, err, text = ctx.tools.read.execute({ path = args.check_read })
         \\      assert(not err and text:find("ok"), "helper read must run in foreground")
         \\      args.check_read = nil
         \\    end
@@ -10065,8 +10110,8 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             \\  name = "derived_read",
             \\  extends = "read",
             \\  execute = function(ctx, args)
-            \\    local text, err, details = ctx.tools.read.execute(args)
-            \\    return text and ("DERIVED:" .. text), err, details
+            \\    local result, err, text = ctx.tools.read.execute(args)
+            \\    return result, err, text and ("DERIVED:" .. text)
             \\  end,
             \\}
         );

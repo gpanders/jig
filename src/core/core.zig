@@ -5689,7 +5689,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         defer dir.deinit();
         const file_path = try dir.write("hello.txt", "from nested read\n");
         const script = try arena.print(
-            \\local text, err = jig.tools.read{{ path = "{s}" }}
+            \\local _, err, text = jig.tools.read{{ path = "{s}" }}
             \\assert(err == nil, tostring(err))
             \\print(text:match("^[^\n]+"))
         , .{file_path});
@@ -13600,12 +13600,12 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
         options.session_dir = sessions_dir;
 
         const lua_script =
-            \\local started, err1, info1 = jig.tools.agent__spawn({ title = "step one", prompt = "first" })
+            \\local info1, err1, started = jig.tools.agent__spawn({ title = "step one", prompt = "first" })
             \\assert(err1 == nil, tostring(err1))
             \\assert(info1 and info1.number == 1 and info1.job == 1 and type(info1.agent) == "string")
-            \\local reply1, werr = jig.tools.job__wait({ id = info1.job, timeout = 30 })
+            \\local _, werr, reply1 = jig.tools.job__wait({ id = info1.job, timeout = 30 })
             \\assert(werr == nil, tostring(werr))
-            \\local sent, err2 = jig.tools.agent__message({ to = info1.number, text = "second" })
+            \\local _, err2, sent = jig.tools.agent__message({ to = info1.number, text = "second" })
             \\assert(err2 == nil, tostring(err2))
             \\return started .. "|" .. reply1 .. "|" .. sent
         ;

@@ -207,7 +207,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         "Run Lua 5.5 in a fresh sandboxed VM. `print` streams live. Only printed output and non-nil " ++
             "returns are kept. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
             "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
-            "Tools: `local text, err, details = jig.tools.<name>(args)` (`background = true` detaches). " ++
+            "Tools: `local result, err, text = jig.tools.<name>(args)`. `result` holds the tool's fields, or its " ++
+            "text when it has none. `text` is what the model reads. `background = true` detaches. " ++
             "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
             "`jig.models.text`).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
@@ -313,7 +314,7 @@ fn appendToolSignature(
     } else {
         try out.print(arena, "---@param args {s}\n", .{param_info.type_text});
     }
-    try out.appendSlice(arena, "---@return string? text, string? err, table? details\n");
+    try out.appendSlice(arena, "---@return any result, string? err, string? text\n");
     if (isLuaIdentifier(name)) {
         try out.print(arena, "function jig.tools.{s}(args) end\n", .{name});
     } else {
@@ -1440,25 +1441,25 @@ const Runner = struct {
         if (self.calls_made >= self.limits.calls) {
             const msg = call_arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls}) catch
                 "tool call limit reached";
-            pushResultTriple(state, call_arena, tools.plainResult(call_arena, msg, true));
+            pushSendTriple(state, call_arena, tools.plainResult(call_arena, msg, true));
             return 3;
         }
         const rt = self.ctx.lua_runtime orelse {
-            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
+            pushSendTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
             return 3;
         };
         const ctx_ptr = rt.ctx orelse {
-            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
+            pushSendTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
             return 3;
         };
         const send_fn = rt.send orelse {
-            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: unavailable", true));
+            pushSendTriple(state, call_arena, tools.plainResult(call_arena, "not sent: unavailable", true));
             return 3;
         };
         self.calls_made += 1;
         const allow_self = payload == .event;
         const result = send_fn(ctx_ptr, call_arena, agent_id, to, payload, interrupt, allow_self);
-        pushResultTriple(state, call_arena, result);
+        pushSendTriple(state, call_arena, result);
         return 3;
     }
 
@@ -2140,7 +2141,7 @@ fn executeNestedCall(
     };
 }
 
-fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
+fn pushSendTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
     const details: std.json.Value = if (result.details_json.len == 0)
         .null
     else
@@ -2149,6 +2150,20 @@ fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) vo
     lua.pushString(state, result.text);
     if (!result.is_error) lua.c.lua_pushnil(state);
     lua.pushJson(state, details);
+}
+
+fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
+    if (result.is_error) {
+        lua.c.lua_pushnil(state);
+    } else if (result.details_json.len == 0) {
+        lua.pushString(state, result.text);
+    } else {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch
+            std.json.Value{ .string = result.text };
+        lua.pushJson(state, value);
+    }
+    if (result.is_error) lua.pushString(state, result.text) else lua.c.lua_pushnil(state);
+    lua.pushString(state, result.text);
 }
 
 const PushPoolReplies = struct {
@@ -3071,7 +3086,7 @@ test "lua tool reports syntax error with line number and marks error" {
     try testing.expect(std.mem.find(u8, bad.text, "script:2:") != null);
 }
 
-test "lua tool calls agent tools, supports pcall and non-identifier names, and excludes lua" {
+test "lua tool calls return the result, the failure and the model's text, and exclude lua" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("sample.txt", "first line\nsecond line\n");
@@ -3083,12 +3098,23 @@ test "lua tool calls agent tools, supports pcall and non-identifier names, and e
             return result;
         }
     };
+    const PlainTool = struct {
+        fn exec(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(arena, "plain text", false);
+        }
+    };
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(.{
         .name = "dash-tool",
         .description = "Tool with hyphen.",
         .parameters_json = "{\"type\":\"object\"}",
         .execute = DashTool.exec,
+    });
+    try builder.register(.{
+        .name = "plain",
+        .description = "Tool without a result.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = PlainTool.exec,
     });
     const registry = builder.registry();
     var ctx = dir.context();
@@ -3097,20 +3123,41 @@ test "lua tool calls agent tools, supports pcall and non-identifier names, and e
     const script = try dir.arena().print(
         \\assert(tools == nil and parallel == nil and catalog == nil)
         \\assert(jig.tools.lua == nil, "lua must not be exposed")
-        \\local text, err, details = jig.tools.read{{ path = "{s}", limit = 1 }}
+        \\local result, err, text = jig.tools.read{{ path = "{s}", limit = 1 }}
         \\assert(err == nil, tostring(err))
-        \\assert(type(details) == "table", "expected details table")
+        \\assert(type(result) == "table", "expected a result table")
+        \\assert(result.content:match("^first line"), result.content)
         \\print(text:match("^[^\n]+"))
-        \\local ok, dtext, derr, ddet = pcall(function()
+        \\local ok, dres, derr, dtext = pcall(function()
         \\  return jig.tools["dash-tool"]{{ n = 3 }}
         \\end)
-        \\assert(ok and derr == nil and ddet.ok == true)
+        \\assert(ok and derr == nil and dres.ok == true)
         \\print(dtext)
+        \\local pres, perr, ptext = jig.tools.plain{{}}
+        \\assert(pres == "plain text" and perr == nil and ptext == "plain text")
     , .{path});
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
     const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ first line\ndash:{\"n\":3}\n", result.text);
+}
+
+test "a lua script reads a bash call's output and exit code from its result" {
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+
+    const ran = dir.call("lua", .{
+        .script =
+        \\local result, err, text = jig.tools.bash{ command = "echo hi; exit 3" }
+        \\assert(err == nil, tostring(err))
+        \\assert(result.output == "hi\n", result.output)
+        \\assert(result.code == 3, tostring(result.code))
+        \\assert(text:find("[exit code 3", 1, true), text)
+        \\return "ok"
+        ,
+    });
+    try testing.expect(!ran.is_error);
+    try testing.expectEqualStrings("ok", ran.text);
 }
 
 test "lua tool runs nested calls through tool_call and tool_result hooks" {
@@ -3144,7 +3191,7 @@ test "lua tool runs nested calls through tool_call and tool_result hooks" {
         \\local wtext, werr = jig.tools.write{{ path = "x.txt", content = "no" }}
         \\assert(wtext == nil, "blocked write must return nil text")
         \\print("write_err=" .. werr)
-        \\local rtext, rerr = jig.tools.read{{ path = "{s}" }}
+        \\local _, rerr, rtext = jig.tools.read{{ path = "{s}" }}
         \\assert(rerr == nil, tostring(rerr))
         \\print((rtext:gsub("\n$", "")))
     , .{path});
@@ -3265,8 +3312,7 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
         \\table = nil
         \\local results, errors = jig.parallel(
         \\  function()
-        \\    local t = jig.tools.read{{ path = "{s}" }}
-        \\    return t
+        \\    return jig.tools.read{{ path = "{s}" }}.content
         \\  end,
         \\  function()
         \\    local inner_r, inner_e = jig.parallel(
@@ -3275,7 +3321,7 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
         \\    )
         \\    assert(inner_e[1] == nil)
         \\    assert(inner_e[2]:find("inner boom", 1, true))
-        \\    return inner_r[1]
+        \\    return inner_r[1].content
         \\  end
         \\)
         \\assert(errors[1] == nil and errors[2] == nil)
@@ -3374,15 +3420,15 @@ test "lua tool parallel isolates function errors and supports multi-step functio
     const script = try dir.arena().print(
         \\local results, errors = jig.parallel(
         \\  function()
-        \\    local a = assert(jig.tools.read{{ path = "{s}" }})
-        \\    local b = assert(jig.tools.read{{ path = "{s}" }})
+        \\    local a = assert(jig.tools.read{{ path = "{s}" }}).content
+        \\    local b = assert(jig.tools.read{{ path = "{s}" }}).content
         \\    return a:match("alpha") .. "+" .. b:match("beta")
         \\  end,
         \\  function()
         \\    error("middle failed")
         \\  end,
         \\  function()
-        \\    local b = assert(jig.tools.read{{ path = "{s}" }})
+        \\    local b = assert(jig.tools.read{{ path = "{s}" }}).content
         \\    return b:match("beta")
         \\  end
         \\)
@@ -3781,7 +3827,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             u8,
             desc,
             "---@param args { query: string, limit?: number, mode: \"fast\"|\"exact\" }\n" ++
-                "---@return string? text, string? err, table? details\n" ++
+                "---@return any result, string? err, string? text\n" ++
                 "function jig.tools.search(args) end",
         ) != null,
     );
@@ -3790,7 +3836,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             u8,
             desc,
             "---@param args? table\n" ++
-                "---@return string? text, string? err, table? details\n" ++
+                "---@return any result, string? err, string? text\n" ++
                 "function jig.tools.complex(args) end",
         ) != null,
     );
@@ -4193,10 +4239,10 @@ test "lua tool runs .always background tools synchronously by default and detach
     // Explicit background=true detaches into Jobs and strips the background key from args.
     const bg_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\local text, err, details = jig.tools.always_bg({ msg = "later", background = true })
+        \\local started, err = jig.tools.always_bg({ msg = "later", background = true })
         \\assert(err == nil, tostring(err))
-        \\assert(details and details.job == 1, "expected job id")
-        \\local waited, werr = jig.tools.job__wait({ id = details.job })
+        \\assert(started.job == 1, "expected job id")
+        \\local _, werr, waited = jig.tools.job__wait({ id = started.job })
         \\assert(werr == nil, tostring(werr))
         \\return waited
         ,
@@ -4626,7 +4672,7 @@ test "lua tool keeps parent call_id on child calls when no nested reporter is at
     ctx.nested = null;
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
-        .script = "return assert(jig.tools.probe_id{})",
+        .script = "local _, err, text = jig.tools.probe_id{} assert(err == nil) return text",
     }, .{});
     const res = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!res.is_error);
@@ -4964,7 +5010,7 @@ test "lua tool rejects non-finite or negative timeouts, guards backtracking patt
         .script = .{ .value =
         \\local total = 0
         \\for i = 1, 80 do
-        \\  local text, err, det = jig.tools.big_blob({ i = i, pad = string.rep("z", 4096) })
+        \\  local det, err, text = jig.tools.big_blob({ i = i, pad = string.rep("z", 4096) })
         \\  assert(err == nil and #det.pad == 8192, tostring(err))
         \\  total = total + #text
         \\end

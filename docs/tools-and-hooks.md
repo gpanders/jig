@@ -31,7 +31,7 @@ jig.tool {
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
 
-## Arguments, failures, and details
+## Arguments, failures, and results
 
 `parameters` defines a JSON Schema object. `execute` receives `ctx` and the decoded `args` table:
 
@@ -51,26 +51,26 @@ jig.tool {
 }
 ```
 
-`execute` returns up to three values: `text, err, details`.
+`execute` returns up to three values: `result, err, text`. Calls to a tool from Lua return the same three values, so a wrapper can return the values of the call that it wraps.
 
-- Success: return `text` or `text, nil, details`.
-- Failure: return `nil, message` or `nil, message, details`. Any non-nil second return value marks the call as failed and sends that value as the error text to the model.
+- Success: return `result` or `result, nil, text`. `result` is a string or any value that `jig.json.encode` accepts. Lua callers and `renderresult` receive it.
+- `text` is the text that the model receives. Without `text`, the model receives `result`: a string unchanged, other values encoded as JSON.
+- Failure: return `nil, message` or `result, message`. Any non-nil second return value marks the call as failed and sends that value as the error text to the model.
 - Uncaught Lua errors also produce a failed result with a traceback and skip `renderresult`.
-- `details` is optional data passed through JSON to `renderresult` as `result.details`. The model does not see `details`.
 
 ```lua
 execute = function(_, args)
   local rows, err = query(args.sql)
   if not rows then return nil, err end
-  return format(rows), nil, { count = #rows }
+  return { count = #rows }, nil, format(rows)
 end,
 renderresult = function(_, result)
-  if not result.details then return nil, result.text end
-  return result.details.count .. " rows", result.text
+  if type(result.result) ~= "table" then return nil, result.text end
+  return result.result.count .. " rows", result.text
 end,
 ```
 
-Because a Lua `renderresult` also runs when `execute` returns `nil, err`, check `result.details` before indexing it.
+Because a Lua `renderresult` also runs when `execute` returns `nil, err`, check the type of `result.result` before indexing it.
 
 ## Callback context
 
@@ -113,7 +113,7 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 
 `renderprogress(ctx, info)` receives `{ summary, progress }` while a call runs and returns a one-line segment (or `nil` for default UI rendering).
 
-`renderresult(ctx, result)` receives `{ text, details }` and returns `summary, body` for the result. A plain string `summary` uses the `muted` role.
+`renderresult(ctx, result)` receives `{ result, text }` and returns `summary, body` for the result. A plain string `summary` uses the `muted` role.
 
 Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)). `body` may also be a list of MIME-bundled parts `{ { title = ..., bundle = { ["text/javascript"] = ... } } }`. Standard code MIME types (such as `text/javascript`, `application/json`, `text/x-python`, `text/x-lua`, `text/x-shellscript`, and `text/x-zig`) are highlighted by UIs that accept them. A UI that does not accept the type gets the text as `text/plain`.
 
@@ -138,7 +138,7 @@ Visibility and fallback rules:
 
 Jig registers fifteen built-in tools before `init.lua` runs:
 
-| Tool | Purpose | Actions | `details` fields |
+| Tool | Purpose | Actions | `result` fields |
 | --- | --- | --- | --- |
 | `read` | Read text files (default 2000 lines, 50 KiB cap) or images (PNG, JPEG, GIF, WebP up to 5 MiB). | — | Text: `path`, `content`, `offset`, `last`, `truncated`. Image: `media_type`, `bytes`. |
 | `write` | Create or atomically replace a file. Creates missing parent directories. | — | `path`, `bytes`. |
@@ -168,9 +168,9 @@ Jig tracks text files read with `read` or modified with `write` or `edit` (inclu
 
 `ctx.tools` maps tool names to `{ execute, rendercall, renderresult }`. Tools excluded from the current scope (for example, in a restricted child agent) are `nil`.
 
-- `ctx.tools[name].execute(args?)` runs the tool and returns `text, err, details` without raising. Wrap it in `assert(...)` if you want failures to raise. The call runs through hooks and is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
+- `ctx.tools[name].execute(args?)` runs the tool and returns `result, err, text` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. Wrap it in `assert(...)` if you want failures to raise. The call runs through hooks and is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
-- `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ text = text, details = details })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
+- `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ result = result, text = text })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
 
 ## Extend or replace a built-in tool
 
