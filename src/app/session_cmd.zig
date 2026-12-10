@@ -1619,12 +1619,21 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     });
     try testing.expectEqual(exit_ok, event_quiet.code);
     try testing.expect(std.mem.find(u8, event_quiet.stdout, "\"submitted\":true") != null);
+    const after_quiet = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "status", st.id });
+    try testing.expectEqual(exit_ok, after_quiet.code);
+    try testing.expect(std.mem.find(u8, after_quiet.stdout, "state:    idle") != null);
 
     const event_wake = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "send", st.id, "wake event body", "--event", "ci", "--wait", "--timeout", "10", "--json",
     });
     try testing.expectEqual(exit_ok, event_wake.code);
     try testing.expect(std.mem.find(u8, event_wake.stdout, "\"quiescent\"") != null);
+    const events_tail = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--turns=3", "--json" });
+    try testing.expectEqual(exit_ok, events_tail.code);
+    const quiet_at = std.mem.find(u8, events_tail.stdout, "quiet event body").?;
+    const wake_at = std.mem.find(u8, events_tail.stdout, "wake event body").?;
+    try testing.expect(quiet_at < wake_at);
+    try testing.expect(std.mem.find(u8, events_tail.stdout[quiet_at..wake_at], "\"assistant\"") == null);
 
     const events_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "events", st.id, "--timeout", "0.05",
