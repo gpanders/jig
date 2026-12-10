@@ -687,6 +687,9 @@ pub const Tracker = struct {
     open_dialogs: std.AutoHashMapUnmanaged(u32, void) = .empty,
     reply_buf: std.ArrayList(u8) = .empty,
     saw_target_transition: bool = false,
+    /// Set by `resync` until the replay of the target ends, since the
+    /// replay can hold the reply that the core dropped.
+    resyncing: bool = false,
 
     pub fn init(arena: Allocator, attached: protocol.Attached, target: []const u8) Allocator.Error!Tracker {
         var self: Tracker = .{
@@ -770,11 +773,19 @@ pub const Tracker = struct {
                     self.reply_buf.clearRetainingCapacity();
                 }
             },
+            .resync => {
+                self.resyncing = true;
+                self.reply_buf.clearRetainingCapacity();
+            },
+            .replay_end => {
+                if (std.mem.eql(u8, delivery_agent, self.target)) self.resyncing = false;
+            },
             else => {},
         }
     }
 
     pub fn check(self: *const Tracker, condition: WaitCondition, require_transition: bool) ?WaitOutcome {
+        if (self.resyncing) return null;
         const running_subtree = self.runningInSubtree();
         const jobs = self.running_jobs.count();
         const dialogs = self.open_dialogs.count();
@@ -1202,6 +1213,45 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
     const fail_out = tracker.check(.failed, false).?;
     try testing.expectEqual(WaitReason.failed, fail_out.reason);
     try testing.expectEqualStrings("boom", fail_out.last_error.?);
+}
+
+test "after a resync, Tracker matches only once the target's replay ends, with the replayed reply" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root_agent: protocol.Agent = .{
+        .id = "s1",
+        .parent = "",
+        .call = "",
+        .name = "root",
+        .title = "",
+        .cwd = "/tmp",
+    };
+    const attached: protocol.Attached = .{ .snapshot = .{
+        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+        .agents = &.{.{ .agent = root_agent, .state = .{ .started_ms = 100 } }},
+    } };
+    var tracker = try Tracker.init(arena, attached, "s1");
+    try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
+
+    try tracker.apply(.{ .message = .resync });
+    try tracker.apply(.{ .message = .{ .agent_update = .{
+        .agent = root_agent,
+        .state = .{ .ended = .{ .reason = .completed, .time = 110 } },
+    } } });
+    try testing.expect(tracker.check(.idle, true) == null);
+    try testing.expect(tracker.check(.any, true) == null);
+
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_start = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 105, .thinking = "", .text = "final" } } });
+    try testing.expect(tracker.check(.idle, true) == null);
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_end = .{} } });
+
+    const outcome = tracker.check(.idle, true).?;
+    try testing.expectEqual(WaitReason.idle, outcome.reason);
+    try testing.expectEqualStrings("final", outcome.reply_text);
 }
 
 fn serveMockStatus(io: Io, server: *Io.net.Server, answer: bool) !void {
