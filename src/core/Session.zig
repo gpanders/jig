@@ -479,16 +479,25 @@ pub fn send(self: *const Session, message: protocol.Message) void {
 
 /// Takes lines for the user from the agent's hooks and tools, on any task.
 pub fn notifier(self: *const Session) tools.Notify {
-    return .{ .ctx = @constCast(self), .send = postNotice };
+    return .{ .ctx = @constCast(self), .send = postNotice, .send_bundle = postNoticeBundle };
 }
 
 fn postNotice(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
     const self: *Session = @ptrCast(@alignCast(ctx));
-    self.core.postNotice(self.id, switch (level) {
+    self.core.postNotice(self.id, noticeKind(level), text);
+}
+
+fn postNoticeBundle(ctx: *anyopaque, level: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.core.postNoticeBundle(self.id, noticeKind(level), content_bundle);
+}
+
+fn noticeKind(level: tools.Notify.Level) Notice.Kind {
+    return switch (level) {
         .info => .info,
         .warning => .warning,
         .err => .err,
-    }, text);
+    };
 }
 
 /// Takes the live output of the agent's calls, on any task.
@@ -522,9 +531,8 @@ fn clock(self: *const Session) i64 {
 }
 
 fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
-    // A provider detail can hold server text that is not UTF-8, or end inside a code point.
-    const copy = self.core.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
-    self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    const notice = Notice.initPlain(self.core.gpa, kind, text) catch return;
+    self.send(.{ .notice = notice });
 }
 
 pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {

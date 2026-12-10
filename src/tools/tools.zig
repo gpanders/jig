@@ -405,12 +405,21 @@ pub const Activity = struct {
     set: *const fn (ctx: *anyopaque, text: []const u8) void,
 };
 
-/// Sends a single notification line to the user. Copies retained text.
+/// Sends a single notification to the user. Copies retained content.
 pub const Notify = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, level: Level, text: []const u8) void,
+    send_bundle: ?*const fn (ctx: *anyopaque, level: Level, content_bundle: content.Bundle) void = null,
 
     pub const Level = enum { info, warning, err };
+
+    pub fn bundle(self: Notify, level: Level, content_bundle: content.Bundle) void {
+        if (self.send_bundle) |func| {
+            func(self.ctx, level, content_bundle);
+        } else {
+            self.send(self.ctx, level, content_bundle.plainText());
+        }
+    }
 };
 
 /// An image payload for a model.

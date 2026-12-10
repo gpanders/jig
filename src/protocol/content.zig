@@ -442,6 +442,31 @@ pub const Bundle = struct {
         };
     }
 
+    pub fn plainText(self: Bundle) []const u8 {
+        if (self.plain()) |t| return t;
+        if (self.segments()) |b| return b.text;
+        if (self.markdown()) |m| return m;
+        if (self.diff()) |d| return d;
+        if (self.code()) |c| return c.text;
+        for (self.entries) |entry| switch (entry.value) {
+            .text => |t| return t,
+            .segments => |b| return b.text,
+            .code => |c| return c.text,
+            .json => |raw| return raw,
+        };
+        return "";
+    }
+
+    pub fn initPlain(gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!Bundle {
+        const clean = try gpa.print("{f}", .{std.unicode.fmtUtf8(value)});
+        errdefer gpa.free(clean);
+        const mime = try gpa.dupe(u8, mime_plain);
+        errdefer gpa.free(mime);
+        const entries = try gpa.alloc(Entry, 1);
+        entries[0] = .{ .mime = mime, .value = .{ .text = clean } };
+        return .{ .entries = entries };
+    }
+
     pub fn dupe(self: Bundle, gpa: std.mem.Allocator) std.mem.Allocator.Error!Bundle {
         return deep.dupe(gpa, self);
     }
@@ -581,15 +606,49 @@ pub fn toPlain(arena: std.mem.Allocator, entry: Bundle.Entry) std.mem.Allocator.
     };
 }
 
+pub fn negotiateBundle(
+    gpa: std.mem.Allocator,
+    bundle: Bundle,
+    accept: []const []const u8,
+) std.mem.Allocator.Error!Bundle {
+    if (bundle.entries.len == 0) return .{};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const chosen = bestEntry(bundle.entries, accept);
+    const plain_entry: ?Bundle.Entry = if (chosen) |entry| plain: {
+        if (!std.mem.startsWith(u8, entry.mime, "image/") and
+            !std.mem.eql(u8, entry.mime, mime_html))
+        {
+            break :plain null;
+        }
+        const caption = bundle.get(mime_plain) orelse break :plain null;
+        break :plain .{ .mime = mime_plain, .value = caption };
+    } else plain: {
+        const first = for (bundle.entries) |entry| {
+            if (std.mem.eql(u8, entry.mime, mime_plain)) break entry;
+        } else bundle.entries[0];
+        break :plain .{ .mime = mime_plain, .value = .{ .text = try toPlain(arena, first) } };
+    };
+    var entries: [2]Bundle.Entry = undefined;
+    var count: usize = 0;
+    if (chosen) |entry| {
+        entries[count] = entry.*;
+        count += 1;
+    }
+    if (plain_entry) |entry| {
+        entries[count] = entry;
+        count += 1;
+    }
+    const negotiated: Bundle = .{ .entries = entries[0..count] };
+    return negotiated.dupe(gpa);
+}
+
 pub fn negotiateBody(
     gpa: std.mem.Allocator,
     body: Body,
     accept: []const []const u8,
 ) std.mem.Allocator.Error!Body {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
     const parts = try gpa.alloc(Part, body.len);
     var built: usize = 0;
     errdefer {
@@ -599,33 +658,10 @@ pub fn negotiateBody(
     for (body) |part| {
         if (part.bundle.entries.len == 0) continue;
         if (!part.audience.ui()) continue;
-        const chosen = bestEntry(part.bundle.entries, accept);
-        const plain_entry: ?Bundle.Entry = if (chosen) |entry| plain: {
-            if (!std.mem.startsWith(u8, entry.mime, "image/") and
-                !std.mem.eql(u8, entry.mime, mime_html))
-            {
-                break :plain null;
-            }
-            const caption = part.bundle.get(mime_plain) orelse break :plain null;
-            break :plain .{ .mime = mime_plain, .value = caption };
-        } else plain: {
-            const first = for (part.bundle.entries) |entry| {
-                if (std.mem.eql(u8, entry.mime, mime_plain)) break entry;
-            } else part.bundle.entries[0];
-            break :plain .{ .mime = mime_plain, .value = .{ .text = try toPlain(arena, first) } };
-        };
-        var entries: [2]Bundle.Entry = undefined;
-        var count: usize = 0;
-        if (chosen) |entry| {
-            entries[count] = entry.*;
-            count += 1;
-        }
-        if (plain_entry) |entry| {
-            entries[count] = entry;
-            count += 1;
-        }
-        const negotiated: Part = .{ .title = part.title, .bundle = .{ .entries = entries[0..count] } };
-        parts[built] = try negotiated.dupe(gpa);
+        const bundle = try negotiateBundle(gpa, part.bundle, accept);
+        errdefer bundle.deinit(gpa);
+        const title = if (part.title) |t| try gpa.dupe(u8, t) else null;
+        parts[built] = .{ .title = title, .bundle = bundle };
         built += 1;
     }
     if (built < parts.len) return gpa.realloc(parts, built);
@@ -1316,4 +1352,22 @@ test "negotiateBody skips text/html for wildcard text/* so TUI prefers image/png
     const web_explicit = try negotiateBody(gpa, html_and_png, &.{ mime_html, "text/*", "image/*" });
     defer deinitBody(gpa, web_explicit);
     try testing.expectEqualStrings(mime_html, web_explicit[0].bundle.entries[0].mime);
+}
+
+test "negotiateBundle picks markdown for rich UIs and plain text for plain clients" {
+    const gpa = testing.allocator;
+    const notice: Bundle = .{ .entries = &.{
+        .{ .mime = mime_markdown, .value = .{ .text = "Login: [Sign in](https://example.com/auth)" } },
+        .{ .mime = mime_plain, .value = .{ .text = "Login: https://example.com/auth" } },
+    } };
+
+    const rich = try negotiateBundle(gpa, notice, &.{"text/*"});
+    defer rich.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), rich.entries.len);
+    try testing.expectEqualStrings("Login: [Sign in](https://example.com/auth)", rich.markdown().?);
+
+    const plain_only = try negotiateBundle(gpa, notice, &.{});
+    defer plain_only.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), plain_only.entries.len);
+    try testing.expectEqualStrings("Login: https://example.com/auth", plain_only.plain().?);
 }

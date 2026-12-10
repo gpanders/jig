@@ -1433,12 +1433,12 @@ test "built jig starts without key, reports notice and refuses prompts" {
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.snapshot.session.model);
     try testing.expectEqualStrings(
         "no model can be used; give a provider its key, or add a provider in init.lua",
-        messages.events.items[2].notice.text,
+        messages.events.items[2].notice.text(),
     );
     try testing.expectEqualStrings(
         "the model hosted/big cannot be used: the provider hosted is not available: " ++
             "HOSTED_API_KEY is not set; set it or run `jig auth login hosted`",
-        messages.events.items[3].notice.text,
+        messages.events.items[3].notice.text(),
     );
     try testing.expect(
         core.send(
@@ -1655,7 +1655,7 @@ test "built jig reports unusable provider while working with another" {
     );
     try testing.expectEqualStrings(
         "the provider hosted is not available: HOSTED_ACCOUNT is not set",
-        tc.messages.events.items[2].notice.text,
+        tc.messages.events.items[2].notice.text(),
     );
     try testing.expect(core.send(.{ .id = 1, .method = .{ .send_prompt = try promptFor(&tc.messages, "ping") } }));
     try tc.messages.waitForRunEnds(1);
@@ -1762,8 +1762,8 @@ test "built jig runs init.lua defaults, notices and hooks" {
         "fake/fake",
         tc.messages.events.items[0].response.outcome.result.attach.snapshot.session.model,
     );
-    try testing.expectEqualStrings("init.lua:7: the rest is skipped", tc.messages.events.items[2].notice.text);
-    try testing.expectEqualStrings("loaded", tc.messages.events.items[3].notice.text);
+    try testing.expectEqualStrings("init.lua:7: the rest is skipped", tc.messages.events.items[2].notice.text());
+    try testing.expectEqualStrings("loaded", tc.messages.events.items[3].notice.text());
     try testing.expectEqual(.info, tc.messages.events.items[3].notice.kind);
 
     try testing.expect(core.send(.{ .id = 1, .method = .{ .send_prompt = try promptFor(&tc.messages, "tools") } }));
@@ -1777,7 +1777,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
             try testing.expect(result.is_error);
             blocked += 1;
         },
-        .notice => |notice| ended = ended or std.mem.eql(u8, notice.text, "the run ended"),
+        .notice => |notice| ended = ended or std.mem.eql(u8, notice.text(), "the run ended"),
         else => {},
     };
     try testing.expect(blocked >= 1);
@@ -2264,8 +2264,8 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
             refused += 1;
         },
         .notice => |notice| {
-            told = told or std.mem.eql(u8, notice.text, "the prompt has the policy");
-            problem = problem or std.mem.eql(u8, notice.text, "the sandbox pattern  is not used: it is empty");
+            told = told or std.mem.eql(u8, notice.text(), "the prompt has the policy");
+            problem = problem or std.mem.eql(u8, notice.text(), "the sandbox pattern  is not used: it is empty");
         },
         else => {},
     };
@@ -2355,9 +2355,11 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     var told: ?[]const u8 = null;
     for (tc.messages.events.items) |event| switch (event) {
         .notice => |notice| {
-            if (std.mem.eql(u8, notice.text, "sandbox") or std.mem.eql(u8, notice.text, "none")) told = notice.text;
-            try testing.expect(!std.mem.startsWith(u8, notice.text, "missing"));
-            try testing.expect(std.mem.find(u8, notice.text, "no sandbox for commands") == null);
+            if (std.mem.eql(u8, notice.text(), "sandbox") or std.mem.eql(u8, notice.text(), "none")) {
+                told = notice.text();
+            }
+            try testing.expect(!std.mem.startsWith(u8, notice.text(), "missing"));
+            try testing.expect(std.mem.find(u8, notice.text(), "no sandbox for commands") == null);
         },
         else => {},
     };
@@ -2390,8 +2392,8 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     tc.messages.collect();
     var told: ?[]const u8 = null;
     for (tc.messages.events.items) |event| switch (event) {
-        .notice => |notice| if (std.mem.endsWith(u8, notice.text, "docs")) {
-            told = notice.text;
+        .notice => |notice| if (std.mem.endsWith(u8, notice.text(), "docs")) {
+            told = notice.text();
         },
         else => {},
     };
@@ -2450,12 +2452,12 @@ test "built jig includes context files and skills in prompt and warns on duplica
     var duplicate = false;
     for (tc.messages.events.items) |event| switch (event) {
         .notice => |notice| {
-            errdefer std.debug.print("{s}\n", .{notice.text});
-            try testing.expect(!std.mem.startsWith(u8, notice.text, "missing: "));
-            try testing.expect(!std.mem.eql(u8, notice.text, "both skills"));
-            if (std.mem.startsWith(u8, notice.text, "the skill demo is in more than one place; using ")) {
+            errdefer std.debug.print("{s}\n", .{notice.text()});
+            try testing.expect(!std.mem.startsWith(u8, notice.text(), "missing: "));
+            try testing.expect(!std.mem.eql(u8, notice.text(), "both skills"));
+            if (std.mem.startsWith(u8, notice.text(), "the skill demo is in more than one place; using ")) {
                 duplicate = true;
-                try testing.expect(std.mem.find(u8, notice.text, "/data/jig/skills/demo/SKILL.md, not ") != null);
+                try testing.expect(std.mem.find(u8, notice.text(), "/data/jig/skills/demo/SKILL.md, not ") != null);
             }
         },
         else => {},

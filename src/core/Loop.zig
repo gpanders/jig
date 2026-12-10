@@ -163,7 +163,7 @@ const Clients = struct {
     };
 
     fn freeNotes(gpa: Allocator, notes: []const Notice) void {
-        for (notes) |note| gpa.free(note.text);
+        for (notes) |note| note.content.deinit(gpa);
         gpa.free(notes);
     }
 
@@ -639,6 +639,11 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, disp.parts);
                 disp.parts = filtered;
             },
+            .notice => |*notice| {
+                const filtered = tools.content.negotiateBundle(gpa, notice.content, accept) catch return out;
+                notice.content.deinit(gpa);
+                notice.content = filtered;
+            },
             .actions => |list| {
                 const filtered = actions.filterForUi(
                     gpa,
@@ -672,6 +677,12 @@ const Clients = struct {
         const accept = self.acceptOf(peer.serial);
         var copy = try wire.own(protocol.Message, gpa, message);
         errdefer copy.deinit(gpa);
+        if (copy == .notice) {
+            const filtered = try tools.content.negotiateBundle(gpa, copy.notice.content, accept);
+            copy.notice.content.deinit(gpa);
+            copy.notice.content = filtered;
+            return copy;
+        }
         const body_ptr: *tools.content.Body = switch (copy) {
             .tool_call => |*v| &v.body,
             .tool_result => |*v| &v.body,
@@ -1519,7 +1530,13 @@ pub fn main(core: *Core, root: *Session) void {
     self.tree.init(core.gpa, &root_agent);
     defer self.tree.deinit();
     self.restoreChildren();
-    for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
+    for (core.startup_events) |event| {
+        const copy = event.content.dupe(core.gpa) catch {
+            self.lose(self.rootAgent(), .notice);
+            continue;
+        };
+        self.send(.{ .notice = .{ .kind = event.kind, .content = copy } });
+    }
     defer root_agent.streaming.deinit(core.gpa);
     defer root_agent.clearDisplays(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
@@ -2312,7 +2329,7 @@ fn observe(self: *Loop, agent: *const Node, message: protocol.Message) void {
 /// Keeps the first error of the run of `agent` for its `idle`.
 fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
     if (notice.kind != .err or !agent.isActive() or agent.failure != null) return;
-    agent.failure = self.core.gpa.dupe(u8, notice.text) catch return;
+    agent.failure = self.core.gpa.dupe(u8, notice.text()) catch return;
 }
 
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
@@ -3167,7 +3184,13 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
         }
     }
 
-    for (ready.notices) |notice| self.sendNotice(notice.kind, notice.text);
+    for (ready.notices) |notice| {
+        const copy = notice.content.dupe(self.core.gpa) catch {
+            self.lose(self.rootAgent(), .notice);
+            continue;
+        };
+        self.send(.{ .notice = .{ .kind = notice.kind, .content = copy } });
+    }
     if (self.refreshCustomActions()) {
         for (self.tree.all()) |agent| self.sendActions(agent);
     }
@@ -3232,8 +3255,8 @@ fn finishUiReload(self: *Loop, reloaded: Core.UiReloaded) void {
             } else |_| ui.peer.lose(.ui_options);
         }
         for (reloaded.notices) |notice| {
-            if (gpa.dupe(u8, notice.text)) |text| {
-                ui.peer.send(.{ .notice = .{ .kind = notice.kind, .text = text } }, .exempt);
+            if (tools.content.negotiateBundle(gpa, notice.content, ui.accept)) |bundle| {
+                ui.peer.send(.{ .notice = .{ .kind = notice.kind, .content = bundle } }, .exempt);
             } else |_| ui.peer.lose(.notice);
         }
         return;
@@ -3994,11 +4017,11 @@ fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes")) Allocato
     const copies = try gpa.alloc(Notice, notes.len);
     var done: usize = 0;
     errdefer {
-        for (copies[0..done]) |copy| gpa.free(copy.text);
+        for (copies[0..done]) |copy| copy.content.deinit(gpa);
         gpa.free(copies);
     }
     for (notes, copies) |note, *copy| {
-        copy.* = .{ .kind = note.kind, .text = try gpa.dupe(u8, note.text) };
+        copy.* = .{ .kind = note.kind, .content = try note.content.dupe(gpa) };
         done += 1;
     }
     return copies;
@@ -4031,7 +4054,13 @@ fn sendUiNotes(self: *Loop, peer: Peer) void {
     defer Clients.freeNotes(gpa, notes);
     const before = self.clients.focus(peer, null);
     defer self.clients.unfocus(before);
-    for (notes) |note| self.sendNotice(note.kind, note.text);
+    for (notes) |note| {
+        const copy = note.content.dupe(gpa) catch {
+            self.lose(self.rootAgent(), .notice);
+            continue;
+        };
+        self.send(.{ .notice = .{ .kind = note.kind, .content = copy } });
+    }
 }
 
 /// A copy of the session for a UI. Empty when memory runs out, because
@@ -5795,18 +5824,19 @@ fn agentFile(self: *Loop, id: []const u8) ?std.Io.File {
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
-    const copy = self.core.gpa.dupe(u8, text) catch return self.lose(self.rootAgent(), .notice);
-    self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    const notice = Notice.initPlain(self.core.gpa, kind, text) catch return self.lose(self.rootAgent(), .notice);
+    self.send(.{ .notice = notice });
 }
 
 fn sendNoticeTo(self: *Loop, agent: *const Node, kind: Notice.Kind, text: []const u8) void {
     const gpa = self.core.gpa;
-    const copy = gpa.dupe(u8, text) catch return self.lose(agent, .notice);
+    var notice = Notice.initPlain(gpa, kind, text) catch return self.lose(agent, .notice);
     const about = listOf(gpa, agent.id) catch {
-        gpa.free(copy);
+        notice.content.deinit(gpa);
         return self.lose(agent, .notice);
     };
-    self.sendTo(agent, .{ .notice = .{ .kind = kind, .text = copy, .agents = about } });
+    notice.agents = about;
+    self.sendTo(agent, .{ .notice = notice });
 }
 
 /// A list that holds a copy of `id`.

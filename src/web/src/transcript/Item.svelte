@@ -1,6 +1,10 @@
 <script lang="ts">
+  import Block from "../Block.svelte";
   import { usePane } from "../context.ts";
   import { agentNumber } from "../ids.ts";
+  import { linkifyParts } from "../links.ts";
+  import type { Block as ProtocolBlock } from "../protocol.ts";
+  import { markdown } from "../render.ts";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import Body from "./Body.svelte";
@@ -71,7 +75,21 @@
 {:else if item.kind === "group"}
   <ToolGroup group={item} />
 {:else if item.kind === "notice"}
-  <div class="notice {item.level}">{item.text}</div>
+  {@const md = typeof item.content["text/markdown"] === "string" ? item.content["text/markdown"] : null}
+  {@const segs = (item.content["application/vnd.jig.segments+json"] as ProtocolBlock | undefined) ?? null}
+  {#if md}
+    <div class="notice {item.level} md">{@html markdown.render(md)}</div>
+  {:else if segs && segs.runs.length > 0}
+    <div class="notice {item.level}"><Block block={segs} /></div>
+  {:else}
+    <div class="notice {item.level}">
+      {#each linkifyParts(item.text) as part, index (index)}{#if part.href}<a
+            href={part.href}
+            target="_blank"
+            rel="noopener noreferrer">{part.text}</a
+          >{:else}{part.text}{/if}{/each}
+    </div>
+  {/if}
 {:else if item.kind === "divider"}
   <div class="divider">{item.text}</div>
 {:else if item.kind === "display"}
@@ -136,6 +154,15 @@
   .thinking { color: var(--muted); font-style: italic; white-space: pre-wrap; overflow-wrap: anywhere; }
   .thinking > summary { cursor: pointer; font-style: normal; font-size: var(--small); }
   .notice { color: var(--muted); font-size: var(--small); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .notice.md { white-space: normal; }
+  .notice.md :global(p) { margin: 0; }
+  .notice.md :global(p + p) { margin-top: 4px; }
+  .notice a, .notice.md :global(a) {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    overflow-wrap: anywhere;
+  }
   .notice.err { color: var(--error); }
   .notice.warning { color: var(--warning); }
   .event { color: var(--hint); font-size: var(--small); overflow-wrap: anywhere; }

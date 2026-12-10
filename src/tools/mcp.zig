@@ -884,6 +884,11 @@ const Connection = struct {
         target.send(target.ctx, kind, text);
     }
 
+    fn notifyBundle(self: *const Connection, kind: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+        const target = self.owner.notify orelse return;
+        target.bundle(kind, content_bundle);
+    }
+
     fn fail(self: *Connection, why: []const u8) void {
         self.notify(.err, "the MCP server {s} cannot be used: {s}", .{ self.name, why });
         self.enter(.failed);
@@ -1023,9 +1028,18 @@ const Connection = struct {
             diagnostics,
         );
         defer flow.deinit();
-        self.notify(.info, "MCP server {s} requires login: {s}", .{ self.name, flow.authorization_url });
         var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch.deinit();
+        const arena = scratch.allocator();
+        const plain = try arena.print("MCP server {s} requires login: {s}", .{ self.name, flow.authorization_url });
+        const md = try arena.print(
+            "MCP server {s} requires login: [Sign in]({s})",
+            .{ self.name, flow.authorization_url },
+        );
+        self.notifyBundle(.info, .{ .entries = &.{
+            .{ .mime = tools.content.mime_markdown, .value = .{ .text = md } },
+            .{ .mime = tools.content.mime_plain, .value = .{ .text = plain } },
+        } });
         const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
         const stored = try flow.waitAndExchange(
             scratch.allocator(),

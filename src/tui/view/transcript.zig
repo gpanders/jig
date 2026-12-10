@@ -188,7 +188,15 @@ fn keyOf(
             key.texts[0] = thinking.text.items;
             key.open = thinking.open;
         },
-        .notice => |notice| key.texts[0] = notice.text,
+        .notice => |notice| {
+            key.texts[0] = notice.text();
+            key.revision = if (notice.content.markdown() != null)
+                1
+            else if (notice.content.segments() != null)
+                2
+            else
+                0;
+        },
         .compaction => |done| {
             var hasher = std.hash.Wyhash.init(0);
             std.hash.autoHash(&hasher, done.tokens_before);
@@ -312,7 +320,7 @@ pub const Heights = struct {
             .user => |*user| .{ user.prompt.text, true },
             .assistant => |*reply| .{ reply.text.items, true },
             .thinking => |*thinking| .{ thinking.text.items, thinking.open },
-            .notice => |*notice| .{ notice.text, true },
+            .notice => |*notice| .{ notice.text(), true },
             .compaction => .{ "", true },
             .event => |*event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
             .display => |*disp| .{ if (disp.expanded.text.len > 0) disp.expanded.text else disp.title, disp.open },
@@ -1005,12 +1013,30 @@ const Item = struct {
                     .warning => self.theme.notice_warning,
                     .info => self.theme.notice_info,
                 };
-                const segments = try view_text.linkSegments(
-                    arena,
-                    notice.text,
-                    style,
-                    view_theme.merge(style, self.theme.link),
-                );
+                if (notice.content.markdown()) |md| {
+                    return try gutters.gutter(
+                        arena,
+                        null,
+                        try view_markdown.widget(
+                            arena,
+                            md,
+                            self.theme,
+                            self.transcript.languages,
+                            style,
+                            .keep,
+                            self.sources,
+                        ),
+                    );
+                }
+                const segments = if (notice.content.segments()) |block|
+                    try view_text.segmentsOfBase(arena, block, self.theme, style)
+                else
+                    try view_text.linkSegments(
+                        arena,
+                        notice.text(),
+                        style,
+                        view_theme.merge(style, self.theme.link),
+                    );
                 return try gutters.gutter(
                     arena,
                     null,
@@ -2512,7 +2538,7 @@ test "a notice that only informs is dim" {
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(testing.allocator, .{
-        .notice = .{ .kind = .info, .text = try testing.allocator.dupe(u8, "kimi") },
+        .notice = try protocol.Notice.initPlain(testing.allocator, .info, "kimi"),
     });
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const cell = cellAt(try item.widget().draw(context(arena, 10)), 2, 0).?;
@@ -2571,13 +2597,12 @@ test "a notice wraps across lines and links URLs with OSC 8" {
     const url = "https://example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcall" ++
         "back";
     try owned.items.append(testing.allocator, .{
-        .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "a long message\nsecond line") },
+        .notice = try protocol.Notice.initPlain(testing.allocator, .err, "a long message\nsecond line"),
     });
+    const login_plain = try testing.allocator.print("MCP server work requires login: {s}.", .{url});
+    defer testing.allocator.free(login_plain);
     try owned.items.append(testing.allocator, .{
-        .notice = .{
-            .kind = .info,
-            .text = try testing.allocator.print("MCP server work requires login: {s}.", .{url}),
-        },
+        .notice = try protocol.Notice.initPlain(testing.allocator, .info, login_plain),
     });
 
     const first = try arena.create(Item);
@@ -2614,6 +2639,27 @@ test "a notice wraps across lines and links URLs with OSC 8" {
         }
     }
     try testing.expectEqualStrings(url, linked.items);
+
+    const md_text = try arena.print("MCP server work requires login: [Sign in]({s})", .{url});
+    const md_bundle: protocol.Bundle = .{ .entries = &.{
+        .{ .mime = "text/markdown", .value = .{ .text = md_text } },
+    } };
+    try owned.items.append(testing.allocator, .{
+        .notice = .{ .kind = .info, .content = try md_bundle.dupe(testing.allocator) },
+    });
+    const third = try arena.create(Item);
+    third.* = .{ .transcript = &owned, .index = 2, .separator = false };
+    const third_surface = try third.widget().draw(context(arena, 60));
+    var md_linked: std.ArrayList(u8) = .empty;
+    for (0..third_surface.size.height) |row| {
+        for (0..third_surface.size.width) |col| {
+            const cell = cellAt(third_surface, @intCast(col), @intCast(row)) orelse continue;
+            if (cell.link.uri.len == 0) continue;
+            try testing.expectEqualStrings(url, cell.link.uri);
+            try md_linked.appendSlice(arena, cell.char.grapheme);
+        }
+    }
+    try testing.expectEqualStrings("Sign in", md_linked.items);
 }
 
 test "a long reply and an expanded long tool result draw every line" {

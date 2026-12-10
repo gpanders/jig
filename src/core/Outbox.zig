@@ -519,7 +519,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
     outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
-    outbox.put(null, .{ .notice = .{ .kind = .info, .text = dupe("dropped") } }, .limited);
+    outbox.put(null, .{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "dropped") }, .limited);
     outbox.put(null, .{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
     outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
@@ -587,7 +587,7 @@ test "a client that refuses a message is reported gone once" {
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
     outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
     outbox.put(null, .{ .replay_end = .{} }, .limited);
-    outbox.put(null, .{ .notice = .{ .kind = .info, .text = dupe("lost") } }, .limited);
+    outbox.put(null, .{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "lost") }, .limited);
     outbox.close();
     outbox.write();
     outbox.destroy();

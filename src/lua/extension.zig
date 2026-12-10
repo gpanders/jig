@@ -6522,8 +6522,6 @@ fn convertWithLua(
 fn notify(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    var len: usize = 0;
-    const text = c.luaL_checklstring(state, 1, &len)[0..len];
     const level: tools.Notify.Level = switch (c.luaL_checkoption(
         state,
         2,
@@ -6534,6 +6532,36 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
         1 => .warning,
         else => .err,
     };
+    if (c.lua_type(state, 1) == c.LUA_TTABLE) {
+        const arena = host.jobArena();
+        const content_bundle: tools.content.Bundle = if (c.lua_rawlen(state, 1) > 0) blk: {
+            const spans = readTextSegment(state, arena, 1, "jig.notify");
+            const block = tools.content.Block.init(arena, spans) catch outOfMemory(state);
+            const entries = arena.dupe(tools.content.Bundle.Entry, &.{
+                .{ .mime = tools.content.mime_segments, .value = .{ .segments = block } },
+            }) catch outOfMemory(state);
+            break :blk .{ .entries = entries };
+        } else blk: {
+            const encoded = encode(state, arena, 1, "jig.notify");
+            break :blk std.json.parseFromSliceLeaky(
+                tools.content.Bundle,
+                arena,
+                encoded,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => outOfMemory(state),
+                else => lua.raise(state, "jig.notify: invalid MIME bundle", .{}),
+            };
+        };
+        if (host.sink) |sink| {
+            sink.bundle(level, content_bundle);
+        } else {
+            host.note(level, "{s}", .{content_bundle.plainText()}) catch outOfMemory(state);
+        }
+        return 0;
+    }
+    var len: usize = 0;
+    const text = c.luaL_checklstring(state, 1, &len)[0..len];
     if (host.sink) |sink| {
         sink.send(sink.ctx, level, text);
     } else {
@@ -12442,7 +12470,7 @@ test "Lua tool and hook participate in an agent run" {
             },
             try log.tags(arena),
         );
-        try testing.expectEqualStrings("adding", log.events.items[8].notice.text);
+        try testing.expectEqualStrings("adding", log.events.items[8].notice.text());
         try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[8].notice.kind);
         try testing.expect(!log.events.items[9].tool_result.is_error);
     }
@@ -15298,4 +15326,44 @@ test "extension tool calling ctx.tools.job__wait unwinds cleanly on restart yiel
     var where_buf: [64]u8 = undefined;
     try testing.expectEqualStrings("job__wait", restart_point.where(testing.io, &where_buf));
     try t.loadClean("assert(after_wait == false)");
+}
+
+test "jig.notify forwards MIME bundles and styled segments to sink.bundle" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    const Capture = struct {
+        const Self = @This();
+        gpa: Allocator,
+        bundles: std.ArrayList(tools.content.Bundle) = .empty,
+
+        fn send(_: *anyopaque, _: tools.Notify.Level, _: []const u8) void {}
+
+        fn sendBundle(ctx: *anyopaque, _: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const copy = content_bundle.dupe(self.gpa) catch return;
+            self.bundles.append(self.gpa, copy) catch copy.deinit(self.gpa);
+        }
+    };
+    var cap: Capture = .{ .gpa = testing.allocator };
+    defer {
+        for (cap.bundles.items) |b| b.deinit(testing.allocator);
+        cap.bundles.deinit(testing.allocator);
+    }
+
+    t.host.sink = .{ .ctx = &cap, .send = Capture.send, .send_bundle = Capture.sendBundle };
+    try t.loadClean(
+        \\jig.notify({
+        \\  ["text/markdown"] = "Open [Sign in](https://example.com/auth)",
+        \\  ["text/plain"] = "Open https://example.com/auth",
+        \\}, "info")
+        \\jig.notify({ "Status: ", { "ready", { role = "added", bold = true } } }, "info")
+    );
+    try testing.expectEqual(@as(usize, 2), cap.bundles.items.len);
+    try testing.expectEqualStrings("Open [Sign in](https://example.com/auth)", cap.bundles.items[0].markdown().?);
+    try testing.expectEqualStrings("Open https://example.com/auth", cap.bundles.items[0].plain().?);
+    const segs = cap.bundles.items[1].segments().?;
+    try testing.expectEqualStrings("Status: ready", segs.text);
+    try testing.expectEqual(tools.content.Role.added, segs.runs[1].style.role);
 }

@@ -53,12 +53,21 @@ pub const inbox_capacity = 16;
 
 pub const Notice = struct {
     kind: Kind,
-    text: []const u8,
+    /// MIME-bundled content of the notice, negotiated via `attach.accept`.
+    content: Bundle = .{},
     /// The ids of the agents that the notice is about. Empty for the
     /// session.
     agents: []const []const u8 = &.{},
 
     pub const Kind = enum { err, warning, info };
+
+    pub fn text(self: Notice) []const u8 {
+        return self.content.plainText();
+    }
+
+    pub fn initPlain(gpa: std.mem.Allocator, kind: Kind, msg: []const u8) std.mem.Allocator.Error!Notice {
+        return .{ .kind = kind, .content = try Bundle.initPlain(gpa, msg) };
+    }
 };
 
 /// User-facing visual or rich content displayed inline in the transcript.

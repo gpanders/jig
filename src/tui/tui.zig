@@ -1322,13 +1322,8 @@ pub const Tui = struct {
                             self.syncTranscriptJobs(feed);
                             if (self.ended_notice) |text| {
                                 self.ended_notice = null;
-                                feed.transcript.items.append(
-                                    self.gpa,
-                                    .{ .notice = .{ .kind = .err, .text = text } },
-                                ) catch |err| {
-                                    self.gpa.free(text);
-                                    return err;
-                                };
+                                defer self.gpa.free(text);
+                                try self.note(feed, .err, text);
                                 try self.note(feed, .info, "the conversation above is what the session file recorded");
                             }
                             self.toBottom(feed);
@@ -1851,11 +1846,9 @@ pub const Tui = struct {
         else
             try self.gpa.print("the core stopped: {s}", .{shown});
         errdefer self.gpa.free(text);
-        const copy = try self.gpa.dupe(u8, text);
-        errdefer self.gpa.free(copy);
-        try self.pane.feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } });
+        try self.note(self.pane.feed, .err, text);
         if (self.ended_notice) |old| self.gpa.free(old);
-        self.ended_notice = copy;
+        self.ended_notice = text;
     }
 
     /// Moves the prompts for `feed` that did not run to a pane on it, oldest
@@ -2688,7 +2681,7 @@ pub const Tui = struct {
     /// Puts `notice` in the feeds of the agents that it lists. A notice that
     /// lists none goes to the feed of `tagged`, or else to every feed.
     fn showNotice(self: *Tui, tagged: ?*Feed, notice: protocol.Notice) !void {
-        defer self.gpa.free(notice.text);
+        defer notice.content.deinit(self.gpa);
         defer {
             for (notice.agents) |id| self.gpa.free(id);
             self.gpa.free(notice.agents);
@@ -2700,7 +2693,8 @@ pub const Tui = struct {
                 } else false
             else if (tagged) |only| feed == only else true;
             if (!wanted) continue;
-            feed.transcript.apply(.{ .notice = .{ .kind = notice.kind, .text = try self.gpa.dupe(u8, notice.text) } });
+            const copy = try notice.content.dupe(self.gpa);
+            feed.transcript.apply(.{ .notice = .{ .kind = notice.kind, .content = copy } });
             if (!feed.replaying) self.noteOutput(feed);
         }
     }
@@ -2729,8 +2723,8 @@ pub const Tui = struct {
             try self.gpa.print("{s} • {t}", .{ selection.model, level })
         else
             try self.gpa.dupe(u8, selection.model);
-        errdefer self.gpa.free(text);
-        try feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
+        defer self.gpa.free(text);
+        try self.note(feed, .info, text);
     }
 
     const Selected = struct { model: []const u8, level: ?protocol.Level };
@@ -2801,9 +2795,9 @@ pub const Tui = struct {
     }
 
     fn note(self: *Tui, feed: *Feed, kind: protocol.Notice.Kind, text: []const u8) !void {
-        const notice = try self.gpa.dupe(u8, text);
-        errdefer self.gpa.free(notice);
-        try feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
+        const notice = try protocol.Notice.initPlain(self.gpa, kind, text);
+        errdefer notice.content.deinit(self.gpa);
+        try feed.transcript.items.append(self.gpa, .{ .notice = notice });
     }
 
     /// Hands a mouse event to the widgets under the pointer as vxfw does:
@@ -6834,7 +6828,7 @@ test "a split that leaves a pane too small is refused with a notice" {
     try testing.expectEqual(1, tui.workspace.panes.items.len);
     try testing.expectEqual(root, tui.pane);
     const items = root.feed.transcript.items.items;
-    try testing.expectEqualStrings("the screen has no room for another pane there", items[items.len - 1].notice.text);
+    try testing.expectEqualStrings("the screen has no room for another pane there", items[items.len - 1].notice.text());
 }
 
 test "opening a pane leaves every pane open or freed once after an error" {
@@ -7212,7 +7206,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
     try harness.key(vaxis.Key.down);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     const notices = tui.pane.feed.transcript.items.items;
-    try testing.expect(std.mem.find(u8, notices[notices.len - 1].notice.text, "older jig") != null);
+    try testing.expect(std.mem.find(u8, notices[notices.len - 1].notice.text(), "older jig") != null);
 
     // Re-open picker and toggle alt+a to all directories.
     try testing.expect(try tui.handle(palette_key));
@@ -7246,7 +7240,7 @@ test "a core dialog stays open when the core is busy so the user can retry" {
     try harness.key(vaxis.Key.enter);
     try testing.expect(!tui.dialogs.isEmpty());
     const notices = tui.pane.feed.transcript.items.items;
-    try testing.expectEqualStrings(Tui.busy, notices[notices.len - 1].notice.text);
+    try testing.expectEqualStrings(Tui.busy, notices[notices.len - 1].notice.text());
 
     tui.core = harness.sent.sink();
     try harness.key(vaxis.Key.enter);
@@ -7731,15 +7725,17 @@ test "a notice shows in the feeds of the agents it lists, or in every feed" {
 
     const about = try testing.allocator.alloc([]const u8, 1);
     about[0] = try dupe("s/1");
-    try harness.apply(.{ .notice = .{ .kind = .warning, .text = try dupe("careful"), .agents = about } });
+    var careful = try protocol.Notice.initPlain(testing.allocator, .warning, "careful");
+    careful.agents = about;
+    try harness.apply(.{ .notice = careful });
     try testing.expectEqual(0, root.transcript.items.items.len);
     try testing.expectEqual(0, other.transcript.items.items.len);
-    try testing.expectEqualStrings("careful", child.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("careful", child.transcript.items.items[0].notice.text());
 
-    try harness.apply(.{ .notice = .{ .kind = .info, .text = try dupe("hello") } });
+    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "hello") });
     for ([_]*Feed{ root, child, other }) |feed| {
         const items = feed.transcript.items.items;
-        try testing.expectEqualStrings("hello", items[items.len - 1].notice.text);
+        try testing.expectEqualStrings("hello", items[items.len - 1].notice.text());
     }
 }
 
@@ -7852,7 +7848,7 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
     try harness.apply(.{ .selection = .{ .agent = try dupe("s/1"), .model = try dupe("model-b"), .level = .high } });
     try testing.expectEqualStrings("fake", tui.session.?.model);
     try testing.expectEqual(0, root.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("model-b • high", child.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("model-b • high", child.feed.transcript.items.items[0].notice.text());
 
     try testing.expect(try tui.handle(ctrl('t')));
     const sent = lastMethod(&harness).set_thinking;
@@ -7914,12 +7910,12 @@ test "a new selection shows as a notice" {
     try testing.expectEqual(protocol.Level.high, tui.session.?.level.?);
     const first = tui.pane.feed.transcript.items.items[0].notice;
     try testing.expectEqual(protocol.Notice.Kind.info, first.kind);
-    try testing.expectEqualStrings("model-b • high", first.text);
+    try testing.expectEqualStrings("model-b • high", first.text());
 
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("plain"), .level = null } });
     try testing.expectEqualStrings("plain", tui.session.?.model);
     try testing.expectEqual(null, tui.session.?.level);
-    try testing.expectEqualStrings("plain", tui.pane.feed.transcript.items.items[1].notice.text);
+    try testing.expectEqualStrings("plain", tui.pane.feed.transcript.items.items[1].notice.text());
 }
 
 test "default chrome shows only activity and spinner, and options expand session templates" {
@@ -8107,7 +8103,7 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f3 } }));
     try testing.expectEqual(.collapsed, tui.pane.feed.transcript.tools);
     const items = tui.pane.feed.transcript.items.items;
-    try testing.expectEqualStrings("unknown tools display \"open\"", items[items.len - 1].notice.text);
+    try testing.expectEqualStrings("unknown tools display \"open\"", items[items.len - 1].notice.text());
 }
 
 test "a prompt submitted during a run waits below the transcript and then runs" {
@@ -8195,7 +8191,10 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try tui.pane.editor.insert("go");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("go", tui.pane.editor.slice());
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings(
+        "the agent is busy; try again",
+        tui.pane.feed.transcript.items.items[0].notice.text(),
+    );
 
     tui.core = harness.sent.sink();
     try harness.key(vaxis.Key.enter);
@@ -8205,7 +8204,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try testing.expectEqualStrings("go\n\ndraft", tui.pane.editor.slice());
     try testing.expectEqualStrings(
         "too many queued prompts; try again later",
-        tui.pane.feed.transcript.items.items[1].notice.text,
+        tui.pane.feed.transcript.items.items[1].notice.text(),
     );
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
 
@@ -8214,7 +8213,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try harness.key(vaxis.Key.enter);
     try harness.respond(.{ .err = .no_model });
     try testing.expectEqualStrings("again", tui.pane.editor.slice());
-    try testing.expectEqualStrings("no model can be used yet", tui.pane.feed.transcript.items.items[2].notice.text);
+    try testing.expectEqualStrings("no model can be used yet", tui.pane.feed.transcript.items.items[2].notice.text());
 }
 
 test "an interrupt puts the returned prompts before the draft in the editor" {
@@ -8241,7 +8240,10 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
 
     tui.core = refusing;
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings(
+        "the agent is busy; try again",
+        tui.pane.feed.transcript.items.items[0].notice.text(),
+    );
 }
 
 test "the footer option takes the place of the footer of the TUI, and unknown options are ignored" {
@@ -8327,8 +8329,14 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try testing.expectEqualStrings("last", tui.pane.editor.slice());
     try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.send_prompt));
     try testing.expectEqual(0, harness.sent.count(.run_action));
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[1].notice.text);
+    try testing.expectEqualStrings(
+        "the agent is busy; try again",
+        tui.pane.feed.transcript.items.items[0].notice.text(),
+    );
+    try testing.expectEqualStrings(
+        "the agent is busy; try again",
+        tui.pane.feed.transcript.items.items[1].notice.text(),
+    );
 
     try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
@@ -8380,7 +8388,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expectEqual(null, tui.feedRun(tui.pane.feed).started_ms);
     const notice = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1].notice;
     try testing.expectEqual(.err, notice.kind);
-    try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", notice.text);
+    try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", notice.text());
 
     // The next core shows what its session recorded, and the notice stays below it.
     var next: Sent = .{};
@@ -8411,8 +8419,8 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("earlier", items[0].user.prompt.text);
-    try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", items[1].notice.text);
-    try testing.expectEqualStrings("the conversation above is what the session file recorded", items[2].notice.text);
+    try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", items[1].notice.text());
+    try testing.expectEqualStrings("the conversation above is what the session file recorded", items[2].notice.text());
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.pane.editor.slice());
 }
 
@@ -8434,7 +8442,7 @@ test "a core that ends without output is reported without a colon" {
 
     try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe(" \n") }));
 
-    try testing.expectEqualStrings("the core stopped", harness.tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the core stopped", harness.tui.pane.feed.transcript.items.items[0].notice.text());
 }
 
 test "a core that ends before it answers the attach has failed" {
@@ -8657,7 +8665,7 @@ test "TUI attaches with default options and renders with core-returned options" 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings(
         "the TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"",
-        items[items.len - 1].notice.text,
+        items[items.len - 1].notice.text(),
     );
 }
 
@@ -8673,7 +8681,7 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(0, harness.sent.count(.send_prompt));
     try harness.respond(.{ .err = .busy });
-    try testing.expectEqualStrings("the agent is busy; try again", items.items[items.items.len - 1].notice.text);
+    try testing.expectEqualStrings("the agent is busy; try again", items.items[items.items.len - 1].notice.text());
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(1, harness.sent.count(.send_prompt));
     try testing.expect(tui.outcome != .restart);
@@ -8790,7 +8798,7 @@ test "replay_start replaces pre-replay transcript items without dropping notices
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.{ .notice = .{ .kind = .warning, .text = try dupe("startup warning") } });
+    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .warning, "startup warning") });
     try harness.apply(.{ .text_delta = try dupe("live before replay") });
 
     try harness.apply(.{ .replay_start = .{} });
@@ -8799,7 +8807,7 @@ test "replay_start replaces pre-replay transcript items without dropping notices
 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 2), items.len);
-    try testing.expectEqualStrings("startup warning", items[0].notice.text);
+    try testing.expectEqualStrings("startup warning", items[0].notice.text());
     try testing.expectEqualStrings("live before replay", items[1].assistant.text.items);
 }
 
@@ -8937,7 +8945,7 @@ test "streaming deltas pace to 60fps while interactive and non-delta events draw
     tui.urgent_frame = false;
     try harness.apply(.{ .text_delta = try dupe("!") });
     try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
-    try harness.apply(.{ .notice = .{ .kind = .info, .text = try dupe("done") } });
+    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "done") });
     try testing.expectEqual(@as(?u32, null), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
 
     // Spinner animation ticks also respect the 60fps pacing window.
@@ -9294,7 +9302,7 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .@"error", .msg = "rate limited" }));
 
     try harness.startRun();
-    try harness.apply(.{ .notice = .{ .kind = .warning, .text = try testing.allocator.dupe(u8, "interrupted") } });
+    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .warning, "interrupted") });
     try harness.endRun();
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
@@ -9313,8 +9321,9 @@ test "a status with a long message goes to the terminal once" {
     const tui = harness.tui;
     try harness.startRun();
     const long = try testing.allocator.alloc(u8, 300);
+    defer testing.allocator.free(long);
     @memset(long, 'x');
-    try harness.apply(.{ .notice = .{ .kind = .err, .text = long } });
+    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .err, long) });
     try harness.endRun();
 
     try testing.expect(tui.nextStatus() != null);
@@ -10470,7 +10479,7 @@ test "copy_to_prompt with unknown arguments says so" {
     _ = try harness.tui.handle(ctrl('y'));
     try testing.expect(harness.tui.pane.editor.isEmpty());
     const items = harness.tui.pane.feed.transcript.items.items;
-    try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text, "tui.copy_to_prompt takes"));
+    try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text(), "tui.copy_to_prompt takes"));
 }
 
 test "mouse click after stream_discard before redraw skips stale frame surface" {
@@ -10534,8 +10543,8 @@ test "useOptions reports invalid keys and unknown TUI actions as notices" {
     });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 2), items.len);
-    try testing.expectEqualStrings("the TUI cannot read the key not-a-key", items[0].notice.text);
-    try testing.expectEqualStrings("the TUI has no action fly", items[1].notice.text);
+    try testing.expectEqualStrings("the TUI cannot read the key not-a-key", items[0].notice.text());
+    try testing.expectEqualStrings("the TUI has no action fly", items[1].notice.text());
     // Valid entries still apply.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f2 } }));
     try testing.expect(tui.pane.view.timestamps);
@@ -10553,7 +10562,10 @@ test "useOptions reports unknown modes and supports blocking entries" {
         .{ .key = "f1", .action = null },
     });
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("the TUI has no mode missing", tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings(
+        "the TUI has no mode missing",
+        tui.pane.feed.transcript.items.items[0].notice.text(),
+    );
     // Blocking entry prevents older f1 binding from running.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
     try testing.expect(!tui.pane.view.timestamps);
@@ -10685,7 +10697,7 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
     // Entering an unknown mode shows a notice.
     try harness.key(vaxis.Key.f5);
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("the TUI has no mode ghost", tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the TUI has no mode ghost", tui.pane.feed.transcript.items.items[0].notice.text());
 
     // Non-exclusive mode lets unbound keys type into the editor and shadows bound keys.
     try harness.key(vaxis.Key.f3);
@@ -11475,7 +11487,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
         .call_id = try testing.allocator.dupe(u8, "c1"),
         .text = try testing.allocator.dupe(u8, "listening on :8080\n"),
     } });
-    try testing.expectEqualStrings("No background jobs", tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("No background jobs", tui.pane.feed.transcript.items.items[0].notice.text());
     try testing.expect(tui.pane.feed.transcript.items.items[1].tool.job_running);
     try testing.expectEqualStrings("listening on :8080\n", tui.pane.feed.transcript.items.items[1].tool.output.items);
 

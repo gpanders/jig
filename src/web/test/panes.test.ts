@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { linkifyParts } from "../src/links.ts";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
 import type { AgentSnapshot, SessionEntry } from "../src/protocol.ts";
@@ -97,8 +98,8 @@ test("a notice shows in the panes of the agents it lists, or in every pane", () 
   const main = open("s");
   const child = open("s/1");
   attach();
-  connection.handle({ method: "notice", params: { kind: "warning", text: "careful", agents: ["s/1"] } });
-  connection.handle({ method: "notice", params: { kind: "info", text: "hello", agents: [] } });
+  connection.handle({ method: "notice", params: { kind: "warning", content: { "text/plain": "careful" }, agents: ["s/1"] } });
+  connection.handle({ method: "notice", params: { kind: "info", content: { "text/plain": "hello" }, agents: [] } });
   assert.deepEqual(texts(main), ["hello"]);
   assert.deepEqual(texts(child), ["careful", "hello"]);
 });
@@ -362,4 +363,33 @@ test("sessionProject groups by configured session var and falls back to cwd", ()
   assert.equal(shortPath("/Users/alice/work/repo"), "~/work/repo");
   assert.equal(shortPath("/home/bob"), "~");
   assert.equal(shortPath("/tmp/work"), "/tmp/work");
+});
+
+test("linkifyParts and MIME-bundled notices handle markdown, segments, and plain URLs", () => {
+  assert.deepEqual(
+    linkifyParts("Open https://example.com/auth?a=1&b=2 (or https://docs.example.com/a_(b)). Check README.md."),
+    [
+      { text: "Open " },
+      { text: "https://example.com/auth?a=1&b=2", href: "https://example.com/auth?a=1&b=2" },
+      { text: " (or " },
+      { text: "https://docs.example.com/a_(b)", href: "https://docs.example.com/a_(b)" },
+      { text: "). Check README.md." },
+    ],
+  );
+
+  const { connection, open } = setup();
+  const pane = open("s");
+  const md = "MCP server work requires login: [Sign in](https://auth.example.com/authorize?state=1)";
+  connection.handle({
+    method: "notice",
+    params: {
+      kind: "info",
+      content: { "text/markdown": md },
+      agents: [],
+    },
+  });
+  const notice = pane.feed.transcript.items[0];
+  assert.equal(notice.kind, "notice");
+  assert.equal(notice.content["text/markdown"], md);
+  assert.equal(notice.text, md);
 });

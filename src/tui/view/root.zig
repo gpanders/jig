@@ -1525,11 +1525,8 @@ const Draw = struct {
     }
 
     fn notice(self: *Draw, kind: protocol.Notice.Kind, text: []const u8) void {
-        const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(
-            testing.allocator,
-            .{ .notice = .{ .kind = kind, .text = copy } },
-        ) catch unreachable;
+        const item = protocol.Notice.initPlain(testing.allocator, kind, text) catch unreachable;
+        self.transcript.items.append(testing.allocator, .{ .notice = item }) catch unreachable;
     }
 };
 
@@ -2922,7 +2919,7 @@ test "custom theme applies canvas bg/fg and colors chrome, transcript, selection
     );
     draw_state.setLook(.of(parsed));
     draw_state.assistant("hello world");
-    draw_state.transcript.apply(.{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "boom") } });
+    draw_state.transcript.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .err, "boom") });
     draw_state.screen.footer_rows = try footerRows(arena, &.{&.{"foot"}});
     draw_state.view.selection = .{
         .anchor = .{ .item = 0, .row = 0, .col = 0 },

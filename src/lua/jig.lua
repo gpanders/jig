@@ -283,8 +283,9 @@ function jig.on(event, hook) end
 ---@return table
 function jig.emit(namespace, name, event) end
 
----Shows a notice to the user.
----@param text string
+---Shows a notice to the user. Pass a string, a styled segment, or a MIME bundle
+---table (such as `{ ["text/markdown"] = "...", ["text/plain"] = "..." }`).
+---@param text string|jig.Segment|table<string, any>
 ---@param level? "info"|"warning"|"error" The default is "info".
 function jig.notify(text, level) end
 

@@ -437,9 +437,13 @@ A hook that raises an error emits a notice:
 jig.notify("tests passed")
 jig.notify("retrying request", "warning")
 jig.notify("tests failed", "error")
+jig.notify({
+  ["text/markdown"] = "Login required: [Sign in](https://example.com/auth)",
+  ["text/plain"] = "Login required: https://example.com/auth",
+})
 ```
 
-`jig.notify(text, level?)` shows a notice to the user. `level` is `"info"` (default), `"warning"`, or `"error"`. Any other value raises an error. An `"info"` notice emitted during `init.lua` reaches the first UI that attaches. A `"warning"` or `"error"` notice emitted then reaches each UI that attaches.
+`jig.notify(content, level?)` shows a notice to the user. `content` can be a string, a styled segment, or a MIME bundle table keyed by MIME type. The core negotiates a MIME bundle against each client's accepted MIME types. `level` is `"info"` (default), `"warning"`, or `"error"`. Any other value raises an error. An `"info"` notice emitted during `init.lua` reaches the first UI that attaches. A `"warning"` or `"error"` notice emitted then reaches each UI that attaches.
 
 ## Session usage
 

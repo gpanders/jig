@@ -1,5 +1,5 @@
 import { tick, untrack } from "svelte";
-import type { Available, Block, Compaction, Image, Job, Notifications, Part } from "../protocol.ts";
+import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part } from "../protocol.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
@@ -17,9 +17,24 @@ export class Divider {
   constructor(readonly text: string) {}
 }
 
+export function bundlePlainText(bundle: Bundle): string {
+  if (typeof bundle["text/plain"] === "string") return bundle["text/plain"];
+  const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
+  if (segments && typeof segments.text === "string") return segments.text;
+  if (typeof bundle["text/markdown"] === "string") return bundle["text/markdown"];
+  for (const value of Object.values(bundle)) {
+    if (typeof value === "string") return value;
+  }
+  return "";
+}
+
 export class Notice {
   readonly kind = "notice";
-  constructor(readonly level: string, readonly text: string) {}
+  constructor(readonly level: string, readonly content: Bundle) {}
+
+  get text(): string {
+    return bundlePlainText(this.content);
+  }
 }
 
 export class Event {
@@ -164,7 +179,7 @@ class Builder {
       case "tool_output": this.output(message.params.call_id, message.params.text); break;
       case "tool_progress": this.progress(message.params); break;
       case "tool_result": this.result(message.params); break;
-      case "notice": this.aside(new Notice(message.params.kind, message.params.text)); break;
+      case "notice": this.aside(new Notice(message.params.kind, message.params.content)); break;
       case "event": this.aside(new Event(message.params.source, message.params.text, message.params.body)); break;
       case "display":
         this.run = null;
@@ -415,7 +430,7 @@ export class Transcript {
   }
 
   note(level: string, text: string) {
-    this.#main.aside(new Notice(level, text));
+    this.#main.aside(new Notice(level, { "text/plain": text }));
   }
 
   /** Ends the text in progress, since the run that streamed it ended. */

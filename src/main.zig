@@ -309,7 +309,7 @@ pub fn main(init: std.process.Init) !void {
     var catalogs: serve.Catalogs = undefined;
     try catalogs.init(gpa, arena, io, init.environ_map, host, &settings, known.credentials, &catalog_notices);
     for (catalog_notices.items) |notice| {
-        try problems.append(arena, .{ .source = .catalogs, .kind = notice.kind, .text = notice.text });
+        try problems.append(arena, .{ .source = .catalogs, .kind = notice.kind, .text = notice.text() });
     }
     defer catalogs.deinit();
     var loaded = try config.build(arena, .{
@@ -319,7 +319,7 @@ pub fn main(init: std.process.Init) !void {
     catalogs.loaded = &loaded;
     if (known.notice) |text| try problems.append(arena, .{ .source = .credentials, .text = text });
     if (host) |lua_host| for (lua_host.notices.items) |notice| switch (notice.level) {
-        .info => try events.append(arena, .{ .kind = .info, .text = notice.text }),
+        .info => try events.append(arena, try protocol.Notice.initPlain(arena, .info, notice.text)),
         .warning => try problems.append(arena, .{ .source = .init, .kind = .warning, .text = notice.text }),
         .err => try problems.append(arena, .{ .source = .init, .text = notice.text }),
     };
@@ -439,10 +439,11 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 try events.append(
                     arena,
-                    .{
-                        .kind = .err,
-                        .text = try arena.print("the model {s} of the session is not known", .{selection.model}),
-                    },
+                    try protocol.Notice.initPlain(
+                        arena,
+                        .err,
+                        try arena.print("the model {s} of the session is not known", .{selection.model}),
+                    ),
                 );
             }
         }
@@ -461,7 +462,7 @@ pub fn main(init: std.process.Init) !void {
             try arena.print("moved session from {s} to {s}", .{ from_cwd, cwd })
         else
             try arena.print("moved session to {s}", .{cwd});
-        try events.append(arena, .{ .kind = .info, .text = text });
+        try events.append(arena, try protocol.Notice.initPlain(arena, .info, text));
     }
     name = parsed.model orelse name;
     level = parsed.level orelse level;
@@ -469,7 +470,7 @@ pub fn main(init: std.process.Init) !void {
     const entries = try serve.entriesFor(arena, &loaded, name);
     catalogs.fake = entries.len > loaded.models.len;
     const started = try serve.startModel(arena, &loaded, entries, name);
-    if (started.notice) |text| try events.append(arena, .{ .kind = .err, .text = text });
+    if (started.notice) |text| try events.append(arena, try protocol.Notice.initPlain(arena, .err, text));
     const catalog_waits = for (try catalogs.waiting(arena)) |provider| {
         if (loaded.provider(provider) != null) break true;
     } else false;

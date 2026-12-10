@@ -463,9 +463,16 @@ test "every message is one line and reads back as the same message" {
             .time = 1_794_000_000_789,
             .elapsed_ms = null,
         } },
-        .{ .notice = .{ .kind = .err, .text = tricky } },
-        .{ .notice = .{ .kind = .warning, .text = "interrupted" } },
-        .{ .notice = .{ .kind = .info, .text = "kimi" } },
+        .{ .notice = .{ .kind = .err, .content = .{ .entries = &.{
+            .{ .mime = "text/plain", .value = .{ .text = tricky } },
+        } } } },
+        .{ .notice = .{ .kind = .warning, .content = .{ .entries = &.{
+            .{ .mime = "text/plain", .value = .{ .text = "interrupted" } },
+        } } } },
+        .{ .notice = .{ .kind = .info, .content = .{ .entries = &.{
+            .{ .mime = "text/markdown", .value = .{ .text = "Open [Sign in](https://example.com)" } },
+            .{ .mime = "text/plain", .value = .{ .text = "Open https://example.com" } },
+        } } } },
         .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = 194_000 } },
         .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = null } },
         .{ .display = .{
@@ -790,21 +797,21 @@ test "a message reads back with the agent it is for" {
 test "a field that the reader does not know is ignored" {
     const message = try readMessage(
         testing.allocator,
-        \\{"method":"notice","later":[1,2],"params":{"kind":"info","text":"hi","color":"blue"}}
+        \\{"method":"notice","later":[1,2],"params":{"kind":"info","content":{"text/plain":"hi"},"color":"blue"}}
     ,
         test_methods,
     );
     defer message.deinit(testing.allocator);
-    try testing.expectEqualStrings("hi", message.notice.text);
+    try testing.expectEqualStrings("hi", message.notice.text());
 
     const reordered = try readMessage(
         testing.allocator,
-        \\{"params":{"kind":"info","text":"yo"},"method":"notice"}
+        \\{"params":{"kind":"info","content":{"text/plain":"yo"}},"method":"notice"}
     ,
         test_methods,
     );
     defer reordered.deinit(testing.allocator);
-    try testing.expectEqualStrings("yo", reordered.notice.text);
+    try testing.expectEqualStrings("yo", reordered.notice.text());
 
     const response = try readMessage(
         testing.allocator,

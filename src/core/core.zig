@@ -346,7 +346,7 @@ pub const Core = struct {
 
         pub fn deinit(self: UiReloaded, gpa: std.mem.Allocator) void {
             gpa.free(self.options);
-            for (self.notices) |notice| gpa.free(notice.text);
+            for (self.notices) |notice| notice.content.deinit(gpa);
             gpa.free(self.notices);
         }
     };
@@ -406,7 +406,7 @@ pub const Core = struct {
         name: []const u8 = "",
         options: []const u8 = "",
         actions: []const actions.UiAction = &.{},
-        notes: []const Notes.Note = &.{},
+        notes: []const Notice = &.{},
 
         pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
             const arena = self.arena orelse return;
@@ -2352,9 +2352,13 @@ pub const Core = struct {
     }
 
     pub fn sendNotice(self: *Core, kind: Notice.Kind, text: []const u8) void {
-        // A provider detail can hold server text that is not UTF-8, or end inside a code point.
-        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
-        self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+        const notice = Notice.initPlain(self.gpa, kind, text) catch return;
+        self.send(.{ .notice = notice });
+    }
+
+    pub fn sendNoticeBundle(self: *Core, kind: Notice.Kind, content_bundle: tools.content.Bundle) void {
+        const copy = content_bundle.dupe(self.gpa) catch return;
+        self.send(.{ .notice = .{ .kind = kind, .content = copy } });
     }
 
     /// Resumes interrupted or paused runs after startup completes.
@@ -2420,11 +2424,11 @@ pub const Core = struct {
         const copied_notes = try self.gpa.alloc(Notice, notes.list.items.len);
         var copied: usize = 0;
         errdefer {
-            for (copied_notes[0..copied]) |done| self.gpa.free(done.text);
+            for (copied_notes[0..copied]) |done| done.content.deinit(self.gpa);
             self.gpa.free(copied_notes);
         }
         for (notes.list.items, copied_notes) |item, *dst| {
-            dst.* = .{ .kind = item.kind, .text = try self.gpa.dupe(u8, item.text) };
+            dst.* = .{ .kind = item.kind, .content = try item.content.dupe(self.gpa) };
             copied += 1;
         }
         return .{ .serial = work.serial, .options = options, .notices = copied_notes };
@@ -2553,9 +2557,18 @@ pub const Core = struct {
     }
 
     pub fn postNotice(self: *Core, agent: []const u8, kind: Notice.Kind, text: []const u8) void {
-        // A provider detail can hold server text that is not UTF-8, or end inside a code point.
-        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
-        self.postTo(agent, .{ .notice = .{ .kind = kind, .text = copy } });
+        const notice = Notice.initPlain(self.gpa, kind, text) catch return;
+        self.postTo(agent, .{ .notice = notice });
+    }
+
+    pub fn postNoticeBundle(
+        self: *Core,
+        agent: []const u8,
+        kind: Notice.Kind,
+        content_bundle: tools.content.Bundle,
+    ) void {
+        const copy = content_bundle.dupe(self.gpa) catch return;
+        self.postTo(agent, .{ .notice = .{ .kind = kind, .content = copy } });
     }
 
     /// Sets the text of the activity of the run of the agent `agent`, on
@@ -2593,16 +2606,25 @@ pub const Core = struct {
     /// Takes a line for the user about the whole session, such as from
     /// loading an extension, on any task. The root's subscribers see it.
     pub fn notifier(self: *Core) tools.Notify {
-        return .{ .ctx = self, .send = noteError };
+        return .{ .ctx = self, .send = noteError, .send_bundle = noteBundle };
     }
 
     fn noteError(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.sendNotice(switch (level) {
+        self.sendNotice(noticeKind(level), text);
+    }
+
+    fn noteBundle(ctx: *anyopaque, level: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        self.sendNoticeBundle(noticeKind(level), content_bundle);
+    }
+
+    fn noticeKind(level: tools.Notify.Level) Notice.Kind {
+        return switch (level) {
             .info => .info,
             .warning => .warning,
             .err => .err,
-        }, text);
+        };
     }
 
     pub const ContextSize = struct { tokens: u64, window: u32 };
@@ -3749,27 +3771,36 @@ pub const Core = struct {
 /// Notices that the loop sends once a UI can get them.
 const Notes = struct {
     arena: std.mem.Allocator,
-    list: std.ArrayList(Note) = .empty,
-
-    pub const Note = struct { kind: Notice.Kind, text: []const u8 };
+    list: std.ArrayList(Notice) = .empty,
 
     fn notify(self: *Notes) tools.Notify {
-        return .{ .ctx = self, .send = send };
+        return .{ .ctx = self, .send = send, .send_bundle = sendBundle };
     }
 
     fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *Notes = @ptrCast(@alignCast(ctx));
-        const kind: Notice.Kind = switch (level) {
+        self.add(kindOf(level), text);
+    }
+
+    fn sendBundle(ctx: *anyopaque, level: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+        const self: *Notes = @ptrCast(@alignCast(ctx));
+        const copy = content_bundle.dupe(self.arena) catch return;
+        // ziglint-ignore: Z026
+        self.list.append(self.arena, .{ .kind = kindOf(level), .content = copy }) catch {};
+    }
+
+    fn kindOf(level: tools.Notify.Level) Notice.Kind {
+        return switch (level) {
             .info => .info,
             .warning => .warning,
             .err => .err,
         };
-        self.add(kind, self.arena.dupe(u8, text) catch return);
     }
 
     fn add(self: *Notes, kind: Notice.Kind, text: []const u8) void {
+        const notice = Notice.initPlain(self.arena, kind, text) catch return;
         // ziglint-ignore: Z026
-        self.list.append(self.arena, .{ .kind = kind, .text = text }) catch {};
+        self.list.append(self.arena, notice) catch {};
     }
 };
 
@@ -5033,8 +5064,8 @@ test "attach applies ui_attach hooks and warns on unknown options" {
             "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}",
             next.events.items[0].response.outcome.result.attach.options.text,
         );
-        try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[2].notice.text);
-        try testing.expectEqualStrings("the UI tui has no option color", next.events.items[3].notice.text);
+        try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[2].notice.text());
+        try testing.expectEqualStrings("the UI tui has no option color", next.events.items[3].notice.text());
     }
 }
 
@@ -5094,7 +5125,7 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
             "{\"cursor\":{\"blink\":false}}",
             next.events.items[0].response.outcome.result.attach.options.text,
         );
-        try testing.expectEqualStrings("meanwhile", next.events.items[2].notice.text);
+        try testing.expectEqualStrings("meanwhile", next.events.items[2].notice.text());
     }
 }
 
@@ -5155,7 +5186,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
         try next.waitFor(.response, 3);
         var started: u32 = 0;
         for (next.events.items) |event| {
-            if (event == .notice and std.mem.eql(u8, event.notice.text, "started")) started += 1;
+            if (event == .notice and std.mem.eql(u8, event.notice.text(), "started")) started += 1;
         }
         try testing.expectEqual(1, started);
         try testing.expectEqual(3, gone.events.items.len);
@@ -5541,7 +5572,7 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subsc
         try testing.expect(next.events.items[0] == .response);
         var meanwhile: u32 = 0;
         for (next.events.items[1..]) |event| {
-            if (event == .notice and std.mem.eql(u8, event.notice.text, "meanwhile")) meanwhile += 1;
+            if (event == .notice and std.mem.eql(u8, event.notice.text(), "meanwhile")) meanwhile += 1;
         }
         try testing.expectEqual(3, meanwhile);
     }
@@ -5675,8 +5706,8 @@ test "each client that subscribes gets the current problems" {
             try log.waitFor(.notice, 2);
             const tags = try log.tags(arena_state.allocator());
             try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, tags[0..3]);
-            try testing.expectEqualStrings("first", log.events.items[1].notice.text);
-            try testing.expectEqualStrings("second", log.events.items[2].notice.text);
+            try testing.expectEqualStrings("first", log.events.items[1].notice.text());
+            try testing.expectEqualStrings("second", log.events.items[2].notice.text());
             try testing.expectEqual(Notice.Kind.err, log.events.items[1].notice.kind);
             try testing.expectEqual(Notice.Kind.info, log.events.items[2].notice.kind);
             try testing.expect(link.requests().send(.{ .id = round * 2 + 1, .method = .detach }));
@@ -5693,7 +5724,9 @@ test "only the first client that subscribes gets the startup events" {
         var script: Scripted = .init(io, &.{});
         defer script.deinit();
         var options = testOptions(&.{named(script.asProvider())});
-        options.events = &.{.{ .kind = .info, .text = "started" }};
+        options.events = &.{.{ .kind = .info, .content = .{ .entries = &.{
+            .{ .mime = tools.content.mime_plain, .value = .{ .text = "started" } },
+        } } }};
         const core = try Core.init(testing.allocator, io, options);
         defer core.deinit();
         try core.start();
@@ -6506,14 +6539,14 @@ test "a child agent's tool notices and output reach the child's subscribers" {
         try harness.log.waitForRunEnds(2);
         var seen = false;
         for (sub.events.items) |event| {
-            if (event != .notice or !std.mem.eql(u8, event.notice.text, "careful")) continue;
+            if (event != .notice or !std.mem.eql(u8, event.notice.text(), "careful")) continue;
             try testing.expectEqual(1, event.notice.agents.len);
             try testing.expectEqualStrings(session_id ++ "/1", event.notice.agents[0]);
             seen = true;
         }
         try testing.expect(seen);
         for (harness.log.events.items) |event| {
-            if (event == .notice) try testing.expect(!std.mem.eql(u8, event.notice.text, "careful"));
+            if (event == .notice) try testing.expect(!std.mem.eql(u8, event.notice.text(), "careful"));
         }
     }
 }
@@ -10067,7 +10100,7 @@ fn compactingOptions() Core.Options {
 
 fn hasNotice(harness: *Harness, prefix: []const u8) bool {
     for (harness.log.events.items) |event| {
-        if (event == .notice and std.mem.startsWith(u8, event.notice.text, prefix)) return true;
+        if (event == .notice and std.mem.startsWith(u8, event.notice.text(), prefix)) return true;
     }
     return false;
 }
@@ -11938,7 +11971,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
             try harness.log.tags(arena),
         );
         try testing.expect(events[5].tool_result.is_error);
-        try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[8].notice.text);
+        try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[8].notice.text());
         try testing.expectEqual(1, state.ended);
 
         harness.script.steps = &.{
@@ -17976,7 +18009,7 @@ test "truncated and filtered replies answer tool calls without running them" {
             try testing.expectEqual(Notice.Kind.err, harness.log.events.items[7].notice.kind);
             try testing.expectEqualStrings(
                 "the provider's content filter stopped the reply",
-                harness.log.events.items[7].notice.text,
+                harness.log.events.items[7].notice.text(),
             );
 
             try harness.run("again");
@@ -18030,7 +18063,7 @@ test "abnormal reply endings and provider errors end the run with an error notic
             try testing.expectEqualSlices(Tag, case.tags, try harness.log.tags(arena));
             const notice = harness.log.events.items[case.tags.len - 2].notice;
             try testing.expectEqual(Notice.Kind.err, notice.kind);
-            try testing.expectEqualStrings(case.notice, notice.text);
+            try testing.expectEqualStrings(case.notice, notice.text());
         }
     }
 }
@@ -18378,14 +18411,14 @@ fn lastModels(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
 
 fn expectNotice(harness: *Harness, text: []const u8) !void {
     for (harness.log.events.items) |event| {
-        if (event == .notice and std.mem.eql(u8, event.notice.text, text)) return;
+        if (event == .notice and std.mem.eql(u8, event.notice.text(), text)) return;
     }
     return error.TestExpectedNotice;
 }
 
 fn noticeTexts(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
     var texts: std.ArrayList([]const u8) = .empty;
-    for (harness.log.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text);
+    for (harness.log.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text());
     return texts.items;
 }
 
@@ -18859,7 +18892,7 @@ test "notices that come while no client subscribes reach the next client that su
         try harness.subscribeFrom(next.deliveries());
         try next.waitFor(.notice, 2);
         var texts: std.ArrayList([]const u8) = .empty;
-        for (next.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text);
+        for (next.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text());
         try testing.expectEqualStrings("the catalog could not be fetched", texts.items[0]);
         try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts.items[1]);
     }
@@ -19819,7 +19852,7 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
 
 fn firstNotice(log: *EventLog) ?[]const u8 {
     for (log.events.items) |event| switch (event) {
-        .notice => |notice| return notice.text,
+        .notice => |notice| return notice.text(),
         else => {},
     };
     return null;
@@ -20735,7 +20768,7 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
             var saw_reason = false;
             for (harness.log.events.items) |ev| {
                 if (ev != .notice or ev.notice.kind != .warning) continue;
-                if (std.mem.eql(u8, ev.notice.text, "budget exceeded")) saw_reason = true;
+                if (std.mem.eql(u8, ev.notice.text(), "budget exceeded")) saw_reason = true;
             }
             try testing.expect(saw_reason);
 
@@ -21202,7 +21235,7 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
         try testing.expectEqual(@as(usize, 1), harness_max.log.count(.notice));
         var found_last = false;
         for (harness_max.log.events.items) |ev| {
-            if (ev == .notice and ev.notice.kind == .err and std.mem.eql(u8, ev.notice.text, "HTTP 524: timeout 3")) {
+            if (ev == .notice and ev.notice.kind == .err and std.mem.eql(u8, ev.notice.text(), "HTTP 524: timeout 3")) {
                 found_last = true;
             }
         }
@@ -21240,7 +21273,7 @@ test "interrupt during retry wait cancels immediately" {
         try testing.expectEqual(@as(usize, 1), harness.script.count());
         var saw_interrupted = false;
         for (harness.log.events.items) |ev| {
-            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text, "interrupted")) {
+            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text(), "interrupted")) {
                 saw_interrupted = true;
             }
         }
@@ -21275,7 +21308,7 @@ test "interrupt while retried request is connecting cancels immediately" {
         _ = try expectRetry(&harness.log, null);
         var saw_interrupted = false;
         for (harness.log.events.items) |ev| {
-            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text, "interrupted")) {
+            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text(), "interrupted")) {
                 saw_interrupted = true;
             }
         }

@@ -892,14 +892,15 @@ pub const Reloader = struct {
     ) anyerror!void {
         var notices: std.ArrayList(protocol.Notice) = .empty;
         if (gen.host) |lua_host| for (lua_host.notices.items) |notice| {
-            try notices.append(arena, .{
-                .kind = switch (notice.level) {
+            try notices.append(arena, try protocol.Notice.initPlain(
+                arena,
+                switch (notice.level) {
                     .info => .info,
                     .warning => .warning,
                     .err => .err,
                 },
-                .text = try arena.dupe(u8, notice.text),
-            });
+                notice.text,
+            ));
         };
 
         const found_agents = try findAgents(
@@ -910,11 +911,11 @@ pub const Reloader = struct {
             self.agent_dirs,
             settings.agents,
         );
-        for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+        for (found_agents.notices) |text| try notices.append(arena, try protocol.Notice.initPlain(arena, .err, text));
 
         const skill_dirs = try resources.expand(arena, self.environ, self.cwd, settings.resources.skills);
         const found_skills = try skills.find(arena, self.io, self.skill_cache, skill_dirs);
-        for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+        for (found_skills.notices) |text| try notices.append(arena, try protocol.Notice.initPlain(arena, .err, text));
 
         gen.prompt_source = .{
             .io = self.io,
@@ -1085,13 +1086,14 @@ pub const Catalogs = struct {
             if (std.mem.findAny(u8, entry.name, "/\\") != null or std.mem.find(u8, entry.name, "..") != null) {
                 try notices.append(
                     arena,
-                    .{
-                        .kind = .err,
-                        .text = try arena.print(
+                    try protocol.Notice.initPlain(
+                        arena,
+                        .err,
+                        try arena.print(
                             "the catalog of {s} is not used: the name of its provider cannot name a file",
                             .{entry.name},
                         ),
-                    },
+                    ),
                 );
                 continue;
             }
@@ -1108,7 +1110,7 @@ pub const Catalogs = struct {
                 if (self.parse(arena, source.parse, cached.body, &reason)) |parsed| {
                     if (parsed.cut) try notices.append(
                         arena,
-                        .{ .kind = .err, .text = try cutText(arena, entry.name) },
+                        try protocol.Notice.initPlain(arena, .err, try cutText(arena, entry.name)),
                     );
                     state.remote = parsed.list;
                     state.etag = cached.etag;
@@ -1118,13 +1120,14 @@ pub const Catalogs = struct {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Invalid => try notices.append(
                         arena,
-                        .{
-                            .kind = .err,
-                            .text = try arena.print(
+                        try protocol.Notice.initPlain(
+                            arena,
+                            .err,
+                            try arena.print(
                                 "the copy of the catalog of {s} cannot be read: {s}",
                                 .{ entry.name, reason },
                             ),
-                        },
+                        ),
                     ),
                 }
             };
@@ -1915,7 +1918,7 @@ const CatalogTest = struct {
         var texts: std.ArrayList([]const u8) = .empty;
         for (self.log.events.items) |event| if (event == .notice) try texts.append(
             self.arena_state.allocator(),
-            event.notice.text,
+            event.notice.text(),
         );
         return texts.items;
     }
@@ -2165,7 +2168,7 @@ test "a catalog keeps at most its first models, with a notice" {
     defer t.deinit();
     try testing.expectEqualStrings(
         "the catalog of mock has more than 4096 models; jig keeps the first 4096",
-        t.notices.items[0].text,
+        t.notices.items[0].text(),
     );
     try testing.expectEqual(catalog.max_models + 1, t.catalogs.merged[0].models.len);
 }
@@ -2189,7 +2192,7 @@ test "a provider whose name would leave the directory of the copies gets no cata
     try testing.expectEqual(2, notices.items.len);
     try testing.expectEqualStrings(
         "the catalog of ../up is not used: the name of its provider cannot name a file",
-        notices.items[0].text,
+        notices.items[0].text(),
     );
 }
 
