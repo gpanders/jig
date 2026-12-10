@@ -99,7 +99,7 @@ export interface RestartRequest { mode?: RestartRequestMode }
 
 export type RestartRequestMode = "auto" | "force" | "cancel";
 
-export interface StatusRequest { agent?: string | null; details?: boolean; agents?: boolean; jobs?: boolean; dialogs?: boolean; models?: boolean; usage?: boolean }
+export interface StatusRequest { agent?: string | null; details?: boolean; agents?: boolean; jobs?: boolean; dialogs?: boolean; models?: boolean; usage?: boolean; vars?: boolean }
 
 export interface Attached { options: unknown; snapshot: Snapshot }
 
@@ -115,7 +115,7 @@ export interface RestartResult { outcome: RestartResultOutcome; reason: string }
 
 export type RestartResultOutcome = "restarting" | "pending" | "cancelled" | "reloaded";
 
-export interface Status { session: SessionInfo; details: AgentDetails | null; agents: Array<AgentSnapshot> | null; jobs: Array<Job> | null; dialogs: Array<Dialog> | null; models: Array<SessionChoice> | null; usage: UsageReport | null }
+export interface Status { session: SessionInfo; details: AgentDetails | null; agents: Array<AgentSnapshot> | null; jobs: Array<Job> | null; dialogs: Array<Dialog> | null; models: Array<SessionChoice> | null; usage: UsageReport | null; vars: unknown | null }
 
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string; jobs: number }
 
@@ -123,7 +123,7 @@ export type SessionInfoState = "idle" | "running" | "waiting" | "failed";
 
 export interface AgentDetails { id: string; agent: string; agent_name: string; title: string; cwd: string; journal_path: string; journal_bytes: number | null; socket_path: string; pid: number; model: string; level: Level | null; clients: number; agents: number; active_agents: number; running_jobs: number; total_jobs: number; user_messages: number; assistant_messages: number; tool_calls: number; tool_results: number; compactions: number }
 
-export interface SessionEntry { id: string; cwd: string; project: string; mtime_ms: number; preview: string; title: string; locked: boolean; live: LiveState | null; activity: string | null; older_core: boolean }
+export interface SessionEntry { id: string; cwd: string; vars: unknown; mtime_ms: number; preview: string; title: string; locked: boolean; live: LiveState | null; activity: string | null; older_core: boolean }
 
 export type LiveState = "working" | "idle" | "blocked" | "error";
 

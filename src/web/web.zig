@@ -1591,14 +1591,23 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     try testing.expectEqual(@as(u16, 200), open_empty.status);
     try testing.expect(std.mem.find(u8, open_empty.body, "\"session\":null") != null);
 
-    try tmp.dir.createDirPath(io, "repo/.jj/repo");
-    try tmp.dir.createDirPath(io, "repo/.workspaces/w1/.jj");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "repo/.workspaces/w1/.jj/repo",
-        .data = "../../../.jj/repo\n",
-    });
+    try tmp.dir.createDirPath(io, "repo/.workspaces/w1");
     const repo_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), "repo" });
     const ws_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), "repo", ".workspaces", "w1" });
+
+    const sessions_root = try Io.Dir.path.join(arena, &.{ root, "state", "jig", "sessions" });
+    const saved_dir = try session_dirs.openDir(io, sessions_root, ws_dir);
+    defer saved_dir.close(io);
+    const saved_id = "20260101T000000-01020304";
+    const project_json = try std.json.Stringify.valueAlloc(arena, repo_dir, .{});
+    const ws_json = try std.json.Stringify.valueAlloc(arena, ws_dir, .{});
+    const saved_data = try arena.print(
+        "{{\"type\":\"session\",\"version\":1,\"id\":\"{s}\",\"cwd\":{s},\"time\":10}}\n" ++
+            "{{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":10,\"text\":\"saved\"}}\n" ++
+            "{{\"type\":\"var\",\"id\":1,\"parent\":0,\"time\":10,\"name\":\"project\",\"value\":{s}}}\n",
+        .{ saved_id, ws_json, project_json },
+    );
+    try saved_dir.writeFile(io, .{ .sub_path = saved_id ++ ".jsonl", .data = saved_data });
 
     const open_new = try rawHttp(
         arena,
@@ -1625,15 +1634,22 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     try testing.expectEqual(@as(u16, 200), sess_all.status);
     const parsed_sess = try std.json.parseFromSlice([]Cores.SessionJson, arena, sess_all.body, .{});
     var found_ws = false;
+    var found_saved = false;
     for (parsed_sess.value) |entry| {
         if (std.mem.eql(u8, entry.id, sid)) {
             try testing.expectEqualStrings(ws_dir, entry.cwd);
-            try testing.expectEqualStrings(repo_dir, entry.project);
             try testing.expect(entry.live != null);
             found_ws = true;
         }
+        if (std.mem.eql(u8, entry.id, saved_id)) {
+            try testing.expectEqualStrings(ws_dir, entry.cwd);
+            const expected_vars = try arena.print("{{\"project\":{s}}}", .{project_json});
+            try testing.expectEqualStrings(expected_vars, entry.vars.text);
+            found_saved = true;
+        }
     }
     try testing.expect(found_ws);
+    try testing.expect(found_saved);
 
     const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
     const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });

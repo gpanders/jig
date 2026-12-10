@@ -201,7 +201,7 @@ export class Connection {
     for (const text of invalid) this.note("err", text);
     listSessions().then(() => {
       const current = sidebar.list.find((entry) => entry.id === snapshot.session.id);
-      if (current) expandProject(sessionProject(current));
+      if (current) expandProject(sessionProject(current, app.options.group_by));
     });
     this.#live = true;
     this.#subscribed.clear();
@@ -299,7 +299,7 @@ export class Connection {
         break;
       }
       case "job_remove": this.jobs.delete(message.params); break;
-      case "vars": break;
+      case "vars": listSessions(); break;
       case "run_action": break;
       default: console.warn("unknown message", message);
     }

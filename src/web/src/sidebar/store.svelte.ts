@@ -250,8 +250,13 @@ export function sessionWhen(ms: number) {
   return date.toLocaleDateString(undefined, options);
 }
 
-export function sessionProject(entry: SessionEntry): string {
-  return entry.project || entry.cwd || "";
+export function sessionProject(entry: SessionEntry, groupBy = "project"): string {
+  if (groupBy && entry.vars && typeof entry.vars === "object" && !Array.isArray(entry.vars)) {
+    const value = (entry.vars as Record<string, unknown>)[groupBy];
+    if (typeof value === "string" && value.length > 0) return value;
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+  }
+  return entry.cwd || "";
 }
 
 /** Maps each distinct project path to the shortest unique trailing path label. */

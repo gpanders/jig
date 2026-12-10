@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
-import type { AgentSnapshot } from "../src/protocol.ts";
+import type { AgentSnapshot, SessionEntry } from "../src/protocol.ts";
 import { ATTACH_ID, Rpc } from "../src/rpc.ts";
-import { app } from "../src/state.svelte.ts";
+import { sessionProject } from "../src/sidebar/store.svelte.ts";
+import { app, readOptions } from "../src/state.svelte.ts";
 
 function setup() {
   const sent: { method: string; params: unknown }[] = [];
@@ -323,4 +324,34 @@ test("Rpc.settle skips reporting when the done callback returns true", () => {
   rpc.expectAttach(() => undefined);
   rpc.settle({ id: ATTACH_ID, error: { code: "busy", message: "try again" } });
   assert.deepEqual(notes, ["attach: busy try again"]);
+});
+
+test("sessionProject groups by configured session var and falls back to cwd", () => {
+  const base: SessionEntry = {
+    id: "20260102T030405-01020304",
+    cwd: "/work/workspaces/ws1",
+    vars: { project: "/work/repo", ticket: "CC-42", count: 3 },
+    mtime_ms: 1,
+    preview: "",
+    title: "",
+    locked: false,
+    live: null,
+    activity: null,
+    older_core: false,
+  };
+
+  assert.equal(sessionProject(base), "/work/repo");
+  assert.equal(sessionProject(base, "ticket"), "CC-42");
+  assert.equal(sessionProject(base, "count"), "3");
+  assert.equal(sessionProject(base, "missing"), "/work/workspaces/ws1");
+  assert.equal(sessionProject(base, ""), "/work/workspaces/ws1");
+  assert.equal(sessionProject({ ...base, vars: null }), "/work/workspaces/ws1");
+
+  const valid = readOptions({ group_by: "ticket" });
+  assert.equal(valid.options.group_by, "ticket");
+  assert.deepEqual(valid.invalid, []);
+
+  const invalid = readOptions({ group_by: 123 });
+  assert.equal(invalid.options.group_by, "project");
+  assert.equal(invalid.invalid.length, 1);
 });

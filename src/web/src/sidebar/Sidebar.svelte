@@ -2,7 +2,7 @@
   import { rootId } from "../ids.ts";
   import { agentState, liveOf, liveTitles, stateLabel } from "../live.ts";
   import type { LiveState, SessionEntry } from "../protocol.ts";
-  import { small } from "../state.svelte.ts";
+  import { app, small } from "../state.svelte.ts";
   import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents, type AgentRow } from "./agents.ts";
   import {
     act,
@@ -133,7 +133,7 @@
     const byProject = new Map<string, SessionEntry[]>();
     for (const entry of sidebar.list) {
       if (!sidebar.showArchived && sidebar.archived.has(entry.id) && entry.id !== sidebar.current) continue;
-      const project = sessionProject(entry);
+      const project = sessionProject(entry, app.options.group_by);
       byProject.set(project, [...(byProject.get(project) ?? []), entry]);
     }
     const labels = projectLabels(byProject.keys());
@@ -392,17 +392,19 @@
                 <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" />
               </svg>
             </button>
-            <button
-              type="button"
-              class="icon-button project-add"
-              title="New session in {group.label}"
-              aria-label="New session in {group.label}"
-              onclick={() => newIn(group.project)}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
-                ><path d="M12 5v14M5 12h14" /></svg
+            {#if group.project.startsWith("/")}
+              <button
+                type="button"
+                class="icon-button project-add"
+                title="New session in {group.label}"
+                aria-label="New session in {group.label}"
+                onclick={() => newIn(group.project)}
               >
-            </button>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                  ><path d="M12 5v14M5 12h14" /></svg
+                >
+              </button>
+            {/if}
           {/if}
         </div>
         {#if !collapsed}

@@ -17,7 +17,7 @@ export const requests: Record<string, string> = {
   change_dir: "Move an idle agent to another working directory.",
   sandbox_run: "Ask whether a command in the sandbox may run. The sandbox sends it, not a UI.",
   restart: "Replace the core with the jig binary on disk and keep the session.",
-  status: "Ask for the session's id, directory and state without joining it. Optional flags (`details`, `agents`, `jobs`, `dialogs`, `models`, `usage`) include extra fields.",
+  status: "Ask for the session's id, directory and state without joining it. Optional flags (`details`, `agents`, `jobs`, `dialogs`, `models`, `usage`, `vars`) include extra fields.",
   stop: "End the session. The core exits.",
 };
 

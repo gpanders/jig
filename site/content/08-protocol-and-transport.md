@@ -31,7 +31,7 @@ Three requests serve distinct roles:
 | `change_dir` | Change an idle agent's working directory. |
 | `sandbox_run` | Query the core from a shim to decide whether a sandboxed command may execute. |
 | `restart` | Replace the core process with the binary on disk while preserving the session (section 9). |
-| `status` | Query the session id, directory, preview, and state without attaching. Optional flags (`details`, `agents`, `jobs`, `dialogs`, `models`, `usage`) select additional fields. |
+| `status` | Query the session id, directory, preview, and state without attaching. Optional flags (`details`, `agents`, `jobs`, `dialogs`, `models`, `usage`, `vars`) select additional fields. |
 | `stop` | Shut down the session and exit the core. |
 
 ## Messages

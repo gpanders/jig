@@ -112,9 +112,10 @@
       add("Close tab", () => workspace.closeTab());
     }
     const sessions = (inSplit: boolean) => () => {
-      const labels = projectLabels(sidebar.list.map(sessionProject));
+      const groupBy = app.options.group_by;
+      const labels = projectLabels(sidebar.list.map((entry) => sessionProject(entry, groupBy)));
       return sidebar.list.map((entry) => {
-        const project = labels.get(sessionProject(entry)) ?? "";
+        const project = labels.get(sessionProject(entry, groupBy)) ?? "";
         const when = sessionWhen(entry.mtime_ms);
         return {
           label: entry.title || entry.preview || "Untitled",

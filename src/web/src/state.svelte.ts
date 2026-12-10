@@ -4,7 +4,13 @@ import { narrow } from "./sidebar/store.svelte.ts";
 
 export const token = new URLSearchParams(location.search).get("token") ?? "";
 
-export const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
+export const defaults = {
+  thinking: "hidden",
+  tools: "coalesced",
+  divider: 900,
+  timestamps: false,
+  group_by: "project",
+};
 
 export const choices = {
   thinking: ["hidden", "collapsed", "expanded"],
@@ -17,6 +23,8 @@ export interface Options {
   /** Seconds between two prompts that put a divider between them. */
   divider: number;
   timestamps: boolean;
+  /** Session variable name used to group sidebar sessions, or empty to group by cwd. */
+  group_by: string;
 }
 
 export const lookChoices = {

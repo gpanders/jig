@@ -735,7 +735,7 @@ fn openDefault(self: *Cores, arena: Allocator) OpenError!?[]const u8 {
 pub const SessionJson = struct {
     id: []const u8,
     cwd: []const u8,
-    project: []const u8,
+    vars: protocol.Json = .{},
     mtime_ms: i64,
     preview: []const u8,
     title: []const u8,
@@ -781,7 +781,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
             try by_id.put(arena, id, .{
                 .id = id,
                 .cwd = try arena.dupe(u8, summary.cwd),
-                .project = "",
+                .vars = .{ .text = if (summary.vars.len > 0) try arena.dupe(u8, summary.vars) else "" },
                 .mtime_ms = summary.mtime_ms,
                 .preview = try arena.dupe(u8, summary.preview),
                 .title = try arena.dupe(u8, summary.title),
@@ -796,11 +796,16 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
     const now_ms = Io.Clock.real.now(self.io).toMilliseconds();
     const live_cores = try runtime.liveCores(arena, self.io, self.runtime_parent);
     for (live_cores) |core| {
-        const info = session_list.probeSocket(self.gpa, self.io, core.socket) orelse continue;
-        defer info.deinit(self.gpa);
+        const status = session_list.probeStatus(self.gpa, self.io, core.socket, .{ .vars = true }) orelse continue;
+        defer status.deinit(self.gpa);
+        const info = status.session;
         if (info.id.len == 0) continue;
         const st = liveOf(info);
         const activity: ?[]const u8 = if (st.activity) |a| try arena.dupe(u8, a) else null;
+        const live_vars: []const u8 = if (status.vars) |v|
+            if (v.text.len > 0) try arena.dupe(u8, v.text) else ""
+        else
+            "";
 
         if (by_id.getPtr(info.id)) |entry| {
             entry.live = st.state;
@@ -808,12 +813,13 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
             if (entry.preview.len == 0 and info.preview.len > 0) entry.preview = try arena.dupe(u8, info.preview);
             entry.title = try arena.dupe(u8, info.title);
             if (entry.cwd.len == 0 and info.cwd.len > 0) entry.cwd = try arena.dupe(u8, info.cwd);
+            if (live_vars.len > 0) entry.vars = .{ .text = live_vars };
         } else {
             const id = try arena.dupe(u8, info.id);
             try by_id.put(arena, id, .{
                 .id = id,
                 .cwd = try arena.dupe(u8, info.cwd),
-                .project = "",
+                .vars = .{ .text = live_vars },
                 .mtime_ms = now_ms,
                 .preview = try arena.dupe(u8, info.preview),
                 .title = try arena.dupe(u8, info.title),
@@ -825,16 +831,10 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
         }
     }
 
-    var project_cache: std.StringHashMapUnmanaged([]const u8) = .empty;
     var result: std.ArrayList(SessionJson) = .empty;
     for (by_id.values()) |raw| {
         var entry = raw;
         if (!show_all and cwd.len > 0 and !std.mem.eql(u8, entry.cwd, cwd)) continue;
-        const gop = try project_cache.getOrPut(arena, entry.cwd);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = try projectRoot(arena, self.io, entry.cwd);
-        }
-        entry.project = gop.value_ptr.*;
         entry.older_core = entry.locked and entry.live == null;
         try result.append(arena, entry);
     }
@@ -913,70 +913,6 @@ fn withoutSessionArgs(gpa: Allocator, args: []const []const u8) Allocator.Error!
     return out.toOwnedSlice(gpa);
 }
 
-/// Resolves the project root for `dir`: the main checkout of its jj repository
-/// or git worktree, or `dir` itself outside a repository.
-pub fn projectRoot(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]const u8 {
-    if (dir.len == 0) return "";
-    var at = std.mem.trimEnd(u8, dir, "/");
-    if (at.len == 0) at = "/";
-
-    for (0..256) |_| {
-        if (try jjRoot(arena, io, at)) |root| return root;
-        if (try gitRoot(arena, io, at)) |root| return root;
-        const parent = Io.Dir.path.dirname(at) orelse return dir;
-        if (std.mem.eql(u8, parent, at)) return dir;
-        at = parent;
-    }
-    return dir;
-}
-
-fn jjRoot(arena: Allocator, io: Io, at: []const u8) Allocator.Error!?[]const u8 {
-    const jj_dir = try Io.Dir.path.join(arena, &.{ at, ".jj" });
-    const jj_stat = Io.Dir.cwd().statFile(io, jj_dir, .{}) catch return null;
-    if (jj_stat.kind != .directory) return null;
-
-    const repo_path = try Io.Dir.path.join(arena, &.{ jj_dir, "repo" });
-    const repo_stat = Io.Dir.cwd().statFile(io, repo_path, .{}) catch return at;
-    if (repo_stat.kind != .file) return at;
-
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const raw = Io.Dir.cwd().readFile(io, repo_path, &buf) catch return at;
-    const target = std.mem.trimEnd(u8, raw, " \t\r\n");
-    if (target.len == 0) return at;
-    return try Io.Dir.path.resolveAlloc(arena, &.{ jj_dir, target, "..", ".." });
-}
-
-fn gitRoot(arena: Allocator, io: Io, at: []const u8) Allocator.Error!?[]const u8 {
-    const git_path = try Io.Dir.path.join(arena, &.{ at, ".git" });
-    const git_stat = Io.Dir.cwd().statFile(io, git_path, .{}) catch return null;
-    if (git_stat.kind == .directory) return at;
-    if (git_stat.kind != .file) return null;
-
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const raw_file = Io.Dir.cwd().readFile(io, git_path, &buf) catch return at;
-    const first_line = std.mem.sliceTo(raw_file, '\n');
-    const prefix = "gitdir:";
-    if (!std.mem.startsWith(u8, first_line, prefix)) return at;
-    const raw_gitdir = std.mem.trim(u8, first_line[prefix.len..], " \t\r");
-    if (raw_gitdir.len == 0) return at;
-
-    const gitdir = try Io.Dir.path.resolveAlloc(arena, &.{ at, raw_gitdir });
-    const commondir_path = try Io.Dir.path.join(arena, &.{ gitdir, "commondir" });
-    const common_stat = Io.Dir.cwd().statFile(io, commondir_path, .{}) catch return at;
-    if (common_stat.kind != .file) return at;
-
-    var common_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const raw_common_file = Io.Dir.cwd().readFile(io, commondir_path, &common_buf) catch return at;
-    const raw_common = std.mem.trimEnd(u8, raw_common_file, " \t\r\n");
-    if (raw_common.len == 0) return at;
-
-    const common = try Io.Dir.path.resolveAlloc(arena, &.{ gitdir, raw_common });
-    if (std.mem.eql(u8, Io.Dir.path.basename(common), ".git")) {
-        return Io.Dir.path.dirname(common) orelse common;
-    }
-    return common;
-}
-
 const testing = std.testing;
 const helpers = @import("../testing.zig");
 
@@ -992,82 +928,6 @@ test "web: a live session shows its activity while it runs or waits, and its err
     const waiting = liveOf(.{ .state = .waiting, .activity = "Waiting for review" });
     try testing.expectEqual(.blocked, waiting.state);
     try testing.expectEqualStrings("Waiting for review", waiting.activity.?);
-}
-
-test "web: projectRoot resolves jj workspaces, git worktrees, subdirectories, and non-repos" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init(testing.io);
-    defer tmp.cleanup();
-
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // Non-repo directory falls back to itself.
-    try tmp.dir.createDirPath(io, "plain/sub");
-    const plain = try Io.Dir.path.join(arena, &.{ tmp.path(), "plain/sub" });
-    try testing.expectEqualStrings(plain, try projectRoot(arena, io, plain));
-
-    // jj main checkout, nested subdirectory, nested workspace, deleted nested workspace, and sibling workspace.
-    try tmp.dir.createDirPath(io, "jj-main/.jj/repo");
-    try tmp.dir.createDirPath(io, "jj-main/src/deep");
-    try tmp.dir.createDirPath(io, "jj-main/.workspaces/feat/.jj");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "jj-main/.workspaces/feat/.jj/repo",
-        .data = "../../../.jj/repo\n",
-    });
-    try tmp.dir.createDirPath(io, "jj-sibling/.jj");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "jj-sibling/.jj/repo",
-        .data = "../../jj-main/.jj/repo",
-    });
-
-    const jj_main = try Io.Dir.path.join(arena, &.{ tmp.path(), "jj-main" });
-    const jj_deep = try Io.Dir.path.join(arena, &.{ tmp.path(), "jj-main/src/deep" });
-    const jj_ws = try Io.Dir.path.join(arena, &.{ tmp.path(), "jj-main/.workspaces/feat" });
-    const jj_deleted_ws = try Io.Dir.path.join(arena, &.{ tmp.path(), "jj-main/.workspaces/gone" });
-    const jj_sib = try Io.Dir.path.join(arena, &.{ tmp.path(), "jj-sibling" });
-
-    try testing.expectEqualStrings(jj_main, try projectRoot(arena, io, jj_main));
-    try testing.expectEqualStrings(jj_main, try projectRoot(arena, io, jj_deep));
-    try testing.expectEqualStrings(jj_main, try projectRoot(arena, io, jj_ws));
-    try testing.expectEqualStrings(jj_main, try projectRoot(arena, io, jj_deleted_ws));
-    try testing.expectEqualStrings(jj_main, try projectRoot(arena, io, jj_sib));
-
-    // git main checkout, worktree with commondir, and bare repo worktree.
-    try tmp.dir.createDirPath(io, "git-main/.git/worktrees/wt1");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "git-main/.git/worktrees/wt1/commondir",
-        .data = "../..\n",
-    });
-    try tmp.dir.createDirPath(io, "git-wt1");
-    const wt1_gitdir = try arena.print("gitdir: {s}/git-main/.git/worktrees/wt1\n", .{tmp.path()});
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "git-wt1/.git",
-        .data = wt1_gitdir,
-    });
-
-    try tmp.dir.createDirPath(io, "bare.git/worktrees/wt2");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "bare.git/worktrees/wt2/commondir",
-        .data = "../..\n",
-    });
-    try tmp.dir.createDirPath(io, "bare-wt2");
-    const wt2_gitdir = try arena.print("gitdir: {s}/bare.git/worktrees/wt2\n", .{tmp.path()});
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "bare-wt2/.git",
-        .data = wt2_gitdir,
-    });
-
-    const git_main = try Io.Dir.path.join(arena, &.{ tmp.path(), "git-main" });
-    const git_wt1 = try Io.Dir.path.join(arena, &.{ tmp.path(), "git-wt1" });
-    const bare_repo = try Io.Dir.path.join(arena, &.{ tmp.path(), "bare.git" });
-    const bare_wt2 = try Io.Dir.path.join(arena, &.{ tmp.path(), "bare-wt2" });
-
-    try testing.expectEqualStrings(git_main, try projectRoot(arena, io, git_main));
-    try testing.expectEqualStrings(git_main, try projectRoot(arena, io, git_wt1));
-    try testing.expectEqualStrings(bare_repo, try projectRoot(arena, io, bare_wt2));
 }
 
 test "SpawnedCore.start cleans up across tripwire failure points" {

@@ -43,7 +43,7 @@ Each hook gets the changes made by earlier hooks. Options are data. A function i
 For UI-specific options:
 
 - **Terminal UI (`"tui"`):** see [Terminal UI](tui.md).
-- **Web UI (`"web"`):** supports `thinking`, `tools`, `divider`, and `timestamps` with the same values and defaults as the TUI. An invalid value emits a notice and keeps that option's default. The Settings popover changes `thinking`, `tools`, and `timestamps` for the page. In a long session, the web UI first shows the newest messages and adds older ones as you scroll up. The browser's find command searches only the messages already shown.
+- **Web UI (`"web"`):** supports `thinking`, `tools`, `divider`, `timestamps`, and `group_by` (a persisted session variable name used to group sidebar sessions, defaulting to `"project"`, or `""` to group by working directory). An invalid value emits a notice and keeps that option's default. The Settings popover changes `thinking`, `tools`, and `timestamps` for the page. In a long session, the web UI first shows the newest messages and adds older ones as you scroll up. The browser's find command searches only the messages already shown.
 
 ## Dialogs
 
