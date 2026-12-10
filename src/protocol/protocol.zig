@@ -502,9 +502,10 @@ pub const Response = struct {
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
-            /// To `subscribe`, `replay`, `send_prompt`, `send_event`,
-            /// `interrupt`, `run_action`, `set_model`, `set_thinking` and
-            /// `set_title`: no agent of the session has this id.
+            /// To `subscribe`, `unsubscribe`, `replay`, `send_prompt`,
+            /// `send_event`, `interrupt`, `run_action`, `set_model`,
+            /// `set_thinking`, `set_title`, `change_dir` and `status`: no
+            /// agent of the session has this id.
             unknown_agent,
             /// To `stop_job`: no job of this session has this id.
             unknown_job,
