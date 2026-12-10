@@ -5,6 +5,7 @@ const std = @import("std");
 const owned = @import("../base/owned.zig");
 
 const meter = @import("meter.zig");
+const shape = @import("shape.zig");
 const dialogs = @import("dialog.zig");
 const actions = @import("actions.zig");
 pub const ui_content = @import("content.zig");
@@ -14,6 +15,12 @@ pub const RequestId = u32;
 
 /// The version of this protocol. A core and a client must have the same one.
 pub const version: u32 = 1;
+
+/// Identifies the shape of the protocol's types. Two builds with the same
+/// hash encode every request, response and message the same way. A
+/// client can compare it with the core's to detect a build from other
+/// sources.
+pub const hash = shape.hashOf(.{ Request, Response, Message });
 
 /// A JSON value, held as its text. Empty text means no value. The wire
 /// carries the value itself, not a string that holds it.
@@ -1106,4 +1113,9 @@ test "an agent snapshot is one JSON object that holds the agent's fields and its
     const parsed = try std.json.parseFromSlice(AgentSnapshot, testing.allocator, text, .{});
     defer parsed.deinit();
     try testing.expectEqualDeep(snapshot, parsed.value);
+}
+
+test "the protocol hash has 16 hex digits" {
+    try testing.expectEqual(16, hash.len);
+    for (hash) |c| try testing.expect(std.ascii.isHex(c));
 }

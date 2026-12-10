@@ -1,6 +1,8 @@
 // Generated from the Zig protocol types by src/web/protocol_ts.zig.
 // Run `mise run web-types` after changing them.
 
+export const protocolHash = "84b5e662b42be020";
+
 export interface ReplayStart { prepend: boolean }
 
 export interface ReplayEnd { cursor: number | null }
