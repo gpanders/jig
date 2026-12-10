@@ -87,14 +87,14 @@ The table lists the template variables. In an editor border, agent variables com
 | `$keys` | Pending key prefix typed so far (such as `ctrl+s`), or empty when none. |
 | `$mode` | Active mode stack separated by spaces with the top mode last (such as `transcript`), or empty when none. |
 | `$jobs` | Number of running background jobs started by the agent, or empty when zero. |
-| `$var.name` | The value of `name` in `jig.var`. |
+| `$var.name` | The value of `name` set with `jig.vars.set`. |
 
 `$var.name` inserts the text of a string, number or boolean. A segment inserts its styled spans. A value that is missing, nil or an empty string inserts nothing. The TUI does not expand templates in the value.
 
 ```lua
-jig.var.branch = "main"
-jig.var.checks = { "1 failing", { role = "warning" } }
-jig.var.since = os.time() * 1000
+jig.vars.set("branch", "main")
+jig.vars.set("checks", { "1 failing", { role = "warning" } })
+jig.vars.set("since", os.time() * 1000)
 ```
 
 The footer can then show `(${var.since|elapsed})`.

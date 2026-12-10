@@ -538,12 +538,28 @@ jig.providers = {}
 ---@type table<string, jig.Auth>
 jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 
----Values for UIs to show, by name. Assigning a name sends its value to every
----UI. A value is any value that `jig.json.encode` accepts. Assigning nil
----removes it. A change inside a table value is not sent until the name is
----assigned again.
----@type table<string, any>
-jig.var = {}
+---@class jig.VarOptions
+---@field persist? boolean When true, persist this variable to the session journal so it survives restarts and appears in session listings.
+
+---Session variables shared across extensions, agent Lua scripts, and UIs.
+jig.vars = {}
+
+---Returns the current value of the session variable `name`, or nil when unset.
+---@param name string
+---@return any
+function jig.vars.get(name) end
+
+---Sets session variable `name` to a JSON-encodable `value`, or removes it when
+---`value` is nil. Pass `{ persist = true }` in `opts` to save the value in the
+---session journal.
+---@param name string
+---@param value any
+---@param opts? jig.VarOptions
+function jig.vars.set(name, value, opts) end
+
+---Returns a table of all current session variables keyed by name.
+---@return table<string, any>
+function jig.vars.list() end
 
 ---Custom system prompt sections added to every request. Naming a section `jig`
 ---is an error because `jig` is reserved for Jig's built-in sections.

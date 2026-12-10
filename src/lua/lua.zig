@@ -576,6 +576,34 @@ pub fn pushJson(state: State, value: std.json.Value) void {
     pushJsonDepth(state, value, 0);
 }
 
+/// Decodes a JSON text slice onto the Lua stack.
+pub fn pushJsonText(state: State, arena: Allocator, text: []const u8) void {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        else => unreachable,
+    };
+    pushJson(state, value);
+}
+
+/// Parses the optional `opts` table of `jig.vars.set(name, value, opts?)`.
+pub fn parseVarOptions(state: State, index: c_int, who: []const u8) bool {
+    const kind = c.lua_type(state, index);
+    if (kind == c.LUA_TNONE or kind == c.LUA_TNIL) return false;
+    if (kind != c.LUA_TTABLE) raise(state, "{s}: options must be a table", .{who});
+    const abs = c.lua_absindex(state, index);
+    var persist = false;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, abs) != 0) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) raise(state, "{s}: option key must be a string", .{who});
+        const key = string(state, -2).?;
+        if (!std.mem.eql(u8, key, "persist")) raise(state, "{s}: unknown option {s}", .{ who, key });
+        if (c.lua_type(state, -1) != c.LUA_TBOOLEAN) raise(state, "{s}: persist must be a boolean", .{who});
+        persist = c.lua_toboolean(state, -1) != 0;
+        c.lua_settop(state, -2);
+    }
+    return persist;
+}
+
 /// Pushes `result, err, text` for a tool call or message. `result` is the
 /// decoded `details_json` value, or `text` when `details_json` is empty or
 /// invalid JSON. A failure pushes `nil, text, text`.

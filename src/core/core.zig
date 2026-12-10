@@ -2722,7 +2722,33 @@ pub const Core = struct {
             .read_history = luaReadHistory,
             .fill_usage = luaFillUsage,
             .send = luaSend,
+            .vars_get = luaVarsGet,
+            .vars_set = luaVarsSet,
+            .vars_list = luaVarsList,
         };
+    }
+
+    fn luaVarsGet(ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]u8 {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const vars = self.vars orelse return null;
+        return vars.get(arena, name);
+    }
+
+    fn luaVarsSet(
+        ctx: *anyopaque,
+        name: []const u8,
+        json: ?[]const u8,
+        persist: bool,
+    ) std.mem.Allocator.Error!void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const vars = self.vars orelse return;
+        try vars.set(name, json, persist);
+    }
+
+    fn luaVarsList(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const vars = self.vars orelse return arena.alloc(u8, 0);
+        return vars.snapshot(arena);
     }
 
     fn luaSend(

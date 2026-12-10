@@ -53,4 +53,9 @@ jig.on("project.resolve", function(_, event)
   event.root = path.dirname((result.stdout:gsub("%s+$", "")))
 end)
 
+local root = M.resolve()
+if root ~= path.resolve(".") then
+  jig.vars.set("project", root, { persist = true })
+end
+
 return M

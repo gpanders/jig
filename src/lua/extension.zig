@@ -109,7 +109,7 @@ pub const Host = struct {
     jobs: ?*tools.Jobs = null,
     /// Callback invoked when custom actions are registered.
     actions_changed: ?actions.Caller.Changed = null,
-    /// The values in `jig.var`.
+    /// Session variables exposed via `jig.vars`.
     vars: Vars,
     /// Lua registry table of open dialogs keyed by dialog ID.
     open_dialogs: c_int = c.LUA_NOREF,
@@ -781,18 +781,17 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "paths");
         library.pushPlatformTable(state);
         c.lua_setfield(state, -2, "platform");
-        c.lua_createtable(state, 0, 0);
-        c.lua_createtable(state, 0, 2);
-        c.lua_createtable(state, 0, 0);
-        c.lua_pushvalue(state, -1);
-        c.lua_setfield(state, -3, "__index");
+        c.lua_createtable(state, 0, 3);
         c.lua_pushlightuserdata(state, self);
-        c.lua_pushvalue(state, -2);
-        c.lua_pushcclosure(state, varNewIndex, 2);
-        c.lua_setfield(state, -3, "__newindex");
-        c.lua_settop(state, -2);
-        _ = c.lua_setmetatable(state, -2);
-        c.lua_setfield(state, -2, "var");
+        c.lua_pushcclosure(state, varsGet, 1);
+        c.lua_setfield(state, -2, "get");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, varsSet, 1);
+        c.lua_setfield(state, -2, "set");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, varsList, 1);
+        c.lua_setfield(state, -2, "list");
+        c.lua_setfield(state, -2, "vars");
         c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 1);
         c.lua_pushlightuserdata(state, self);
@@ -6584,18 +6583,45 @@ fn readAt(state: State, comptime T: type, arena: Allocator, index: c_int, who: [
     };
 }
 
-/// Publishes the value of a name of `jig.var` and keeps it in the table
-/// that the second upvalue holds.
-fn varNewIndex(state_or_null: ?State) callconv(.c) c_int {
+fn varsGet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    if (c.lua_type(state, 2) != c.LUA_TSTRING) lua.raise(state, "jig.var: a name must be a string", .{});
-    const name = lua.string(state, 2).?;
-    const json = if (c.lua_type(state, 3) == c.LUA_TNIL) null else encode(state, host.jobArena(), 3, "jig.var");
-    host.vars.set(name, json, false) catch outOfMemory(state);
-    c.lua_settop(state, 3);
-    c.lua_rawset(state, c.lua_upvalueindex(2));
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "jig.vars.get: name must be a string", .{});
+    const name = lua.string(state, 1).?;
+    const arena = host.jobArena();
+    const raw = (host.vars.get(arena, name) catch outOfMemory(state)) orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    lua.pushJsonText(state, arena, raw);
+    return 1;
+}
+
+fn varsSet(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "jig.vars.set: name must be a string", .{});
+    const name = lua.string(state, 1).?;
+    const json = if (c.lua_type(state, 2) == c.LUA_TNIL or c.lua_type(state, 2) == c.LUA_TNONE)
+        null
+    else
+        encode(state, host.jobArena(), 2, "jig.vars.set");
+    const persist = lua.parseVarOptions(state, 3, "jig.vars.set");
+    host.vars.set(name, json, persist) catch outOfMemory(state);
     return 0;
+}
+
+fn varsList(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
+    const raw = host.vars.snapshot(arena) catch outOfMemory(state);
+    if (raw.len == 0) {
+        c.lua_createtable(state, 0, 0);
+        return 1;
+    }
+    lua.pushJsonText(state, arena, raw);
+    return 1;
 }
 
 const testing = std.testing;
@@ -10817,7 +10843,7 @@ const FakeActor = struct {
     }
 };
 
-test "assigning a key of jig.var publishes its value" {
+test "jig.vars gets, sets, lists, and marks persisted values" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -10827,20 +10853,34 @@ test "assigning a key of jig.var publishes its value" {
         defer t.deinit();
 
         try t.load(
-            \\jig.var.branch = "main"
-            \\jig.var.status = { "ok", { "!", { role = "warning" } } }
-            \\jig.var.count = 1
-            \\jig.var.count = nil
-            \\assert(jig.var.branch == "main" and jig.var.count == nil)
-            \\jig.var.status[1] = "changed"
+            \\jig.vars.set("branch", "main")
+            \\jig.vars.set("project", "/repo", { persist = true })
+            \\jig.vars.set("status", { "ok", { "!", { role = "warning" } } })
+            \\jig.vars.set("count", 1)
+            \\jig.vars.set("count", nil)
+            \\assert(jig.vars.get("branch") == "main" and jig.vars.get("count") == nil)
+            \\local all = jig.vars.list()
+            \\assert(all.branch == "main" and all.project == "/repo" and all.count == nil)
         );
         const all = try t.host.vars.snapshot(testing.allocator);
         defer testing.allocator.free(all);
-        try testing.expectEqualStrings("{\"branch\":\"main\",\"status\":[\"ok\",[\"!\",{\"role\":\"warning\"}]]}", all);
+        try testing.expectEqualStrings(
+            "{\"branch\":\"main\",\"project\":\"/repo\",\"status\":[\"ok\",[\"!\",{\"role\":\"warning\"}]]}",
+            all,
+        );
+        const persisted = try t.host.vars.persistedChanges(testing.allocator);
+        defer Vars.PersistedChange.deinitSlice(testing.allocator, persisted);
+        try testing.expectEqual(@as(usize, 1), persisted.len);
+        try testing.expectEqualStrings("project", persisted[0].name);
+        try testing.expectEqualStrings("\"/repo\"", persisted[0].json.?);
 
         const wrong = [_]struct { []const u8, []const u8 }{
-            .{ "jig.var[1] = 'x'", "jig.var: a name must be a string" },
-            .{ "jig.var.f = print", "jig.var: a function, a thread or a userdata has no JSON form" },
+            .{ "jig.vars.get(1)", "jig.vars.get: name must be a string" },
+            .{ "jig.vars.set(1, 'x')", "jig.vars.set: name must be a string" },
+            .{ "jig.vars.set('f', print)", "jig.vars.set: a function, a thread or a userdata has no JSON form" },
+            .{ "jig.vars.set('a', 1, 'bad')", "jig.vars.set: options must be a table" },
+            .{ "jig.vars.set('a', 1, { persist = 'yes' })", "jig.vars.set: persist must be a boolean" },
+            .{ "jig.vars.set('a', 1, { extra = true })", "jig.vars.set: unknown option extra" },
         };
         for (wrong) |case| {
             try t.load(case[0]);

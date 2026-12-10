@@ -1887,8 +1887,8 @@ test "built jig reloads init.lua and ui_attach options in place when binary is u
     try tc.init(testing.io);
     defer tc.deinit();
     try tc.writeInit(
-        \\jig.var.phase = "v1"
-        \\jig.var.stale = "gone"
+        \\jig.vars.set("phase", "v1")
+        \\jig.vars.set("stale", "gone")
         \\jig.on("ui_attach", function(_, ui)
         \\  ui.options.phase = "v1"
         \\end)
@@ -1907,8 +1907,8 @@ test "built jig reloads init.lua and ui_attach options in place when binary is u
     );
 
     try tc.writeInit(
-        \\jig.var.phase = "v2"
-        \\jig.every(0.02, function() jig.var.tick = 1 end)
+        \\jig.vars.set("phase", "v2")
+        \\jig.every(0.02, function() jig.vars.set("tick", 1) end)
         \\jig.on("ui_attach", function(_, ui)
         \\  ui.options.phase = "v2"
         \\end)
@@ -1946,14 +1946,14 @@ test "built jig reloads in place without disrupting a running background job" {
     var tc: TestCore = undefined;
     try tc.init(testing.io);
     defer tc.deinit();
-    try tc.writeInit("jig.var.tag = 'before'\n");
+    try tc.writeInit("jig.vars.set('tag', 'before')\n");
     try tc.start(&.{ "serve", "--stdio", "--model", "fake" });
     const core = tc.child.?.sink();
 
     try tc.attachAndRun("agent");
     try tc.messages.waitFor(.job_start, 1);
 
-    try tc.writeInit("jig.var.tag = 'after'\n");
+    try tc.writeInit("jig.vars.set('tag', 'after')\n");
     try testing.expect(core.send(.{ .id = 9, .method = .{ .restart = .{} } }));
     try tc.messages.waitFor(.response, 5);
     tc.messages.collect();

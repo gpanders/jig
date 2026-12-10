@@ -275,7 +275,6 @@ test "every name of the Lua API in the docs is in its types" {
         "jig.paths.",
         "jig.prompt.",
         "jig.tools.",
-        "jig.var.",
     };
     const lua_sandbox = [_][]const u8{
         "jig.agent",

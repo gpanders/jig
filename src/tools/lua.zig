@@ -101,6 +101,21 @@ pub const Runtime = struct {
         interrupt: bool,
         allow_self: bool,
     ) tools.Result = null,
+    vars_get: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        name: []const u8,
+    ) Allocator.Error!?[]u8 = null,
+    vars_set: ?*const fn (
+        ctx: *anyopaque,
+        name: []const u8,
+        json: ?[]const u8,
+        persist: bool,
+    ) Allocator.Error!void = null,
+    vars_list: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+    ) Allocator.Error![]u8 = null,
 };
 
 pub const SendPayload = union(enum) {
@@ -213,7 +228,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "`jig.models.text`).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
             "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
-            "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`; JSON values), `jig.models.list()`.\n" ++
+            "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`; JSON values), " ++
+            "`jig.vars` (`get`, `set(name, value, opts?)`, `list`; `{{ persist = true }}`), `jig.models.list()`.\n" ++
             "Introspection: `jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
             "`jig.history(opts?)`, `jig.usage()`, `jig.limits`.\n" ++
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
@@ -999,6 +1015,18 @@ const Runner = struct {
         lua_store.pushTable(state, &self.store);
         lua.c.lua_setfield(state, -2, "store");
 
+        lua.c.lua_createtable(state, 0, 3);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaVarsGet, 1);
+        lua.c.lua_setfield(state, -2, "get");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaVarsSet, 1);
+        lua.c.lua_setfield(state, -2, "set");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaVarsList, 1);
+        lua.c.lua_setfield(state, -2, "list");
+        lua.c.lua_setfield(state, -2, "vars");
+
         lua.c.lua_createtable(state, 0, 2);
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaModelsText, 1);
@@ -1238,6 +1266,84 @@ const Runner = struct {
         _ = self.scratch.reset(.retain_capacity);
         const items = list_fn(ctx_ptr, self.scratch.allocator()) catch return lua.outOfMemory(state);
         library.pushModelList(state, items);
+        return 1;
+    }
+
+    fn luaVarsGet(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.get: name must be a string", .{});
+        const name = lua.string(state, 1).?;
+        const rt = self.ctx.lua_runtime orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        const get_fn = rt.vars_get orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const text = (get_fn(ctx_ptr, arena, name) catch return lua.outOfMemory(state)) orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        lua.pushJsonText(state, arena, text);
+        return 1;
+    }
+
+    fn luaVarsSet(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.set: name must be a string", .{});
+        const name = lua.string(state, 1).?;
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const val_kind = lua.c.lua_type(state, 2);
+        const json: ?[]const u8 = if (val_kind == lua.c.LUA_TNIL or val_kind == lua.c.LUA_TNONE)
+            null
+        else blk: {
+            var problem: []const u8 = "";
+            break :blk lua.toJson(arena, state, 2, &problem) catch |err| switch (err) {
+                error.OutOfMemory => lua.outOfMemory(state),
+                error.Unsupported => lua.raise(state, "jig.vars.set: {s}", .{problem}),
+            };
+        };
+        const persist = lua.parseVarOptions(state, 3, "jig.vars.set");
+        const rt = self.ctx.lua_runtime orelse return 0;
+        const ctx_ptr = rt.ctx orelse return 0;
+        const set_fn = rt.vars_set orelse return 0;
+        set_fn(ctx_ptr, name, json, persist) catch return lua.outOfMemory(state);
+        return 0;
+    }
+
+    fn luaVarsList(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const rt = self.ctx.lua_runtime orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const ctx_ptr = rt.ctx orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        const list_fn = rt.vars_list orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const text = list_fn(ctx_ptr, arena) catch return lua.outOfMemory(state);
+        if (text.len == 0) {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        }
+        lua.pushJsonText(state, arena, text);
         return 1;
     }
 
@@ -3951,7 +4057,6 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(std.mem.find(u8, desc, "jig.tools.later") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
 
-    // Many lua-only tools under one namespace stay compact.
     var many: tools.Set = .empty;
     for (0..60) |i| {
         const tool_name = try arena.print("portal__tool_{d}", .{i});
@@ -3964,7 +4069,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     const many_desc = try describe(arena, many, .{});
     try testing.expect(std.mem.find(u8, many_desc, "- portal (60 tools)") != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal__tool_0") == null);
-    try testing.expect(many_desc.len < 2000);
+    try testing.expect(many_desc.len < 2200);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -5647,4 +5752,101 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
     });
     try testing.expect(!out.is_error);
     try testing.expectEqualStrings("ok", out.text);
+}
+
+test "lua script reads, writes, persists, and lists session vars via jig.vars" {
+    const FakeVars = struct {
+        const Self = @This();
+        map: std.array_hash_map.String(struct { json: []u8, persist: bool }) = .empty,
+        gpa: Allocator,
+
+        fn deinit(self: *Self) void {
+            for (self.map.keys(), self.map.values()) |k, v| {
+                self.gpa.free(k);
+                self.gpa.free(v.json);
+            }
+            self.map.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn get(ctx: *anyopaque, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const entry = self.map.get(name) orelse return null;
+            return try arena.dupe(u8, entry.json);
+        }
+
+        fn set(ctx: *anyopaque, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (json) |text| {
+                const copy = try self.gpa.dupe(u8, text);
+                errdefer self.gpa.free(copy);
+                const gop = try self.map.getOrPut(self.gpa, name);
+                if (gop.found_existing) {
+                    self.gpa.free(gop.value_ptr.json);
+                } else {
+                    gop.key_ptr.* = try self.gpa.dupe(u8, name);
+                }
+                gop.value_ptr.* = .{ .json = copy, .persist = persist };
+            } else if (self.map.fetchOrderedRemove(name)) |removed| {
+                self.gpa.free(removed.key);
+                self.gpa.free(removed.value.json);
+            }
+        }
+
+        fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.map.count() == 0) return arena.alloc(u8, 0);
+            var out: std.Io.Writer.Allocating = .init(arena);
+            var jw: std.json.Stringify = .{ .writer = &out.writer };
+            jw.beginObject() catch return error.OutOfMemory;
+            for (self.map.keys(), self.map.values()) |k, v| {
+                jw.objectField(k) catch return error.OutOfMemory;
+                jw.beginWriteRaw() catch return error.OutOfMemory;
+                out.writer.writeAll(v.json) catch return error.OutOfMemory;
+                jw.endWriteRaw();
+            }
+            jw.endObject() catch return error.OutOfMemory;
+            return out.written();
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    var fake: FakeVars = .{ .gpa = testing.allocator };
+    defer fake.deinit();
+
+    var ctx = dir.context();
+    ctx.gpa = testing.allocator;
+    ctx.lua_runtime = .{
+        .ctx = &fake,
+        .vars_get = FakeVars.get,
+        .vars_set = FakeVars.set,
+        .vars_list = FakeVars.list,
+    };
+
+    const out = try execute(ctx, arena, .{
+        .script = .{ .value =
+        \\assert(jig.vars.get("ticket") == nil)
+        \\assert(next(jig.vars.list()) == nil)
+        \\jig.vars.set("ticket", "CC-42", { persist = true })
+        \\jig.vars.set("step", 2)
+        \\assert(jig.vars.get("ticket") == "CC-42")
+        \\local all = jig.vars.list()
+        \\assert(all.ticket == "CC-42" and all.step == 2)
+        \\jig.vars.set("step", nil)
+        \\assert(jig.vars.get("step") == nil)
+        \\local ok = pcall(jig.vars.set, "bad", 1, { unknown = true })
+        \\assert(not ok)
+        \\return "ok"
+        },
+    });
+    try testing.expect(!out.is_error);
+    try testing.expectEqualStrings("ok", out.text);
+    try testing.expectEqualStrings("\"CC-42\"", fake.map.get("ticket").?.json);
+    try testing.expect(fake.map.get("ticket").?.persist);
+    try testing.expectEqual(@as(?@TypeOf(fake.map.get("step").?), null), fake.map.get("step"));
 }
