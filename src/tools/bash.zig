@@ -1642,7 +1642,7 @@ pub fn renderCall(
         try notes.appendSlice(arena, "in the background");
     }
     var parts: std.ArrayList(tools.content.Part) = .empty;
-    try parts.append(arena, try tools.content.codePart(arena, .{ .language = "bash", .text = command }));
+    try parts.append(arena, try tools.content.textPart(arena, "text/x-shellscript", command));
     if (notes.items.len > 0) {
         const muted = try tools.content.role(arena, notes.items, .muted);
         if (try tools.content.segmentsPart(arena, muted)) |part| try parts.append(arena, part);
@@ -2427,10 +2427,9 @@ test "bash renderCall emits a bash code part and keeps cwd and background notes 
         .cwd = .{ .value = "/repo/sub" },
     });
     try testing.expectEqual(@as(usize, 2), shown.body.len);
-    const code = shown.body[0].bundle.code() orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("bash", code.language);
-    try testing.expectEqual(null, code.start);
-    try testing.expectEqualStrings("if true; then echo hi; fi", code.text);
+    try testing.expectEqual(null, shown.body[0].file);
+    const command = shown.body[0].bundle.get("text/x-shellscript") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("if true; then echo hi; fi", command.text);
 
     const notes = shown.body[1].bundle.segments() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("in sub  in the background", notes.text);

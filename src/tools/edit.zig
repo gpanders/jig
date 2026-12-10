@@ -427,20 +427,16 @@ fn numbered(arena: std.mem.Allocator, count: usize) ![]const u8 {
 /// The header rows of the hunks that `result` shows.
 fn headers(arena: std.mem.Allocator, result: tools.Result) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for (result.body) |part| if (part.title) |title| try out.append(arena, title);
+    var lines = std.mem.splitScalar(u8, try diffText(result), '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "@@")) try out.append(arena, line);
     return out.items;
 }
 
-/// Formats `result`'s code-hunk body back into unified diff lines for assertions.
-fn diffText(arena: std.mem.Allocator, result: tools.Result) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (result.body, 0..) |part, idx| {
-        if (idx > 0) try out.appendSlice(arena, "\n\n");
-        if (part.title) |title| try out.appendSlice(arena, title);
-        const code = part.bundle.code() orelse continue;
-        try out.print(arena, "\n{s}", .{code.text});
-    }
-    return out.items;
+/// The hunks of `result`'s diff without the file header lines or the final newline.
+fn diffText(result: tools.Result) ![]const u8 {
+    const diff = result.body[0].bundle.diff() orelse return error.TestUnexpectedResult;
+    const hunks = diff[std.mem.find(u8, diff, "\n@@").? + 1 ..];
+    return std.mem.trimEnd(u8, hunks, "\n");
 }
 
 test "the edit result counts the changed lines and shows them in a hunk with three lines of context" {
@@ -465,11 +461,15 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
     );
     try testing.expectEqualStrings(
         "@@ -7,7 +7,7 @@\n l7\n l8\n l9\n-l10\n+L10\n l11\n l12\n l13",
-        try diffText(arena, result),
+        try diffText(result),
     );
-    const code = result.body[0].bundle.code().?;
-    try testing.expectEqualStrings("txt", code.language);
-    try testing.expectEqualDeep(tools.content.Code.Diff{ .old_start = 7, .new_start = 7 }, code.diff.?);
+    try testing.expectEqual(1, result.body.len);
+    try testing.expectEqualDeep(tools.content.File{ .path = path }, result.body[0].file.?);
+    try testing.expectStringStartsWith(
+        result.body[0].bundle.diff().?,
+        try arena.print("--- {s}\n+++ {s}\n@@ -7,7 +7,7 @@\n l7\n", .{ path, path }),
+    );
+    try testing.expectStringEndsWith(result.body[0].bundle.diff().?, " l13\n");
 }
 
 test "nearby edits share a hunk while distant edits get separate hunks" {
@@ -490,9 +490,8 @@ test "nearby edits share a hunk while distant edits get separate hunks" {
         @as([]const []const u8, &.{ "@@ -2,11 +2,12 @@", "@@ -27,7 +28,7 @@" }),
         try headers(arena, result),
     );
-    try testing.expectEqual(@as(usize, 2), result.body.len);
-    try testing.expectEqualStrings("@@ -27,7 +28,7 @@", result.body[1].title.?);
-    try testing.expectEqual(null, result.body[1].bundle.plain());
+    try testing.expectEqual(1, result.body.len);
+    try testing.expectEqual(null, result.body[0].title);
 }
 
 test "an edit at an end of the file has less context" {
@@ -508,7 +507,7 @@ test "an edit at an end of the file has less context" {
         @as([]const []const u8, &.{ "@@ -1,4 +1,4 @@", "@@ -7,4 +7,4 @@" }),
         try headers(arena, result),
     );
-    try testing.expectStringEndsWith(try diffText(arena, result), "\n-l10\n+y");
+    try testing.expectStringEndsWith(try diffText(result), "\n-l10\n+y");
 }
 
 test "an edit whose old text holds the lines around one change shows only that change" {
@@ -522,7 +521,7 @@ test "an edit whose old text holds the lines around one change shows only that c
     try testing.expectEqualStrings("+1/-1", try tools.content.plain(arena, result.summary));
     try testing.expectEqualStrings(
         "@@ -1,5 +1,5 @@\n a\n b\n-c\n+C\n d\n e",
-        try diffText(arena, result),
+        try diffText(result),
     );
 }
 
@@ -542,7 +541,7 @@ test "deleting a line's trailing newline merges with the next line in the hunk a
     try testing.expect(!merged.is_error);
     try testing.expectEqualStrings("ab\nc\nd\ne\nf\ng\nh\ni\nJ\n", try dir.read("m.txt"));
     try testing.expectEqualStrings("+2/-3", try tools.content.plain(arena, merged.summary));
-    const shown = try diffText(arena, merged);
+    const shown = try diffText(merged);
     try testing.expect(std.mem.find(u8, shown, "@@ -1,5 +1,4 @@\n-a\n-b\n+ab\n") != null);
     try testing.expect(std.mem.find(u8, shown, "@@ -7,4 +6,4 @@\n") != null);
 
@@ -552,7 +551,7 @@ test "deleting a line's trailing newline merges with the next line in the hunk a
     try testing.expectEqualStrings("+1/-2", try tools.content.plain(arena, joined.summary));
     try testing.expectEqualStrings(
         "@@ -1,2 +1,1 @@\n-foo\n-bar\n+fobar",
-        try diffText(arena, joined),
+        try diffText(joined),
     );
 }
 
@@ -663,35 +662,31 @@ pub fn renderCall(
     return tools.content.text(arena, ctx.path(args.path.value));
 }
 
-/// Renders added/removed counts for the summary and each unified diff hunk
-/// as code for the body.
+/// Renders added/removed counts for the summary and a unified diff of the
+/// file for the body.
 pub fn renderResult(
     arena: std.mem.Allocator,
     text: []const u8,
     data: Data,
 ) std.mem.Allocator.Error!tools.RenderedResult {
-    const language = try tools.content.languageHint(arena, data.path);
-    var parts: std.ArrayList(tools.content.Part) = .empty;
+    var diff: std.ArrayList(u8) = .empty;
+    try diff.print(arena, "--- {s}\n+++ {s}\n", .{ data.path, data.path });
     for (data.hunks) |hunk| {
-        const header = try arena.print(
-            "@@ -{d},{d} +{d},{d} @@",
+        try diff.print(
+            arena,
+            "@@ -{d},{d} +{d},{d} @@\n",
             .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines },
         );
-        var hunk_text: std.ArrayList(u8) = .empty;
         for (hunk.lines) |raw_line| {
             if (raw_line.len == 0) continue;
-            if (hunk_text.items.len > 0) try hunk_text.append(arena, '\n');
-            try hunk_text.appendSlice(arena, std.mem.trimEnd(u8, raw_line, "\r"));
+            try diff.print(arena, "{s}\n", .{std.mem.trimEnd(u8, raw_line, "\r")});
         }
-        var part = try tools.content.codePart(arena, .{
-            .language = language,
-            .diff = .{ .old_start = @intCast(hunk.old_start), .new_start = @intCast(hunk.new_start) },
-            .text = hunk_text.items,
-        });
-        part.title = header;
-        try parts.append(arena, part);
     }
-    const body = if (parts.items.len > 0) parts.items else try tools.content.plainBody(arena, text);
+    const body = if (data.hunks.len > 0) body: {
+        var part = try tools.content.diffPart(arena, diff.items);
+        part.file = .{ .path = data.path };
+        break :body try arena.dupe(tools.content.Part, &.{part});
+    } else try tools.content.plainBody(arena, text);
     return .{
         .summary = try tools.content.spans(arena, &.{
             .{ .text = try arena.print("+{d}", .{data.added}), .style = .{ .role = .added } },

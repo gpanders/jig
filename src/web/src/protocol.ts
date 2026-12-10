@@ -19,9 +19,13 @@ export interface Style { bold?: boolean; italic?: boolean; role?: Role; prefix?:
 
 export type Role = "normal" | "muted" | "accent" | "added" | "removed" | "warning" | "err" | "hint";
 
-export interface Part { title?: string | null; audience?: Audience; bundle?: Bundle }
+export interface Part { title?: string | null; audience?: Audience; file?: File | null; bundle?: Bundle }
 
 export type Audience = ("model" | "ui")[];
+
+export interface File { path: string; start?: number | null; highlights?: Array<FileHighlight> }
+
+export interface FileHighlight { start: number; end?: number | null; note?: string | null }
 
 export type Bundle = Record<string, unknown>;
 
@@ -134,12 +138,6 @@ export interface SessionEntry { id: string; cwd: string; vars: unknown; mtime_ms
 export type LiveState = "working" | "idle" | "blocked" | "error";
 
 export interface LiveStatus { state: LiveState; activity: string | null }
-
-export interface Code { language?: string; start?: number | null; diff?: CodeDiff | null; highlights?: Array<CodeHighlight>; text: string }
-
-export interface CodeDiff { old_start: number; new_start: number }
-
-export interface CodeHighlight { start: number; end: number | null; note: string | null }
 
 export interface Notifications {
   replay_start: ReplayStart;

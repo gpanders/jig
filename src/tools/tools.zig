@@ -397,6 +397,8 @@ pub const Display = struct {
         mime: []const u8,
         data: []const u8,
         caption: ?[]const u8 = null,
+        /// Set when the item shows lines of a file on disk.
+        file: ?content.File = null,
     };
 };
 
@@ -527,6 +529,12 @@ pub const RenderContext = struct {
         const rest = given[cwd.len..];
         if (rest.len < 2 or rest[0] != '/') return given;
         return rest[1..];
+    }
+
+    /// `given` joined to the working directory when it is relative.
+    pub fn absolute(self: RenderContext, arena: Allocator, given: []const u8) Allocator.Error![]const u8 {
+        if (self.cwd.len == 0 or std.Io.Dir.path.isAbsolute(given)) return given;
+        return std.Io.Dir.path.join(arena, &.{ self.cwd, given });
     }
 };
 
@@ -1753,9 +1761,7 @@ test "bash call renders command as bash code part and keeps cwd note muted outsi
         const call = (try registry.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
         try testing.expectEqualStrings("ls  in sub", try content.plain(arena, call.summary));
         try testing.expectEqual(@as(usize, 2), call.body.len);
-        const code = call.body[0].bundle.code().?;
-        try testing.expectEqualStrings("bash", code.language);
-        try testing.expectEqualStrings("ls", code.text);
+        try testing.expectEqualStrings("ls", call.body[0].bundle.get("text/x-shellscript").?.text);
         const note = call.body[1].bundle.segments().?;
         try testing.expectEqualStrings("in sub", note.text);
         try testing.expectEqual(content.Role.muted, note.runs[0].style.role);

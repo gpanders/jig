@@ -1460,7 +1460,6 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     const native_display = std.mem.eql(u8, item.mime, "image/png") or
         std.mem.eql(u8, item.mime, tools.content.mime_markdown) or
         std.mem.eql(u8, item.mime, tools.content.mime_plain) or
-        std.mem.eql(u8, item.mime, tools.content.mime_code) or
         std.mem.eql(u8, item.mime, tools.content.mime_diff);
     const reg = core.currentRegistry();
     if (!native_display and reg.hasConverter(item.mime, &display_targets)) {
@@ -1507,11 +1506,6 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
         const enc = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(item.data.len));
         _ = std.base64.standard.Encoder.encode(enc, item.data);
         break :blk .{ .text = enc };
-    } else if (std.mem.eql(u8, item.mime, tools.content.mime_code)) blk: {
-        const parsed = std.json.parseFromSliceLeaky(tools.content.Code, arena, item.data, .{
-            .ignore_unknown_fields = true,
-        }) catch break :blk .{ .json = item.data };
-        break :blk .{ .code = parsed };
     } else .{ .text = item.data };
     try entries.append(arena, .{ .mime = item.mime, .value = primary_val });
 
@@ -1556,15 +1550,18 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     const jparts = [_]Journal.Display.Part{if (core.session_dir != null) .{
         .title = item.title,
         .caption = item.caption,
+        .file = item.file,
         .artifacts = artifact_list.items,
     } else .{
         .title = item.title,
         .caption = item.caption,
+        .file = item.file,
         .bundle = .{ .entries = entries.items },
     }};
 
     const wire_parts = [_]tools.content.Part{.{
         .title = item.title,
+        .file = item.file,
         .bundle = .{ .entries = entries.items },
     }};
     const owned_parts = try tools.content.dupeBody(gpa, &wire_parts);

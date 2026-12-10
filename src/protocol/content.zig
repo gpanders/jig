@@ -203,7 +203,6 @@ pub const Block = struct {
 
 pub const mime_plain = "text/plain";
 pub const mime_segments = "application/vnd.jig.segments+json";
-pub const mime_code = "application/vnd.jig.code+json";
 pub const mime_diff = "text/x-diff";
 pub const mime_markdown = "text/markdown";
 pub const mime_html = "text/html";
@@ -218,60 +217,54 @@ pub fn mimeMatches(pattern: []const u8, mime: []const u8) bool {
     return std.mem.eql(u8, pattern, mime);
 }
 
-/// Code for `application/vnd.jig.code+json`.
-pub const Code = struct {
-    language: []const u8 = "",
-    /// The number of the first line. Null shows no line numbers.
+/// The file on disk that a part shows. Each entry of the part's bundle
+/// shows the same lines of it.
+pub const File = struct {
+    /// Absolute path.
+    path: []const u8,
+    /// The number of the first line that the part shows. Null when the
+    /// part does not show the file's lines, as for a diff.
     start: ?u32 = null,
-    /// Set when `text` is a diff. Each line then starts with ' ', '-' or '+'.
-    diff: ?Diff = null,
-    /// Highlighted 1-based line ranges and optional callout notes.
+    /// Highlighted line ranges and optional notes.
     highlights: []const Highlight = &.{},
-    text: []const u8,
-
-    pub const Diff = struct {
-        old_start: u32,
-        new_start: u32,
-    };
 
     pub const Highlight = struct {
         /// 1-based starting line number.
         start: u32,
         /// 1-based inclusive ending line number, or null for a single line.
         end: ?u32 = null,
-        /// Optional annotation note attached to this range.
+        /// Optional note on the range.
         note: ?[]const u8 = null,
+
+        pub fn jsonStringify(self: Highlight, json: *std.json.Stringify) std.Io.Writer.Error!void {
+            try json.beginObject();
+            try json.objectField("start");
+            try json.write(self.start);
+            if (self.end) |end| {
+                try json.objectField("end");
+                try json.write(end);
+            }
+            if (self.note) |note| {
+                try json.objectField("note");
+                try json.write(note);
+            }
+            try json.endObject();
+        }
     };
 
-    pub fn jsonStringify(self: Code, json: *std.json.Stringify) std.Io.Writer.Error!void {
+    pub fn jsonStringify(self: File, json: *std.json.Stringify) std.Io.Writer.Error!void {
         try json.beginObject();
-        if (self.language.len > 0) {
-            try json.objectField("language");
-            try json.write(self.language);
-        }
+        try json.objectField("path");
+        try json.write(self.path);
         if (self.start) |start| {
             try json.objectField("start");
             try json.write(start);
-        }
-        if (self.diff) |diff| {
-            try json.objectField("diff");
-            try json.write(diff);
         }
         if (self.highlights.len > 0) {
             try json.objectField("highlights");
             try json.write(self.highlights);
         }
-        try json.objectField("text");
-        try json.write(self.text);
         try json.endObject();
-    }
-
-    pub fn dupe(self: Code, gpa: std.mem.Allocator) std.mem.Allocator.Error!Code {
-        return deep.dupe(gpa, self);
-    }
-
-    pub fn deinit(self: Code, gpa: std.mem.Allocator) void {
-        deep.deinit(gpa, self);
     }
 };
 
@@ -297,8 +290,6 @@ pub const Bundle = struct {
         text: []const u8,
         /// Styled spans (`application/vnd.jig.segments+json`).
         segments: Block,
-        /// Structured code (`application/vnd.jig.code+json`).
-        code: Code,
         /// Raw JSON value for any other structured MIME type.
         json: []const u8,
 
@@ -318,7 +309,6 @@ pub const Bundle = struct {
             switch (entry.value) {
                 .text => |t| try json.write(t),
                 .segments => |b| try json.write(b),
-                .code => |c| try json.write(c),
                 .json => |raw| {
                     if (raw.len == 0) {
                         try json.write(null);
@@ -358,9 +348,7 @@ pub const Bundle = struct {
                     }
                 }
                 break :blk .{ .segments = block };
-            } else if (std.mem.eql(u8, mime, mime_code))
-                .{ .code = try std.json.innerParse(Code, arena, source, options) }
-            else blk: {
+            } else blk: {
                 const next = try source.peekNextTokenType();
                 if (next == .string) {
                     const text_tok = try source.nextAlloc(arena, alloc_when);
@@ -401,8 +389,6 @@ pub const Bundle = struct {
             const mime = try arena.dupe(u8, kv.key_ptr.*);
             const parsed: Value = if (std.mem.eql(u8, mime, mime_segments))
                 .{ .segments = try std.json.innerParseFromValue(Block, arena, kv.value_ptr.*, options) }
-            else if (std.mem.eql(u8, mime, mime_code))
-                .{ .code = try std.json.innerParseFromValue(Code, arena, kv.value_ptr.*, options) }
             else switch (kv.value_ptr.*) {
                 .string => |s| .{ .text = try arena.dupe(u8, s) },
                 else => .{ .json = try std.json.Stringify.valueAlloc(arena, kv.value_ptr.*, .{}) },
@@ -433,14 +419,6 @@ pub const Bundle = struct {
         };
     }
 
-    pub fn code(self: Bundle) ?Code {
-        const value = self.get(mime_code) orelse return null;
-        return switch (value) {
-            .code => |c| c,
-            else => null,
-        };
-    }
-
     pub fn diff(self: Bundle) ?[]const u8 {
         const value = self.get(mime_diff) orelse return null;
         return switch (value) {
@@ -462,11 +440,9 @@ pub const Bundle = struct {
         if (self.segments()) |b| return b.text;
         if (self.markdown()) |m| return m;
         if (self.diff()) |d| return d;
-        if (self.code()) |c| return c.text;
         for (self.entries) |entry| switch (entry.value) {
             .text => |t| return t,
             .segments => |b| return b.text,
-            .code => |c| return c.text,
             .json => |raw| return raw,
         };
         return "";
@@ -553,6 +529,8 @@ pub const Audience = enum {
 pub const Part = struct {
     title: ?[]const u8 = null,
     audience: Audience = .both,
+    /// Set when the part shows a file on disk.
+    file: ?File = null,
     bundle: Bundle = .{},
 
     pub fn jsonStringify(self: Part, json: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -560,6 +538,10 @@ pub const Part = struct {
         if (self.title) |title| {
             try json.objectField("title");
             try json.write(title);
+        }
+        if (self.file) |file| {
+            try json.objectField("file");
+            try json.write(file);
         }
         if (self.audience != .both) {
             try json.objectField("audience");
@@ -616,7 +598,6 @@ pub fn toPlain(arena: std.mem.Allocator, entry: Bundle.Entry) std.mem.Allocator.
     return switch (entry.value) {
         .text => |value| value,
         .segments => |block| block.text,
-        .code => |code| code.text,
         .json => |raw| raw,
     };
 }
@@ -676,7 +657,9 @@ pub fn negotiateBody(
         const bundle = try negotiateBundle(gpa, part.bundle, accept);
         errdefer bundle.deinit(gpa);
         const title = if (part.title) |t| try gpa.dupe(u8, t) else null;
-        parts[built] = .{ .title = title, .bundle = bundle };
+        errdefer if (title) |t| gpa.free(t);
+        const file = if (part.file) |f| try deep.dupe(gpa, f) else null;
+        parts[built] = .{ .title = title, .file = file, .bundle = bundle };
         built += 1;
     }
     if (built < parts.len) return gpa.realloc(parts, built);
@@ -780,11 +763,12 @@ fn modelForm(arena: std.mem.Allocator, part: Part) std.mem.Allocator.Error!Model
         }
     }
 
-    if (part.bundle.code()) |code| if (code.start) |start| return .{ .text = try numberLines(arena, code.text, start) };
     const entry = for (entries) |entry| {
         if (std.mem.eql(u8, entry.mime, mime_plain)) break entry;
     } else entries[0];
-    return .{ .text = try toPlain(arena, entry) };
+    const plain_text = try toPlain(arena, entry);
+    if (part.file) |file| if (file.start) |start| return .{ .text = try numberLines(arena, plain_text, start) };
+    return .{ .text = plain_text };
 }
 
 fn numberLines(arena: std.mem.Allocator, code_text: []const u8, start: u32) std.mem.Allocator.Error![]const u8 {
@@ -902,11 +886,17 @@ pub fn languageHint(arena: std.mem.Allocator, path: []const u8) std.mem.Allocato
     return arena.dupe(u8, base);
 }
 
-/// Builds a `Part` carrying `application/vnd.jig.code+json`.
-pub fn codePart(arena: std.mem.Allocator, code_value: Code) std.mem.Allocator.Error!Part {
-    var code = code_value;
-    code.text = try normalizeText(arena, code_value.text);
-    return single(arena, .{ .mime = mime_code, .value = .{ .code = code } });
+/// Builds a `Part` with one text entry of type `mime`.
+pub fn textPart(arena: std.mem.Allocator, mime: []const u8, value: []const u8) std.mem.Allocator.Error!Part {
+    const clean = try normalizeText(arena, value);
+    return single(arena, .{ .mime = mime, .value = .{ .text = clean } });
+}
+
+/// Builds a `Part` that shows `file` as plain text.
+pub fn filePart(arena: std.mem.Allocator, file: File, file_text: []const u8) std.mem.Allocator.Error!Part {
+    var part = try plainPart(arena, file_text);
+    part.file = file;
+    return part;
 }
 
 /// Builds a `Part` carrying `text/markdown`.
@@ -1048,9 +1038,13 @@ test "each part builder stores only its canonical MIME type" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const code = try codePart(arena, .{ .language = "zig", .start = 1, .text = "const x = 1;\r\n" });
-    try testing.expectEqual(1, code.bundle.entries.len);
-    try testing.expectEqualStrings("const x = 1;\n", code.bundle.code().?.text);
+    const file = try filePart(arena, .{ .path = "/r/a.zig", .start = 1 }, "const x = 1;\r\n");
+    try testing.expectEqual(1, file.bundle.entries.len);
+    try testing.expectEqualStrings("const x = 1;\n", file.bundle.plain().?);
+
+    const script = try textPart(arena, "text/x-lua", "return 1\r\n");
+    try testing.expectEqual(1, script.bundle.entries.len);
+    try testing.expectEqualStrings("return 1\n", script.bundle.get("text/x-lua").?.text);
 
     const styled = (try segmentsPart(arena, &.{.{ .text = "ok", .style = .{ .bold = true } }})).?;
     try testing.expectEqual(1, styled.bundle.entries.len);
@@ -1092,7 +1086,8 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
     const parts = [_]Part{
         .{
             .title = "file.zig",
-            .bundle = (try codePart(arena, .{ .language = "zig", .start = 4, .text = "a\nb\n" })).bundle,
+            .file = .{ .path = "/r/file.zig", .start = 4 },
+            .bundle = (try plainPart(arena, "a\nb\n")).bundle,
         },
         (try segmentsPart(arena, &.{.{ .text = "ok", .style = .{ .bold = true } }})).?,
         try markdownPart(arena, "# md"),
@@ -1100,16 +1095,13 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
         try imagePart(arena, "image/png", "AAAA", null),
         try imagePart(arena, "image/png", "BBBB", "shot.png"),
         .{ .bundle = .{ .entries = &.{.{ .mime = "application/x-only+json", .value = .{ .json = "{\"x\":1}" } }} } },
-        .{ .bundle = .{ .entries = &.{.{
-            .mime = mime_code,
-            .value = .{ .code = .{ .diff = .{ .old_start = 1, .new_start = 1 }, .text = " a\n-b\n+c" } },
-        }} } },
+        try textPart(arena, "text/x-lua", "return 1"),
     };
 
     const plain_only = try negotiateBody(testing.allocator, &parts, &.{});
     defer deinitBody(testing.allocator, plain_only);
     const expected = [_][]const u8{
-        "a\nb\n", "ok", "# md", "-a\n+b", "[image: png]", "shot.png", "{\"x\":1}", " a\n-b\n+c",
+        "a\nb\n", "ok", "# md", "-a\n+b", "[image: png]", "shot.png", "{\"x\":1}", "return 1",
     };
     try testing.expectEqual(expected.len, plain_only.len);
     for (expected, plain_only) |value, part| {
@@ -1117,10 +1109,11 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
         try testing.expectEqualStrings(value, part.bundle.plain().?);
     }
     try testing.expectEqualStrings("file.zig", plain_only[0].title.?);
+    try testing.expectEqualDeep(parts[0].file, plain_only[0].file);
 
-    const rich = try negotiateBody(testing.allocator, &parts, &.{ mime_code, mime_segments, "text/*", "image/*" });
+    const rich = try negotiateBody(testing.allocator, &parts, &.{ mime_segments, "text/*", "image/*" });
     defer deinitBody(testing.allocator, rich);
-    try testing.expectEqual(@as(?u32, 4), rich[0].bundle.code().?.start);
+    try testing.expectEqualDeep(parts[0].file, rich[0].file);
     try testing.expect(rich[1].bundle.segments().?.runs[0].style.bold);
     try testing.expectEqualStrings("# md", rich[2].bundle.markdown().?);
     try testing.expectEqualStrings("-a\n+b", rich[3].bundle.diff().?);
@@ -1129,6 +1122,7 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
     try testing.expectEqual(2, rich[5].bundle.entries.len);
     try testing.expectEqualStrings("shot.png", rich[5].bundle.plain().?);
     try testing.expectEqualStrings("{\"x\":1}", rich[6].bundle.plain().?);
+    try testing.expectEqualStrings("return 1", rich[7].bundle.get("text/x-lua").?.text);
 
     const diff_only = try negotiateBody(testing.allocator, parts[2..4], &.{mime_diff});
     defer deinitBody(testing.allocator, diff_only);
@@ -1171,30 +1165,6 @@ test "languageHint extracts lower-case extensions and extensionless basenames" {
     try testing.expectEqualStrings("", try languageHint(arena, "/"));
 }
 
-test "Code round-trips plain, numbered and diff code through JSON without default fields" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const cases = [_]struct { Code, []const u8 }{
-        .{ .{ .text = "echo hi" }, "{\"text\":\"echo hi\"}" },
-        .{
-            .{ .language = "zig", .start = 3, .text = "a\nb" },
-            "{\"language\":\"zig\",\"start\":3,\"text\":\"a\\nb\"}",
-        },
-        .{
-            .{ .language = "lua", .diff = .{ .old_start = 1, .new_start = 2 }, .text = "-a\n+b\n c" },
-            "{\"language\":\"lua\",\"diff\":{\"old_start\":1,\"new_start\":2},\"text\":\"-a\\n+b\\n c\"}",
-        },
-    };
-    for (cases) |case| {
-        const encoded = try std.json.Stringify.valueAlloc(arena, case[0], .{});
-        try testing.expectEqualStrings(case[1], encoded);
-        const decoded = try std.json.parseFromSliceLeaky(Code, arena, encoded, .{});
-        try testing.expectEqualDeep(case[0], decoded);
-    }
-}
-
 test "a part's audience is left out of JSON for both and lists its flags otherwise" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1218,6 +1188,34 @@ test "a part's audience is left out of JSON for both and lists its flags otherwi
         const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, encoded, .{});
         const from_value = try std.json.parseFromValueLeaky(Part, arena, value, .{});
         try testing.expectEqual(case[0].audience, from_value.audience);
+    }
+}
+
+test "a part's file is left out of JSON without one and keeps its path, first line and highlights" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const excerpt = try filePart(arena, .{
+        .path = "/repo/src/a.zig",
+        .start = 10,
+        .highlights = &.{ .{ .start = 11, .end = 12, .note = "loop" }, .{ .start = 14 } },
+    }, "a\nb");
+    const diff_part = try filePart(arena, .{ .path = "/repo/b.lua" }, "");
+    const cases = [_]struct { Part, []const u8 }{
+        .{ try plainPart(arena, "x"), "{\"bundle\":{\"text/plain\":\"x\"}}" },
+        .{
+            excerpt,
+            "{\"file\":{\"path\":\"/repo/src/a.zig\",\"start\":10,\"highlights\":[{\"start\":11,\"end\":12," ++
+                "\"note\":\"loop\"},{\"start\":14}]},\"bundle\":{\"text/plain\":\"a\\nb\"}}",
+        },
+        .{ diff_part, "{\"file\":{\"path\":\"/repo/b.lua\"},\"bundle\":{\"text/plain\":\"\"}}" },
+    };
+    for (cases) |case| {
+        const encoded = try std.json.Stringify.valueAlloc(arena, case[0], .{});
+        try testing.expectEqualStrings(case[1], encoded);
+        const decoded = try std.json.parseFromSliceLeaky(Part, arena, encoded, .{});
+        try testing.expectEqualDeep(case[0].file, decoded.file);
     }
 }
 
@@ -1255,15 +1253,16 @@ test "projectForModel numbers code lines and collects the images of parts the mo
     var hidden = try diffPart(arena, "-a\n+b");
     hidden.audience = .ui_only;
     const parts = [_]Part{
-        try codePart(arena, .{ .start = 9, .text = "i\nj" }),
+        try filePart(arena, .{ .path = "/r/i.txt", .start = 9 }, "i\nj"),
+        try filePart(arena, .{ .path = "/r/a.zig", .start = 3 }, "x\ny\n"),
         (try segmentsPart(arena, try role(arena, "[continue with offset=11]", .muted))).?,
         try plainPart(arena, "\n"),
         hidden,
-        try codePart(arena, .{ .language = "bash", .text = "ls\n" }),
+        try textPart(arena, "text/x-shellscript", "ls\n"),
         try imagePart(arena, "image/png", "AAAA", "shot.png"),
     };
     const model = try projectForModel(arena, &parts);
-    try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11]\nls\n", model.text);
+    try testing.expectEqualStrings("9│ i\n10│ j\n3│ x\n4│ y\n[continue with offset=11]\nls\n", model.text);
     try testing.expectEqualDeep(@as([]const Image, &.{.{ .media_type = "image/png", .data = "AAAA" }}), model.images);
 }
 
@@ -1285,7 +1284,7 @@ test "splitForModel stores a body part once when the model text holds it" {
     const arena = arena_state.allocator();
 
     const read_body = [_]Part{
-        try codePart(arena, .{ .language = "txt", .start = 9, .text = "i\nj\n" }),
+        try filePart(arena, .{ .path = "/r/f.txt", .start = 9 }, "i\nj\n"),
         (try segmentsPart(arena, try role(arena, "[continue with offset=11]", .muted))).?,
     };
     const read_text = "9│ i\n10│ j\n[continue with offset=11]\n";
@@ -1304,8 +1303,9 @@ test "splitForModel stores a body part once when the model text holds it" {
     try testing.expectEqualStrings("[exit code 0, elapsed 0.01s]", bash_parts[1].bundle.plain().?);
     try testing.expectEqual(Audience.model_only, bash_parts[1].audience);
 
-    const edit_code: Code = .{ .diff = .{ .old_start = 1, .new_start = 1 }, .text = "-a\n+b" };
-    const edit_body = [_]Part{try codePart(arena, edit_code)};
+    var edit_part = try diffPart(arena, "--- /r/f.txt\n+++ /r/f.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n");
+    edit_part.file = .{ .path = "/r/f.txt" };
+    const edit_body = [_]Part{edit_part};
     const edit_parts = try splitForModel(arena, "edited f.txt", &.{}, &edit_body);
     try testing.expectEqual(2, edit_parts.len);
     try testing.expectEqual(Audience.ui_only, edit_parts[0].audience);
@@ -1334,7 +1334,7 @@ test "splitForModel stores a body part once when the model text holds it" {
         try testing.expectEqualDeep(case[1], model.images);
     }
 
-    const empty_code = [_]Part{try codePart(arena, .{ .language = "zig", .start = 1, .text = "" })};
+    const empty_code = [_]Part{try filePart(arena, .{ .path = "/r/a.zig", .start = 1 }, "")};
     const empty_proj = try projectForModel(arena, &empty_code);
     try testing.expectEqualStrings("", empty_proj.text);
 }

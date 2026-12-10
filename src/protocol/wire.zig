@@ -492,17 +492,16 @@ test "every message is one line and reads back as the same message" {
             .title = "src/core/Loop.zig",
             .parts = &.{.{
                 .title = "src/core/Loop.zig",
+                .file = .{
+                    .path = "/repo/src/core/Loop.zig",
+                    .start = 10,
+                    .highlights = &.{
+                        .{ .start = 11, .end = 12, .note = "Drain loop" },
+                        .{ .start = 14 },
+                    },
+                },
                 .bundle = .{ .entries = &.{
-                    .{ .mime = protocol.ui_content.mime_code, .value = .{ .code = .{
-                        .language = "zig",
-                        .start = 10,
-                        .highlights = &.{
-                            .{ .start = 11, .end = 12, .note = "Drain loop" },
-                            .{ .start = 14 },
-                        },
-                        .text = "const a = 1;\nconst b = 2;\n",
-                    } } },
-                    .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "src/core/Loop.zig" } },
+                    .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "const a = 1;\nconst b = 2;\n" } },
                 } },
             }},
             .version = 3,
@@ -691,7 +690,7 @@ test "every request is one line and reads back as the same request" {
                 .{ .name = tricky },
                 .{ .name = "page_up" },
             },
-            .accept = &.{ "application/vnd.jig.code+json", "text/x-diff" },
+            .accept = &.{ "text/x-lua", "text/x-diff" },
         } } },
         .{ .id = 9, .method = .{ .restart = .{} } },
         .{ .id = 17, .method = .{ .restart = .{ .mode = .force } } },

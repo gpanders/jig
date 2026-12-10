@@ -98,7 +98,10 @@ pub fn renderResult(
 ) std.mem.Allocator.Error!tools.RenderedResult {
     const body_text = if (data.content.len > 0) data.content else text;
     const lines = countLines(body_text);
-    const part = try tools.content.codePart(arena, .{ .language = "markdown", .start = 1, .text = body_text });
+    const part = if (data.content.len > 0)
+        try tools.content.filePart(arena, .{ .path = data.path, .start = 1 }, data.content)
+    else
+        try tools.content.plainPart(arena, text);
     return .{
         .summary = try tools.content.role(
             arena,
@@ -179,7 +182,8 @@ test "skill loads matching SKILL.md with base directory and respects priority or
     try testing.expect(std.mem.find(u8, res.text, "Use global scripts.") == null);
 
     try testing.expectEqualStrings("5 lines", try tools.content.plain(arena, res.summary));
-    try testing.expectEqualStrings("markdown", res.body[0].bundle.code().?.language);
+    try testing.expectStringEndsWith(res.body[0].file.?.path, "SKILL.md");
+    try testing.expectEqual(@as(?u32, 1), res.body[0].file.?.start);
 
     const missing = dir.registry.call(ctx, arena, "skill", "{\"name\":\"nope\"}");
     try testing.expect(missing.is_error);

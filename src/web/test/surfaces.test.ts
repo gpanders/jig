@@ -49,18 +49,25 @@ afterEach(() => {
   storage.clear();
 });
 
-test("bundleView renders Code highlights and inline annotation notes", () => {
-  const view = bundleView({
-    "application/vnd.jig.code+json": {
-      language: "zig",
-      start: 10,
-      text: "const a = 1;\nconst b = 2;\nconst c = 3;\n",
-      highlights: [{ start: 11, end: 11, note: "Key branch" }],
-    },
-  });
+test("bundleView marks highlighted lines of a file and appends their notes", () => {
+  const view = bundleView(
+    { "text/plain": "const a = 1;\nconst b = 2;\nconst c = 3;\n" },
+    false,
+    { path: "/r/a.zig", start: 10, highlights: [{ start: 11, end: 11, note: "Key branch" }] },
+  );
   assert.ok(view && "html" in view);
-  assert.match(view.html, /class="line highlight"/);
+  assert.match(view.html, /class="line highlight"><span class="muted prefix">11  <\/span>/);
   assert.match(view.html, /class="code-note">Key branch<\/span>/);
+});
+
+test("bundleView hides a single file's diff headers and numbers each hunk's lines", () => {
+  const diff = "--- /r/a.lua\n+++ /r/a.lua\n@@ -9,2 +9,2 @@\n keep\n--- old\n+new\n";
+  const view = bundleView({ "text/x-diff": diff }, false, { path: "/r/a.lua" });
+  assert.ok(view && "html" in view);
+  assert.doesNotMatch(view.html, /\+\+\+/);
+  assert.match(view.html, /@@ -9,2 \+9,2 @@/);
+  assert.match(view.html, /class="line removed"><span class="muted prefix">10 <\/span>/);
+  assert.match(view.html, /class="line added"><span class="muted prefix">10 <\/span>/);
 });
 
 test("surface_update auto-opens one companion split, preserves focus, reuses surface pane, and respects close", () => {

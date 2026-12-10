@@ -122,7 +122,18 @@ jig = {}
 
 ---@class jig.Part One part of a MIME-bundled tool body.
 ---@field title? string Optional heading shown above this part.
----@field bundle table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"application/vnd.jig.code+json"`, or `"image/png"`) to its payload.
+---@field file? jig.PartFile The file on disk that this part shows.
+---@field bundle table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"text/x-lua"`, or `"image/png"`) to its payload.
+
+---@class jig.PartFile A file on disk that a part shows.
+---@field path string Absolute path.
+---@field start? integer The number of the first line that the part shows. Nil when the part does not show the file's lines, as for a diff.
+---@field highlights? jig.PartHighlight[] Highlighted line ranges.
+
+---@class jig.PartHighlight A highlighted range of lines.
+---@field start integer First line, 1-based.
+---@field ["end"]? integer Last line, inclusive. Nil for a single line.
+---@field note? string Note on the range.
 
 ---@alias jig.Body jig.Segment|jig.Part[]
 

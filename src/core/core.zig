@@ -22618,7 +22618,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
         defer link_c.close();
 
         const accept_a = try testing.allocator.alloc([]const u8, 2);
-        accept_a[0] = try testing.allocator.dupe(u8, tools.content.mime_code);
+        accept_a[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
         accept_a[1] = try testing.allocator.dupe(u8, "image/*");
         try testing.expect(link_a.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_a } } }));
         try testing.expect(
@@ -22683,8 +22683,8 @@ test "attach accept lists filter tool bodies per connection on live messages and
         }.find;
 
         const a_txt = checkEvents(log_a.events.items, "c-txt").?;
-        try testing.expect(a_txt.body[0].bundle.code() != null);
-        try testing.expectStringStartsWith(a_txt.body[0].bundle.code().?.text, "hello\n");
+        try testing.expectEqual(@as(?u32, 1), a_txt.body[0].file.?.start);
+        try testing.expectStringStartsWith(a_txt.body[0].bundle.plain().?, "hello\n");
         const a_shot = checkEvents(log_a.events.items, "c-shot").?;
         try testing.expectEqual(@as(usize, 1), a_shot.body.len);
         try testing.expectEqual(1, a_shot.body[0].bundle.entries.len);
@@ -22695,7 +22695,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
 
         for ([_][]const protocol.Message{ log_b.events.items, log_c.events.items }) |events| {
             const txt = checkEvents(events, "c-txt").?;
-            try testing.expectEqual(null, txt.body[0].bundle.code());
+            try testing.expectEqual(@as(?u32, 1), txt.body[0].file.?.start);
             try testing.expectEqualStrings("hello\nworld\n", txt.body[0].bundle.plain().?);
             const shot = checkEvents(events, "c-shot").?;
             try testing.expectEqual(@as(usize, 1), shot.body.len);
@@ -22711,7 +22711,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
         const link_ra = try core.connect(replay_a.deliveries(), null);
         defer link_ra.close();
         const accept_ra = try testing.allocator.alloc([]const u8, 2);
-        accept_ra[0] = try testing.allocator.dupe(u8, tools.content.mime_code);
+        accept_ra[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
         accept_ra[1] = try testing.allocator.dupe(u8, "image/*");
         try testing.expect(link_ra.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_ra } } }));
         try testing.expect(
@@ -22725,7 +22725,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
         }));
         try replay_a.waitFor(.replay_end, 1);
         replay_a.collect();
-        try testing.expect(checkEvents(replay_a.events.items, "c-txt").?.body[0].bundle.code() != null);
+        try testing.expect(checkEvents(replay_a.events.items, "c-txt").?.body[0].file != null);
         try testing.expectEqualStrings(
             "AAAA",
             checkEvents(replay_a.events.items, "c-shot").?.body[0].bundle.get("image/png").?.text,
@@ -22747,7 +22747,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
         }));
         try replay_c.waitFor(.replay_end, 1);
         replay_c.collect();
-        try testing.expectEqual(null, checkEvents(replay_c.events.items, "c-txt").?.body[0].bundle.code());
+        try testing.expect(checkEvents(replay_c.events.items, "c-txt").?.body[0].file != null);
         const replay_shot = checkEvents(replay_c.events.items, "c-shot").?;
         try testing.expectEqual(@as(usize, 1), replay_shot.body.len);
         try testing.expectEqualStrings("[image: png]", replay_shot.body[0].bundle.plain().?);
@@ -23023,7 +23023,7 @@ test "display with surface broadcasts surface_update, snapshots on attach, and r
         const ui_link = try harness.core.connect(ui_log.deliveries(), null);
         defer ui_link.close();
         const ui_accept = try testing.allocator.alloc([]const u8, 2);
-        ui_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_code);
+        ui_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
         ui_accept[1] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
         try testing.expect(ui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = ui_accept } } }));
         try ui_log.waitFor(.response, 1);
@@ -23040,11 +23040,12 @@ test "display with surface broadcasts surface_update, snapshots on attach, and r
                 try testing.expectEqualStrings("walkthrough", ev.surface_update.id);
                 try testing.expectEqual(@as(u64, updates), ev.surface_update.version);
                 if (updates == 1) {
-                    const code = ev.surface_update.parts[0].bundle.get(tools.content.mime_code).?.code;
-                    try testing.expectEqualStrings("zig", code.language);
-                    try testing.expectEqual(@as(?u32, 1), code.start);
-                    try testing.expectEqual(@as(usize, 1), code.highlights.len);
-                    try testing.expectEqualStrings("Step 1", code.highlights[0].note.?);
+                    const file = ev.surface_update.parts[0].file.?;
+                    try testing.expectStringEndsWith(file.path, "/demo.zig");
+                    try testing.expectEqual(@as(?u32, 1), file.start);
+                    try testing.expectEqual(@as(usize, 1), file.highlights.len);
+                    try testing.expectEqualStrings("Step 1", file.highlights[0].note.?);
+                    try testing.expect(ev.surface_update.parts[0].bundle.plain() != null);
                 } else if (updates == 2) {
                     try testing.expectEqualStrings("Notes", ev.surface_update.title);
                     try testing.expectEqualStrings(

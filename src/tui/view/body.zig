@@ -54,7 +54,7 @@ const Out = struct {
 /// has no displayable content.
 pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body) Allocator.Error!Rendered {
     if (body.len == 0) return .{};
-    if (body.len == 1 and (body[0].title == null or body[0].title.?.len == 0)) {
+    if (body.len == 1 and body[0].file == null and (body[0].title == null or body[0].title.?.len == 0)) {
         if (body[0].bundle.markdown()) |md| {
             if (md.len > 0) {
                 return .{
@@ -88,7 +88,7 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
                 try out.append(arena, .{ .text = "\n" }, null);
             }
         }
-        try renderBundle(arena, languages, &out, part.bundle);
+        try renderPart(arena, languages, &out, part);
         if (out.spans.items.len == after_sep) {
             out.shrink(start_len);
         } else {
@@ -104,14 +104,25 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
     return .{ .block = block, .tokens = tokens };
 }
 
-fn renderBundle(
+fn renderPart(
     arena: Allocator,
     languages: ?*syntax.Languages,
     out: *Out,
-    bundle: content.Bundle,
+    part: content.Part,
 ) Allocator.Error!void {
-    if (bundle.code()) |code| return renderCode(arena, languages, out, code);
-    if (bundle.diff()) |diff_text| return renderDiff(arena, out, diff_text);
+    const bundle = part.bundle;
+    const file: content.File = part.file orelse .{ .path = "" };
+    if (bundle.diff()) |diff_text| return renderDiff(arena, languages, out, diff_text, part.file);
+    if (part.file != null) {
+        if (bundle.plain()) |text| {
+            return renderCode(arena, languages, out, .{
+                .language = try content.languageHint(arena, file.path),
+                .start = file.start,
+                .highlights = file.highlights,
+                .text = text,
+            });
+        }
+    }
     if (bundle.segments()) |seg| return appendBlock(arena, out, seg);
     if (languages != null) {
         for (bundle.entries) |entry| {
@@ -119,7 +130,12 @@ fn renderBundle(
             if (std.mem.eql(u8, entry.mime, content.mime_plain)) continue;
             if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
             if (syntax.resolve(entry.mime)) |lang| {
-                return renderCode(arena, languages, out, .{ .language = lang, .text = entry.value.text });
+                return renderCode(arena, languages, out, .{
+                    .language = lang,
+                    .start = file.start,
+                    .highlights = file.highlights,
+                    .text = entry.value.text,
+                });
             }
         }
     }
@@ -138,26 +154,24 @@ fn appendBlock(arena: Allocator, out: *Out, block: Block) Allocator.Error!void {
     }
 }
 
+/// Source text to show with optional line numbers and highlighted lines.
+const Code = struct {
+    language: []const u8 = "",
+    start: ?u32 = null,
+    highlights: []const content.File.Highlight = &.{},
+    text: []const u8,
+};
+
 fn renderCode(
     arena: Allocator,
     languages: ?*syntax.Languages,
     out: *Out,
-    code: content.Code,
+    code: Code,
 ) Allocator.Error!void {
     const lines = try codeLines(arena, code);
     if (lines.len == 0) return;
-    var max_number: u32 = 0;
-    var has_numbers = false;
-    var has_changes = false;
-    for (lines) |line| {
-        if (line.number) |n| {
-            has_numbers = true;
-            max_number = @max(max_number, n);
-        }
-        if (line.change != null) has_changes = true;
-    }
-    const width = if (has_numbers) std.fmt.count("{d}", .{max_number}) else 0;
-    if (has_changes) return renderCodeDiff(arena, languages, out, code.language, lines, has_numbers, width);
+    const has_numbers = code.start != null;
+    const width = if (code.start) |start| std.fmt.count("{d}", .{start +| @as(u32, @intCast(lines.len - 1))}) else 0;
 
     const bash_prompt = !has_numbers and std.mem.eql(u8, code.language, "bash");
     const ranges = try highlightLines(arena, languages, code.language, lines, null);
@@ -204,7 +218,7 @@ fn renderCode(
     }
 }
 
-fn isLineHighlighted(highlights: []const content.Code.Highlight, line_number: ?u32) bool {
+fn isLineHighlighted(highlights: []const content.File.Highlight, line_number: ?u32) bool {
     const n = line_number orelse return false;
     for (highlights) |h| {
         const end = h.end orelse h.start;
@@ -216,7 +230,7 @@ fn isLineHighlighted(highlights: []const content.Code.Highlight, line_number: ?u
 fn appendHighlightNotes(
     arena: Allocator,
     out: *Out,
-    highlights: []const content.Code.Highlight,
+    highlights: []const content.File.Highlight,
     line_number: ?u32,
     indent: usize,
 ) Allocator.Error!void {
@@ -247,7 +261,7 @@ fn formatRightAligned(dst: []u8, number: u32) void {
     }
 }
 
-/// One line of a `content.Code`, with its number and its change in a diff.
+/// One line of code, with its number and its change in a diff.
 const Line = struct {
     number: ?u32 = null,
     text: []const u8,
@@ -257,29 +271,12 @@ const Line = struct {
 };
 
 /// Splits `code.text` into lines. A final newline ends the last line.
-fn codeLines(arena: Allocator, code: content.Code) Allocator.Error![]const Line {
+fn codeLines(arena: Allocator, code: Code) Allocator.Error![]const Line {
     if (code.text.len == 0) return &.{};
     const trimmed = std.mem.cutSuffix(u8, code.text, "\n") orelse code.text;
     const count = std.mem.count(u8, trimmed, "\n") + 1;
     var lines: std.ArrayList(Line) = try .initCapacity(arena, count);
     var it = std.mem.splitScalar(u8, trimmed, '\n');
-    if (code.diff) |diff| {
-        var old_number = diff.old_start;
-        var new_number = diff.new_start;
-        while (it.next()) |raw| {
-            const kind: u8 = if (raw.len > 0) raw[0] else ' ';
-            const change: ?Line.Change, const number: u32 = switch (kind) {
-                '-' => .{ .removed, old_number },
-                '+' => .{ .added, new_number },
-                else => .{ null, new_number },
-            };
-            old_number +|= @intFromBool(kind != '+');
-            new_number +|= @intFromBool(kind != '-');
-            const text = if (raw.len > 0) raw[1..] else raw;
-            lines.appendAssumeCapacity(.{ .number = number, .text = text, .change = change });
-        }
-        return lines.items;
-    }
     var number = code.start;
     while (it.next()) |text| {
         lines.appendAssumeCapacity(.{ .number = number, .text = text });
@@ -494,51 +491,44 @@ fn emitBoldSplit(
 
 const DiffHunk = struct {
     header: []const u8,
-    old_start: usize,
-    old_lines: usize,
-    new_start: usize,
-    new_lines: usize,
-    lines: []const []const u8,
+    path: []const u8,
+    range: HunkRange,
+    lines: []const Line,
 };
 
-fn renderDiff(arena: Allocator, out: *Out, diff_text: []const u8) Allocator.Error!void {
+fn renderDiff(
+    arena: Allocator,
+    languages: ?*syntax.Languages,
+    out: *Out,
+    diff_text: []const u8,
+    file: ?content.File,
+) Allocator.Error!void {
     const hunks = try parseDiffHunks(arena, diff_text);
     if (hunks.len == 0) {
         if (diff_text.len > 0) try out.append(arena, .{ .text = diff_text }, null);
         return;
     }
     var last_line: usize = 0;
+    var several_files = false;
     for (hunks) |hunk| {
-        last_line = @max(last_line, hunk.old_start + hunk.old_lines -| 1, hunk.new_start + hunk.new_lines -| 1);
+        const range = hunk.range;
+        last_line = @max(last_line, range.old_start + range.old_lines -| 1, range.new_start + range.new_lines -| 1);
+        if (!std.mem.eql(u8, hunk.path, hunks[0].path)) several_files = true;
     }
     const width = std.fmt.count("{d}", .{last_line});
     for (hunks, 0..) |hunk, index| {
         if (index > 0) try out.append(arena, .{ .text = "\n\n" }, null);
-        try out.append(arena, .{ .text = hunk.header, .style = .{ .role = .muted } }, null);
-        const partners = try partnersOf(arena, hunk.lines);
-        var old_number = hunk.old_start;
-        var new_number = hunk.new_start;
-        for (hunk.lines, partners) |line, partner| {
-            if (line.len == 0) continue;
-            const role: Role, const number = switch (line[0]) {
-                '-' => .{ .removed, old_number },
-                '+' => .{ .added, new_number },
-                else => .{ .normal, new_number },
-            };
-            old_number += @intFromBool(line[0] != '+');
-            new_number += @intFromBool(line[0] != '-');
-            try out.appendPlain(arena, &.{
-                .{ .text = "\n" },
-                .{
-                    .text = try arena.print("{d: >[1]} ", .{ number, width }),
-                    .style = .{ .role = .muted, .prefix = true },
-                },
-                .{ .text = try arena.print("{c} ", .{line[0]}), .style = .{ .role = role, .prefix = true } },
-            });
-            const text = std.mem.trimEnd(u8, line[1..], "\r");
-            const other = if (partner) |at| std.mem.trimEnd(u8, hunk.lines[at][1..], "\r") else "";
-            try appendDiffText(arena, out, text, other, partner != null, role);
+        const new_file = index == 0 or !std.mem.eql(u8, hunk.path, hunks[index - 1].path);
+        if (several_files and new_file) {
+            try out.append(arena, .{ .text = hunk.path, .style = .{ .role = .muted } }, null);
+            try out.append(arena, .{ .text = "\n" }, null);
         }
+        try out.append(arena, .{ .text = hunk.header, .style = .{ .role = .muted } }, null);
+        if (hunk.lines.len == 0) continue;
+        try out.append(arena, .{ .text = "\n" }, null);
+        const path = if (file) |f| f.path else hunk.path;
+        const language = if (path.len > 0) try content.languageHint(arena, path) else "";
+        try renderCodeDiff(arena, languages, out, language, hunk.lines, true, width);
     }
 }
 
@@ -563,52 +553,83 @@ fn appendDiffText(
     for (parts) |part| if (part.text.len > 0) try out.append(arena, part, null);
 }
 
+/// Splits a unified diff into hunks. Each hunk ends after the line counts
+/// of its header, so a removed line that starts with "--" stays in it.
 fn parseDiffHunks(arena: Allocator, diff_text: []const u8) Allocator.Error![]const DiffHunk {
     var hunks: std.ArrayList(DiffHunk) = .empty;
-    var current_header: ?[]const u8 = null;
-    var old_start: usize = 1;
-    var old_lines: usize = 0;
-    var new_start: usize = 1;
-    var new_lines: usize = 0;
-    var current_lines: std.ArrayList([]const u8) = .empty;
+    var lines: std.ArrayList(Line) = .empty;
+    var header: ?[]const u8 = null;
+    var range: HunkRange = undefined;
+    var path: []const u8 = "";
+    var old_path: []const u8 = "";
+    var hunk_path: []const u8 = "";
+    var old_left: usize = 0;
+    var new_left: usize = 0;
+    var old_number: u32 = 0;
+    var new_number: u32 = 0;
 
     var it = std.mem.splitScalar(u8, diff_text, '\n');
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (parseHunkHeader(line)) |parsed| {
-            if (current_header) |header| {
-                try hunks.append(arena, .{
-                    .header = header,
-                    .old_start = old_start,
-                    .old_lines = old_lines,
-                    .new_start = new_start,
-                    .new_lines = new_lines,
-                    .lines = current_lines.items,
+        if (old_left == 0 and new_left == 0) {
+            if (parseHunkHeader(line)) |parsed| {
+                if (header) |h| try hunks.append(arena, .{
+                    .header = h,
+                    .path = hunk_path,
+                    .range = range,
+                    .lines = try lines.toOwnedSlice(arena),
                 });
-                current_lines = .empty;
+                header = line;
+                range = parsed;
+                hunk_path = path;
+                old_left = parsed.old_lines;
+                new_left = parsed.new_lines;
+                old_number = std.math.lossyCast(u32, parsed.old_start);
+                new_number = std.math.lossyCast(u32, parsed.new_start);
+                continue;
             }
-            current_header = line;
-            old_start = parsed.old_start;
-            old_lines = parsed.old_lines;
-            new_start = parsed.new_start;
-            new_lines = parsed.new_lines;
-            continue;
+            if (std.mem.cutPrefix(u8, line, "--- ")) |rest| {
+                old_path = diffPath(rest, "a/");
+                continue;
+            }
+            if (std.mem.cutPrefix(u8, line, "+++ ")) |rest| {
+                const new_path = diffPath(rest, "b/");
+                path = if (std.mem.eql(u8, new_path, "/dev/null")) old_path else new_path;
+                continue;
+            }
+            if (header == null or line.len == 0) continue;
+            if (line[0] != ' ' and line[0] != '+' and line[0] != '-') continue;
         }
-        if (current_header == null) continue;
-        if (line.len == 0) continue;
-        try current_lines.append(arena, line);
+        if (line.len > 0 and line[0] == '\\') continue;
+        const kind: u8 = if (line.len > 0) line[0] else ' ';
+        const change: ?Line.Change, const number: u32 = switch (kind) {
+            '-' => .{ .removed, old_number },
+            '+' => .{ .added, new_number },
+            else => .{ null, new_number },
+        };
+        if (kind != '+') {
+            old_number +|= 1;
+            old_left -|= 1;
+        }
+        if (kind != '-') {
+            new_number +|= 1;
+            new_left -|= 1;
+        }
+        try lines.append(arena, .{ .number = number, .text = if (line.len > 0) line[1..] else line, .change = change });
     }
-    if (current_header) |header| {
-        try hunks.append(arena, .{
-            .header = header,
-            .old_start = old_start,
-            .old_lines = old_lines,
-            .new_start = new_start,
-            .new_lines = new_lines,
-            .lines = current_lines.items,
-        });
-    }
+    if (header) |h| try hunks.append(arena, .{
+        .header = h,
+        .path = hunk_path,
+        .range = range,
+        .lines = lines.items,
+    });
     return hunks.items;
+}
+
+/// A path from a `---` or `+++` line without its timestamp or `prefix`.
+fn diffPath(rest: []const u8, prefix: []const u8) []const u8 {
+    const name = if (std.mem.findScalar(u8, rest, '\t')) |tab| rest[0..tab] else rest;
+    return std.mem.cutPrefix(u8, name, prefix) orelse name;
 }
 
 const HunkRange = struct { old_start: usize, old_lines: usize, new_start: usize, new_lines: usize };
@@ -693,7 +714,7 @@ test "body.render formats code lines with right-aligned muted prefixes and trail
     const arena = arena_state.allocator();
 
     const parts = [_]content.Part{
-        try content.codePart(arena, .{ .start = 9, .text = "i\nj\nk\n" }),
+        try content.filePart(arena, .{ .path = "/r/f.txt", .start = 9 }, "i\nj\nk\n"),
         (try content.segmentsPart(arena, try content.role(arena, "[continue with offset=12]", .muted))).?,
     };
     const rendered = try render(testing.allocator, null, &parts);
@@ -729,7 +750,7 @@ test "body.render highlights lua code parts and keeps line-number prefixes uncol
 
     const source = "local x = \"hi\" -- note\nreturn x";
     const parts = [_]content.Part{
-        try content.codePart(arena, .{ .language = "lua", .start = 1, .text = source }),
+        try content.filePart(arena, .{ .path = "/r/init.lua", .start = 1 }, source),
     };
     const rendered = try render(testing.allocator, &languages, &parts);
     defer rendered.deinit(testing.allocator);
@@ -753,7 +774,7 @@ test "body.render highlights lua code parts and keeps line-number prefixes uncol
     try testing.expect(saw_comment);
 }
 
-test "body.render highlights lua diff lines and multi-line strings across context and added lines" {
+test "body.render hides a single file's diff headers and highlights lines in the file's language" {
     var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
@@ -761,15 +782,18 @@ test "body.render highlights lua diff lines and multi-line strings across contex
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const parts = [_]content.Part{
-        try content.codePart(arena, .{
-            .language = "lua",
-            .diff = .{ .old_start = 1, .new_start = 1 },
-            .text = " local s = [[hello\n-old line]]\n+new line]]\n-local x = 1\n+local y = 2",
-        }),
-    };
-    const rendered = try render(testing.allocator, &languages, &parts);
+    var part = try content.diffPart(
+        arena,
+        "--- /r/a.lua\n+++ /r/a.lua\n@@ -1,3 +1,3 @@\n local s = [[hello\n-old line]]\n+new line]]\n" ++
+            "--- x = 1\n+local y = 2\n",
+    );
+    part.file = .{ .path = "/r/a.lua" };
+    const rendered = try render(testing.allocator, &languages, &.{part});
     defer rendered.deinit(testing.allocator);
+    try testing.expectEqualStrings(
+        "@@ -1,3 +1,3 @@\n1   local s = [[hello\n2 - old line]]\n2 + new line]]\n3 - -- x = 1\n3 + local y = 2",
+        rendered.block.text,
+    );
 
     var saw_removed_sign = false;
     var saw_added_sign = false;
@@ -786,7 +810,7 @@ test "body.render highlights lua diff lines and multi-line strings across contex
         }
         if (std.mem.eql(u8, text, "[[hello") and token == .string) saw_context_str = true;
         if (std.mem.find(u8, text, "new") != null and token == .string) saw_added_str = true;
-        if (std.mem.eql(u8, text, "local") and token == .keyword) saw_removed_local = true;
+        if (std.mem.eql(u8, text, "-- x = 1") and token == .comment) saw_removed_local = true;
     }
     try testing.expect(saw_removed_sign);
     try testing.expect(saw_added_sign);
@@ -804,7 +828,7 @@ test "body.render prefixes unnumbered bash code part with $ and highlights bash 
     const arena = arena_state.allocator();
 
     const parts = [_]content.Part{
-        try content.codePart(arena, .{ .language = "bash", .text = "if true; then echo \"hi\"; fi" }),
+        try content.textPart(arena, "text/x-shellscript", "if true; then echo \"hi\"; fi"),
     };
     const rendered = try render(testing.allocator, &languages, &parts);
     defer rendered.deinit(testing.allocator);
@@ -832,7 +856,7 @@ test "body.render highlights markdown read preserving text and coloring headings
     const arena = arena_state.allocator();
 
     const parts = [_]content.Part{
-        try content.codePart(arena, .{ .language = "md", .start = 1, .text = "# Hello\n\nUse `zig`." }),
+        try content.filePart(arena, .{ .path = "/r/README.md", .start = 1 }, "# Hello\n\nUse `zig`."),
     };
     const rendered = try render(testing.allocator, &languages, &parts);
     defer rendered.deinit(testing.allocator);
@@ -873,6 +897,32 @@ test "body.render formats text/x-diff with aligned numbers, signs, and intra-lin
     try testing.expectEqual(@as(usize, 2), bolds.items.len);
     try testing.expectEqualStrings("world", bolds.items[0]);
     try testing.expectEqualStrings("there", bolds.items[1]);
+}
+
+test "body.render names each file of a diff with several files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const diff =
+        \\diff --git a/x.zig b/x.zig
+        \\--- a/x.zig
+        \\+++ b/x.zig
+        \\@@ -1,1 +1,1 @@
+        \\-a
+        \\+b
+        \\--- a/y.zig
+        \\+++ b/y.zig
+        \\@@ -4,1 +4,1 @@
+        \\-c
+        \\+d
+    ;
+    const rendered = try render(testing.allocator, null, &.{try content.diffPart(arena, diff)});
+    defer rendered.deinit(testing.allocator);
+    try testing.expectEqualStrings(
+        "x.zig\n@@ -1,1 +1,1 @@\n1 - a\n1 + b\n\ny.zig\n@@ -4,1 +4,1 @@\n4 - c\n4 + d",
+        rendered.block.text,
+    );
 }
 
 test "body.render keeps UTF-8 boundaries valid in intra-line diff emphasis" {
@@ -929,16 +979,16 @@ test "single untitled text/markdown part marks Rendered.markdown" {
     try testing.expectEqualStrings("**Answer:** `ok`\n", rendered.block.text);
 }
 
-test "renderCode marks highlighted lines and appends inline annotation notes" {
+test "body.render marks highlighted lines of a file and appends their notes" {
     const part: content.Part = .{
+        .file = .{
+            .path = "/r/a.zig",
+            .start = 10,
+            .highlights = &.{.{ .start = 11, .end = 11, .note = "Drain loop" }},
+        },
         .bundle = .{ .entries = &.{.{
-            .mime = content.mime_code,
-            .value = .{ .code = .{
-                .language = "zig",
-                .start = 10,
-                .highlights = &.{.{ .start = 11, .end = 11, .note = "Drain loop" }},
-                .text = "const a = 1;\nconst b = 2;\nconst c = 3;\n",
-            } },
+            .mime = content.mime_plain,
+            .value = .{ .text = "const a = 1;\nconst b = 2;\nconst c = 3;\n" },
         }} },
     };
     const rendered = try render(testing.allocator, null, &.{part});

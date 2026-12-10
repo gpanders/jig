@@ -28,7 +28,14 @@ const custom = .{
 
 /// Types whose custom JSON encoding only leaves out fields that hold their
 /// default value. Their fields with defaults are optional anyway.
-const omit_defaults = .{ content.Style, content.Block.Run, content.Code, content.Part, protocol.ActionReply };
+const omit_defaults = .{
+    content.Style,
+    content.Block.Run,
+    content.File,
+    content.File.Highlight,
+    content.Part,
+    protocol.ActionReply,
+};
 
 /// Types whose custom JSON encoding joins the fields of their fields into
 /// one object.
@@ -49,8 +56,8 @@ const renamed = .{
     .{ Cores.Live.State, "LiveState" },
 };
 
-/// What `jig web` itself serves, and what the wire carries inside a `Bundle`.
-const proxied = fields(&.{ Cores.SessionJson, Cores.Live, content.Code }, &.{});
+/// What `jig web` itself serves.
+const proxied = fields(&.{ Cores.SessionJson, Cores.Live }, &.{});
 
 pub fn write(w: *Writer) Writer.Error!void {
     try w.writeAll(header);

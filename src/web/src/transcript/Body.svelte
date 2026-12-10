@@ -11,7 +11,7 @@
   } = $props();
 
   const shown = $derived(
-    parts.map((part) => ({ title: part.title, view: bundleView(part.bundle ?? {}, interactive) })).filter((part) => part.view || part.title),
+    parts.map((part) => ({ title: part.title, view: bundleView(part.bundle ?? {}, interactive, part.file) })).filter((part) => part.view || part.title),
   );
 </script>
 

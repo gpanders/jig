@@ -7555,8 +7555,8 @@ test "jig.tool extends inherits renderers and plain replacement does not" {
         const replaced = t.call("read", args);
         try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
         try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
-        try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, replaced.body[0].bundle.code().?.text, "\n"));
-        try testing.expectEqual(@as(?u32, 1), replaced.body[0].bundle.code().?.start);
+        try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, replaced.body[0].bundle.plain().?, "\n"));
+        try testing.expectEqual(@as(?u32, 1), replaced.body[0].file.?.start);
         const made = t.builder.registry();
         const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
         try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
@@ -7618,8 +7618,8 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
         try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
         try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
         try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
-        try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, result.body[0].bundle.code().?.text, "\n"));
-        try testing.expectEqual(@as(?u32, 1), result.body[0].bundle.code().?.start);
+        try testing.expectEqualStrings("hello", std.mem.trimEnd(u8, result.body[0].bundle.plain().?, "\n"));
+        try testing.expectEqual(@as(?u32, 1), result.body[0].file.?.start);
         const made = t.builder.registry();
         const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
         try testing.expectEqualStrings("look a.txt", try tools.content.plain(arena, call.summary));
@@ -10353,9 +10353,7 @@ test "example extensions load and run their tools and hooks" {
         "{\"command\":\"ls\",\"description\":\"List files\"}",
     )).?;
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
-    const described_code = described.body[0].bundle.code().?;
-    try testing.expectEqualStrings("bash", described_code.language);
-    try testing.expectEqualStrings("ls", described_code.text);
+    try testing.expectEqualStrings("ls", described.body[0].bundle.get("text/x-shellscript").?.text);
     try testing.expectEqualStrings(
         "ls",
         try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary),

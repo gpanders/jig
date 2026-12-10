@@ -1,4 +1,4 @@
-import type { Block, Code } from "./protocol.ts";
+import type { Block, File, FileHighlight } from "./protocol.ts";
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
@@ -86,6 +86,15 @@ function escapeHtml(text: string) {
   return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
 }
 
+/** Source text to show, with line numbers from `start` or from a diff hunk. */
+type Code = {
+  language: string;
+  start?: number | null;
+  diff?: { old_start: number; new_start: number };
+  highlights?: FileHighlight[];
+  text: string;
+};
+
 type CodeLine = { number: number | null; text: string; change: "added" | "removed" | null };
 
 /** Splits the code's text into lines. A final newline ends the last line. */
@@ -159,7 +168,7 @@ function codeHtml(code: Code): string | null {
     return parts.join("");
   }
 
-  const bashPrompt = !hasNumbers && language === "bash";
+  const bashPrompt = !hasNumbers && resolveLanguage(language) === "bash";
   const allHtml = highlightLines(lines.map((l) => l.text).join("\n"), language);
   const highlights = code.highlights ?? [];
   const hasHighlights = highlights.length > 0;
@@ -192,14 +201,79 @@ function codeHtml(code: Code): string | null {
   return parts.join("");
 }
 
-function diffHtml(diff: string) {
-  return diff.split("\n").map((line) => {
-    const text = escapeHtml(line);
-    if (line.startsWith("@@")) return `<span class="line"><span class="muted">${text}</span></span>`;
-    if (line.startsWith("-")) return `<span class="line removed"><span class="removed">${text}</span></span>`;
-    if (line.startsWith("+")) return `<span class="line added"><span class="added">${text}</span></span>`;
-    return `<span class="line">${text}</span>`;
-  }).join("");
+/** The language hint of `path`: its lower-case extension, or its base name without one. */
+function pathLanguage(path: string): string {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  const dot = base.lastIndexOf(".");
+  return (dot > 0 && dot + 1 < base.length ? base.slice(dot + 1) : base).toLowerCase();
+}
+
+type Hunk = { header: string; path: string; oldStart: number; newStart: number; lines: string[] };
+
+function diffPath(rest: string, prefix: string): string {
+  const tab = rest.indexOf("\t");
+  const name = tab === -1 ? rest : rest.slice(0, tab);
+  return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+}
+
+/** Splits a unified diff into hunks. Each hunk ends after the line counts of its header. */
+function parseDiff(diff: string): Hunk[] {
+  const hunks: Hunk[] = [];
+  let current: Hunk | null = null;
+  let path = "";
+  let oldPath = "";
+  let oldLeft = 0;
+  let newLeft = 0;
+  for (const raw of diff.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    if (oldLeft === 0 && newLeft === 0) {
+      const range = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (range) {
+        current = { header: line, path, oldStart: Number(range[1]), newStart: Number(range[3]), lines: [] };
+        hunks.push(current);
+        oldLeft = range[2] == null ? 1 : Number(range[2]);
+        newLeft = range[4] == null ? 1 : Number(range[4]);
+        continue;
+      }
+      if (line.startsWith("--- ")) {
+        oldPath = diffPath(line.slice(4), "a/");
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        const newPath = diffPath(line.slice(4), "b/");
+        path = newPath === "/dev/null" ? oldPath : newPath;
+        continue;
+      }
+      if (!current || !/^[ +-]/.test(line)) continue;
+    }
+    if (!current || line.startsWith("\\")) continue;
+    const kind = line[0] ?? " ";
+    if (kind !== "+") oldLeft = Math.max(0, oldLeft - 1);
+    if (kind !== "-") newLeft = Math.max(0, newLeft - 1);
+    current.lines.push(line === "" ? " " : line);
+  }
+  return hunks;
+}
+
+function diffHtml(diff: string, file: File | undefined) {
+  const hunks = parseDiff(diff);
+  if (hunks.length === 0) return `<span class="line">${escapeHtml(diff)}</span>`;
+  const severalFiles = hunks.some((hunk) => hunk.path !== hunks[0].path);
+  const parts: string[] = [];
+  hunks.forEach((hunk, index) => {
+    if (severalFiles && (index === 0 || hunk.path !== hunks[index - 1].path)) {
+      parts.push(`<span class="line"><span class="muted">${escapeHtml(hunk.path)}</span></span>`);
+    }
+    parts.push(`<span class="line"><span class="muted">${escapeHtml(hunk.header)}</span></span>`);
+    const path = file?.path ?? hunk.path;
+    const html = codeHtml({
+      language: path ? pathLanguage(path) : "",
+      diff: { old_start: hunk.oldStart, new_start: hunk.newStart },
+      text: hunk.lines.join("\n"),
+    });
+    if (html) parts.push(html);
+  });
+  return parts.join("");
 }
 
 export type BundleView =
@@ -209,15 +283,22 @@ export type BundleView =
   | { frame: string; caption: string; kind: "html" | "svg" }
   | { text: string };
 
-/** The representation of a bundle that the UI shows, or null for none. */
-export function bundleView(bundle: Record<string, unknown>, interactive = false): BundleView | null {
-  const code = bundle["application/vnd.jig.code+json"] as Code | undefined;
-  if (code) {
-    const html = codeHtml(code);
+/**
+ * The representation of a bundle that the UI shows, or null for none.
+ * `file` is the file on disk that the bundle shows, if any.
+ */
+export function bundleView(bundle: Record<string, unknown>, interactive = false, file?: File | null): BundleView | null {
+  const diff = bundle["text/x-diff"];
+  if (diff != null) return { html: diffHtml(String(diff), file ?? undefined) };
+  if (file && typeof bundle["text/plain"] === "string") {
+    const html = codeHtml({
+      language: pathLanguage(file.path),
+      start: file.start,
+      highlights: file.highlights,
+      text: bundle["text/plain"],
+    });
     return html == null ? null : { html };
   }
-  const diff = bundle["text/x-diff"];
-  if (diff != null) return { html: diffHtml(String(diff)) };
   const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
   if (segments) return { block: segments };
   const plain = typeof bundle["text/plain"] === "string" ? bundle["text/plain"] : "";
@@ -236,9 +317,9 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false)
     if (mime.startsWith("image/") && typeof value === "string") return { image: `data:${mime};base64,${value}`, alt: plain };
   }
   for (const [mime, value] of Object.entries(bundle)) {
-    if (mime === "text/plain" || typeof value !== "string") continue;
-    const html = highlightLines(value, mime);
-    if (html) return { html: html.map((line) => `<span>${line}</span>`).join("\n") };
+    if (mime === "text/plain" || typeof value !== "string" || !resolveLanguage(mime)) continue;
+    const html = codeHtml({ language: mime, start: file?.start, highlights: file?.highlights, text: value });
+    if (html) return { html };
   }
   if (plain) return { text: plain };
   for (const [mime, value] of Object.entries(bundle)) {

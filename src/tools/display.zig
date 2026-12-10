@@ -100,6 +100,7 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
 const ResolvedPayload = struct {
     mime: []const u8,
     data: []const u8,
+    file: ?tools.content.File = null,
     default_title: ?[]const u8 = null,
     default_caption: ?[]const u8 = null,
 };
@@ -136,6 +137,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         .mime = payload.mime,
         .data = payload.data,
         .caption = caption,
+        .file = payload.file,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail("display failed: {s}", ctx, arena, .{@errorName(err)}),
@@ -182,8 +184,8 @@ fn loadPathPayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Re
     const explicit_mime: []const u8 = if (args.mime) |m| m.value else "";
     const has_slice_args = args.start_line != null or args.end_line != null or args.annotations != null;
     if (has_slice_args) {
-        if (explicit_mime.len > 0 and !std.mem.eql(u8, explicit_mime, tools.content.mime_code)) {
-            return fail("start_line, end_line, and annotations produce code output; omit mime", ctx, arena, .{});
+        if (explicit_mime.len > 0) {
+            return fail("start_line, end_line, and annotations show the file as text; omit mime", ctx, arena, .{});
         }
         return try buildCodePayload(ctx, arena, raw_path, path, raw_bytes, args);
     }
@@ -249,24 +251,18 @@ fn buildCodePayload(
     args: Args,
 ) !ResolvedPayload {
     if (!isValidTextPayload(raw_bytes)) {
-        return fail("{s}: binary files cannot be displayed as code", ctx, arena, .{resolved_path});
+        return fail("{s}: binary files cannot be displayed as text", ctx, arena, .{resolved_path});
     }
     const sliced = try sliceLines(ctx, arena, resolved_path, raw_bytes, args.start_line, args.end_line);
     const highlights = try buildHighlights(ctx, arena, args.annotations);
-    const code: tools.content.Code = .{
-        .language = detectCodeLanguage(resolved_path) orelse "",
-        .start = sliced.start_line,
-        .highlights = highlights,
-        .text = sliced.text,
-    };
-    const encoded = try std.json.Stringify.valueAlloc(arena, code, .{});
     const label = if (args.start_line != null or args.end_line != null)
         try arena.print("{s}:{d}-{d}", .{ raw_path, sliced.start_line, sliced.end_line })
     else
         raw_path;
     return .{
-        .mime = tools.content.mime_code,
-        .data = encoded,
+        .mime = tools.content.mime_plain,
+        .data = sliced.text,
+        .file = .{ .path = resolved_path, .start = sliced.start_line, .highlights = highlights },
         .default_title = label,
         .default_caption = label,
     };
@@ -333,10 +329,10 @@ fn buildHighlights(
     ctx: tools.Context,
     arena: std.mem.Allocator,
     raw: ?AnnotationsArg,
-) ![]const tools.content.Code.Highlight {
+) ![]const tools.content.File.Highlight {
     const field = raw orelse return &.{};
     if (field.items.len == 0) return &.{};
-    const list = try arena.alloc(tools.content.Code.Highlight, field.items.len);
+    const list = try arena.alloc(tools.content.File.Highlight, field.items.len);
     for (field.items, 0..) |ann, idx| {
         if (ann.start_line.value < 1 or ann.start_line.value > std.math.maxInt(u32)) {
             return fail("annotation start_line must be a positive integer", ctx, arena, .{});
@@ -510,6 +506,7 @@ const Recorder = struct {
     mime: ?[]u8 = null,
     data: ?[]u8 = null,
     caption: ?[]u8 = null,
+    file: ?[]u8 = null,
     calls: usize = 0,
 
     fn reset(self: *Recorder) void {
@@ -518,6 +515,8 @@ const Recorder = struct {
         if (self.mime) |v| self.gpa.free(v);
         if (self.data) |v| self.gpa.free(v);
         if (self.caption) |v| self.gpa.free(v);
+        if (self.file) |v| self.gpa.free(v);
+        self.file = null;
         self.surface = null;
         self.title = null;
         self.mime = null;
@@ -538,6 +537,7 @@ const Recorder = struct {
         self.mime = try self.gpa.dupe(u8, item.mime);
         self.data = try self.gpa.dupe(u8, item.data);
         self.caption = if (item.caption) |v| try self.gpa.dupe(u8, v) else null;
+        self.file = if (item.file) |v| try std.json.Stringify.valueAlloc(self.gpa, v, .{}) else null;
         self.calls += 1;
     }
 };
@@ -688,17 +688,16 @@ test "display emits code slices with annotations on a named surface" {
     try testing.expectEqual(@as(usize, 1), rec.calls);
     try testing.expectEqualStrings("walkthrough", rec.surface.?);
     try testing.expectEqualStrings("demo.zig:2-3", rec.title.?);
-    try testing.expectEqualStrings(tools.content.mime_code, rec.mime.?);
+    try testing.expectEqualStrings(tools.content.mime_plain, rec.mime.?);
     try testing.expectEqualStrings("walkthrough", out.surface.?);
     try testing.expect(std.mem.find(u8, out.text, "surface walkthrough") != null);
-
-    const parsed = try std.json.parseFromSlice(tools.content.Code, testing.allocator, rec.data.?, .{});
-    defer parsed.deinit();
-    try testing.expectEqualStrings("zig", parsed.value.language);
-    try testing.expectEqual(@as(?u32, 2), parsed.value.start);
-    try testing.expectEqualStrings("const b = 2;\nconst c = 3;\n", parsed.value.text);
-    try testing.expectEqual(@as(usize, 1), parsed.value.highlights.len);
-    try testing.expectEqual(@as(u32, 2), parsed.value.highlights[0].start);
-    try testing.expectEqual(@as(?u32, 3), parsed.value.highlights[0].end);
-    try testing.expectEqualStrings("Core values", parsed.value.highlights[0].note.?);
+    try testing.expectEqualStrings("const b = 2;\nconst c = 3;\n", rec.data.?);
+    try testing.expectEqualStrings(
+        try arena.print(
+            "{{\"path\":\"{s}/demo.zig\",\"start\":2," ++
+                "\"highlights\":[{{\"start\":2,\"end\":3,\"note\":\"Core values\"}}]}}",
+            .{root},
+        ),
+        rec.file.?,
+    );
 }

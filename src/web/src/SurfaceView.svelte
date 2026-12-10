@@ -17,7 +17,7 @@
         return {
           title: part.title ?? "",
           markdown,
-          view: markdown == null ? bundleView(bundle, true) : null,
+          view: markdown == null ? bundleView(bundle, true, part.file) : null,
         };
       })
       .filter((part) => part.markdown != null || part.view != null || part.title);

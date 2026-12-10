@@ -137,9 +137,8 @@ test "write displays written content when open or error on failure" {
     const args = try arena.print("{f}", .{std.json.fmt(.{ .path = path, .content = "hi\nthere\n" }, .{})});
     const call = (try dir.registry.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
-    const code = call.body[0].bundle.code().?;
-    try testing.expectEqual(@as(?u32, 1), code.start);
-    try testing.expectEqualStrings("hi\nthere\n", code.text);
+    try testing.expectEqualDeep(tools.content.File{ .path = path, .start = 1 }, call.body[0].file.?);
+    try testing.expectEqualStrings("hi\nthere\n", call.body[0].bundle.plain().?);
 
     const wrote = dir.call("write", .{ .path = path, .content = "hi\nthere\n" });
     try testing.expectEqual(@as(usize, 0), wrote.body.len);
@@ -153,7 +152,7 @@ test "write displays written content when open or error on failure" {
     const more_seg = capped[capped.len - 1].bundle.segments().?;
     try testing.expectEqualStrings("5 more lines", more_seg.text);
     try testing.expectEqual(tools.content.Role.muted, more_seg.runs[0].style.role);
-    try testing.expectEqual(tools.max_output_lines, std.mem.countScalar(u8, capped[0].bundle.code().?.text, '\n'));
+    try testing.expectEqual(tools.max_output_lines, std.mem.countScalar(u8, capped[0].bundle.plain().?, '\n'));
 
     // A single line longer than max_output_bytes still shows a UTF-8 prefix rather than zero lines.
     const wide = try arena.alloc(u8, tools.max_output_bytes + 100);
@@ -161,7 +160,7 @@ test "write displays written content when open or error on failure" {
     const wide_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "wide.txt", .content = wide }, .{});
     const wide_view = (try dir.registry.renderCall(arena, .{}, "write", wide_args)).?.body;
     try testing.expectEqual(@as(usize, 2), wide_view.len);
-    try testing.expectEqual(tools.max_output_bytes, wide_view[0].bundle.code().?.text.len);
+    try testing.expectEqual(tools.max_output_bytes, wide_view[0].bundle.plain().?.len);
     try testing.expectEqualStrings("1 more line", wide_view[1].bundle.segments().?.text);
 }
 
@@ -185,11 +184,8 @@ pub fn renderCall(
     }
     var parts: std.ArrayList(tools.content.Part) = .empty;
     if (end > 0) {
-        const language = try tools.content.languageHint(arena, args.path.value);
-        try parts.append(
-            arena,
-            try tools.content.codePart(arena, .{ .language = language, .start = 1, .text = text[0..end] }),
-        );
+        const file: tools.content.File = .{ .path = try ctx.absolute(arena, args.path.value), .start = 1 };
+        try parts.append(arena, try tools.content.filePart(arena, file, text[0..end]));
     }
     const rest = text[end..];
     if (rest.len > 0) {
@@ -212,7 +208,7 @@ pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem
     };
 }
 
-test "write renderCall emits a numbered code part with the file's language hint" {
+test "write renderCall shows the content as plain text of the file at its absolute path" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -222,8 +218,6 @@ test "write renderCall emits a numbered code part with the file's language hint"
         .content = .{ .value = "const a = 1;\nconst b = 2;\n" },
     });
     try testing.expectEqual(@as(usize, 1), shown.body.len);
-    const code = shown.body[0].bundle.code() orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("zig", code.language);
-    try testing.expectEqual(@as(?u32, 1), code.start);
-    try testing.expectEqualStrings("const a = 1;\nconst b = 2;\n", code.text);
+    try testing.expectEqualDeep(tools.content.File{ .path = "/tmp/src/main.zig", .start = 1 }, shown.body[0].file.?);
+    try testing.expectEqualStrings("const a = 1;\nconst b = 2;\n", shown.body[0].bundle.plain().?);
 }

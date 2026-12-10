@@ -641,6 +641,7 @@ pub const Display = struct {
     pub const Part = struct {
         title: ?[]const u8 = null,
         caption: ?[]const u8 = null,
+        file: ?content.File = null,
         bundle: content.Bundle = .{},
         artifacts: []const Artifact = &.{},
     };
@@ -2714,7 +2715,6 @@ pub fn artifactExt(mime: []const u8) []const u8 {
     if (std.mem.eql(u8, mime, content.mime_html)) return ".html";
     if (std.mem.eql(u8, mime, content.mime_markdown)) return ".md";
     if (std.mem.eql(u8, mime, content.mime_plain)) return ".txt";
-    if (std.mem.eql(u8, mime, content.mime_code)) return ".json";
     if (std.mem.eql(u8, mime, content.mime_diff)) return ".diff";
     if (std.mem.eql(u8, mime, "application/json")) return ".json";
     return ".bin";
@@ -2916,11 +2916,6 @@ pub fn hydrateDisplayParts(
                             const enc = try arena.alloc(u8, enc_len);
                             _ = std.base64.standard.Encoder.encode(enc, raw);
                             break :blk .{ .text = enc };
-                        } else if (std.mem.eql(u8, art.mime, content.mime_code)) blk: {
-                            const parsed = std.json.parseFromSliceLeaky(content.Code, arena, raw, .{
-                                .ignore_unknown_fields = true,
-                            }) catch break :blk .{ .json = raw };
-                            break :blk .{ .code = parsed };
                         } else .{ .text = raw };
                         try entries.append(arena, .{ .mime = art.mime, .value = val });
                     }
@@ -2935,6 +2930,7 @@ pub fn hydrateDisplayParts(
         if (entries.items.len == 0) continue;
         try built_parts.append(arena, .{
             .title = part.title,
+            .file = part.file,
             .bundle = .{ .entries = entries.items },
         });
     }
@@ -4141,7 +4137,7 @@ test "a prompt keeps its images through the session file" {
     try testing.expectEqualDeep(@as([]const content.Image, &images), entries[0].message.user.images);
 }
 
-test "legacy tool_result without parts and code without text fail cleanly" {
+test "legacy tool_result without parts fails cleanly" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4151,9 +4147,6 @@ test "legacy tool_result without parts and code without text fail cleanly" {
         "\"is_error\":false,\"text\":\"hello\",\"body\":[{\"bundle\":{\"text/plain\":\"hello\"}}]}";
     try testing.expectError(error.Invalid, parseLine(ToolResult, arena, old_result));
     try testing.expectError(error.Invalid, parseLine(HistoryToolResult, arena, old_result));
-
-    const old_code = "{\"language\":\"zig\",\"lines\":[{\"text\":\"const x = 1;\"}]}";
-    try testing.expectError(error.Invalid, parseLine(content.Code, arena, old_code));
 }
 
 test "trim preserves active assistant state across multiple compactions and skips empty preview" {
@@ -4352,6 +4345,7 @@ test "display records stay out of model history, preserve tool pairing, and comp
     const disp_parts = [_]Display.Part{.{
         .title = "Architecture",
         .caption = "Architecture diagram",
+        .file = .{ .path = "/work/arch.html", .start = 3, .highlights = &.{.{ .start = 4, .note = "root" }} },
         .artifacts = &.{
             .{ .mime = content.mime_html, .file = "a1.html", .bytes = 16 },
             .{ .mime = "image/png", .file = "a1.png", .bytes = 12 },
@@ -4385,6 +4379,7 @@ test "display records stay out of model history, preserve tool pairing, and comp
     defer content.deinitBody(testing.allocator, hydrated);
     try testing.expectEqual(@as(usize, 1), hydrated.len);
     try testing.expectEqualStrings("Architecture", hydrated[0].title.?);
+    try testing.expectEqualDeep(disp_parts[0].file, hydrated[0].file);
     try testing.expectEqualStrings("<h1>Diagram</h1>", hydrated[0].bundle.get(content.mime_html).?.text);
     try testing.expect(hydrated[0].bundle.get("image/png") != null);
     try testing.expectEqualStrings("Architecture diagram", hydrated[0].bundle.plain().?);

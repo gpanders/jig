@@ -189,7 +189,7 @@ Inline `display` items start open in the transcript and toggle open or closed wh
 
 ## Syntax highlighting
 
-The TUI highlights `read`, `write`, `edit`, `bash`, and `lua` tool bodies (plus code parts from Lua tools) using tree-sitter grammars loaded dynamically at run time.
+The TUI highlights `read`, `write`, `edit`, `bash`, and `lua` tool bodies (plus Lua tool parts with a code MIME type, a `file`, or a `text/x-diff` entry) using tree-sitter grammars loaded dynamically at run time.
 
 Installed builds ship default grammars for `bash`, `c`, `cpp`, `css`, `go`, `html`, `java`, `javascript`, `json`, `lua`, `markdown`, `python`, `ruby`, `rust`, `sql`, `toml`, `tsx`, `typescript`, `yaml`, and `zig` under `share/jig/grammars/` next to the `jig` binary. Each language lives in `<dir>/<language>/` with two files:
 

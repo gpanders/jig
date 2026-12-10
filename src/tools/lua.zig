@@ -197,7 +197,7 @@ pub fn resultData(_: Allocator, _: Output) Allocator.Error!Data {
 pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
     const first = firstLine(args.script.value);
     const body = try arena.alloc(content.Part, 1);
-    body[0] = try content.codePart(arena, .{ .language = "lua", .text = args.script.value });
+    body[0] = try content.textPart(arena, "text/x-lua", args.script.value);
     return .{
         .summary = try content.text(arena, first),
         .body = body,
@@ -4354,10 +4354,8 @@ test "lua renderCall emits a lua code part with the script lines" {
     try testing.expectEqual(@as(usize, 1), rendered.body.len);
     const bundle = rendered.body[0].bundle;
     try testing.expectEqual(1, bundle.entries.len);
-    const code = bundle.code() orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("lua", code.language);
-    try testing.expectEqual(null, code.start);
-    try testing.expectEqualStrings(script, code.text);
+    const shown = bundle.get("text/x-lua") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(script, shown.text);
 }
 
 test "lua tool exposes jig.json encode, decode, array, and null within the VM memory limit" {

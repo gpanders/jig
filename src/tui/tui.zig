@@ -1650,7 +1650,6 @@ pub const Tui = struct {
         self.core = core;
         self.core_answered = false;
         const tui_accept = [_][]const u8{
-            protocol.ui_content.mime_code,
             protocol.ui_content.mime_diff,
             protocol.ui_content.mime_segments,
             "text/*",
