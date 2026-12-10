@@ -6,8 +6,7 @@
 //! same-call tool output deltas coalesce in place. When queued bytes exceed
 //! `limit_bytes`, the outbox discards droppable messages until the writer
 //! catches up and requests a full state resync. Responses, returned prompts,
-//! dialog, agent start, job, UI option, restart, and UI action messages are
-//! kept.
+//! dialog, agent start, UI option, restart, and UI action messages are kept.
 //! A `resync` message marks the client current again.
 //! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
 //! frees it all and sets `gave_up`, so a client that never reads stays bounded.
@@ -378,8 +377,8 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Responses, returned prompts, dialog, agent start, job, UI option, restart,
-/// and UI action messages cannot be reconstructed during resync.
+/// Responses, returned prompts, dialog, agent start, UI option, restart, and
+/// UI action messages cannot be reconstructed during resync.
 fn canDrop(tag: std.meta.Tag(Message)) bool {
     return switch (tag) {
         .response,
@@ -387,9 +386,6 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
         .dialog_open,
         .dialog_close,
         .agent_start,
-        .job_start,
-        .job_end,
-        .job_remove,
         .ui_options,
         .restart_pending,
         .restarting,
@@ -528,7 +524,8 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
     outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
     outbox.put(null, .{ .dialog_close = 3 }, .limited);
-    outbox.put(null, .{ .job_remove = dupe("root") }, .limited);
+    outbox.put(null, .{ .job_remove = dupe("dropped-job") }, .limited);
+    outbox.put(null, .{ .restart_pending = .{ .reason = dupe("busy") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
     var joined = false;
@@ -550,7 +547,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expect(events[0] == .response);
     try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
     try testing.expectEqual(3, events[2].dialog_close);
-    try testing.expectEqualStrings("root", events[3].job_remove);
+    try testing.expectEqualStrings("busy", events[3].restart_pending.reason);
     try testing.expect(events[4] == .resync);
     try testing.expectEqual(128, events[5].text_delta.len);
     try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);

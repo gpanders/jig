@@ -3874,8 +3874,15 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
 }
 
 /// Sends the core's state to `ui`, which resyncs.
-fn greet(self: *Loop, ui: Peer) void {
+fn sendJobs(self: *Loop, peer: Peer) void {
     const gpa = self.core.gpa;
+    if (self.describeJobs(self.clients.acceptOf(peer.serial))) |list| {
+        defer gpa.free(list);
+        for (list) |job| self.send(.{ .job_start = job });
+    } else |_| self.lose(self.rootAgent(), .job_start);
+}
+
+fn greet(self: *Loop, ui: Peer) void {
     {
         self.clients.subscriptions.lockPointers();
         defer self.clients.subscriptions.unlockPointers();
@@ -3886,10 +3893,7 @@ fn greet(self: *Loop, ui: Peer) void {
             self.replayTo(ui, agent, null, null, subscription.stream);
         }
     }
-    if (self.describeJobs(self.clients.acceptOf(ui.serial))) |list| {
-        defer gpa.free(list);
-        for (list) |job| self.send(.{ .job_start = job });
-    } else |_| self.lose(self.rootAgent(), .job_start);
+    self.sendJobs(ui);
     self.sendEvents(ui);
 }
 
@@ -4003,6 +4007,7 @@ fn welcome(self: *Loop, peer: Peer) void {
             self.sendCopy(self.rootAgent(), .dialog_open, open.dialog);
         }
     }
+    if (!self.clients.isAttached(peer)) self.sendJobs(peer);
     self.sendEvents(peer);
     self.sendUiNotes(peer);
 }

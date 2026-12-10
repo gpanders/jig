@@ -788,6 +788,7 @@ pub const Tracker = struct {
             },
             .resync => {
                 self.resyncing = true;
+                self.running_jobs.clearRetainingCapacity();
                 self.reply_buf.clearRetainingCapacity();
             },
             .replay_end => {
@@ -1286,7 +1287,17 @@ test "Tracker clears reply on user_message and counts new ended time across resy
     } };
     var tracker = try Tracker.init(arena, attached, "s1");
 
+    try tracker.apply(.{ .message = .{ .job_start = .{
+        .id = "s1/1",
+        .agent = "s1",
+        .call = "c1",
+        .tool = "bash",
+        .summary = "old",
+        .started_ms = 10,
+    } } });
+    try testing.expectEqual(@as(usize, 1), tracker.running_jobs.count());
     try tracker.apply(.{ .message = .resync });
+    try testing.expectEqual(@as(usize, 0), tracker.running_jobs.count());
     try tracker.apply(.{ .message = .{ .agent_update = .{
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 200 } },

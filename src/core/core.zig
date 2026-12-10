@@ -5229,6 +5229,68 @@ test "a live UI receives a resync when a single oversized message overflows its 
     }
 }
 
+test "an unattached subscriber receives current jobs on subscribe and after resync" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var kinds: tools.agent.Agents = .{};
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.register(kinds.tool());
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.journal = journal;
+        options.outbox_bytes = 2048;
+
+        var sub: EventLog = .{ .io = io };
+        defer sub.deinit();
+        var child_gate: std.Io.Event = .unset;
+        const huge: [4096]u8 = @splat('q');
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"done"}, .gate = &child_gate, .prompt = "work" },
+            .{
+                .calls = &.{toolCall("s1", "agent__spawn", "{\"title\":\"w\",\"prompt\":\"work\"}")},
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"spawned"} },
+            .{ .text = &.{&huge} },
+        }, options);
+        defer harness.deinit();
+        defer child_gate.set(io);
+        kinds.spawner = harness.core.spawner();
+
+        try harness.run("start");
+        try harness.log.waitFor(.job_start, 1);
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&sub, .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+        } }));
+        try sub.waitFor(.job_start, 1);
+
+        try harness.send(try harness.rootPrompt("overflow"));
+        try sub.waitFor(.resync, 1);
+        try sub.waitFor(.replay_end, 1);
+
+        const events = sub.events.items;
+        const at = for (events, 0..) |event, index| {
+            if (event == .resync) break index;
+        } else return error.TestUnexpectedResult;
+        var saw_job_after_resync = false;
+        for (events[at + 1 ..]) |event| {
+            if (event == .job_start) saw_job_after_resync = true;
+        }
+        try testing.expect(saw_job_after_resync);
+    }
+}
+
 test "default outbox_bytes fits a base64-encoded max-size read image" {
     const read_tool = @import("../tools/read.zig");
     const encoded = std.base64.standard.Encoder.calcSize(read_tool.max_image_bytes);
