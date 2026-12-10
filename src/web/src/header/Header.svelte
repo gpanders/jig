@@ -6,8 +6,11 @@
   import { showSidebar, view, workspace } from "../stream.ts";
 
   const connection = $derived(workspace.focused?.connection);
+  const surfaceId = $derived(workspace.focused?.surface ?? null);
+  const surface = $derived(surfaceId != null ? connection?.surfaces.get(surfaceId) ?? null : null);
+  const surfaceList = $derived(connection ? [...connection.surfaces.values()] : []);
   const agent = $derived(workspace.focused?.agent ?? "");
-  const title = $derived(connection?.title(agent) ?? "");
+  const title = $derived(surfaceId != null ? (surface?.title || surfaceId) : (connection?.title(agent) ?? ""));
   const anyBlocked = $derived(hasBlockedSession(sidebar.live, sidebar.liveOverrides));
   let input = $state<HTMLInputElement>();
 
@@ -25,7 +28,13 @@
   });
 
   function rename() {
-    if (connection?.session && connection.known(agent)) app.renaming = true;
+    if (surfaceId == null && connection?.session && connection.known(agent)) app.renaming = true;
+  }
+
+  function openFirstSurface() {
+    if (!connection || surfaceList.length === 0) return;
+    const latest = [...surfaceList].sort((a, b) => b.updated_ms - a.updated_ms)[0];
+    workspace.openSurface(connection.root || agent, latest.id);
   }
 
   function keydown(event: KeyboardEvent) {
@@ -71,6 +80,15 @@
     >
   {/if}
   <span class="grow"></span>
+  {#if surfaceList.length > 0}
+    <button
+      class="surface-pill"
+      title={surfaceList.length === 1 ? `Show surface: ${surfaceList[0].title || surfaceList[0].id}` : `${surfaceList.length} surfaces in session`}
+      onclick={() => (surfaceList.length === 1 ? openFirstSurface() : (app.paletteOpen = true))}
+    >
+      Surfaces ({surfaceList.length})
+    </button>
+  {/if}
   {#if workspace.focused}
     {#if !small.current}
       <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row")}>
@@ -136,4 +154,13 @@
   }
   .crumb::after { content: " ›"; }
   .crumb:hover { color: var(--fg); }
+  .surface-pill {
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: var(--smaller);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+  .surface-pill:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
 </style>

@@ -22,12 +22,14 @@ function revokePreview(url: string) {
   if (url.startsWith("blob:")) URL.revokeObjectURL(url);
 }
 
-/** A view of one agent, with its own scroll, prompt box and attachments. */
+/** A view of one agent or one session surface, with its own scroll and (for agents) prompt box. */
 export class Pane {
   readonly id = nextPane++;
-  /** The connection to the session of the pane's agent. */
+  /** The connection to the session of the pane's agent or surface. */
   connection = $state.raw<Connection>(null!);
   agent = $state("");
+  /** When non-null, this pane displays the named persistent session surface instead of an agent transcript. */
+  surface = $state<string | null>(null);
   feed = $state.raw<Feed>(null!);
   prompt = $state("");
   attachments = $state<Attachment[]>([]);
@@ -35,21 +37,23 @@ export class Pane {
   pinned = $state(true);
   /** Whether output arrived below the view since the user scrolled up. */
   unseen = $state(false);
-  /** The pane's element, which holds its transcript. */
+  /** The pane's element, which holds its transcript or surface body. */
   element: HTMLElement | null = null;
   #submitting = false;
 
-  constructor(connection: Connection, agent: string) {
+  constructor(connection: Connection, agent: string, surface: string | null = null) {
     this.connection = connection;
     this.agent = rootId(agent);
-    this.feed = connection.retain(this.agent);
+    this.surface = surface;
+    if (surface == null) this.feed = connection.retain(this.agent);
   }
 
-  /** Shows the agent `agent`, of the session that `connection` connects to, in place of the one shown. */
+  /** Shows the agent `agent`, of the session that `connection` connects to, in place of the current view. */
   show(agent: string, connection = this.connection) {
     const key = rootId(agent);
-    if (key === this.agent && connection === this.connection) return;
-    this.connection.release(this.agent);
+    if (this.surface == null && key === this.agent && connection === this.connection) return;
+    if (this.surface == null) this.connection.release(this.agent);
+    this.surface = null;
     this.connection = connection;
     this.agent = key;
     this.feed = connection.retain(key);
@@ -57,8 +61,20 @@ export class Pane {
     this.unseen = false;
   }
 
+  /** Shows the persistent surface `surfaceId` of `connection` in this pane. */
+  showSurface(surfaceId: string, connection = this.connection) {
+    if (this.surface === surfaceId && connection === this.connection) return;
+    if (this.surface == null) {
+      this.connection.release(this.agent);
+      this.feed = null!;
+    }
+    this.connection = connection;
+    this.agent = rootId(connection.root || this.agent);
+    this.surface = surfaceId;
+  }
+
   close() {
-    this.connection.release(this.agent);
+    if (this.surface == null) this.connection.release(this.agent);
     for (const item of this.attachments) revokePreview(item.previewUrl);
   }
 

@@ -161,12 +161,33 @@ function codeHtml(code: Code): string | null {
 
   const bashPrompt = !hasNumbers && language === "bash";
   const allHtml = highlightLines(lines.map((l) => l.text).join("\n"), language);
+  const highlights = code.highlights ?? [];
+  const hasHighlights = highlights.length > 0;
+  const lineHighlighted = (lineNumber: number | null) =>
+    lineNumber != null && highlights.some((h) => lineNumber >= h.start && lineNumber <= (h.end ?? h.start));
+  const notesAfter = (lineNumber: number | null) =>
+    lineNumber == null
+      ? []
+      : highlights.filter((h) => (h.end ?? h.start) === lineNumber && h.note && h.note.trim().length > 0);
+
   lines.forEach((line, index) => {
-    if (index > 0) parts.push("\n");
-    if (hasNumbers) parts.push(`<span class="muted prefix">${number(line.number)}  </span>`);
-    else if (bashPrompt) parts.push(`<span class="muted prefix">${index === 0 ? "$ " : "  "}</span>`);
     const html = allHtml?.[index];
-    parts.push(html != null ? `<span>${html}</span>` : escapeHtml(line.text ?? ""));
+    const body = html != null ? `<span>${html}</span>` : escapeHtml(line.text ?? "");
+    const prefix = hasNumbers
+      ? `<span class="muted prefix">${number(line.number)}  </span>`
+      : bashPrompt
+        ? `<span class="muted prefix">${index === 0 ? "$ " : "  "}</span>`
+        : "";
+    if (hasHighlights) {
+      const cls = lineHighlighted(line.number) ? "line highlight" : "line";
+      parts.push(`<span class="${cls}">${prefix}${body}</span>`);
+      for (const h of notesAfter(line.number)) {
+        parts.push(`<span class="code-note">${escapeHtml(h.note!)}</span>`);
+      }
+    } else {
+      if (index > 0) parts.push("\n");
+      parts.push(prefix, body);
+    }
   });
   return parts.join("");
 }

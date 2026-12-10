@@ -87,6 +87,25 @@
   .line { display: block; min-height: 1.5em; }
   .line.added { background: var(--added-bg); }
   .line.removed { background: var(--removed-bg); }
+  .line.highlight {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    box-shadow: inset 3px 0 0 var(--accent);
+    padding-left: 4px;
+    margin-left: -4px;
+  }
+  .code-note {
+    display: block;
+    margin: 4px 0 6px 24px;
+    padding: 5px 10px;
+    border-left: 3px solid var(--accent);
+    border-radius: 0 6px 6px 0;
+    background: var(--soft);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: var(--smaller);
+    line-height: 1.45;
+    white-space: normal;
+  }
   .muted { color: var(--muted); } .accent { color: var(--accent); }
   .added { color: var(--added); } .removed { color: var(--removed); }
   .warning { color: var(--warning); } .error, .err { color: var(--error); } .hint { color: var(--hint); }

@@ -6,11 +6,12 @@
 
   const pane = usePane();
   const connection = $derived(pane.connection);
-  const feed = $derived(pane.feed);
-  const info = $derived(connection.agents.get(pane.agent));
-  const title = $derived(connection.title(pane.agent));
+  const surface = $derived(pane.surface != null ? connection.surfaces.get(pane.surface) ?? null : null);
+  const surfaceList = $derived([...connection.surfaces.values()]);
+  const info = $derived(pane.surface == null ? connection.agents.get(pane.agent) : undefined);
+  const title = $derived(pane.surface == null ? connection.title(pane.agent) : (surface?.title || pane.surface || ""));
   const run = $derived(connection.run(pane.agent));
-  const started = $derived(run.started_ms);
+  const started = $derived(pane.surface == null ? run.started_ms : null);
   const clock = ticker(() => started != null);
   const state = $derived(agentState(run, connection.hasRunningJobs(pane.agent)));
   const focused = $derived(workspace.focused === pane);
@@ -18,17 +19,47 @@
 </script>
 
 <div class="header" class:focused>
-  <span class="mark {state}" title={stateLabel(state)}></span>
-  <span class="name">{info?.name ?? (pane.agent === connection.root ? "main" : pane.agent.split("/").pop())}</span>
-  {#if title && title !== info?.name}<span class="title">{title}</span>{/if}
-  <span class="state {state}">{stateLabel(state)}{#if started != null} · {formatElapsed(clock.now - started)}{/if}</span>
-  <span class="grow"></span>
-  <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row", pane.agent, pane.id)}>
-    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M10 4v12" /></svg>
-  </button>
-  <button class="icon-button" title="Split down" aria-label="Split down" onclick={() => workspace.split("column", pane.agent, pane.id)}>
-    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M3 10h14" /></svg>
-  </button>
+  {#if pane.surface != null}
+    <span class="surface-badge">surface</span>
+    {#if surfaceList.length > 1}
+      <select
+        class="surface-select"
+        aria-label="Switch surface"
+        value={pane.surface}
+        onchange={(event) => pane.showSurface((event.currentTarget as HTMLSelectElement).value, connection)}
+      >
+        {#each surfaceList as item (item.id)}
+          <option value={item.id}>{item.title || item.id}</option>
+        {/each}
+      </select>
+    {:else}
+      <span class="name">{title}</span>
+    {/if}
+    {#if surface && surface.version > 1}<span class="version">v{surface.version}</span>{/if}
+    <span class="grow"></span>
+    <button
+      class="icon-button"
+      title="Open surface in new tab"
+      aria-label="Open surface in new tab"
+      onclick={() => workspace.newSurfaceTab(connection.root || pane.agent, pane.surface!)}
+    >
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+        <rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M10 7.5v5M7.5 10h5" />
+      </svg>
+    </button>
+  {:else}
+    <span class="mark {state}" title={stateLabel(state)}></span>
+    <span class="name">{info?.name ?? (pane.agent === connection.root ? "main" : pane.agent.split("/").pop())}</span>
+    {#if title && title !== info?.name}<span class="title">{title}</span>{/if}
+    <span class="state {state}">{stateLabel(state)}{#if started != null} · {formatElapsed(clock.now - started)}{/if}</span>
+    <span class="grow"></span>
+    <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row", pane.agent, pane.id)}>
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M10 4v12" /></svg>
+    </button>
+    <button class="icon-button" title="Split down" aria-label="Split down" onclick={() => workspace.split("column", pane.agent, pane.id)}>
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="14" height="12" rx="1.5" /><path d="M3 10h14" /></svg>
+    </button>
+  {/if}
   <button
     class="icon-button"
     title={zoomed && focused ? "Unzoom" : "Zoom"}
@@ -54,7 +85,17 @@
   }
   .header.focused { color: var(--fg); background: var(--soft); }
   .header > * { white-space: nowrap; }
-  .name { font-weight: 600; }
+  .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .surface-badge {
+    font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-radius: 4px; padding: 1px 5px; font-weight: 600;
+  }
+  .surface-select {
+    font: inherit; font-weight: 600; color: inherit; background: transparent;
+    border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; max-width: 28ch;
+  }
+  .version { color: var(--faint); font-variant-numeric: tabular-nums; }
   .title { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .state { font-variant-numeric: tabular-nums; }
   .grow { flex: 1; }

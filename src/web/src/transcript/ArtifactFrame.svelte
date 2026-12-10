@@ -2,11 +2,12 @@
   import { onMount } from "svelte";
   import { wrapArtifactDocument, wrapStandaloneTabDocument } from "../render.ts";
 
-  let { html, kind, caption = "", heading = "" }: {
+  let { html, kind, caption = "", heading = "", fill = false }: {
     html: string;
     kind: "html" | "svg";
     caption?: string;
     heading?: string;
+    fill?: boolean;
   } = $props();
 
   const THEME_KEYS = [
@@ -75,11 +76,11 @@
   });
 </script>
 
-<div class="artifact-wrap">
+<div class="artifact-wrap" class:fill>
   <div class="artifact-bar">
     {#if shownCaption}<span class="caption">{shownCaption}</span>{/if}
     <span class="spacer"></span>
-    {#if measured > 600}
+    {#if !fill && measured > 600}
       <button type="button" class="action" onclick={() => (expanded = !expanded)}>
         {expanded ? "Fit" : "Expand"}
       </button>
@@ -93,7 +94,7 @@
     {srcdoc}
     onload={postTheme}
     title={heading || caption || "Artifact"}
-    style:height={`${frameHeight}px`}
+    style:height={fill ? undefined : `${frameHeight}px`}
   ></iframe>
 </div>
 
@@ -103,6 +104,15 @@
     flex-direction: column;
     gap: 6px;
     width: 100%;
+  }
+  .artifact-wrap.fill {
+    flex: 1;
+    min-height: 0;
+  }
+  .artifact-wrap.fill .artifact-frame {
+    flex: 1;
+    min-height: 240px;
+    height: 100%;
   }
   .artifact-bar {
     display: flex;

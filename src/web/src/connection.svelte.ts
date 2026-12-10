@@ -3,7 +3,7 @@ import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
-import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice } from "./protocol.ts";
+import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
@@ -15,6 +15,7 @@ export interface PaneHost {
   panes(): Pane[];
   focused(): Pane | undefined;
   focusPane?(pane: Pane): void;
+  onSurfaceUpdate?(surface: Surface, isNew: boolean): void;
 }
 
 /**
@@ -28,6 +29,7 @@ export class Connection {
   agents = $state(new SvelteMap<string, Agent>());
   models = $state<SessionChoice[]>([]);
   jobs = $state(new SvelteMap<string, Job>());
+  surfaces = $state(new SvelteMap<string, Surface>());
   dialogs = $state<Dialog[]>([]);
   /** The run state of each agent that is running or that ended a run, by agent ID. */
   runs = $state(new SvelteMap<string, AgentRun>());
@@ -172,6 +174,7 @@ export class Connection {
     this.#subscribed.clear();
     this.restartPending = { state: "none", reason: "" };
     this.dialogs = [];
+    this.surfaces.clear();
     for (const feed of this.feeds.values()) feed.clear();
   }
 
@@ -190,6 +193,7 @@ export class Connection {
     this.models = snapshot.session.models;
     this.#selection = { model: snapshot.session.model, level: snapshot.session.level };
     this.jobs = new SvelteMap(snapshot.jobs.map((job) => [job.id, { ...job }]));
+    this.surfaces = new SvelteMap((snapshot.surfaces ?? []).map((surface) => [surface.id, surface]));
     this.runs.clear();
     for (const agent of snapshot.agents) this.#useAgent(agent);
     for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
@@ -282,6 +286,12 @@ export class Connection {
       }
       case "dialog_open": this.#openDialog(message.params); break;
       case "dialog_close": this.dialogs = this.dialogs.filter((dialog) => dialog.id !== message.params); break;
+      case "surface_update": {
+        const isNew = !this.surfaces.has(message.params.id);
+        this.surfaces.set(message.params.id, message.params);
+        this.host.onSurfaceUpdate?.(message.params, isNew);
+        break;
+      }
       case "ui_options": {
         const { options, invalid } = readOptions(message.params);
         app.options = options;
@@ -365,7 +375,9 @@ export class Connection {
   // Returned prompts go back to the focused pane's prompt box when it shows the agent.
   #returnPrompts(agent: string, text: string, images: import("./protocol.ts").Image[] = []) {
     const focused = this.host.focused();
-    const pane = focused?.agent === agent ? focused : this.host.panes().find((pane) => pane.agent === agent);
+    const pane = focused && !focused.surface && focused.agent === agent
+      ? focused
+      : this.host.panes().find((pane) => !pane.surface && pane.agent === agent);
     if (pane) pane.restore(text, images);
   }
 

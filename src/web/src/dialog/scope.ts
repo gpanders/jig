@@ -4,6 +4,7 @@ import type { Dialog } from "../protocol.ts";
 export interface DialogPane {
   id: number;
   agent: string;
+  surface?: string | null;
   connection: {
     root: string;
     dialogs: Dialog[];
@@ -26,7 +27,7 @@ export function dialogsForPane(
 ): Dialog[] {
   const open = pane.connection.dialogs;
   if (open.length === 0) return [];
-  const sameSession = tabPanes.filter((candidate) => candidate.connection === pane.connection);
+  const sameSession = tabPanes.filter((candidate) => candidate.connection === pane.connection && !candidate.surface);
   if (sameSession.length === 0) return [];
   const fallback = owner(sameSession, focusedId);
   return open.filter((dialog) => {

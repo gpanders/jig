@@ -71,14 +71,30 @@
     if (!pane) return result;
     const { feed, agent, connection } = pane;
     const request = connection.request;
-    const choices = levels(connection.models, feed.selection.model);
-    for (const action of feed.available.values()) add(action.label, () => pane.run(action.name), action.description);
-    for (const tool of feed.transcript.tools.values()) {
-      if (tool.state !== "running") continue;
-      for (const action of tool.actions) {
-        const label = `${action.label} · ${tool.call.name} ${tool.call.summary.text}`;
-        add(label, () => pane.runOnCall(action.name, tool.call.id));
+    const choices = feed ? levels(connection.models, feed.selection.model) : [];
+    if (feed) {
+      for (const action of feed.available.values()) add(action.label, () => pane.run(action.name), action.description);
+      for (const tool of feed.transcript.tools.values()) {
+        if (tool.state !== "running") continue;
+        for (const action of tool.actions) {
+          const label = `${action.label} · ${tool.call.name} ${tool.call.summary.text}`;
+          add(label, () => pane.runOnCall(action.name, tool.call.id));
+        }
       }
+    }
+    if (connection.surfaces.size > 0) {
+      const surfaces = [...connection.surfaces.values()];
+      const sid = connection.root || agent;
+      pick("Open surface", "Choose a surface", () => surfaces.map((surface) => ({
+        label: surface.title || surface.id,
+        hint: surface.title && surface.title !== surface.id ? `${surface.id} · v${surface.version}` : `v${surface.version}`,
+        run: () => workspace.openSurface(sid, surface.id),
+      })));
+      pick("Open surface in new tab", "Choose a surface for a new tab", () => surfaces.map((surface) => ({
+        label: surface.title || surface.id,
+        hint: surface.id,
+        run: () => workspace.newSurfaceTab(sid, surface.id),
+      })));
     }
     add("New session", () => openSession("new"));
     add("New session in directory…", () => (app.dirPickerOpen = true));
@@ -130,14 +146,14 @@
       pick("Open session", "Open a session", sessions(false));
       if (!small.current) pick("Open session in a split", "Open a session beside this pane", sessions(true));
     }
-    if (known && connection.models.length > 1) {
+    if (known && feed && connection.models.length > 1) {
       pick("Switch model", "Choose a model", () => connection.models.map((choice) => ({
         label: choice.name,
         hint: choice.name === feed.selection.model ? "current" : "",
         run: () => request("set_model", { agent, model: choice.name }),
       })));
     }
-    if (known && choices.length > 1) {
+    if (known && feed && choices.length > 1) {
       pick("Thinking level", "Choose a thinking level", () => choices.map((level) => ({
         label: level,
         hint: level === feed.selection.level ? "current" : "",

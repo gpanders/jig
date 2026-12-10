@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+
+const storage = new Map<string, string>();
+Object.assign(globalThis, {
+  markdownit: () => {
+    const md = { disable: () => md, render: (s: string) => s, renderer: { rules: {} } };
+    return md;
+  },
+  sessionStorage: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => void storage.set(key, value),
+    clear: () => storage.clear(),
+  },
+});
+
+const { Connection } = await import("../src/connection.svelte.ts");
+const { dialogsForPane } = await import("../src/dialog/scope.ts");
+const { bundleView } = await import("../src/render.ts");
+const { Workspace } = await import("../src/workspace.svelte.ts");
+import type { Surface } from "../src/protocol.ts";
+
+function makeWorkspace() {
+  return new Workspace({
+    open(id, host) {
+      const connection = new Connection(() => Promise.resolve(null), host);
+      connection.connecting = id;
+      return connection;
+    },
+    close() {},
+  });
+}
+
+function surfaceMsg(overrides: Partial<Surface> & { id: string }): { method: "surface_update"; params: Surface } {
+  return {
+    method: "surface_update",
+    params: {
+      id: overrides.id,
+      agent: overrides.agent ?? "s1",
+      title: overrides.title ?? overrides.id,
+      parts: overrides.parts ?? [{ title: overrides.title ?? overrides.id, bundle: { "text/plain": "body" } }],
+      version: overrides.version ?? 1,
+      updated_ms: overrides.updated_ms ?? 1000,
+    },
+  };
+}
+
+afterEach(() => {
+  storage.clear();
+});
+
+test("bundleView renders Code highlights and inline annotation notes", () => {
+  const view = bundleView({
+    "application/vnd.jig.code+json": {
+      language: "zig",
+      start: 10,
+      text: "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+      highlights: [{ start: 11, end: 11, note: "Key branch" }],
+    },
+  });
+  assert.ok(view && "html" in view);
+  assert.match(view.html, /class="line highlight"/);
+  assert.match(view.html, /class="code-note">Key branch<\/span>/);
+});
+
+test("surface_update auto-opens one companion split, preserves focus, reuses surface pane, and respects close", () => {
+  const workspace = makeWorkspace();
+  workspace.start("s1");
+  const agentPane = workspace.focused!;
+  const conn = workspace.connection("s1");
+
+  conn.handle(surfaceMsg({ id: "walkthrough", title: "Loop.zig", version: 1 }));
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(workspace.focused, agentPane);
+  const surfacePane = workspace.panesOf().find((pane) => pane.surface === "walkthrough");
+  assert.ok(surfacePane);
+  assert.equal(surfacePane.feed, null);
+
+  conn.handle(surfaceMsg({ id: "walkthrough", title: "core.zig", version: 2 }));
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(conn.surfaces.get("walkthrough")?.version, 2);
+
+  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture", version: 1 }));
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(surfacePane.surface, "diagram");
+
+  conn.dialogs = [{ id: 1, agent: "s1", activity: "Approve", questions: [] }];
+  const tabPanes = workspace.panesOf();
+  assert.equal(dialogsForPane(surfacePane, tabPanes, surfacePane.id).length, 0);
+  assert.equal(dialogsForPane(agentPane, tabPanes, surfacePane.id).length, 1);
+
+  workspace.close(surfacePane.id);
+  assert.equal(workspace.panesOf().length, 1);
+  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture v2", version: 2 }));
+  assert.equal(workspace.panesOf().length, 1);
+
+  workspace.openSurface("s1", "diagram");
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(workspace.focused?.surface, "diagram");
+});
+
+test("workspace save and restore preserves open surface panes", () => {
+  const first = makeWorkspace();
+  first.start("s1");
+  first.openSurface("s1", "walkthrough");
+  first.save();
+
+  const second = makeWorkspace();
+  assert.equal(second.start("s1"), true);
+  const panes = second.panesOf();
+  assert.equal(panes.length, 2);
+  assert.equal(panes.filter((pane) => pane.surface === "walkthrough").length, 1);
+  assert.equal(panes.filter((pane) => pane.surface == null).length, 1);
+});

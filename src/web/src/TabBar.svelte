@@ -6,10 +6,13 @@
     const focused = workspace.panes.get(tab.focused);
     const agent = focused?.agent ?? "";
     const blocked = panes.find((pane) => pane.connection.dialogs.length > 0)?.connection.dialogs[0].activity ?? null;
+    const label = focused?.surface != null
+      ? (focused.connection.surfaces.get(focused.surface)?.title || focused.surface)
+      : (focused?.connection.title(agent) || focused?.connection.agents.get(agent)?.name || "Untitled");
     return {
-      label: focused?.connection.title(agent) || focused?.connection.agents.get(agent)?.name || "Untitled",
+      label,
       blocked,
-      running: !blocked && panes.some((pane) => pane.feed.running),
+      running: !blocked && panes.some((pane) => pane.feed?.running),
     };
   }));
 </script>

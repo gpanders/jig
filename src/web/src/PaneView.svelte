@@ -6,6 +6,7 @@
   import PaneHeader from "./PaneHeader.svelte";
   import type { Pane } from "./pane.svelte.ts";
   import { workspace } from "./stream.ts";
+  import SurfaceView from "./SurfaceView.svelte";
   import Transcript from "./transcript/Transcript.svelte";
 
   let { pane, tab, header }: { pane: Pane; tab: Tab; header: boolean } = $props();
@@ -18,15 +19,19 @@
 <div
   class="pane"
   role="group"
-  aria-label="Agent pane"
+  aria-label={pane.surface != null ? "Surface pane" : "Agent pane"}
   bind:this={pane.element}
   onfocusin={() => workspace.focus(pane.id)}
   onpointerdown={() => workspace.focus(pane.id)}
 >
-  {#if header}<PaneHeader />{/if}
-  <Transcript />
-  <Dialogs {tab} />
-  <Footer />
+  {#if header || pane.surface != null}<PaneHeader />{/if}
+  {#if pane.surface != null}
+    <SurfaceView />
+  {:else}
+    <Transcript />
+    <Dialogs {tab} />
+    <Footer />
+  {/if}
 </div>
 
 <style>
