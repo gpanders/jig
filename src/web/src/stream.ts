@@ -3,7 +3,7 @@ import type { PaneHost } from "./connection.svelte.ts";
 import { sessionOf } from "./ids.ts";
 import type { Attached, Requests } from "./protocol.ts";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
-import type { Notification, Response } from "./rpc.ts";
+import type { Notification, Response, RpcError } from "./rpc.ts";
 import { listSessions, narrow, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
 import { app, defaults, token } from "./state.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
@@ -219,8 +219,13 @@ class Stream {
 
   #connect() {
     const { connection, rpc, id } = this;
-    const applyAttach = (result: Attached | undefined) => {
+    const applyAttach = (result: Attached | undefined, error?: RpcError) => {
       if (result) connection.attached(result);
+      else if (error?.code === "incompatible") {
+        this.close();
+        connection.disconnect();
+        connection.line = { text: "The core uses a different protocol version than this UI. Restart jig.", kind: "" };
+      }
     };
     let opened = false;
     const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
