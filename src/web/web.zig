@@ -199,22 +199,24 @@ fn handleReloadSignal(_: std.posix.SIG) callconv(.c) void {
 fn installSignals() void {
     sig_stop.store(false, .release);
     sig_reload.store(false, .release);
+    const empty = std.posix.sigemptyset();
     const ignore: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.IGN },
-        .mask = std.posix.sigemptyset(),
+        .mask = empty,
         .flags = 0,
     };
     std.posix.sigaction(.PIPE, &ignore, null);
-    const on_stop: std.posix.Sigaction = .{
+    var on_stop: std.posix.Sigaction = .{
         .handler = .{ .handler = handleStopSignal },
-        .mask = std.posix.sigemptyset(),
+        .mask = empty,
         .flags = 0,
     };
     std.posix.sigaction(.TERM, &on_stop, null);
+    on_stop.flags = std.posix.SA.RESETHAND;
     std.posix.sigaction(.INT, &on_stop, null);
     const on_reload: std.posix.Sigaction = .{
         .handler = .{ .handler = handleReloadSignal },
-        .mask = std.posix.sigemptyset(),
+        .mask = empty,
         .flags = 0,
     };
     std.posix.sigaction(.HUP, &on_reload, null);
@@ -516,6 +518,9 @@ pub const App = struct {
     cores: Cores,
     bridge: Bridge,
     connections: Io.Group = .init,
+    streams_lock: Io.Mutex = .init,
+    active_streams: std.ArrayList(Io.net.Stream) = .empty,
+    closing_streams: bool = false,
     stop_requested: std.atomic.Value(bool) = .init(false),
     reload_requested: std.atomic.Value(bool) = .init(false),
     wake: Io.Event = .unset,
@@ -547,6 +552,7 @@ pub const App = struct {
     }
 
     pub fn close(self: *App) u8 {
+        self.active_streams.deinit(self.gpa);
         self.bridge.deinit();
         self.listener.deinit(self.io);
         const code = self.cores.close();
@@ -555,6 +561,7 @@ pub const App = struct {
     }
 
     pub fn prepareReload(self: *App, arena: Allocator) !Cores.ReloadHandover {
+        self.active_streams.deinit(self.gpa);
         self.bridge.deinit();
         self.listener.deinit(self.io);
         const handover = try self.cores.prepareReload(arena);
@@ -578,6 +585,7 @@ pub const App = struct {
     pub fn run(self: *App) RunOutcome {
         var accept_task = self.io.concurrent(acceptLoop, .{self}) catch return .stop;
         self.watchLoop();
+        self.stop_requested.store(true, .release);
         accept_task.cancel(self.io);
 
         const reload = !sig_stop.load(.acquire) and
@@ -586,8 +594,38 @@ pub const App = struct {
             self.bridge.notifyReload(250);
         }
         self.bridge.closeAll();
+        self.shutdownStreams();
         self.connections.cancel(self.io);
         return if (reload) .reload else .stop;
+    }
+
+    fn registerStream(self: *App, stream: Io.net.Stream) bool {
+        self.streams_lock.lockUncancelable(self.io);
+        defer self.streams_lock.unlock(self.io);
+        if (self.closing_streams) return false;
+        self.active_streams.append(self.gpa, stream) catch return false;
+        return true;
+    }
+
+    fn unregisterStream(self: *App, stream: Io.net.Stream) void {
+        self.streams_lock.lockUncancelable(self.io);
+        defer self.streams_lock.unlock(self.io);
+        for (self.active_streams.items, 0..) |item, idx| {
+            if (item.socket.handle == stream.socket.handle) {
+                _ = self.active_streams.swapRemove(idx);
+                return;
+            }
+        }
+    }
+
+    fn shutdownStreams(self: *App) void {
+        self.streams_lock.lockUncancelable(self.io);
+        defer self.streams_lock.unlock(self.io);
+        self.closing_streams = true;
+        for (self.active_streams.items) |stream| {
+            // ziglint-ignore: Z026
+            stream.shutdown(self.io, .both) catch {};
+        }
     }
 
     fn watchLoop(self: *App) void {
@@ -630,13 +668,15 @@ pub const App = struct {
 
     fn handleConnection(self: *App, stream: Io.net.Stream) void {
         defer stream.close(self.io);
+        if (!self.registerStream(stream)) return;
+        defer self.unregisterStream(stream);
         var read_buf: [8192]u8 = undefined;
         var write_buf: [8192]u8 = undefined;
         var reader = stream.reader(self.io, &read_buf);
         var writer = stream.writer(self.io, &write_buf);
         var server: http.Server = .init(&reader.interface, &writer.interface);
 
-        while (true) {
+        while (!self.stop_requested.load(.acquire)) {
             var req = server.receiveHead() catch return;
             const keep_going = self.handleRequest(&req);
             if (!keep_going) return;
@@ -2879,4 +2919,65 @@ fn rawHttpWithHeaders(
     const status = try std.fmt.parseInt(u16, raw[sp1 + 1 .. sp1 + 4], 10);
     const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return .{ .status = status, .body = "" };
     return .{ .status = status, .headers = raw[0..sep], .body = raw[sep + 4 ..] };
+}
+
+test "web: App.run exits promptly when an HTTP keep-alive client stays connected" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const rt = try Io.Dir.path.join(arena, &.{ tmp.path(), "rt" });
+    try Io.Dir.cwd().createDirPath(io, rt);
+
+    const bind_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try bind_addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok",
+        .jig_exe = "/nonexistent/jig",
+        .core_args = &.{},
+        .runtime_parent = rt,
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    defer _ = app.close();
+
+    var stopped: Io.Event = .unset;
+    const Runner = struct {
+        fn go(a: *App, done: *Io.Event) void {
+            _ = a.run();
+            done.set(a.io);
+        }
+    };
+    var run_task = try io.concurrent(Runner.go, .{ &app, &stopped });
+    defer run_task.cancel(io);
+
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const keepalive = try addr.connect(io, .{ .mode = .stream });
+    defer keepalive.close(io);
+
+    var wbuf: [512]u8 = undefined;
+    var writer = keepalive.writer(io, &wbuf);
+    try writer.interface.print(
+        "GET /status?token=tok HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: keep-alive\r\n\r\n",
+        .{port},
+    );
+    try writer.interface.flush();
+
+    var rbuf: [1024]u8 = undefined;
+    var reader = keepalive.reader(io, &rbuf);
+    const first_line = try reader.interface.takeDelimiterInclusive('\n');
+    try testing.expect(std.mem.startsWith(u8, first_line, "HTTP/1.1 200"));
+
+    app.requestStop();
+    try stopped.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    run_task.await(io);
 }

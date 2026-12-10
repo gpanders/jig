@@ -107,7 +107,7 @@
             .{ .path = "tools/mcp.zig", .uses = 3 },
             .{ .path = "tui/tui.zig", .uses = 1 },
             .{ .path = "web/Cores.zig", .uses = 10 },
-            .{ .path = "web/web.zig", .uses = 19 },
+            .{ .path = "web/web.zig", .uses = 18 },
         },
     },
     .test_io = .{ .root = "src" },
