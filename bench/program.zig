@@ -37,6 +37,8 @@ pub const Step = struct {
     request: []const u8 = "",
     /// Prefix of the line to wait for.
     until: []const u8,
+    /// Substring the line to wait for must also hold. Lines without it are skipped.
+    with: []const u8 = "",
     /// Substring required in the matching `until` line. Without it, the run fails.
     expect: []const u8 = "",
 };
@@ -62,7 +64,8 @@ pub const programs = [_]Program{
                 .expect = "\"result\":",
             },
             .{
-                .until = "{\"method\":\"idle\"",
+                .until = "{\"method\":\"agent_update\"",
+                .with = "\"ended\":{",
                 .expect = "\"reason\":\"completed\"",
             },
         },
@@ -230,7 +233,7 @@ pub fn runOnce(gpa: Allocator, io: Io, prefix: []const []const u8, jig: []const 
 
 fn exchange(arena: Allocator, reader: *Io.Reader, writer: *Io.Writer, steps: []const Step) !void {
     try send(writer, "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"bench\"}}");
-    const attached = try waitFor(reader, "{\"id\":1,");
+    const attached = try waitFor(reader, "{\"id\":1,", "");
     const Attach = struct { result: struct { session: struct { id: []const u8 } } };
     const id = try arena.dupe(u8, (try std.json.parseFromSliceLeaky(Attach, arena, attached, .{
         .ignore_unknown_fields = true,
@@ -240,7 +243,7 @@ fn exchange(arena: Allocator, reader: *Io.Reader, writer: *Io.Writer, steps: []c
         if (step.request.len > 0) {
             try send(writer, try std.mem.replaceOwned(u8, arena, step.request, "SESSION", id));
         }
-        const line = try waitFor(reader, step.until);
+        const line = try waitFor(reader, step.until, step.with);
         if (std.mem.find(u8, line, step.expect) == null) return error.UnexpectedLine;
     }
     try send(writer, "{\"id\":4,\"method\":\"stop\"}");
@@ -268,10 +271,10 @@ fn send(writer: *Io.Writer, line: []const u8) !void {
 }
 
 /// Returns the first line that starts with `prefix`.
-fn waitFor(reader: *Io.Reader, prefix: []const u8) ![]const u8 {
+fn waitFor(reader: *Io.Reader, prefix: []const u8, part: []const u8) ![]const u8 {
     for (0..wait_lines_max) |_| {
         const line = try reader.takeDelimiterInclusive('\n');
-        if (std.mem.startsWith(u8, line, prefix)) return line;
+        if (std.mem.startsWith(u8, line, prefix) and std.mem.find(u8, line, part) != null) return line;
     }
     return error.TooManyLines;
 }
@@ -549,6 +552,24 @@ test "exchange rejects an error response to submit instead of hanging" {
         error.UnexpectedLine,
         exchange(arena_state.allocator(), &reader, &out.writer, programs[1].steps),
     );
+}
+
+test "exchange waits for the agent_update that ends the turn" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const response =
+        "{\"id\":1,\"result\":{\"session\":{\"id\":\"s1\"}}}\n" ++
+        "{\"id\":2,\"result\":{}}\n" ++
+        "{\"id\":3,\"result\":{}}\n" ++
+        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
+        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"ended\":{\"reason\":\"completed\",\"time\":2}}}\n";
+    var reader: Io.Reader = .fixed(response);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try exchange(arena_state.allocator(), &reader, &out.writer, programs[1].steps);
 }
 
 test "exchange rejects an error response to subscribe" {
