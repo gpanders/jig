@@ -554,8 +554,14 @@ pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]cons
         else => return error.Unavailable,
     };
     for (entries) |entry| {
-        if (std.mem.eql(u8, entry.id, sid) and entry.older_core) return error.NotFound;
+        if (!std.mem.eql(u8, entry.id, sid)) continue;
+        if (entry.live != null) return sid;
+        if (entry.older_core) {
+            if (settleLive(self.io, sock, 2_000) == .restart) return sid;
+            return error.NotFound;
+        }
     }
+    if (socketAccepts(self.io, sock)) return sid;
 
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(arena, self.base_args);
@@ -1064,4 +1070,60 @@ fn checkStopLiveSocket(io: Io, dir: []const u8) !void {
 
 test "stopping a live core sends attach and stop and waits for both responses" {
     try helpers.Sim.onRealAndSimulated(testing.io, checkStopLiveSocket);
+}
+
+test "web: openSession waits for a restarting core holding the journal lock" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const rt = try Io.Dir.path.join(arena, &.{ tmp.path(), "rt" });
+    const sessions_root = try Io.Dir.path.join(arena, &.{ tmp.path(), "sessions" });
+    const work = try Io.Dir.path.join(arena, &.{ tmp.path(), "work" });
+    try Io.Dir.cwd().createDirPath(io, rt);
+    try Io.Dir.cwd().createDirPath(io, work);
+
+    const sid = "20261207T145141-a7558ba6";
+    const sdir = try session_dirs.openDir(io, sessions_root, work);
+    defer sdir.close(io);
+    const work_json = try std.json.Stringify.valueAlloc(arena, work, .{});
+    const jdata = try arena.print(
+        "{{\"type\":\"session\",\"version\":1,\"id\":\"{s}\",\"cwd\":{s},\"time\":10}}\n" ++
+            "{{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":10,\"text\":\"hi\"}}\n",
+        .{ sid, work_json },
+    );
+    try sdir.writeFile(io, .{ .sub_path = sid ++ ".jsonl", .data = jdata });
+
+    const locked_file = try sdir.openFile(io, sid ++ ".jsonl", .{ .mode = .read_write, .lock = .exclusive });
+    defer locked_file.close(io);
+
+    const sock_dir = try Io.Dir.path.join(arena, &.{ rt, sid });
+    try Io.Dir.cwd().createDirPath(io, sock_dir);
+    const sock_path = try Io.Dir.path.join(arena, &.{ sock_dir, "sock" });
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, "/nonexistent/jig", &.{}, rt, sessions_root);
+    defer _ = cores.close();
+
+    var bound: Io.Event = .unset;
+    const Binder = struct {
+        fn run(io_inner: Io, path: []const u8, ready: *Io.Event) void {
+            io_inner.sleep(.fromMilliseconds(150), .awake) catch return;
+            var server = (runtime.unixAddress(path) catch return).listen(io_inner, .{}) catch return;
+            defer server.deinit(io_inner);
+            ready.set(io_inner);
+            const stream = server.accept(io_inner) catch return;
+            stream.close(io_inner);
+        }
+    };
+    var binder = try io.concurrent(Binder.run, .{ io, sock_path, &bound });
+    defer binder.cancel(io);
+
+    const opened = try cores.openSession(arena, sid, null);
+    try testing.expectEqualStrings(sid, opened.?);
+    try testing.expect(bound.isSet());
 }
