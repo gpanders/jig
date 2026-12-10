@@ -111,4 +111,8 @@
         },
     },
     .test_io = .{ .root = "src" },
+    .ignores = .{
+        .root = "src",
+        .data = "lint/ignores.zon",
+    },
 }

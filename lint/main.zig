@@ -8,8 +8,9 @@ const catches = @import("catches.zig");
 const paths = @import("paths.zig");
 const platform = @import("platform.zig");
 const test_io = @import("test_io.zig");
+const ignores = @import("ignores.zig");
 
-const checkers = .{ imports, comments, words, catches, paths, platform, test_io };
+const checkers = .{ imports, comments, words, catches, paths, platform, test_io, ignores };
 
 const Config = config: {
     var names: [checkers.len][]const u8 = undefined;
