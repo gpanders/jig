@@ -409,15 +409,26 @@ pub const Activity = struct {
 pub const Notify = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, level: Level, text: []const u8) void,
-    send_bundle: ?*const fn (ctx: *anyopaque, level: Level, content_bundle: content.Bundle) void = null,
+    send_bundle: ?*const fn (ctx: *anyopaque, level: Level, content_bundle: content.Bundle, alert: ?Alert) void = null,
 
     pub const Level = enum { info, warning, err };
 
-    pub fn bundle(self: Notify, level: Level, content_bundle: content.Bundle) void {
+    pub const Alert = struct {
+        title: ?[]const u8 = null,
+        body: []const u8,
+    };
+
+    pub fn bundle(self: Notify, level: Level, content_bundle: content.Bundle, alert: ?Alert) void {
         if (self.send_bundle) |func| {
-            func(self.ctx, level, content_bundle);
+            func(self.ctx, level, content_bundle, alert);
         } else {
-            self.send(self.ctx, level, content_bundle.plainText());
+            const text = if (content_bundle.entries.len > 0)
+                content_bundle.plainText()
+            else if (alert) |a|
+                a.body
+            else
+                "";
+            self.send(self.ctx, level, text);
         }
     }
 };

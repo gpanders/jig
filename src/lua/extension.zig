@@ -3246,6 +3246,16 @@ fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
     }
     c.lua_pop(state, 1);
 
+    switch (c.lua_getfield(state, 1, "visible")) {
+        c.LUA_TNIL => {},
+        c.LUA_TBOOLEAN => switch (payload) {
+            .event => |*event| event.visible = c.lua_toboolean(state, -1) != 0,
+            .text => lua.raise(state, "ctx.send: visible applies only to event", .{}),
+        },
+        else => lua.raise(state, "ctx.send: visible must be a boolean", .{}),
+    }
+    c.lua_pop(state, 1);
+
     const to = sendRecipients(state, arena, caller) orelse
         return pushResult(state, arena, tools.plainResult(arena, "not sent: no agent", true));
     const send = host.core.send orelse
@@ -6557,12 +6567,10 @@ fn convertWithLua(
     return run.converter_output;
 }
 
-fn notify(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const level: tools.Notify.Level = switch (c.luaL_checkoption(
+fn parseNotifyLevel(state: State, index: c_int) tools.Notify.Level {
+    return switch (c.luaL_checkoption(
         state,
-        2,
+        index,
         "info",
         &[_:null][*c]const u8{ "info", "warning", "error" },
     )) {
@@ -6570,9 +6578,12 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
         1 => .warning,
         else => .err,
     };
-    if (c.lua_type(state, 1) == c.LUA_TTABLE) {
-        const arena = host.jobArena();
-        const content_bundle: tools.content.Bundle = if (c.lua_rawlen(state, 1) > 0) blk: {
+}
+
+fn readNotifyContent(state: State, arena: Allocator) tools.content.Bundle {
+    return switch (c.lua_type(state, 1)) {
+        c.LUA_TNIL, c.LUA_TNONE => .{},
+        c.LUA_TTABLE => if (c.lua_rawlen(state, 1) > 0) blk: {
             const spans = readTextSegment(state, arena, 1, "jig.notify");
             const block = tools.content.Block.init(arena, spans) catch outOfMemory(state);
             const entries = arena.dupe(tools.content.Bundle.Entry, &.{
@@ -6590,19 +6601,114 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
                 error.OutOfMemory => outOfMemory(state),
                 else => lua.raise(state, "jig.notify: invalid MIME bundle", .{}),
             };
-        };
-        if (host.sink) |sink| {
-            sink.bundle(level, content_bundle);
-        } else {
-            host.note(level, "{s}", .{content_bundle.plainText()}) catch outOfMemory(state);
+        },
+        else => blk: {
+            var len: usize = 0;
+            const text = c.luaL_checklstring(state, 1, &len)[0..len];
+            if (text.len == 0) break :blk .{};
+            break :blk tools.content.Bundle.initPlain(arena, text) catch outOfMemory(state);
+        },
+    };
+}
+
+fn readNotifyAlert(
+    state: State,
+    arena: Allocator,
+    opts_index: c_int,
+    content_bundle: tools.content.Bundle,
+) ?tools.Notify.Alert {
+    defer c.lua_pop(state, 1);
+    return switch (c.lua_getfield(state, opts_index, "alert")) {
+        c.LUA_TNIL => null,
+        c.LUA_TBOOLEAN => blk: {
+            if (c.lua_toboolean(state, -1) == 0) break :blk null;
+            const plain = content_bundle.plainText();
+            if (plain.len == 0) lua.raise(state, "jig.notify: alert = true requires non-empty content", .{});
+            break :blk .{ .body = plain };
+        },
+        c.LUA_TTABLE => blk: {
+            const alert_index = c.lua_gettop(state);
+            const AlertOpts = struct {
+                title: ?[]const u8 = null,
+                body: []const u8,
+            };
+            const parsed = readAt(state, AlertOpts, arena, alert_index, "jig.notify");
+            if (parsed.body.len == 0) lua.raise(state, "jig.notify: alert.body must not be empty", .{});
+            const title = if (parsed.title) |t| if (t.len > 0) t else null else null;
+            break :blk .{ .title = title, .body = parsed.body };
+        },
+        else => lua.raise(state, "jig.notify: alert must be a boolean or table", .{}),
+    };
+}
+
+fn readNotifyOptions(
+    state: State,
+    arena: Allocator,
+    opts_index: c_int,
+    level_arg: bool,
+    content_bundle: tools.content.Bundle,
+    level: *tools.Notify.Level,
+) ?tools.Notify.Alert {
+    c.lua_pushnil(state);
+    while (c.lua_next(state, opts_index) != 0) {
+        c.lua_settop(state, -2);
+        const key = if (c.lua_type(state, -1) == c.LUA_TSTRING)
+            lua.string(state, -1).?
+        else
+            lua.raise(state, "jig.notify: option name must be a string", .{});
+        if (!std.mem.eql(u8, key, "level") and !std.mem.eql(u8, key, "alert")) {
+            lua.raise(state, "jig.notify: unknown option {s}", .{key});
         }
-        return 0;
     }
-    var len: usize = 0;
-    const text = c.luaL_checklstring(state, 1, &len)[0..len];
+    if (c.lua_getfield(state, opts_index, "level") != c.LUA_TNIL) {
+        if (level_arg) lua.raise(state, "jig.notify: level cannot be passed twice", .{});
+        level.* = parseNotifyLevel(state, -1);
+    }
+    c.lua_pop(state, 1);
+    return readNotifyAlert(state, arena, opts_index, content_bundle);
+}
+
+fn notify(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
+
+    var level: tools.Notify.Level = .info;
+    var opts_index: ?c_int = null;
+    var level_arg = false;
+    switch (c.lua_type(state, 2)) {
+        c.LUA_TNONE, c.LUA_TNIL => {},
+        c.LUA_TTABLE => opts_index = 2,
+        else => {
+            level = parseNotifyLevel(state, 2);
+            level_arg = true;
+        },
+    }
+    switch (c.lua_type(state, 3)) {
+        c.LUA_TNONE, c.LUA_TNIL => {},
+        c.LUA_TTABLE => {
+            if (opts_index != null) lua.raise(state, "jig.notify: expected at most one options table", .{});
+            opts_index = 3;
+        },
+        else => lua.raise(state, "jig.notify: options must be a table", .{}),
+    }
+
+    const content_bundle = readNotifyContent(state, arena);
+    const alert = if (opts_index) |idx|
+        readNotifyOptions(state, arena, idx, level_arg, content_bundle, &level)
+    else
+        null;
+
     if (host.sink) |sink| {
-        sink.send(sink.ctx, level, text);
+        if (content_bundle.entries.len == 0 and alert == null) return 0;
+        sink.bundle(level, content_bundle, alert);
     } else {
+        const text = if (content_bundle.entries.len > 0)
+            content_bundle.plainText()
+        else if (alert) |a|
+            a.body
+        else
+            return 0;
         host.note(level, "{s}", .{text}) catch outOfMemory(state);
     }
     return 0;
@@ -15377,21 +15483,54 @@ test "jig.notify forwards MIME bundles and styled segments to sink.bundle" {
 
     const Capture = struct {
         const Self = @This();
+        const Entry = struct {
+            level: tools.Notify.Level,
+            bundle: tools.content.Bundle,
+            alert_title: ?[]u8 = null,
+            alert_body: ?[]u8 = null,
+        };
         gpa: Allocator,
-        bundles: std.ArrayList(tools.content.Bundle) = .empty,
+        entries: std.ArrayList(Entry) = .empty,
 
         fn send(_: *anyopaque, _: tools.Notify.Level, _: []const u8) void {}
 
-        fn sendBundle(ctx: *anyopaque, _: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+        fn sendBundle(
+            ctx: *anyopaque,
+            level: tools.Notify.Level,
+            content_bundle: tools.content.Bundle,
+            alert: ?tools.Notify.Alert,
+        ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const copy = content_bundle.dupe(self.gpa) catch return;
-            self.bundles.append(self.gpa, copy) catch copy.deinit(self.gpa);
+            const alert_body = if (alert) |a| self.gpa.dupe(u8, a.body) catch {
+                copy.deinit(self.gpa);
+                return;
+            } else null;
+            const alert_title = if (alert) |a| if (a.title) |title| self.gpa.dupe(u8, title) catch {
+                if (alert_body) |b| self.gpa.free(b);
+                copy.deinit(self.gpa);
+                return;
+            } else null else null;
+            self.entries.append(self.gpa, .{
+                .level = level,
+                .bundle = copy,
+                .alert_title = alert_title,
+                .alert_body = alert_body,
+            }) catch {
+                if (alert_title) |title| self.gpa.free(title);
+                if (alert_body) |b| self.gpa.free(b);
+                copy.deinit(self.gpa);
+            };
         }
     };
     var cap: Capture = .{ .gpa = testing.allocator };
     defer {
-        for (cap.bundles.items) |b| b.deinit(testing.allocator);
-        cap.bundles.deinit(testing.allocator);
+        for (cap.entries.items) |entry| {
+            entry.bundle.deinit(testing.allocator);
+            if (entry.alert_title) |title| testing.allocator.free(title);
+            if (entry.alert_body) |body| testing.allocator.free(body);
+        }
+        cap.entries.deinit(testing.allocator);
     }
 
     t.host.sink = .{ .ctx = &cap, .send = Capture.send, .send_bundle = Capture.sendBundle };
@@ -15401,11 +15540,30 @@ test "jig.notify forwards MIME bundles and styled segments to sink.bundle" {
         \\  ["text/plain"] = "Open https://example.com/auth",
         \\}, "info")
         \\jig.notify({ "Status: ", { "ready", { role = "added", bold = true } } }, "info")
+        \\jig.notify("Build done", { alert = true })
+        \\jig.notify(nil, { level = "warning", alert = { title = "Attention", body = "Please sign in" } })
+        \\jig.notify("Ignored empty", { alert = false })
+        \\assert(not pcall(jig.notify, nil, { alert = true }))
+        \\assert(not pcall(jig.notify, "x", "info", { level = "warning" }))
+        \\assert(not pcall(jig.notify, nil, { alert = { body = "" } }))
+        \\assert(not pcall(jig.notify, "x", { bogus = true }))
     );
-    try testing.expectEqual(@as(usize, 2), cap.bundles.items.len);
-    try testing.expectEqualStrings("Open [Sign in](https://example.com/auth)", cap.bundles.items[0].markdown().?);
-    try testing.expectEqualStrings("Open https://example.com/auth", cap.bundles.items[0].plain().?);
-    const segs = cap.bundles.items[1].segments().?;
+    try testing.expectEqual(@as(usize, 5), cap.entries.items.len);
+    try testing.expectEqualStrings(
+        "Open [Sign in](https://example.com/auth)",
+        cap.entries.items[0].bundle.markdown().?,
+    );
+    try testing.expectEqualStrings("Open https://example.com/auth", cap.entries.items[0].bundle.plain().?);
+    try testing.expectEqual(@as(?[]u8, null), cap.entries.items[0].alert_body);
+    const segs = cap.entries.items[1].bundle.segments().?;
     try testing.expectEqualStrings("Status: ready", segs.text);
     try testing.expectEqual(tools.content.Role.added, segs.runs[1].style.role);
+    try testing.expectEqualStrings("Build done", cap.entries.items[2].bundle.plain().?);
+    try testing.expectEqualStrings("Build done", cap.entries.items[2].alert_body.?);
+    try testing.expectEqual(@as(?[]u8, null), cap.entries.items[2].alert_title);
+    try testing.expectEqual(tools.Notify.Level.warning, cap.entries.items[3].level);
+    try testing.expectEqual(@as(usize, 0), cap.entries.items[3].bundle.entries.len);
+    try testing.expectEqualStrings("Attention", cap.entries.items[3].alert_title.?);
+    try testing.expectEqualStrings("Please sign in", cap.entries.items[3].alert_body.?);
+    try testing.expectEqual(@as(?[]u8, null), cap.entries.items[4].alert_body);
 }

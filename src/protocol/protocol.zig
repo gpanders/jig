@@ -54,12 +54,20 @@ pub const inbox_capacity = 16;
 pub const Notice = struct {
     kind: Kind,
     /// MIME-bundled content of the notice, negotiated via `attach.accept`.
+    /// Empty omits the notice from the transcript.
     content: Bundle = .{},
     /// The ids of the agents that the notice is about. Empty for the
     /// session.
     agents: []const []const u8 = &.{},
+    /// Optional plain-text OS/terminal notification payload.
+    alert: ?Alert = null,
 
     pub const Kind = enum { err, warning, info };
+
+    pub const Alert = struct {
+        title: ?[]const u8 = null,
+        body: []const u8,
+    };
 
     pub fn text(self: Notice) []const u8 {
         return self.content.plainText();
@@ -958,6 +966,7 @@ pub const Request = struct {
             text: []const u8,
             interrupt: bool = false,
             run_if_idle: bool = true,
+            visible: bool = true,
         },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents and the jobs that it started keep

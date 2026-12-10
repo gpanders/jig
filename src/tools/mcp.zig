@@ -886,7 +886,7 @@ const Connection = struct {
 
     fn notifyBundle(self: *const Connection, kind: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
         const target = self.owner.notify orelse return;
-        target.bundle(kind, content_bundle);
+        target.bundle(kind, content_bundle, null);
     }
 
     fn fail(self: *Connection, why: []const u8) void {

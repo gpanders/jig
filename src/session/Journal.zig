@@ -565,6 +565,8 @@ pub const Event = struct {
     text: []const u8,
     /// Optional MIME-bundled body for UI rendering.
     body: content.Body = &.{},
+    /// Whether UIs show this event in the transcript.
+    visible: bool = true,
 };
 
 /// A summary took the place of the conversation before the last `kept`
@@ -2599,7 +2601,7 @@ pub fn close(self: *Journal) void {
     self.storage = .closed;
 }
 
-pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content.Body) Error!u32 {
+pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content.Body, visible: bool) Error!u32 {
     return self.appendRecord(Event{
         .id = self.next_id,
         .parent = self.leaf,
@@ -2607,6 +2609,7 @@ pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content
         .source = source,
         .text = text,
         .body = body,
+        .visible = visible,
     });
 }
 
@@ -3249,7 +3252,7 @@ test "a session that was written loads with the same history, selection and tota
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.usage("gone", .{ .input = 3 });
     _ = try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{}, 0);
-    _ = try journal.event("bash", "job 1 ended", &.{});
+    _ = try journal.event("bash", "job 1 ended", &.{}, true);
     journal.close();
 
     var reopened: Journal = undefined;

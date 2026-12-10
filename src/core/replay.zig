@@ -271,11 +271,15 @@ fn emitRecord(
                 }) });
             },
         },
-        .event => |*event| sink.send(.{ .event = try wire.own(@FieldType(protocol.Message, "event"), gpa, .{
-            .source = event.source,
-            .text = event.text,
-            .body = event.body,
-        }) }),
+        .event => |*event| if (event.visible) sink.send(.{ .event = try wire.own(
+            @FieldType(protocol.Message, "event"),
+            gpa,
+            .{
+                .source = event.source,
+                .text = event.text,
+                .body = event.body,
+            },
+        ) }),
         .display => |*disp| {
             const hydrated = try Journal.hydrateDisplayParts(gpa, io, options.dir, options.session_id, disp.parts);
             if (hydrated.len == 0) {

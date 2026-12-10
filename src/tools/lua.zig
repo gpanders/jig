@@ -124,6 +124,7 @@ pub const SendPayload = union(enum) {
         source: []const u8,
         text: []const u8,
         run_if_idle: bool = true,
+        visible: bool = true,
     },
 };
 
@@ -236,7 +237,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
             "---@param opts {{ to?: integer|integer[], event?: {{ source?: string, text: string }}, " ++
-            "text?: string, interrupt?: boolean, run_if_idle?: boolean }}\n" ++
+            "text?: string, interrupt?: boolean, run_if_idle?: boolean, visible?: boolean }}\n" ++
             "---@return any result, string? err, string? text\n" ++
             "function jig.send(opts) end\n" ++
             "---@return table results, table errors\n" ++
@@ -1603,6 +1604,7 @@ const Runner = struct {
 
         var payload = self.parseSendPayload(state, call_arena);
         parseSendRunIfIdle(state, &payload);
+        parseSendVisible(state, &payload);
         const interrupt = parseSendInterrupt(state);
         const agent_id = self.ctx.metadata.agent_id orelse "";
         const to = parseSendRecipients(state, call_arena, agent_id);
@@ -1695,6 +1697,18 @@ const Runner = struct {
                 .text => lua.raise(state, "jig.send: run_if_idle applies only to event", .{}),
             },
             else => lua.raise(state, "jig.send: run_if_idle must be a boolean", .{}),
+        }
+    }
+
+    fn parseSendVisible(state: lua.State, payload: *SendPayload) void {
+        defer lua.c.lua_pop(state, 1);
+        switch (lua.c.lua_getfield(state, 1, "visible")) {
+            lua.c.LUA_TNIL => {},
+            lua.c.LUA_TBOOLEAN => switch (payload.*) {
+                .event => |*ev| ev.visible = lua.c.lua_toboolean(state, -1) != 0,
+                .text => lua.raise(state, "jig.send: visible applies only to event", .{}),
+            },
+            else => lua.raise(state, "jig.send: visible must be a boolean", .{}),
         }
     }
 
@@ -5048,6 +5062,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
         text: []const u8,
         interrupt: bool,
         run_if_idle: bool,
+        visible: bool,
         allow_self: bool,
     };
     const Stub = struct {
@@ -5078,6 +5093,10 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
                 .event => |ev| ev.run_if_idle,
                 .text => true,
             };
+            const visible = switch (payload) {
+                .event => |ev| ev.visible,
+                .text => true,
+            };
             self.sent.append(self.arena, .{
                 .agent = self.arena.dupe(u8, agent) catch return tools.plainResult(call_arena, "oom", true),
                 .to = self.arena.dupe(u32, to) catch return tools.plainResult(call_arena, "oom", true),
@@ -5086,6 +5105,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
                 .text = text,
                 .interrupt = interrupt,
                 .run_if_idle = run_if_idle,
+                .visible = visible,
                 .allow_self = allow_self,
             }) catch return tools.plainResult(call_arena, "oom", true);
             return .{
@@ -5111,7 +5131,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
         \\assert(r1.ok == true and e1 == nil and t1 == "sent")
         \\local r2, e2, t2 = jig.send({
         \\  to = { 0, 1 }, event = { source = "watch", text = "done" },
-        \\  interrupt = true, run_if_idle = false,
+        \\  interrupt = true, run_if_idle = false, visible = false,
         \\})
         \\assert(r2.ok == true and e2 == nil and t2 == "sent")
         \\local r3, e3, t3 = jig.send({ to = 1, text = "hello" })
@@ -5130,6 +5150,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     try testing.expectEqualSlices(u32, &.{2}, stub.sent.items[0].to);
     try testing.expect(stub.sent.items[0].is_event);
     try testing.expect(stub.sent.items[0].run_if_idle);
+    try testing.expect(stub.sent.items[0].visible);
     try testing.expectEqualStrings("lua", stub.sent.items[0].source);
     try testing.expectEqualStrings("ping", stub.sent.items[0].text);
     try testing.expect(!stub.sent.items[0].interrupt);
@@ -5141,6 +5162,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     try testing.expectEqualStrings("done", stub.sent.items[1].text);
     try testing.expect(stub.sent.items[1].interrupt);
     try testing.expect(!stub.sent.items[1].run_if_idle);
+    try testing.expect(!stub.sent.items[1].visible);
     try testing.expect(stub.sent.items[1].allow_self);
 
     try testing.expectEqualSlices(u32, &.{1}, stub.sent.items[2].to);
@@ -5159,6 +5181,8 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
         "jig.send({ event = { text = string.rep('x', 100) } })",
         "jig.send({ event = { text = 'hi' }, run_if_idle = 'no' })",
         "jig.send({ text = 'hi', run_if_idle = false })",
+        "jig.send({ event = { text = 'hi' }, visible = 'no' })",
+        "jig.send({ text = 'hi', visible = false })",
     };
     for (invalid_cases) |script| {
         const bad = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});

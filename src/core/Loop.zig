@@ -1159,6 +1159,8 @@ const PendingEvent = struct {
     job: bool = false,
     /// Whether this event may start a run on an idle agent.
     run_if_idle: bool = true,
+    /// Whether UIs show this event in the transcript.
+    visible: bool = true,
 
     fn deinit(self: PendingEvent, gpa: Allocator) void {
         self.event.deinit(gpa);
@@ -1533,11 +1535,11 @@ pub fn main(core: *Core, root: *Session) void {
     defer self.tree.deinit();
     self.restoreChildren();
     for (core.startup_events) |event| {
-        const copy = event.content.dupe(core.gpa) catch {
+        const copy = wire.own(Notice, core.gpa, event) catch {
             self.lose(self.rootAgent(), .notice);
             continue;
         };
-        self.send(.{ .notice = .{ .kind = event.kind, .content = copy } });
+        self.send(.{ .notice = copy });
     }
     defer root_agent.streaming.deinit(core.gpa);
     defer root_agent.clearDisplays(core.gpa);
@@ -4205,7 +4207,11 @@ fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_e
         };
     }
     for (targets, copies) |target, event| {
-        self.deliverEvent(target, .{ .event = event, .run_if_idle = sent.run_if_idle });
+        self.deliverEvent(target, .{
+            .event = event,
+            .run_if_idle = sent.run_if_idle,
+            .visible = sent.visible,
+        });
         if (sent.interrupt and target.events.items.len > 0) _ = self.steer(target);
     }
     self.answer(reply, .send_event);
@@ -4260,6 +4266,7 @@ fn flushQuietEvents(self: *Loop, agent: *Node) void {
 }
 
 fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
+    if (!pending.visible) return;
     const gpa = self.core.gpa;
     if (pending.event.dupe(gpa)) |shown| {
         const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
@@ -4418,7 +4425,11 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
                 return .{ .failed = "out of memory" };
             };
             if (outcome == .created) outcome.created.retain();
-            self.deliverEvent(target, .{ .event = copy, .run_if_idle = raw_event.run_if_idle });
+            self.deliverEvent(target, .{
+                .event = copy,
+                .run_if_idle = raw_event.run_if_idle,
+                .visible = raw_event.visible,
+            });
             if (sending.interrupt and target.events.items.len > 0) _ = self.steer(target);
         },
     }
@@ -4636,7 +4647,7 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     defer waiting.unlockPointers();
     for (waiting.items, 0..) |pending, index| {
         defer tools.content.deinitBody(gpa, pending.body);
-        agent.session.require().addEvent(pending.event, pending.body) catch |err| {
+        agent.session.require().addEvent(pending.event, pending.body, pending.visible) catch |err| {
             for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };

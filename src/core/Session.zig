@@ -488,9 +488,14 @@ fn postNotice(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void
     self.core.postNotice(self.id, noticeKind(level), text);
 }
 
-fn postNoticeBundle(ctx: *anyopaque, level: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+fn postNoticeBundle(
+    ctx: *anyopaque,
+    level: tools.Notify.Level,
+    content_bundle: tools.content.Bundle,
+    alert: ?tools.Notify.Alert,
+) void {
     const self: *Session = @ptrCast(@alignCast(ctx));
-    self.core.postNoticeBundle(self.id, noticeKind(level), content_bundle);
+    self.core.postNoticeBundle(self.id, noticeKind(level), content_bundle, alert);
 }
 
 fn noticeKind(level: tools.Notify.Level) Notice.Kind {
@@ -680,7 +685,7 @@ fn snapshotJournalEntries(
     return self.readUnrecorded(scratch, journal, at, context);
 }
 
-pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body) !void {
+pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body, visible: bool) !void {
     const gpa = self.core.gpa;
     var event = given;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -698,7 +703,12 @@ pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body)
             return err;
         };
     }
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(event.source, event.text, body) else null);
+    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(
+        event.source,
+        event.text,
+        body,
+        visible,
+    ) else null);
     self.history_lock.lockUncancelable(self.core.io);
     defer self.history_lock.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = event } });
@@ -1142,7 +1152,7 @@ pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
     const label = if (reason) |given| if (given.len > 0) given else "interrupted" else "interrupted";
     const text = try gpa.dupe(u8, label);
     errdefer gpa.free(text);
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(source, text, &.{}) else null);
+    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(source, text, &.{}, true) else null);
     self.history_lock.lockUncancelable(self.core.io);
     defer self.history_lock.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = .{ .source = source, .text = text } } });

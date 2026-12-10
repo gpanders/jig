@@ -472,7 +472,8 @@ test "every message is one line and reads back as the same message" {
         .{ .notice = .{ .kind = .info, .content = .{ .entries = &.{
             .{ .mime = "text/markdown", .value = .{ .text = "Open [Sign in](https://example.com)" } },
             .{ .mime = "text/plain", .value = .{ .text = "Open https://example.com" } },
-        } } } },
+        } }, .alert = .{ .title = "Sign in", .body = "Open https://example.com" } } },
+        .{ .notice = .{ .kind = .info, .alert = .{ .body = "Needs attention" } } },
         .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = 194_000 } },
         .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = null } },
         .{ .display = .{

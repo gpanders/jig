@@ -27,6 +27,7 @@ jig = {}
 ---@field text? string Non-empty message text.
 ---@field event? { source: string, text: string } Non-empty `source` and `text` delivered as `<event source="...">`. Fails when 64 events already wait for a recipient.
 ---@field run_if_idle? boolean With `event` only. When false, an idle recipient does not start a run. The event waits for its next run. Defaults to true.
+---@field visible? boolean With `event` only. When false, the event still enters model history and the session journal, but UIs skip it in the transcript. Defaults to true.
 ---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
@@ -284,11 +285,22 @@ function jig.on(event, hook) end
 ---@return table
 function jig.emit(namespace, name, event) end
 
----Shows a notice to the user. Pass a string, a styled segment, or a MIME bundle
----table (such as `{ ["text/markdown"] = "...", ["text/plain"] = "..." }`).
----@param text string|jig.Segment|table<string, any>
----@param level? "info"|"warning"|"error" The default is "info".
-function jig.notify(text, level) end
+---@class jig.NotifyAlert Plain-text OS/terminal notification payload.
+---@field title? string Optional short notification title.
+---@field body string Non-empty plain-text notification body.
+
+---@class jig.NotifyOptions Options passed to `jig.notify`.
+---@field level? "info"|"warning"|"error" Notice level. Defaults to `"info"`.
+---@field alert? boolean|jig.NotifyAlert Sends an OS/terminal notification in addition to (or without) a transcript notice. Pass `true` to reuse the plain text of `content`, or `{ title?, body }` for explicit plain text.
+
+---Shows a notice to the user and/or sends an OS/terminal notification.
+---`content` is what appears in the transcript: a string, a styled segment,
+---a MIME bundle table (such as `{ ["text/markdown"] = "...", ["text/plain"] = "..." }`),
+---or `nil`/empty string to skip the transcript (useful with `opts.alert`).
+---@param content string|jig.Segment|table<string, any>|nil
+---@param level_or_opts? "info"|"warning"|"error"|jig.NotifyOptions
+---@param opts? jig.NotifyOptions
+function jig.notify(content, level_or_opts, opts) end
 
 ---@class jig.Timer Handle for a scheduled timer.
 ---@field id integer

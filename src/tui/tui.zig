@@ -160,6 +160,8 @@ pub const Tui = struct {
     /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
+    /// Queued desktop/terminal notifications to flush on the main loop.
+    pending_alerts: std.ArrayList(protocol.Notice.Alert) = .empty,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// The shape that the widgets under the pointer ask for while an event routes.
@@ -501,6 +503,8 @@ pub const Tui = struct {
         self.clearSessionChoices();
         if (self.switch_target) |target| target.deinit(self.gpa);
         self.clearAgentChoices();
+        self.clearPendingAlerts();
+        self.pending_alerts.deinit(self.gpa);
         if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
@@ -819,6 +823,7 @@ pub const Tui = struct {
             }
             _ = self.drainSyntaxNotices();
             if (!self.pane.feed.replaying) try self.reportStatus();
+            try self.flushAlerts(self.tty.writer());
             if (!self.needsFrame()) {
                 continue;
             }
@@ -2678,14 +2683,69 @@ pub const Tui = struct {
         return changed;
     }
 
-    /// Puts `notice` in the feeds of the agents that it lists. A notice that
-    /// lists none goes to the feed of `tagged`, or else to every feed.
-    fn showNotice(self: *Tui, tagged: ?*Feed, notice: protocol.Notice) !void {
-        defer notice.content.deinit(self.gpa);
-        defer {
-            for (notice.agents) |id| self.gpa.free(id);
-            self.gpa.free(notice.agents);
+    const max_pending_alerts = 16;
+
+    fn clearPendingAlerts(self: *Tui) void {
+        for (self.pending_alerts.items) |alert| freeAlert(self.gpa, alert);
+        self.pending_alerts.clearRetainingCapacity();
+    }
+
+    fn freeAlert(gpa: std.mem.Allocator, alert: protocol.Notice.Alert) void {
+        if (alert.title) |title| gpa.free(title);
+        gpa.free(alert.body);
+    }
+
+    fn queueAlert(self: *Tui, alert: protocol.Notice.Alert) !void {
+        const body = try self.gpa.dupe(u8, alert.body);
+        errdefer self.gpa.free(body);
+        const title = if (alert.title) |t| try self.gpa.dupe(u8, t) else null;
+        errdefer if (title) |t| self.gpa.free(t);
+        if (self.pending_alerts.items.len >= max_pending_alerts) {
+            freeAlert(self.gpa, self.pending_alerts.orderedRemove(0));
         }
+        try self.pending_alerts.append(self.gpa, .{ .title = title, .body = body });
+    }
+
+    fn sanitizeAlertText(out: []u8, text: []const u8, strip_semicolon: bool) []const u8 {
+        var len: usize = 0;
+        for (text) |byte| {
+            if (len >= out.len) break;
+            if (byte < 0x20 or byte == 0x7f or (strip_semicolon and byte == ';')) {
+                out[len] = ' ';
+            } else {
+                out[len] = byte;
+            }
+            len += 1;
+        }
+        while (len > 0 and out[len - 1] & 0xc0 == 0x80 and len == out.len) len -= 1;
+        return std.mem.trim(u8, out[0..len], " ");
+    }
+
+    /// Writes any queued notice alerts to `writer` as OSC 777 (with title) or
+    /// OSC 9 (without title).
+    pub fn flushAlerts(self: *Tui, writer: *std.Io.Writer) !void {
+        defer self.clearPendingAlerts();
+        var title_buf: [256]u8 = undefined;
+        var body_buf: [1024]u8 = undefined;
+        for (self.pending_alerts.items) |alert| {
+            const body = sanitizeAlertText(&body_buf, alert.body, false);
+            if (body.len == 0) continue;
+            const title: ?[]const u8 = if (alert.title) |raw| blk: {
+                const clean = sanitizeAlertText(&title_buf, raw, true);
+                break :blk if (clean.len > 0) clean else null;
+            } else null;
+            try self.vx.notify(writer, title, body);
+        }
+    }
+
+    /// Puts `notice` in the feeds of the agents that it lists. A notice that
+    /// lists none goes to the feed of `tagged`, or else to every feed. Emits a
+    /// terminal notification when `notice.alert` is set and skips the
+    /// transcript when `notice.content` is empty.
+    fn showNotice(self: *Tui, tagged: ?*Feed, notice: protocol.Notice) !void {
+        defer (protocol.Message{ .notice = notice }).deinit(self.gpa);
+        if (notice.alert) |alert| try self.queueAlert(alert);
+        if (notice.content.entries.len == 0) return;
         for (self.workspace.feeds.items) |feed| {
             const wanted = if (notice.agents.len > 0)
                 for (notice.agents) |id| {
@@ -9354,6 +9414,33 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try testing.expect(try tui.handle(.focus_in));
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
+}
+
+test "notices with alerts emit OSC 9 or OSC 777 and empty content skips the transcript" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const before = tui.pane.feed.transcript.items.items.len;
+
+    try harness.apply(.{ .notice = .{
+        .kind = .info,
+        .alert = .{ .body = try dupe("Needs\x1b[31m attention\nnow") },
+    } });
+    try testing.expectEqual(before, tui.pane.feed.transcript.items.items.len);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try tui.flushAlerts(&out.writer);
+    try testing.expectEqualStrings("\x1b]9;Needs [31m attention now\x1b\\", out.written());
+
+    out.clearRetainingCapacity();
+    var with_content = try protocol.Notice.initPlain(testing.allocator, .warning, "Build done");
+    with_content.alert = .{ .title = try dupe("CI;job"), .body = try dupe("Passed") };
+    try harness.apply(.{ .notice = with_content });
+    try testing.expectEqual(before + 1, tui.pane.feed.transcript.items.items.len);
+    try tui.flushAlerts(&out.writer);
+    try testing.expectEqualStrings("\x1b]777;notify;CI job;Passed\x1b\\", out.written());
 }
 
 test "a status with a long message goes to the terminal once" {

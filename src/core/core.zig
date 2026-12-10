@@ -2372,9 +2372,18 @@ pub const Core = struct {
         self.send(.{ .notice = notice });
     }
 
-    pub fn sendNoticeBundle(self: *Core, kind: Notice.Kind, content_bundle: tools.content.Bundle) void {
+    pub fn sendNoticeBundle(
+        self: *Core,
+        kind: Notice.Kind,
+        content_bundle: tools.content.Bundle,
+        alert: ?tools.Notify.Alert,
+    ) void {
         const copy = content_bundle.dupe(self.gpa) catch return;
-        self.send(.{ .notice = .{ .kind = kind, .content = copy } });
+        const alert_copy = dupeAlert(self.gpa, alert) catch {
+            copy.deinit(self.gpa);
+            return;
+        };
+        self.send(.{ .notice = .{ .kind = kind, .content = copy, .alert = alert_copy } });
     }
 
     /// Resumes interrupted or paused runs after startup completes.
@@ -2582,9 +2591,22 @@ pub const Core = struct {
         agent: []const u8,
         kind: Notice.Kind,
         content_bundle: tools.content.Bundle,
+        alert: ?tools.Notify.Alert,
     ) void {
         const copy = content_bundle.dupe(self.gpa) catch return;
-        self.postTo(agent, .{ .notice = .{ .kind = kind, .content = copy } });
+        const alert_copy = dupeAlert(self.gpa, alert) catch {
+            copy.deinit(self.gpa);
+            return;
+        };
+        self.postTo(agent, .{ .notice = .{ .kind = kind, .content = copy, .alert = alert_copy } });
+    }
+
+    fn dupeAlert(gpa: std.mem.Allocator, alert: ?tools.Notify.Alert) std.mem.Allocator.Error!?Notice.Alert {
+        const raw = alert orelse return null;
+        const body = try gpa.dupe(u8, raw.body);
+        errdefer gpa.free(body);
+        const title = if (raw.title) |t| try gpa.dupe(u8, t) else null;
+        return .{ .title = title, .body = body };
     }
 
     /// Sets the text of the activity of the run of the agent `agent`, on
@@ -2630,9 +2652,14 @@ pub const Core = struct {
         self.sendNotice(noticeKind(level), text);
     }
 
-    fn noteBundle(ctx: *anyopaque, level: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+    fn noteBundle(
+        ctx: *anyopaque,
+        level: tools.Notify.Level,
+        content_bundle: tools.content.Bundle,
+        alert: ?tools.Notify.Alert,
+    ) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.sendNoticeBundle(noticeKind(level), content_bundle);
+        self.sendNoticeBundle(noticeKind(level), content_bundle, alert);
     }
 
     fn noticeKind(level: tools.Notify.Level) Notice.Kind {
@@ -2802,7 +2829,12 @@ pub const Core = struct {
         const caller: ?[]const u8 = if (agent.len > 0) agent else self.id;
         const mapped: Sending.Payload = switch (payload) {
             .text => |t| .{ .text = t },
-            .event => |ev| .{ .event = .{ .source = ev.source, .text = ev.text, .run_if_idle = ev.run_if_idle } },
+            .event => |ev| .{ .event = .{
+                .source = ev.source,
+                .text = ev.text,
+                .run_if_idle = ev.run_if_idle,
+                .visible = ev.visible,
+            } },
         };
         return self.sendPayloadFrom(arena, caller, to, mapped, interrupt, allow_self);
     }
@@ -3624,6 +3656,8 @@ pub const Core = struct {
             /// Whether an idle recipient starts a run. Otherwise the event
             /// waits for the recipient's next run.
             run_if_idle: bool = true,
+            /// Whether UIs show this event in the transcript.
+            visible: bool = true,
         };
 
         pub const Line = struct { number: u32, outcome: Outcome };
@@ -3914,11 +3948,17 @@ const Notes = struct {
         self.add(kindOf(level), text);
     }
 
-    fn sendBundle(ctx: *anyopaque, level: tools.Notify.Level, content_bundle: tools.content.Bundle) void {
+    fn sendBundle(
+        ctx: *anyopaque,
+        level: tools.Notify.Level,
+        content_bundle: tools.content.Bundle,
+        alert: ?tools.Notify.Alert,
+    ) void {
         const self: *Notes = @ptrCast(@alignCast(ctx));
         const copy = content_bundle.dupe(self.arena) catch return;
-        // ziglint-ignore: Z026
-        self.list.append(self.arena, .{ .kind = kindOf(level), .content = copy }) catch {};
+        const alert_copy = Core.dupeAlert(self.arena, alert) catch return;
+        // ziglint-ignore: Z026: best-effort startup notice capture on OOM
+        self.list.append(self.arena, .{ .kind = kindOf(level), .content = copy, .alert = alert_copy }) catch {};
     }
 
     fn kindOf(level: tools.Notify.Level) Notice.Kind {
@@ -21003,6 +21043,58 @@ fn sendEvent(targets: []const []const u8, interrupt: bool, run_if_idle: bool) !R
         .interrupt = interrupt,
         .run_if_idle = run_if_idle,
     } });
+}
+
+test "send_event with visible false delivers to the model while skipping live UI and replay" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, "20261210T120000-abcdef01", tmp.path());
+
+        var options = testOptions(&.{});
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        options.cwd = tmp.path();
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"handled"} }}, options);
+        defer harness.deinit();
+
+        const req = try owned_mem.dupe(testing.allocator, Request.Method{ .send_event = .{
+            .agents = &.{harness.core.id},
+            .source = "watcher",
+            .text = "silent signal",
+            .visible = false,
+        } });
+        try testing.expectEqual(.ok, try harness.roundTrip(req));
+        try harness.log.waitForRunEnds(1);
+
+        try testing.expectEqual(0, harness.log.count(.event));
+        try expectMessages(
+            &.{.{ .event = .{ .source = "watcher", .text = "silent signal" } }},
+            harness.request(0).messages,
+        );
+
+        var replay_log: EventLog = .{ .io = io };
+        defer replay_log.deinit();
+        const second = try harness.core.connect(replay_log.deliveries(), null);
+        defer second.close();
+        try testing.expect(second.requests().send(.{
+            .id = 1,
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, harness.core.id) } },
+        }));
+        try replay_log.waitFor(.response, 1);
+        try testing.expect(second.requests().send(.{
+            .id = 2,
+            .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id) } },
+        }));
+        try replay_log.waitFor(.replay_end, 1);
+        try testing.expectEqual(0, replay_log.count(.event));
+    }
 }
 
 test "send_event to an idle agent starts a run" {
