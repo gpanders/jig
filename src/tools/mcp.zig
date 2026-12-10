@@ -1160,6 +1160,10 @@ const Connection = struct {
                 .name = try toolName(arena, self.name, name.string),
                 .description = try arena.dupe(u8, description),
                 .parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{}),
+                .result_json = if (item.object.get("outputSchema")) |output|
+                    try std.json.Stringify.valueAlloc(arena, output, .{})
+                else
+                    "",
                 .annotations = try parseAnnotations(arena, item),
                 .visibility = self.visibility,
                 .namespace_description = self.description,
@@ -2138,6 +2142,7 @@ const FakeServer = struct {
                 else if (message.object.get("params").?.object.get("cursor") == null)
                     "{\"tools\":[{\"name\":\"search\",\"description\":\"Finds things.\"," ++
                         "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}," ++
+                        "\"outputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}," ++
                         "\"annotations\":{\"title\":\"Search\",\"readOnlyHint\":true,\"destructiveHint\":false," ++
                         "\"idempotentHint\":true,\"openWorldHint\":false}}]," ++
                         "\"nextCursor\":\"2\"}"
@@ -2366,6 +2371,11 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(2, listed.len);
     try testing.expectEqualStrings("work__search", listed[0].name);
     try testing.expectEqualStrings("Finds things.", listed[0].description);
+    try testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
+        listed[0].result_json,
+    );
+    try testing.expectEqualStrings("", listed[1].result_json);
     try testing.expectEqual(tools.Visibility.lua, listed[0].visibility);
     try testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
