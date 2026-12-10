@@ -650,9 +650,7 @@ pub const BinaryFingerprint = struct {
     mtime_ns: i96,
 
     pub fn capture(io: std.Io, path: []const u8) !BinaryFingerprint {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        defer file.close(io);
-        const st = try file.stat(io);
+        const st = try std.Io.Dir.cwd().statFile(io, path, .{});
         return .{
             .inode = st.inode,
             .size = st.size,
@@ -661,10 +659,8 @@ pub const BinaryFingerprint = struct {
     }
 
     pub fn matches(self: BinaryFingerprint, io: std.Io, path: []const u8) bool {
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
-        defer file.close(io);
-        const st = file.stat(io) catch return false;
-        return st.inode == self.inode and st.size == self.size and st.mtime.nanoseconds == self.mtime_ns;
+        const current = capture(io, path) catch return false;
+        return std.meta.eql(self, current);
     }
 };
 
@@ -1566,8 +1562,10 @@ test "BinaryFingerprint detects unchanged, replaced, modified, and touched files
     touched.close(io);
     try testing.expect(!fp3.matches(io, bin_path));
 
+    const fp4 = try BinaryFingerprint.capture(io, bin_path);
+    try testing.expect(fp4.matches(io, bin_path));
     try tmp.dir.deleteFile(io, "bin");
-    try testing.expect(!fp2.matches(io, bin_path));
+    try testing.expect(!fp4.matches(io, bin_path));
 }
 
 test "processSettingsEqual detects process-level changes and ignores reloadable settings" {
