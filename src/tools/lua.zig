@@ -1938,11 +1938,20 @@ const Runner = struct {
                 .object = .empty,
             };
 
+        const result_schema: ?std.json.Value = if (def.result_json.len == 0)
+            null
+        else
+            std.json.parseFromSliceLeaky(std.json.Value, scratch_alloc, def.result_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return lua.outOfMemory(state),
+                else => null,
+            };
+
         lua.push(state, .{
             .name = tool.name,
             .description = tool.description,
             .signature = sig,
             .parameters = params,
+            .result = result_schema,
             .read_only = tool.isReadOnly(),
         });
         return 1;
@@ -4043,6 +4052,9 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\  "fields":{"type":"array","items":{"type":"string"}}
         \\},"required":["id"]}
         ,
+        .result_json =
+        \\{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"}},"required":["id","title"]}
+        ,
         .annotations = .{ .read_only = true },
         .visibility = .lua,
         .execute = Handlers.echo,
@@ -4129,7 +4141,11 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\assert(info.signature:find("function jig.tools.tracker__get_ticket") ~= nil)
         \\assert(info.parameters.properties.id.type == "string")
         \\assert(info.parameters.required[1] == "id")
-        \\assert(jig.catalog.describe("tracker__update_ticket").read_only == false)
+        \\assert(info.result.properties.title.type == "string")
+        \\assert(info.result.required[1] == "id")
+        \\local update_info = jig.catalog.describe("tracker__update_ticket")
+        \\assert(update_info.read_only == false)
+        \\assert(update_info.result == nil)
         \\assert(jig.catalog.describe("cd") == nil)
         \\assert(jig.catalog.describe("deferred_only") == nil)
         \\assert(jig.catalog.describe("blocked_tool") == nil)
