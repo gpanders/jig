@@ -25,7 +25,7 @@ A core's lifetime depends on how it was started. A core started with a client (t
 
 | Module | Contents | May import |
 | --- | --- | --- |
-| `base` | Latch, logging, paths, tracing, tripwire | nothing |
+| `base` | cli, Latch, logging, paths, tracing, tripwire | nothing |
 | `protocol` | `protocol/wire.zig`, `protocol/protocol.zig`, content, dialogs, status, actions, options | `base` |
 | `net` | `net/http.zig`, `net/tls.zig`, `net/sse.zig`, `net/oauth.zig` | `base` |
 | `runtime` | runtime directories, the socket, peer credentials check | `base`, `protocol` |

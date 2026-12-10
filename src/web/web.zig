@@ -5,6 +5,7 @@ const std = @import("std");
 
 const Bridge = @import("Bridge.zig");
 const Cores = @import("Cores.zig");
+const cli = @import("../base/cli.zig");
 const web_ui = @import("web_ui");
 const session_dirs = @import("../session/dirs.zig");
 const runtime = @import("../runtime/runtime.zig");
@@ -124,47 +125,50 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
+const WebRaw = struct {
+    port: u16 = 7419,
+    jig: ?[]const u8 = null,
+    attach: ?[]const u8 = null,
+    token_file: ?[]const u8 = null,
+    assets_dir: ?[]const u8 = null,
+};
+
 pub fn parseArgs(arena: Allocator, args: []const []const u8, bad_arg: *[]const u8) ParseError!Options {
-    var opts: Options = .{};
-    var core_args: std.ArrayList([]const u8) = .empty;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--")) {
-            try core_args.appendSlice(arena, args[i + 1 ..]);
-            break;
-        }
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            opts.help = true;
-            return opts;
-        }
-        if (try takeOption(args, &i, "--port")) |val| {
-            opts.port = std.fmt.parseInt(u16, val, 10) catch {
-                bad_arg.* = val;
+    var diag: cli.Diagnostic = .{};
+    const parsed = cli.parse(WebRaw, args, .{ .stop_at_positional = true }, &diag) catch {
+        switch (diag.kind) {
+            .missing_value => return error.MissingValue,
+            .invalid_value => {
+                bad_arg.* = diag.value;
                 return error.InvalidPort;
-            };
-        } else if (try takeOption(args, &i, "--jig")) |val| {
-            opts.jig = val;
-        } else if (try takeOption(args, &i, "--attach")) |val| {
-            opts.attach = parseAttachTarget(val) catch {
-                bad_arg.* = val;
-                return error.InvalidAttachTarget;
-            };
-        } else if (try takeOption(args, &i, "--token-file")) |val| {
-            opts.token_file = val;
-        } else if (try takeOption(args, &i, "--assets-dir")) |val| {
-            opts.assets_dir = val;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            bad_arg.* = arg;
-            return error.UnknownFlag;
-        } else {
-            try core_args.appendSlice(arena, args[i..]);
-            break;
+            },
+            else => {
+                bad_arg.* = if (diag.flag.len > 0) diag.flag else diag.value;
+                return error.UnknownFlag;
+            },
         }
-    }
-    opts.core_args = core_args.items;
-    if (opts.attach != null and opts.core_args.len > 0) return error.CoreArgsWithAttach;
-    return opts;
+    };
+    if (parsed.help) return .{ .help = true };
+
+    const raw = parsed.options;
+    const target: ?AttachTarget = if (raw.attach) |val|
+        parseAttachTarget(val) catch {
+            bad_arg.* = val;
+            return error.InvalidAttachTarget;
+        }
+    else
+        null;
+
+    const core_args = if (parsed.rest.len > 0) try arena.dupe([]const u8, parsed.rest) else &.{};
+    if (target != null and core_args.len > 0) return error.CoreArgsWithAttach;
+    return .{
+        .port = raw.port,
+        .jig = raw.jig,
+        .attach = target,
+        .token_file = raw.token_file,
+        .assets_dir = raw.assets_dir,
+        .core_args = core_args,
+    };
 }
 
 fn parseAttachTarget(raw: []const u8) error{InvalidAttachTarget}!AttachTarget {
@@ -179,19 +183,6 @@ fn parseAttachTarget(raw: []const u8) error{InvalidAttachTarget}!AttachTarget {
     }
     if (!session_dirs.validSessionId(raw)) return error.InvalidAttachTarget;
     return .{ .session = raw };
-}
-
-fn takeOption(args: []const []const u8, index: *usize, flag: []const u8) ParseError!?[]const u8 {
-    const arg = args[index.*];
-    if (std.mem.eql(u8, arg, flag)) {
-        if (index.* + 1 >= args.len) return error.MissingValue;
-        index.* += 1;
-        return args[index.*];
-    }
-    if (arg.len > flag.len and std.mem.startsWith(u8, arg, flag) and arg[flag.len] == '=') {
-        return arg[flag.len + 1 ..];
-    }
-    return null;
 }
 
 var sig_stop: std.atomic.Value(bool) = .init(false);

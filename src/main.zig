@@ -679,6 +679,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("base/Latch.zig");
+    _ = @import("base/cli.zig");
     _ = @import("base/paths.zig");
     _ = @import("base/pending.zig");
     _ = @import("runtime/peer.zig");

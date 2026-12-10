@@ -3,6 +3,7 @@
 
 const std = @import("std");
 
+const cli = @import("../base/cli.zig");
 const client = @import("client.zig");
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
@@ -50,175 +51,6 @@ pub const usage =
     \\  124  timeout expired
     \\
 ;
-
-fn subcommandUsage(sub: Subcommand) []const u8 {
-    return switch (sub) {
-        .ls =>
-        \\Usage: jig session ls [--all] [--cwd DIR] [--limit N] [--json]
-        \\
-        \\Lists live cores (and saved sessions on disk with --all).
-        \\State values: idle, running, waiting (dialog open), failed, saved.
-        \\
-        \\Options:
-        \\  -a, --all      include saved sessions from disk
-        \\  --cwd DIR      filter to sessions in DIR
-        \\  --limit N      show at most N sessions (0 = unlimited)
-        \\  --json         output JSON array
-        \\
-        ,
-        .start =>
-        \\Usage: jig session start [options]
-        \\
-        \\Starts a detached `jig serve` core and waits until its socket accepts connections.
-        \\
-        \\Options:
-        \\  --cwd DIR          working directory for the core (default: current directory)
-        \\  --session ID       resume saved session ID
-        \\  --title TEXT       set session title after startup
-        \\  --model NAME       starting model
-        \\  --thinking LEVEL   off, low, medium, high, or max
-        \\  --no-init          skip init.lua
-        \\  --no-session       do not write a session journal to disk
-        \\  --log-file PATH    write core stderr to PATH
-        \\  --timeout SEC      startup timeout in seconds (default: 15)
-        \\  --json             output JSON object
-        \\
-        ,
-        .status =>
-        \\Usage: jig session status TARGET [--timeout SEC] [--json]
-        \\
-        \\Queries one core via the unattached `status` RPC.
-        \\State values: idle, running, waiting (dialog open), failed.
-        \\
-        \\Options:
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\  --json         output JSON object
-        \\
-        ,
-        .inspect =>
-        \\Usage: jig session inspect TARGET [--agent N] [--full] [--timeout SEC] [--json]
-        \\
-        \\Returns session details, agents, jobs, and open dialogs.
-        \\Default --json omits the full model catalog and completed job result bodies.
-        \\
-        \\Options:
-        \\  --agent N      target agent number (default: 0 / root)
-        \\  --full         include full model catalog and job result bodies in --json
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\  --json         output JSON object
-        \\
-        ,
-        .send =>
-        \\Usage: jig session send TARGET [TEXT] [--stdin] [--agent N] [--interrupt]
-        \\                        [--wait] [--until COND] [--timeout SEC] [--json]
-        \\
-        \\Submits a prompt to TARGET. Reads stdin when --stdin is set or TEXT is omitted.
-        \\
-        \\Options:
-        \\  --stdin        read prompt text from standard input
-        \\  --agent N      target agent number (default: 0 / root)
-        \\  --interrupt    steer an active run immediately instead of queueing
-        \\  --wait         block until the run finishes (default --until: any)
-        \\  --until COND   quiescent, idle, dialog, failed, or any
-        \\  --timeout SEC  timeout in seconds (default: 10 without --wait; none with --wait)
-        \\  --json         output JSON object
-        \\
-        ,
-        .tail =>
-        \\Usage: jig session tail TARGET [--agent N] [--turns N] [--limit N] [--tools]
-        \\                        [--timeout SEC] [--json]
-        \\
-        \\Replays recent conversation turns from the core.
-        \\
-        \\Options:
-        \\  --agent N      target agent number (default: 0 / root)
-        \\  --turns N      number of trailing turns to print (default: 4, 0 = all replayed)
-        \\  --limit N      maximum journal records to replay (default: 60)
-        \\  --tools        include tool calls and result summaries
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\  --json         output JSON object
-        \\
-        ,
-        .wait =>
-        \\Usage: jig session wait TARGET [--agent N] [--until COND] [--timeout SEC] [--json]
-        \\
-        \\Blocks on live protocol events until COND is met (exit 124 on --timeout).
-        \\`reply` holds assistant text streamed during the wait (empty if already settled).
-        \\
-        \\Options:
-        \\  --agent N      target agent number (default: 0 / root)
-        \\  --until COND   quiescent (default), idle, dialog, failed, or any
-        \\  --timeout SEC  wait timeout in seconds (default: none)
-        \\  --json         output JSON object
-        \\
-        ,
-        .events =>
-        \\Usage: jig session events TARGET [--agent N] [--timeout SEC]
-        \\
-        \\Streams live protocol frames for TARGET as NDJSON (one JSON line per message).
-        \\
-        \\Options:
-        \\  --agent N      target agent number (default: 0 / root)
-        \\  --timeout SEC  stop streaming after SEC seconds (exit 124)
-        \\
-        ,
-        .interrupt =>
-        \\Usage: jig session interrupt TARGET [--agent N] [--timeout SEC] [--json]
-        \\
-        \\Interrupts the active run of TARGET (idempotent when idle).
-        \\
-        \\Options:
-        \\  --agent N      target agent number (default: 0 / root)
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\  --json         output JSON object
-        \\
-        ,
-        .title =>
-        \\Usage: jig session title TARGET TITLE [--agent N] [--timeout SEC] [--json]
-        \\
-        \\Sets the title of TARGET (pass "" to clear).
-        \\
-        \\Options:
-        \\  --agent N      target agent number (default: 0 / root)
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\  --json         output JSON object
-        \\
-        ,
-        .restart =>
-        \\Usage: jig session restart TARGET [--force|--cancel] [--timeout SEC] [--json]
-        \\
-        \\Reloads config/extensions in place or restarts the core binary on disk.
-        \\Default mode reloads when unchanged or latches a graceful restart at the next safe point.
-        \\
-        \\Options:
-        \\  --force        interrupt active work and restart immediately
-        \\  --cancel       cancel a pending latched restart
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\  --json         output JSON object
-        \\
-        ,
-        .stop =>
-        \\Usage: jig session stop TARGET [--timeout SEC] [--json]
-        \\
-        \\Stops a running core cleanly.
-        \\
-        \\Options:
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\  --json         output JSON object
-        \\
-        ,
-        .rpc =>
-        \\Usage: jig session rpc TARGET METHOD [PARAMS_JSON] [--attach] [--timeout SEC]
-        \\
-        \\Sends one raw JSON-RPC request and prints the raw JSON response line.
-        \\
-        \\Options:
-        \\  --attach       send an `attach` handshake before calling METHOD
-        \\  --timeout SEC  RPC timeout in seconds (default: 10)
-        \\
-        ,
-    };
-}
 
 const Subcommand = enum {
     ls,
@@ -287,7 +119,7 @@ pub fn run(ctx: *Context, args: []const []const u8) !u8 {
         try ctx.stderr.writeAll(usage);
         return exit_usage;
     }
-    if (isHelp(args[0])) {
+    if (cli.isHelp(args[0])) {
         try ctx.stdout.writeAll(usage);
         return exit_ok;
     }
@@ -296,12 +128,6 @@ pub fn run(ctx: *Context, args: []const []const u8) !u8 {
         return exit_usage;
     };
     const rest = args[1..];
-    for (rest) |arg| {
-        if (isHelp(arg)) {
-            try ctx.stdout.writeAll(subcommandUsage(sub));
-            return exit_ok;
-        }
-    }
     return switch (sub) {
         .ls => cmdLs(ctx, rest),
         .start => cmdStart(ctx, rest),
@@ -319,26 +145,30 @@ pub fn run(ctx: *Context, args: []const []const u8) !u8 {
     };
 }
 
-fn isHelp(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help");
+fn ParseOutcome(comptime T: type) type {
+    return union(enum) {
+        ok: cli.Parsed(T),
+        exit: u8,
+    };
 }
 
-fn parseSecondsMs(raw: []const u8) error{InvalidNumber}!u64 {
-    const secs = std.fmt.parseFloat(f64, raw) catch return error.InvalidNumber;
-    if (!std.math.isFinite(secs) or secs <= 0) return error.InvalidNumber;
-    const ms = secs * 1000.0;
-    if (ms >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
-    return @max(@as(u64, 1), @as(u64, @intFromFloat(@ceil(ms))));
-}
-
-fn parseU32(raw: []const u8) error{InvalidNumber}!u32 {
-    return std.fmt.parseInt(u32, raw, 10) catch return error.InvalidNumber;
-}
-
-fn nextValue(args: []const []const u8, index: *usize) error{MissingValue}![]const u8 {
-    if (index.* + 1 >= args.len) return error.MissingValue;
-    index.* += 1;
-    return args[index.*];
+fn parseSubcommand(
+    comptime T: type,
+    ctx: *Context,
+    args: []const []const u8,
+    comptime cmd_name: []const u8,
+    comptime summary: []const u8,
+) !ParseOutcome(T) {
+    var diag: cli.Diagnostic = .{};
+    const parsed = cli.parse(T, args, .{}, &diag) catch {
+        try diag.write(ctx.stderr, cmd_name);
+        return .{ .exit = exit_usage };
+    };
+    if (parsed.help) {
+        try cli.writeHelp(T, ctx.stdout, cmd_name, summary, "");
+        return .{ .exit = exit_ok };
+    }
+    return .{ .ok = parsed };
 }
 
 fn resolveTarget(ctx: *Context, raw: []const u8) !?client.ResolvedTarget {
@@ -462,61 +292,21 @@ const AttachedTarget = struct {
     }
 };
 
-const BasicArgs = struct {
-    target: []const u8,
-    agent_num: ?u32 = null,
-    timeout_ms: ?u64 = null,
-    json_out: bool = false,
-};
+const LsOpts = struct {
+    all: bool = false,
+    cwd: ?[]const u8 = null,
+    limit: u32 = 0,
+    json: bool = false,
 
-fn parseBasicArgs(
-    ctx: *Context,
-    sub: []const u8,
-    args: []const []const u8,
-    allow_agent: bool,
-    allow_json: bool,
-) !?BasicArgs {
-    var target: ?[]const u8 = null;
-    var out: BasicArgs = .{ .target = "" };
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (allow_json and std.mem.eql(u8, arg, "--json")) {
-            out.json_out = true;
-        } else if (allow_agent and std.mem.eql(u8, arg, "--agent")) {
-            const raw = nextValue(args, &idx) catch {
-                _ = try missingArg(ctx, sub, arg);
-                return null;
-            };
-            out.agent_num = parseU32(raw) catch {
-                _ = try badNumber(ctx, sub, arg, raw);
-                return null;
-            };
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch {
-                _ = try missingArg(ctx, sub, arg);
-                return null;
-            };
-            out.timeout_ms = parseSecondsMs(raw) catch {
-                _ = try badNumber(ctx, sub, arg, raw);
-                return null;
-            };
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session {s}: unknown flag '{s}'\n", .{ sub, arg });
-            return null;
-        } else if (target == null) {
-            target = arg;
-        } else {
-            try ctx.stderr.print("jig session {s}: unexpected argument '{s}'\n", .{ sub, arg });
-            return null;
-        }
-    }
-    out.target = target orelse {
-        try ctx.stderr.print("jig session {s}: missing TARGET\n", .{sub});
-        return null;
+    pub const cli_spec = .{
+        .flags = .{
+            .all = .{ .short = 'a', .help = "include saved sessions from disk" },
+            .cwd = .{ .value = "DIR", .help = "filter to sessions in DIR" },
+            .limit = .{ .value = "N", .help = "show at most N sessions (0 = unlimited)" },
+            .json = .{ .help = "output JSON array" },
+        },
     };
-    return out;
-}
+};
 
 const LsRow = struct {
     id: []const u8,
@@ -532,46 +322,33 @@ const LsRow = struct {
 };
 
 fn cmdLs(ctx: *Context, args: []const []const u8) !u8 {
-    var show_all = false;
-    var json_out = false;
-    var cwd_filter: ?[]const u8 = null;
-    var limit: u32 = 0;
-
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--all") or std.mem.eql(u8, arg, "-a")) {
-            show_all = true;
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            json_out = true;
-        } else if (std.mem.eql(u8, arg, "--cwd")) {
-            cwd_filter = nextValue(args, &idx) catch {
-                try ctx.stderr.writeAll("jig session ls: --cwd requires a path\n");
-                return exit_usage;
-            };
-        } else if (std.mem.eql(u8, arg, "--limit")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "ls", arg);
-            limit = parseU32(raw) catch return badNumber(ctx, "ls", arg, raw);
-        } else {
-            try ctx.stderr.print("jig session ls: unknown argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
+    const parsed = switch (try parseSubcommand(
+        LsOpts,
+        ctx,
+        args,
+        "jig session ls",
+        "Lists live cores (and saved sessions on disk with --all).\n" ++
+            "State values: idle, running, waiting (dialog open), failed, saved.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
 
     const parent = runtime.runtimeParent(ctx.arena, ctx.io, ctx.env) catch |err| {
         try ctx.stderr.print("jig session ls: cannot determine runtime directory: {t}\n", .{err});
         return exit_err;
     };
-    const all_rows = collectLsRows(ctx, parent, show_all, cwd_filter) catch |err| switch (err) {
+    const all_rows = collectLsRows(ctx, parent, opts.all, opts.cwd) catch |err| switch (err) {
         error.InsecureRuntimeDir => {
             try ctx.stderr.print("jig session ls: runtime directory '{s}' is not private to this user\n", .{parent});
             return exit_err;
         },
         else => return err,
     };
-    const rows = if (limit > 0 and all_rows.len > limit) all_rows[0..limit] else all_rows;
+    const rows = if (opts.limit > 0 and all_rows.len > opts.limit) all_rows[0..opts.limit] else all_rows;
 
-    if (json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, rows);
         return exit_ok;
     }
@@ -590,12 +367,7 @@ fn cmdLs(ctx: *Context, args: []const []const u8) !u8 {
                 row.cwd,
             });
         } else {
-            try ctx.stdout.print("{s}\t{s}\t-\t{s}\t{s}\n", .{
-                row.id,
-                row.state,
-                label,
-                row.cwd,
-            });
+            try ctx.stdout.print("{s}\t{s}\t-\t{s}\t{s}\n", .{ row.id, row.state, label, row.cwd });
         }
     }
     return exit_ok;
@@ -673,48 +445,59 @@ fn lsRowOrder(_: void, a: LsRow, b: LsRow) bool {
     return std.mem.order(u8, a.id, b.id) == .gt;
 }
 
-fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
-    var opts: client.StartOptions = .{
-        .cwd = ctx.cwd,
-        .exe = ctx.exe_override,
+const StartOpts = struct {
+    cwd: ?[]const u8 = null,
+    session: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    thinking: ?protocol.Level = null,
+    no_init: bool = false,
+    no_session: bool = false,
+    log_file: ?[]const u8 = null,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
+
+    pub const cli_spec = .{
+        .flags = .{
+            .cwd = .{ .value = "DIR", .help = "working directory for the core (default: current directory)" },
+            .session = .{ .value = "ID", .help = "resume saved session ID" },
+            .title = .{ .value = "TEXT", .help = "set session title after startup" },
+            .model = .{ .value = "NAME", .help = "starting model" },
+            .thinking = .{ .value = "LEVEL", .help = "off, low, medium, high, or max" },
+            .no_init = .{ .help = "skip init.lua" },
+            .no_session = .{ .help = "do not write a session journal to disk" },
+            .log_file = .{ .value = "PATH", .help = "write core stderr to PATH" },
+            .timeout = .{ .value = "SEC", .help = "startup timeout in seconds (default: 15)" },
+            .json = .{ .help = "output JSON object" },
+        },
     };
-    var json_out = false;
+};
 
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--cwd")) {
-            opts.cwd = nextValue(args, &idx) catch return missingArg(ctx, "start", arg);
-        } else if (std.mem.eql(u8, arg, "--session")) {
-            opts.session_id = nextValue(args, &idx) catch return missingArg(ctx, "start", arg);
-        } else if (std.mem.eql(u8, arg, "--title")) {
-            opts.title = nextValue(args, &idx) catch return missingArg(ctx, "start", arg);
-        } else if (std.mem.eql(u8, arg, "--model")) {
-            opts.model = nextValue(args, &idx) catch return missingArg(ctx, "start", arg);
-        } else if (std.mem.eql(u8, arg, "--thinking")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "start", arg);
-            opts.thinking = std.meta.stringToEnum(protocol.Level, raw) orelse {
-                try ctx.stderr.print("jig session start: invalid thinking level '{s}'\n", .{raw});
-                return exit_usage;
-            };
-        } else if (std.mem.eql(u8, arg, "--no-init")) {
-            opts.no_init = true;
-        } else if (std.mem.eql(u8, arg, "--no-session")) {
-            opts.no_session = true;
-        } else if (std.mem.eql(u8, arg, "--log-file")) {
-            opts.log_file = nextValue(args, &idx) catch return missingArg(ctx, "start", arg);
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "start", arg);
-            opts.timeout_ms = parseSecondsMs(raw) catch return badNumber(ctx, "start", arg, raw);
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            json_out = true;
-        } else {
-            try ctx.stderr.print("jig session start: unknown argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
+fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
+    const parsed = switch (try parseSubcommand(
+        StartOpts,
+        ctx,
+        args,
+        "jig session start",
+        "Starts a detached `jig serve` core and waits until its socket accepts connections.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
 
-    const started = client.startDetached(ctx.gpa, ctx.arena, ctx.io, ctx.env, opts) catch |err| switch (err) {
+    const started = client.startDetached(ctx.gpa, ctx.arena, ctx.io, ctx.env, .{
+        .cwd = opts.cwd orelse ctx.cwd,
+        .exe = ctx.exe_override,
+        .session_id = opts.session,
+        .title = opts.title,
+        .model = opts.model,
+        .thinking = opts.thinking,
+        .no_init = opts.no_init,
+        .no_session = opts.no_session,
+        .log_file = opts.log_file,
+        .timeout_ms = if (opts.timeout) |t| t.ms else client.default_start_timeout_ms,
+    }) catch |err| switch (err) {
         error.Timeout => {
             try ctx.stderr.writeAll("jig session start: timed out waiting for core socket\n");
             return exit_timeout;
@@ -727,7 +510,7 @@ fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
     };
     defer started.info.deinit(ctx.gpa);
 
-    if (json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
             .id = started.info.id,
             .cwd = started.info.cwd,
@@ -745,17 +528,42 @@ fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
+const StatusOpts = struct {
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
+
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+            .json = .{ .help = "output JSON object" },
+        },
+    };
+};
+
 fn cmdStatus(ctx: *Context, args: []const []const u8) !u8 {
-    const opts = (try parseBasicArgs(ctx, "status", args, false, true)) orelse return exit_usage;
-    const timeout_ms = opts.timeout_ms orelse client.default_rpc_timeout_ms;
-    const resolved = (try resolveTarget(ctx, opts.target)) orelse return exit_err;
+    const parsed = switch (try parseSubcommand(
+        StatusOpts,
+        ctx,
+        args,
+        "jig session status",
+        "Queries one core via the unattached `status` RPC.\n" ++
+            "State values: idle, running, waiting (dialog open), failed.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    const resolved = (try resolveTarget(ctx, parsed.positional(0).?)) orelse return exit_err;
     const conn = (try connectTarget(ctx, resolved.socket)) orelse return exit_err;
     defer conn.close();
 
     const info = conn.status(ctx.gpa, timeout_ms) catch |err| return reportCallError(ctx, conn, "status", err);
     defer info.deinit(ctx.gpa);
 
-    if (opts.json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
             .id = info.id,
             .cwd = info.cwd,
@@ -779,6 +587,23 @@ fn cmdStatus(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
+const InspectOpts = struct {
+    agent: ?u32 = null,
+    full: bool = false,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
+
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .full = .{ .help = "include full model catalog and job result bodies in --json" },
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+            .json = .{ .help = "output JSON object" },
+        },
+    };
+};
+
 const CompactJob = struct {
     id: []const u8,
     agent: []const u8,
@@ -793,40 +618,21 @@ const CompactJob = struct {
 };
 
 fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
-    var target_raw: ?[]const u8 = null;
-    var agent_flag: ?u32 = null;
-    var timeout_ms: u64 = client.default_rpc_timeout_ms;
-    var json_out = false;
-    var full = false;
-
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_out = true;
-        } else if (std.mem.eql(u8, arg, "--full")) {
-            full = true;
-        } else if (std.mem.eql(u8, arg, "--agent")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "inspect", arg);
-            agent_flag = parseU32(raw) catch return badNumber(ctx, "inspect", arg, raw);
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "inspect", arg);
-            timeout_ms = parseSecondsMs(raw) catch return badNumber(ctx, "inspect", arg, raw);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session inspect: unknown flag '{s}'\n", .{arg});
-            return exit_usage;
-        } else if (target_raw == null) {
-            target_raw = arg;
-        } else {
-            try ctx.stderr.print("jig session inspect: unexpected argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
-    const raw = target_raw orelse {
-        try ctx.stderr.writeAll("jig session inspect: missing TARGET\n");
-        return exit_usage;
+    const parsed = switch (try parseSubcommand(
+        InspectOpts,
+        ctx,
+        args,
+        "jig session inspect",
+        "Returns session details, agents, jobs, and open dialogs.\n" ++
+            "Default --json omits the full model catalog and completed job result bodies.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
     };
-    var opened = switch (try AttachedTarget.open(ctx, raw, agent_flag, timeout_ms)) {
+    const opts = parsed.options;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -836,46 +642,8 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
         return reportCallError(ctx, opened.conn, "session_info", err);
     defer details.deinit(ctx.gpa);
 
-    if (json_out) {
-        if (full) {
-            try writeJsonLine(ctx.stdout, .{
-                .socket = opened.socket,
-                .session = opened.attached.session,
-                .details = details,
-                .agents = opened.attached.agents,
-                .jobs = opened.attached.jobs,
-                .dialogs = opened.attached.dialogs,
-            });
-            return exit_ok;
-        }
-        const compact_jobs = try ctx.arena.alloc(CompactJob, opened.attached.jobs.len);
-        for (opened.attached.jobs, compact_jobs) |job, *dst| {
-            dst.* = .{
-                .id = job.id,
-                .agent = job.agent,
-                .call = job.call,
-                .tool = job.tool,
-                .summary = job.summary,
-                .progress = job.progress,
-                .started_ms = job.started_ms,
-                .status = job.status,
-                .code = job.code,
-                .ended_ms = job.ended_ms,
-            };
-        }
-        try writeJsonLine(ctx.stdout, .{
-            .socket = opened.socket,
-            .session = .{
-                .id = opened.attached.session.id,
-                .cwd = opened.attached.session.cwd,
-                .model = opened.attached.session.model,
-                .level = opened.attached.session.level,
-            },
-            .details = details,
-            .agents = opened.attached.agents,
-            .jobs = compact_jobs,
-            .dialogs = opened.attached.dialogs,
-        });
+    if (opts.json) {
+        try writeInspectJson(ctx, &opened, details, opts.full);
         return exit_ok;
     }
     try ctx.stdout.print("session:  {s} (pid {d})\nagent:    {s}\nmodel:    {s}\ncwd:      {s}\n", .{
@@ -903,91 +671,103 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
-const SendArgs = struct {
-    target: []const u8,
-    text: ?[]const u8 = null,
-    read_stdin: bool = false,
-    agent_num: ?u32 = null,
+fn writeInspectJson(
+    ctx: *Context,
+    opened: *const AttachedTarget,
+    details: protocol.SessionDetails,
+    full: bool,
+) !void {
+    if (full) {
+        try writeJsonLine(ctx.stdout, .{
+            .socket = opened.socket,
+            .session = opened.attached.session,
+            .details = details,
+            .agents = opened.attached.agents,
+            .jobs = opened.attached.jobs,
+            .dialogs = opened.attached.dialogs,
+        });
+        return;
+    }
+    const compact_jobs = try ctx.arena.alloc(CompactJob, opened.attached.jobs.len);
+    for (opened.attached.jobs, compact_jobs) |job, *dst| {
+        dst.* = .{
+            .id = job.id,
+            .agent = job.agent,
+            .call = job.call,
+            .tool = job.tool,
+            .summary = job.summary,
+            .progress = job.progress,
+            .started_ms = job.started_ms,
+            .status = job.status,
+            .code = job.code,
+            .ended_ms = job.ended_ms,
+        };
+    }
+    try writeJsonLine(ctx.stdout, .{
+        .socket = opened.socket,
+        .session = .{
+            .id = opened.attached.session.id,
+            .cwd = opened.attached.session.cwd,
+            .model = opened.attached.session.model,
+            .level = opened.attached.session.level,
+        },
+        .details = details,
+        .agents = opened.attached.agents,
+        .jobs = compact_jobs,
+        .dialogs = opened.attached.dialogs,
+    });
+}
+
+const SendOpts = struct {
+    stdin: bool = false,
+    agent: ?u32 = null,
     interrupt: bool = false,
     wait: bool = false,
     until: client.WaitCondition = .any,
-    timeout_ms: ?u64 = null,
-    json_out: bool = false,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
+
+    pub const cli_spec = .{
+        .positionals = &.{
+            .{ .name = "TARGET" },
+            .{ .name = "TEXT", .required = false },
+        },
+        .flags = .{
+            .stdin = .{ .help = "read prompt text from standard input" },
+            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .interrupt = .{ .help = "steer an active run immediately instead of queueing" },
+            .wait = .{ .help = "block until the run finishes (default --until: any)" },
+            .until = .{ .value = "COND", .help = "quiescent, idle, dialog, failed, or any" },
+            .timeout = .{ .value = "SEC", .help = "timeout in seconds (default: 10 without --wait; none with --wait)" },
+            .json = .{ .help = "output JSON object" },
+        },
+    };
 };
 
-fn parseSendArgs(ctx: *Context, args: []const []const u8) !?SendArgs {
-    var target: ?[]const u8 = null;
-    var parsed: SendArgs = .{ .target = "" };
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--stdin")) {
-            parsed.read_stdin = true;
-        } else if (std.mem.eql(u8, arg, "--interrupt")) {
-            parsed.interrupt = true;
-        } else if (std.mem.eql(u8, arg, "--wait")) {
-            parsed.wait = true;
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            parsed.json_out = true;
-        } else if (std.mem.eql(u8, arg, "--agent")) {
-            const raw = nextValue(args, &idx) catch {
-                _ = try missingArg(ctx, "send", arg);
-                return null;
-            };
-            parsed.agent_num = parseU32(raw) catch {
-                _ = try badNumber(ctx, "send", arg, raw);
-                return null;
-            };
-        } else if (std.mem.eql(u8, arg, "--until")) {
-            const raw = nextValue(args, &idx) catch {
-                _ = try missingArg(ctx, "send", arg);
-                return null;
-            };
-            parsed.until = std.meta.stringToEnum(client.WaitCondition, raw) orelse {
-                try ctx.stderr.print("jig session send: unknown --until condition '{s}'\n", .{raw});
-                return null;
-            };
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch {
-                _ = try missingArg(ctx, "send", arg);
-                return null;
-            };
-            parsed.timeout_ms = parseSecondsMs(raw) catch {
-                _ = try badNumber(ctx, "send", arg, raw);
-                return null;
-            };
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session send: unknown flag '{s}'\n", .{arg});
-            return null;
-        } else if (target == null) {
-            target = arg;
-        } else if (parsed.text == null) {
-            parsed.text = arg;
-        } else {
-            try ctx.stderr.print("jig session send: unexpected argument '{s}'\n", .{arg});
-            return null;
-        }
-    }
-    parsed.target = target orelse {
-        try ctx.stderr.writeAll("jig session send: missing TARGET\n");
-        return null;
-    };
-    return parsed;
-}
-
 fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
-    const opts = (try parseSendArgs(ctx, args)) orelse return exit_usage;
-    const text = if (opts.read_stdin or opts.text == null)
+    const parsed = switch (try parseSubcommand(
+        SendOpts,
+        ctx,
+        args,
+        "jig session send",
+        "Submits a prompt to TARGET. Reads stdin when --stdin is set or TEXT is omitted.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    const text = if (opts.stdin or parsed.positional(1) == null)
         try ctx.stdin.allocRemaining(ctx.arena, .limited(4 << 20))
     else
-        opts.text.?;
+        parsed.positional(1).?;
     if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
         try ctx.stderr.writeAll("jig session send: empty prompt text\n");
         return exit_usage;
     }
 
-    const rpc_timeout = opts.timeout_ms orelse client.default_rpc_timeout_ms;
-    var opened = switch (try AttachedTarget.open(ctx, opts.target, opts.agent_num, rpc_timeout)) {
+    const wait_timeout: ?u64 = if (opts.timeout) |t| t.ms else null;
+    const rpc_timeout = wait_timeout orelse client.default_rpc_timeout_ms;
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1018,7 +798,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
     owned.deinit(ctx.gpa, res);
 
     if (!opts.wait) {
-        if (opts.json_out) {
+        if (opts.json) {
             try writeJsonLine(ctx.stdout, .{
                 .id = opened.attached.session.id,
                 .agent = opened.agent_id,
@@ -1037,10 +817,10 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         &tracker,
         opts.until,
         true,
-        opts.timeout_ms,
+        wait_timeout,
     ) catch |err| return reportCallError(ctx, opened.conn, "wait", err);
 
-    if (opts.json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
             .id = opened.attached.session.id,
             .agent = opened.agent_id,
@@ -1066,49 +846,42 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
-fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
-    var target_raw: ?[]const u8 = null;
-    var agent_flag: ?u32 = null;
-    var max_turns: u32 = 4;
-    var limit: u32 = 60;
-    var include_tools = false;
-    var timeout_ms: u64 = client.default_rpc_timeout_ms;
-    var json_out = false;
+const TailOpts = struct {
+    agent: ?u32 = null,
+    turns: u32 = 4,
+    limit: u32 = 60,
+    tools: bool = false,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
 
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_out = true;
-        } else if (std.mem.eql(u8, arg, "--tools")) {
-            include_tools = true;
-        } else if (std.mem.eql(u8, arg, "--agent")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "tail", arg);
-            agent_flag = parseU32(raw) catch return badNumber(ctx, "tail", arg, raw);
-        } else if (std.mem.eql(u8, arg, "--turns")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "tail", arg);
-            max_turns = parseU32(raw) catch return badNumber(ctx, "tail", arg, raw);
-        } else if (std.mem.eql(u8, arg, "--limit")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "tail", arg);
-            limit = parseU32(raw) catch return badNumber(ctx, "tail", arg, raw);
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "tail", arg);
-            timeout_ms = parseSecondsMs(raw) catch return badNumber(ctx, "tail", arg, raw);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session tail: unknown flag '{s}'\n", .{arg});
-            return exit_usage;
-        } else if (target_raw == null) {
-            target_raw = arg;
-        } else {
-            try ctx.stderr.print("jig session tail: unexpected argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
-    const raw = target_raw orelse {
-        try ctx.stderr.writeAll("jig session tail: missing TARGET\n");
-        return exit_usage;
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .turns = .{ .value = "N", .help = "number of trailing turns to print (default: 4, 0 = all)" },
+            .limit = .{ .value = "N", .help = "maximum journal records to replay (default: 60)" },
+            .tools = .{ .help = "include tool calls and result summaries" },
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+            .json = .{ .help = "output JSON object" },
+        },
     };
-    var opened = switch (try AttachedTarget.open(ctx, raw, agent_flag, timeout_ms)) {
+};
+
+fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
+    const parsed = switch (try parseSubcommand(
+        TailOpts,
+        ctx,
+        args,
+        "jig session tail",
+        "Replays recent conversation turns from the core.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1119,19 +892,19 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
         ctx.arena,
         opened.conn,
         opened.agent_id,
-        limit,
-        include_tools,
+        opts.limit,
+        opts.tools,
         timeout_ms,
     ) catch |err| return reportCallError(ctx, opened.conn, "replay", err);
 
-    const start_at = if (max_turns == 0 or all_turns.len <= max_turns) 0 else all_turns.len - max_turns;
+    const start_at = if (opts.turns == 0 or all_turns.len <= opts.turns) 0 else all_turns.len - opts.turns;
     const shown = all_turns[start_at..];
 
     const info = opened.conn.status(ctx.gpa, timeout_ms) catch |err|
         return reportCallError(ctx, opened.conn, "status", err);
     defer info.deinit(ctx.gpa);
 
-    if (json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
             .session = info,
             .agent = opened.agent_id,
@@ -1164,46 +937,40 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
-fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
-    var target_raw: ?[]const u8 = null;
-    var agent_flag: ?u32 = null;
-    var condition: client.WaitCondition = .quiescent;
-    var timeout_ms: ?u64 = null;
-    var json_out = false;
+const WaitOpts = struct {
+    agent: ?u32 = null,
+    until: client.WaitCondition = .quiescent,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
 
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_out = true;
-        } else if (std.mem.eql(u8, arg, "--agent")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "wait", arg);
-            agent_flag = parseU32(raw) catch return badNumber(ctx, "wait", arg, raw);
-        } else if (std.mem.eql(u8, arg, "--until")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "wait", arg);
-            condition = std.meta.stringToEnum(client.WaitCondition, raw) orelse {
-                try ctx.stderr.print("jig session wait: unknown --until condition '{s}'\n", .{raw});
-                return exit_usage;
-            };
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "wait", arg);
-            timeout_ms = parseSecondsMs(raw) catch return badNumber(ctx, "wait", arg, raw);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session wait: unknown flag '{s}'\n", .{arg});
-            return exit_usage;
-        } else if (target_raw == null) {
-            target_raw = arg;
-        } else {
-            try ctx.stderr.print("jig session wait: unexpected argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
-    const raw = target_raw orelse {
-        try ctx.stderr.writeAll("jig session wait: missing TARGET\n");
-        return exit_usage;
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .until = .{ .value = "COND", .help = "quiescent (default), idle, dialog, failed, or any" },
+            .timeout = .{ .value = "SEC", .help = "wait timeout in seconds (default: none)" },
+            .json = .{ .help = "output JSON object" },
+        },
     };
-    const rpc_timeout = timeout_ms orelse client.default_rpc_timeout_ms;
-    var opened = switch (try AttachedTarget.open(ctx, raw, agent_flag, rpc_timeout)) {
+};
+
+fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
+    const parsed = switch (try parseSubcommand(
+        WaitOpts,
+        ctx,
+        args,
+        "jig session wait",
+        "Blocks on live protocol events until COND is met (exit 124 on --timeout).\n" ++
+            "`reply` holds assistant text streamed during the wait (empty if already settled).",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    const wait_timeout: ?u64 = if (opts.timeout) |t| t.ms else null;
+    const rpc_timeout = wait_timeout orelse client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1214,10 +981,10 @@ fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
         return reportCallError(ctx, opened.conn, "subscribe", err);
     owned.deinit(ctx.gpa, sub);
 
-    const outcome = client.waitUntil(ctx.gpa, opened.conn, &tracker, condition, false, timeout_ms) catch |err|
+    const outcome = client.waitUntil(ctx.gpa, opened.conn, &tracker, opts.until, false, wait_timeout) catch |err|
         return reportCallError(ctx, opened.conn, "wait", err);
 
-    if (json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
             .target = outcome.target,
             .reason = @tagName(outcome.reason),
@@ -1237,10 +1004,35 @@ fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
+const EventsOpts = struct {
+    agent: ?u32 = null,
+    timeout: ?cli.Seconds = null,
+
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .timeout = .{ .value = "SEC", .help = "stop streaming after SEC seconds (exit 124)" },
+        },
+    };
+};
+
 fn cmdEvents(ctx: *Context, args: []const []const u8) !u8 {
-    const opts = (try parseBasicArgs(ctx, "events", args, true, false)) orelse return exit_usage;
-    const rpc_timeout = opts.timeout_ms orelse client.default_rpc_timeout_ms;
-    var opened = switch (try AttachedTarget.open(ctx, opts.target, opts.agent_num, rpc_timeout)) {
+    const parsed = switch (try parseSubcommand(
+        EventsOpts,
+        ctx,
+        args,
+        "jig session events",
+        "Streams live protocol frames for TARGET as NDJSON (one JSON line per message).",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    const wait_timeout: ?u64 = if (opts.timeout) |t| t.ms else null;
+    const rpc_timeout = wait_timeout orelse client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1251,7 +1043,7 @@ fn cmdEvents(ctx: *Context, args: []const []const u8) !u8 {
     owned.deinit(ctx.gpa, sub);
 
     var timed_out: std.atomic.Value(bool) = .init(false);
-    var timer: ?Io.Future(void) = if (opts.timeout_ms) |ms|
+    var timer: ?Io.Future(void) = if (wait_timeout) |ms|
         ctx.io.concurrent(client.hangUpAfter, .{ ctx.io, opened.conn.stream, ms, &timed_out }) catch null
     else
         null;
@@ -1271,10 +1063,36 @@ fn cmdEvents(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
+const InterruptOpts = struct {
+    agent: ?u32 = null,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
+
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+            .json = .{ .help = "output JSON object" },
+        },
+    };
+};
+
 fn cmdInterrupt(ctx: *Context, args: []const []const u8) !u8 {
-    const opts = (try parseBasicArgs(ctx, "interrupt", args, true, true)) orelse return exit_usage;
-    const timeout_ms = opts.timeout_ms orelse client.default_rpc_timeout_ms;
-    var opened = switch (try AttachedTarget.open(ctx, opts.target, opts.agent_num, timeout_ms)) {
+    const parsed = switch (try parseSubcommand(
+        InterruptOpts,
+        ctx,
+        args,
+        "jig session interrupt",
+        "Interrupts the active run of TARGET (idempotent when idle).",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1284,7 +1102,7 @@ fn cmdInterrupt(ctx: *Context, args: []const []const u8) !u8 {
         return reportCallError(ctx, opened.conn, "interrupt", err);
     owned.deinit(ctx.gpa, res);
 
-    if (opts.json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{ .agent = opened.agent_id, .interrupted = true });
         return exit_ok;
     }
@@ -1292,45 +1110,40 @@ fn cmdInterrupt(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
-fn cmdTitle(ctx: *Context, args: []const []const u8) !u8 {
-    var target_raw: ?[]const u8 = null;
-    var title_raw: ?[]const u8 = null;
-    var agent_flag: ?u32 = null;
-    var timeout_ms: u64 = client.default_rpc_timeout_ms;
-    var json_out = false;
+const TitleOpts = struct {
+    agent: ?u32 = null,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
 
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_out = true;
-        } else if (std.mem.eql(u8, arg, "--agent")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "title", arg);
-            agent_flag = parseU32(raw) catch return badNumber(ctx, "title", arg, raw);
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "title", arg);
-            timeout_ms = parseSecondsMs(raw) catch return badNumber(ctx, "title", arg, raw);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session title: unknown flag '{s}'\n", .{arg});
-            return exit_usage;
-        } else if (target_raw == null) {
-            target_raw = arg;
-        } else if (title_raw == null) {
-            title_raw = arg;
-        } else {
-            try ctx.stderr.print("jig session title: unexpected argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
-    const raw = target_raw orelse {
-        try ctx.stderr.writeAll("jig session title: missing TARGET\n");
-        return exit_usage;
+    pub const cli_spec = .{
+        .positionals = &.{
+            .{ .name = "TARGET" },
+            .{ .name = "TITLE" },
+        },
+        .flags = .{
+            .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+            .json = .{ .help = "output JSON object" },
+        },
     };
-    const title = title_raw orelse {
-        try ctx.stderr.writeAll("jig session title: missing TITLE\n");
-        return exit_usage;
+};
+
+fn cmdTitle(ctx: *Context, args: []const []const u8) !u8 {
+    const parsed = switch (try parseSubcommand(
+        TitleOpts,
+        ctx,
+        args,
+        "jig session title",
+        "Sets the title of TARGET (pass \"\" to clear).",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
     };
-    var opened = switch (try AttachedTarget.open(ctx, raw, agent_flag, timeout_ms)) {
+    const opts = parsed.options;
+    const title = parsed.positional(1).?;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1342,7 +1155,7 @@ fn cmdTitle(ctx: *Context, args: []const []const u8) !u8 {
     } }, timeout_ms) catch |err| return reportCallError(ctx, opened.conn, "set_title", err);
     owned.deinit(ctx.gpa, res);
 
-    if (json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{ .agent = opened.agent_id, .title = title });
         return exit_ok;
     }
@@ -1350,39 +1163,44 @@ fn cmdTitle(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
-fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
-    var target_raw: ?[]const u8 = null;
-    var mode: protocol.RestartRequest.Mode = .auto;
-    var timeout_ms: u64 = client.default_rpc_timeout_ms;
-    var json_out = false;
+const RestartOpts = struct {
+    force: bool = false,
+    cancel: bool = false,
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
 
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_out = true;
-        } else if (std.mem.eql(u8, arg, "--force")) {
-            mode = .force;
-        } else if (std.mem.eql(u8, arg, "--cancel")) {
-            mode = .cancel;
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "restart", arg);
-            timeout_ms = parseSecondsMs(raw) catch return badNumber(ctx, "restart", arg, raw);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session restart: unknown flag '{s}'\n", .{arg});
-            return exit_usage;
-        } else if (target_raw == null) {
-            target_raw = arg;
-        } else {
-            try ctx.stderr.print("jig session restart: unexpected argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
-    const raw = target_raw orelse {
-        try ctx.stderr.writeAll("jig session restart: missing TARGET\n");
-        return exit_usage;
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .force = .{ .help = "interrupt active work and restart immediately" },
+            .cancel = .{ .help = "cancel a pending latched restart" },
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+            .json = .{ .help = "output JSON object" },
+        },
     };
-    var opened = switch (try AttachedTarget.open(ctx, raw, null, timeout_ms)) {
+};
+
+fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
+    const parsed = switch (try parseSubcommand(
+        RestartOpts,
+        ctx,
+        args,
+        "jig session restart",
+        "Reloads config/extensions in place or restarts the core binary on disk.\n" ++
+            "Default mode reloads when unchanged or latches a graceful restart at the next safe point.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    if (opts.force and opts.cancel) {
+        try ctx.stderr.writeAll("jig session restart: --force and --cancel are mutually exclusive\n");
+        return exit_usage;
+    }
+    const mode: protocol.RestartRequest.Mode = if (opts.force) .force else if (opts.cancel) .cancel else .auto;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, null, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1399,7 +1217,7 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
             return exit_err;
         },
     };
-    if (json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
             .id = opened.attached.session.id,
             .outcome = @tagName(restart.outcome),
@@ -1419,10 +1237,34 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
+const StopOpts = struct {
+    timeout: ?cli.Seconds = null,
+    json: bool = false,
+
+    pub const cli_spec = .{
+        .positionals = &.{.{ .name = "TARGET" }},
+        .flags = .{
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+            .json = .{ .help = "output JSON object" },
+        },
+    };
+};
+
 fn cmdStop(ctx: *Context, args: []const []const u8) !u8 {
-    const opts = (try parseBasicArgs(ctx, "stop", args, false, true)) orelse return exit_usage;
-    const timeout_ms = opts.timeout_ms orelse client.default_rpc_timeout_ms;
-    var opened = switch (try AttachedTarget.open(ctx, opts.target, null, timeout_ms)) {
+    const parsed = switch (try parseSubcommand(
+        StopOpts,
+        ctx,
+        args,
+        "jig session stop",
+        "Stops a running core cleanly.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
+    };
+    const opts = parsed.options;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, null, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1432,7 +1274,7 @@ fn cmdStop(ctx: *Context, args: []const []const u8) !u8 {
         return reportCallError(ctx, opened.conn, "stop", err);
     owned.deinit(ctx.gpa, res);
 
-    if (opts.json_out) {
+    if (opts.json) {
         try writeJsonLine(ctx.stdout, .{ .id = opened.attached.session.id, .stopped = true });
         return exit_ok;
     }
@@ -1440,68 +1282,52 @@ fn cmdStop(ctx: *Context, args: []const []const u8) !u8 {
     return exit_ok;
 }
 
-fn cmdRpc(ctx: *Context, args: []const []const u8) !u8 {
-    var target_raw: ?[]const u8 = null;
-    var method_raw: ?[]const u8 = null;
-    var params_raw: ?[]const u8 = null;
-    var attach_first = false;
-    var timeout_ms: u64 = client.default_rpc_timeout_ms;
+const RpcOpts = struct {
+    attach: bool = false,
+    timeout: ?cli.Seconds = null,
 
-    var idx: usize = 0;
-    while (idx < args.len) : (idx += 1) {
-        const arg = args[idx];
-        if (std.mem.eql(u8, arg, "--attach")) {
-            attach_first = true;
-        } else if (std.mem.eql(u8, arg, "--timeout")) {
-            const raw = nextValue(args, &idx) catch return missingArg(ctx, "rpc", arg);
-            timeout_ms = parseSecondsMs(raw) catch return badNumber(ctx, "rpc", arg, raw);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            try ctx.stderr.print("jig session rpc: unknown flag '{s}'\n", .{arg});
-            return exit_usage;
-        } else if (target_raw == null) {
-            target_raw = arg;
-        } else if (method_raw == null) {
-            method_raw = arg;
-        } else if (params_raw == null) {
-            params_raw = arg;
-        } else {
-            try ctx.stderr.print("jig session rpc: unexpected argument '{s}'\n", .{arg});
-            return exit_usage;
-        }
-    }
-    const raw = target_raw orelse {
-        try ctx.stderr.writeAll("jig session rpc: missing TARGET\n");
-        return exit_usage;
+    pub const cli_spec = .{
+        .positionals = &.{
+            .{ .name = "TARGET" },
+            .{ .name = "METHOD" },
+            .{ .name = "PARAMS_JSON", .required = false },
+        },
+        .flags = .{
+            .attach = .{ .help = "send an `attach` handshake before calling METHOD" },
+            .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
+        },
     };
-    const method = method_raw orelse {
-        try ctx.stderr.writeAll("jig session rpc: missing METHOD\n");
-        return exit_usage;
+};
+
+fn cmdRpc(ctx: *Context, args: []const []const u8) !u8 {
+    const parsed = switch (try parseSubcommand(
+        RpcOpts,
+        ctx,
+        args,
+        "jig session rpc",
+        "Sends one raw JSON-RPC request and prints the raw JSON response line.",
+    )) {
+        .ok => |v| v,
+        .exit => |code| return code,
     };
-    const resolved = (try resolveTarget(ctx, raw)) orelse return exit_err;
+    const opts = parsed.options;
+    const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
+
+    const resolved = (try resolveTarget(ctx, parsed.positional(0).?)) orelse return exit_err;
     const conn = (try connectTarget(ctx, resolved.socket)) orelse return exit_err;
     defer conn.close();
 
-    if (attach_first) {
+    if (opts.attach) {
         const attached = conn.attach(ctx.gpa, "jig-session", timeout_ms) catch |err|
             return reportCallError(ctx, conn, "attach", err);
         attached.deinit(ctx.gpa);
     }
 
-    const line = conn.callRaw(ctx.arena, method, params_raw, timeout_ms) catch |err|
+    const line = conn.callRaw(ctx.arena, parsed.positional(1).?, parsed.positional(2), timeout_ms) catch |err|
         return reportCallError(ctx, conn, "rpc", err);
     try ctx.stdout.writeAll(line);
     try ctx.stdout.writeByte('\n');
     return exit_ok;
-}
-
-fn missingArg(ctx: *Context, sub: []const u8, flag: []const u8) !u8 {
-    try ctx.stderr.print("jig session {s}: {s} requires a value\n", .{ sub, flag });
-    return exit_usage;
-}
-
-fn badNumber(ctx: *Context, sub: []const u8, flag: []const u8, raw: []const u8) !u8 {
-    try ctx.stderr.print("jig session {s}: invalid value for {s}: '{s}'\n", .{ sub, flag, raw });
-    return exit_usage;
 }
 
 const testing = std.testing;
@@ -1573,6 +1399,9 @@ test "jig session help and invalid usage return expected exit codes" {
 
     const empty_send = try runInMemory(arena, io, &env, ".", null, "   \n", &.{ "send", "abc", "--stdin" });
     try testing.expectEqual(exit_usage, empty_send.code);
+
+    const bad_restart = try runInMemory(arena, io, &env, ".", null, "", &.{ "restart", "abc", "--force", "--cancel" });
+    try testing.expectEqual(exit_usage, bad_restart.code);
 }
 
 test "jig session lifecycle end-to-end against a real fake-model core" {
@@ -1601,7 +1430,7 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
 
     const started = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "start", "--cwd", work, "--model", "fake", "--title", "demo-session", "--no-init", "--json",
+        "start", "--cwd", work, "--model=fake", "--title", "demo-session", "--no-init", "--json",
     });
     try testing.expectEqual(exit_ok, started.code);
     const StartOut = struct { id: []const u8, title: []const u8, socket: []const u8, pid: u32 };
@@ -1632,7 +1461,7 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expect(std.mem.find(u8, title_res.stdout, "\"renamed-session\"") != null);
 
     const send_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "send", st.id, "hello from cli", "--wait", "--timeout", "10", "--json",
+        "send", st.id, "hello from cli", "--wait", "--timeout=10", "--json",
     });
     try testing.expectEqual(exit_ok, send_res.code);
     const SendOut = struct { submitted: bool, reason: []const u8, reply: []const u8 };
@@ -1646,12 +1475,12 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expectEqualStrings("quiescent", sent.reason);
     try testing.expect(sent.reply.len > 0);
 
-    const tail_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--turns", "4", "--json" });
+    const tail_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--turns=4", "--json" });
     try testing.expectEqual(exit_ok, tail_res.code);
     try testing.expect(std.mem.find(u8, tail_res.stdout, "hello from cli") != null);
 
     const wait_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "wait", st.id, "--until", "quiescent", "--timeout", "5", "--json",
+        "wait", st.id, "--until=quiescent", "--timeout", "5", "--json",
     });
     try testing.expectEqual(exit_ok, wait_res.code);
     try testing.expect(std.mem.find(u8, wait_res.stdout, "\"quiescent\"") != null);

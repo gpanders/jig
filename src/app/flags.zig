@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const cli = @import("../base/cli.zig");
 const streamOf = @import("child.zig").streamOf;
 const helpers = @import("../testing.zig");
 const protocol = @import("../protocol/protocol.zig");
@@ -64,44 +65,101 @@ pub fn parseFlags(args: []const []const u8) FlagError!Flags {
     return parseFlagsNaming(args, .ui, &unknown);
 }
 
+const UiRaw = struct {
+    model: ?[]const u8 = null,
+    thinking: ?protocol.Level = null,
+    @"continue": bool = false,
+    no_session: bool = false,
+    no_init: bool = false,
+    log_file: ?[]const u8 = null,
+
+    pub const cli_spec = .{
+        .flags = .{
+            .@"continue" = .{ .short = 'c' },
+        },
+    };
+};
+
+const ServeRaw = struct {
+    model: ?[]const u8 = null,
+    thinking: ?protocol.Level = null,
+    session: ?[]const u8 = null,
+    @"continue": bool = false,
+    no_session: bool = false,
+    stdio: bool = false,
+    no_init: bool = false,
+    log_file: ?[]const u8 = null,
+
+    pub const cli_spec = .{
+        .flags = .{
+            .@"continue" = .{ .short = 'c' },
+        },
+    };
+};
+
 pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]const u8) FlagError!Flags {
-    var flags: Flags = .{};
-    var index: usize = 1;
-    while (index < args.len) : (index += 1) {
-        const arg = args[index];
-        const value: ?[]const u8 = if (index + 1 < args.len) args[index + 1] else null;
-        if (std.mem.eql(u8, arg, "--model")) {
-            flags.model = value orelse return error.MissingModel;
-            index += 1;
-        } else if (std.mem.eql(u8, arg, "--thinking")) {
-            flags.level = std.meta.stringToEnum(
-                protocol.Level,
-                value orelse return error.MissingLevel,
-            ) orelse return error.UnknownLevel;
-            index += 1;
-        } else if (command == .serve and std.mem.eql(u8, arg, "--session")) {
-            flags.session = .{ .id = value orelse return error.MissingSession };
-            index += 1;
-        } else if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
-            flags.session = .last_used;
-        } else if (std.mem.eql(u8, arg, "--no-session")) {
-            flags.session = .none;
-        } else if (command == .serve and std.mem.eql(u8, arg, "--stdio")) {
-            flags.stdio = true;
-        } else if (std.mem.eql(u8, arg, "--no-init")) {
-            flags.no_init = true;
-        } else if (std.mem.eql(u8, arg, "--log-file")) {
-            flags.log_file = value orelse return error.MissingLogFile;
-            index += 1;
-        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            flags.help = true;
-            return flags;
-        } else {
-            unknown.* = arg;
+    const rest = if (args.len > 1) args[1..] else &.{};
+    var diag: cli.Diagnostic = .{};
+    return switch (command) {
+        .ui => blk: {
+            const parsed = cli.parse(UiRaw, rest, .{}, &diag) catch return mapFlagError(diag, unknown);
+            if (parsed.help) break :blk .{ .help = true };
+            const raw = parsed.options;
+            break :blk .{
+                .model = raw.model,
+                .level = raw.thinking,
+                .session = if (raw.no_session) .none else if (raw.@"continue") .last_used else .new,
+                .no_init = raw.no_init,
+                .log_file = raw.log_file,
+            };
+        },
+        .serve => blk: {
+            const parsed = cli.parse(ServeRaw, rest, .{}, &diag) catch return mapFlagError(diag, unknown);
+            if (parsed.help) break :blk .{ .help = true };
+            const raw = parsed.options;
+            const sess: Flags.Session = if (raw.session) |id|
+                .{ .id = id }
+            else if (raw.no_session)
+                .none
+            else if (raw.@"continue")
+                .last_used
+            else
+                .new;
+            break :blk .{
+                .stdio = raw.stdio,
+                .model = raw.model,
+                .level = raw.thinking,
+                .session = sess,
+                .no_init = raw.no_init,
+                .log_file = raw.log_file,
+            };
+        },
+    };
+}
+
+fn mapFlagError(diag: cli.Diagnostic, unknown: *[]const u8) FlagError {
+    switch (diag.kind) {
+        .missing_value => {
+            if (std.mem.eql(u8, diag.field, "model")) return error.MissingModel;
+            if (std.mem.eql(u8, diag.field, "thinking")) return error.MissingLevel;
+            if (std.mem.eql(u8, diag.field, "session")) return error.MissingSession;
+            if (std.mem.eql(u8, diag.field, "log_file")) return error.MissingLogFile;
+        },
+        .invalid_value => {
+            if (std.mem.eql(u8, diag.field, "thinking")) return error.UnknownLevel;
+        },
+        .unknown_flag, .unexpected_value => {
+            unknown.* = diag.flag;
             return error.UnknownArgument;
-        }
+        },
+        .unexpected_arg, .missing_positional => {
+            unknown.* = diag.value;
+            return error.UnknownArgument;
+        },
+        .none => {},
     }
-    return flags;
+    unknown.* = if (diag.flag.len > 0) diag.flag else diag.value;
+    return error.UnknownArgument;
 }
 
 pub fn explain(err: FlagError) []const u8 {
