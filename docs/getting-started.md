@@ -39,7 +39,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
 | `jig -h`, `jig --help` | Print the commands and options, then exit. An unknown option prints an error and exits with status 1. |
-| `jig serve [options]` | Run only the core. UIs attach through its socket. Accepts `--session <id>` to resume a saved session. The core runs until a UI sends `stop`. |
+| `jig serve [options]` | Run only the core. UIs attach through its socket. Accepts `--session <id>` to resume a saved session. The core runs until a client sends `stop`. |
 | `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
 | `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Structured logs also append to `$XDG_STATE_HOME/jig/jig.log` (or `~/.local/state/jig/jig.log`, rotated at 10 MiB to `.1`). Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info`). |
 | `jig attach <session> [options]` | Attach the TUI to a running core with session ID `<session>`, or resume that saved session from disk in its original directory. |
@@ -72,16 +72,16 @@ The `pid` file next to the socket holds the core's process id. Multiple UIs can 
 
 Clients interact with a core through `attach`, `subscribe`, and `replay`:
 
-- `attach` registers an interactive UI. Its response holds the session state. An attached UI can answer dialogs, run actions, and restart or stop the core.
-- `subscribe` streams an agent's live events (status, actions, and future transcript messages). A client can subscribe to several agents. Each message of a transcript names its agent. A client with any subscription also gets the session's events, such as notices, dialogs, and agent changes, once each.
-- `replay` sends an agent's past transcript framed by `replay_start` and `replay_end`, plus any active run state when `before` is omitted. Passing `limit` replays the latest window and sets `cursor` in `replay_end` when earlier history remains. Passing that cursor as `before` fetches the preceding page with `prepend: true` in `replay_start`.
+- `attach` registers an interactive UI. Its response holds the session snapshot. An attached UI can answer dialogs and run actions. Any client can restart or stop the core or stop a background job.
+- `subscribe` streams an agent's live events (status, actions, and future transcript messages). A client can subscribe to several agents. Pass `stream: false` to receive finished `reply` messages instead of streaming deltas and tool output. A client with any subscription also receives the session's events, such as notices, dialogs, and agent changes, once each.
+- `replay` sends an agent's past transcript framed by `replay_start` and `replay_end`, plus any active run state when `before` is omitted. Passing `stream: false` replays finished `reply` messages without tool output. Passing `limit` replays the latest window and sets `cursor` in `replay_end` when earlier history remains. Passing that cursor as `before` fetches the preceding page with `prepend: true` in `replay_start`.
 
 A UI can pipeline `attach`, `subscribe`, and `replay` in that order. Send `subscribe` before `replay` so the client misses no live events between the snapshot and the subscription. A `replay_start` with `prepend: false` replaces any earlier transcript items. A watch-only client subscribes (and optionally replays) without attaching.
 
 Core lifetime depends on how the core started:
 
 - `jig serve --stdio` (used by the TUI) exits once every connected client disconnects.
-- Standalone `jig serve` runs until an attached client sends `stop`.
+- Standalone `jig serve` runs until a client sends `stop`.
 
 Quitting the TUI closes its core connections without sending `stop`. Any core with another connected client stays running. Any core started with `--stdio` and no remaining clients exits. Its session file stays on disk, so `jig attach <id>` resumes it later.
 
