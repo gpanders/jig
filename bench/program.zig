@@ -11,6 +11,7 @@ const std = @import("std");
 
 const session = @import("session.zig");
 const session_dirs = @import("../src/session/dirs.zig");
+const wire = @import("../src/protocol/wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -54,7 +55,7 @@ pub const programs = [_]Program{
             "The fake model replies at once, so the result is jig's own work.",
         .steps = &.{
             .{
-                .request = "{\"id\":2,\"method\":\"subscribe\",\"params\":\"SESSION\"}",
+                .request = "{\"id\":2,\"method\":\"subscribe\",\"params\":{\"agent\":\"SESSION\"}}",
                 .until = "{\"id\":2,",
                 .expect = "\"result\":",
             },
@@ -77,7 +78,7 @@ pub const programs = [_]Program{
         .session_mb = 40,
         .steps = &.{
             .{
-                .request = "{\"id\":2,\"method\":\"subscribe\",\"params\":\"SESSION\"}",
+                .request = "{\"id\":2,\"method\":\"subscribe\",\"params\":{\"agent\":\"SESSION\"}}",
                 .until = "{\"id\":2,",
                 .expect = "\"result\":",
             },
@@ -234,10 +235,10 @@ pub fn runOnce(gpa: Allocator, io: Io, prefix: []const []const u8, jig: []const 
 fn exchange(arena: Allocator, reader: *Io.Reader, writer: *Io.Writer, steps: []const Step) !void {
     try send(writer, "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"bench\"}}");
     const attached = try waitFor(reader, "{\"id\":1,", "");
-    const Attach = struct { result: struct { session: struct { id: []const u8 } } };
+    const Attach = struct { result: struct { snapshot: struct { session: struct { id: []const u8 } } } };
     const id = try arena.dupe(u8, (try std.json.parseFromSliceLeaky(Attach, arena, attached, .{
         .ignore_unknown_fields = true,
-    })).result.session.id);
+    })).result.snapshot.session.id);
 
     for (steps) |step| {
         if (step.request.len > 0) {
@@ -535,13 +536,13 @@ test "cpuNs sums user and system CPU time in nanoseconds" {
     try testing.expectEqual(1_750_000_000, cpuNs(.{ .rusage = usage }));
 }
 
-test "exchange rejects an error response to submit instead of hanging" {
+test "exchange rejects an error response to send_prompt instead of hanging" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
     const response =
-        "{\"id\":1,\"result\":{\"session\":{\"id\":\"s1\"}}}\n" ++
+        "{\"id\":1,\"result\":{\"snapshot\":{\"session\":{\"id\":\"s1\"}}}}\n" ++
         "{\"id\":2,\"result\":{}}\n" ++
         "{\"id\":3,\"error\":{\"code\":\"refused\",\"message\":\"no model\"}}\n";
     var reader: Io.Reader = .fixed(response);
@@ -560,7 +561,7 @@ test "exchange waits for the agent_update that ends the turn" {
     defer arena_state.deinit();
 
     const response =
-        "{\"id\":1,\"result\":{\"session\":{\"id\":\"s1\"}}}\n" ++
+        "{\"id\":1,\"result\":{\"snapshot\":{\"session\":{\"id\":\"s1\"}}}}\n" ++
         "{\"id\":2,\"result\":{}}\n" ++
         "{\"id\":3,\"result\":{}}\n" ++
         "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
@@ -570,6 +571,11 @@ test "exchange waits for the agent_update that ends the turn" {
     defer out.deinit();
 
     try exchange(arena_state.allocator(), &reader, &out.writer, programs[1].steps);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.written(), "\n"), '\n');
+    while (lines.next()) |line| {
+        const req = try wire.readRequest(testing.allocator, line);
+        req.deinit(testing.allocator);
+    }
 }
 
 test "exchange rejects a failed ending agent_update" {
@@ -578,7 +584,7 @@ test "exchange rejects a failed ending agent_update" {
     defer arena_state.deinit();
 
     const response =
-        "{\"id\":1,\"result\":{\"session\":{\"id\":\"s1\"}}}\n" ++
+        "{\"id\":1,\"result\":{\"snapshot\":{\"session\":{\"id\":\"s1\"}}}}\n" ++
         "{\"id\":2,\"result\":{}}\n" ++
         "{\"id\":3,\"result\":{}}\n" ++
         "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
@@ -599,7 +605,7 @@ test "exchange rejects an error response to subscribe" {
     defer arena_state.deinit();
 
     const response =
-        "{\"id\":1,\"result\":{\"session\":{\"id\":\"s1\"}}}\n" ++
+        "{\"id\":1,\"result\":{\"snapshot\":{\"session\":{\"id\":\"s1\"}}}}\n" ++
         "{\"id\":2,\"error\":{\"code\":\"invalid\",\"message\":\"bad\"}}\n";
     var reader: Io.Reader = .fixed(response);
     var out: Io.Writer.Allocating = .init(testing.allocator);
@@ -609,4 +615,15 @@ test "exchange rejects an error response to subscribe" {
         error.UnexpectedLine,
         exchange(arena_state.allocator(), &reader, &out.writer, programs[2].steps),
     );
+}
+
+test "all benchmark program steps parse as valid protocol requests" {
+    const testing = std.testing;
+    for (programs) |prog| {
+        for (prog.steps) |step| {
+            if (step.request.len == 0) continue;
+            const req = try wire.readRequest(testing.allocator, step.request);
+            req.deinit(testing.allocator);
+        }
+    }
 }
