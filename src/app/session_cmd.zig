@@ -297,6 +297,29 @@ const AttachedTarget = struct {
     }
 };
 
+/// A core that `jig session` reaches without attaching, so that it can stop
+/// or restart a core from another build.
+const ConnectedTarget = struct {
+    id: []const u8,
+    conn: *client.Conn,
+
+    const OpenResult = union(enum) {
+        ok: ConnectedTarget,
+        exit: u8,
+    };
+
+    fn open(ctx: *Context, raw: []const u8) !OpenResult {
+        const resolved = (try resolveTarget(ctx, raw)) orelse return .{ .exit = exit_err };
+        const conn = (try connectTarget(ctx, resolved.socket)) orelse return .{ .exit = exit_err };
+        return .{ .ok = .{ .id = resolved.id, .conn = conn } };
+    }
+
+    fn deinit(self: *ConnectedTarget) void {
+        self.conn.close();
+        self.* = undefined;
+    }
+};
+
 const LsOpts = struct {
     all: bool = false,
     cwd: ?[]const u8 = null,
@@ -1205,11 +1228,11 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
     const mode: protocol.RestartRequest.Mode = if (opts.force) .force else if (opts.cancel) .cancel else .auto;
     const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, null, timeout_ms)) {
+    var opened = switch (try ConnectedTarget.open(ctx, parsed.positional(0).?)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
-    defer opened.deinit(ctx.gpa);
+    defer opened.deinit();
 
     const res = opened.conn.call(ctx.gpa, .{ .restart = .{ .mode = mode } }, timeout_ms) catch |err|
         return reportCallError(ctx, opened.conn, "restart", err);
@@ -1224,7 +1247,7 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
     };
     if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
-            .id = opened.attached.snapshot.session.id,
+            .id = opened.id,
             .outcome = @tagName(restart.outcome),
             .reason = restart.reason,
         });
@@ -1232,12 +1255,12 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
     }
     if (restart.reason.len > 0) {
         try ctx.stdout.print("{s}: {s} ({s})\n", .{
-            opened.attached.snapshot.session.id,
+            opened.id,
             @tagName(restart.outcome),
             restart.reason,
         });
     } else {
-        try ctx.stdout.print("{s}: {s}\n", .{ opened.attached.snapshot.session.id, @tagName(restart.outcome) });
+        try ctx.stdout.print("{s}: {s}\n", .{ opened.id, @tagName(restart.outcome) });
     }
     return exit_ok;
 }
@@ -1269,21 +1292,21 @@ fn cmdStop(ctx: *Context, args: []const []const u8) !u8 {
     const opts = parsed.options;
     const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, null, timeout_ms)) {
+    var opened = switch (try ConnectedTarget.open(ctx, parsed.positional(0).?)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
-    defer opened.deinit(ctx.gpa);
+    defer opened.deinit();
 
     const res = opened.conn.call(ctx.gpa, .stop, timeout_ms) catch |err|
         return reportCallError(ctx, opened.conn, "stop", err);
     owned.deinit(ctx.gpa, res);
 
     if (opts.json) {
-        try writeJsonLine(ctx.stdout, .{ .id = opened.attached.snapshot.session.id, .stopped = true });
+        try writeJsonLine(ctx.stdout, .{ .id = opened.id, .stopped = true });
         return exit_ok;
     }
-    try ctx.stdout.print("stopped {s}\n", .{opened.attached.snapshot.session.id});
+    try ctx.stdout.print("stopped {s}\n", .{opened.id});
     return exit_ok;
 }
 

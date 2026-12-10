@@ -2801,7 +2801,6 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             if (self.isRestarting()) {
                 return self.fail(reply, .busy);
             }
-            if (self.clients.uiIndex(incoming.from.serial) == null) return self.fail(reply, .not_attached);
         },
         else => {},
     }
@@ -2867,7 +2866,6 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .stop_job => |req| {
             defer self.core.gpa.free(req.id);
-            if (!self.clients.isAttached(reply.to)) return self.fail(reply, .not_attached);
             const num = parseTreeNumber(self.core.id, req.id) orelse return self.fail(reply, .invalid);
             switch (self.core.jobs.stopById(num)) {
                 .not_found => return self.fail(reply, .unknown_job),

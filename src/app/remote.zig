@@ -1075,7 +1075,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     try serving.await(io);
 }
 
-test "accepted stop closes core remote while refused stop keeps it open" {
+test "an accepted stop closes the core remote" {
     const io = testing.io;
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
@@ -1087,14 +1087,11 @@ test "accepted stop closes core remote while refused stop keeps it open" {
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .stop }));
     try messages.waitFor(.response, 1);
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .attach = .{} } }));
-    try testing.expect(core.send(.{ .id = 2, .method = .stop }));
-    try messages.waitFor(.response, 3);
     var serving = link.serving.?;
     link.serving = null;
     try serving.await(io);
 
-    try testing.expectEqual(.not_attached, messages.events.items[0].response.outcome.err.code);
+    try testing.expectEqual(protocol.Response.Result.stop, messages.events.items[0].response.outcome.result);
 }
 
 test "a core behind pipes answers an attach, runs a prompt and stops when its input ends" {

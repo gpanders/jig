@@ -472,7 +472,7 @@ pub const Response = struct {
             incompatible,
             /// To `attach`: the client detached before the attach was done.
             detached,
-            /// To `run_action`, `dialog_reply`, `restart` and `stop`: the
+            /// To `run_action` and `dialog_reply`: the
             /// sender is not attached.
             not_attached,
             /// To `submit`: the core had no room for the prompt.
@@ -934,8 +934,8 @@ pub const Request = struct {
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,
         /// Reloads in place when unchanged, or replaces the core process with
-        /// the binary on disk while keeping the session. Any attached UI may
-        /// send it. At a safe point the response has `outcome = .restarting`
+        /// the binary on disk while keeping the session. Any client may send
+        /// it. At a safe point the response has `outcome = .restarting`
         /// and the core execs right away; otherwise the core latches the
         /// restart (`outcome = .pending`), interrupts live work when
         /// `mode = .force`, or cancels a latched wait when `mode = .cancel`.

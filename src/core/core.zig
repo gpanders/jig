@@ -8702,7 +8702,6 @@ test "idle restart runs hook with selection and reports failure" {
         try testing.expect(restart.asked);
         try testing.expectEqualStrings("fake/plain", restart.model.?);
         try testing.expectEqual(protocol.default_level, restart.level.?);
-        try testing.expectEqual(.not_attached, try harness.roundTrip(.{ .restart = .{} }));
         try harness.attachAgain();
         try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
     }
@@ -8809,7 +8808,7 @@ test "restart and stop are busy while a restart waits for its UI" {
     }
 }
 
-test "restart from a client that is not attached is refused without running the hook" {
+test "a client that is not attached may restart the core" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8826,8 +8825,9 @@ test "restart from a client that is not attached is refused without running the 
         try harness.sendFrom(other.deliveries(), .{ .restart = .{} });
         try other.waitFor(.response, 1);
 
-        try testing.expectEqual(.not_attached, other.events.items[0].response.outcome.err.code);
-        try testing.expect(!restart.asked);
+        try testing.expect(other.events.items[0].response.outcome == .result);
+        try restart.called.waitTimeout(io, ending_timeout);
+        try testing.expect(restart.asked);
     }
 }
 
@@ -8894,13 +8894,11 @@ test "a core started without a client runs after its last UI detaches until a st
     }
 }
 
-test "any attached UI may stop the core, and a client that is not attached may not" {
+test "a client that is not attached may stop the core" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = sim.io(0);
-        var other: EventLog = .{ .io = io, .skip = helpers.isState };
-        defer other.deinit();
         var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
         defer watcher.deinit();
         var harness: Harness = undefined;
@@ -8909,12 +8907,7 @@ test "any attached UI may stop the core, and a client that is not attached may n
 
         try harness.sendFrom(watcher.deliveries(), .stop);
         try watcher.waitFor(.response, 1);
-        try testing.expectEqual(.not_attached, watcher.events.items[0].response.outcome.err.code);
-        try harness.sendFrom(other.deliveries(), .{ .attach = .{} });
-        try other.waitFor(.response, 1);
-        try harness.sendFrom(other.deliveries(), .stop);
-        try other.waitFor(.response, 2);
-        try testing.expectEqual(protocol.Response.Result.stop, other.events.items[1].response.outcome.result);
+        try testing.expectEqual(protocol.Response.Result.stop, watcher.events.items[0].response.outcome.result);
         try testing.expectEqual(.refused, try harness.roundTrip(try harness.rootPrompt("late")));
     }
 }
@@ -16114,7 +16107,7 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
     try harness.waitQuiescent("s");
 }
 
-test "stop_job stops a running job and validates job ids" {
+test "stop_job from any client stops a running job and validates job ids" {
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -16159,10 +16152,11 @@ test "stop_job stops a running job and validates job ids" {
         Answered.unknown_job,
         try harness.roundTrip(.{ .stop_job = .{ .id = try testing.allocator.dupe(u8, "s/99") } }),
     );
-    try testing.expectEqual(
-        Answered.ok,
-        try harness.roundTrip(.{ .stop_job = .{ .id = try testing.allocator.dupe(u8, "s/1") } }),
-    );
+    var other: EventLog = .{ .io = io, .skip = helpers.isState };
+    defer other.deinit();
+    try harness.sendFrom(other.deliveries(), .{ .stop_job = .{ .id = try testing.allocator.dupe(u8, "s/1") } });
+    try other.waitFor(.response, 1);
+    try testing.expect(other.events.items[0].response.outcome == .result);
 
     try harness.log.waitFor(.job_end, 1);
     try harness.log.waitForRunEnds(2);

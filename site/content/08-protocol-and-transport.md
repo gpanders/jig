@@ -10,7 +10,7 @@ The figure below holds traffic recorded between a UI and a core that runs on a f
 
 Three requests serve distinct roles:
 
-- `attach` registers a UI on the connection. Attached UIs receive dialogs, option updates, and UI actions. They may answer dialogs, restart the core, or stop the session.
+- `attach` registers a UI on the connection. Attached UIs receive dialogs, option updates, and UI actions. They may answer dialogs. Any client may restart the core, stop a job, or stop the session.
 - `subscribe` streams live messages for one agent. A single connection may hold multiple subscriptions. A client may subscribe without attaching.
 - `replay` sends past transcript records for any agent (loaded or unloaded), framed by `replay_start` and `replay_end`. `limit` requests a single page. `before` passes the cursor from an earlier `replay_end` to fetch older records. UIs subscribe before replaying so no live messages are missed in between.
 
