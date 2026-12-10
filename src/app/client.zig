@@ -377,8 +377,9 @@ pub const Conn = struct {
             .attach => |attached| {
                 if (std.mem.eql(u8, attached.hash, protocol.hash)) return attached;
                 defer attached.deinit(gpa);
+                const copy = try self.gpa.dupe(u8, attached.hash);
                 if (self.core_hash) |old| self.gpa.free(old);
-                self.core_hash = try self.gpa.dupe(u8, attached.hash);
+                self.core_hash = copy;
                 return error.IncompatibleCore;
             },
             else => {
@@ -1320,6 +1321,18 @@ test "Conn.attach fails on a core with a different protocol hash" {
     try testing.expectError(error.IncompatibleCore, other_conn.attach(testing.allocator, "test", 2000));
     try testing.expectEqualStrings("0000000000000000", other_conn.core_hash.?);
     try other.await(io);
+
+    var oom_srv = try io.concurrent(serveMockAttach, .{ io, &server, "1111111111111111" });
+    defer _ = oom_srv.cancel(io) catch {};
+    var oom = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const oom_conn = try Conn.connect(testing.allocator, io, sock);
+    defer oom_conn.close();
+    oom_conn.core_hash = try testing.allocator.dupe(u8, "0000000000000000");
+    oom_conn.gpa = oom.allocator();
+    defer oom_conn.gpa = testing.allocator;
+    try testing.expectError(error.OutOfMemory, oom_conn.attach(testing.allocator, "test", 2000));
+    try testing.expectEqualStrings("0000000000000000", oom_conn.core_hash.?);
+    try oom_srv.await(io);
 }
 
 test "Conn status, callRaw, and timeout work over a Unix socket" {

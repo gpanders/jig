@@ -311,7 +311,10 @@ const ConnectedTarget = struct {
     fn open(ctx: *Context, raw: []const u8) !OpenResult {
         const resolved = (try resolveTarget(ctx, raw)) orelse return .{ .exit = exit_err };
         const conn = (try connectTarget(ctx, resolved.socket)) orelse return .{ .exit = exit_err };
-        return .{ .ok = .{ .id = resolved.id, .conn = conn } };
+        return .{ .ok = .{
+            .id = if (resolved.id.len > 0) resolved.id else resolved.socket,
+            .conn = conn,
+        } };
     }
 
     fn deinit(self: *ConnectedTarget) void {
@@ -822,7 +825,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         } },
         if (opts.wait) &tracker else null,
         rpc_timeout,
-    ) catch |err| return reportCallError(ctx, opened.conn, "submit", err);
+    ) catch |err| return reportCallError(ctx, opened.conn, "send_prompt", err);
     owned.deinit(ctx.gpa, res);
 
     if (!opts.wait) {
@@ -1557,9 +1560,17 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expectEqual(exit_ok, status_human.code);
     try testing.expect(std.mem.find(u8, status_human.stdout, "renamed-session") != null);
 
-    const stop_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "stop", st.id, "--json" });
+    const unix_target = try arena.print("unix://{s}", .{st.socket});
+    const restart_unix = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
+        "restart", unix_target, "--cancel", "--json",
+    });
+    try testing.expectEqual(exit_ok, restart_unix.code);
+    try testing.expect(std.mem.find(u8, restart_unix.stdout, st.socket) != null);
+
+    const stop_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "stop", unix_target, "--json" });
     try testing.expectEqual(exit_ok, stop_res.code);
     try testing.expect(std.mem.find(u8, stop_res.stdout, "\"stopped\":true") != null);
+    try testing.expect(std.mem.find(u8, stop_res.stdout, st.socket) != null);
 
     const all_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "ls", "--all", "--limit", "1", "--json",
