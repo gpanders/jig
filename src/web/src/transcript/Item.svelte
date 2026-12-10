@@ -4,10 +4,10 @@
   import { agentNumber } from "../ids.ts";
   import { linkifyParts } from "../links.ts";
   import type { Block as ProtocolBlock } from "../protocol.ts";
-  import { markdown } from "../render.ts";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import Body from "./Body.svelte";
+  import Markdown from "./Markdown.svelte";
   import type { Item } from "./model.svelte.ts";
   import Reply from "./Reply.svelte";
   import Stamp from "./Stamp.svelte";
@@ -55,7 +55,7 @@
     {/if}
     {#each splitUserContent(item.text, item.images) as part, index (index)}
       {#if part.kind === "text"}
-        <span class="user-text">{part.text}</span>
+        <div class="user-text"><Markdown text={part.text} breaks /></div>
       {:else}
         <img class="prompt-image" src={`data:${part.image.media_type};base64,${part.image.data}`} alt="" />
       {/if}
@@ -67,7 +67,7 @@
   {#if app.options.thinking !== "hidden"}
     <details class="thinking" bind:open={item.open}>
       <summary>Thinking...</summary>
-      {item.text}
+      <div class="thinking-body"><Markdown text={item.text} /></div>
     </details>
   {/if}
 {:else if item.kind === "tool"}
@@ -78,7 +78,7 @@
   {@const md = typeof item.content["text/markdown"] === "string" ? item.content["text/markdown"] : null}
   {@const segs = (item.content["application/vnd.jig.segments+json"] as ProtocolBlock | undefined) ?? null}
   {#if md}
-    <div class="notice {item.level} md">{@html markdown.render(md)}</div>
+    <div class="notice {item.level} md"><Markdown text={md} breaks /></div>
   {:else if segs && segs.runs.length > 0}
     <div class="notice {item.level}"><Block block={segs} /></div>
   {:else}
@@ -131,8 +131,9 @@
     overflow-wrap: anywhere;
   }
   .user-text {
-    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
+  .user-text :global(.md :is(p, ul, ol, blockquote, table)) { margin-bottom: .45em; }
   .prompt-image {
     max-width: 100%;
     max-height: 40vh;
@@ -151,8 +152,10 @@
     text-decoration: underline;
     cursor: pointer;
   }
-  .thinking { color: var(--muted); font-style: italic; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .thinking { color: var(--muted); font-style: italic; overflow-wrap: anywhere; }
   .thinking > summary { cursor: pointer; font-style: normal; font-size: var(--small); }
+  .thinking-body { margin-top: 4px; }
+  .thinking-body :global(code), .thinking-body :global(pre) { font-style: normal; }
   .notice { color: var(--muted); font-size: var(--small); white-space: pre-wrap; overflow-wrap: anywhere; }
   .notice.md { white-space: normal; }
   .notice.md :global(p) { margin: 0; }

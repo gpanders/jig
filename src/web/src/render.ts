@@ -303,39 +303,46 @@ export function wrapStandaloneTabDocument(
     `</head><body><iframe sandbox="allow-scripts" title="${safeTitle}" srcdoc="${escapeAttr(inner)}"></iframe></body></html>`;
 }
 
+function createMarkdown(breaks: boolean): MarkdownIt {
+  const md = markdownit({
+    html: false,
+    linkify: true,
+    breaks,
+    highlight(code, lang) {
+      const lines = highlightLines(code.replace(/\n$/, ""), lang);
+      return lines ? `<pre class="block code reply-code">${lines.join("\n")}</pre>` : "";
+    },
+  }).disable("image");
+  md.renderer.rules.link_open = (tokens, index, options, _env, self) => {
+    tokens[index].attrSet("target", "_blank");
+    tokens[index].attrSet("rel", "noopener noreferrer");
+    return self.renderToken(tokens, index, options);
+  };
+  return md;
+}
+
 // Raw HTML in replies shows as text, and images stay off so a reply cannot
 // load anything from the network.
-export const markdown = markdownit({
-  html: false,
-  linkify: true,
-  highlight(code, lang) {
-    const lines = highlightLines(code.replace(/\n$/, ""), lang);
-    return lines ? `<pre class="block code reply-code">${lines.join("\n")}</pre>` : "";
-  },
-}).disable("image");
-
-markdown.renderer.rules.link_open = (tokens, index, options, _env, self) => {
-  tokens[index].attrSet("target", "_blank");
-  tokens[index].attrSet("rel", "noopener noreferrer");
-  return self.renderToken(tokens, index, options);
-};
+export const markdown = createMarkdown(false);
+const markdownBreaks = createMarkdown(true);
 
 /** The HTML of each top-level block of a Markdown text. */
-export function renderMarkdownBlocks(text: string): string[] {
+export function renderMarkdownBlocks(text: string, breaks = false): string[] {
+  const engine = breaks ? markdownBreaks : markdown;
   const env = {};
-  const tokens = markdown.parse(text, env);
+  const tokens = engine.parse(text, env);
   const blocks: string[] = [];
   let depth = 0;
   let start = 0;
   for (let i = 0; i < tokens.length; i++) {
     depth += tokens[i].nesting;
     if (depth === 0) {
-      blocks.push(markdown.renderer.render(tokens.slice(start, i + 1), markdown.options, env));
+      blocks.push(engine.renderer.render(tokens.slice(start, i + 1), engine.options, env));
       start = i + 1;
     }
   }
   if (start < tokens.length) {
-    blocks.push(markdown.renderer.render(tokens.slice(start), markdown.options, env));
+    blocks.push(engine.renderer.render(tokens.slice(start), engine.options, env));
   }
   return blocks;
 }
