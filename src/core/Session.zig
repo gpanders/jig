@@ -2683,8 +2683,8 @@ pub const Stream = struct {
         const shown = renderCall(
             self.arena.allocator(),
             self.session,
-            call.name,
-            call.args_json,
+            owned.name,
+            owned.args_json,
         ) catch return self.failOutOfMemory();
         self.shown.append(self.arena.allocator(), shown) catch return self.failOutOfMemory();
         if (self.session.quiet) return;
