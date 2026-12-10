@@ -37,7 +37,7 @@ pub const Step = struct {
     request: []const u8 = "",
     /// Prefix of the line to wait for.
     until: []const u8,
-    /// Substring the line to wait for must also hold. Lines without it are skipped.
+    /// Substring required to match the line. Lines without it are skipped.
     with: []const u8 = "",
     /// Substring required in the matching `until` line. Without it, the run fails.
     expect: []const u8 = "",
@@ -270,7 +270,7 @@ fn send(writer: *Io.Writer, line: []const u8) !void {
     try writer.flush();
 }
 
-/// Returns the first line that starts with `prefix`.
+/// Returns the first line that starts with `prefix` and contains `part`.
 fn waitFor(reader: *Io.Reader, prefix: []const u8, part: []const u8) ![]const u8 {
     for (0..wait_lines_max) |_| {
         const line = try reader.takeDelimiterInclusive('\n');
@@ -570,6 +570,27 @@ test "exchange waits for the agent_update that ends the turn" {
     defer out.deinit();
 
     try exchange(arena_state.allocator(), &reader, &out.writer, programs[1].steps);
+}
+
+test "exchange rejects a failed ending agent_update" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const response =
+        "{\"id\":1,\"result\":{\"session\":{\"id\":\"s1\"}}}\n" ++
+        "{\"id\":2,\"result\":{}}\n" ++
+        "{\"id\":3,\"result\":{}}\n" ++
+        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
+        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"ended\":{\"reason\":\"failed\",\"time\":2}}}\n";
+    var reader: Io.Reader = .fixed(response);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try testing.expectError(
+        error.UnexpectedLine,
+        exchange(arena_state.allocator(), &reader, &out.writer, programs[1].steps),
+    );
 }
 
 test "exchange rejects an error response to subscribe" {
