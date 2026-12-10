@@ -225,11 +225,22 @@ pub const Code = struct {
     start: ?u32 = null,
     /// Set when `text` is a diff. Each line then starts with ' ', '-' or '+'.
     diff: ?Diff = null,
+    /// Highlighted 1-based line ranges and optional callout notes.
+    highlights: []const Highlight = &.{},
     text: []const u8,
 
     pub const Diff = struct {
         old_start: u32,
         new_start: u32,
+    };
+
+    pub const Highlight = struct {
+        /// 1-based starting line number.
+        start: u32,
+        /// 1-based inclusive ending line number, or null for a single line.
+        end: ?u32 = null,
+        /// Optional annotation note attached to this range.
+        note: ?[]const u8 = null,
     };
 
     pub fn jsonStringify(self: Code, json: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -245,6 +256,10 @@ pub const Code = struct {
         if (self.diff) |diff| {
             try json.objectField("diff");
             try json.write(diff);
+        }
+        if (self.highlights.len > 0) {
+            try json.objectField("highlights");
+            try json.write(self.highlights);
         }
         try json.objectField("text");
         try json.write(self.text);

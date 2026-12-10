@@ -5,36 +5,68 @@ const tools = @import("tools.zig");
 const schema = @import("schema.zig");
 
 const max_bytes = tools.content.max_image_bytes;
+const max_surface_id_bytes = 128;
 
 pub const definition = .{
     .name = "display",
     .description = std.fmt.comptimePrint(
-        \\Show visual or rich content directly to the user inline in the transcript
-        \\(such as interactive HTML visualizations, SVG diagrams, charts, or image
-        \\snapshots). Pass `path` for an existing file on disk or `content` with `mime`
-        \\for self-contained markup. Maximum payload size is {d} MB. Displayed content
-        \\is shown only to the user and does not enter model history.
+        \\Show visual or rich content directly to the user, either inline in the
+        \\transcript or on a persistent named `surface` (such as a code walkthrough,
+        \\working document, interactive HTML visualization, SVG diagram, or image).
+        \\Pass `path` for a file on disk (optionally with `start_line`, `end_line`,
+        \\and `annotations` for source code) or `content` with `mime` for inline
+        \\markup. Maximum payload size is {d} MB. Displayed content is shown only
+        \\to the user and does not enter model history.
     , .{max_bytes / (1024 * 1024)}),
     .prompt = &.{
-        "Use display to show charts, diagrams, interactive HTML visualizations, or image snapshots inline to the user.",
-        "Pass path for existing files on disk (screenshots or images) or content with mime for inline HTML or SVG.",
-        "Displayed content is visible only to the user; use read when you need to inspect an image yourself.",
+        "Use display to show charts, diagrams, HTML visualizations, documents, code walkthroughs, or images.",
+        "Omit surface for inline transcript display. Pass surface (e.g. \"walkthrough\") for a persistent side view.",
+        "Pass path for files on disk (with optional start_line, end_line, and annotations) or content with mime.",
+        "Displayed content is visible only to the user; use read when you need to inspect a file or image yourself.",
     },
     .background = .never,
     .Args = Args,
     .execute = execute,
 };
 
+const SurfaceArg = schema.String(.{
+    .description = "Optional stable id for a persistent, updatable surface (e.g. \"walkthrough\"). Omit for inline.",
+});
+
+const StartLineArg = schema.Integer(.{
+    .description = "First 1-based line to show when displaying a text or source file from `path`.",
+    .min = 1,
+});
+
+const EndLineArg = schema.Integer(.{
+    .description = "Last 1-based inclusive line to show when displaying a text or source file from `path`.",
+    .min = 1,
+});
+
+const AnnotationsArg = schema.Array(Annotation, .{
+    .description = "Highlighted line ranges and optional notes when displaying a text or source file from `path`.",
+});
+
+pub const Annotation = struct {
+    start_line: schema.Integer(.{ .description = "1-based starting line number.", .min = 1 }),
+    end_line: ?schema.Integer(.{ .description = "Optional 1-based inclusive ending line number.", .min = 1 }) = null,
+    note: ?schema.String(.{ .description = "Optional callout note for this line range." }) = null,
+};
+
 pub const Args = struct {
-    title: ?schema.String(.{ .description = "Optional heading shown above the displayed item." }) = null,
+    surface: ?SurfaceArg = null,
+    title: ?schema.String(.{ .description = "Optional heading shown above the displayed item or surface." }) = null,
     path: ?schema.String(.{
-        .description = "Path to an existing file on disk (PNG, JPEG, GIF, WebP, SVG, HTML, or text).",
+        .description = "Path to a file on disk (code, Markdown, diff, HTML, SVG, PNG, JPEG, GIF, WebP, or text).",
     }) = null,
+    start_line: ?StartLineArg = null,
+    end_line: ?EndLineArg = null,
+    annotations: ?AnnotationsArg = null,
     content: ?schema.String(.{
-        .description = "Inline payload to display (for example self-contained HTML or SVG). Requires `mime`.",
+        .description = "Inline payload to display (for example HTML, SVG, or Markdown). Requires `mime`.",
     }) = null,
     mime: ?schema.String(.{
-        .description = "MIME type (e.g. `text/html`, `image/svg+xml`). Required with `content`; optional with `path`.",
+        .description = "MIME type (e.g. `text/html`, `image/svg+xml`, `text/markdown`). Required with `content`.",
     }) = null,
     caption: ?schema.String(.{
         .description = "Short plain-text summary shown as fallback when a UI cannot render the rich format.",
@@ -43,12 +75,14 @@ pub const Args = struct {
 
 pub const Output = struct {
     text: []const u8,
+    surface: ?[]const u8 = null,
     title: ?[]const u8 = null,
     mime: []const u8,
     bytes: usize,
 };
 
 pub const Data = struct {
+    surface: ?[]const u8 = null,
     title: ?[]const u8 = null,
     mime: []const u8,
     bytes: usize,
@@ -56,108 +90,285 @@ pub const Data = struct {
 
 pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     return .{
+        .surface = output.surface,
         .title = output.title,
         .mime = output.mime,
         .bytes = output.bytes,
     };
 }
 
+const ResolvedPayload = struct {
+    mime: []const u8,
+    data: []const u8,
+    default_title: ?[]const u8 = null,
+    default_caption: ?[]const u8 = null,
+};
+
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const sink = ctx.display orelse return fail("display is not available here", ctx, arena, .{});
+    const surface = try parseSurfaceId(ctx, arena, args.surface);
     const has_path = args.path != null and args.path.?.value.len > 0;
     const has_content = args.content != null and args.content.?.value.len > 0;
     if (has_path == has_content) {
         return fail("provide either path or content, not both", ctx, arena, .{});
     }
-
-    const title: ?[]const u8 = if (args.title) |t| (if (t.value.len > 0) t.value else null) else null;
-    var mime: []const u8 = "";
-    var data: []const u8 = "";
-    var default_caption: ?[]const u8 = title;
-
-    if (has_path) {
-        const raw_path = args.path.?.value;
-        const path = try ctx.resolve(arena, raw_path);
-        try tools.permit(ctx, arena, .read, path);
-        const cwd = std.Io.Dir.cwd();
-        const stat = cwd.statFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-        if (stat.kind != .file) return fail("{s}: not a regular file", ctx, arena, .{path});
-        if (stat.size > max_bytes) {
-            const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
-            return fail(
-                "{s}: file is {d:.1} MB, exceeding the {d} MB display limit",
-                ctx,
-                arena,
-                .{ path, megabytes, max_bytes / (1024 * 1024) },
-            );
-        }
-        const file = cwd.openFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-        defer file.close(ctx.io);
-        var reader = file.reader(ctx.io, try arena.alloc(u8, 16384));
-        data = reader.interface.allocRemaining(arena, .limited(max_bytes + 1)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return fail(
-                "{s}: file grew past the {d} MB display limit",
-                ctx,
-                arena,
-                .{ path, max_bytes / (1024 * 1024) },
-            ),
-            error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err orelse error.ReadFailed),
-        };
-        if (data.len > max_bytes) {
-            return fail("{s}: file exceeds the {d} MB display limit", ctx, arena, .{ path, max_bytes / (1024 * 1024) });
-        }
-        mime = if (args.mime) |m|
-            (if (m.value.len > 0) m.value else detectMime(path, data) orelse "")
-        else
-            detectMime(path, data) orelse "";
-        if (mime.len == 0) {
-            return fail("{s}: could not determine MIME type; specify mime", ctx, arena, .{path});
-        }
-        if (!isValidMime(mime)) return fail("invalid MIME type: {s}", ctx, arena, .{mime});
-        if (!isBinaryImageMime(mime) and !isValidTextPayload(data)) {
-            return fail("{s}: binary content requires an image MIME type", ctx, arena, .{path});
-        }
-        if (default_caption == null) default_caption = std.Io.Dir.path.basename(path);
-    } else {
-        data = args.content.?.value;
-        if (data.len > max_bytes) {
-            return fail("content exceeds the {d} MB display limit", ctx, arena, .{max_bytes / (1024 * 1024)});
-        }
-        mime = if (args.mime) |m| m.value else "";
-        if (mime.len == 0) return fail("mime is required when displaying inline content", ctx, arena, .{});
-        if (!isValidMime(mime)) return fail("invalid MIME type: {s}", ctx, arena, .{mime});
-        if (isBinaryImageMime(mime)) {
-            return fail("binary image MIME types require path instead of inline content", ctx, arena, .{});
-        }
-        if (!isValidTextPayload(data)) {
-            return fail("inline content must be valid UTF-8 without NUL bytes", ctx, arena, .{});
-        }
+    const has_slice_args = args.start_line != null or args.end_line != null or args.annotations != null;
+    if (has_slice_args and !has_path) {
+        return fail("start_line, end_line, and annotations require path", ctx, arena, .{});
     }
 
+    const payload = if (has_path)
+        try loadPathPayload(ctx, arena, args)
+    else
+        try loadInlinePayload(ctx, arena, args);
+
+    const explicit_title: ?[]const u8 = if (args.title) |t| (if (t.value.len > 0) t.value else null) else null;
+    const title: ?[]const u8 = explicit_title orelse payload.default_title;
+    const default_caption: ?[]const u8 = title orelse payload.default_caption;
     const caption: ?[]const u8 = if (args.caption) |c|
         (if (c.value.len > 0) c.value else default_caption)
     else
         default_caption;
 
     sink.emit(sink.ctx, .{
+        .surface = surface,
         .title = title,
-        .mime = mime,
-        .data = data,
+        .mime = payload.mime,
+        .data = payload.data,
         .caption = caption,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail("display failed: {s}", ctx, arena, .{@errorName(err)}),
     };
 
-    const size = try tools.sizeText(arena, data.len);
-    const label = title orelse caption orelse mime;
+    const size = try tools.sizeText(arena, payload.data.len);
+    const label = title orelse caption orelse payload.mime;
+    const text = if (surface) |id|
+        try arena.print("Displayed {s} on surface {s} ({s}, {s}).", .{ label, id, payload.mime, size })
+    else
+        try arena.print("Displayed {s} ({s}, {s}).", .{ label, payload.mime, size });
     return .{
-        .text = try arena.print("Displayed {s} ({s}, {s}).", .{ label, mime, size }),
+        .text = text,
+        .surface = surface,
         .title = title,
-        .mime = mime,
-        .bytes = data.len,
+        .mime = payload.mime,
+        .bytes = payload.data.len,
     };
+}
+
+fn parseSurfaceId(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    raw: ?SurfaceArg,
+) !?[]const u8 {
+    const field = raw orelse return null;
+    const trimmed = std.mem.trim(u8, field.value, &std.ascii.whitespace);
+    if (trimmed.len == 0) return fail("surface id must not be empty", ctx, arena, .{});
+    if (trimmed.len > max_surface_id_bytes) {
+        return fail("surface id exceeds {d} bytes", ctx, arena, .{max_surface_id_bytes});
+    }
+    for (trimmed) |c| {
+        if (c < 0x20 or c == 0x7f) return fail("surface id must not contain control characters", ctx, arena, .{});
+    }
+    return trimmed;
+}
+
+fn loadPathPayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !ResolvedPayload {
+    const raw_path = args.path.?.value;
+    const path = try ctx.resolve(arena, raw_path);
+    try tools.permit(ctx, arena, .read, path);
+    const raw_bytes = try readFileBytes(ctx, arena, path);
+
+    const explicit_mime: []const u8 = if (args.mime) |m| m.value else "";
+    const has_slice_args = args.start_line != null or args.end_line != null or args.annotations != null;
+    if (has_slice_args) {
+        if (explicit_mime.len > 0 and !std.mem.eql(u8, explicit_mime, tools.content.mime_code)) {
+            return fail("start_line, end_line, and annotations produce code output; omit mime", ctx, arena, .{});
+        }
+        return try buildCodePayload(ctx, arena, raw_path, path, raw_bytes, args);
+    }
+
+    const detected = detectMime(path, raw_bytes);
+    if (explicit_mime.len == 0 and detected == null) {
+        if (detectCodeLanguage(path) != null) {
+            return try buildCodePayload(ctx, arena, raw_path, path, raw_bytes, args);
+        }
+        return fail("{s}: could not determine MIME type; specify mime", ctx, arena, .{path});
+    }
+
+    const mime = if (explicit_mime.len > 0) explicit_mime else detected.?;
+    if (!isValidMime(mime)) return fail("invalid MIME type: {s}", ctx, arena, .{mime});
+    if (!isBinaryImageMime(mime) and !isValidTextPayload(raw_bytes)) {
+        return fail("{s}: binary content requires an image MIME type", ctx, arena, .{path});
+    }
+    return .{
+        .mime = mime,
+        .data = raw_bytes,
+        .default_caption = std.Io.Dir.path.basename(path),
+    };
+}
+
+fn readFileBytes(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const stat = cwd.statFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
+    if (stat.kind != .file) return fail("{s}: not a regular file", ctx, arena, .{path});
+    if (stat.size > max_bytes) {
+        const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
+        return fail(
+            "{s}: file is {d:.1} MB, exceeding the {d} MB display limit",
+            ctx,
+            arena,
+            .{ path, megabytes, max_bytes / (1024 * 1024) },
+        );
+    }
+    const file = cwd.openFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
+    defer file.close(ctx.io);
+    var reader = file.reader(ctx.io, try arena.alloc(u8, 16384));
+    const data = reader.interface.allocRemaining(arena, .limited(max_bytes + 1)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return fail(
+            "{s}: file grew past the {d} MB display limit",
+            ctx,
+            arena,
+            .{ path, max_bytes / (1024 * 1024) },
+        ),
+        error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err orelse error.ReadFailed),
+    };
+    if (data.len > max_bytes) {
+        return fail("{s}: file exceeds the {d} MB display limit", ctx, arena, .{ path, max_bytes / (1024 * 1024) });
+    }
+    return data;
+}
+
+fn buildCodePayload(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    raw_path: []const u8,
+    resolved_path: []const u8,
+    raw_bytes: []const u8,
+    args: Args,
+) !ResolvedPayload {
+    if (!isValidTextPayload(raw_bytes)) {
+        return fail("{s}: binary files cannot be displayed as code", ctx, arena, .{resolved_path});
+    }
+    const sliced = try sliceLines(ctx, arena, resolved_path, raw_bytes, args.start_line, args.end_line);
+    const highlights = try buildHighlights(ctx, arena, args.annotations);
+    const code: tools.content.Code = .{
+        .language = detectCodeLanguage(resolved_path) orelse "",
+        .start = sliced.start_line,
+        .highlights = highlights,
+        .text = sliced.text,
+    };
+    const encoded = try std.json.Stringify.valueAlloc(arena, code, .{});
+    const label = if (args.start_line != null or args.end_line != null)
+        try arena.print("{s}:{d}-{d}", .{ raw_path, sliced.start_line, sliced.end_line })
+    else
+        raw_path;
+    return .{
+        .mime = tools.content.mime_code,
+        .data = encoded,
+        .default_title = label,
+        .default_caption = label,
+    };
+}
+
+const LineSlice = struct {
+    start_line: u32,
+    end_line: u32,
+    text: []const u8,
+};
+
+fn sliceLines(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    raw_bytes: []const u8,
+    start_opt: ?StartLineArg,
+    end_opt: ?EndLineArg,
+) !LineSlice {
+    const start_raw: i64 = if (start_opt) |s| s.value else 1;
+    if (start_raw < 1 or start_raw > std.math.maxInt(u32)) {
+        return fail("start_line must be a positive integer", ctx, arena, .{});
+    }
+    const start_line: u32 = @intCast(start_raw);
+    const end_limit: ?u32 = if (end_opt) |e| blk: {
+        if (e.value < start_raw or e.value > std.math.maxInt(u32)) {
+            return fail("end_line must be >= start_line", ctx, arena, .{});
+        }
+        break :blk @intCast(e.value);
+    } else null;
+
+    var out: std.ArrayList(u8) = .empty;
+    var line_no: u32 = 0;
+    var matched_end: u32 = 0;
+    var pos: usize = 0;
+    while (pos < raw_bytes.len) {
+        line_no += 1;
+        const nl = std.mem.findScalarPos(u8, raw_bytes, pos, '\n');
+        const line_end = nl orelse raw_bytes.len;
+        var line = raw_bytes[pos..line_end];
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        if (line_no >= start_line and (end_limit == null or line_no <= end_limit.?)) {
+            try out.appendSlice(arena, line);
+            try out.append(arena, '\n');
+            matched_end = line_no;
+        }
+        if (end_limit != null and line_no >= end_limit.?) break;
+        pos = if (nl) |idx| idx + 1 else raw_bytes.len;
+    }
+
+    if (line_no == 0) {
+        if (start_line > 1) {
+            return fail("{s}: start_line {d} exceeds file length (0 lines)", ctx, arena, .{ path, start_line });
+        }
+        return .{ .start_line = 1, .end_line = 1, .text = "" };
+    }
+    if (matched_end == 0) {
+        return fail("{s}: start_line {d} exceeds file length ({d} lines)", ctx, arena, .{ path, start_line, line_no });
+    }
+    return .{ .start_line = start_line, .end_line = matched_end, .text = out.items };
+}
+
+fn buildHighlights(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    raw: ?AnnotationsArg,
+) ![]const tools.content.Code.Highlight {
+    const field = raw orelse return &.{};
+    if (field.items.len == 0) return &.{};
+    const list = try arena.alloc(tools.content.Code.Highlight, field.items.len);
+    for (field.items, 0..) |ann, idx| {
+        if (ann.start_line.value < 1 or ann.start_line.value > std.math.maxInt(u32)) {
+            return fail("annotation start_line must be a positive integer", ctx, arena, .{});
+        }
+        const start_l: u32 = @intCast(ann.start_line.value);
+        const end_l: ?u32 = if (ann.end_line) |e| blk: {
+            if (e.value < ann.start_line.value or e.value > std.math.maxInt(u32)) {
+                return fail("annotation end_line must be >= start_line", ctx, arena, .{});
+            }
+            break :blk @intCast(e.value);
+        } else null;
+        const note: ?[]const u8 = if (ann.note) |n| (if (n.value.len > 0) n.value else null) else null;
+        list[idx] = .{ .start = start_l, .end = end_l, .note = note };
+    }
+    return list;
+}
+
+fn loadInlinePayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !ResolvedPayload {
+    const data = args.content.?.value;
+    if (data.len > max_bytes) {
+        return fail("content exceeds the {d} MB display limit", ctx, arena, .{max_bytes / (1024 * 1024)});
+    }
+    const mime = if (args.mime) |m| m.value else "";
+    if (mime.len == 0) return fail("mime is required when displaying inline content", ctx, arena, .{});
+    if (!isValidMime(mime)) return fail("invalid MIME type: {s}", ctx, arena, .{mime});
+    if (isBinaryImageMime(mime)) {
+        return fail("binary image MIME types require path instead of inline content", ctx, arena, .{});
+    }
+    if (!isValidTextPayload(data)) {
+        return fail("inline content must be valid UTF-8 without NUL bytes", ctx, arena, .{});
+    }
+    return .{ .mime = mime, .data = data };
 }
 
 pub fn renderCall(
@@ -165,9 +376,20 @@ pub fn renderCall(
     ctx: tools.RenderContext,
     args: Args,
 ) std.mem.Allocator.Error!tools.RenderedCall {
-    if (args.title) |t| if (t.value.len > 0) return .{ .summary = try tools.content.text(arena, t.value) };
-    if (args.path) |p| if (p.value.len > 0) return .{ .summary = try tools.content.text(arena, ctx.path(p.value)) };
-    if (args.mime) |m| if (m.value.len > 0) return .{ .summary = try tools.content.text(arena, m.value) };
+    const surface: ?[]const u8 = if (args.surface) |s| (if (s.value.len > 0) s.value else null) else null;
+    const label: ?[]const u8 = if (args.title) |t|
+        (if (t.value.len > 0) t.value else null)
+    else if (args.path) |p|
+        (if (p.value.len > 0) ctx.path(p.value) else null)
+    else if (args.mime) |m|
+        (if (m.value.len > 0) m.value else null)
+    else
+        null;
+    if (surface) |id| {
+        const text = if (label) |l| try arena.print("{s}: {s}", .{ id, l }) else id;
+        return .{ .summary = try tools.content.text(arena, text) };
+    }
+    if (label) |l| return .{ .summary = try tools.content.text(arena, l) };
     return .{ .summary = &.{} };
 }
 
@@ -224,6 +446,50 @@ fn detectMime(path: []const u8, bytes: []const u8) ?[]const u8 {
     return null;
 }
 
+fn detectCodeLanguage(path: []const u8) ?[]const u8 {
+    const base = std.Io.Dir.path.basename(path);
+    if (std.ascii.eqlIgnoreCase(base, "Makefile") or std.ascii.eqlIgnoreCase(base, "GNUmakefile")) return "makefile";
+    if (std.ascii.eqlIgnoreCase(base, "Dockerfile")) return "dockerfile";
+    const ext = std.Io.Dir.path.extension(base);
+    if (ext.len <= 1) return null;
+    const raw = ext[1..];
+    const table = [_]struct { ext: []const u8, lang: []const u8 }{
+        .{ .ext = "zig", .lang = "zig" },
+        .{ .ext = "ts", .lang = "typescript" },
+        .{ .ext = "tsx", .lang = "tsx" },
+        .{ .ext = "js", .lang = "javascript" },
+        .{ .ext = "jsx", .lang = "jsx" },
+        .{ .ext = "mjs", .lang = "javascript" },
+        .{ .ext = "cjs", .lang = "javascript" },
+        .{ .ext = "svelte", .lang = "svelte" },
+        .{ .ext = "lua", .lang = "lua" },
+        .{ .ext = "py", .lang = "python" },
+        .{ .ext = "rs", .lang = "rust" },
+        .{ .ext = "go", .lang = "go" },
+        .{ .ext = "c", .lang = "c" },
+        .{ .ext = "h", .lang = "c" },
+        .{ .ext = "cpp", .lang = "cpp" },
+        .{ .ext = "cc", .lang = "cpp" },
+        .{ .ext = "hpp", .lang = "cpp" },
+        .{ .ext = "sh", .lang = "bash" },
+        .{ .ext = "bash", .lang = "bash" },
+        .{ .ext = "zsh", .lang = "bash" },
+        .{ .ext = "css", .lang = "css" },
+        .{ .ext = "sql", .lang = "sql" },
+        .{ .ext = "yaml", .lang = "yaml" },
+        .{ .ext = "yml", .lang = "yaml" },
+        .{ .ext = "toml", .lang = "toml" },
+        .{ .ext = "zon", .lang = "zig" },
+        .{ .ext = "rb", .lang = "ruby" },
+        .{ .ext = "java", .lang = "java" },
+        .{ .ext = "xml", .lang = "xml" },
+    };
+    for (table) |entry| {
+        if (std.ascii.eqlIgnoreCase(raw, entry.ext)) return entry.lang;
+    }
+    return null;
+}
+
 fn fail(
     comptime fmt: []const u8,
     ctx: tools.Context,
@@ -239,6 +505,7 @@ const Latch = @import("../base/Latch.zig");
 
 const Recorder = struct {
     gpa: std.mem.Allocator,
+    surface: ?[]u8 = null,
     title: ?[]u8 = null,
     mime: ?[]u8 = null,
     data: ?[]u8 = null,
@@ -246,10 +513,12 @@ const Recorder = struct {
     calls: usize = 0,
 
     fn reset(self: *Recorder) void {
+        if (self.surface) |v| self.gpa.free(v);
         if (self.title) |v| self.gpa.free(v);
         if (self.mime) |v| self.gpa.free(v);
         if (self.data) |v| self.gpa.free(v);
         if (self.caption) |v| self.gpa.free(v);
+        self.surface = null;
         self.title = null;
         self.mime = null;
         self.data = null;
@@ -264,6 +533,7 @@ const Recorder = struct {
     fn emit(raw: *anyopaque, item: tools.Display.Item) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(raw));
         self.reset();
+        self.surface = if (item.surface) |v| try self.gpa.dupe(u8, v) else null;
         self.title = if (item.title) |v| try self.gpa.dupe(u8, v) else null;
         self.mime = try self.gpa.dupe(u8, item.mime);
         self.data = try self.gpa.dupe(u8, item.data);
@@ -361,5 +631,74 @@ test "display rejects missing or conflicting inputs" {
         .content = .{ .value = "\xff\xfe" },
         .mime = .{ .value = "text/plain" },
     }));
+    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+        .surface = .{ .value = "   " },
+        .content = .{ .value = "hi" },
+        .mime = .{ .value = "text/plain" },
+    }));
+    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+        .content = .{ .value = "hi" },
+        .mime = .{ .value = "text/plain" },
+        .start_line = .{ .value = 1 },
+    }));
     try testing.expectEqual(@as(usize, 0), rec.calls);
+}
+
+test "display emits code slices with annotations on a named surface" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "demo.zig",
+        .data = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+    });
+
+    var latch: Latch = .{};
+    var rec: Recorder = .{ .gpa = testing.allocator };
+    defer rec.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ctx: tools.Context = .{
+        .io = io,
+        .environ = .empty,
+        .abort = &latch,
+        .display = .{ .ctx = &rec, .emit = Recorder.emit },
+        .metadata = .{ .cwd = root },
+    };
+
+    const anns = [_]Annotation{
+        .{
+            .start_line = .{ .value = 2 },
+            .end_line = .{ .value = 3 },
+            .note = .{ .value = "Core values" },
+        },
+    };
+    const out = try execute(ctx, arena, .{
+        .surface = .{ .value = "walkthrough" },
+        .path = .{ .value = "demo.zig" },
+        .start_line = .{ .value = 2 },
+        .end_line = .{ .value = 3 },
+        .annotations = .{ .items = &anns },
+    });
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+    try testing.expectEqualStrings("walkthrough", rec.surface.?);
+    try testing.expectEqualStrings("demo.zig:2-3", rec.title.?);
+    try testing.expectEqualStrings(tools.content.mime_code, rec.mime.?);
+    try testing.expectEqualStrings("walkthrough", out.surface.?);
+    try testing.expect(std.mem.find(u8, out.text, "surface walkthrough") != null);
+
+    const parsed = try std.json.parseFromSlice(tools.content.Code, testing.allocator, rec.data.?, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("zig", parsed.value.language);
+    try testing.expectEqual(@as(?u32, 2), parsed.value.start);
+    try testing.expectEqualStrings("const b = 2;\nconst c = 3;\n", parsed.value.text);
+    try testing.expectEqual(@as(usize, 1), parsed.value.highlights.len);
+    try testing.expectEqual(@as(u32, 2), parsed.value.highlights[0].start);
+    try testing.expectEqual(@as(?u32, 3), parsed.value.highlights[0].end);
+    try testing.expectEqualStrings("Core values", parsed.value.highlights[0].note.?);
 }

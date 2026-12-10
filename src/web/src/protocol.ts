@@ -39,6 +39,8 @@ export interface Compaction { tokens_before: number; tokens_after: number; elaps
 
 export interface Display { parts: Array<Part>; time: number }
 
+export interface Surface { id: string; agent: string; title: string; parts: Array<Part>; version: number; updated_ms: number }
+
 export interface Selection { agent: string; model: string; level: Level | null }
 
 export type Level = "off" | "low" | "medium" | "high" | "max";
@@ -105,7 +107,7 @@ export interface StatusRequest { agent?: string | null; details?: boolean; agent
 
 export interface Attached { options: unknown; snapshot: Snapshot }
 
-export interface Snapshot { session: Session; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
+export interface Snapshot { session: Session; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; surfaces: Array<Surface>; usage: UsageReport | null }
 
 export interface Session { id: string; model: string; level: Level | null; cwd: string; models: Array<SessionChoice>; vars: unknown }
 
@@ -131,9 +133,11 @@ export type LiveState = "working" | "idle" | "blocked" | "error";
 
 export interface LiveStatus { state: LiveState; activity: string | null }
 
-export interface Code { language?: string; start?: number | null; diff?: CodeDiff | null; text: string }
+export interface Code { language?: string; start?: number | null; diff?: CodeDiff | null; highlights?: Array<CodeHighlight>; text: string }
 
 export interface CodeDiff { old_start: number; new_start: number }
+
+export interface CodeHighlight { start: number; end: number | null; note: string | null }
 
 export interface Notifications {
   replay_start: ReplayStart;
@@ -155,6 +159,7 @@ export interface Notifications {
   compaction: Compaction;
   event: { source: string; text: string; body: Array<Part> };
   display: Display;
+  surface_update: Surface;
   session: { id: string; cwd: string };
   selection: Selection;
   models: Array<SessionChoice>;

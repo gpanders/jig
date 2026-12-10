@@ -486,6 +486,28 @@ test "every message is one line and reads back as the same message" {
             }},
             .time = 1_794_000_000_999,
         } },
+        .{ .surface_update = .{
+            .id = "walkthrough",
+            .agent = "s/1",
+            .title = "src/core/Loop.zig",
+            .parts = &.{.{
+                .title = "src/core/Loop.zig",
+                .bundle = .{ .entries = &.{
+                    .{ .mime = protocol.ui_content.mime_code, .value = .{ .code = .{
+                        .language = "zig",
+                        .start = 10,
+                        .highlights = &.{
+                            .{ .start = 11, .end = 12, .note = "Drain loop" },
+                            .{ .start = 14 },
+                        },
+                        .text = "const a = 1;\nconst b = 2;\n",
+                    } } },
+                    .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "src/core/Loop.zig" } },
+                } },
+            }},
+            .version = 3,
+            .updated_ms = 1_794_000_001_000,
+        } },
         .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
         .{ .session = .{ .id = "", .cwd = "/" } },
         .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },

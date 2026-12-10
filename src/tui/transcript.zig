@@ -515,6 +515,7 @@ pub const Transcript = struct {
             .actions,
             .dialog_open,
             .dialog_close,
+            .surface_update,
             .agent_start,
             .agent_update,
             .job_start,

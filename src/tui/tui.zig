@@ -1365,6 +1365,7 @@ pub const Tui = struct {
                         if (had_pending) try self.showChrome();
                     },
                     .dialog_close => |id| self.dialogs.close(.core, id),
+                    .surface_update => update.deinit(self.gpa),
                     .agent_start, .agent_update => |snapshot| try self.useAgent(snapshot),
                     .job_start => |job| try self.onJobStart(job),
                     .job_end => |ended| self.onJobEnd(ended),

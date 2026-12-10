@@ -392,6 +392,7 @@ pub const Display = struct {
     emit: *const fn (ctx: *anyopaque, item: Item) anyerror!void,
 
     pub const Item = struct {
+        surface: ?[]const u8 = null,
         title: ?[]const u8 = null,
         mime: []const u8,
         data: []const u8,

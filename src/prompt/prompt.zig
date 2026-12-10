@@ -478,11 +478,13 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         \\## display
         \\
     ++
-        "\n- Use display to show charts, diagrams, interactive HTML visualizations, or image snapshots inline to " ++
-        "the user.\n" ++
-        "- Pass path for existing files on disk (screenshots or images) or content with mime for inline HTML or " ++
-        "SVG.\n" ++
-        "- Displayed content is visible only to the user; use read when you need to inspect an image yourself.\n\n" ++
+        "\n- Use display to show charts, diagrams, HTML visualizations, documents, code walkthroughs, or images.\n" ++
+        "- Omit surface for inline transcript display. Pass surface (e.g. \"walkthrough\") for a persistent " ++
+        "side view.\n" ++
+        "- Pass path for files on disk (with optional start_line, end_line, and annotations) or content with " ++
+        "mime.\n" ++
+        "- Displayed content is visible only to the user; use read when you need to inspect a file or image " ++
+        "yourself.\n\n" ++
         \\## edit
         \\
         \\- Read the file first, and copy old from what you read, without the line numbers.

@@ -79,6 +79,8 @@ pub const Core = struct {
     place_builder: ?Place.Builder,
     problems: []const Problem,
     startup_events: []const Notice,
+    /// Persistent surfaces hydrated from a resumed journal for the loop's initial snapshot.
+    initial_surfaces: []const protocol.Surface = &.{},
     /// The loop changes it, `full_names` and the selections of `sessions`
     /// together while it holds `status_lock`. Other tasks read them while
     /// they hold it.
@@ -527,6 +529,8 @@ pub const Core = struct {
         vars: ?*Vars = null,
         /// Persisted variables loaded from a resumed journal as a JSON object.
         initial_vars: []const u8 = "",
+        /// Persisted surfaces loaded from a resumed journal before artifact hydration.
+        initial_surfaces: []const Journal.LoadedSurface = &.{},
         /// Runs the functions of extension actions.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
@@ -772,6 +776,8 @@ pub const Core = struct {
         errdefer self.owned_vars.deinit();
         if (self.vars.load(io) == null) _ = self.vars.swap(io, &self.owned_vars);
         if (options.initial_vars.len > 0) try self.vars.load(io).?.seedFromJson(options.initial_vars);
+        self.initial_surfaces = try hydrateInitialSurfaces(gpa, io, options.session_dir, sid, options.initial_surfaces);
+        errdefer freeSurfaces(gpa, self.initial_surfaces);
         self.current_first_place = &self.first_place;
         const root_title = try gpa.dupe(u8, options.title);
         errdefer gpa.free(root_title);
@@ -1978,6 +1984,7 @@ pub const Core = struct {
         if (self.currentVars()) |vars| vars.setChanged(null);
         self.owned_vars.deinit();
         owned_mem.deinit(self.gpa, self.attached_uis);
+        freeSurfaces(self.gpa, self.initial_surfaces);
         self.root.deinit();
         self.store.deinit();
         self.gpa.free(self.id);
@@ -1996,6 +2003,49 @@ pub const Core = struct {
         }
         self.confirms.deinit(self.gpa);
         self.gpa.destroy(self);
+    }
+
+    fn hydrateInitialSurfaces(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        session_dir: ?std.Io.Dir,
+        sid: []const u8,
+        loaded: []const Journal.LoadedSurface,
+    ) std.mem.Allocator.Error![]const protocol.Surface {
+        if (loaded.len == 0) return &.{};
+        var out: std.ArrayList(protocol.Surface) = .empty;
+        errdefer {
+            for (out.items) |item| item.deinit(gpa);
+            out.deinit(gpa);
+        }
+        for (loaded) |item| {
+            const hydrated = try Journal.hydrateDisplayParts(gpa, io, session_dir, sid, item.parts);
+            if (hydrated.len == 0) {
+                tools.content.deinitBody(gpa, hydrated);
+                continue;
+            }
+            errdefer tools.content.deinitBody(gpa, hydrated);
+            const id = try gpa.dupe(u8, item.id);
+            errdefer gpa.free(id);
+            const agent: []const u8 = if (item.agent.len > 0) try gpa.dupe(u8, item.agent) else "";
+            errdefer if (agent.len > 0) gpa.free(agent);
+            const title: []const u8 = if (item.title.len > 0) try gpa.dupe(u8, item.title) else "";
+            errdefer if (title.len > 0) gpa.free(title);
+            try out.append(gpa, .{
+                .id = id,
+                .agent = agent,
+                .title = title,
+                .parts = hydrated,
+                .version = item.version,
+                .updated_ms = item.updated_ms,
+            });
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    fn freeSurfaces(gpa: std.mem.Allocator, list: []const protocol.Surface) void {
+        for (list) |item| item.deinit(gpa);
+        if (list.len > 0) gpa.free(list);
     }
 
     pub fn actionsChanged(ctx: *anyopaque) void {
@@ -22631,6 +22681,149 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         try testing.expect(replayed.parts[0].bundle.get("image/png") != null);
         try testing.expectEqualStrings("Summary", replayed.parts[0].bundle.plain().?);
     }
+}
+
+test "display with surface broadcasts surface_update, snapshots on attach, and restores from journal" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "demo.zig",
+        .data = "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+    });
+
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, root);
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        const reg = builder.registry();
+
+        const call1: ToolCall = .{
+            .id = "c-surf-1",
+            .name = "display",
+            .args_json = "{\"surface\":\"walkthrough\",\"path\":\"demo.zig\"," ++
+                "\"start_line\":1,\"end_line\":2," ++
+                "\"annotations\":[{\"start_line\":2,\"note\":\"Step 1\"}]}",
+        };
+        const call2: ToolCall = .{
+            .id = "c-surf-2",
+            .name = "display",
+            .args_json = "{\"surface\":\"walkthrough\",\"title\":\"Notes\"," ++
+                "\"mime\":\"text/markdown\",\"content\":\"# Updated\"}",
+        };
+
+        var options = testOptions(&.{});
+        options.cwd = root;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        options.registry = &reg;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{call1} },
+            .{ .calls = &.{call2} },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+
+        var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer ui_log.deinit();
+        const ui_link = try harness.core.connect(ui_log.deliveries(), null);
+        defer ui_link.close();
+        const ui_accept = try testing.allocator.alloc([]const u8, 2);
+        ui_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_code);
+        ui_accept[1] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
+        try testing.expect(ui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = ui_accept } } }));
+        try ui_log.waitFor(.response, 1);
+
+        try harness.run("walk me through");
+        try ui_log.waitFor(.surface_update, 2);
+        ui_log.collect();
+
+        var updates: usize = 0;
+        for (ui_log.events.items) |ev| {
+            try testing.expect(ev != .display);
+            if (ev == .surface_update) {
+                updates += 1;
+                try testing.expectEqualStrings("walkthrough", ev.surface_update.id);
+                try testing.expectEqual(@as(u64, updates), ev.surface_update.version);
+                if (updates == 1) {
+                    const code = ev.surface_update.parts[0].bundle.get(tools.content.mime_code).?.code;
+                    try testing.expectEqualStrings("zig", code.language);
+                    try testing.expectEqual(@as(?u32, 1), code.start);
+                    try testing.expectEqual(@as(usize, 1), code.highlights.len);
+                    try testing.expectEqualStrings("Step 1", code.highlights[0].note.?);
+                } else if (updates == 2) {
+                    try testing.expectEqualStrings("Notes", ev.surface_update.title);
+                    try testing.expectEqualStrings(
+                        "# Updated",
+                        ev.surface_update.parts[0].bundle.get(tools.content.mime_markdown).?.text,
+                    );
+                }
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), updates);
+
+        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer next.deinit();
+        const next_link = try harness.core.connect(next.deliveries(), null);
+        defer next_link.close();
+        const next_accept = try testing.allocator.alloc([]const u8, 1);
+        next_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
+        try testing.expect(next_link.requests().send(.{
+            .id = 0,
+            .method = .{ .attach = .{ .accept = next_accept } },
+        }));
+        try next.waitFor(.response, 1);
+        next.collect();
+        const attached = next.events.items[0].response.outcome.result.attach;
+        try testing.expectEqual(@as(usize, 1), attached.snapshot.surfaces.len);
+        const snap = attached.snapshot.surfaces[0];
+        try testing.expectEqualStrings("walkthrough", snap.id);
+        try testing.expectEqual(@as(u64, 2), snap.version);
+        try testing.expectEqualStrings("Notes", snap.title);
+        try testing.expectEqualStrings("# Updated", snap.parts[0].bundle.get(tools.content.mime_markdown).?.text);
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    try testing.expectEqualStrings("walkthrough", loaded.surfaces[0].id);
+    try testing.expectEqual(@as(u64, 2), loaded.surfaces[0].version);
+
+    var options2 = testOptions(&.{});
+    options2.cwd = root;
+    options2.session_dir = tmp.dir;
+    options2.initial_surfaces = loaded.surfaces;
+
+    var harness2: Harness = undefined;
+    try harness2.initOptions(io, &.{}, options2);
+    defer harness2.deinit();
+
+    var restored: EventLog = .{ .io = io, .skip = helpers.isState };
+    defer restored.deinit();
+    const rlink = try harness2.core.connect(restored.deliveries(), null);
+    defer rlink.close();
+    const raccept = try testing.allocator.alloc([]const u8, 1);
+    raccept[0] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
+    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+    try restored.waitFor(.response, 1);
+    restored.collect();
+    const attach2 = restored.events.items[0].response.outcome.result.attach;
+    try testing.expectEqual(@as(usize, 1), attach2.snapshot.surfaces.len);
+    const surf = attach2.snapshot.surfaces[0];
+    try testing.expectEqualStrings("walkthrough", surf.id);
+    try testing.expectEqual(@as(u64, 2), surf.version);
+    try testing.expectEqualStrings("Notes", surf.title);
+    try testing.expectEqualStrings("# Updated", surf.parts[0].bundle.get(tools.content.mime_markdown).?.text);
 }
 
 test "concurrent jig.parallel display calls record cleanly without races" {

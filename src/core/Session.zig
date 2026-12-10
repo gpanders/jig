@@ -581,6 +581,21 @@ pub fn recordDisplay(self: *Session, parts: []const Journal.Display.Part, time: 
     _ = self.recordEntry(if (self.recorder()) |journal| journal.display(parts, time) else null);
 }
 
+/// Records a persistent surface update on the single-writer session owner.
+pub fn recordSurface(
+    self: *Session,
+    surface_id: []const u8,
+    agent: []const u8,
+    title: []const u8,
+    parts: []const Journal.Display.Part,
+    time: i64,
+) void {
+    _ = self.recordEntry(if (self.recorder()) |journal|
+        journal.surface(surface_id, agent, title, parts, time)
+    else
+        null);
+}
+
 fn hasCompacted(self: *const Session) bool {
     return self.history.len > 0 and self.history.items(.message)[0] == .summary;
 }
@@ -1444,7 +1459,9 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     const display_targets = [_][]const u8{ "image/png", tools.content.mime_markdown };
     const native_display = std.mem.eql(u8, item.mime, "image/png") or
         std.mem.eql(u8, item.mime, tools.content.mime_markdown) or
-        std.mem.eql(u8, item.mime, tools.content.mime_plain);
+        std.mem.eql(u8, item.mime, tools.content.mime_plain) or
+        std.mem.eql(u8, item.mime, tools.content.mime_code) or
+        std.mem.eql(u8, item.mime, tools.content.mime_diff);
     const reg = core.currentRegistry();
     if (!native_display and reg.hasConverter(item.mime, &display_targets)) {
         if (reg.convert(
@@ -1486,12 +1503,17 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     }
 
     var entries: std.ArrayList(tools.content.Bundle.Entry) = .empty;
-    const primary_val = if (Journal.isBinaryArtifactMime(item.mime)) blk: {
+    const primary_val: tools.content.Bundle.Value = if (Journal.isBinaryArtifactMime(item.mime)) blk: {
         const enc = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(item.data.len));
         _ = std.base64.standard.Encoder.encode(enc, item.data);
-        break :blk enc;
-    } else item.data;
-    try entries.append(arena, .{ .mime = item.mime, .value = .{ .text = primary_val } });
+        break :blk .{ .text = enc };
+    } else if (std.mem.eql(u8, item.mime, tools.content.mime_code)) blk: {
+        const parsed = std.json.parseFromSliceLeaky(tools.content.Code, arena, item.data, .{
+            .ignore_unknown_fields = true,
+        }) catch break :blk .{ .json = item.data };
+        break :blk .{ .code = parsed };
+    } else .{ .text = item.data };
+    try entries.append(arena, .{ .mime = item.mime, .value = primary_val });
 
     if (rendered) |res| {
         if (!std.mem.eql(u8, res.mime, item.mime)) {
@@ -1548,6 +1570,24 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     const owned_parts = try tools.content.dupeBody(gpa, &wire_parts);
     errdefer tools.content.deinitBody(gpa, owned_parts);
 
+    const msg: protocol.Message = if (item.surface) |surface_id| blk: {
+        const owned_surface = try gpa.dupe(u8, surface_id);
+        errdefer gpa.free(owned_surface);
+        const owned_msg_agent = try gpa.dupe(u8, self.id);
+        errdefer gpa.free(owned_msg_agent);
+        const title_src = item.title orelse "";
+        const owned_title: []const u8 = if (title_src.len > 0) try gpa.dupe(u8, title_src) else "";
+        errdefer if (owned_title.len > 0) gpa.free(owned_title);
+        break :blk .{ .surface_update = .{
+            .id = owned_surface,
+            .agent = owned_msg_agent,
+            .title = owned_title,
+            .parts = owned_parts,
+            .version = 1,
+            .updated_ms = time,
+        } };
+    } else .{ .display = .{ .parts = owned_parts, .time = time } };
+
     if (core.loop_running.load(.acquire)) {
         const owned_agent = try gpa.dupe(u8, self.id);
         errdefer gpa.free(owned_agent);
@@ -1556,17 +1596,21 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
         if (!core.postDisplay(.{
             .agent = owned_agent,
             .parts = owned_jparts,
-            .message = .{ .display = .{ .parts = owned_parts, .time = time } },
+            .message = msg,
         })) {
             gpa.free(owned_agent);
             Journal.freeDisplayParts(gpa, owned_jparts);
-            tools.content.deinitBody(gpa, owned_parts);
+            msg.deinit(gpa);
         }
         return;
     }
 
-    self.recordDisplay(&jparts, time);
-    self.send(.{ .display = .{ .parts = owned_parts, .time = time } });
+    if (item.surface) |surface_id| {
+        self.recordSurface(surface_id, self.id, item.title orelse "", &jparts, time);
+    } else {
+        self.recordDisplay(&jparts, time);
+    }
+    self.send(msg);
 }
 
 fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {

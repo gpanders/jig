@@ -84,6 +84,8 @@ calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.actions_changed`.
 custom_actions: []const actions.Scoped = &.{},
 open_dialogs: Dialogs = .{},
+/// Persistent surfaces owned by the session, in creation order.
+surfaces: std.ArrayList(protocol.Surface) = .empty,
 catalog: Core.CatalogState = .idle,
 
 /// How many times in a row `before_run_end` hooks can continue a run.
@@ -535,6 +537,13 @@ const Clients = struct {
                 const agent = if (audience == .transcript) subscription.agent else null;
                 if (wanted) self.sendBefore(gpa, &last, .{ .peer = subscription.peer, .agent = agent }, message);
             }
+            if (audience == .session and message == .surface_update) {
+                for (self.uis.items) |ui| {
+                    if (!self.hasAnySubscription(ui.peer.serial)) {
+                        self.sendBefore(gpa, &last, .{ .peer = ui.peer, .agent = null }, message);
+                    }
+                }
+            }
         }
         const target = last orelse return false;
         target.send(self.filterForPeer(gpa, target.peer, message), self.budget);
@@ -555,6 +564,13 @@ const Clients = struct {
     /// Whether a subscription before `index` belongs to `serial` too.
     fn subscribedBefore(self: *const Clients, serial: u32, index: usize) bool {
         for (self.subscriptions.items[0..index]) |subscription| {
+            if (subscription.peer.serial == serial) return true;
+        }
+        return false;
+    }
+
+    fn hasAnySubscription(self: *const Clients, serial: u32) bool {
+        for (self.subscriptions.items) |subscription| {
             if (subscription.peer.serial == serial) return true;
         }
         return false;
@@ -640,6 +656,11 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, disp.parts);
                 disp.parts = filtered;
             },
+            .surface_update => |*surf| {
+                const filtered = tools.content.negotiateBody(gpa, surf.parts, accept) catch return out;
+                tools.content.deinitBody(gpa, surf.parts);
+                surf.parts = filtered;
+            },
             .notice => |*notice| {
                 const filtered = tools.content.negotiateBundle(gpa, notice.content, accept) catch return out;
                 notice.content.deinit(gpa);
@@ -689,6 +710,7 @@ const Clients = struct {
             .tool_result => |*v| &v.body,
             .event => |*v| &v.body,
             .display => |*v| &v.parts,
+            .surface_update => |*v| &v.parts,
             .job_start => |*v| &v.result,
             .job_end => |*v| &v.result,
             else => return copy,
@@ -1257,7 +1279,11 @@ pub const Node = struct {
         };
         const gpa = self.loop.core.gpa;
         for (self.pending_displays.items) |disp| {
-            session.recordDisplay(disp.parts, disp.time);
+            if (disp.surface) |surf| {
+                session.recordSurface(surf.id, surf.agent, surf.title, disp.parts, disp.time);
+            } else {
+                session.recordDisplay(disp.parts, disp.time);
+            }
             disp.deinit(gpa);
         }
         self.pending_displays.clearRetainingCapacity();
@@ -1368,9 +1394,21 @@ const Streaming = struct {
 const PendingDisplay = struct {
     parts: []const Journal.Display.Part,
     time: i64,
+    surface: ?SurfaceMeta = null,
+
+    const SurfaceMeta = struct {
+        id: []const u8,
+        agent: []const u8,
+        title: []const u8,
+    };
 
     fn deinit(self: PendingDisplay, gpa: Allocator) void {
         Journal.freeDisplayParts(gpa, self.parts);
+        if (self.surface) |surf| {
+            gpa.free(surf.id);
+            if (surf.agent.len > 0) gpa.free(surf.agent);
+            if (surf.title.len > 0) gpa.free(surf.title);
+        }
     }
 };
 
@@ -1544,6 +1582,8 @@ pub fn main(core: *Core, root: *Session) void {
     defer root_agent.streaming.deinit(core.gpa);
     defer root_agent.clearDisplays(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
+    defer self.deinitSurfaces();
+    self.loadInitialSurfaces();
     defer self.restarting_marks.deinit(core.gpa);
     defer {
         self.clients.custom_actions = &.{};
@@ -1585,6 +1625,10 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .display => |disp| {
                 defer core.gpa.free(disp.agent);
+                if (disp.message == .surface_update) {
+                    self.applySurfaceUpdate(disp.parts, disp.message.surface_update);
+                    continue;
+                }
                 const target = self.agentWith(disp.agent) orelse {
                     Journal.freeDisplayParts(core.gpa, disp.parts);
                     disp.message.deinit(core.gpa);
@@ -1885,6 +1929,7 @@ fn resync(self: *Loop, serial: u32) void {
     defer self.clients.unfocus(before);
     self.send(.resync);
     self.sendAgents();
+    self.sendSurfaces();
     self.greet(ui);
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
@@ -2225,7 +2270,119 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Snapshot {
         .dialogs = self.open_dialogs.copies(gpa),
         .agents = self.describeAgents() catch &.{},
         .jobs = self.describeJobs(accept) catch &.{},
+        .surfaces = self.describeSurfaces(accept) catch &.{},
     };
+}
+
+fn loadInitialSurfaces(self: *Loop) void {
+    const gpa = self.core.gpa;
+    for (self.core.initial_surfaces) |item| {
+        const copy = item.dupe(gpa) catch continue;
+        self.surfaces.append(gpa, copy) catch copy.deinit(gpa);
+    }
+}
+
+fn deinitSurfaces(self: *Loop) void {
+    const gpa = self.core.gpa;
+    for (self.surfaces.items) |item| item.deinit(gpa);
+    self.surfaces.deinit(gpa);
+}
+
+fn applySurfaceUpdate(self: *Loop, jparts: []const Journal.Display.Part, incoming: protocol.Surface) void {
+    const gpa = self.core.gpa;
+    var owned_surf = incoming;
+    var version: u64 = 1;
+    var existing_idx: ?usize = null;
+    for (self.surfaces.items, 0..) |existing, idx| {
+        if (std.mem.eql(u8, existing.id, owned_surf.id)) {
+            version = existing.version + 1;
+            existing_idx = idx;
+            break;
+        }
+    }
+    owned_surf.version = version;
+
+    const root = self.rootAgent();
+    switch (root.session.state) {
+        .owned => |session| {
+            session.recordSurface(owned_surf.id, owned_surf.agent, owned_surf.title, jparts, owned_surf.updated_ms);
+            Journal.freeDisplayParts(gpa, jparts);
+        },
+        .borrowed => {
+            if (dupeSurfaceMeta(gpa, owned_surf)) |meta| {
+                root.pending_displays.append(gpa, .{
+                    .parts = jparts,
+                    .time = owned_surf.updated_ms,
+                    .surface = meta,
+                }) catch {
+                    Journal.freeDisplayParts(gpa, jparts);
+                    gpa.free(meta.id);
+                    if (meta.agent.len > 0) gpa.free(meta.agent);
+                    if (meta.title.len > 0) gpa.free(meta.title);
+                };
+            } else |_| {
+                Journal.freeDisplayParts(gpa, jparts);
+            }
+        },
+    }
+
+    const stored = owned_surf.dupe(gpa) catch {
+        self.send(.{ .surface_update = owned_surf });
+        return;
+    };
+    if (existing_idx) |idx| {
+        self.surfaces.items[idx].deinit(gpa);
+        self.surfaces.items[idx] = stored;
+    } else {
+        if (self.surfaces.items.len >= Journal.max_surfaces) {
+            var oldest: usize = 0;
+            for (self.surfaces.items[1..], 1..) |item, idx| {
+                if (item.updated_ms < self.surfaces.items[oldest].updated_ms) oldest = idx;
+            }
+            self.surfaces.items[oldest].deinit(gpa);
+            _ = self.surfaces.orderedRemove(oldest);
+        }
+        self.surfaces.append(gpa, stored) catch stored.deinit(gpa);
+    }
+    self.send(.{ .surface_update = owned_surf });
+}
+
+fn dupeSurfaceMeta(gpa: Allocator, surf: protocol.Surface) Allocator.Error!PendingDisplay.SurfaceMeta {
+    const id = try gpa.dupe(u8, surf.id);
+    errdefer gpa.free(id);
+    const agent: []const u8 = if (surf.agent.len > 0) try gpa.dupe(u8, surf.agent) else "";
+    errdefer if (agent.len > 0) gpa.free(agent);
+    const title: []const u8 = if (surf.title.len > 0) try gpa.dupe(u8, surf.title) else "";
+    return .{ .id = id, .agent = agent, .title = title };
+}
+
+fn sendSurfaces(self: *Loop) void {
+    const gpa = self.core.gpa;
+    for (self.surfaces.items) |item| {
+        const copy = item.dupe(gpa) catch continue;
+        self.send(.{ .surface_update = copy });
+    }
+}
+
+fn describeSurfaces(self: *Loop, accept: []const []const u8) Allocator.Error![]const protocol.Surface {
+    if (self.surfaces.items.len == 0) return &.{};
+    const gpa = self.core.gpa;
+    const list = try gpa.alloc(protocol.Surface, self.surfaces.items.len);
+    var made: usize = 0;
+    errdefer {
+        for (list[0..made]) |item| item.deinit(gpa);
+        gpa.free(list);
+    }
+    for (self.surfaces.items) |item| {
+        var copy = try item.dupe(gpa);
+        errdefer copy.deinit(gpa);
+        const filtered = try tools.content.negotiateBody(gpa, copy.parts, accept);
+        tools.content.deinitBody(gpa, copy.parts);
+        copy.parts = filtered;
+        list[made] = copy;
+        made += 1;
+    }
+    return list;
 }
 
 fn status(self: *Loop, reply: Reply, req: protocol.StatusRequest) void {

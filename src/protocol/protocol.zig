@@ -85,6 +85,30 @@ pub const Display = struct {
     time: i64,
 };
 
+/// Persistent, updatable content surface owned by the session.
+pub const Surface = struct {
+    /// Stable identifier within the session (e.g. "walkthrough", "arch-diagram").
+    id: []const u8,
+    /// Agent that last updated this surface.
+    agent: []const u8 = "",
+    /// Short heading shown in the surface pane header.
+    title: []const u8 = "",
+    /// MIME-bundled parts rendered inside the surface.
+    parts: Body = &.{},
+    /// Monotonic revision counter for this surface, starting at 1.
+    version: u64 = 1,
+    /// Unix milliseconds when this surface was last updated.
+    updated_ms: i64 = 0,
+
+    pub fn dupe(self: Surface, gpa: std.mem.Allocator) std.mem.Allocator.Error!Surface {
+        return owned.dupe(gpa, self);
+    }
+
+    pub fn deinit(self: Surface, gpa: std.mem.Allocator) void {
+        owned.deinit(gpa, self);
+    }
+};
+
 /// Conversation history was compacted.
 pub const Compaction = struct {
     tokens_before: u64,
@@ -398,6 +422,8 @@ pub const Snapshot = struct {
     agents: []const AgentSnapshot = &.{},
     /// Background jobs currently in the job table (running and ended), oldest first.
     jobs: []const Job = &.{},
+    /// Persistent surfaces currently in the session, in creation order.
+    surfaces: []const Surface = &.{},
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
 
@@ -811,6 +837,9 @@ pub const Message = union(enum) {
     /// User-facing visual or rich content displayed inline in the transcript.
     /// Never enters model history.
     display: Display,
+    /// A persistent session surface was created or updated. Broadcast to all
+    /// attached clients. Never enters model history.
+    surface_update: Surface,
     /// The root agent's working directory changed. Each agent's own
     /// directory is in its `agent_update`.
     session: struct { id: []const u8, cwd: []const u8 },

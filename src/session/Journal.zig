@@ -502,6 +502,26 @@ pub fn compactHistory(
 }
 
 /// Parsed contents of a session file.
+/// Maximum persistent surfaces retained per session.
+pub const max_surfaces = 64;
+
+/// Surface state reconstructed from journal `surface` records before artifact hydration.
+pub const LoadedSurface = struct {
+    id: []const u8,
+    agent: []const u8 = "",
+    title: []const u8 = "",
+    parts: []const Display.Part = &.{},
+    version: u64 = 1,
+    updated_ms: i64 = 0,
+
+    pub fn deinit(self: LoadedSurface, gpa: Allocator) void {
+        gpa.free(self.id);
+        if (self.agent.len > 0) gpa.free(self.agent);
+        if (self.title.len > 0) gpa.free(self.title);
+        freeDisplayParts(gpa, self.parts);
+    }
+};
+
 pub const Loaded = struct {
     id: []const u8,
     /// The conversation, oldest message first, with each entry's journal id.
@@ -518,6 +538,8 @@ pub const Loaded = struct {
     title: ?[]const u8 = null,
     /// Latest persisted session vars encoded as a JSON object, or empty when none.
     vars: []const u8 = "",
+    /// Active persistent surfaces folded in creation order.
+    surfaces: []const LoadedSurface = &.{},
     /// The initial working directory recorded in the journal header.
     header_cwd: []const u8 = "",
     /// Child agent metadata from the header, if this is a child agent journal.
@@ -544,6 +566,7 @@ pub const Loaded = struct {
         if (self.cwd) |cwd| gpa.free(cwd);
         if (self.title) |t| gpa.free(t);
         if (self.vars.len > 0) gpa.free(self.vars);
+        freeLoadedSurfaces(gpa, self.surfaces);
         if (self.header_cwd.len > 0) gpa.free(self.header_cwd);
         if (self.meta.parent) |p| gpa.free(p);
         if (self.meta.agent) |a| gpa.free(a);
@@ -629,6 +652,19 @@ pub const Display = struct {
     };
 };
 
+/// Persistent named surface update. Stored for session state restoration
+/// and omitted from model history and transcript replay.
+pub const Surface = struct {
+    type: []const u8 = "surface",
+    id: u32,
+    parent: ?u32,
+    surface: []const u8,
+    agent: []const u8 = "",
+    title: []const u8 = "",
+    time: i64,
+    parts: []const Display.Part = &.{},
+};
+
 pub const Record = union(enum) {
     user: User,
     event: Event,
@@ -636,6 +672,7 @@ pub const Record = union(enum) {
     tool_result: ToolResult,
     nested_call: NestedCall,
     display: Display,
+    surface: Surface,
     selection: Selection,
     usage: Usage,
     compaction: Compaction,
@@ -1008,7 +1045,7 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
             } } };
         },
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
-        .compaction, .selection, .cwd, .title, .@"var", .usage, .nested_call, .display, .restart => null,
+        .compaction, .selection, .cwd, .title, .@"var", .usage, .nested_call, .display, .surface, .restart => null,
     };
 }
 
@@ -1250,7 +1287,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .nested_call, .display, .usage, .selection, .cwd, .title, .@"var", .restart => {},
+        .tool_result, .nested_call, .display, .surface, .usage, .selection, .cwd, .title, .@"var", .restart => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -1407,6 +1444,8 @@ fn parseLinearReader(
     var resume_run = false;
     var restart_trackers: []Restart.Tracker = &.{};
     errdefer freeTrackers(gpa, restart_trackers);
+    var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
+    errdefer deinitLoadedSurfaces(gpa, &loaded_surfaces);
 
     var trailing_assistant: ?usize = null;
     var trailing_answered: usize = 0;
@@ -1568,6 +1607,20 @@ fn parseLinearReader(
                     return err;
                 };
             },
+            .surface => {
+                const record = parseLine(Surface, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try upsertLoadedSurface(gpa, &loaded_surfaces, record);
+                last_time_ms = @max(last_time_ms, record.time);
+            },
             .event => {
                 const record = parseLine(Event, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
@@ -1728,6 +1781,7 @@ fn parseLinearReader(
             .cwd = moved_cwd,
             .title = renamed_title,
             .vars = vars_json,
+            .surfaces = try loaded_surfaces.toOwnedSlice(gpa),
             .used = used,
             .leaf = leaf,
             .last_time_ms = last_time_ms,
@@ -1753,6 +1807,8 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     var renamed: ?Title = null;
     var var_map: VarMap = .empty;
     defer deinitVarMap(arena, &var_map);
+    var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
+    errdefer deinitLoadedSurfaces(gpa, &loaded_surfaces);
     var resume_run = false;
     var trackers_view: []const Restart.Tracker = &.{};
     var last_time_ms: i64 = 0;
@@ -1769,6 +1825,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .@"var" => |r| r.time,
             .restart => |r| r.time,
             .usage => |r| r.time,
+            .surface => |r| r.time,
             .nested_call, .display => 0,
         };
         last_time_ms = @max(last_time_ms, entry_time);
@@ -1786,6 +1843,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .cwd => |record| moved = record,
             .title => |record| renamed = record,
             .@"var" => |record| try putVarEntry(arena, &var_map, record.name, record.value.text),
+            .surface => |record| try upsertLoadedSurface(gpa, &loaded_surfaces, record),
             .restart => |record| {
                 resume_run = record.@"resume";
                 trackers_view = record.trackers;
@@ -1824,6 +1882,8 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     const meta: AgentMeta = if (load_meta) try deep.dupe(gpa, file.meta) else .{};
     errdefer deep.deinit(gpa, meta);
     const restart_trackers = try dupeTrackers(gpa, trackers_view);
+    errdefer freeTrackers(gpa, restart_trackers);
+    const surfaces_slice = try loaded_surfaces.toOwnedSlice(gpa);
     return .{
         .last_request = last_request,
         .id = id,
@@ -1835,6 +1895,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
         .cwd = cwd,
         .title = title,
         .vars = vars_json,
+        .surfaces = surfaces_slice,
         .used = used,
         .leaf = file.leaf,
         .last_time_ms = last_time_ms,
@@ -2623,6 +2684,26 @@ pub fn display(self: *Journal, parts: []const Display.Part, time: i64) Error!u32
     });
 }
 
+/// Appends a persistent `surface` update record. `time` is in Unix milliseconds.
+pub fn surface(
+    self: *Journal,
+    surface_id: []const u8,
+    agent: []const u8,
+    title: []const u8,
+    parts: []const Display.Part,
+    time: i64,
+) Error!u32 {
+    return self.appendRecord(Surface{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .surface = surface_id,
+        .agent = agent,
+        .title = title,
+        .time = time,
+        .parts = parts,
+    });
+}
+
 /// Returns the filename extension (including leading dot) for an artifact MIME type.
 pub fn artifactExt(mime: []const u8) []const u8 {
     if (std.mem.eql(u8, mime, "image/png")) return ".png";
@@ -2633,6 +2714,8 @@ pub fn artifactExt(mime: []const u8) []const u8 {
     if (std.mem.eql(u8, mime, content.mime_html)) return ".html";
     if (std.mem.eql(u8, mime, content.mime_markdown)) return ".md";
     if (std.mem.eql(u8, mime, content.mime_plain)) return ".txt";
+    if (std.mem.eql(u8, mime, content.mime_code)) return ".json";
+    if (std.mem.eql(u8, mime, content.mime_diff)) return ".diff";
     if (std.mem.eql(u8, mime, "application/json")) return ".json";
     return ".bin";
 }
@@ -2733,6 +2816,65 @@ pub fn freeDisplayParts(gpa: Allocator, parts: []const Display.Part) void {
     deep.deinit(gpa, parts);
 }
 
+fn freeLoadedSurfaces(gpa: Allocator, list: []const LoadedSurface) void {
+    for (list) |item| item.deinit(gpa);
+    if (list.len > 0) gpa.free(list);
+}
+
+fn deinitLoadedSurfaces(gpa: Allocator, list: *std.ArrayList(LoadedSurface)) void {
+    for (list.items) |item| item.deinit(gpa);
+    list.deinit(gpa);
+}
+
+fn upsertLoadedSurface(
+    gpa: Allocator,
+    list: *std.ArrayList(LoadedSurface),
+    record: Surface,
+) Allocator.Error!void {
+    if (record.surface.len == 0) return;
+    const agent = if (record.agent.len > 0) try gpa.dupe(u8, record.agent) else "";
+    errdefer if (agent.len > 0) gpa.free(agent);
+    const title = if (record.title.len > 0) try gpa.dupe(u8, record.title) else "";
+    errdefer if (title.len > 0) gpa.free(title);
+    const parts = try dupeDisplayParts(gpa, record.parts);
+    errdefer freeDisplayParts(gpa, parts);
+
+    for (list.items) |*existing| {
+        if (std.mem.eql(u8, existing.id, record.surface)) {
+            if (existing.agent.len > 0) gpa.free(existing.agent);
+            if (existing.title.len > 0) gpa.free(existing.title);
+            freeDisplayParts(gpa, existing.parts);
+            existing.agent = agent;
+            existing.title = title;
+            existing.parts = parts;
+            existing.version += 1;
+            existing.updated_ms = record.time;
+            return;
+        }
+    }
+
+    const id = try gpa.dupe(u8, record.surface);
+    errdefer gpa.free(id);
+
+    if (list.items.len >= max_surfaces) {
+        var oldest: usize = 0;
+        for (list.items[1..], 1..) |item, idx| {
+            if (item.updated_ms < list.items[oldest].updated_ms) oldest = idx;
+        }
+        list.items[oldest].deinit(gpa);
+        _ = list.orderedRemove(oldest);
+    }
+
+    try list.append(gpa, .{
+        .id = id,
+        .agent = agent,
+        .title = title,
+        .parts = parts,
+        .version = 1,
+        .updated_ms = record.time,
+    });
+}
+
 /// Hydrates journal `Display.Part` entries into an owned wire `content.Body`,
 /// loading all referenced artifact files from disk.
 pub fn hydrateDisplayParts(
@@ -2768,14 +2910,19 @@ pub fn hydrateDisplayParts(
                     {
                         continue;
                     }
-                    const value_text = if (isBinaryArtifactMime(art.mime)) blk: {
-                        const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
-                        const enc = try arena.alloc(u8, enc_len);
-                        _ = std.base64.standard.Encoder.encode(enc, raw);
-                        break :blk enc;
-                    } else raw;
                     if (!hasMime(entries.items, art.mime)) {
-                        try entries.append(arena, .{ .mime = art.mime, .value = .{ .text = value_text } });
+                        const val: content.Bundle.Value = if (isBinaryArtifactMime(art.mime)) blk: {
+                            const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
+                            const enc = try arena.alloc(u8, enc_len);
+                            _ = std.base64.standard.Encoder.encode(enc, raw);
+                            break :blk .{ .text = enc };
+                        } else if (std.mem.eql(u8, art.mime, content.mime_code)) blk: {
+                            const parsed = std.json.parseFromSliceLeaky(content.Code, arena, raw, .{
+                                .ignore_unknown_fields = true,
+                            }) catch break :blk .{ .json = raw };
+                            break :blk .{ .code = parsed };
+                        } else .{ .text = raw };
+                        try entries.append(arena, .{ .mime = art.mime, .value = val });
                     }
                 }
             }
