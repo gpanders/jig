@@ -1,6 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { rootId } from "../ids.ts";
+  import { agentNumber, rootId } from "../ids.ts";
+  import { agentHint } from "../live.ts";
+  import type { Agent } from "../protocol.ts";
+  import { MAX_FINISHED_AGENTS, partitionPickerAgents } from "../sidebar/agents.ts";
   import {
     archiveSession,
     listSessions,
@@ -15,7 +18,6 @@
     toggleSortReverse,
     unarchiveSession,
   } from "../sidebar/store.svelte.ts";
-  import { agentHint } from "../live.ts";
   import { app, levels, small } from "../state.svelte.ts";
   import { cancelReload, openSession, reloadAll, showSidebar, unloadSession, view, workspace } from "../stream.ts";
 
@@ -24,11 +26,11 @@
     hint?: string;
     run?: () => void;
     /** Opens a second list in place of running. */
-    list?: () => Command[];
+    list?: (filtering: boolean) => Command[];
     placeholder?: string;
   }
 
-  let source = $state<() => Command[]>(commands);
+  let source = $state<(filtering: boolean) => Command[]>(commands);
   let placeholder = $state("Type a command");
   let query = $state("");
   let index = $state(0);
@@ -38,7 +40,7 @@
 
   const shown = $derived.by(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return source().filter((command) => {
+    return source(words.length > 0).filter((command) => {
       const haystack = `${command.label} ${command.hint ?? ""}`.toLowerCase();
       return words.every((word) => haystack.includes(word));
     });
@@ -63,7 +65,7 @@
   function commands(): Command[] {
     const result: Command[] = [];
     const add = (label: string, run: () => void, hint = "") => result.push({ label, run, hint });
-    const pick = (label: string, placeholder: string, list: () => Command[]) =>
+    const pick = (label: string, placeholder: string, list: (filtering: boolean) => Command[]) =>
       result.push({ label: `${label}…`, placeholder, list });
     const pane = workspace.focused;
     if (!pane) return result;
@@ -95,7 +97,7 @@
       }
     }
     if (agent !== connection.root) add("Show the main agent", () => view(null));
-    if (connection.agents.size > 1) pick("Switch agent", "Choose an agent", () => agents(view));
+    if (connection.agents.size > 1) pick("Switch agent", "Choose an agent", (filtering) => agents(view, filtering));
     if (!small.current) {
       add("Split right", () => workspace.split("row"));
       add("Split down", () => workspace.split("column"));
@@ -167,20 +169,51 @@
     return result;
   }
 
-  // The agents of the session, the main agent first.
-  function agents(run: (agent: string) => void): Command[] {
-    const connection = workspace.focused?.connection;
-    if (!connection) return [];
+  // The agents of the session, active and root first, capping finished children unless filtering.
+  function agents(run: (agent: string) => void, filtering = false): Command[] {
+    const pane = workspace.focused;
+    const connection = pane?.connection;
+    if (!pane || !connection) return [];
     const known = [...connection.agents.values()];
     if (known.length === 0) return [{ label: "main", run: () => run(connection.root) }];
-    return known.map((agent) => ({
-      label: agent.title || agent.name,
-      hint: agentHint(agent, connection.run(agent.id), connection.hasRunningJobs(agent.id)),
-      run: () => run(rootId(agent.id)),
-    }));
+    const busy = new Set<string>();
+    for (const agent of known) {
+      if (connection.hasRunningJobs(agent.id)) busy.add(rootId(agent.id));
+    }
+    const { active, finished } = partitionPickerAgents(
+      known,
+      connection.root,
+      pane.agent,
+      busy,
+      (id) => connection.run(id),
+    );
+    const toCommand = (agent: Agent): Command => {
+      const num = agentNumber(agent.id);
+      const idTag = num === 0 ? "root" : `#${num}`;
+      const baseHint = agentHint(agent, connection.run(agent.id), connection.hasRunningJobs(agent.id));
+      return {
+        label: agent.title || agent.name,
+        hint: `${idTag} · ${baseHint}`,
+        run: () => run(rootId(agent.id)),
+      };
+    };
+    const items = active.map(toCommand);
+    if (filtering || finished.length <= MAX_FINISHED_AGENTS) {
+      for (const agent of finished) items.push(toCommand(agent));
+      return items;
+    }
+    for (const agent of finished.slice(0, MAX_FINISHED_AGENTS)) items.push(toCommand(agent));
+    const hidden = finished.length - MAX_FINISHED_AGENTS;
+    items.push({
+      label: `Show all ${finished.length} finished agents…`,
+      hint: `${hidden} more`,
+      placeholder: "Filter finished agents",
+      list: () => finished.map(toCommand),
+    });
+    return items;
   }
 
-  async function showList(next: () => Command[], text: string) {
+  async function showList(next: (filtering: boolean) => Command[], text: string) {
     source = next;
     placeholder = text;
     query = "";

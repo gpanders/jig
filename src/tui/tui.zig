@@ -3898,13 +3898,25 @@ pub const Tui = struct {
             },
             .agent_picker => {
                 self.dialogs.pop();
-                defer self.clearAgentChoices();
+                var chosen_id: ?[]u8 = null;
+                var show_all_finished = false;
                 if (answered.reply.answer.first()) |choice| {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
-                        try self.showAgent(self.pane, id);
+                        if (id.len == 0) {
+                            show_all_finished = true;
+                        } else {
+                            chosen_id = try self.gpa.dupe(u8, id);
+                        }
                     }
+                }
+                self.clearAgentChoices();
+                if (show_all_finished) {
+                    try self.openAgentPickerView(.all_finished);
+                } else if (chosen_id) |id| {
+                    defer self.gpa.free(id);
+                    try self.showAgent(self.pane, id);
                 }
             },
             .session_picker => {
@@ -4184,7 +4196,15 @@ pub const Tui = struct {
         return id;
     }
 
+    const max_visible_finished_agents: usize = 5;
+
+    const AgentPickerView = enum { active_and_recent, all_finished };
+
     fn openAgentPicker(self: *Tui) !void {
+        try self.openAgentPickerView(.active_and_recent);
+    }
+
+    fn openAgentPickerView(self: *Tui, mode: AgentPickerView) !void {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
@@ -4202,21 +4222,27 @@ pub const Tui = struct {
             fn call(_: void, a: Entry, b: Entry) bool {
                 if (a.tier != b.tier) return a.tier < b.tier;
                 if (a.active_ms != b.active_ms) return a.active_ms > b.active_ms;
-                return a.order < b.order;
+                return a.order > b.order;
             }
         }.call;
 
         const entries = try arena.alloc(Entry, self.agents.items.len);
+        var finished_total: usize = 0;
         for (self.agents.items, entries, 0..) |agent, *dst, order| {
             const agent_run = self.runOf(agent.id);
+            const is_current = std.mem.eql(u8, agent.id, current_agent);
+            const is_root = agent.parent.len == 0 or std.mem.eql(u8, agent.id, session_id);
             const tier: u8 = if (self.waitingOn(agent.id) != null)
                 0
             else if (agent_run.started_ms != null)
                 1
             else if (self.hasRunningJobs(agent.id))
                 2
+            else if (agent_run.failure != null or is_current or is_root)
+                3
             else
-                3;
+                4;
+            if (tier == 4) finished_total += 1;
             const active_ms: i64 = if (agent_run.active_ms > 0)
                 agent_run.active_ms
             else
@@ -4227,7 +4253,13 @@ pub const Tui = struct {
 
         var ids_buf: std.ArrayList([]const u8) = .empty;
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
+        var finished_shown: usize = 0;
         for (entries) |entry| {
+            if (mode == .all_finished and entry.tier != 4) continue;
+            if (mode == .active_and_recent and entry.tier == 4) {
+                if (finished_shown >= max_visible_finished_agents) continue;
+                finished_shown += 1;
+            }
             const agent = entry.agent;
             try ids_buf.append(arena, agent.id);
             const short_id = try shortAgentId(arena, session_id, agent.id);
@@ -4259,7 +4291,7 @@ pub const Tui = struct {
             } else if (agent_run.failure) |failure| {
                 try detail.writer.print(" \u{00b7} failed: {s}", .{failure});
             }
-            if (entry.tier == 3 and entry.active_ms > 0) {
+            if (entry.tier >= 3 and entry.active_ms > 0) {
                 var age_buf: [32]u8 = undefined;
                 try detail.writer.print(" \u{00b7} {s}", .{formatRelativeAge(&age_buf, now_ms, entry.active_ms)});
             }
@@ -4272,11 +4304,21 @@ pub const Tui = struct {
                 short_id;
             try items.append(arena, .{ .label = label, .detail = detail.written(), .hint = hint });
         }
+        if (mode == .active_and_recent and finished_total > finished_shown) {
+            const hidden = finished_total - finished_shown;
+            try ids_buf.append(arena, "");
+            try items.append(arena, .{
+                .label = try arena.print("Show all {d} finished agents\u{2026}", .{finished_total}),
+                .detail = try arena.print("{d} more quiescent child agents", .{hidden}),
+                .hint = "all",
+            });
+        }
         const ids = try owned.dupe(self.gpa, ids_buf.items);
         errdefer owned.deinit(self.gpa, ids);
+        const header = if (mode == .all_finished) "Finished agents" else "Switch agent";
         self.dialogs.close(.agent_picker, 0);
         try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Switch agent", .options = items.items }} },
+            .{ .id = 0, .questions = &.{.{ .header = header, .options = items.items }} },
             .agent_picker,
         );
         self.clearAgentChoices();
@@ -6524,12 +6566,12 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try testing.expectEqualStrings("check the diff", items[0].label);
     try testing.expectEqualStrings("#2 \u{00b7} reviewer \u{00b7} Reading src", items[0].detail);
     try testing.expectEqualStrings("running", items[0].hint);
-    try testing.expectEqualStrings("look", items[1].label);
-    try testing.expect(std.mem.startsWith(u8, items[1].detail, "#1 \u{00b7} default \u{00b7} "));
-    try testing.expectEqualStrings("idle", items[1].hint);
-    try testing.expectEqualStrings("main", items[2].label);
-    try testing.expect(std.mem.startsWith(u8, items[2].detail, "root \u{00b7} default \u{00b7} "));
-    try testing.expectEqualStrings("current", items[2].hint);
+    try testing.expectEqualStrings("main", items[1].label);
+    try testing.expect(std.mem.startsWith(u8, items[1].detail, "root \u{00b7} default \u{00b7} "));
+    try testing.expectEqualStrings("current", items[1].hint);
+    try testing.expectEqualStrings("look", items[2].label);
+    try testing.expect(std.mem.startsWith(u8, items[2].detail, "#1 \u{00b7} default \u{00b7} "));
+    try testing.expectEqualStrings("idle", items[2].hint);
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.dialogs.isEmpty());
@@ -11815,6 +11857,55 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try tui.openAgentPicker();
     const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
+}
+
+test "openAgentPicker caps finished child agents and expands them on selection" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.apply(.{ .agent_start = .{
+        .agent = .{
+            .id = try dupe("s"),
+            .parent = try dupe(""),
+            .call = try dupe(""),
+            .name = try dupe("default"),
+            .title = try dupe("main"),
+            .cwd = try dupe("/tmp"),
+        },
+    } });
+    for (1..8) |n| {
+        const id = try testing.allocator.print("s/{d}", .{n});
+        const title = try testing.allocator.print("task {d}", .{n});
+        try harness.apply(.{ .agent_start = .{
+            .agent = .{
+                .id = id,
+                .parent = try dupe("s"),
+                .call = try dupe("c"),
+                .name = try dupe("default"),
+                .title = title,
+                .cwd = try dupe("/tmp"),
+            },
+            .state = .{ .active_ms = @intCast(n * 1_000) },
+        } });
+    }
+    try tui.openAgentPicker();
+    const first = tui.dialogs.top().?.dialog.questions[0].options;
+    try testing.expectEqual(@as(usize, 7), first.len);
+    try testing.expectEqualStrings("main", first[0].label);
+    try testing.expectEqualStrings("task 7", first[1].label);
+    try testing.expectEqualStrings("task 3", first[5].label);
+    try testing.expectEqualStrings("Show all 7 finished agents\u{2026}", first[6].label);
+
+    try typeFilter(tui, "show all");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
+    const expanded = tui.dialogs.top().?.dialog.questions[0];
+    try testing.expectEqualStrings("Finished agents", expanded.header);
+    try testing.expectEqual(@as(usize, 7), expanded.options.len);
+    try testing.expectEqualStrings("task 7", expanded.options[0].label);
+    try testing.expectEqualStrings("task 1", expanded.options[6].label);
 }
 
 test "Tui.run keeps its event queue open after IncompatibleCore so fallback can attach again" {

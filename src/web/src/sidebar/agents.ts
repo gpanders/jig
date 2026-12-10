@@ -87,3 +87,52 @@ export function visibleFinishedAgents(
     hidden: finished.length - MAX_FINISHED_AGENTS,
   };
 }
+
+function pickerTier(
+  agent: Agent,
+  run: AgentRun,
+  viewing: string | null,
+  busyAgents: ReadonlySet<string>,
+  rootSession: string,
+): number {
+  if (run.waiting !== null) return 0;
+  if (run.started_ms !== null) return 1;
+  if (busyAgents.has(rootId(agent.id))) return 2;
+  if (run.retry !== null || run.failure !== null || agent.id === viewing || rootId(agent.id) === rootSession) return 3;
+  return 4;
+}
+
+/**
+ * Splits a session's agents (including the root agent) for the Switch agent
+ * picker into active/root agents ordered by urgency and quiescent finished
+ * children ordered newest first.
+ */
+export function partitionPickerAgents(
+  agents: readonly Agent[],
+  currentSession: string,
+  viewing: string | null,
+  busyAgents: ReadonlySet<string>,
+  runOf: (agent: string) => AgentRun,
+): { active: Agent[]; finished: Agent[] } {
+  const root = agents.find((agent) => rootId(agent.id) === currentSession) ?? null;
+  const { active: activeRows, finished: finishedRows } = partitionAgents(
+    agents,
+    currentSession,
+    viewing,
+    busyAgents,
+    runOf,
+  );
+  const active: Agent[] = [];
+  if (root) active.push(root);
+  for (const row of activeRows) active.push(row.agent);
+  active.sort((a, b) => {
+    const tierA = pickerTier(a, runOf(a.id), viewing, busyAgents, currentSession);
+    const tierB = pickerTier(b, runOf(b.id), viewing, busyAgents, currentSession);
+    if (tierA !== tierB) return tierA - tierB;
+    const activeA = runOf(a.id).started_ms ?? 0;
+    const activeB = runOf(b.id).started_ms ?? 0;
+    if (activeA !== activeB) return activeB - activeA;
+    return agentNumber(a.id) - agentNumber(b.id);
+  });
+  return { active, finished: finishedRows.map((row) => row.agent) };
+}

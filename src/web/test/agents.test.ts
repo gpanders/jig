@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type AgentRun, idleRun } from "../src/live.ts";
 import type { Agent } from "../src/protocol.ts";
-import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents } from "../src/sidebar/agents.ts";
+import {
+  MAX_FINISHED_AGENTS,
+  partitionAgents,
+  partitionPickerAgents,
+  visibleFinishedAgents,
+} from "../src/sidebar/agents.ts";
 
 const running: AgentRun = { ...idleRun, started_ms: 1 };
 
@@ -93,4 +98,25 @@ test("paginates finished agents to MAX_FINISHED_AGENTS until expanded", () => {
   const expanded = visibleFinishedAgents(finished, true);
   assert.equal(expanded.shown.length, MAX_FINISHED_AGENTS + 3);
   assert.equal(expanded.hidden, 0);
+});
+
+test("partitionPickerAgents orders urgent active agents and root ahead of newest-first finished children", () => {
+  const root: Agent = {
+    id: "s1",
+    parent: null,
+    call: "",
+    name: "default",
+    title: "Main",
+    cwd: "/work",
+    model: "test/m",
+    level: null,
+  };
+  const agents = [root, makeAgent(1, "s1"), makeAgent(2, "s1"), makeAgent(3, "s1"), makeAgent(4, "s1")];
+  const runs = runsOf({
+    "s1/2": { ...idleRun, started_ms: 200 },
+    "s1/3": { ...idleRun, waiting: "Allow?" },
+  });
+  const { active, finished } = partitionPickerAgents(agents, "s1", "s1", new Set(), runs);
+  assert.deepEqual(active.map((a) => a.id), ["s1/3", "s1/2", "s1"]);
+  assert.deepEqual(finished.map((a) => a.id), ["s1/4", "s1/1"]);
 });
