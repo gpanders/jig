@@ -13,7 +13,7 @@ export type Notification = {
   [M in keyof Notifications]: { method: M; params: Notifications[M]; agent?: string };
 }[keyof Notifications];
 
-type Done<M extends keyof Requests> = (result: Results[M] | undefined, error?: RpcError) => void;
+type Done<M extends keyof Requests> = (result: Results[M] | undefined, error?: RpcError) => boolean | void;
 
 /** Sends a request to a core and calls `done` with its response. Returns the request's ID. */
 export type Request = <M extends keyof Requests>(
@@ -23,7 +23,7 @@ export type Request = <M extends keyof Requests>(
 
 interface Pending {
   method: string;
-  done?: (result: unknown, error?: RpcError) => void;
+  done?: (result: unknown, error?: RpcError) => boolean | void;
 }
 
 /** The ID of the attach request that opening the event stream sends. */
@@ -61,10 +61,10 @@ export class Rpc {
     const entry = this.#pending.get(response.id);
     if (!entry) return;
     this.#pending.delete(response.id);
-    if (response.error) {
+    const handled = entry.done?.(response.result, response.error);
+    if (response.error && handled !== true) {
       this.report(`${entry.method}: ${response.error.code} ${response.error.message ?? ""}`.trim());
     }
-    entry.done?.(response.result, response.error);
   }
 
   /** Fails every pending request except `keep`, since the core will not answer them. */

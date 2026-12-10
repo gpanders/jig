@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
 import type { AgentSnapshot } from "../src/protocol.ts";
+import { ATTACH_ID, Rpc } from "../src/rpc.ts";
 import { app } from "../src/state.svelte.ts";
 
 function setup() {
@@ -309,4 +310,17 @@ test("connection tracks live state and only unsubscribes agents it subscribed to
 
   connection.disconnect();
   assert.equal(connection.live, false);
+});
+
+test("Rpc.settle skips reporting when the done callback returns true", () => {
+  const notes: string[] = [];
+  const rpc = new Rpc((text) => notes.push(text));
+
+  rpc.expectAttach((_, error) => error?.code === "incompatible");
+  rpc.settle({ id: ATTACH_ID, error: { code: "incompatible", message: "version mismatch" } });
+  assert.deepEqual(notes, []);
+
+  rpc.expectAttach(() => undefined);
+  rpc.settle({ id: ATTACH_ID, error: { code: "busy", message: "try again" } });
+  assert.deepEqual(notes, ["attach: busy try again"]);
 });

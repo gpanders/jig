@@ -226,6 +226,7 @@ class Stream {
         this.close();
         connection.disconnect();
         connection.line = { text: "The core uses a different protocol version than this UI. Restart jig.", kind: "" };
+        return true;
       }
     };
     let opened = false;
