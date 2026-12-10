@@ -108,6 +108,7 @@ pub const SendPayload = union(enum) {
     event: struct {
         source: []const u8,
         text: []const u8,
+        run_if_idle: bool = true,
     },
 };
 
@@ -218,7 +219,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
             "---@param opts {{ to?: integer|integer[], event?: {{ source?: string, text: string }}, " ++
-            "text?: string, interrupt?: boolean }}\n" ++
+            "text?: string, interrupt?: boolean, run_if_idle?: boolean }}\n" ++
             "---@return string? text, string? err, table? details\n" ++
             "function jig.send(opts) end\n" ++
             "---@return table results, table errors\n" ++
@@ -1430,7 +1431,8 @@ const Runner = struct {
         _ = self.scratch.reset(.retain_capacity);
         const call_arena = self.scratch.allocator();
 
-        const payload = self.parseSendPayload(state, call_arena);
+        var payload = self.parseSendPayload(state, call_arena);
+        parseSendRunIfIdle(state, &payload);
         const interrupt = parseSendInterrupt(state);
         const agent_id = self.ctx.metadata.agent_id orelse "";
         const to = parseSendRecipients(state, call_arena, agent_id);
@@ -1512,6 +1514,18 @@ const Runner = struct {
         const text = arena.dupe(u8, raw_text) catch lua.raise(state, "out of memory", .{});
         lua.c.lua_pop(state, 1);
         return .{ .event = .{ .source = source, .text = text } };
+    }
+
+    fn parseSendRunIfIdle(state: lua.State, payload: *SendPayload) void {
+        defer lua.c.lua_pop(state, 1);
+        switch (lua.c.lua_getfield(state, 1, "run_if_idle")) {
+            lua.c.LUA_TNIL => {},
+            lua.c.LUA_TBOOLEAN => switch (payload.*) {
+                .event => |*ev| ev.run_if_idle = lua.c.lua_toboolean(state, -1) != 0,
+                .text => lua.raise(state, "jig.send: run_if_idle applies only to event", .{}),
+            },
+            else => lua.raise(state, "jig.send: run_if_idle must be a boolean", .{}),
+        }
     }
 
     fn parseSendInterrupt(state: lua.State) bool {
@@ -4747,6 +4761,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
         source: []const u8,
         text: []const u8,
         interrupt: bool,
+        run_if_idle: bool,
         allow_self: bool,
     };
     const Stub = struct {
@@ -4773,6 +4788,10 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
                 .event => |ev| self.arena.dupe(u8, ev.text) catch return tools.plainResult(call_arena, "oom", true),
                 .text => |t| self.arena.dupe(u8, t) catch return tools.plainResult(call_arena, "oom", true),
             };
+            const run_if_idle = switch (payload) {
+                .event => |ev| ev.run_if_idle,
+                .text => true,
+            };
             self.sent.append(self.arena, .{
                 .agent = self.arena.dupe(u8, agent) catch return tools.plainResult(call_arena, "oom", true),
                 .to = self.arena.dupe(u32, to) catch return tools.plainResult(call_arena, "oom", true),
@@ -4780,6 +4799,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
                 .source = source,
                 .text = text,
                 .interrupt = interrupt,
+                .run_if_idle = run_if_idle,
                 .allow_self = allow_self,
             }) catch return tools.plainResult(call_arena, "oom", true);
             return .{
@@ -4803,7 +4823,10 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
         .script =
         \\local t1, e1, d1 = jig.send({ event = { text = "ping" } })
         \\assert(t1 == "sent" and e1 == nil and d1.ok == true)
-        \\local t2, e2 = jig.send({ to = { 0, 1 }, event = { source = "watch", text = "done" }, interrupt = true })
+        \\local t2, e2 = jig.send({
+        \\  to = { 0, 1 }, event = { source = "watch", text = "done" },
+        \\  interrupt = true, run_if_idle = false,
+        \\})
         \\assert(t2 == "sent" and e2 == nil)
         \\local t3, e3 = jig.send({ to = 1, text = "hello" })
         \\assert(t3 == "sent" and e3 == nil)
@@ -4820,6 +4843,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     try testing.expectEqualStrings("sess/2", stub.sent.items[0].agent);
     try testing.expectEqualSlices(u32, &.{2}, stub.sent.items[0].to);
     try testing.expect(stub.sent.items[0].is_event);
+    try testing.expect(stub.sent.items[0].run_if_idle);
     try testing.expectEqualStrings("lua", stub.sent.items[0].source);
     try testing.expectEqualStrings("ping", stub.sent.items[0].text);
     try testing.expect(!stub.sent.items[0].interrupt);
@@ -4830,6 +4854,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     try testing.expectEqualStrings("watch", stub.sent.items[1].source);
     try testing.expectEqualStrings("done", stub.sent.items[1].text);
     try testing.expect(stub.sent.items[1].interrupt);
+    try testing.expect(!stub.sent.items[1].run_if_idle);
     try testing.expect(stub.sent.items[1].allow_self);
 
     try testing.expectEqualSlices(u32, &.{1}, stub.sent.items[2].to);
@@ -4846,6 +4871,8 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
         "jig.send({ to = {}, event = { text = 'hi' } })",
         "jig.send({ to = -1, event = { text = 'hi' } })",
         "jig.send({ event = { text = string.rep('x', 100) } })",
+        "jig.send({ event = { text = 'hi' }, run_if_idle = 'no' })",
+        "jig.send({ text = 'hi', run_if_idle = false })",
     };
     for (invalid_cases) |script| {
         const bad = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});

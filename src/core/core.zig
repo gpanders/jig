@@ -2715,7 +2715,7 @@ pub const Core = struct {
         const caller: ?[]const u8 = if (agent.len > 0) agent else self.id;
         const mapped: Sending.Payload = switch (payload) {
             .text => |t| .{ .text = t },
-            .event => |ev| .{ .event = .{ .source = ev.source, .text = ev.text } },
+            .event => |ev| .{ .event = .{ .source = ev.source, .text = ev.text, .run_if_idle = ev.run_if_idle } },
         };
         return self.sendPayloadFrom(arena, caller, to, mapped, interrupt, allow_self);
     }
