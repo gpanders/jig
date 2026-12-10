@@ -648,7 +648,7 @@ pub const BinaryFingerprint = struct {
     inode: std.Io.File.INode,
     size: u64,
     mtime_ns: i96,
-    hash: [std.crypto.hash.sha2.Sha256.digest_length]u8,
+    hash: u64,
 
     pub fn capture(io: std.Io, path: []const u8) !BinaryFingerprint {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -669,11 +669,11 @@ pub const BinaryFingerprint = struct {
         if (st.inode != self.inode or st.size != self.size) return false;
         if (st.mtime.nanoseconds == self.mtime_ns) return true;
         const current = hashFile(io, file) catch return false;
-        return std.mem.eql(u8, &self.hash, &current);
+        return self.hash == current;
     }
 
-    fn hashFile(io: std.Io, file: std.Io.File) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    fn hashFile(io: std.Io, file: std.Io.File) !u64 {
+        var hasher: std.hash.XxHash3 = .init(0);
         var buf: [64 * 1024]u8 = undefined;
         var reader = file.reader(io, &buf);
         while (true) {
@@ -687,9 +687,7 @@ pub const BinaryFingerprint = struct {
             };
             hasher.update(slice);
         }
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        hasher.final(&digest);
-        return digest;
+        return hasher.final();
     }
 };
 
