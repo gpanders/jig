@@ -12542,6 +12542,34 @@ test "a reply to another UI's action is unknown_action" {
     }
 }
 
+test "forced restart cancels open UI actions and delivers an error" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tui: EventLog = .{ .io = io };
+        defer tui.deinit();
+        var results: UiResults = .{ .io = io };
+        defer results.deinit();
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.restart = restart.hook();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        try attachWithAction(&harness, &tui, "tui", "pick");
+
+        _ = harness.core.runUiAction(null, "tui", "pick", "", results.handler()).?;
+        try tui.waitFor(.run_action, 1);
+        const asked = lastRunAction(&tui).id;
+        try testing.expectEqual(.ok, try harness.roundTripOn(&tui, .{ .restart = .{ .mode = .force } }));
+        try tui.waitFor(.action_cancel, 1);
+        try testing.expectEqual(asked, lastOf(&tui, .action_cancel).?);
+        const got = try results.waitFor(1);
+        try testing.expectEqualStrings("the core stopped", got.outcome.err);
+    }
+}
+
 test "a dialog stays open while no UI is attached and opens again in the next UI" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();

@@ -62,7 +62,7 @@ pub const ui_functions = .{
     .{ "list", uiList },
 };
 
-/// The name of the metatable of the handle of a UI action call.
+/// Metatable name for UI action call handles.
 const ui_call_meta = "jig.ui.call";
 
 /// The address of this byte is the key of a call handle's private state.
@@ -4920,6 +4920,9 @@ fn callFlag(state: State, index: c_int, name: [:0]const u8) bool {
 fn callResults(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     pushCallState(state, 1);
+    if (callFlag(state, -1, "waiting")) {
+        lua.raise(state, "call:results: already waiting on this call", .{});
+    }
     c.lua_settop(state, 1);
     c.lua_pushlightuserdata(state, Host.of(state));
     c.lua_pushcclosure(state, callNext, 1);
@@ -4952,6 +4955,9 @@ fn callNext(state_or_null: ?State) callconv(.c) c_int {
     c.lua_settop(state, 2);
     if (pushNextResult(state, 2)) return 1;
     if (callFlag(state, 2, "done")) return 0;
+    if (callFlag(state, 2, "waiting")) {
+        lua.raise(state, "call:results: already waiting on this call", .{});
+    }
     if (!host.lua_actor.canWait(state)) {
         lua.raise(state, "call:results: cannot wait here", .{});
     }
@@ -5015,6 +5021,13 @@ fn callCancel(state_or_null: ?State) callconv(.c) c_int {
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_calls);
     c.lua_pushnil(state);
     c.lua_rawseti(state, -2, id);
+    c.lua_settop(state, call);
+    if (callFlag(state, call, "waiting")) {
+        _ = c.lua_getfield(state, call, "event");
+        const event: *Io.Event = @ptrCast(@alignCast(c.lua_touserdata(state, -1).?));
+        event.set(host.io);
+        c.lua_settop(state, call);
+    }
     if (host.core.cancel_ui_action) |cancel| cancel(host.core.ctx, @intCast(id));
     return 0;
 }
@@ -11942,6 +11955,101 @@ test "a stopped wait for the results of a UI action cancels the call" {
         t.dir.abort.reset();
         try testing.expect(answer.is_error);
         try testing.expectEqualSlices(u32, &.{1}, fake.cancelledIds());
+    }
+}
+
+test "cancelling a UI action wakes a waiting call:results() loop" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var fake: FakeUiCore = .{ .io = io };
+        defer fake.deinit();
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "wait_cancel",
+            \\  execute = function()
+            \\    pending_call = assert(jig.ui.action("nvim.cursor"))
+            \\    local n = 0
+            \\    for _ in pending_call:results() do n = n + 1 end
+            \\    return "done:" .. n
+            \\  end,
+            \\}
+        );
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("wait_cancel", "{}");
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            fake.lock.lockUncancelable(io);
+            const started = fake.handler != null;
+            fake.lock.unlock(io);
+            if (started) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try t.loadClean("pending_call:cancel()");
+        waiting.await(io);
+        try testing.expect(!answer.is_error);
+        try testing.expectEqualStrings("done:0", answer.text);
+        try testing.expectEqualSlices(u32, &.{1}, fake.cancelledIds());
+    }
+}
+
+test "concurrent call:results() waits on the same call handle fail" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var fake: FakeUiCore = .{ .io = io };
+        defer fake.deinit();
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "first_wait",
+            \\  execute = function()
+            \\    shared_call = assert(jig.ui.action("nvim.cursor"))
+            \\    for r in shared_call:results() do return tostring(r.ui) end
+            \\    return "empty"
+            \\  end,
+            \\}
+            \\jig.tool {
+            \\  name = "second_wait",
+            \\  execute = function()
+            \\    for _ in shared_call:results() do end
+            \\    return "ok"
+            \\  end,
+            \\}
+        );
+        const Check = struct {
+            fn run(host: *TestHost, name: []const u8, out: *tools.Result) void {
+                out.* = host.call(name, "{}");
+            }
+        };
+        var first_answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var first = try io.concurrent(Check.run, .{ &t, "first_wait", &first_answer });
+        for (0..2000) |_| {
+            fake.lock.lockUncancelable(io);
+            const started = fake.handler != null;
+            fake.lock.unlock(io);
+            if (started) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        const second_answer = t.call("second_wait", "{}");
+        try testing.expect(second_answer.is_error);
+        try testing.expect(std.mem.find(u8, second_answer.text, "already waiting") != null);
+        try fake.deliver(.{ .call = 1, .ui = 3, .name = "nvim", .outcome = .{ .result = "1" } });
+        first.await(io);
+        try testing.expectEqualStrings("3", first_answer.text);
     }
 }
 

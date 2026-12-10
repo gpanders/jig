@@ -1298,11 +1298,14 @@ pub const Tui = struct {
                     .run_action => |action| {
                         defer self.gpa.free(action.name);
                         defer self.gpa.free(action.args.text);
-                        try self.enqueue(.{ .action_reply = if (std.meta.stringToEnum(UiAction, action.name) == null)
+                        const known = std.meta.stringToEnum(UiAction, action.name) != null;
+                        const outcome = try self.runUiAction(action.name, action.args.text);
+                        if (outcome == .@"suspend") try self.suspendProcess();
+                        try self.enqueue(.{ .action_reply = if (!known)
                             .{ .id = action.id, .@"error" = try self.gpa.dupe(u8, "unknown action") }
                         else
                             .{ .id = action.id } });
-                        switch (try self.runUiAction(action.name, action.args.text)) {
+                        switch (outcome) {
                             .quit => {
                                 self.outcome = .quit;
                                 return false;
@@ -1315,8 +1318,7 @@ pub const Tui = struct {
                                 self.outcome = .switch_session;
                                 return false;
                             },
-                            .@"suspend" => try self.suspendProcess(),
-                            .passed, .handled => {},
+                            .@"suspend", .passed, .handled => {},
                         }
                     },
                     .replay_start => |rs| {
@@ -10530,6 +10532,16 @@ test "core run_action message executes a TUI action with args and replies" {
     const failed = lastMethod(&harness).action_reply;
     try testing.expectEqual(3, failed.id);
     try testing.expectEqualStrings("unknown action", failed.@"error".?);
+
+    try harness.tui.pane.editor.insert("hi");
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+        .id = 4,
+        .name = try testing.allocator.dupe(u8, "submit"),
+    } } } }));
+    const sent = harness.sent.requests.items;
+    try testing.expect(sent.len >= 2);
+    try testing.expect(sent[sent.len - 2].method == .send_prompt);
+    try testing.expectEqualDeep(protocol.ActionReply{ .id = 4 }, sent[sent.len - 1].method.action_reply);
 }
 
 test "tui.open_editor edits the prompt buffer and opens explicit file paths" {

@@ -190,7 +190,7 @@ jig.ui.action("tui.set_view", { thinking = "expanded" })
 
 Inside a `jig.action` callback triggered by a UI, `jig.ui.action` targets that UI. Outside one, it targets every attached UI that declares the action. Set `opts.ui` to the id of one UI from `jig.ui.list()` to target that UI. `jig.ui.action` returns a call, or `nil` and an error when no such UI is attached.
 
-Each UI that runs the action returns one result. A result has the UI's `id` and `name`, and either the action's `result` or an `error`. Iterate the results in the order they arrive:
+Each UI that runs the action returns one result. A result has the UI's `ui` and `name`, and either the action's `result` or an `error`. Iterate the results in the order they arrive:
 
 ```lua
 for r in jig.ui.action("nvim.cursor"):results() do

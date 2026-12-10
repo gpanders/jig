@@ -3105,6 +3105,9 @@ fn failUiActions(self: *Loop, all: bool) void {
     while (index < self.open_actions.items.len) {
         const open = self.open_actions.items[index];
         if (all) {
+            if (self.clients.uiIndex(open.serial)) |ui| {
+                self.clients.uis.items[ui].peer.send(.{ .action_cancel = open.id }, .exempt);
+            }
             self.finishUiAction(index, .{ .err = "the core stopped" });
         } else if (self.clients.uiIndex(open.serial) == null) {
             self.finishUiAction(index, .{ .err = "detached" });
@@ -3426,6 +3429,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     }
 
     const core = self.core;
+    self.failUiActions(true);
     const old_vars = core.currentVars();
     if (core.caller) |old_caller| if (old_caller.set_changed) |set| set(old_caller.ctx, null);
     if (old_vars) |vars| vars.setChanged(null);
@@ -3560,6 +3564,7 @@ fn forceForRestart(self: *Loop) void {
     self.restart_forced = true;
     core.jobs.setWatchSafeWait(false);
     self.cancelDialogs();
+    self.failUiActions(true);
     {
         core.status_lock.lockUncancelable(core.io);
         defer core.status_lock.unlock(core.io);
@@ -3611,6 +3616,7 @@ fn tryPendingRestart(self: *Loop) void {
 fn beginRestart(self: *Loop, reply: ?Reply) void {
     self.core.jobs.setWatchSafeWait(false);
     self.core.jobs.setRestartYield(false);
+    self.failUiActions(true);
     self.flushPendingForRestart();
     self.restart_pending = false;
     self.restart_broadcast_state = .none;
@@ -5851,6 +5857,7 @@ fn stop(self: *Loop) void {
         agent.events.clearRetainingCapacity();
     }
     self.cancelDialogs();
+    self.failUiActions(true);
     self.change_dir_abort.set(core.io);
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
