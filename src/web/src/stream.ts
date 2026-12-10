@@ -219,7 +219,9 @@ class Stream {
 
   #connect() {
     const { connection, rpc, id } = this;
-    const applyAttach = (result: Attached | undefined) => result && connection.attached(result);
+    const applyAttach = (result: Attached | undefined) => {
+      if (result && !connection.attached(result)) this.close();
+    };
     let opened = false;
     const params = new URLSearchParams({ token, session: id, attach: JSON.stringify(ATTACH), limit: String(REPLAY_PAGE) });
     rpc.clear();

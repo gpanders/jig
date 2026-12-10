@@ -198,6 +198,8 @@ pub const Tui = struct {
     attached: bool = false,
     /// Whether the core of the last `attach` answered it.
     core_answered: bool = false,
+    /// The protocol hash of a core that `attach` refused, owned by the TUI.
+    incompatible_hash: ?[]const u8 = null,
     /// The id of the `restart` that the core did not answer yet.
     restart_id: ?protocol.RequestId = null,
     /// Non-null while the core latched a restart for its next safe point.
@@ -463,6 +465,7 @@ pub const Tui = struct {
     const stream_frame_ns: i96 = 16 * std.time.ns_per_ms;
 
     pub fn deinit(self: *Tui) void {
+        if (self.incompatible_hash) |hash| self.gpa.free(hash);
         self.languages.stopAsync();
         self.timers.deinit();
         while (true) {
@@ -1552,6 +1555,14 @@ pub const Tui = struct {
             },
             .result => |result| switch (result) {
                 .attach => |attached| {
+                    if (!std.mem.eql(u8, attached.hash, protocol.hash)) {
+                        var rest = attached;
+                        if (self.incompatible_hash) |old| self.gpa.free(old);
+                        self.incompatible_hash = rest.hash;
+                        rest.hash = "";
+                        rest.deinit(self.gpa);
+                        return error.IncompatibleCore;
+                    }
                     var rest = attached.snapshot;
                     rest.session = .{ .model = "", .cwd = "" };
                     defer rest.deinit(self.gpa);
@@ -5798,7 +5809,11 @@ const Harness = struct {
         self.answered += 1;
         const outcome: protocol.Response.Outcome = switch (reply) {
             .ok => .{ .result = .done(sent.method) },
-            .attach => |attached| .{ .result = .{ .attach = attached } },
+            .attach => |attached| attach: {
+                var filled = attached;
+                if (filled.hash.len == 0) filled.hash = try testing.allocator.dupe(u8, protocol.hash);
+                break :attach .{ .result = .{ .attach = filled } };
+            },
             .err => |code| .{ .err = .{ .code = code } },
         };
         try self.apply(.{ .response = .{ .id = sent.id, .outcome = outcome } });
@@ -8378,7 +8393,10 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
                 .core = .{ .message = .{
                     .response = .{
                         .id = next.requests.items[0].id,
-                        .outcome = .{ .result = .{ .attach = .{ .snapshot = .{ .session = session } } } },
+                        .outcome = .{ .result = .{ .attach = .{
+                            .hash = try dupe(protocol.hash),
+                            .snapshot = .{ .session = session },
+                        } } },
                     },
                 } },
             },
@@ -11785,6 +11803,28 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try tui.openAgentPicker();
     const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
+}
+
+test "a core with a different protocol hash is incompatible" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    var next: Sent = .{};
+    defer next.deinit();
+    try tui.attach(next.sink());
+    const session: protocol.Session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") };
+    const response: protocol.Response = .{
+        .id = next.requests.items[0].id,
+        .outcome = .{ .result = .{ .attach = .{
+            .hash = try dupe("0000000000000000"),
+            .snapshot = .{ .session = session },
+        } } },
+    };
+    const event: Event = .{ .core = .{ .message = .{ .response = response } } };
+    try testing.expectError(error.IncompatibleCore, tui.handle(event));
+    try testing.expectEqualStrings("0000000000000000", tui.incompatible_hash.?);
 }
 
 test "tui.session_info requests the agent's status and shows its details in a dialog" {

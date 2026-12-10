@@ -4,6 +4,7 @@ import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
 import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice } from "./protocol.ts";
+import { protocolHash } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
@@ -164,8 +165,18 @@ export class Connection {
     for (const feed of this.feeds.values()) feed.clear();
   }
 
-  /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
-  attached(result: Attached) {
+  /**
+   * Takes the core's attach result. The event stream subscribes to the root agent itself.
+   * Returns false for a core with another protocol hash.
+   */
+  attached(result: Attached): boolean {
+    if (result.hash !== protocolHash) {
+      this.line = {
+        text: `this jig is built from another protocol than the core (core ${result.hash}, client ${protocolHash}); restart the core`,
+        kind: "",
+      };
+      return false;
+    }
     const { options, invalid } = readOptions(result.options);
     const snapshot = result.snapshot;
     if (!app.optionsLoaded) {
@@ -200,6 +211,7 @@ export class Connection {
       if (feed.agent !== root) this.#subscribe(feed);
     }
     if (!this.feeds.has(root)) this.request("unsubscribe", root);
+    return true;
   }
 
   /** Shows a line in the focused pane on this session, or in another pane on it. */

@@ -152,7 +152,17 @@ pub const CallError = Allocator.Error || error{
     ReadFailed,
     ProtocolError,
     RpcError,
+    IncompatibleCore,
 };
+
+/// The error text for a core whose protocol hash `core_hash` differs from
+/// this build's.
+pub fn mismatchText(gpa: Allocator, core_hash: []const u8) Allocator.Error![]const u8 {
+    return gpa.print(
+        "this jig is built from another protocol than the core (core {s}, client {s}); restart the core",
+        .{ core_hash, protocol.hash },
+    );
+}
 
 pub const RpcFailure = struct {
     code: protocol.Response.Error.Code,
@@ -176,6 +186,8 @@ pub const Conn = struct {
     active_id: protocol.RequestId = 0,
     active_method: ?std.meta.Tag(protocol.Request.Method) = null,
     last_error: ?RpcFailure = null,
+    /// The protocol hash of a core that `attach` refused.
+    core_hash: ?[]const u8 = null,
 
     const io_buf_size: usize = 64 * 1024;
 
@@ -206,6 +218,7 @@ pub const Conn = struct {
 
     pub fn close(self: *Conn) void {
         self.clearError();
+        if (self.core_hash) |hash| self.gpa.free(hash);
         self.stream.close(self.io);
         self.gpa.free(self.read_buf);
         self.gpa.free(self.write_buf);
@@ -356,10 +369,18 @@ pub const Conn = struct {
     }
 
     /// Attaches to the core as a named client and returns the initial snapshot.
+    /// Fails with `error.IncompatibleCore` when the core reports a different
+    /// protocol hash.
     pub fn attach(self: *Conn, gpa: Allocator, name: []const u8, timeout_ms: ?u64) CallError!protocol.Attached {
         const res = try self.call(gpa, .{ .attach = .{ .version = protocol.version, .name = name } }, timeout_ms);
         return switch (res) {
-            .attach => |attached| attached,
+            .attach => |attached| {
+                if (std.mem.eql(u8, attached.hash, protocol.hash)) return attached;
+                defer attached.deinit(gpa);
+                if (self.core_hash) |old| self.gpa.free(old);
+                self.core_hash = try self.gpa.dupe(u8, attached.hash);
+                return error.IncompatibleCore;
+            },
             else => {
                 owned.deinit(gpa, res);
                 return error.ProtocolError;
@@ -1253,6 +1274,56 @@ fn serveMockStatus(io: Io, server: *Io.net.Server, answer: bool) !void {
         } } },
     } });
     try writer.interface.flush();
+}
+
+fn serveMockAttach(io: Io, server: *Io.net.Server, hash: []const u8) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var in_buf: [256]u8 = undefined;
+    var reader = stream.reader(io, &in_buf);
+    var line: Io.Writer.Allocating = .init(testing.allocator);
+    defer line.deinit();
+    _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(4096));
+    const req = try wire.readRequest(testing.allocator, line.written());
+    defer req.deinit(testing.allocator);
+
+    var out_buf: [512]u8 = undefined;
+    var writer = stream.writer(io, &out_buf);
+    try wire.writeMessage(&writer.interface, .{ .response = .{
+        .id = req.id,
+        .outcome = .{ .result = .{ .attach = .{
+            .hash = hash,
+            .snapshot = .{ .session = .{ .id = "mock-1", .model = "", .cwd = "/tmp" } },
+        } } },
+    } });
+    try writer.interface.flush();
+}
+
+test "Conn.attach fails on a core with a different protocol hash" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const sock = try Io.Dir.path.join(testing.allocator, &.{ tmp.path(), "sock" });
+    defer testing.allocator.free(sock);
+    var server = try (try runtime.unixAddress(sock)).listen(io, .{});
+    defer server.deinit(io);
+
+    var same = try io.concurrent(serveMockAttach, .{ io, &server, protocol.hash });
+    defer _ = same.cancel(io) catch {};
+    const conn = try Conn.connect(testing.allocator, io, sock);
+    defer conn.close();
+    const attached = try conn.attach(testing.allocator, "test", 2000);
+    defer attached.deinit(testing.allocator);
+    try testing.expectEqualStrings("mock-1", attached.snapshot.session.id);
+    try same.await(io);
+
+    var other = try io.concurrent(serveMockAttach, .{ io, &server, "0000000000000000" });
+    defer _ = other.cancel(io) catch {};
+    const other_conn = try Conn.connect(testing.allocator, io, sock);
+    defer other_conn.close();
+    try testing.expectError(error.IncompatibleCore, other_conn.attach(testing.allocator, "test", 2000));
+    try testing.expectEqualStrings("0000000000000000", other_conn.core_hash.?);
+    try other.await(io);
 }
 
 test "Conn status, callRaw, and timeout work over a Unix socket" {

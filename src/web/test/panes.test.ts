@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
+import { protocolHash } from "../src/protocol.ts";
 import type { AgentSnapshot } from "../src/protocol.ts";
 import { app } from "../src/state.svelte.ts";
 
@@ -22,8 +23,8 @@ function setup() {
     return pane;
   };
   const idle = { started_ms: null, ended: null, activity: null, retry: null };
-  const attach = (states: AgentSnapshot[] = []) => connection.attached({
-    hash: "",
+  const attach = (states: AgentSnapshot[] = [], hash = protocolHash) => connection.attached({
+    hash,
     options: {},
     snapshot: {
       session: { id: "s", model: "m", level: null, cwd: "/", models: [], vars: null },
@@ -38,6 +39,13 @@ function setup() {
   });
   return { connection, sent, dones, panes, open, attach };
 }
+
+test("an attach result with another protocol hash leaves the session unset", () => {
+  const { connection, attach } = setup();
+  assert.equal(attach([], "0000000000000000"), false);
+  assert.equal(connection.session, null);
+  assert.match(connection.line?.text ?? "", /^this jig is built from another protocol than the core \(core 0000000000000000, client /);
+});
 
 test("a pane follows the run state that the attach result holds for its agent", () => {
   const { connection, open, attach } = setup();

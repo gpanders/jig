@@ -5,6 +5,7 @@ const Child = @import("child.zig").Child;
 const streamOf = @import("child.zig").streamOf;
 const helpers = @import("../testing.zig");
 const protocol = @import("../protocol/protocol.zig");
+const client = @import("client.zig");
 const Registry = @import("../tools/registry.zig").Registry;
 const remote = @import("remote.zig");
 const Journal = @import("../session/Journal.zig");
@@ -403,15 +404,30 @@ pub fn runUi(
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
         const outcome = ui.run(active.child.sink()) catch |err| switch (err) {
-            error.IncompatibleCore => return .{
-                .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
-                .session_cwd = try sessionCwd(arena, ui.session),
-                .failure = try stopReason(
-                    arena,
-                    "the core uses a different protocol version than this UI; restart jig",
-                    "",
-                    ui.pane.editor.slice(),
-                ),
+            error.IncompatibleCore => {
+                if (fallback) |prev| if (prev != active and !prev.isEnded()) {
+                    if (ui.incompatible_hash) |hash| {
+                        logging.writeFileOnly(.err, .tui, "{s}", .{try client.mismatchText(arena, hash)});
+                    }
+                    fallback = null;
+                    active.setActive(false);
+                    prev.setActive(true);
+                    active = prev;
+                    continue;
+                };
+                return .{
+                    .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
+                    .session_cwd = try sessionCwd(arena, ui.session),
+                    .failure = try stopReason(
+                        arena,
+                        if (ui.incompatible_hash) |hash|
+                            try client.mismatchText(arena, hash)
+                        else
+                            "the core uses a different protocol version than this UI; restart jig",
+                        "",
+                        ui.pane.editor.slice(),
+                    ),
+                };
             },
             else => |other| return other,
         };
