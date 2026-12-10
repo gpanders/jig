@@ -44,8 +44,26 @@ pub const status_tool = struct {
     };
 
     pub const Data = bash.Data;
-    pub const resultData = bash.resultData;
-    pub const renderResult = bash.renderResult;
+
+    pub fn resultData(arena: Allocator, output: bash.Output) Allocator.Error!Data {
+        if (output.job == null) return .{ .output = output.text };
+        return bash.resultData(arena, output);
+    }
+
+    pub fn renderResult(arena: Allocator, text: []const u8, data: Data) Allocator.Error!tools.RenderedResult {
+        if (data.job != null) return bash.renderResult(arena, text, data);
+        const listed = data.output orelse text;
+        const summary = if (std.mem.eql(u8, listed, "no background jobs"))
+            "no jobs"
+        else blk: {
+            const count = 1 + std.mem.countScalar(u8, listed, '\n');
+            break :blk try arena.print("{d} {s}", .{ count, if (count == 1) "job" else "jobs" });
+        };
+        return .{
+            .summary = try tools.content.role(arena, summary, .muted),
+            .body = try tools.content.plainBody(arena, listed),
+        };
+    }
 
     pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
         const jobs = try jobsOf(ctx);
@@ -2561,6 +2579,14 @@ test "allowed, always, and never background modes control schema and execution" 
     const listed = reg.call(ctx, arena, "job__status", "{}");
     try testing.expect(!listed.is_error);
     try testing.expect(std.mem.find(u8, listed.text, "job 1") != null);
+    try testing.expectEqualStrings("1 job", try tools.content.plain(arena, listed.summary));
+    try testing.expectEqual(tools.content.Role.muted, listed.summary[0].style.role);
+    try testing.expectEqualStrings(listed.text, listed.body[0].bundle.plain().?);
+
+    const empty_list = reg.call(other_ctx, arena, "job__status", "{}");
+    try testing.expectEqualStrings("no jobs", try tools.content.plain(arena, empty_list.summary));
+    try testing.expectEqual(tools.content.Role.muted, empty_list.summary[0].style.role);
+    try testing.expectEqualStrings("no background jobs", empty_list.body[0].bundle.plain().?);
 
     // background = .always starts a job without needing background = true.
     const auto_bg = reg.call(ctx, arena, "always_bg", "{}");
