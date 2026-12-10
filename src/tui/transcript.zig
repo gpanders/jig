@@ -299,6 +299,30 @@ pub const Transcript = struct {
         self.clearWith(.keep_notices);
     }
 
+    /// Replaces the transcript contents with the rendered body of a persistent surface.
+    pub fn setSurface(self: *Transcript, title: []const u8, parts: ui_content.Body) void {
+        self.clear();
+        const pics = self.pictures(parts) catch &.{};
+        const owned_title = if (title.len > 0) self.gpa.dupe(u8, title) catch "" else "";
+        var single_part: [1]ui_content.Part = undefined;
+        const render_parts: ui_content.Body = if (parts.len == 1 and parts[0].title != null) blk: {
+            single_part[0] = parts[0];
+            single_part[0].title = null;
+            break :blk &single_part;
+        } else parts;
+        const rendered = body_view.render(self.gpa, self.languages, render_parts) catch body_view.Rendered{};
+        self.drainSyntaxNotice();
+        self.addAside(.{ .display = .{
+            .title = owned_title,
+            .expanded = rendered.block,
+            .tokens = rendered.tokens,
+            .markdown = rendered.markdown,
+            .pictures = pics,
+            .open = true,
+            .time = 0,
+        } });
+    }
+
     fn clearWith(self: *Transcript, mode: enum { all, keep_notices }) void {
         self.discardPrepend();
         var kept: usize = 0;

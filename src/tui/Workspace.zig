@@ -159,7 +159,33 @@ pub fn agentOf(feed: *const Feed, root_id: []const u8) []const u8 {
 pub fn feedOf(self: *const Workspace, agent: []const u8, root_id: []const u8) ?*Feed {
     const id = protocol.bareId(agent);
     for (self.feeds.items) |feed| {
+        if (feed.surface != null) continue;
         if (std.mem.eql(u8, agentOf(feed, root_id), id)) return feed;
+    }
+    return null;
+}
+
+/// The feed displaying persistent surface `surface_id`, if any pane shows it.
+pub fn surfaceFeed(self: *const Workspace, surface_id: []const u8) ?*Feed {
+    for (self.feeds.items) |feed| {
+        if (feed.surface) |sid| if (std.mem.eql(u8, sid, surface_id)) return feed;
+    }
+    return null;
+}
+
+/// The first pane showing persistent surface `surface_id`, if any.
+pub fn firstPaneOnSurface(self: *const Workspace, surface_id: []const u8) ?*Pane {
+    for (self.panes.items) |pane| {
+        if (pane.feed.surface) |sid| if (std.mem.eql(u8, sid, surface_id)) return pane;
+    }
+    return null;
+}
+
+/// An existing surface pane in the current tab, if any.
+pub fn currentTabSurfacePane(self: *const Workspace) ?*Pane {
+    const tab = self.currentTab();
+    for (self.panes.items) |pane| {
+        if (pane.feed.surface != null and tab.layout.contains(pane)) return pane;
     }
     return null;
 }
@@ -440,6 +466,77 @@ pub fn openPane(
         .pane = pane,
         .subscribe = if (shared == null) feed else null,
     };
+}
+
+/// Switches `pane` to display persistent surface `surface_id`.
+/// Returns an orphan feed if no pane still uses the old feed.
+pub fn switchPaneSurface(
+    self: *Workspace,
+    gpa: std.mem.Allocator,
+    pane: *Pane,
+    surface_id: []const u8,
+    defaults: Defaults,
+) !?*Feed {
+    const shared = self.surfaceFeed(surface_id);
+    if (shared == pane.feed) return null;
+    const next_feed = shared orelse try self.addSurfaceFeed(gpa, surface_id, defaults);
+    const old_feed = pane.feed;
+    pane.feed = next_feed;
+    pane.jobs_expanded = false;
+    pane.view.unselect();
+    pane.view.clearFocus();
+    pane.view.bars.scroll_view.scroll = .{};
+    pane.view.follow = false;
+    pane.view.last = null;
+    return if (self.firstPaneOn(old_feed) == null) old_feed else null;
+}
+
+/// Opens a new pane displaying persistent surface `surface_id` placed by `split`.
+/// Returns null, leaving the layout unchanged, when it would make a pane too small.
+pub fn openSurfacePane(
+    self: *Workspace,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    surface_id: []const u8,
+    split: Split,
+    defaults: Defaults,
+    screen_area: layout.Rect,
+    width: u16,
+    height: u16,
+) !?*Pane {
+    try self.panes.ensureUnusedCapacity(gpa, 1);
+    try self.tabs.ensureUnusedCapacity(gpa, 1);
+    const shared = self.surfaceFeed(surface_id);
+    const feed = shared orelse try self.addSurfaceFeed(gpa, surface_id, defaults);
+    const placed = self.placePane(gpa, io, feed, split, defaults, screen_area, width, height) catch |err| {
+        if (shared == null) self.dropFeed(gpa, feed);
+        return err;
+    };
+    const pane = placed orelse {
+        if (shared == null) self.dropFeed(gpa, feed);
+        return null;
+    };
+    pane.view.bars.scroll_view.scroll = .{};
+    pane.view.follow = false;
+    self.panes.appendAssumeCapacity(pane);
+    if (split == .tab) self.tab += 1 else self.currentTab().zoomed = false;
+    return pane;
+}
+
+fn addSurfaceFeed(
+    self: *Workspace,
+    gpa: std.mem.Allocator,
+    surface_id: []const u8,
+    defaults: Defaults,
+) std.mem.Allocator.Error!*Feed {
+    const feed = try Feed.create(gpa, defaults.languages);
+    errdefer feed.destroy(gpa);
+    feed.surface = try gpa.dupe(u8, surface_id);
+    feed.transcript.images.base = self.nextImageBase();
+    feed.transcript.setThinking(defaults.thinking);
+    feed.transcript.setTools(defaults.tools);
+    try self.feeds.append(gpa, feed);
+    return feed;
 }
 
 fn placePane(

@@ -56,6 +56,8 @@ pub const Pane = struct {
     rect: layout.Rect = .{ .x = 0, .y = 0, .width = std.math.maxInt(u16), .height = std.math.maxInt(u16) },
     /// The row above the pane. Null for none.
     bar: ?[]const row_view.Segment = null,
+    /// Whether the pane hides its prompt editor (for example, a surface pane).
+    hide_editor: bool = false,
     /// Whether the pane has the focus, the cursor and the highlighted bar.
     focused: bool = true,
 };
@@ -283,7 +285,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
             });
         };
         const view = pane.view;
-        view.hide_editor = dock_height > 0;
+        view.hide_editor = pane.hide_editor or dock_height > 0;
         const view_h = rect.height -| bar_rows;
         if (view_h > 0 and rect.width > 0) {
             var pane_ctx = ctx.withConstraints(

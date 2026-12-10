@@ -161,7 +161,7 @@ fn renderCode(
 
     const bash_prompt = !has_numbers and std.mem.eql(u8, code.language, "bash");
     const ranges = try highlightLines(arena, languages, code.language, lines, null);
-    try out.ensureUnusedCapacity(arena, lines.len * 3 + ranges.len * 2);
+    try out.ensureUnusedCapacity(arena, lines.len * 3 + ranges.len * 2 + code.highlights.len * 4);
     const prefix_width = width + 2;
     const num_buf: []u8 = if (has_numbers) try arena.alloc(u8, lines.len * prefix_width) else &.{};
     var range_idx: usize = 0;
@@ -172,11 +172,25 @@ fn renderCode(
             try out.append(arena, .{ .text = "\n" }, null);
             line_start += 1;
         }
+        const highlighted = isLineHighlighted(code.highlights, line.number);
         if (has_numbers) {
             const slot = num_buf[idx * prefix_width ..][0..prefix_width];
             @memset(slot, ' ');
             if (line.number) |n| formatRightAligned(slot[0..width], n);
-            try out.append(arena, .{ .text = slot, .style = .{ .role = .muted, .prefix = true } }, null);
+            if (highlighted) {
+                try out.append(arena, .{
+                    .text = slot[0..width],
+                    .style = .{ .role = .accent, .bold = true, .prefix = true },
+                }, null);
+                try out.append(arena, .{
+                    .text = "\u{2503} ",
+                    .style = .{ .role = .accent, .prefix = true },
+                }, null);
+            } else {
+                try out.append(arena, .{ .text = slot, .style = .{ .role = .muted, .prefix = true } }, null);
+            }
+        } else if (highlighted) {
+            try out.append(arena, .{ .text = "\u{2503} ", .style = .{ .role = .accent, .prefix = true } }, null);
         } else if (bash_prompt) {
             try out.append(arena, .{
                 .text = if (idx == 0) "$ " else "  ",
@@ -185,7 +199,39 @@ fn renderCode(
         }
         const line_end = line_start + line.text.len;
         try appendHighlightedLine(arena, out, line.text, line_start, line_end, ranges, &range_idx, 0, 0);
+        try appendHighlightNotes(arena, out, code.highlights, line.number, if (has_numbers) prefix_width else 2);
         line_start = line_end;
+    }
+}
+
+fn isLineHighlighted(highlights: []const content.Code.Highlight, line_number: ?u32) bool {
+    const n = line_number orelse return false;
+    for (highlights) |h| {
+        const end = h.end orelse h.start;
+        if (n >= h.start and n <= end) return true;
+    }
+    return false;
+}
+
+fn appendHighlightNotes(
+    arena: Allocator,
+    out: *Out,
+    highlights: []const content.Code.Highlight,
+    line_number: ?u32,
+    indent: usize,
+) Allocator.Error!void {
+    const n = line_number orelse return;
+    const pad = try arena.alloc(u8, indent);
+    @memset(pad, ' ');
+    for (highlights) |h| {
+        const end = h.end orelse h.start;
+        if (end != n) continue;
+        const note = h.note orelse continue;
+        if (note.len == 0) continue;
+        try out.append(arena, .{ .text = "\n" }, null);
+        try out.append(arena, .{ .text = pad, .style = .{ .prefix = true } }, null);
+        try out.append(arena, .{ .text = "\u{21b3} ", .style = .{ .role = .accent, .prefix = true } }, null);
+        try out.append(arena, .{ .text = note, .style = .{ .role = .accent, .italic = true } }, null);
     }
 }
 
@@ -881,4 +927,22 @@ test "single untitled text/markdown part marks Rendered.markdown" {
     defer rendered.deinit(testing.allocator);
     try testing.expect(rendered.markdown);
     try testing.expectEqualStrings("**Answer:** `ok`\n", rendered.block.text);
+}
+
+test "renderCode marks highlighted lines and appends inline annotation notes" {
+    const part: content.Part = .{
+        .bundle = .{ .entries = &.{.{
+            .mime = content.mime_code,
+            .value = .{ .code = .{
+                .language = "zig",
+                .start = 10,
+                .highlights = &.{.{ .start = 11, .end = 11, .note = "Drain loop" }},
+                .text = "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+            } },
+        }} },
+    };
+    const rendered = try render(testing.allocator, null, &.{part});
+    defer rendered.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, rendered.block.text, "11\u{2503} const b = 2;") != null);
+    try testing.expect(std.mem.find(u8, rendered.block.text, "\u{21b3} Drain loop") != null);
 }

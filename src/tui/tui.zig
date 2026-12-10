@@ -108,6 +108,7 @@ const ownAction = Keymap.ownAction;
 const PaletteEntry = union(enum) {
     tui: []const u8,
     core: []const u8,
+    surface: []const u8,
     compact,
     /// The action `name` of the running call `call_id`.
     call: struct { name: []const u8, call_id: []const u8 },
@@ -116,7 +117,7 @@ const PaletteEntry = union(enum) {
 
     fn deinit(self: PaletteEntry, gpa: std.mem.Allocator) void {
         switch (self) {
-            .core, .all_calls => |name| gpa.free(name),
+            .core, .surface, .all_calls => |name| gpa.free(name),
             .call => |call| {
                 gpa.free(call.name);
                 gpa.free(call.call_id);
@@ -162,6 +163,10 @@ pub const Tui = struct {
     reported_msg: [256]u8 = undefined,
     /// Queued desktop/terminal notifications to flush on the main loop.
     pending_alerts: std.ArrayList(protocol.Notice.Alert) = .empty,
+    /// Persistent surfaces in the current session, in creation order.
+    surfaces: std.ArrayList(protocol.Surface) = .empty,
+    /// Surface ids manually closed by the user so later updates do not reopen them.
+    dismissed_surfaces: std.ArrayList([]const u8) = .empty,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// The shape that the widgets under the pointer ask for while an event routes.
@@ -505,6 +510,10 @@ pub const Tui = struct {
         self.clearAgentChoices();
         self.clearPendingAlerts();
         self.pending_alerts.deinit(self.gpa);
+        self.clearSurfaces();
+        self.surfaces.deinit(self.gpa);
+        self.clearDismissedSurfaces();
+        self.dismissed_surfaces.deinit(self.gpa);
         if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
@@ -1365,7 +1374,7 @@ pub const Tui = struct {
                         if (had_pending) try self.showChrome();
                     },
                     .dialog_close => |id| self.dialogs.close(.core, id),
-                    .surface_update => update.deinit(self.gpa),
+                    .surface_update => |surf| try self.onSurfaceUpdate(surf),
                     .agent_start, .agent_update => |snapshot| try self.useAgent(snapshot),
                     .job_start => |job| try self.onJobStart(job),
                     .job_end => |ended| self.onJobEnd(ended),
@@ -1577,7 +1586,7 @@ pub const Tui = struct {
                     self.clearVars();
                     try self.useVars(attached.snapshot.session.vars.text);
                     try self.useSnapshot(&rest);
-                    for (self.workspace.feeds.items) |feed| try self.subscribe(feed);
+                    for (self.workspace.feeds.items) |feed| if (feed.surface == null) try self.subscribe(feed);
                 },
                 .send_prompt => sent.prompt.?.deinit(self.gpa),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
@@ -1731,6 +1740,19 @@ pub const Tui = struct {
         try self.jobs.appendSlice(gpa, rest.jobs);
         gpa.free(rest.jobs);
         rest.jobs = &.{};
+        self.clearSurfaces();
+        self.clearDismissedSurfaces();
+        const incoming_surfaces = rest.surfaces;
+        rest.surfaces = &.{};
+        defer gpa.free(incoming_surfaces);
+        try self.surfaces.appendSlice(gpa, incoming_surfaces);
+        for (self.surfaces.items) |surf| {
+            if (self.workspace.surfaceFeed(surf.id)) |feed| {
+                const heading = if (surf.title.len > 0) surf.title else surf.id;
+                feed.transcript.setSurface(heading, surf.parts);
+                self.workspace.dropFrames(feed);
+            }
+        }
         const shown = rest.dialogs;
         rest.dialogs = &.{};
         defer gpa.free(shown);
@@ -2146,6 +2168,10 @@ pub const Tui = struct {
         self.screen.last = null;
         const feed = self.workspace.releasePane(self.gpa, pane) orelse return;
         defer self.dropFeed(feed);
+        if (feed.surface) |sid| {
+            try self.dismissSurface(sid);
+            return;
+        }
         if (self.session != null) {
             try self.enqueue(.{ .unsubscribe = try self.gpa.dupe(u8, self.agentOf(feed)) });
         }
@@ -2244,6 +2270,7 @@ pub const Tui = struct {
     /// and reports why not. With `.interrupt`, interrupts an active run
     /// without a notice so the prompt sends immediately.
     fn submit(self: *Tui, mode: SubmitMode) !void {
+        if (self.pane.feed.surface != null) return;
         if (self.pane.editor.isEmpty()) {
             return;
         }
@@ -2378,6 +2405,10 @@ pub const Tui = struct {
 
     /// The agent's title, or its name or id when it has none.
     fn agentLabel(self: *const Tui, feed: *const Feed) []const u8 {
+        if (feed.surface) |sid| {
+            if (self.findSurface(sid)) |surf| return if (surf.title.len > 0) surf.title else surf.id;
+            return sid;
+        }
         const agent = self.agentInfo(feed) orelse return self.agentOf(feed);
         return if (agent.title.len > 0) agent.title else agent.name;
     }
@@ -2420,6 +2451,24 @@ pub const Tui = struct {
         now_ms: i64,
         changes_at: *?i64,
     ) ![]const row_view.Segment {
+        if (feed.surface) |sid| {
+            const surf = self.findSurface(sid);
+            const heading = if (surf) |s| (if (s.title.len > 0) s.title else s.id) else sid;
+            const left = try arena.dupe(row_view.Span, &.{
+                .{ .text = "surface ", .style = .{ .role = .accent, .bold = true } },
+                .{ .text = heading, .style = .{ .bold = true } },
+            });
+            const rest: []const row_view.Span = if (surf) |s| blk: {
+                if (s.version > 1) {
+                    break :blk try arena.dupe(row_view.Span, &.{.{
+                        .text = try arena.print("v{d}", .{s.version}),
+                        .style = .{ .role = .muted },
+                    }});
+                }
+                break :blk &.{};
+            } else &.{};
+            return arena.dupe(row_view.Segment, &.{ left, rest });
+        }
         const agent = self.agentInfo(feed);
         const title = self.agentLabel(feed);
         const has_jobs = self.hasRunningJobs(self.agentOf(feed));
@@ -3844,7 +3893,9 @@ pub const Tui = struct {
             return .handled;
         }
         if (was_help_open) self.keymap.hints_visible = false;
-        if (outcome == .none) _ = try self.pane.editor.handleUnboundKey(key, self.focusedPaneWidth());
+        if (outcome == .none and self.pane.feed.surface == null) {
+            _ = try self.pane.editor.handleUnboundKey(key, self.focusedPaneWidth());
+        }
         return .handled;
     }
 
@@ -3900,6 +3951,7 @@ pub const Tui = struct {
                         return if (result == .passed) .handled else result;
                     },
                     .core => |name| try self.runCoreAction(name, ""),
+                    .surface => |sid| try self.openSurface(sid, .vertical),
                     .compact => try self.openCompactInput(),
                     .call => |call| try self.runCallAction(self.pane.feed, call.name, call.call_id),
                     .all_calls => |name| for (self.pane.feed.transcript.runningTools()) |tool| {
@@ -4034,7 +4086,153 @@ pub const Tui = struct {
 
     /// The run state of the agent that `feed` follows.
     fn feedRun(self: *const Tui, feed: *const Feed) AgentRun {
+        if (feed.surface != null) return .{};
         return self.runOf(self.agentOf(feed));
+    }
+
+    fn clearSurfaces(self: *Tui) void {
+        for (self.surfaces.items) |surf| surf.deinit(self.gpa);
+        self.surfaces.clearRetainingCapacity();
+    }
+
+    fn clearDismissedSurfaces(self: *Tui) void {
+        for (self.dismissed_surfaces.items) |sid| self.gpa.free(sid);
+        self.dismissed_surfaces.clearRetainingCapacity();
+    }
+
+    fn findSurface(self: *const Tui, surface_id: []const u8) ?*const protocol.Surface {
+        for (self.surfaces.items) |*surf| {
+            if (std.mem.eql(u8, surf.id, surface_id)) return surf;
+        }
+        return null;
+    }
+
+    fn isSurfaceDismissed(self: *const Tui, surface_id: []const u8) bool {
+        for (self.dismissed_surfaces.items) |sid| {
+            if (std.mem.eql(u8, sid, surface_id)) return true;
+        }
+        return false;
+    }
+
+    fn dismissSurface(self: *Tui, surface_id: []const u8) std.mem.Allocator.Error!void {
+        if (self.isSurfaceDismissed(surface_id)) return;
+        const copy = try self.gpa.dupe(u8, surface_id);
+        self.dismissed_surfaces.append(self.gpa, copy) catch |err| {
+            self.gpa.free(copy);
+            return err;
+        };
+    }
+
+    fn undismissSurface(self: *Tui, surface_id: []const u8) void {
+        for (self.dismissed_surfaces.items, 0..) |sid, idx| {
+            if (std.mem.eql(u8, sid, surface_id)) {
+                self.gpa.free(self.dismissed_surfaces.orderedRemove(idx));
+                return;
+            }
+        }
+    }
+
+    fn onSurfaceUpdate(self: *Tui, surf: protocol.Surface) !void {
+        const gpa = self.gpa;
+        var stored_ptr: *const protocol.Surface = undefined;
+        var replaced = false;
+        for (self.surfaces.items) |*existing| {
+            if (std.mem.eql(u8, existing.id, surf.id)) {
+                existing.deinit(gpa);
+                existing.* = surf;
+                stored_ptr = existing;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            self.surfaces.append(gpa, surf) catch |err| {
+                surf.deinit(gpa);
+                return err;
+            };
+            stored_ptr = &self.surfaces.items[self.surfaces.items.len - 1];
+        }
+
+        const heading = if (stored_ptr.title.len > 0) stored_ptr.title else stored_ptr.id;
+        if (self.workspace.surfaceFeed(stored_ptr.id)) |feed| {
+            feed.transcript.setSurface(heading, stored_ptr.parts);
+            self.workspace.dropFrames(feed);
+            try self.showChrome();
+            self.dirty = true;
+            return;
+        }
+
+        if (self.isSurfaceDismissed(stored_ptr.id)) {
+            try self.showChrome();
+            return;
+        }
+
+        if (self.workspace.currentTabSurfacePane()) |existing_pane| {
+            const orphan = try self.workspace.switchPaneSurface(
+                gpa,
+                existing_pane,
+                stored_ptr.id,
+                self.workspaceDefaults(),
+            );
+            if (orphan) |old_feed| self.dropFeed(old_feed);
+            existing_pane.feed.transcript.setSurface(heading, stored_ptr.parts);
+            self.workspace.dropFrames(existing_pane.feed);
+            try self.showChrome();
+            self.dirty = true;
+            return;
+        }
+
+        const area = self.screen.area(self.width, self.height);
+        const opened = try self.workspace.openSurfacePane(
+            gpa,
+            self.io,
+            stored_ptr.id,
+            .vertical,
+            self.workspaceDefaults(),
+            area,
+            self.width,
+            self.height,
+        );
+        if (opened) |pane| {
+            pane.feed.transcript.setSurface(heading, stored_ptr.parts);
+            self.workspace.dropFrames(pane.feed);
+            try self.showChrome();
+            self.dirty = true;
+        }
+    }
+
+    pub fn openSurface(self: *Tui, surface_id: []const u8, split: Split) !void {
+        self.undismissSurface(surface_id);
+        if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
+            for (self.workspace.tabs.items, 0..) |tab, idx| {
+                if (tab.layout.contains(existing)) {
+                    try self.showTab(@intCast(idx));
+                    break;
+                }
+            }
+            try self.focusPane(existing);
+            return;
+        }
+        const area = self.screen.area(self.width, self.height);
+        const opened = try self.workspace.openSurfacePane(
+            self.gpa,
+            self.io,
+            surface_id,
+            split,
+            self.workspaceDefaults(),
+            area,
+            self.width,
+            self.height,
+        ) orelse {
+            try self.note(self.pane.feed, .warning, "Not enough space for another pane");
+            return;
+        };
+        if (self.findSurface(surface_id)) |surf| {
+            const heading = if (surf.title.len > 0) surf.title else surf.id;
+            opened.feed.transcript.setSurface(heading, surf.parts);
+            self.workspace.dropFrames(opened.feed);
+        }
+        try self.focusPane(opened);
     }
 
     /// The activity of the oldest open dialog of the core that holds up the
@@ -4608,6 +4806,22 @@ pub const Tui = struct {
                     return err;
                 };
             }
+        }
+
+        for (self.surfaces.items) |surf| {
+            const heading = if (surf.title.len > 0) surf.title else surf.id;
+            const entry: PaletteEntry = .{ .surface = try self.gpa.dupe(u8, surf.id) };
+            rows.append(arena, .{
+                .option = .{
+                    .label = try arena.print("Surface \u{b7} {s}", .{heading}),
+                    .detail = if (surf.title.len > 0 and !std.mem.eql(u8, surf.title, surf.id)) surf.id else "",
+                    .hint = try arena.print("v{d}", .{surf.version}),
+                },
+                .entry = entry,
+            }) catch |err| {
+                entry.deinit(self.gpa);
+                return err;
+            };
         }
 
         std.mem.sort(Row, rows.items, {}, lessThan);
@@ -5394,6 +5608,7 @@ pub const Tui = struct {
     fn applyPaste(self: *Tui, text: []const u8) !void {
         self.unseen = false;
         if (!self.dialogs.isEmpty()) return self.dialogs.paste(text);
+        if (self.pane.feed.surface != null) return;
         const image = try clipboard.imageAtPath(self.gpa, self.io, text) orelse
             return self.pane.editor.insertPaste(text);
         defer self.gpa.free(image.media_type);
@@ -5445,7 +5660,8 @@ pub const Tui = struct {
                 .transcript = &pane.feed.transcript,
                 .editor = &pane.editor,
                 .rect = entry.rect,
-                .bar = if (placed.len > 1) pane.bar else null,
+                .bar = if (placed.len > 1 or pane.feed.surface != null) pane.bar else null,
+                .hide_editor = pane.feed.surface != null,
                 .focused = pane == self.pane,
             };
         }
@@ -12064,6 +12280,58 @@ test "tui.session_info requests the agent's status and shows its details in a di
     try testing.expect(std.mem.find(u8, text, "/tmp/s1.jsonl (2.0 KiB)") != null);
     try testing.expect(std.mem.find(u8, text, "3 prompts") != null);
     try testing.expect(std.mem.find(u8, text, "Context:   500 / 1000 (50.0%)") != null);
+}
+
+test "surface_update opens a companion split, reuses it, and respects manual close" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 120;
+    tui.height = 40;
+    const agent_pane = tui.pane;
+
+    const makeSurface = struct {
+        fn build(id: []const u8, title: []const u8, body_text: []const u8, version: u64) !protocol.Surface {
+            const parts = try content.dupeBody(testing.allocator, &.{.{
+                .title = title,
+                .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = body_text } }} },
+            }});
+            errdefer content.deinitBody(testing.allocator, parts);
+            return .{
+                .id = try testing.allocator.dupe(u8, id),
+                .agent = try testing.allocator.dupe(u8, "s1"),
+                .title = try testing.allocator.dupe(u8, title),
+                .parts = parts,
+                .version = version,
+                .updated_ms = 1000,
+            };
+        }
+    }.build;
+
+    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "Loop.zig", "step 1", 1) });
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqual(agent_pane, tui.pane);
+    const surf_pane = tui.workspace.firstPaneOnSurface("walkthrough") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("walkthrough", surf_pane.feed.surface.?);
+    try testing.expectEqual(@as(usize, 1), surf_pane.feed.transcript.items.items.len);
+
+    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "core.zig", "step 2", 2) });
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("core.zig", tui.findSurface("walkthrough").?.title);
+
+    try harness.apply(.{ .surface_update = try makeSurface("diagram", "Arch", "boxes", 1) });
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("diagram", surf_pane.feed.surface.?);
+
+    try tui.closePane(surf_pane);
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try harness.apply(.{ .surface_update = try makeSurface("diagram", "Arch v2", "boxes 2", 2) });
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+
+    try tui.openSurface("diagram", .vertical);
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("diagram", tui.pane.feed.surface.?);
 }
 
 test {

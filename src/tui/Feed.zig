@@ -14,6 +14,8 @@ const syntax = @import("text/syntax.zig");
 
 /// The id of the agent. Empty for the feed that follows the session's root. Owned.
 agent: []const u8 = "",
+/// Non-null when this feed displays a persistent session surface instead of an agent transcript. Owned.
+surface: ?[]const u8 = null,
 transcript: transcripts.Transcript,
 /// The transcript's images that the terminal holds.
 uploads: images.Uploads = .{},
@@ -49,6 +51,7 @@ pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allo
 
 pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     if (self.agent.len > 0) gpa.free(self.agent);
+    if (self.surface) |sid| gpa.free(sid);
     self.transcript.deinit();
     self.uploads.deinit(gpa);
     for (self.queued.items) |prompt| freeQueued(gpa, prompt);
