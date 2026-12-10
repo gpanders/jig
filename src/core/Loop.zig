@@ -4071,7 +4071,7 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
         defer gpa.free(id);
         break :target self.agentWith(id) orelse return pending.deinit(gpa);
     } else self.rootAgent();
-    self.wakeAgent(target, pending);
+    self.deliverEvent(target, pending);
 }
 
 fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
@@ -4099,14 +4099,11 @@ fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_e
     const copies = gpa.alloc(provider.Event, targets.len) catch return self.fail(reply, .busy);
     defer gpa.free(copies);
     const given: provider.Event = .{ .source = sent.source, .text = sent.text };
-    var cloned: usize = 0;
-    errdefer for (copies[0..cloned]) |copy| copy.deinit(gpa);
-    for (copies) |*copy| {
+    for (copies, 0..) |*copy, index| {
         copy.* = given.dupe(gpa) catch {
-            for (copies[0..cloned]) |prev| prev.deinit(gpa);
+            for (copies[0..index]) |prev| prev.deinit(gpa);
             return self.fail(reply, .busy);
         };
-        cloned += 1;
     }
     for (targets, copies) |target, event| {
         self.deliverEvent(target, .{ .event = event, .run_if_idle = sent.run_if_idle });
@@ -4169,10 +4166,6 @@ fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
         const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
         self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
     } else |_| self.lose(agent, .event);
-}
-
-fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
-    self.deliverEvent(agent, pending);
 }
 
 /// The number of `agent` in its tree. The root is 0.

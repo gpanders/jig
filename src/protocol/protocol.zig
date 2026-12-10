@@ -494,7 +494,8 @@ pub const Response = struct {
             no_model,
             /// To `restart`: the core cannot restart now, or the UI sent
             /// more before the response. To `send_event`: an agent's event
-            /// list is full. To another method: the core cannot take it now.
+            /// list is full or the agent is stopping. To any method: the
+            /// core cannot take it now, for example when it is out of memory.
             busy,
             /// To `restart`: this core cannot restart.
             restart_failed,
