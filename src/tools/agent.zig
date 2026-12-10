@@ -31,6 +31,15 @@ pub const preamble =
     \\with what it needs: the answer, what you changed, and what is still open.
 ;
 
+/// Parameters for starting a child agent.
+pub const SpawnRequest = struct {
+    title: []const u8,
+    agent: []const u8,
+    definition: ?*const Definition = null,
+    task: []const u8,
+    cwd: ?[]const u8 = null,
+};
+
 /// Starts child agents and sends messages between agents. `tool_ctx` carries
 /// the caller's metadata, depth, abort latch, and jobs table. Returned slices
 /// point into `arena`.
@@ -40,9 +49,7 @@ pub const Spawner = struct {
         ctx: *anyopaque,
         tool_ctx: tools.Context,
         arena: Allocator,
-        title: []const u8,
-        definition: *const Definition,
-        task: []const u8,
+        req: SpawnRequest,
     ) tools.Result,
     /// Sends `text` to the agents numbered `to`. With `interrupt`, ends the
     /// current turn of each recipient that runs.
@@ -357,6 +364,11 @@ pub const Args = struct {
     }),
     prompt: schema.String(.{ .description = "The task.", .min_length = 1 }),
     agent: ?schema.String(.{ .description = "The name of the agent to start. Omit it for the default agent." }) = null,
+    cwd: ?schema.String(.{
+        .description = "Working directory for the child agent, absolute or relative to your current working " ++
+            "directory. The directory must exist.",
+        .min_length = 1,
+    }) = null,
 };
 
 fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
@@ -370,18 +382,28 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
     const title = args.title.value;
     const name = if (args.agent) |agent| agent.value else default.name;
-    const definition = (ctx.agents orelse self).find(name) orelse {
-        const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
-        return tools.plainResult(arena, text, true);
-    };
+    const cwd = if (args.cwd) |dir| dir.value else null;
+    const definition: ?*const Definition = if (cwd == null)
+        (ctx.agents orelse self).find(name) orelse {
+            const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
+            return tools.plainResult(arena, text, true);
+        }
+    else
+        null;
     const task = arena.print("{s}\n\n{s}", .{ preamble, args.prompt.value }) catch
         return tools.plainResult(arena, "the child agent ran out of memory", true);
-    return spawner.run(spawner.ctx, ctx, arena, title, definition, task);
+    return spawner.run(spawner.ctx, ctx, arena, .{
+        .title = title,
+        .agent = name,
+        .definition = definition,
+        .task = task,
+        .cwd = cwd,
+    });
 }
 
 fn render(
     _: *const tools.Tool,
-    _: tools.RenderContext,
+    ctx: tools.RenderContext,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!?tools.RenderedCall {
@@ -389,8 +411,12 @@ fn render(
         return .{ .summary = try tools.content.text(arena, args_json) };
     const name = if (args.agent) |agent| agent.value else default.name;
     const title = args.title.value;
+    const summary = if (args.cwd) |dir|
+        try arena.print("{s}: {s} ({s})", .{ name, title, ctx.path(dir.value) })
+    else
+        try arena.print("{s}: {s}", .{ name, title });
     return .{
-        .summary = try tools.content.text(arena, try arena.print("{s}: {s}", .{ name, title })),
+        .summary = try tools.content.text(arena, summary),
         .body = try tools.content.markdownBody(arena, args.prompt.value),
     };
 }
@@ -400,18 +426,18 @@ const testing = std.testing;
 const Started = struct {
     name: []const u8 = "",
     task: []const u8 = "",
+    cwd: ?[]const u8 = null,
 
     fn run(
         ctx: *anyopaque,
         _: tools.Context,
         _: Allocator,
-        _: []const u8,
-        definition: *const Definition,
-        task: []const u8,
+        req: SpawnRequest,
     ) tools.Result {
         const self: *Started = @ptrCast(@alignCast(ctx));
-        self.name = definition.name;
-        self.task = task;
+        self.name = if (req.definition) |def| def.name else req.agent;
+        self.task = req.task;
+        self.cwd = req.cwd;
         return .{ .text = "" };
     }
 };
@@ -431,6 +457,27 @@ test "agent__spawn starts the default agent with the task after the preamble" {
     }, arena, "{\"title\":\"d\",\"prompt\":\"find x\"}");
     try testing.expectEqualStrings("default", started.name);
     try testing.expectEqualStrings(preamble ++ "\n\nfind x", started.task);
+    try testing.expectEqual(@as(?[]const u8, null), started.cwd);
+}
+
+test "agent__spawn forwards optional cwd and includes it in the call summary" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var started: Started = .{};
+    var set: Agents = .{ .spawner = .{ .ctx = &started, .run = Started.run } };
+    const tool = set.tool();
+    var abort: Latch = .{};
+    const args = "{\"title\":\"d\",\"prompt\":\"find x\",\"agent\":\"scout\",\"cwd\":\"../other\"}";
+    _ = tool.execute(&tool, .{
+        .io = testing.io,
+        .environ = .empty,
+        .abort = &abort,
+    }, arena, args);
+    try testing.expectEqualStrings("scout", started.name);
+    try testing.expectEqualStrings("../other", started.cwd.?);
+    const rendered = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, args)).?;
+    try testing.expectEqualStrings("scout: d (../other)", rendered.summary[0].text);
 }
 
 test "agent render emits a markdown body for the task" {

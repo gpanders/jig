@@ -31,7 +31,6 @@ const Core = @import("core.zig").Core;
 const Place = @import("Place.zig");
 const Run = @import("Run.zig");
 const Latch = @import("../base/Latch.zig");
-const dialogs = @import("../protocol/dialog.zig");
 const Registry = @import("../tools/registry.zig").Registry;
 const HookCall = @import("../tools/registry.zig").Call;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
@@ -1682,25 +1681,9 @@ fn swapPlace(self: *Session, cwd: []const u8) !void {
 /// Whether the agent may cd to `cwd`. A directory where it may not write,
 /// outside its working directory, asks the user.
 fn mayEnter(self: *Session, cwd: []const u8) !bool {
-    const limits = self.place.sandbox orelse return true;
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const here = realPathOf(self.core.io, self.place.cwd, &cwd_buf) catch self.place.cwd;
-    if (Core.within(cwd, here)) return true;
     var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer scratch.deinit();
-    const arena = scratch.allocator();
-    if (limits.permits(arena, self.core.io, .write, cwd) catch false) return true;
-    if (self.core.mayEnter(cwd)) return true;
-    const title = try arena.print("Let the agent work in {s}, where it may not write?", .{cwd});
-    const options: []const dialogs.Option = &.{
-        .{ .label = "Yes" },
-        .{ .label = "Yes, for this session" },
-        .{ .label = "No" },
-    };
-    const asked = self.core.ask(self.id, title, "Waiting for permission", options, 0, &.{&self.abort});
-    const choice = asked orelse return false;
-    if (choice == 1) try self.core.allowEntering(cwd);
-    return choice < 2;
+    return self.core.mayEnterFrom(scratch.allocator(), self.id, self.place, cwd, &.{&self.abort});
 }
 
 pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {

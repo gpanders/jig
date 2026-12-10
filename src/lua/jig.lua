@@ -11,8 +11,9 @@ jig = {}
 
 ---@class jig.SpawnOptions Options passed to `ctx.spawn`.
 ---@field title string Non-empty title for the new child agent.
----@field prompt? string Optional non-empty initial message sent from this context's agent.
+---@field prompt string Non-empty initial message sent from this context's agent.
 ---@field agent? string Optional agent definition name (defaults to `"default"`).
+---@field cwd? string Optional working directory for the child agent, absolute or relative to the caller's working directory.
 
 ---@class jig.InterruptOptions Options passed to `ctx.interrupt`.
 ---@field agent? integer Target agent number (defaults to this context's agent).

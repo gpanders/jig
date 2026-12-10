@@ -3138,6 +3138,106 @@ pub const Core = struct {
         }
     }
 
+    const ResolvedPlace = union(enum) {
+        ok: *Place,
+        err: []const u8,
+    };
+
+    /// Checks whether `caller_id` in `caller_place` may enter `cwd`, asking
+    /// the user when the caller's sandbox denies writes there.
+    pub fn mayEnterFrom(
+        self: *Core,
+        arena: std.mem.Allocator,
+        caller_id: []const u8,
+        caller_place: *const Place,
+        cwd: []const u8,
+        aborts: []const *const Latch,
+    ) !bool {
+        const limits = caller_place.sandbox orelse return true;
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const here = blk: {
+            const dir = std.Io.Dir.cwd().openDir(self.io, caller_place.cwd, .{}) catch break :blk caller_place.cwd;
+            defer dir.close(self.io);
+            const len = dir.realPath(self.io, &cwd_buf) catch break :blk caller_place.cwd;
+            break :blk cwd_buf[0..len];
+        };
+        if (Core.within(cwd, here)) return true;
+        if (limits.permits(arena, self.io, .write, cwd) catch false) return true;
+        if (self.mayEnter(cwd)) return true;
+        const title = try arena.print("Let the agent work in {s}, where it may not write?", .{cwd});
+        const options: []const dialogs.Option = &.{
+            .{ .label = "Yes" },
+            .{ .label = "Yes, for this session" },
+            .{ .label = "No" },
+        };
+        const asked = self.ask(caller_id, title, "Waiting for permission", options, 0, aborts);
+        const choice = asked orelse return false;
+        if (choice == 1) try self.allowEntering(cwd);
+        return choice < 2;
+    }
+
+    /// Resolves `raw_cwd` relative to `caller_place.cwd`, verifies the
+    /// directory exists and is allowed, and returns its `Place` with an
+    /// incremented reference count. Call `leave` to release it.
+    fn resolveSpawnPlace(
+        self: *Core,
+        arena: std.mem.Allocator,
+        caller_id: []const u8,
+        caller_place: *Place,
+        raw_cwd: ?[]const u8,
+        aborts: []const *const Latch,
+    ) ResolvedPlace {
+        const requested = raw_cwd orelse {
+            self.enter(caller_place);
+            return .{ .ok = caller_place };
+        };
+        const out_of_memory = "the child agent ran out of memory";
+        const resolved = (if (std.Io.Dir.path.isAbsolute(requested))
+            std.Io.Dir.path.resolveAlloc(arena, &.{requested})
+        else
+            std.Io.Dir.path.resolveAlloc(arena, &.{ caller_place.cwd, requested })) catch
+            return .{ .err = out_of_memory };
+        const dir = std.Io.Dir.cwd().openDir(self.io, resolved, .{}) catch |err| {
+            const detail = switch (err) {
+                error.FileNotFound => "no such directory",
+                error.NotDir => "not a directory",
+                error.AccessDenied => "permission denied",
+                else => @errorName(err),
+            };
+            const text = arena.print("{s}: {s}", .{ resolved, detail }) catch "invalid working directory";
+            return .{ .err = text };
+        };
+        defer dir.close(self.io);
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real_len = dir.realPath(self.io, &real_buf) catch |err| {
+            const text = arena.print("{s}: {s}", .{ resolved, @errorName(err) }) catch "invalid working directory";
+            return .{ .err = text };
+        };
+        const real_cwd = real_buf[0..real_len];
+        const allowed = self.mayEnterFrom(arena, caller_id, caller_place, real_cwd, aborts) catch
+            return .{ .err = out_of_memory };
+        if (!allowed) {
+            const text = arena.print("{s}: the user did not allow it", .{real_cwd}) catch "the user did not allow it";
+            return .{ .err = text };
+        }
+        const place = self.placeFor(real_cwd) catch return .{ .err = out_of_memory };
+        return .{ .ok = place };
+    }
+
+    fn findAgentDefinition(
+        arena: std.mem.Allocator,
+        place: *const Place,
+        name: []const u8,
+    ) union(enum) { ok: *const agents.Definition, err: []const u8 } {
+        if (place.agents) |set| {
+            if (set.find(name)) |def| return .{ .ok = def };
+        } else if (std.mem.eql(u8, name, agents.default.name)) {
+            return .{ .ok = &agents.default };
+        }
+        const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
+        return .{ .err = text };
+    }
+
     /// Spawns a child agent under `caller_id` with initial `prompt`, returning
     /// its `{ agent, number, job }` or an error.
     pub fn spawnFrom(
@@ -3147,6 +3247,7 @@ pub const Core = struct {
         title: []const u8,
         agent_name: ?[]const u8,
         prompt: []const u8,
+        cwd: ?[]const u8,
     ) SpawnResult {
         if (!self.loop_running.load(.acquire)) return .{ .err = "not spawned: jig is not running" };
         const caller = caller_id orelse return .{ .err = "not spawned: no agent" };
@@ -3156,17 +3257,16 @@ pub const Core = struct {
             return .{ .err = "not spawned: the agent does not run any more" };
         defer self.leave(snap.place);
 
+        const target_place = switch (self.resolveSpawnPlace(arena, caller, snap.place, cwd, &.{})) {
+            .ok => |p| p,
+            .err => |msg| return .{ .err = msg },
+        };
+        defer self.leave(target_place);
+
         const name = agent_name orelse agents.default.name;
-        const definition: *const agents.Definition = if (snap.place.agents) |set|
-            set.find(name) orelse {
-                const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
-                return .{ .err = text };
-            }
-        else if (std.mem.eql(u8, name, agents.default.name))
-            &agents.default
-        else {
-            const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
-            return .{ .err = text };
+        const definition = switch (findAgentDefinition(arena, target_place, name)) {
+            .ok => |def| def,
+            .err => |msg| return .{ .err = msg },
         };
 
         const session = switch (self.createChildSession(arena, .{
@@ -3175,7 +3275,7 @@ pub const Core = struct {
             .title = title,
             .parent = snap.metadata,
             .definition = definition,
-            .place = snap.place,
+            .place = target_place,
         })) {
             .ok => |s| s,
             .err => |msg| return .{ .err = msg },
@@ -3187,31 +3287,47 @@ pub const Core = struct {
         ctx: *anyopaque,
         tool_ctx: tools.Context,
         arena: std.mem.Allocator,
-        title: []const u8,
-        definition: *const agents.Definition,
-        task: []const u8,
+        req: tools.agent.SpawnRequest,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const parent = tool_ctx.metadata;
         const caller_id = parent.agent_id orelse self.id;
-        const place = self.enterPlaceOf(caller_id) orelse
+        const caller_place = self.enterPlaceOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
-        defer self.leave(place);
+        defer self.leave(caller_place);
+
+        const target_place = switch (self.resolveSpawnPlace(
+            arena,
+            caller_id,
+            caller_place,
+            req.cwd,
+            &.{tool_ctx.abort},
+        )) {
+            .ok => |p| p,
+            .err => |msg| return tools.plainResult(arena, msg, true),
+        };
+        defer self.leave(target_place);
+
+        const definition = req.definition orelse switch (findAgentDefinition(arena, target_place, req.agent)) {
+            .ok => |def| def,
+            .err => |msg| return tools.plainResult(arena, msg, true),
+        };
+
         const session = switch (self.createChildSession(arena, .{
             .caller_id = caller_id,
             .call_id = tool_ctx.call_id,
             .depth = tool_ctx.depth,
             .quiet = tool_ctx.hidden,
-            .title = title,
+            .title = req.title,
             .parent = parent,
             .definition = definition,
-            .place = place,
+            .place = target_place,
         })) {
             .ok => |s| s,
             .err => |msg| return tools.plainResult(arena, msg, true),
         };
-        const label = if (tool_ctx.call_summary.len > 0) tool_ctx.call_summary else title;
-        return switch (self.launchChild(arena, caller_id, tool_ctx.call_id, label, session, task)) {
+        const label = if (tool_ctx.call_summary.len > 0) tool_ctx.call_summary else req.title;
+        return switch (self.launchChild(arena, caller_id, tool_ctx.call_id, label, session, req.task)) {
             .ok => |started| startedResult(arena, started.agent, started.number, started.job),
             .err => |msg| tools.plainResult(arena, msg, true),
         };
@@ -13637,10 +13753,10 @@ test "jig.limits.agents caps active child agents and jig.limits.jobs caps concur
             defer gate2.set(io);
             kinds.spawner = harness.core.spawner();
 
-            const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1");
+            const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1", null);
             try testing.expectEqual(@as(u32, 1), first.ok.number);
 
-            const blocked_spawn = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
+            const blocked_spawn = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2", null);
             try testing.expectEqualStrings("not run: maximum active agents reached", blocked_spawn.err);
 
             const follow = harness.core.sendFrom(arena, harness.core.id, &.{1}, "more", false);
@@ -13650,7 +13766,7 @@ test "jig.limits.agents caps active child agents and jig.limits.jobs caps concur
             try harness.waitQuiescent("s/1");
             try harness.waitQuiescent(harness.core.id);
 
-            const second = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
+            const second = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2", null);
             try testing.expectEqual(@as(u32, 3), second.ok.number);
 
             const blocked_wake = harness.core.sendFrom(arena, harness.core.id, &.{1}, "wake", false);
@@ -13693,9 +13809,9 @@ test "jig.limits.agents caps active child agents and jig.limits.jobs caps concur
             defer harness.deinit();
             kinds.spawner = harness.core.spawner();
 
-            const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1");
+            const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1", null);
             try testing.expectEqual(@as(u32, 1), first.ok.number);
-            const blocked = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2");
+            const blocked = harness.core.spawnFrom(arena, harness.core.id, "two", null, "p2", null);
             try testing.expectEqualStrings("not run: maximum running jobs reached", blocked.err);
             gate.set(io);
             try harness.waitQuiescent("s/1");
@@ -13735,7 +13851,7 @@ test "concurrent spawns cannot exceed jig.limits.agents" {
             fn run(self: *Self) void {
                 var local = std.heap.ArenaAllocator.init(testing.allocator);
                 defer local.deinit();
-                const res = self.core.spawnFrom(local.allocator(), self.core.id, "worker", null, "task");
+                const res = self.core.spawnFrom(local.allocator(), self.core.id, "worker", null, "task", null);
                 self.result = switch (res) {
                     .ok => |ok| .{ .ok = .{ .agent = "", .number = ok.number, .job = ok.job } },
                     .err => |msg| .{ .err = msg },
@@ -15536,6 +15652,84 @@ fn stopRequest(io: std.Io, unload: Core.Unload) !void {
     try testing.expectEqual(4, harness.script.count());
 }
 
+test "spawnFrom and agent__spawn accept optional cwd and reject invalid directories" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "root", .default_dir);
+    try tmp.dir.createDir(io, "other", .default_dir);
+    {
+        var f = try tmp.dir.createFile(io, "plain.txt", .{});
+        f.close(io);
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_dir = try tmp.dir.openDir(io, "root", .{});
+    defer root_dir.close(io);
+    const root_real = root_buf[0..try root_dir.realPath(io, &root_buf)];
+
+    var other_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const other_dir = try tmp.dir.openDir(io, "other", .{});
+    defer other_dir.close(io);
+    const other_real = other_buf[0..try other_dir.realPath(io, &other_buf)];
+
+    const PlaceMaker = struct {
+        const Self = @This();
+        gpa: std.mem.Allocator,
+        fn build(raw: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const place = try self.gpa.create(Place);
+            errdefer self.gpa.destroy(place);
+            place.* = .{ .cwd = try self.gpa.dupe(u8, cwd) };
+            return place;
+        }
+        fn destroy(raw: *anyopaque, place: *Place) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.gpa.free(place.cwd);
+            self.gpa.destroy(place);
+        }
+    };
+
+    var maker: PlaceMaker = .{ .gpa = testing.allocator };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+
+    var options = testOptions(&.{});
+    options.cwd = root_real;
+    options.registry = &registry;
+    options.places = .{ .ctx = &maker, .build = PlaceMaker.build, .free = PlaceMaker.destroy };
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .text = &.{"from-other"}, .prompt = "p-other" },
+        .{ .text = &.{"root-done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    const missing = harness.core.spawnFrom(arena, harness.core.id, "bad", null, "p", "../missing");
+    try testing.expect(missing == .err);
+    try testing.expect(std.mem.find(u8, missing.err, "no such directory") != null);
+
+    const not_dir = harness.core.spawnFrom(arena, harness.core.id, "bad", null, "p", "../plain.txt");
+    try testing.expect(not_dir == .err);
+    try testing.expect(std.mem.find(u8, not_dir.err, "not a directory") != null);
+
+    const ok = harness.core.spawnFrom(arena, harness.core.id, "in other", null, "p-other", "../other");
+    try testing.expect(ok == .ok);
+    try testing.expectEqual(@as(u32, 1), ok.ok.number);
+    try harness.waitQuiescent("s/1");
+    try harness.waitQuiescent(harness.core.id);
+
+    const child_place = harness.core.enterPlaceOf("s/1").?;
+    defer harness.core.leave(child_place);
+    try testing.expectEqualStrings(other_real, child_place.cwd);
+    try testing.expectEqualStrings(root_real, harness.core.root.place.cwd);
+}
+
 test "stop action returns queued prompt text only to the sending UI" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -15646,13 +15840,13 @@ fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
 
     try testing.expectEqual(
         @as(u32, 1),
-        harness.core.spawnFrom(arena, UnloadDir.sid, "child", null, "init child").ok.number,
+        harness.core.spawnFrom(arena, UnloadDir.sid, "child", null, "init child", null).ok.number,
     );
     try harness.waitQuiescent(UnloadDir.sid ++ "/1");
     try harness.waitQuiescent(UnloadDir.sid);
     try testing.expectEqual(
         @as(u32, 2),
-        harness.core.spawnFrom(arena, UnloadDir.sid ++ "/1", "grandchild", null, "init grand").ok.number,
+        harness.core.spawnFrom(arena, UnloadDir.sid ++ "/1", "grandchild", null, "init grand", null).ok.number,
     );
     try harness.waitQuiescent(UnloadDir.sid ++ "/2");
     try harness.waitQuiescent(UnloadDir.sid ++ "/1");
