@@ -238,6 +238,7 @@ pub const SessionEnv = struct {
 
         built.source = self.prompt_source.*;
         built.source.cwd = owned_cwd;
+        built.source.context = try dupeStrings(arena, self.prompt_source.context);
         built.source.skills = skill_dirs;
         built.source.agents = try agents.section(arena, found.definitions);
         built.source.sandbox = "";

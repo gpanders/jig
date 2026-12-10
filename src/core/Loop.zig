@@ -3174,13 +3174,11 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| {
-        if (agent.session) |session| {
-            if (agent.isActive() or agent.compacting or self.moving == agent) {
-                agent.pending_place_refresh = true;
-            } else {
-                agent.pending_place_refresh = false;
-                session.refreshPlace();
-            }
+        if (agent.session == null or agent.isActive() or agent.compacting or self.moving == agent) {
+            agent.pending_place_refresh = true;
+        } else if (agent.session) |session| {
+            agent.pending_place_refresh = false;
+            session.refreshPlace();
         }
     }
 
@@ -3215,11 +3213,17 @@ fn maybeReclaimReload(self: *Loop) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| {
-        if (agent.pending_place_refresh) {
+        const session = agent.session orelse return;
+        if (agent.pending_place_refresh or session.place.stale) {
+            session.refreshPlace();
+            if (session.place.stale) {
+                agent.pending_place_refresh = true;
+                return;
+            }
             agent.pending_place_refresh = false;
-            if (agent.session) |session| session.refreshPlace();
         }
-        if (agent.session) |session| session.pruneStaleLeft();
+        session.pruneStaleLeft();
+        assert(!session.place.stale);
     }
     if (reclaim(reload.ctx)) self.has_retired_reload = false;
 }
@@ -4959,6 +4963,10 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             .start => {
                 if (!core.currentRegistry().hasRunStart()) return .{ .hooks_ran = .start };
                 const session = agent.session.?;
+                if (agent.pending_place_refresh) {
+                    agent.pending_place_refresh = false;
+                    session.refreshPlace();
+                }
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
                 return null;
@@ -4967,8 +4975,13 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 if (agent.machine.out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 }
-                const run = agent.session.?.metadata();
-                self.workers.start(core.io, workBeforeEnd, .{ core, agent, agent.session.?.notifier(), run }) catch {
+                const session = agent.session.?;
+                if (agent.pending_place_refresh) {
+                    agent.pending_place_refresh = false;
+                    session.refreshPlace();
+                }
+                const run = session.metadata();
+                self.workers.start(core.io, workBeforeEnd, .{ core, agent, session.notifier(), run }) catch {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 };
                 return null;
@@ -4976,6 +4989,10 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             .end => {
                 if (!core.currentRegistry().hasRunEnd()) return .{ .hooks_ran = .end };
                 const session = agent.session.?;
+                if (agent.pending_place_refresh) {
+                    agent.pending_place_refresh = false;
+                    session.refreshPlace();
+                }
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workEnd, args) catch return .{ .hooks_ran = .end };
                 return null;

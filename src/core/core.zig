@@ -1424,6 +1424,7 @@ pub const Core = struct {
     pub fn invalidatePlaces(self: *Core, next_first: *Place) void {
         self.places_lock.lockUncancelable(self.io);
         defer self.places_lock.unlock(self.io);
+        self.current_first_place.stale = true;
         self.current_first_place = next_first;
         for (self.places.items) |place| place.stale = true;
     }
@@ -8866,16 +8867,17 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         const TrackingReload = struct {
             const Self = @This();
             registry: *const Registry,
-            place: Place = .{ .cwd = "/tmp/reloaded" },
+            places: [2]Place = .{ .{ .cwd = "/tmp/reloaded-1" }, .{ .cwd = "/tmp/reloaded-2" } },
             activated: usize = 0,
             reclaimed: usize = 0,
 
             fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
                 const self: *Self = @ptrCast(@alignCast(ctx));
+                const idx = @min(self.activated, self.places.len - 1);
                 return .{ .ready = .{
                     .token = self,
                     .registry = self.registry,
-                    .first_place = &self.place,
+                    .first_place = &self.places[idx],
                 } };
             }
 
@@ -8910,9 +8912,11 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"busy"}, .hold = true },
+            .{ .text = &.{"busy2"}, .hold = true },
         }, options);
         defer harness.deinit();
 
+        const initial_place = harness.core.root.place;
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
 
@@ -8924,6 +8928,24 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         try harness.waitIdle("");
         _ = try harness.roundTrip(.{ .status = .{} });
         try testing.expectEqual(1, tracker.reclaimed);
+        try testing.expect(initial_place.stale);
+        try testing.expect(harness.core.root.place == &tracker.places[0]);
+        try testing.expectEqual(0, harness.core.root.left.items.len);
+
+        harness.script.released.reset();
+        try harness.submit("go2");
+        try harness.log.waitFor(.text_delta, 2);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try testing.expectEqual(2, tracker.activated);
+        try testing.expectEqual(1, tracker.reclaimed);
+
+        harness.script.release();
+        try harness.waitIdle("");
+        _ = try harness.roundTrip(.{ .status = .{} });
+        try testing.expectEqual(2, tracker.reclaimed);
+        try testing.expect(tracker.places[0].stale);
+        try testing.expect(harness.core.root.place == &tracker.places[1]);
         try testing.expectEqual(0, harness.core.root.left.items.len);
     }
 }
