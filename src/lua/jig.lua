@@ -18,7 +18,7 @@ jig = {}
 ---@field agent? integer Target agent number (defaults to this context's agent).
 ---@field reason? string Stops the active run with this warning notice and history marker instead of `"interrupted"`.
 ---@field prompt? string Non-empty prompt. Interrupts the active turn without a notice and sends this prompt immediately in the same run (or starts a run if idle).
----@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or wakes the agent if idle).
+---@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or starts a run if idle).
 
 ---@class jig.StopOptions Options passed to `ctx.stop`.
 ---@field agent? integer Target agent number (defaults to this context's agent).
@@ -27,6 +27,7 @@ jig = {}
 ---@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent.
 ---@field text? string Non-empty message text.
 ---@field event? { source: string, text: string } Non-empty `source` and `text` delivered as `<event source="...">`. Fails when 64 events already wait for a recipient.
+---@field run_if_idle? boolean With `event` only. When false, an idle recipient does not start a run. The event waits for its next run. Defaults to true.
 ---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).

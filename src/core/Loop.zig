@@ -2884,6 +2884,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
+        .send_event => |sent| {
+            defer deep.deinit(self.core.gpa, sent);
+            self.sendEvent(reply, sent);
+        },
         .send_prompt => |prompt| {
             defer self.core.gpa.free(prompt.agent);
             const queued: provider.Prompt = .{ .text = prompt.text, .images = prompt.images };
@@ -4011,12 +4015,60 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
     return self.core.jobs.runningFor(agent.id) > 0;
 }
 
-fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
+/// Delivers the event of `sent` to each agent it names, or to none when one
+/// of them is unknown or has a full event list.
+fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_event")) void {
+    if (sent.agents.len == 0 or sent.source.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
+    const gpa = self.core.gpa;
+    const targets = gpa.alloc(*Node, sent.agents.len) catch return self.fail(reply, .busy);
+    defer gpa.free(targets);
+    var waking: usize = 0;
+    for (sent.agents, targets, 0..) |id, *target, index| {
+        target.* = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+        for (targets[0..index]) |before| if (before == target.*) return self.fail(reply, .invalid);
+        if (target.*.machine.stopping or sentEvents(target.*) >= Core.max_events) return self.fail(reply, .busy);
+        if (sent.run_if_idle and target.*.parent != null and self.isQuiescent(target.*)) waking += 1;
+    }
+    if (self.core.currentLimits().agents) |limit| {
+        if (waking > 0 and self.childCount() + waking > limit) return self.fail(reply, .busy);
+    }
+    const given: provider.Event = .{ .source = sent.source, .text = sent.text };
+    for (targets) |target| {
+        const event = given.dupe(gpa) catch {
+            self.sendNoticeTo(target, .err, "out of memory; an event was lost");
+            continue;
+        };
+        self.deliverEvent(target, .{ .event = event }, sent.run_if_idle);
+        if (sent.interrupt and target.events.items.len > 0) _ = self.steer(target);
+    }
+    self.answer(reply, .send_event);
+}
+
+/// Delivers `pending` to `agent`. Without `run_if_idle`, an idle agent
+/// keeps the event in its history for its next run.
+fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent, run_if_idle: bool) void {
+    if (run_if_idle or isBusy(agent) or agent.manual_compact or !self.load(agent)) {
+        return self.wakeAgent(agent, pending);
+    }
+    self.showEvent(agent, pending);
+    defer tools.content.deinitBody(self.core.gpa, pending.body);
+    agent.session.?.addEvent(pending.event, pending.body) catch {
+        self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
+    };
+    if (agent.parent != null and self.isQuiescent(agent)) self.unload_pending = true;
+}
+
+fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     const gpa = self.core.gpa;
     if (pending.event.dupe(gpa)) |shown| {
         const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
         self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
     } else |_| self.lose(agent, .event);
+}
+
+fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
+    const gpa = self.core.gpa;
+    self.showEvent(agent, pending);
     if (self.stopping) return pending.deinit(gpa);
     agent.events.append(gpa, pending) catch {
         pending.deinit(gpa);
@@ -4173,12 +4225,13 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
                 self.cancelSendOutcome(outcome);
                 return failed("the event list is full", arena, .{});
             }
-            const copy = raw_event.dupe(gpa) catch {
+            const given: provider.Event = .{ .source = raw_event.source, .text = raw_event.text };
+            const copy = given.dupe(gpa) catch {
                 self.cancelSendOutcome(outcome);
                 return .{ .failed = "out of memory" };
             };
             if (outcome == .created) outcome.created.retain();
-            self.wakeAgent(target, .{ .event = copy });
+            self.deliverEvent(target, .{ .event = copy }, raw_event.run_if_idle);
             if (sending.interrupt and target.events.items.len > 0) _ = self.steer(target);
         },
     }

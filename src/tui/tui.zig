@@ -1611,6 +1611,7 @@ pub const Tui = struct {
                 },
                 .detach,
                 .subscribe,
+                .send_event,
                 .unsubscribe,
                 .replay,
                 .interrupt,

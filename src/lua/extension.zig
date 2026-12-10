@@ -3182,13 +3182,23 @@ fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
     const arena = host.jobArena();
     const caller = lua.string(state, c.lua_upvalueindex(2));
 
-    const payload = parseSendPayload(state, arena);
+    var payload = parseSendPayload(state, arena);
 
     const interrupt = switch (c.lua_getfield(state, 1, "interrupt")) {
         c.LUA_TNIL => false,
         c.LUA_TBOOLEAN => c.lua_toboolean(state, -1) != 0,
         else => lua.raise(state, "ctx.send: interrupt must be a boolean", .{}),
     };
+    c.lua_pop(state, 1);
+
+    switch (c.lua_getfield(state, 1, "run_if_idle")) {
+        c.LUA_TNIL => {},
+        c.LUA_TBOOLEAN => switch (payload) {
+            .event => |*event| event.run_if_idle = c.lua_toboolean(state, -1) != 0,
+            .text => lua.raise(state, "ctx.send: run_if_idle applies only to event", .{}),
+        },
+        else => lua.raise(state, "ctx.send: run_if_idle must be a boolean", .{}),
+    }
     c.lua_pop(state, 1);
 
     const to = sendRecipients(state, arena, caller) orelse return pushFailure(state, "not sent: no agent");
@@ -14468,6 +14478,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             stop_calls: usize = 0,
             last_stop_target: u32 = 99,
             last_send_agentless: bool = false,
+            last_run_if_idle: ?bool = null,
             def: agents.Definition = .{ .name = "default", .description = "root" },
 
             const Self = @This();
@@ -14496,11 +14507,12 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
                 arena: Allocator,
                 from: ?[]const u8,
                 _: []const u32,
-                _: *const Core.Sending.Payload,
+                payload: *const Core.Sending.Payload,
                 _: bool,
             ) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.last_send_agentless = (from == null);
+                if (payload.* == .event) self.last_run_if_idle = payload.event.run_if_idle;
                 return tools.plainResult(arena, "sent as user", false);
             }
 
@@ -14541,6 +14553,9 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             \\  assert(ctx.send({ to = 0, text = "hi", interrupt = true }) == "sent as user")
             \\  local ev = { source = "watch", text = "changed" }
             \\  assert(ctx.send({ to = 0, event = ev, interrupt = true }) == "sent as user")
+            \\  assert(ctx.send({ to = 0, event = ev, run_if_idle = false }) == "sent as user")
+            \\  assert(not pcall(ctx.send, { to = 0, text = "hi", run_if_idle = false }))
+            \\  assert(not pcall(ctx.send, { to = 0, event = ev, run_if_idle = 1 }))
             \\  assert(ctx.stop({ agent = 2 }) == "stopped")
             \\  local n, err = ctx.spawn({ title = "task", prompt = "go" })
             \\  assert(n == nil and err == "not spawned: no agent")
@@ -14581,6 +14596,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
 
         _ = try t.uiOptions();
         try testing.expect(box.last_send_agentless);
+        try testing.expectEqual(false, box.last_run_if_idle.?);
         try testing.expectEqual(@as(u32, 2), box.last_stop_target);
 
         const made = t.builder.registry();

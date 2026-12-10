@@ -22,6 +22,7 @@ Three requests serve distinct roles:
 | `subscribe`, `unsubscribe` | Start or stop following live messages for an agent id. |
 | `replay` | Request one page of an agent's transcript. |
 | `send_prompt` | Send a prompt (with optional images) to an agent. Setting `interrupt` steers the active turn. |
+| `send_event` | Send an event to one or more agents. An idle agent starts a run unless `run_if_idle` is false. Setting `interrupt` steers each active turn. |
 | `interrupt` | End one agent's active run. |
 | `set_model`, `set_thinking`, `set_title` | Update an agent's model, thinking level, or title. |
 | `run_action` | Invoke a core, call, or extension action on one agent, such as `"stop"` (`actions.stop`). A call action, such as `tool.stop`, names the running call with `call_id`. `tool_start` lists the call's actions. |

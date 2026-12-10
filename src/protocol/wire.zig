@@ -668,6 +668,13 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .send_prompt = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
         .{ .id = 3, .method = .{ .send_prompt = .{ .agent = "", .text = "", .interrupt = true } } },
+        .{ .id = 3, .method = .{ .send_event = .{
+            .agents = &.{ "20260102T030405-0123abcd", "20260102T030405-0123abcd/1" },
+            .source = "watcher",
+            .text = tricky,
+            .interrupt = true,
+            .run_if_idle = false,
+        } } },
         .{ .id = 3, .method = .{ .send_prompt = .{
             .agent = "s",
             .text = "see",

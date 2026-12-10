@@ -433,6 +433,7 @@ pub const Response = struct {
         unsubscribe,
         replay,
         send_prompt,
+        send_event,
         interrupt,
         set_model,
         set_thinking,
@@ -482,17 +483,17 @@ pub const Response = struct {
             /// To `send_prompt` and `set_thinking`: no model can be used yet.
             no_model,
             /// To `restart`: the core cannot restart now, or the UI sent
-            /// more before the response. To another method: the core
-            /// cannot take it now.
+            /// more before the response. To `send_event`: an agent's event
+            /// list is full. To another method: the core cannot take it now.
             busy,
             /// To `restart`: this core cannot restart.
             restart_failed,
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
-            /// To `subscribe`, `replay`, `send_prompt`, `interrupt`,
-            /// `run_action`, `set_model`, `set_thinking` and `set_title`: no
-            /// agent of the session has this id.
+            /// To `subscribe`, `replay`, `send_prompt`, `send_event`,
+            /// `interrupt`, `run_action`, `set_model`, `set_thinking` and
+            /// `set_title`: no agent of the session has this id.
             unknown_agent,
             /// To `stop_job`: no job of this session has this id.
             unknown_job,
@@ -902,6 +903,21 @@ pub const Request = struct {
             text: []const u8,
             images: []const ui_content.Image = &.{},
             interrupt: bool = false,
+        },
+        /// Delivers an event to each agent in `agents`. The model receives
+        /// it as `<event source="...">`, not as a prompt from the user. A
+        /// running agent receives it in its current run. With `run_if_idle`,
+        /// an idle agent starts a run. Otherwise the event waits for the
+        /// agent's next run. With `interrupt`, ends the current turn of each
+        /// running agent so that it reads the event at once. Refused as a
+        /// whole, delivering to no agent, when any id is unknown or any
+        /// agent's event list is full.
+        send_event: struct {
+            agents: []const []const u8,
+            source: []const u8,
+            text: []const u8,
+            interrupt: bool = false,
+            run_if_idle: bool = true,
         },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents and the jobs that it started keep

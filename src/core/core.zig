@@ -3418,7 +3418,15 @@ pub const Core = struct {
 
         pub const Payload = union(enum) {
             text: []const u8,
-            event: provider.Event,
+            event: EventPayload,
+        };
+
+        pub const EventPayload = struct {
+            source: []const u8,
+            text: []const u8,
+            /// Whether an idle recipient starts a run. Otherwise the event
+            /// waits for the recipient's next run.
+            run_if_idle: bool = true,
         };
 
         pub const Line = struct { number: u32, outcome: Outcome };
@@ -19834,6 +19842,175 @@ test "submit with interrupt starts a normal run when idle" {
         try testing.expectEqual(0, harness.log.count(.notice));
         try testing.expectEqual(1, harness.script.requests.items.len);
         try expectMessages(&.{.{ .user = .{ .text = "hello" } }}, harness.request(0).messages);
+    }
+}
+
+fn sendEvent(targets: []const []const u8, interrupt: bool, run_if_idle: bool) !Request.Method {
+    return owned_mem.dupe(testing.allocator, Request.Method{ .send_event = .{
+        .agents = targets,
+        .source = "watcher",
+        .text = "changed",
+        .interrupt = interrupt,
+        .run_if_idle = run_if_idle,
+    } });
+}
+
+test "send_event to an idle agent starts a run" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{.{ .text = &.{"seen"} }});
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(try sendEvent(&.{harness.core.id}, false, true)));
+        try harness.log.waitForRunEnds(1);
+        try expectMessages(&.{
+            .{ .event = .{ .source = "watcher", .text = "changed" } },
+        }, harness.request(0).messages);
+    }
+}
+
+test "send_event without run_if_idle waits for the next run" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{.{ .text = &.{"answer"} }});
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(try sendEvent(&.{harness.core.id}, false, false)));
+        try testing.expectEqual(1, harness.log.count(.event));
+        try testing.expectEqual(0, harness.script.requests.items.len);
+        try harness.run("go");
+        try expectMessages(&.{
+            .{ .event = .{ .source = "watcher", .text = "changed" } },
+            .{ .user = .{ .text = "go" } },
+        }, harness.request(0).messages);
+    }
+}
+
+test "send_event with an unknown agent delivers to no agent" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+
+        const unknown = try testing.allocator.print("{s}/9", .{harness.core.id});
+        defer testing.allocator.free(unknown);
+        try testing.expectEqual(
+            .unknown_agent,
+            try harness.roundTrip(try sendEvent(&.{ harness.core.id, unknown }, false, true)),
+        );
+        try testing.expectEqual(.invalid, try harness.roundTrip(try sendEvent(&.{}, false, true)));
+        try testing.expectEqual(
+            .invalid,
+            try harness.roundTrip(try sendEvent(&.{ harness.core.id, harness.core.id }, false, true)),
+        );
+        try testing.expectEqual(0, harness.log.count(.event));
+        try testing.expectEqual(0, harness.script.requests.items.len);
+    }
+}
+
+test "send_event to an agent whose event list is full is refused with busy" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{
+            .{ .text = &.{"busy"}, .hold = true },
+            .{ .text = &.{"done"} },
+        });
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed" } };
+        for (0..Core.max_events) |_| {
+            try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, event, false, true).is_error);
+        }
+        try testing.expectEqual(.busy, try harness.roundTrip(try sendEvent(&.{harness.core.id}, false, true)));
+        harness.script.release();
+        try harness.log.waitForRunEnds(1);
+        try testing.expectEqual(Core.max_events, harness.log.count(.event));
+    }
+}
+
+test "send_event with interrupt steers a running agent" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.init(io, &.{
+            .{ .text = &.{"partial"}, .wait_for_abort = true },
+            .{ .text = &.{"handled"} },
+        });
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try testing.expectEqual(.ok, try harness.roundTrip(try sendEvent(&.{harness.core.id}, true, true)));
+        try harness.log.waitForRunEnds(1);
+        try testing.expectEqual(1, harness.log.runEnds());
+        try expectMessages(&.{
+            .{ .user = .{ .text = "go" } },
+            .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
+            .{ .event = .{ .source = "watcher", .text = "changed" } },
+        }, harness.request(1).messages);
+    }
+}
+
+test "send_event reaches every agent it names" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"looking"}, .prompt = "look", .hold = true },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"root saw"}, .prompt = "go" },
+            .{ .text = &.{"child saw"}, .prompt = "look" },
+            .{ .text = &.{"noted"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+
+        try harness.run("go");
+        try harness.script.waitForCount(3);
+        const child = try arena.print("{s}/1", .{harness.core.id});
+        try testing.expectEqual(.ok, try harness.roundTrip(try sendEvent(&.{ harness.core.id, child }, false, true)));
+        try harness.script.waitForCount(4);
+        harness.script.release();
+        try harness.script.waitForCount(6);
+        for (harness.script.requests.items[3..5]) |request| {
+            const watched = for (request.messages) |message| {
+                if (message == .event and std.mem.eql(u8, message.event.source, "watcher")) break true;
+            } else false;
+            try testing.expect(watched);
+        }
     }
 }
 
