@@ -2724,6 +2724,66 @@ test "a docked core dialog sits above the footer, hides the editor, and leaves t
     try testing.expect(saw_detail_end);
 }
 
+test "a modal dialog clips an underlying displayed image around its bounds" {
+    const images = @import("../images.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 30, 120);
+    defer draw_state.deinit();
+
+    var header: [24]u8 = undefined;
+    @memcpy(header[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, header[8..12], 13, .big);
+    @memcpy(header[12..16], "IHDR");
+    std.mem.writeInt(u32, header[16..20], 1000, .big);
+    std.mem.writeInt(u32, header[20..24], 400, .big);
+    var encoded: [32]u8 = undefined;
+    const png_b64 = std.base64.standard.Encoder.encode(&encoded, &header);
+
+    const img = try content.imagePart(arena, images.mime_png, png_b64, "Wide preview");
+    const parts = try content.dupeBody(testing.allocator, &.{img});
+    draw_state.transcript.apply(.{ .display = .{ .parts = parts, .time = 1 } });
+
+    var set: dialog_view.Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    draw_state.screen.dialogs = &set;
+    try set.show(try (dialogs_ui.Dialog{
+        .id = 2,
+        .questions = &.{.{
+            .header = "Commands",
+            .options = &.{
+                .{ .label = "Open web UI" },
+                .{ .label = "Switch model" },
+            },
+        }},
+    }).dupe(testing.allocator), .command_palette);
+
+    try draw_state.redraw();
+
+    const bounds = set.modal_bounds.?;
+    var saw_left = false;
+    var saw_right = false;
+    for (0..30) |row_idx| {
+        const row: u16 = @intCast(row_idx);
+        const inside_rows = row >= bounds.row_start and row < bounds.row_end;
+        for (0..120) |col_idx| {
+            const col: u16 = @intCast(col_idx);
+            const placement = draw_state.fixture.screen.readCell(col, row).?.image orelse continue;
+            const span_cols = placement.options.size.?.cols.?;
+            if (inside_rows) {
+                try testing.expect(col + span_cols <= bounds.col_start or col >= bounds.col_end);
+                if (col + span_cols <= bounds.col_start) saw_left = true;
+                if (col >= bounds.col_end) saw_right = true;
+            }
+        }
+    }
+    try testing.expect(saw_left);
+    try testing.expect(saw_right);
+}
+
 test "a screen with more than 65535 cells draws" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

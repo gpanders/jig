@@ -453,28 +453,132 @@ fn surfaceVisible(win: vaxis.Window) bool {
     return win_top < win.height and win_left < win.width;
 }
 
-fn paintSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
+fn imageCols(placement: vaxis.Image.Placement) u16 {
+    if (placement.options.size) |size| {
+        if (size.cols) |cols| return cols;
+    }
+    return 1;
+}
+
+fn sliceImage(
+    placement: vaxis.Image.Placement,
+    start_col: u32,
+    slice_start: u32,
+    slice_end: u32,
+) ?vaxis.Image.Placement {
+    const cols: u32 = imageCols(placement);
+    if (cols == 0) return null;
+    const end_col = start_col + cols;
+    const clamped_start = @max(start_col, slice_start);
+    const clamped_end = @min(end_col, slice_end);
+    if (clamped_start >= clamped_end) return null;
+    if (clamped_start == start_col and clamped_end == end_col) return placement;
+
+    const region = placement.options.clip_region orelse return null;
+    const pixel_width: u32 = region.width orelse return null;
+    if (pixel_width == 0) return null;
+
+    const pixel_x: u32 = region.x orelse 0;
+    const new_x = pixel_x + ((clamped_start - start_col) * pixel_width) / cols;
+    const new_end = pixel_x + ((clamped_end - start_col) * pixel_width) / cols;
+    if (new_end <= new_x) return null;
+    const cast_x = std.math.cast(u16, new_x) orelse return null;
+    const cast_w = std.math.cast(u16, new_end - new_x) orelse return null;
+
+    var out = placement;
+    out.options.clip_region = .{
+        .x = cast_x,
+        .y = region.y,
+        .width = cast_w,
+        .height = region.height,
+    };
+    const rows = if (out.options.size) |s| s.rows else null;
+    out.options.size = .{
+        .rows = rows,
+        .cols = @intCast(clamped_end - clamped_start),
+    };
+    return out;
+}
+
+fn occludeRowImages(screen: *vaxis.Screen, abs_row: u16, cover_left: u16, cover_right: u16) void {
+    std.debug.assert(abs_row < screen.height);
+    std.debug.assert(cover_left <= cover_right);
+    std.debug.assert(cover_right <= screen.width);
+    const row_start = @as(usize, abs_row) * screen.width;
+    const row_cells = screen.buf[row_start..][0..screen.width];
+
+    var col: u16 = 0;
+    while (col < cover_right) : (col += 1) {
+        const placement = row_cells[col].image orelse continue;
+        const start_col: u32 = col;
+        const end_col: u32 = @min(start_col + imageCols(placement), screen.width);
+        if (end_col <= cover_left) continue;
+
+        row_cells[col].image = null;
+        if (start_col < cover_left) {
+            row_cells[col].image = sliceImage(placement, start_col, start_col, cover_left);
+        }
+        if (end_col > cover_right) {
+            row_cells[cover_right].image = sliceImage(placement, start_col, cover_right, end_col);
+        }
+    }
+}
+
+fn clippedRowImage(cells: []const vaxis.Cell, left: usize, right: usize) ?vaxis.Image.Placement {
+    var pre: usize = 0;
+    while (pre < left) : (pre += 1) {
+        const placement = cells[pre].image orelse continue;
+        if (sliceImage(placement, @intCast(pre), @intCast(left), @intCast(right))) |clipped| {
+            return clipped;
+        }
+    }
+    return null;
+}
+
+fn paintSurface(
+    surface: vxfw.Surface,
+    win: vaxis.Window,
+    focused: vxfw.Widget,
+    canvas: vaxis.Style,
+    has_images: *bool,
+) void {
     const win_top: i32 = @max(0, -win.y_off, -win.parent_y_off);
     const win_left: i32 = @max(0, -win.x_off, -win.parent_x_off);
     if (surface.buffer.len > 0) {
-        // Only the cells inside the window are written, as `writeCell` drops the others.
         const width = surface.size.width;
         const top: usize = @intCast(win_top);
         const left: usize = @intCast(win_left);
         const bottom = @min(surface.size.height, win.height);
         const right = @min(width, win.width);
-        const has_canvas = canvas.fg != .default or canvas.bg != .default;
-        var row = top;
-        while (row < bottom) : (row += 1) {
-            const cells = surface.buffer[row * width ..][0..width];
-            var col = left;
-            while (col < right) : (col += 1) {
-                var cell = cells[col];
-                if (has_canvas) {
-                    if (cell.style.fg == .default) cell.style.fg = canvas.fg;
-                    if (cell.style.bg == .default) cell.style.bg = canvas.bg;
+        const raw_left = @as(i32, @intCast(left)) + win.x_off;
+        if (top < bottom and left < right and raw_left < win.screen.width) {
+            const abs_left: u16 = @intCast(raw_left);
+            const abs_right: u16 = @intCast(@min(@as(i32, @intCast(right)) + win.x_off, win.screen.width));
+            const visible_right = left + (abs_right - abs_left);
+            const has_canvas = canvas.fg != .default or canvas.bg != .default;
+            var row = top;
+            while (row < bottom) : (row += 1) {
+                const raw_row = @as(i32, @intCast(row)) + win.y_off;
+                if (raw_row >= win.screen.height) break;
+                const abs_row: u16 = @intCast(raw_row);
+                if (has_images.*) occludeRowImages(win.screen, abs_row, abs_left, abs_right);
+
+                const cells = surface.buffer[row * width ..][0..width];
+                const carried = if (left > 0) clippedRowImage(cells, left, visible_right) else null;
+                var col = left;
+                while (col < visible_right) : (col += 1) {
+                    var cell = cells[col];
+                    if (col == left and cell.image == null) cell.image = carried;
+                    if (cell.image) |placement| {
+                        cell.image = sliceImage(placement, @intCast(col), @intCast(col), @intCast(visible_right));
+                        if (cell.image != null) has_images.* = true;
+                    }
+                    if (has_canvas) {
+                        if (cell.style.fg == .default) cell.style.fg = canvas.fg;
+                        if (cell.style.bg == .default) cell.style.bg = canvas.bg;
+                    }
+                    win.writeCell(@intCast(col), @intCast(row), cell);
                 }
-                win.writeCell(@intCast(col), @intCast(row), cell);
             }
         }
     }
@@ -497,11 +601,12 @@ fn paintSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, 
 }
 
 /// Draws `root` and its children into `win`, as `vxfw.Surface.render`
-/// does, but fills default colors from `canvas` and skips surfaces and rows
-/// outside the window.
+/// does, but fills default colors from `canvas`, skips surfaces and rows
+/// outside the window, and clips image placements covered by later surfaces.
 fn drawSurface(root: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
     if (!surfaceVisible(win)) return;
-    paintSurface(root, win, focused, canvas);
+    var has_images = false;
+    paintSurface(root, win, focused, canvas, &has_images);
     if (root.children.len == 0) return;
 
     var stack: [max_surface_depth]SurfaceFrame = undefined;
@@ -522,7 +627,7 @@ fn drawSurface(root: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canv
             .height = @intCast(child.surface.size.height),
         });
         if (!surfaceVisible(child_win)) continue;
-        paintSurface(child.surface, child_win, focused, canvas);
+        paintSurface(child.surface, child_win, focused, canvas, &has_images);
         if (child.surface.children.len > 0) {
             std.debug.assert(depth < max_surface_depth);
             stack[depth] = .{ .children = child.surface.children, .win = child_win };
@@ -646,4 +751,158 @@ test "drawSurface handles nested surfaces up to max_surface_depth" {
     }
     drawSurface(current, fix.win, w, .{});
     try testing.expectEqualStrings("Z", fix.screen.readCell(0, 0).?.char.grapheme);
+}
+
+fn pictureSurface(
+    arena: std.mem.Allocator,
+    widget_id: *u8,
+    width: u16,
+    height: u16,
+    img_id: u32,
+    pixel_width: u16,
+    pixel_height: u16,
+) !vxfw.Surface {
+    const w: vxfw.Widget = .{ .userdata = widget_id, .drawFn = dummyDraw };
+    const surface = try vxfw.Surface.init(arena, w, .{ .width = width, .height = height });
+    for (0..height) |row| {
+        const top: u16 = @intCast((row * pixel_height) / height);
+        const bottom: u16 = @intCast(((row + 1) * pixel_height) / height);
+        surface.buffer[row * width].image = .{
+            .img_id = img_id,
+            .options = .{
+                .clip_region = .{ .x = 0, .y = top, .width = pixel_width, .height = bottom - top },
+                .size = .{ .rows = 1, .cols = width },
+            },
+        };
+    }
+    return surface;
+}
+
+test "drawSurface splits and clips image placements covered by overlays" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fix: view_testing.Fixture = undefined;
+    try fix.init(5, 12);
+    defer fix.deinit();
+
+    var ids: [6]u8 = .{ 0, 1, 2, 3, 4, 5 };
+    var root = try fillSurface(arena, &ids[0], 12, 5, ".");
+    const pic = try pictureSurface(arena, &ids[1], 10, 5, 7, 100, 100);
+    const center = try fillSurface(arena, &ids[2], 4, 1, "M");
+    const left_cover = try fillSurface(arena, &ids[3], 4, 1, "L");
+    const right_cover = try fillSurface(arena, &ids[4], 5, 1, "R");
+    const full_cover = try fillSurface(arena, &ids[5], 10, 1, "F");
+
+    root.children = try arena.dupe(vxfw.SubSurface, &.{
+        .{ .origin = .{ .row = 0, .col = 1 }, .surface = pic, .z_index = 0 },
+        .{ .origin = .{ .row = 0, .col = 4 }, .surface = center, .z_index = 1 },
+        .{ .origin = .{ .row = 1, .col = 0 }, .surface = left_cover, .z_index = 1 },
+        .{ .origin = .{ .row = 2, .col = 7 }, .surface = right_cover, .z_index = 1 },
+        .{ .origin = .{ .row = 3, .col = 1 }, .surface = full_cover, .z_index = 1 },
+    });
+
+    const focused: vxfw.Widget = .{ .userdata = &ids[0], .drawFn = dummyDraw };
+    drawSurface(root, fix.win, focused, .{});
+
+    const left_slice = fix.screen.readCell(1, 0).?.image.?;
+    try testing.expectEqual(@as(u32, 7), left_slice.img_id);
+    try testing.expectEqual(@as(?u16, 3), left_slice.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 0), left_slice.options.clip_region.?.x);
+    try testing.expectEqual(@as(?u16, 30), left_slice.options.clip_region.?.width);
+    for (2..8) |col| try testing.expectEqual(null, fix.screen.readCell(@intCast(col), 0).?.image);
+    const right_slice = fix.screen.readCell(8, 0).?.image.?;
+    try testing.expectEqual(@as(?u16, 3), right_slice.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 70), right_slice.options.clip_region.?.x);
+    try testing.expectEqual(@as(?u16, 30), right_slice.options.clip_region.?.width);
+
+    for (0..4) |col| try testing.expectEqual(null, fix.screen.readCell(@intCast(col), 1).?.image);
+    const right_only = fix.screen.readCell(4, 1).?.image.?;
+    try testing.expectEqual(@as(?u16, 7), right_only.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 30), right_only.options.clip_region.?.x);
+    try testing.expectEqual(@as(?u16, 70), right_only.options.clip_region.?.width);
+
+    const left_only = fix.screen.readCell(1, 2).?.image.?;
+    try testing.expectEqual(@as(?u16, 6), left_only.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 0), left_only.options.clip_region.?.x);
+    try testing.expectEqual(@as(?u16, 60), left_only.options.clip_region.?.width);
+    for (2..12) |col| try testing.expectEqual(null, fix.screen.readCell(@intCast(col), 2).?.image);
+
+    for (0..12) |col| try testing.expectEqual(null, fix.screen.readCell(@intCast(col), 3).?.image);
+
+    const untouched = fix.screen.readCell(1, 4).?.image.?;
+    try testing.expectEqual(@as(?u16, 10), untouched.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 0), untouched.options.clip_region.?.x);
+    try testing.expectEqual(@as(?u16, 100), untouched.options.clip_region.?.width);
+}
+
+test "drawSurface drops zero-pixel image slices and unclipped partial placements" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fix: view_testing.Fixture = undefined;
+    try fix.init(2, 10);
+    defer fix.deinit();
+
+    var ids: [4]u8 = .{ 0, 1, 2, 3 };
+    var root = try fillSurface(arena, &ids[0], 10, 2, ".");
+    const tiny = try pictureSurface(arena, &ids[1], 10, 1, 8, 2, 20);
+    const no_clip_widget: vxfw.Widget = .{ .userdata = &ids[2], .drawFn = dummyDraw };
+    const no_clip = try vxfw.Surface.init(arena, no_clip_widget, .{ .width = 10, .height = 1 });
+    no_clip.buffer[0].image = .{
+        .img_id = 9,
+        .options = .{ .size = .{ .rows = 1, .cols = 10 } },
+    };
+    const cover = try fillSurface(arena, &ids[3], 9, 2, "X");
+
+    root.children = try arena.dupe(vxfw.SubSurface, &.{
+        .{ .origin = .{ .row = 0, .col = 0 }, .surface = tiny, .z_index = 0 },
+        .{ .origin = .{ .row = 1, .col = 0 }, .surface = no_clip, .z_index = 0 },
+        .{ .origin = .{ .row = 0, .col = 1 }, .surface = cover, .z_index = 1 },
+    });
+
+    const focused: vxfw.Widget = .{ .userdata = &ids[0], .drawFn = dummyDraw };
+    drawSurface(root, fix.win, focused, .{});
+
+    for (0..10) |col| {
+        try testing.expectEqual(null, fix.screen.readCell(@intCast(col), 0).?.image);
+        try testing.expectEqual(null, fix.screen.readCell(@intCast(col), 1).?.image);
+    }
+}
+
+test "drawSurface clips image placements at left and right window edges" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fix: view_testing.Fixture = undefined;
+    try fix.init(2, 6);
+    defer fix.deinit();
+
+    var ids: [3]u8 = .{ 0, 1, 2 };
+    var root = try fillSurface(arena, &ids[0], 6, 2, ".");
+    const left_off = try pictureSurface(arena, &ids[1], 10, 1, 11, 100, 20);
+    const right_off = try pictureSurface(arena, &ids[2], 10, 1, 12, 100, 20);
+
+    root.children = try arena.dupe(vxfw.SubSurface, &.{
+        .{ .origin = .{ .row = 0, .col = -2 }, .surface = left_off, .z_index = 0 },
+        .{ .origin = .{ .row = 1, .col = 2 }, .surface = right_off, .z_index = 0 },
+    });
+
+    const focused: vxfw.Widget = .{ .userdata = &ids[0], .drawFn = dummyDraw };
+    drawSurface(root, fix.win, focused, .{});
+
+    const row0 = fix.screen.readCell(0, 0).?.image.?;
+    try testing.expectEqual(@as(u32, 11), row0.img_id);
+    try testing.expectEqual(@as(?u16, 6), row0.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 20), row0.options.clip_region.?.x);
+    try testing.expectEqual(@as(?u16, 60), row0.options.clip_region.?.width);
+
+    const row1 = fix.screen.readCell(2, 1).?.image.?;
+    try testing.expectEqual(@as(u32, 12), row1.img_id);
+    try testing.expectEqual(@as(?u16, 4), row1.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 0), row1.options.clip_region.?.x);
+    try testing.expectEqual(@as(?u16, 40), row1.options.clip_region.?.width);
 }
