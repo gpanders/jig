@@ -145,6 +145,7 @@ pub const Core = struct {
     /// Runs the functions of extension actions.
     caller: ?actions.Caller,
     next_dialog: std.atomic.Value(u32) = .init(1),
+    next_ui_call: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id.
     confirms: Pending(u32, ?u32) = .{},
     loop_task: ?std.Io.Future(void) = null,
@@ -285,11 +286,16 @@ pub const Core = struct {
         /// `runUiAction` asks matching attached UI(s) to run a UI action.
         /// The loop owns the strings.
         ui_action: struct {
-            target_serial: ?u32,
+            call: u32,
+            /// The serials of the UIs that run the action. The loop owns it.
+            targets: []const u32,
             ui: []const u8,
             name: []const u8,
             args: []const u8,
+            handler: ?UiResultHandler,
         },
+        /// `cancelUiAction` ends the call with this id.
+        ui_action_cancel: u32,
         /// `compactAgent` asks to compact an agent with optional
         /// `instructions`. The loop owns both strings.
         compact: struct { agent: []const u8, instructions: []const u8 },
@@ -419,6 +425,44 @@ pub const Core = struct {
     };
 
     pub const DialogHandler = dialogs.Handler;
+
+    /// A call of a UI action: its id, and how many UIs run it. Each of
+    /// them delivers one result.
+    pub const UiCall = struct { id: u32, targets: u32 };
+
+    /// The outcome of a UI action in one UI.
+    pub const UiResult = struct {
+        call: u32,
+        /// The serial of the UI.
+        ui: u32,
+        /// The name of the UI.
+        name: []const u8,
+        outcome: Outcome,
+
+        pub const Outcome = union(enum) {
+            /// JSON text. Empty for an action that returns nothing.
+            result: []const u8,
+            err: []const u8,
+        };
+
+        pub fn dupe(self: UiResult, gpa: std.mem.Allocator) std.mem.Allocator.Error!UiResult {
+            return owned_mem.dupe(gpa, self);
+        }
+
+        pub fn deinit(self: UiResult, gpa: std.mem.Allocator) void {
+            owned_mem.deinit(gpa, self);
+        }
+    };
+
+    /// Receives each result of a UI action call.
+    pub const UiResultHandler = struct {
+        ctx: *anyopaque,
+        /// Handles `result` without blocking the caller. Copies `result`
+        /// if retained and invokes `ended` once from any task when done.
+        /// Without the memory to handle the result, it fails and does not
+        /// call `ended`.
+        deliver: *const fn (ctx: *anyopaque, result: UiResult, ended: dialogs.Ended) error{OutOfMemory}!void,
+    };
 
     /// Prompts, in order.
     pub const Prompts = struct {
@@ -1870,7 +1914,9 @@ pub const Core = struct {
                 self.gpa.free(asked.call_id);
                 self.gpa.free(asked.name);
             },
+            .ui_action_cancel => {},
             .ui_action => |req| {
+                self.gpa.free(req.targets);
                 self.gpa.free(req.ui);
                 self.gpa.free(req.name);
                 self.gpa.free(req.args);
@@ -2199,48 +2245,80 @@ pub const Core = struct {
         self.attached_uis = snapshot;
     }
 
-    /// Asks matching attached UI(s) to run `action_name` with optional JSON
-    /// `args_json`. When `target_serial` is set, routes only to that UI.
-    /// Returns false when the core is not running or no matching attached UI
-    /// declares `action_name`.
+    /// Asks the attached UIs named `ui_name` that declare `action_name` to
+    /// run it with optional JSON `args_json`. When `target_serial` is set,
+    /// asks only that UI. `handler` receives one result from each UI, or
+    /// an error when the UI detaches or the core stops first. Returns null
+    /// when the core is not running or no such UI is attached.
     pub fn runUiAction(
         self: *Core,
         target_serial: ?u32,
         ui_name: []const u8,
         action_name: []const u8,
         args_json: []const u8,
-    ) bool {
-        if (!self.loop_running.load(.acquire)) return false;
-        {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            var matched = false;
-            for (self.attached_uis) |ui| {
-                if (target_serial) |wanted| if (ui.serial != wanted) continue;
-                if (std.mem.eql(u8, ui.name, ui_name) and ui.hasAction(action_name)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) return false;
-        }
-        const owned_ui = self.gpa.dupe(u8, ui_name) catch return false;
+        handler: ?UiResultHandler,
+    ) ?UiCall {
+        if (!self.loop_running.load(.acquire)) return null;
+        const targets = self.uiTargets(target_serial, ui_name, action_name) orelse return null;
+        const owned_ui = self.gpa.dupe(u8, ui_name) catch {
+            self.gpa.free(targets);
+            return null;
+        };
         const owned_name = self.gpa.dupe(u8, action_name) catch {
+            self.gpa.free(targets);
             self.gpa.free(owned_ui);
-            return false;
+            return null;
         };
         const owned_args = self.gpa.dupe(u8, args_json) catch {
+            self.gpa.free(targets);
             self.gpa.free(owned_ui);
             self.gpa.free(owned_name);
-            return false;
+            return null;
         };
+        const id = self.next_ui_call.fetchAdd(1, .monotonic);
         self.events.putUncancelable(self.io, .{ .ui_action = .{
-            .target_serial = target_serial,
+            .call = id,
+            .targets = targets,
             .ui = owned_ui,
             .name = owned_name,
             .args = owned_args,
+            .handler = handler,
         } }) catch unreachable;
-        return true;
+        return .{ .id = id, .targets = @intCast(targets.len) };
+    }
+
+    /// The serials of the attached UIs that `runUiAction` asks, or null
+    /// when there are none.
+    fn uiTargets(self: *Core, target_serial: ?u32, ui_name: []const u8, action_name: []const u8) ?[]const u32 {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        var targets: std.ArrayList(u32) = .empty;
+        for (self.attached_uis) |ui| {
+            if (target_serial) |wanted| if (ui.serial != wanted) continue;
+            if (!std.mem.eql(u8, ui.name, ui_name) or !ui.hasAction(action_name)) continue;
+            targets.append(self.gpa, ui.serial) catch {
+                targets.deinit(self.gpa);
+                return null;
+            };
+        }
+        if (targets.items.len == 0) return null;
+        return targets.toOwnedSlice(self.gpa) catch {
+            targets.deinit(self.gpa);
+            return null;
+        };
+    }
+
+    /// Ends the UI action call `id` from any task. Its UIs get
+    /// `action_cancel`, and its handler receives nothing more.
+    pub fn cancelUiAction(self: *Core, id: u32) void {
+        self.events.putUncancelable(self.io, .{ .ui_action_cancel = id }) catch unreachable;
+    }
+
+    /// Returns the attached UIs, allocated in `arena`. Thread-safe.
+    pub fn uiList(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const AttachedUi {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return owned_mem.dupe(arena, self.attached_uis);
     }
 
     /// Schedules a compaction of `agent` with optional `instructions`.
@@ -11004,6 +11082,97 @@ test "interrupt and stop run only during a run while compact runs only while idl
     }
 }
 
+/// Collects copies of the results of UI actions.
+const UiResults = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    results: std.ArrayList(Core.UiResult) = .empty,
+
+    fn handler(self: *UiResults) Core.UiResultHandler {
+        return .{ .ctx = self, .deliver = deliver };
+    }
+
+    fn deliver(ctx: *anyopaque, result: Core.UiResult, ended: dialogs.Ended) error{OutOfMemory}!void {
+        const self: *UiResults = @ptrCast(@alignCast(ctx));
+        defer ended.call();
+        const copy = try result.dupe(testing.allocator);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.results.append(testing.allocator, copy) catch {
+            copy.deinit(testing.allocator);
+            return error.OutOfMemory;
+        };
+    }
+
+    fn deinit(self: *UiResults) void {
+        for (self.results.items) |result| result.deinit(testing.allocator);
+        self.results.deinit(testing.allocator);
+        self.* = undefined;
+    }
+
+    fn count(self: *UiResults) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.results.items.len;
+    }
+
+    /// Waits until `wanted` results arrive and returns the last of them.
+    fn waitFor(self: *UiResults, wanted: usize) !Core.UiResult {
+        const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
+        while (std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) {
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.results.items.len >= wanted) return self.results.items[wanted - 1];
+            }
+            try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+};
+
+/// Attaches the client of `log` as the UI `name` that declares `action`.
+fn attachWithAction(harness: *Harness, log: *EventLog, name: []const u8, action: []const u8) !void {
+    try testing.expectEqual(.ok, try harness.roundTripOn(log, .{ .attach = .{
+        .name = try testing.allocator.dupe(u8, name),
+        .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = action }}),
+    } }));
+}
+
+/// The serial of the `nth` attached UI named `name`.
+fn uiSerial(harness: *Harness, name: []const u8, nth: usize) u32 {
+    const io = harness.core.io;
+    harness.core.status_lock.lockUncancelable(io);
+    defer harness.core.status_lock.unlock(io);
+    var seen: usize = 0;
+    for (harness.core.attached_uis) |ui| {
+        if (!std.mem.eql(u8, ui.name, name)) continue;
+        if (seen == nth) return ui.serial;
+        seen += 1;
+    }
+    unreachable;
+}
+
+fn lastRunAction(log: *EventLog) @FieldType(protocol.Message, "run_action") {
+    return lastOf(log, .run_action).?;
+}
+
+/// The payload of the last message of kind `tag` in `log`.
+fn lastOf(
+    log: *EventLog,
+    comptime tag: std.meta.Tag(protocol.Message),
+) ?@FieldType(protocol.Message, @tagName(tag)) {
+    var index = log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        switch (log.events.items[index]) {
+            tag => |payload| return payload,
+            else => {},
+        }
+    }
+    return null;
+}
+
 const DialogReplies = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -12211,48 +12380,165 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
         try harness.init(io, &.{});
         defer harness.deinit();
 
-        try harness.sendFrom(tui1.deliveries(), .{ .attach = .{
-            .name = try testing.allocator.dupe(u8, "tui"),
-            .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "open_editor" }}),
-        } });
-        try tui1.waitFor(.response, 1);
-
-        try harness.sendFrom(tui2.deliveries(), .{ .attach = .{
-            .name = try testing.allocator.dupe(u8, "tui"),
-            .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "open_editor" }}),
-        } });
-        try tui2.waitFor(.response, 1);
-
+        try attachWithAction(&harness, &tui1, "tui", "open_editor");
+        try attachWithAction(&harness, &tui2, "tui", "open_editor");
         try harness.sendFrom(web.deliveries(), .{ .attach = .{
             .name = try testing.allocator.dupe(u8, "web"),
         } });
         try web.waitFor(.response, 1);
 
-        try testing.expect(!harness.core.runUiAction(null, "tui", "missing", ""));
-        try testing.expect(!harness.core.runUiAction(null, "web", "open_editor", ""));
+        try testing.expectEqual(null, harness.core.runUiAction(null, "tui", "missing", "", null));
+        try testing.expectEqual(null, harness.core.runUiAction(null, "web", "open_editor", "", null));
 
-        try testing.expect(harness.core.runUiAction(null, "tui", "open_editor", "{\"path\":\"a.lua\"}"));
+        const both = harness.core.runUiAction(null, "tui", "open_editor", "{\"path\":\"a.lua\"}", null).?;
+        try testing.expectEqual(2, both.targets);
         try tui1.waitFor(.run_action, 1);
         try tui2.waitFor(.run_action, 1);
         try testing.expectEqual(@as(usize, 0), web.count(.run_action));
+        try testing.expect(lastRunAction(&tui1).id != lastRunAction(&tui2).id);
 
-        const first_serial = blk: {
-            harness.core.status_lock.lockUncancelable(io);
-            defer harness.core.status_lock.unlock(io);
-            for (harness.core.attached_uis) |ui| {
-                if (std.mem.eql(u8, ui.name, "tui")) break :blk ui.serial;
-            }
-            unreachable;
-        };
-        try testing.expect(harness.core.runUiAction(first_serial, "tui", "open_editor", "{\"path\":\"b.lua\"}"));
+        const first_serial = uiSerial(&harness, "tui", 0);
+        const one = harness.core.runUiAction(first_serial, "tui", "open_editor", "{\"path\":\"b.lua\"}", null).?;
+        try testing.expectEqual(1, one.targets);
+        try testing.expect(one.id != both.id);
         try tui1.waitFor(.run_action, 2);
         try harness.sendFrom(tui2.deliveries(), .{ .status = .{} });
         try tui2.waitFor(.response, 2);
         try testing.expectEqual(@as(usize, 1), tui2.count(.run_action));
 
-        const last = tui1.events.items[tui1.events.items.len - 1].run_action;
+        const last = lastRunAction(&tui1);
         try testing.expectEqualStrings("open_editor", last.name);
         try testing.expectEqualStrings("{\"path\":\"b.lua\"}", last.args.text);
+    }
+}
+
+test "a UI action's result or error reaches the caller once" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tui: EventLog = .{ .io = io };
+        defer tui.deinit();
+        var results: UiResults = .{ .io = io };
+        defer results.deinit();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+        try attachWithAction(&harness, &tui, "tui", "cursor");
+        const serial = uiSerial(&harness, "tui", 0);
+
+        const first = harness.core.runUiAction(null, "tui", "cursor", "", results.handler()).?;
+        try tui.waitFor(.run_action, 1);
+        const asked = lastRunAction(&tui).id;
+        try testing.expectEqual(.ok, try harness.roundTripOn(&tui, .{ .action_reply = .{
+            .id = asked,
+            .result = .{ .text = try testing.allocator.dupe(u8, "{\"line\":4}") },
+        } }));
+        const got = try results.waitFor(1);
+        try testing.expectEqual(first.id, got.call);
+        try testing.expectEqual(serial, got.ui);
+        try testing.expectEqualStrings("tui", got.name);
+        try testing.expectEqualStrings("{\"line\":4}", got.outcome.result);
+        try testing.expectEqual(.unknown_action, try harness.roundTripOn(&tui, .{ .action_reply = .{ .id = asked } }));
+
+        const second = harness.core.runUiAction(null, "tui", "cursor", "", results.handler()).?;
+        try tui.waitFor(.run_action, 2);
+        try testing.expectEqual(.ok, try harness.roundTripOn(&tui, .{ .action_reply = .{
+            .id = lastRunAction(&tui).id,
+            .@"error" = try testing.allocator.dupe(u8, "no window"),
+        } }));
+        const failed = try results.waitFor(2);
+        try testing.expectEqual(second.id, failed.call);
+        try testing.expectEqualStrings("no window", failed.outcome.err);
+        try testing.expectEqual(2, results.count());
+    }
+}
+
+test "a UI action fails once when its UI detaches" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var first: EventLog = .{ .io = io };
+        defer first.deinit();
+        var second: EventLog = .{ .io = io };
+        defer second.deinit();
+        var results: UiResults = .{ .io = io };
+        defer results.deinit();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+        try attachWithAction(&harness, &first, "nvim", "cursor");
+        try attachWithAction(&harness, &second, "nvim", "cursor");
+        const second_serial = uiSerial(&harness, "nvim", 1);
+
+        const call = harness.core.runUiAction(null, "nvim", "cursor", "", results.handler()).?;
+        try testing.expectEqual(2, call.targets);
+        try first.waitFor(.run_action, 1);
+        try second.waitFor(.run_action, 1);
+        try testing.expectEqual(.ok, try harness.roundTripOn(&second, .detach));
+        const detached = try results.waitFor(1);
+        try testing.expectEqual(second_serial, detached.ui);
+        try testing.expectEqualStrings("detached", detached.outcome.err);
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&first, .{ .action_reply = .{
+            .id = lastRunAction(&first).id,
+        } }));
+        const replied = try results.waitFor(2);
+        try testing.expectEqualStrings("", replied.outcome.result);
+        try testing.expectEqual(.ok, try harness.roundTripOn(&first, .{ .status = .{} }));
+        try testing.expectEqual(2, results.count());
+    }
+}
+
+test "a cancelled UI action sends action_cancel and refuses a late reply" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tui: EventLog = .{ .io = io };
+        defer tui.deinit();
+        var results: UiResults = .{ .io = io };
+        defer results.deinit();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+        try attachWithAction(&harness, &tui, "tui", "pick");
+
+        const call = harness.core.runUiAction(null, "tui", "pick", "", results.handler()).?;
+        try tui.waitFor(.run_action, 1);
+        const asked = lastRunAction(&tui).id;
+        harness.core.cancelUiAction(call.id);
+        try tui.waitFor(.action_cancel, 1);
+        try testing.expectEqual(asked, lastOf(&tui, .action_cancel).?);
+        try testing.expectEqual(.unknown_action, try harness.roundTripOn(&tui, .{ .action_reply = .{ .id = asked } }));
+        try testing.expectEqual(0, results.count());
+    }
+}
+
+test "a reply to another UI's action is unknown_action" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tui: EventLog = .{ .io = io };
+        defer tui.deinit();
+        var web: EventLog = .{ .io = io };
+        defer web.deinit();
+        var results: UiResults = .{ .io = io };
+        defer results.deinit();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{});
+        defer harness.deinit();
+        try attachWithAction(&harness, &tui, "tui", "pick");
+        try attachWithAction(&harness, &web, "web", "other");
+
+        _ = harness.core.runUiAction(null, "tui", "pick", "", results.handler()).?;
+        try tui.waitFor(.run_action, 1);
+        const asked = lastRunAction(&tui).id;
+        try testing.expectEqual(.unknown_action, try harness.roundTripOn(&web, .{ .action_reply = .{ .id = asked } }));
+        try testing.expectEqual(.ok, try harness.roundTripOn(&tui, .{ .action_reply = .{ .id = asked } }));
+        _ = try results.waitFor(1);
     }
 }
 

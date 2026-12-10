@@ -1288,6 +1288,7 @@ pub const Tui = struct {
                         defer self.gpa.free(pending.reason);
                         try self.setRestartPending(pending.state, pending.reason);
                     },
+                    .action_cancel => {},
                     .restarting => {
                         self.clearRestartPending();
                         self.attached = false;
@@ -1297,6 +1298,10 @@ pub const Tui = struct {
                     .run_action => |action| {
                         defer self.gpa.free(action.name);
                         defer self.gpa.free(action.args.text);
+                        try self.enqueue(.{ .action_reply = if (std.meta.stringToEnum(UiAction, action.name) == null)
+                            .{ .id = action.id, .@"error" = try self.gpa.dupe(u8, "unknown action") }
+                        else
+                            .{ .id = action.id } });
                         switch (try self.runUiAction(action.name, action.args.text)) {
                             .quit => {
                                 self.outcome = .quit;
@@ -1630,6 +1635,7 @@ pub const Tui = struct {
                 .run_action,
                 .stop_job,
                 .dialog_reply,
+                .action_reply,
                 .change_dir,
                 .stop,
                 => {},
@@ -10497,22 +10503,34 @@ test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing"
     try testing.expect(tui.pane.view.follow);
 }
 
-test "core run_action message executes a TUI action with args" {
+test "core run_action message executes a TUI action with args and replies" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
 
     try testing.expect(!harness.tui.pane.view.timestamps);
     try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+        .id = 1,
         .name = try testing.allocator.dupe(u8, "toggle_timestamps"),
     } } } }));
     try testing.expect(harness.tui.pane.view.timestamps);
+    try testing.expectEqualDeep(protocol.ActionReply{ .id = 1 }, lastMethod(&harness).action_reply);
 
     try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+        .id = 2,
         .name = try testing.allocator.dupe(u8, "set_view"),
         .args = .{ .text = try testing.allocator.dupe(u8, "{\"thinking\":\"expanded\"}") },
     } } } }));
     try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.pane.feed.transcript.thinking);
+    try testing.expectEqual(2, lastMethod(&harness).action_reply.id);
+
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+        .id = 3,
+        .name = try testing.allocator.dupe(u8, "missing"),
+    } } } }));
+    const failed = lastMethod(&harness).action_reply;
+    try testing.expectEqual(3, failed.id);
+    try testing.expectEqualStrings("unknown action", failed.@"error".?);
 }
 
 test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
@@ -10571,6 +10589,7 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
     defer testing.allocator.free(args_json);
 
     try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+        .id = 101,
         .name = try testing.allocator.dupe(u8, "open_editor"),
         .args = .{ .text = try testing.allocator.dupe(u8, args_json) },
     } } } }));

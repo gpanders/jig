@@ -497,6 +497,7 @@ pub const Response = struct {
         run_action,
         stop_job,
         dialog_reply,
+        action_reply,
         change_dir,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
@@ -529,7 +530,7 @@ pub const Response = struct {
             incompatible,
             /// To `attach`: the client detached before the attach was done.
             detached,
-            /// To `run_action` and `dialog_reply`: the
+            /// To `run_action`, `dialog_reply` and `action_reply`: the
             /// sender is not attached.
             not_attached,
             /// To `send_prompt`: the core had no room for the prompt.
@@ -546,7 +547,9 @@ pub const Response = struct {
             /// To `restart`: this core cannot restart.
             restart_failed,
             /// To `run_action`: no action has this name, or it cannot run
-            /// now. To `dialog_reply`: the dialog is not open.
+            /// now. To `dialog_reply`: the dialog is not open. To
+            /// `action_reply`: no action with this id waits for this
+            /// connection.
             unknown_action,
             /// To `subscribe`, `unsubscribe`, `replay`, `send_prompt`,
             /// `send_event`, `interrupt`, `run_action`, `set_model`,
@@ -904,11 +907,37 @@ pub const Message = union(enum) {
     /// The core is replacing itself with the binary on disk now. Attached UIs
     /// detach and re-attach on the same connection.
     restarting,
-    /// Asks an attached UI to run one of its own actions (declared in `attach.actions`).
-    run_action: struct { name: []const u8, args: Json = .{} },
+    /// Asks an attached UI to run one of its own actions (declared in
+    /// `attach.actions`). The UI sends one `action_reply` with this `id`.
+    /// Each UI gets its own id, and an id is never used again.
+    run_action: struct { id: u32, name: []const u8, args: Json = .{} },
+    /// The `run_action` with this id has no caller anymore. The UI can stop
+    /// it. A later `action_reply` with this id fails with `unknown_action`.
+    action_cancel: u32,
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
+    }
+};
+
+/// A UI's reply to `run_action`.
+pub const ActionReply = struct {
+    id: u32,
+    result: Json = .{},
+    @"error": ?[]const u8 = null,
+
+    pub fn jsonStringify(self: ActionReply, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        try json.objectField("id");
+        try json.write(self.id);
+        if (self.@"error") |message| {
+            try json.objectField("error");
+            try json.write(message);
+        } else if (self.result.text.len > 0) {
+            try json.objectField("result");
+            try json.write(self.result);
+        }
+        try json.endObject();
     }
 };
 
@@ -1021,6 +1050,10 @@ pub const Request = struct {
         stop_job: struct { id: []const u8 },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
+        /// The outcome of the `run_action` with this id: a JSON `result`,
+        /// or an `error` message. A null `result` is the result of an
+        /// action that returns nothing.
+        action_reply: ActionReply,
         /// Moves the agent with this id to `path` while nothing runs. A
         /// relative path starts at the agent's working directory.
         change_dir: struct { agent: []const u8, path: []const u8 },

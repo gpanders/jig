@@ -97,6 +97,8 @@ export type Answer = { chosen: Array<Array<Choice>> } | { cancel: Record<string,
 
 export interface Choice { index: number; text?: string | null }
 
+export interface ActionReply { id: number; result?: unknown; error?: string | null }
+
 export interface SandboxRun { command: string; args?: Array<string>; cwd?: string; call?: number }
 
 export interface RestartRequest { mode?: RestartRequestMode }
@@ -178,7 +180,8 @@ export interface Notifications {
   ui_options: unknown;
   restart_pending: RestartPending;
   restarting: null;
-  run_action: { name: string; args: unknown };
+  run_action: { id: number; name: string; args: unknown };
+  action_cancel: number;
 }
 
 export interface Requests {
@@ -196,6 +199,7 @@ export interface Requests {
   run_action: { agent: string; name: string; call_id?: string; args?: unknown };
   stop_job: { id: string };
   dialog_reply: Reply;
+  action_reply: ActionReply;
   change_dir: { agent: string; path: string };
   sandbox_run: SandboxRun;
   restart: RestartRequest;
@@ -218,6 +222,7 @@ export interface Results {
   run_action: null;
   stop_job: null;
   dialog_reply: null;
+  action_reply: null;
   change_dir: null;
   sandbox_run: Checked;
   restart: RestartResult;

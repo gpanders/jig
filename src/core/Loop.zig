@@ -84,6 +84,9 @@ calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.actions_changed`.
 custom_actions: []const actions.Scoped = &.{},
 open_dialogs: Dialogs = .{},
+/// The UI actions that wait for a reply, in the order they were sent.
+open_actions: std.ArrayList(OpenAction) = .empty,
+next_action: u32 = 1,
 /// Persistent surfaces owned by the session, in creation order.
 surfaces: std.ArrayList(protocol.Surface) = .empty,
 catalog: Core.CatalogState = .idle,
@@ -92,6 +95,19 @@ catalog: Core.CatalogState = .idle,
 pub const max_continues = Agent.max_continues;
 
 pub const Reply = struct { id: protocol.RequestId, to: Peer };
+
+/// How many UI actions can wait for a reply at once.
+pub const max_open_actions = 64;
+
+const OpenAction = struct {
+    /// The id in `run_action`.
+    id: u32,
+    call: u32,
+    serial: u32,
+    /// The name of the UI. Owned.
+    ui: []const u8,
+    handler: ?Core.UiResultHandler,
+};
 
 /// The connections and the UIs and subscribers among them.
 const Clients = struct {
@@ -1582,6 +1598,10 @@ pub fn main(core: *Core, root: *Session) void {
     defer root_agent.streaming.deinit(core.gpa);
     defer root_agent.clearDisplays(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
+    defer {
+        for (self.open_actions.items) |open| core.gpa.free(open.ui);
+        self.open_actions.deinit(core.gpa);
+    }
     defer self.deinitSurfaces();
     self.loadInitialSurfaces();
     defer self.restarting_marks.deinit(core.gpa);
@@ -1839,11 +1859,15 @@ pub fn main(core: *Core, root: *Session) void {
                 _ = self.runNamedAction(target, .core, asked.name, asked.call_id, "");
             },
             .ui_action => |req| {
+                defer core.gpa.free(req.targets);
                 defer core.gpa.free(req.ui);
                 defer core.gpa.free(req.name);
                 defer core.gpa.free(req.args);
-                self.dispatchUiAction(req.target_serial, req.ui, req.name, req.args);
+                for (req.targets) |serial| {
+                    self.dispatchUiAction(req.call, serial, req.ui, req.name, req.args, req.handler);
+                }
             },
+            .ui_action_cancel => |call| self.cancelUiAction(call),
             .compact => |asked| {
                 defer core.gpa.free(asked.agent);
                 defer core.gpa.free(asked.instructions);
@@ -1881,6 +1905,7 @@ pub fn main(core: *Core, root: *Session) void {
 /// waits for ended.
 fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
+    self.failUiActions(true);
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
     self.clients.close(self.core.gpa);
     self.syncAttachedUis();
@@ -2988,34 +3013,109 @@ fn runNamedAction(
     return .ran;
 }
 
+/// Sends the action `action_name` to the UI `serial`, or delivers an error
+/// when it cannot run there.
 fn dispatchUiAction(
     self: *Loop,
-    target_serial: ?u32,
+    call: u32,
+    serial: u32,
     ui_name: []const u8,
     action_name: []const u8,
     args_json: []const u8,
+    handler: ?Core.UiResultHandler,
 ) void {
     const gpa = self.core.gpa;
-    self.clients.uis.lockPointers();
-    defer self.clients.uis.unlockPointers();
-    for (self.clients.uis.items) |ui| {
-        if (target_serial) |serial| if (ui.peer.serial != serial) continue;
-        if (!std.mem.eql(u8, ui.name, ui_name) or !ui.hasAction(action_name)) continue;
-        const owned_name = gpa.dupe(u8, action_name) catch {
-            ui.peer.lose(.run_action);
+    const detached: Core.UiResult = .{ .call = call, .ui = serial, .name = ui_name, .outcome = .{ .err = "detached" } };
+    const index = self.clients.uiIndex(serial) orelse return self.deliverUiResult(handler, detached);
+    const ui = self.clients.uis.items[index];
+    if (!std.mem.eql(u8, ui.name, ui_name) or !ui.hasAction(action_name)) {
+        return self.deliverUiResult(handler, detached);
+    }
+    if (self.stopping) return self.deliverUiResult(handler, withError(detached, "the core stopped"));
+    if (self.open_actions.items.len >= max_open_actions) {
+        return self.deliverUiResult(handler, withError(detached, "busy"));
+    }
+    const no_memory = withError(detached, "out of memory");
+    const owned_ui = gpa.dupe(u8, ui_name) catch return self.deliverUiResult(handler, no_memory);
+    const owned_name = gpa.dupe(u8, action_name) catch {
+        gpa.free(owned_ui);
+        return self.deliverUiResult(handler, no_memory);
+    };
+    const owned_args = gpa.dupe(u8, args_json) catch {
+        gpa.free(owned_ui);
+        gpa.free(owned_name);
+        return self.deliverUiResult(handler, no_memory);
+    };
+    const id = self.next_action;
+    const open: OpenAction = .{ .id = id, .call = call, .serial = serial, .ui = owned_ui, .handler = handler };
+    self.open_actions.append(gpa, open) catch {
+        gpa.free(owned_ui);
+        gpa.free(owned_name);
+        gpa.free(owned_args);
+        return self.deliverUiResult(handler, no_memory);
+    };
+    self.next_action +%= 1;
+    ui.peer.send(.{ .run_action = .{ .id = id, .name = owned_name, .args = .{ .text = owned_args } } }, .exempt);
+}
+
+fn withError(result: Core.UiResult, message: []const u8) Core.UiResult {
+    var copy = result;
+    copy.outcome = .{ .err = message };
+    return copy;
+}
+
+fn deliverUiResult(self: *Loop, handler: ?Core.UiResultHandler, result: Core.UiResult) void {
+    const to = handler orelse return;
+    to.deliver(to.ctx, result, self.core.endedDelivery()) catch return self.sendNotice(.err, "out of memory");
+    self.deliveries += 1;
+}
+
+fn openActionIndex(self: *const Loop, id: u32) ?usize {
+    for (self.open_actions.items, 0..) |open, index| if (open.id == id) return index;
+    return null;
+}
+
+/// Ends the open action at `index` with `outcome`.
+fn finishUiAction(self: *Loop, index: usize, outcome: Core.UiResult.Outcome) void {
+    const open = self.open_actions.orderedRemove(index);
+    defer self.core.gpa.free(open.ui);
+    self.deliverUiResult(open.handler, .{ .call = open.call, .ui = open.serial, .name = open.ui, .outcome = outcome });
+}
+
+/// Sends `action_cancel` for each open action of `call` and removes them.
+fn cancelUiAction(self: *Loop, call: u32) void {
+    var index: usize = 0;
+    while (index < self.open_actions.items.len) {
+        const open = self.open_actions.items[index];
+        if (open.call != call) {
+            index += 1;
             continue;
-        };
-        const owned_args = gpa.dupe(u8, args_json) catch {
-            gpa.free(owned_name);
-            ui.peer.lose(.run_action);
-            continue;
-        };
-        ui.peer.send(.{ .run_action = .{ .name = owned_name, .args = .{ .text = owned_args } } }, .exempt);
-        if (target_serial != null) return;
+        }
+        _ = self.open_actions.orderedRemove(index);
+        self.core.gpa.free(open.ui);
+        const ui = self.clients.uiIndex(open.serial) orelse continue;
+        self.clients.uis.items[ui].peer.send(.{ .action_cancel = open.id }, .exempt);
+    }
+}
+
+/// Fails the open actions of the UIs that are not attached anymore, or
+/// all of them when `all` is set.
+fn failUiActions(self: *Loop, all: bool) void {
+    var index: usize = 0;
+    while (index < self.open_actions.items.len) {
+        const open = self.open_actions.items[index];
+        if (all) {
+            self.finishUiAction(index, .{ .err = "the core stopped" });
+        } else if (self.clients.uiIndex(open.serial) == null) {
+            self.finishUiAction(index, .{ .err = "detached" });
+        } else {
+            index += 1;
+        }
     }
 }
 
 fn syncAttachedUis(self: *Loop) void {
+    self.failUiActions(false);
     const gpa = self.core.gpa;
     const uis = self.clients.uis.items;
     const entries = gpa.alloc(Core.AttachedUi, uis.len) catch return;
@@ -3066,7 +3166,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
     };
 
     switch (request.method) {
-        .run_action, .dialog_reply => if (!self.clients.isAttached(incoming.from)) {
+        .run_action, .dialog_reply, .action_reply => if (!self.clients.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
@@ -3127,6 +3227,16 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 .busy => self.fail(reply, .busy),
                 .unknown => self.fail(reply, .unknown_action),
             }
+        },
+        .action_reply => |action_reply| {
+            defer (Request{ .id = 0, .method = .{ .action_reply = action_reply } }).deinit(self.core.gpa);
+            const index = self.openActionIndex(action_reply.id) orelse return self.fail(reply, .unknown_action);
+            if (self.open_actions.items[index].serial != reply.to.serial) return self.fail(reply, .unknown_action);
+            self.answer(reply, .action_reply);
+            self.finishUiAction(index, if (action_reply.@"error") |message|
+                .{ .err = message }
+            else
+                .{ .result = action_reply.result.text });
         },
         .dialog_reply => |dialog_reply| {
             const index = self.open_dialogs.index(dialog_reply.id) orelse {

@@ -556,6 +556,7 @@ pub const Transcript = struct {
             .restart_pending,
             .restarting,
             .run_action,
+            .action_cancel,
             => event.deinit(self.gpa),
         }
     }

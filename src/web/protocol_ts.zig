@@ -28,7 +28,7 @@ const custom = .{
 
 /// Types whose custom JSON encoding only leaves out fields that hold their
 /// default value. Their fields with defaults are optional anyway.
-const omit_defaults = .{ content.Style, content.Block.Run, content.Code, content.Part };
+const omit_defaults = .{ content.Style, content.Block.Run, content.Code, content.Part, protocol.ActionReply };
 
 /// Types whose custom JSON encoding joins the fields of their fields into
 /// one object.

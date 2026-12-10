@@ -28,6 +28,7 @@ Three requests serve distinct roles:
 | `run_action` | Invoke a core, call, or extension action on one agent, such as `"stop"` (`actions.stop`). A call action, such as `tool.stop`, names the running call with `call_id`. `tool_start` lists the call's actions. |
 | `stop_job` | Stop one background job. |
 | `dialog_reply` | Submit or cancel a dialog response. |
+| `action_reply` | Return the result or error of a UI action that the core sent in `run_action`. |
 | `change_dir` | Change an idle agent's working directory. |
 | `sandbox_run` | Query the core from a shim to decide whether a sandboxed command may execute. |
 | `restart` | Replace the core process with the binary on disk while preserving the session (section 9). |
@@ -43,7 +44,7 @@ Three requests serve distinct roles:
 - Jobs: `job_start`, `job_end`, `job_remove`.
 - Dialogs: `dialog_open`, `dialog_close`.
 - Restart: `ui_options`, `restart_pending`, `restarting`.
-- UI actions: `run_action`.
+- UI actions: `run_action`, `action_cancel`. A UI replies to each `run_action` once with `action_reply`, using the message's `id`. `action_cancel` ends an action whose caller no longer waits for the result.
 
 A message for the subscribers of an agent is tagged with that agent. A child agent's tool calls stay in its own transcript. `tool_call.parent` identifies the enclosing call for nested calls (such as tool calls made inside a `lua` script), while `Agent.call` records the tool call that spawned a child agent. Prompt messages carry `from` (the sender's agent id, or empty for the user).
 

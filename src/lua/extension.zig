@@ -59,7 +59,14 @@ pub const functions = .{
 pub const ui_functions = .{
     .{ "dialog", uiDialog },
     .{ "action", uiAction },
+    .{ "list", uiList },
 };
+
+/// The name of the metatable of the handle of a UI action call.
+const ui_call_meta = "jig.ui.call";
+
+/// The address of this byte is the key of a call handle's private state.
+var ui_call_state: u8 = 0;
 
 /// The name of the metatable of the handle of a dialog.
 const dialog_meta = "jig.dialog";
@@ -113,6 +120,8 @@ pub const Host = struct {
     vars: Vars,
     /// Lua registry table of open dialogs keyed by dialog ID.
     open_dialogs: c_int = c.LUA_NOREF,
+    /// The handles of UI action calls that wait for results, by id.
+    open_calls: c_int = c.LUA_NOREF,
     /// Pending hook waits keyed by dialog ID.
     waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
     waits_lock: Io.Mutex = .init,
@@ -354,7 +363,10 @@ pub const Host = struct {
             ui_name: []const u8,
             action_name: []const u8,
             args_json: []const u8,
-        ) bool = null,
+            handler: ?Core.UiResultHandler,
+        ) ?Core.UiCall = null,
+        cancel_ui_action: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+        list_uis: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Core.AttachedUi = null,
         compact: ?*const fn (ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool = null,
         spawn: ?*const fn (
             ctx: *anyopaque,
@@ -437,6 +449,8 @@ pub const Host = struct {
                 .list_calls = listCalls,
                 .trigger_call = runTriggerCall,
                 .run_ui_action = runUiAction,
+                .cancel_ui_action = cancelUiAction,
+                .list_uis = listUis,
                 .compact = runCompact,
                 .spawn = runSpawn,
                 .send = runSend,
@@ -517,8 +531,17 @@ pub const Host = struct {
             ui_name: []const u8,
             action_name: []const u8,
             args_json: []const u8,
-        ) bool {
-            return coreOf(ctx).runUiAction(peer, ui_name, action_name, args_json);
+            handler: ?Core.UiResultHandler,
+        ) ?Core.UiCall {
+            return coreOf(ctx).runUiAction(peer, ui_name, action_name, args_json, handler);
+        }
+
+        fn cancelUiAction(ctx: *anyopaque, id: u32) void {
+            coreOf(ctx).cancelUiAction(id);
+        }
+
+        fn listUis(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Core.AttachedUi {
+            return coreOf(ctx).uiList(arena);
         }
 
         fn runCompact(ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool {
@@ -804,6 +827,21 @@ pub const Host = struct {
         c.lua_settop(state, -2);
         c.lua_createtable(state, 0, 0);
         self.open_dialogs = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+        _ = c.luaL_newmetatable(state, ui_call_meta);
+        c.lua_createtable(state, 0, 2);
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, callResults, 1);
+        c.lua_setfield(state, -2, "results");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, callCancel, 1);
+        c.lua_setfield(state, -2, "cancel");
+        c.lua_setfield(state, -2, "__index");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, callCancel, 1);
+        c.lua_setfield(state, -2, "__close");
+        c.lua_settop(state, -2);
+        c.lua_createtable(state, 0, 0);
+        self.open_calls = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
         c.lua_createtable(state, 0, 0);
         c.lua_setfield(state, -2, "paths");
         library.pushPlatformTable(state);
@@ -1820,6 +1858,20 @@ pub const Host = struct {
         self.stopPosted(.key);
     }
 
+    /// Receives the results of UI action calls that Lua started.
+    pub fn uiResultHandler(self: *Host) Core.UiResultHandler {
+        return .{ .ctx = self, .deliver = deliverUiResult };
+    }
+
+    fn deliverUiResult(ctx: *anyopaque, result: Core.UiResult, ended: Ended) error{OutOfMemory}!void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        const posted = try Posted.create(self, .task, null, ended);
+        errdefer posted.destroy();
+        const copy = try result.dupe(posted.work.scratch.allocator());
+        posted.run = .{ .ui_result = .{ .host = self, .result = copy } };
+        self.post(posted, UiResultRun, &posted.run.ui_result);
+    }
+
     /// Dispatches user replies for Lua-created dialogs.
     pub fn dialogHandler(self: *Host) dialogs.Handler {
         return .{ .ctx = self, .deliver = deliverReply };
@@ -1840,7 +1892,7 @@ pub const Host = struct {
         work: Job,
         node: std.DoublyLinkedList.Node = .{},
         ended: ?Ended,
-        run: union(enum) { key: BoundRun, delivery: DeliverRun, timer: TimerRun },
+        run: union(enum) { key: BoundRun, delivery: DeliverRun, timer: TimerRun, ui_result: UiResultRun },
 
         fn create(host: *Host, kind: LuaActor.Kind, abort: ?*const Latch, ended: ?Ended) error{OutOfMemory}!*Posted {
             const self = try host.gpa.create(Posted);
@@ -1865,13 +1917,13 @@ pub const Host = struct {
                 host.posted.remove(&self.node);
             }
             if (request.failure != null) switch (self.run) {
-                .key => host.showLine(.err, work.message()),
+                .key, .ui_result => host.showLine(.err, work.message()),
                 .delivery => |delivery| host.failedDelivery(delivery.reply, work.message()),
                 .timer => if (!host.isTimersStopping()) host.showLine(.err, work.message()),
             };
             switch (self.run) {
                 .timer => |timer_run| host.finishTimer(timer_run.id),
-                .key, .delivery => {},
+                .key, .delivery, .ui_result => {},
             }
             const ended = self.ended;
             self.destroy();
@@ -4763,12 +4815,289 @@ fn uiAction(state_or_null: ?State) callconv(.c) c_int {
         c.LUA_TTABLE => encode(state, arena, 2, "jig.ui.action"),
         else => lua.raise(state, "jig.ui.action: args must be a table or nil", .{}),
     };
-    const peer = if (host.job()) |work| work.peer else null;
-    const ran = if (host.core.run_ui_action) |run|
-        run(host.core.ctx, peer, ui_name, action_name, args_json)
+    const work = host.job();
+    var target: ?u32 = if (work) |active| active.peer else null;
+    c.lua_settop(state, 3);
+    c.lua_pushnil(state);
+    const execute = c.lua_gettop(state);
+    switch (c.lua_type(state, 3)) {
+        c.LUA_TNIL => {},
+        c.LUA_TTABLE => {
+            c.lua_pushnil(state);
+            while (c.lua_next(state, 3) != 0) {
+                const key = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
+                if (std.mem.eql(u8, key, "ui")) {
+                    var is_int: c_int = 0;
+                    const raw = c.lua_tointegerx(state, -1, &is_int);
+                    if (is_int == 0 or raw < 0 or raw > std.math.maxInt(u32)) {
+                        lua.raise(state, "jig.ui.action: ui must be the id of a UI", .{});
+                    }
+                    target = @intCast(raw);
+                } else if (std.mem.eql(u8, key, "execute")) {
+                    if (c.lua_type(state, -1) != c.LUA_TFUNCTION) {
+                        lua.raise(state, "jig.ui.action: execute must be a function", .{});
+                    }
+                    c.lua_copy(state, -1, execute);
+                } else {
+                    lua.raise(state, "jig.ui.action: unknown option {s}", .{key});
+                }
+                c.lua_settop(state, -2);
+            }
+        },
+        else => lua.raise(state, "jig.ui.action: options must be a table or nil", .{}),
+    }
+
+    const call = if (host.core.run_ui_action) |run|
+        run(host.core.ctx, target, ui_name, action_name, args_json, host.uiResultHandler())
     else
-        false;
-    c.lua_pushboolean(state, @intFromBool(ran));
+        null;
+    const started = call orelse {
+        c.lua_pushnil(state);
+        lua.pushString(state, arena.print("no attached UI declares the action {s}", .{full}) catch outOfMemory(state));
+        return 2;
+    };
+
+    const running = if (work) |active| active.running else null;
+    const asker = if (running) |active_call|
+        active_call.ctx.metadata.agent_id orelse ""
+    else if (work) |active|
+        active.agent orelse ""
+    else
+        "";
+
+    c.lua_createtable(state, 0, 1);
+    c.lua_pushinteger(state, started.id);
+    c.lua_setfield(state, -2, "id");
+    _ = c.luaL_getmetatable(state, ui_call_meta);
+    _ = c.lua_setmetatable(state, -2);
+    const handle = c.lua_gettop(state);
+
+    c.lua_createtable(state, 0, 8);
+    c.lua_pushinteger(state, started.targets);
+    c.lua_setfield(state, -2, "n");
+    c.lua_pushinteger(state, 0);
+    c.lua_setfield(state, -2, "got");
+    c.lua_pushinteger(state, 1);
+    c.lua_setfield(state, -2, "next");
+    c.lua_createtable(state, @intCast(started.targets), 0);
+    c.lua_setfield(state, -2, "results");
+    const event: *Io.Event = @ptrCast(@alignCast(c.lua_newuserdatauv(state, @sizeOf(Io.Event), 0).?));
+    event.* = .unset;
+    c.lua_setfield(state, -2, "event");
+    if (asker.len > 0) setString(state, "agent", asker);
+    c.lua_pushvalue(state, execute);
+    c.lua_setfield(state, -2, "fn");
+    c.lua_rawsetp(state, handle, &ui_call_state);
+
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_calls);
+    c.lua_pushvalue(state, handle);
+    c.lua_rawseti(state, -2, started.id);
+    c.lua_settop(state, handle);
+    return 1;
+}
+
+/// Pushes the private state of the call handle at `index`.
+fn pushCallState(state: State, index: c_int) void {
+    if (c.lua_type(state, index) != c.LUA_TTABLE or c.lua_rawgetp(state, index, &ui_call_state) != c.LUA_TTABLE) {
+        lua.raise(state, "the handle of a UI action call is needed, as in call:results()", .{});
+    }
+}
+
+fn callInt(state: State, index: c_int, name: [:0]const u8) c.lua_Integer {
+    _ = c.lua_getfield(state, index, name);
+    defer c.lua_settop(state, -2);
+    return c.lua_tointegerx(state, -1, null);
+}
+
+fn callFlag(state: State, index: c_int, name: [:0]const u8) bool {
+    _ = c.lua_getfield(state, index, name);
+    defer c.lua_settop(state, -2);
+    return c.lua_toboolean(state, -1) != 0;
+}
+
+/// Returns the generic `for` values that iterate the results of a call in
+/// the order they arrive. Leaving the loop early cancels the call.
+fn callResults(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    pushCallState(state, 1);
+    c.lua_settop(state, 1);
+    c.lua_pushlightuserdata(state, Host.of(state));
+    c.lua_pushcclosure(state, callNext, 1);
+    c.lua_pushvalue(state, 1);
+    c.lua_pushnil(state);
+    c.lua_pushvalue(state, 1);
+    return 4;
+}
+
+/// Pushes the next buffered result of the call whose state is at `call`.
+/// Returns false when there is none.
+fn pushNextResult(state: State, call: c_int) bool {
+    const next = callInt(state, call, "next");
+    _ = c.lua_getfield(state, call, "results");
+    if (c.lua_rawgeti(state, -1, next) == c.LUA_TNIL) {
+        c.lua_settop(state, -3);
+        return false;
+    }
+    dropSecond(state);
+    c.lua_pushinteger(state, next + 1);
+    c.lua_setfield(state, call, "next");
+    return true;
+}
+
+fn callNext(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    pushCallState(state, 1);
+    c.lua_replace(state, 2);
+    c.lua_settop(state, 2);
+    if (pushNextResult(state, 2)) return 1;
+    if (callFlag(state, 2, "done")) return 0;
+    if (!host.lua_actor.canWait(state)) {
+        lua.raise(state, "call:results: cannot wait here", .{});
+    }
+    _ = c.lua_getfield(state, 2, "event");
+    const event: *Io.Event = @ptrCast(@alignCast(c.lua_touserdata(state, -1).?));
+    c.lua_settop(state, 2);
+    event.reset();
+    c.lua_pushboolean(state, 1);
+    c.lua_setfield(state, 2, "waiting");
+    const run = host.jobArena().create(ResultWait) catch outOfMemory(state);
+    run.* = .{
+        .host = host,
+        .event = event,
+        .request = host.lua_actor.running.?,
+        .wait = .{ .ctx = run, .run = ResultWait.run },
+    };
+    return host.lua_actor.wait(state, &run.wait, waitedResult, 0);
+}
+
+fn waitedResult(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
+    const state = state_or_null.?;
+    c.lua_pushnil(state);
+    c.lua_setfield(state, 2, "waiting");
+    Host.of(state).vm.raiseIfStopped(state);
+    if (pushNextResult(state, 2)) return 1;
+    return 0;
+}
+
+const ResultWait = struct {
+    host: *Host,
+    event: *Io.Event,
+    request: *LuaActor.Request,
+    wait: LuaActor.Wait,
+
+    fn run(ctx: *anyopaque, io: Io) void {
+        const self: *ResultWait = @ptrCast(@alignCast(ctx));
+        var listener: Latch.Listener = .{ .event = self.event };
+        self.request.cancel.listen(io, &listener);
+        defer self.request.cancel.unlisten(io, &listener);
+        if (self.request.abort) |abort| {
+            var stopped: Latch.Listener = .{ .event = self.event };
+            abort.listen(io, &stopped);
+            defer abort.unlisten(io, &stopped);
+            self.event.waitUncancelable(io);
+        } else {
+            self.event.waitUncancelable(io);
+        }
+    }
+};
+
+/// Cancels the call unless all its results arrived.
+fn callCancel(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    pushCallState(state, 1);
+    const call = c.lua_gettop(state);
+    if (callFlag(state, call, "done")) return 0;
+    c.lua_pushboolean(state, 1);
+    c.lua_setfield(state, call, "done");
+    const id = callInt(state, 1, "id");
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_calls);
+    c.lua_pushnil(state);
+    c.lua_rawseti(state, -2, id);
+    if (host.core.cancel_ui_action) |cancel| cancel(host.core.ctx, @intCast(id));
+    return 0;
+}
+
+const UiResultRun = struct {
+    host: *Host,
+    result: Core.UiResult,
+
+    fn start(ctx: *anyopaque, state: State) ?u16 {
+        const self: *UiResultRun = @ptrCast(@alignCast(ctx));
+        const host = self.host;
+        const result = self.result;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_calls);
+        const open = c.lua_gettop(state);
+        if (c.lua_rawgeti(state, open, result.call) != c.LUA_TTABLE) return null;
+        pushCallState(state, -1);
+        const call = c.lua_gettop(state);
+
+        c.lua_createtable(state, 0, 3);
+        c.lua_pushinteger(state, result.ui);
+        c.lua_setfield(state, -2, "ui");
+        setString(state, "name", result.name);
+        switch (result.outcome) {
+            .result => |text| if (text.len > 0) {
+                lua.pushJsonText(state, host.jobArena(), text);
+                c.lua_setfield(state, -2, "result");
+            },
+            .err => |message| setString(state, "error", message),
+        }
+        const pushed = c.lua_gettop(state);
+
+        const got = callInt(state, call, "got") + 1;
+        c.lua_pushinteger(state, got);
+        c.lua_setfield(state, call, "got");
+        _ = c.lua_getfield(state, call, "results");
+        c.lua_pushvalue(state, pushed);
+        c.lua_rawseti(state, -2, got);
+        c.lua_settop(state, pushed);
+        if (got >= callInt(state, call, "n")) {
+            c.lua_pushboolean(state, 1);
+            c.lua_setfield(state, call, "done");
+            c.lua_pushnil(state);
+            c.lua_rawseti(state, open, result.call);
+        }
+        if (callFlag(state, call, "waiting")) {
+            _ = c.lua_getfield(state, call, "event");
+            const event: *Io.Event = @ptrCast(@alignCast(c.lua_touserdata(state, -1).?));
+            event.set(host.io);
+            c.lua_settop(state, pushed);
+        }
+        if (c.lua_getfield(state, call, "fn") != c.LUA_TFUNCTION) return null;
+        const asker = if (c.lua_getfield(state, call, "agent") == c.LUA_TSTRING) lua.string(state, -1).? else "";
+        const meta = host.metadataOf(host.jobArena(), asker) catch outOfMemory(state);
+        c.lua_settop(state, -2);
+        pushBase(state, host, meta, 0);
+        c.lua_pushvalue(state, pushed);
+        return 2;
+    }
+
+    fn finish(_: *anyopaque, _: State, _: c_int) void {}
+};
+
+fn uiList(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const list = if (host.core.list_uis) |list_uis|
+        list_uis(host.core.ctx, host.jobArena()) catch outOfMemory(state)
+    else
+        &.{};
+    c.lua_createtable(state, @intCast(list.len), 0);
+    for (list, 1..) |ui, number| {
+        c.lua_createtable(state, 0, 3);
+        c.lua_pushinteger(state, ui.serial);
+        c.lua_setfield(state, -2, "id");
+        setString(state, "name", ui.name);
+        c.lua_createtable(state, @intCast(ui.actions.len), 0);
+        for (ui.actions, 1..) |action, index| {
+            lua.pushString(state, action);
+            c.lua_rawseti(state, -2, @intCast(index));
+        }
+        c.lua_setfield(state, -2, "actions");
+        c.lua_rawseti(state, -2, @intCast(number));
+    }
     return 1;
 }
 
@@ -11369,51 +11698,121 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
     }
 }
 
+/// Records the UI actions that a host runs and delivers their results.
+const FakeUiCore = struct {
+    io: Io,
+    lock: Io.Mutex = .init,
+    targets: u32 = 1,
+    next: u32 = 1,
+    handler: ?Core.UiResultHandler = null,
+    calls: std.ArrayList(u8) = .empty,
+    cancelled: std.ArrayList(u32) = .empty,
+
+    fn coreHooks(self: *FakeUiCore) Host.CoreHooks {
+        return .{ .ctx = self, .run_ui_action = run, .cancel_ui_action = cancel, .list_uis = list };
+    }
+
+    fn run(
+        ctx: *anyopaque,
+        peer: ?u32,
+        ui: []const u8,
+        name: []const u8,
+        args: []const u8,
+        handler: ?Core.UiResultHandler,
+    ) ?Core.UiCall {
+        const self: *FakeUiCore = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
+        if (self.targets == 0) return null;
+        self.handler = handler;
+        const id = self.next;
+        self.next += 1;
+        return .{ .id = id, .targets = self.targets };
+    }
+
+    fn cancel(ctx: *anyopaque, id: u32) void {
+        const self: *FakeUiCore = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.cancelled.append(testing.allocator, id) catch unreachable;
+    }
+
+    fn list(_: *anyopaque, arena: Allocator) Allocator.Error![]const Core.AttachedUi {
+        return arena.dupe(Core.AttachedUi, &.{
+            .{ .serial = 3, .name = "nvim", .actions = &.{ "cursor", "diagnostics" } },
+            .{ .serial = 5, .name = "tui" },
+        });
+    }
+
+    fn deinit(self: *FakeUiCore) void {
+        self.calls.deinit(testing.allocator);
+        self.cancelled.deinit(testing.allocator);
+        self.* = undefined;
+    }
+
+    /// Waits until a call has a handler, then delivers `result` to it.
+    fn deliver(self: *FakeUiCore, result: Core.UiResult) !void {
+        const handler = for (0..2000) |_| {
+            {
+                self.lock.lockUncancelable(self.io);
+                defer self.lock.unlock(self.io);
+                if (self.handler) |found| break found;
+            }
+            try Io.sleep(self.io, .fromMilliseconds(1), .awake);
+        } else return error.Timeout;
+        var ended: EndedEvent = .{ .io = self.io };
+        try handler.deliver(handler.ctx, result, ended.callback());
+        ended.event.waitUncancelable(self.io);
+    }
+
+    fn cancelledIds(self: *FakeUiCore) []const u32 {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        return self.cancelled.items;
+    }
+};
+
 test "jig.ui.action validates name/args and forwards invoking peer" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = sim.io(0);
-        const Recorder = struct {
-            const Self = @This();
-            calls: std.ArrayList(u8) = .empty,
-            allow: bool = true,
-
-            fn run(ctx: *anyopaque, peer: ?u32, ui: []const u8, name: []const u8, args: []const u8) bool {
-                const self: *Self = @ptrCast(@alignCast(ctx));
-                self.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
-                return self.allow;
-            }
-        };
-        var rec: Recorder = .{};
-        defer rec.calls.deinit(testing.allocator);
+        var fake: FakeUiCore = .{ .io = io };
+        defer fake.deinit();
 
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
-        t.host.core = .{ .ctx = &rec, .run_ui_action = Recorder.run };
+        t.host.core = fake.coreHooks();
 
         try t.loadClean(
-            \\assert(jig.ui.action("tui.open_editor", { path = "init.lua" }) == true)
-            \\assert(jig.ui.action("tui.suspend") == true)
+            \\local call = jig.ui.action("tui.open_editor", { path = "init.lua" })
+            \\assert(type(call) == "table" and call.id == 1)
+            \\assert(jig.ui.action("tui.suspend").id == 2)
+            \\assert(jig.ui.action("tui.open_editor", nil, { ui = 9 }))
             \\jig.action {
             \\  name = "edit.cfg",
             \\  label = "Edit",
             \\  ui = "tui",
             \\  execute = function()
-            \\    assert(jig.ui.action("tui.open_editor", { path = "a.lua" }) == true)
+            \\    assert(jig.ui.action("tui.open_editor", { path = "a.lua" }))
             \\  end,
             \\}
         );
         const caller = t.host.caller();
         try callActionFrom(&t, caller.lookup.?(caller.ctx, "edit.cfg").?, "", 7);
         try testing.expectEqualStrings(
-            "null|tui|open_editor|{\"path\":\"init.lua\"};null|tui|suspend|;7|tui|open_editor|{\"path\":\"a.lua\"};",
-            rec.calls.items,
+            "null|tui|open_editor|{\"path\":\"init.lua\"};null|tui|suspend|;9|tui|open_editor|;" ++
+                "7|tui|open_editor|{\"path\":\"a.lua\"};",
+            fake.calls.items,
         );
 
-        rec.allow = false;
-        try t.loadClean("assert(jig.ui.action('tui.nope') == false)");
+        fake.targets = 0;
+        try t.loadClean(
+            \\local call, err = jig.ui.action("tui.nope")
+            \\assert(call == nil and err:find("tui.nope", 1, true), err)
+        );
 
         const invalid = [_][]const u8{
             "jig.ui.action(1)",
@@ -11422,6 +11821,10 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
             "jig.ui.action('tui.')",
             "jig.ui.action('tui..a')",
             "jig.ui.action('tui.ok', 'bad')",
+            "jig.ui.action('tui.ok', nil, 1)",
+            "jig.ui.action('tui.ok', nil, { ui = 'x' })",
+            "jig.ui.action('tui.ok', nil, { execute = 1 })",
+            "jig.ui.action('tui.ok', nil, { other = 1 })",
         };
         for (invalid) |code| {
             const before = t.host.notices.items.len;
@@ -11429,6 +11832,158 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
             try testing.expect(t.host.notices.items.len > before);
         }
     }
+}
+
+test "a tool iterates the results of a UI action in arrival order" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var fake: FakeUiCore = .{ .io = io, .targets = 2 };
+        defer fake.deinit();
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "where",
+            \\  execute = function()
+            \\    local seen = {}
+            \\    for r in assert(jig.ui.action("nvim.cursor")):results() do
+            \\      seen[#seen + 1] = r.name .. r.ui .. ":" .. (r.error or tostring(r.result.line))
+            \\    end
+            \\    return table.concat(seen, ",")
+            \\  end,
+            \\}
+        );
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("where", "{}");
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        try fake.deliver(.{ .call = 1, .ui = 3, .name = "nvim", .outcome = .{ .result = "{\"line\":4}" } });
+        try fake.deliver(.{ .call = 1, .ui = 5, .name = "nvim", .outcome = .{ .err = "detached" } });
+        waiting.await(io);
+        try testing.expectEqualStrings("nvim3:4,nvim5:detached", answer.text);
+        try testing.expectEqual(0, fake.cancelledIds().len);
+    }
+}
+
+test "leaving the loop over the results of a UI action cancels the call" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var fake: FakeUiCore = .{ .io = io, .targets = 2 };
+        defer fake.deinit();
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "first",
+            \\  execute = function()
+            \\    for r in assert(jig.ui.action("nvim.cursor")):results() do return tostring(r.ui) end
+            \\  end,
+            \\}
+        );
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("first", "{}");
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        try fake.deliver(.{ .call = 1, .ui = 3, .name = "nvim", .outcome = .{ .result = "" } });
+        waiting.await(io);
+        try testing.expectEqualStrings("3", answer.text);
+        try testing.expectEqualSlices(u32, &.{1}, fake.cancelledIds());
+        try fake.deliver(.{ .call = 1, .ui = 5, .name = "nvim", .outcome = .{ .result = "1" } });
+    }
+}
+
+test "a stopped wait for the results of a UI action cancels the call" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var fake: FakeUiCore = .{ .io = io };
+        defer fake.deinit();
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "hold",
+            \\  execute = function()
+            \\    for _ in assert(jig.ui.action("nvim.cursor")):results() do end
+            \\  end,
+            \\}
+        );
+        const Check = struct {
+            fn run(host: *TestHost, out: *tools.Result) void {
+                out.* = host.call("hold", "{}");
+            }
+        };
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            fake.lock.lockUncancelable(io);
+            const started = fake.handler != null;
+            fake.lock.unlock(io);
+            if (started) break;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        t.dir.abort.set(io);
+        waiting.await(io);
+        t.dir.abort.reset();
+        try testing.expect(answer.is_error);
+        try testing.expectEqualSlices(u32, &.{1}, fake.cancelledIds());
+    }
+}
+
+test "the execute function of a UI action runs for each result" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var fake: FakeUiCore = .{ .io = io, .targets = 2 };
+        defer fake.deinit();
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\heard = {}
+            \\jig.ui.action("nvim.cursor", nil, {
+            \\  execute = function(_, r) heard[#heard + 1] = r.ui .. "=" .. tostring(r.result or r.error) end,
+            \\})
+        );
+        try fake.deliver(.{ .call = 1, .ui = 3, .name = "nvim", .outcome = .{ .result = "true" } });
+        try fake.deliver(.{ .call = 1, .ui = 5, .name = "nvim", .outcome = .{ .err = "busy" } });
+        try t.loadClean("assert(table.concat(heard, ',') == '3=true,5=busy', table.concat(heard, ','))");
+    }
+}
+
+test "jig.ui.list returns the attached UIs and their actions" {
+    var fake: FakeUiCore = .{ .io = testing.io };
+    defer fake.deinit();
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    t.host.core = fake.coreHooks();
+    try t.loadClean(
+        \\local uis = jig.ui.list()
+        \\assert(#uis == 2)
+        \\assert(uis[1].id == 3 and uis[1].name == "nvim")
+        \\assert(#uis[1].actions == 2 and uis[1].actions[2] == "diagnostics")
+        \\assert(uis[2].id == 5 and uis[2].name == "tui" and #uis[2].actions == 0)
+    );
 }
 
 /// Records the dialogs that a host opens and closes.

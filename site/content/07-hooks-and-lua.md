@@ -55,7 +55,7 @@ A context without an agent acts as the user: its sends originate from the user a
 ## Actions, dialogs, and timers
 
 - `jig.action{ name, label, execute, ui? }` registers an action that UIs list and invoke. `ui` restricts it to named UIs.
-- `jig.ui.action("tui.open_editor", args)` requests that a UI invoke one of its own actions via `run_action`.
+- `jig.ui.action("tui.open_editor", args)` asks UIs to run one of their own actions via `run_action`. Each UI returns one result, and `call:results()` iterates them in the order they arrive. `jig.ui.list()` returns the attached UIs.
 - `jig.ui.dialog{ items, activity?, execute? }` opens a dialog. Every dialog is a list of choices, any of which may accept typed input. `activity` is what the asking agent shows while it waits.
 - `jig.after` and `jig.every` schedule callbacks not tied to any agent.
 - `jig.exec` runs an argv list directly without a shell. On timeout it sends SIGTERM to the process group, followed by SIGKILL 2 s later.

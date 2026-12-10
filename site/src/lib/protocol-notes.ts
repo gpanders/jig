@@ -14,6 +14,7 @@ export const requests: Record<string, string> = {
   run_action: "Run a named action on an agent, such as compact, or stop on one running tool call by its id.",
   stop_job: "Stop a background job.",
   dialog_reply: "Reply to or cancel a dialog, such as a permission question.",
+  action_reply: "Return the result of a UI action that the core asked for, or the reason it failed.",
   change_dir: "Move an idle agent to another working directory.",
   sandbox_run: "Ask whether a command in the sandbox may run. The sandbox sends it, not a UI.",
   restart: "Replace the core with the jig binary on disk and keep the session.",
@@ -90,7 +91,8 @@ export const messages: Record<string, { group: MessageGroup; text: string }> = {
   ui_options: { group: "Restart", text: "Refreshed UI options after an in-place reload re-ran ui_attach hooks." },
   restart_pending: { group: "Restart", text: "A restart waits for a safe moment, or the wait was cancelled." },
   restarting: { group: "Restart", text: "The core replaces itself now. UIs attach again on the same connection." },
-  run_action: { group: "Dialogs and UI actions", text: "The core asks the UI to run one of the UI's own actions." },
+  run_action: { group: "Dialogs and UI actions", text: "The core asks the UI to run one of the UI's own actions. The UI replies once with its id." },
+  action_cancel: { group: "Dialogs and UI actions", text: "The caller of a UI action no longer waits for the result. The UI can stop the action." },
 };
 
 /** Plain descriptions of the error codes of responses. */

@@ -338,7 +338,8 @@ export class Connection {
       }
       case "job_remove": this.jobs.delete(message.params); break;
       case "vars": listSessions(); break;
-      case "run_action": break;
+      case "run_action": this.request("action_reply", { id: message.params.id, error: "unknown action" }); break;
+      case "action_cancel": break;
       default: console.warn("unknown message", message);
     }
   }

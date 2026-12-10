@@ -643,14 +643,51 @@ jig.ui = {}
 ---@return jig.Dialog
 function jig.ui.dialog(dialog) end
 
----Invokes a UI action named `"<ui>.<action>"` (such as `"tui.open_editor"`)
----with optional JSON-encodable `args`. Inside a `jig.action` callback invoked
----by a UI, targets that UI; otherwise targets every matching attached UI that
----declared the action. Returns false when no matching attached UI declares it.
+---@class jig.UiActionOptions
+---@field ui? integer The id of the one UI that runs the action, from `jig.ui.list`.
+---@field execute? fun(ctx: jig.Context, result: jig.UiResult) Runs for each result as it arrives.
+
+---@class jig.UiResult One UI's outcome of a UI action.
+---@field ui integer The id of the UI.
+---@field name string The name of the UI.
+---@field result? any The decoded JSON value that the action returned. Nil for an action that returns nothing.
+---@field error? string Set when the action failed, or when the UI detached or the core stopped before it replied.
+
+---@class jig.UiCall A running UI action.
+---@field id integer
+local UiCall = {}
+
+---Returns an iterator over the results in the order they arrive. Each UI
+---that runs the action delivers one result. The loop waits for each result
+---where `dialog:wait` can wait. Leaving the loop early cancels the call.
+---@return fun(): jig.UiResult?
+function UiCall:results() end
+
+---Cancels the call. UIs that did not reply yet can stop the action, and
+---their results do not arrive.
+function UiCall:cancel() end
+
+---Asks UIs to run the UI action named `"<ui>.<action>"` (such as
+---`"tui.open_editor"`) with optional JSON-encodable `args`. With
+---`opts.ui`, asks that UI. Inside a `jig.action` callback invoked by a
+---UI, asks that UI. Otherwise asks every attached UI that declares the
+---action. Returns nil and an error when no such UI is attached. Ignoring
+---the call leaves the action running.
 ---@param name string
 ---@param args? table
----@return boolean
-function jig.ui.action(name, args) end
+---@param opts? jig.UiActionOptions
+---@return jig.UiCall? call
+---@return string? err
+function jig.ui.action(name, args, opts) end
+
+---@class jig.Ui An attached UI.
+---@field id integer
+---@field name string Such as `"tui"` or `"web"`.
+---@field actions string[] The names of the UI actions that it declares.
+
+---Returns the attached UIs in the order they attached.
+---@return jig.Ui[]
+function jig.ui.list() end
 
 ---@class jig.Action Currently available action.
 ---@field name string Such as `"interrupt"`, `"tool.background"`, or `"<tool>.<action>"` for a custom tool action.

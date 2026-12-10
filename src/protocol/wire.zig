@@ -605,7 +605,8 @@ test "every message is one line and reads back as the same message" {
         .{ .ui_options = .{ .text = "{\"theme\":\"day\"}" } },
         .{ .restart_pending = .{ .state = .waiting, .reason = "end of turn" } },
         .restarting,
-        .{ .run_action = .{ .name = "open_editor", .args = .{ .text = "{\"path\":\"init.lua\"}" } } },
+        .{ .run_action = .{ .id = 3, .name = "open_editor", .args = .{ .text = "{\"path\":\"init.lua\"}" } } },
+        .{ .action_cancel = 4_294_967_295 },
     };
     const MessageTag = std.meta.Tag(Message);
     var seen_messages: std.EnumSet(MessageTag) = .empty;
@@ -733,6 +734,9 @@ test "every request is one line and reads back as the same request" {
             &.{.{ .index = 0, .text = tricky }},
         } } } } },
         .{ .id = 13, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
+        .{ .id = 14, .method = .{ .action_reply = .{ .id = 3, .result = .{ .text = "{\"line\":4}" } } } },
+        .{ .id = 16, .method = .{ .action_reply = .{ .id = 4, .@"error" = tricky } } },
+        .{ .id = 17, .method = .{ .action_reply = .{ .id = 5 } } },
         .{
             .id = 11,
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
@@ -1000,6 +1004,7 @@ test "any line reads as a request that survives a round trip, or as an error" {
         "{\"id\":3,\"method\":\"restart\",\"params\":null}",
         "{\"id\":4,\"method\":\"run_action\",\"params\":{\"agent\":\"s\",\"name\":\"tool.stop\",\"call_id\":\"c1\"}}",
         "{\"id\":13,\"method\":\"dialog_reply\",\"params\":{\"id\":7,\"answer\":\"cancel\"}}",
+        "{\"id\":14,\"method\":\"action_reply\",\"params\":{\"id\":3,\"result\":[1,\"a\"]}}",
         "{\"id\":22,\"method\":\"status\"}",
     });
 }
