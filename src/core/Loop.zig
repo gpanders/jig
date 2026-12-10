@@ -3280,6 +3280,11 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
         ui.peer.mark();
     }
     if (reply) |direct| {
+        if (self.clients.uiIndex(direct.to.serial) == null) {
+            if (self.restarting_marks.append(self.core.gpa, direct.to.serial)) |_| {
+                direct.to.mark();
+            } else |_| {}
+        }
         self.clients.removeUi(self.core.gpa, direct.to.serial);
         self.syncAttachedUis();
         self.clients.unsubscribe(self.core.gpa, direct.to.serial, null);

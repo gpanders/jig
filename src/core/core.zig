@@ -9018,6 +9018,65 @@ test "a client that is not attached may restart the core" {
     }
 }
 
+test "unattached restart waits for the requester's outbox before restarting" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.restart = restart.hook();
+        var held: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer held.deinit();
+        var valve: Valve = .{ .io = io, .log = &held };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        defer valve.open.set(io);
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+
+        try harness.sendFrom(valve.sink(), .{ .restart = .{} });
+        try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{} }));
+        try testing.expect(!restart.asked);
+
+        valve.open.set(io);
+        try held.waitFor(.response, 1);
+        try restart.called.waitTimeout(io, ending_timeout);
+        try testing.expect(restart.asked);
+    }
+}
+
+test "unattached restart is cancelled when the requester disconnects before receiving its answer" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const Refuser = struct {
+            fn sink(self: *@This()) DeliverySink {
+                return .{ .ctx = self, .sendFn = send };
+            }
+
+            fn send(_: *anyopaque, _: protocol.Delivery) bool {
+                return false;
+            }
+        };
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.restart = restart.hook();
+        var refuser: Refuser = .{};
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+
+        try harness.sendFrom(refuser.sink(), .{ .restart = .{} });
+        try harness.unlink(refuser.sink());
+
+        try restart.cancelled.waitTimeout(io, within);
+        try testing.expect(!restart.asked);
+    }
+}
+
 const ending_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
 test "a core that ends alone ends once its only client disconnects, and its run is interrupted" {
