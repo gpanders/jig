@@ -406,7 +406,7 @@ pub fn runUi(
             error.IncompatibleCore => {
                 if (fallback) |prev| if (prev != active and !prev.isEnded()) {
                     fallback = null;
-                    active.setActive(false);
+                    pool.remove(active, true);
                     prev.setActive(true);
                     active = prev;
                     continue;

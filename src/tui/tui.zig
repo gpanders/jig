@@ -777,7 +777,13 @@ pub const Tui = struct {
     /// restarting core on the same connection.
     pub fn run(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !Outcome {
         // A core that waits for room in the queue could not stop otherwise.
-        errdefer self.events.close(self.io);
+        return self.runLoop(core) catch |err| {
+            if (err != error.IncompatibleCore) self.events.close(self.io);
+            return err;
+        };
+    }
+
+    fn runLoop(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !Outcome {
         try self.attach(core);
         errdefer self.detach();
         while (true) {
@@ -1532,7 +1538,11 @@ pub const Tui = struct {
                 }
                 switch (err.code) {
                     .already_attached => return error.AlreadyAttached,
-                    .incompatible => return error.IncompatibleCore,
+                    .incompatible => {
+                        self.resetConnection();
+                        self.clearPending();
+                        return error.IncompatibleCore;
+                    },
                     .refused => try self.notify("too many queued prompts; try again later"),
                     .no_model => try self.notify("no model can be used yet"),
                     .busy => try self.notify(busy),
@@ -11793,6 +11803,28 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try tui.openAgentPicker();
     const open = tui.dialogs.open.items[tui.dialogs.open.items.len - 1];
     try testing.expectEqualStrings("researcher", open.dialog.questions[0].options[0].label);
+}
+
+test "Tui.run keeps its event queue open after IncompatibleCore so fallback can attach again" {
+    const io = testing.io;
+    const tui = try Tui.init(testing.allocator, io);
+    defer tui.deinit();
+
+    var bad: Sent = .{};
+    defer bad.deinit();
+    try tui.events.putOne(io, .{ .core = .{ .message = .{ .response = .{
+        .id = 0,
+        .outcome = .{ .err = .{ .code = .incompatible } },
+    } } } });
+    try testing.expectError(error.IncompatibleCore, tui.run(bad.sink()));
+    try testing.expectEqual(1, bad.count(.attach));
+
+    var good: Sent = .{};
+    defer good.deinit();
+    try tui.events.putOne(io, .{ .core_ended = try dupe("bye") });
+    const outcome = try tui.run(good.sink());
+    try testing.expectEqual(.core_failed, outcome);
+    try testing.expectEqual(1, good.count(.attach));
 }
 
 test "tui.session_info requests the agent's status and shows its details in a dialog" {
