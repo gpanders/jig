@@ -382,7 +382,6 @@ fn textOf(message: *Message) ?*[]const u8 {
 fn canDrop(tag: std.meta.Tag(Message)) bool {
     return switch (tag) {
         .response,
-        .reply,
         .prompts_returned,
         .dialog_open,
         .dialog_close,
@@ -657,8 +656,9 @@ test "a lost message makes the client stale when it can miss it and abandons it 
         outbox.close();
         writer.await(testing.io);
     };
-    outbox.lose(.text_delta);
+    outbox.lose(.reply);
     try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    outbox.lose(.text_delta);
     outbox.lose(.response);
     outbox.lose(.text_delta);
     outbox.put(null, .{ .replay_end = .{} }, .limited);
