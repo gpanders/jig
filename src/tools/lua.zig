@@ -244,11 +244,12 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
     };
     var namespaces: std.array_hash_map.String(usize) = .empty;
     var unlisted: std.ArrayList(UnlistedEntry) = .empty;
+    var result_types: ResultTypes = .empty;
 
     for (offered.keys(), offered.values()) |name, def| {
         if (!def.visibility.inLua()) continue;
         if (def.visibility.inDirect()) {
-            try appendToolSignature(arena, name, def, &out);
+            try appendToolSignature(arena, name, def, &out, &result_types);
             continue;
         }
         if (std.mem.find(u8, name, "__")) |sep| {
@@ -298,11 +299,15 @@ fn luaParametersJson(arena: Allocator, def: tools.Definition) Allocator.Error![]
     return def.parameters_json;
 }
 
+/// Maps each result type already written to the alias that names it.
+const ResultTypes = std.array_hash_map.String([]const u8);
+
 fn appendToolSignature(
     arena: Allocator,
     name: []const u8,
     def: tools.Definition,
     out: *std.ArrayList(u8),
+    result_types: ?*ResultTypes,
 ) Allocator.Error!void {
     const params_json = try luaParametersJson(arena, def);
     const param_info = rootParamType(arena, params_json) catch ParamInfo{
@@ -314,7 +319,13 @@ fn appendToolSignature(
     } else {
         try out.print(arena, "---@param args {s}\n", .{param_info.type_text});
     }
-    try out.appendSlice(arena, "---@return any result, string? err, string? text\n");
+    if (def.result_json.len == 0) {
+        try out.appendSlice(arena, "---@return any result, string? err, string? text\n");
+    } else {
+        const full = if (rootParamType(arena, def.result_json)) |info| info.type_text else |_| "table";
+        const result_type = try resultTypeName(arena, name, full, out, result_types);
+        try out.print(arena, "---@return {s}? result, string? err, string? text\n", .{result_type});
+    }
     if (isLuaIdentifier(name)) {
         try out.print(arena, "function jig.tools.{s}(args) end\n", .{name});
     } else {
@@ -322,6 +333,25 @@ fn appendToolSignature(
         try writeQuoted(arena, name, out);
         try out.appendSlice(arena, "] = function(args) end\n");
     }
+}
+
+/// The name for result type `full` of tool `name`. A type that several tools
+/// share is written once as an alias and named by it.
+fn resultTypeName(
+    arena: Allocator,
+    name: []const u8,
+    full: []const u8,
+    out: *std.ArrayList(u8),
+    result_types: ?*ResultTypes,
+) Allocator.Error![]const u8 {
+    const seen = result_types orelse return full;
+    if (full.len < 64) return full;
+    const entry = try seen.getOrPut(arena, full);
+    if (entry.found_existing) return entry.value_ptr.*;
+    const alias = try arena.print("jig.result.{s}", .{name});
+    entry.value_ptr.* = alias;
+    try out.print(arena, "---@alias {s} {s}\n", .{ alias, full });
+    return alias;
 }
 
 fn summaryParagraph(description: []const u8, buf: *[max_doc_summary_bytes + 3]u8) ?[]const u8 {
@@ -390,7 +420,7 @@ fn formatObjectSchema(arena: Allocator, obj: std.json.ObjectMap, depth: usize) A
     const props_val = obj.get("properties") orelse return "table";
     if (props_val != .object or props_val.object.count() == 0) return "table";
     const props = props_val.object;
-    if (props.count() > 12) return "table";
+    if (props.count() > 16) return "table";
 
     const required_val = obj.get("required");
     var buf: std.ArrayList(u8) = .empty;
@@ -1866,7 +1896,7 @@ const Runner = struct {
         const def = tool.definition(scratch_alloc) catch return lua.outOfMemory(state);
         const params_json = luaParametersJson(scratch_alloc, def) catch return lua.outOfMemory(state);
         var sig_buf: std.ArrayList(u8) = .empty;
-        appendToolSignature(scratch_alloc, tool.name, def, &sig_buf) catch return lua.outOfMemory(state);
+        appendToolSignature(scratch_alloc, tool.name, def, &sig_buf, null) catch return lua.outOfMemory(state);
         const sig = std.mem.trimEnd(u8, sig_buf.items, "\n");
         const params: std.json.Value = if (params_json.len == 0)
             .{ .object = .empty }
@@ -3142,6 +3172,23 @@ test "lua tool calls return the result, the failure and the model's text, and ex
     try testing.expectEqualStrings("1│ first line\ndash:{\"n\":3}\n", result.text);
 }
 
+test "the lua tool's description lists the result fields of a tool with a result schema" {
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out: std.ArrayList(u8) = .empty;
+    const bash_tool = for (tools.builtin) |tool| {
+        if (std.mem.eql(u8, tool.name, "bash")) break tool;
+    } else unreachable;
+    try appendToolSignature(arena, "bash", try bash_tool.definition(arena), &out, null);
+    try testing.expect(std.mem.find(u8, out.items, "---@return { output?: string, code?: integer, ") != null);
+    try testing.expect(std.mem.find(u8, out.items, "elapsed?: number") != null);
+    try testing.expect(std.mem.find(u8, out.items, "}? result, string? err, string? text\n") != null);
+}
+
 test "a lua script reads a bash call's output and exit code from its result" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
@@ -3897,7 +3944,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 3200);
+    try testing.expect(desc.len < 4000);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {

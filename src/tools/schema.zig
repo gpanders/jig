@@ -261,6 +261,10 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
             if (@hasDecl(T, "writeSchema")) {
                 return T.writeSchema(jw);
             }
+            if (@hasDecl(T, "jsonStringify")) {
+                try jw.beginObject();
+                return jw.endObject();
+            }
 
             try jw.beginObject();
             try jw.objectField("type");
@@ -283,8 +287,41 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
             try jw.endArray();
             try jw.endObject();
         },
-        else => @compileError("unsupported tool argument type: " ++ @typeName(T)),
+        .pointer => |info| {
+            if (info.child == u8) return writeType(jw, "string");
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("array");
+            try jw.objectField("items");
+            try writeJson(jw, info.child);
+            try jw.endObject();
+        },
+        .@"union" => {
+            try jw.beginObject();
+            try jw.endObject();
+        },
+        .int => try writeType(jw, "integer"),
+        .float => try writeType(jw, "number"),
+        .bool => try writeType(jw, "boolean"),
+        .@"enum" => |info| {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("string");
+            try jw.objectField("enum");
+            try jw.beginArray();
+            inline for (info.field_names) |name| try jw.write(name);
+            try jw.endArray();
+            try jw.endObject();
+        },
+        else => @compileError("unsupported schema type: " ++ @typeName(T)),
     }
+}
+
+fn writeType(jw: *Stringify, comptime type_name: []const u8) WriterError!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write(type_name);
+    try jw.endObject();
 }
 
 fn writeScalar(jw: *Stringify, comptime type_name: []const u8, comptime options: anytype) WriterError!void {
@@ -450,6 +487,33 @@ test "schema descriptions are JSON escaped" {
         "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"a " ++
             "\\\"quoted\\\"\\nline\"}},\"required\":[\"value\"]}",
         schemaJson(Escaped),
+    );
+}
+
+test "a result schema describes plain field types" {
+    const Line = struct { text: []const u8, number: u32 };
+    const Result = struct {
+        path: []const u8,
+        code: ?i32 = null,
+        elapsed: ?f64 = null,
+        running: ?bool = null,
+        killed: ?enum { timeout, interrupt } = null,
+        lines: []const Line = &.{},
+        denied: ?[]const []const u8 = null,
+    };
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{" ++
+            "\"path\":{\"type\":\"string\"}," ++
+            "\"code\":{\"type\":\"integer\"}," ++
+            "\"elapsed\":{\"type\":\"number\"}," ++
+            "\"running\":{\"type\":\"boolean\"}," ++
+            "\"killed\":{\"type\":\"string\",\"enum\":[\"timeout\",\"interrupt\"]}," ++
+            "\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" ++
+            "\"text\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"}}," ++
+            "\"required\":[\"text\",\"number\"]}}," ++
+            "\"denied\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}," ++
+            "\"required\":[\"path\"]}",
+        schemaJson(Result),
     );
 }
 

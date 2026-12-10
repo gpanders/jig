@@ -532,6 +532,8 @@ pub const Tool = struct {
     name: []const u8,
     description: []const u8,
     parameters_json: []const u8,
+    /// The JSON Schema of the result that Lua callers receive, or empty.
+    result_json: []const u8 = "",
     /// Markdown guideline lines added to the system prompt while registered.
     prompt: []const []const u8 = &.{},
     /// Optional callback to adjust prompt guidelines from the full set of
@@ -641,6 +643,7 @@ pub const Tool = struct {
         return .{
             .description = self.description,
             .parameters_json = params,
+            .result_json = self.result_json,
             .prompt = self.prompt,
             .visibility = self.visibility,
             .background = self.background,
@@ -657,12 +660,24 @@ const job_stop = job.stop_tool;
 /// The tool modules. Order sets the schema order.
 pub const modules = .{ read, write, edit, bash, job_status, job_output, job_wait, job_stop, cd, display, skill, lua };
 
+/// Whether `module` returns result data with at least one field.
+fn hasResultData(comptime module: type) bool {
+    if (!@hasDecl(module, "resultData")) return false;
+    return @typeInfo(ResultData(module)).@"struct".field_names.len > 0;
+}
+
+/// The type of the data that `module.resultData` returns.
+fn ResultData(comptime module: type) type {
+    return @typeInfo(@typeInfo(@TypeOf(module.resultData)).@"fn".return_type.?).error_union.payload;
+}
+
 fn Builtin(comptime module: type) type {
     return struct {
         const tool: Tool = .{
             .name = module.definition.name,
             .description = module.definition.description,
             .parameters_json = schema.schemaJson(module.definition.Args),
+            .result_json = if (hasResultData(module)) schema.schemaJson(ResultData(module)) else "",
             .prompt = if (@hasField(@TypeOf(module.definition), "prompt")) module.definition.prompt else &.{},
             .prompt_for = if (@hasDecl(module, "promptFor")) module.promptFor else null,
             .actions = if (@hasField(@TypeOf(module.definition), "actions")) module.definition.actions else &.{},
@@ -810,7 +825,9 @@ fn executeTool(
 
     // Details and content only reach Lua and the UI, so running out of memory leaves them out.
     const data = module.resultData(arena, output) catch null;
-    const details_json = if (data) |found|
+    const details_json = if (!hasResultData(module))
+        ""
+    else if (data) |found|
         std.json.Stringify.valueAlloc(arena, found, .{ .emit_null_optional_fields = false }) catch ""
     else
         "";
@@ -1213,6 +1230,27 @@ test "each schema lists the tool's arguments and requires those without a defaul
         try testing.expectEqual(required.items.len, listed.len);
         for (required.items, listed) |name, value| {
             try testing.expectEqualStrings(name, value.string);
+        }
+    }
+}
+
+test "each tool with result data has a result schema with the fields of its data" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    inline for (modules, builtin) |module, tool| {
+        if (comptime !hasResultData(module)) {
+            try testing.expectEqualStrings("", tool.result_json);
+        } else {
+            const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool.result_json, .{});
+            try testing.expectEqualStrings("object", root.object.get("type").?.string);
+            const properties = root.object.get("properties").?.object;
+            const names = @typeInfo(ResultData(module)).@"struct".field_names;
+            try testing.expectEqual(names.len, properties.count());
+            inline for (names, properties.keys()) |name, key| {
+                try testing.expectEqualStrings(name, key);
+            }
         }
     }
 }

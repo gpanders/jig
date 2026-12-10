@@ -38,6 +38,8 @@ pub const ToolBackground = enum {
 pub const ToolDefinition = struct {
     description: []const u8,
     parameters_json: []const u8,
+    /// The JSON Schema of the tool's result for Lua callers, or empty.
+    result_json: []const u8 = "",
     /// Guidelines added to the system prompt when this tool is offered.
     prompt: []const []const u8 = &.{},
     visibility: ToolVisibility = .both,
