@@ -3206,14 +3206,7 @@ pub const Core = struct {
             .created => |work| self.startWork(call_id, arena, work, line.number),
             else => {},
         };
-        const RecipientDetail = struct {
-            number: u32,
-            agent: ?[]const u8 = null,
-            job: ?u32 = null,
-            sent: bool,
-            @"error": ?[]const u8 = null,
-        };
-        const details = try arena.alloc(RecipientDetail, sending.lines.len);
+        const details = try arena.alloc(tools.agent.RecipientResult, sending.lines.len);
         var out: std.Io.Writer.Allocating = .init(arena);
         const writer = &out.writer;
         var any_sent = false;
@@ -3252,9 +3245,10 @@ pub const Core = struct {
             if (line.outcome != .failed) any_sent = true;
         }
         var result = tools.plainResult(arena, out.written(), !any_sent);
+        const payload: tools.agent.MessageResult = .{ .recipients = details };
         result.details_json = std.json.Stringify.valueAlloc(
             arena,
-            .{ .recipients = details },
+            payload,
             .{ .emit_null_optional_fields = false },
         ) catch "";
         return result;
@@ -3499,10 +3493,11 @@ pub const Core = struct {
         else
             arena.print("started agent {d}; no job tracks it", .{number}) catch "started the agent";
         var result = tools.plainResult(arena, text, false);
+        const payload: tools.agent.SpawnResult = .{ .agent = agent_id, .number = number, .job = job };
         result.details_json = std.json.Stringify.valueAlloc(
             arena,
-            .{ .agent = agent_id, .number = number, .job = job },
-            .{},
+            payload,
+            .{ .emit_null_optional_fields = false },
         ) catch "";
         return result;
     }

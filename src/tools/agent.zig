@@ -107,6 +107,7 @@ pub const Agents = struct {
             .description = description,
             .namespace_description = namespace_description,
             .parameters_json = schema.schemaJson(Args),
+            .result_json = schema.schemaJson(SpawnResult),
             .prompt = guidelines,
             .prompt_for = promptFor,
             .concurrent = true,
@@ -125,6 +126,7 @@ pub const Agents = struct {
             .description = message_description,
             .namespace_description = namespace_description,
             .parameters_json = schema.schemaJson(MessageSchema),
+            .result_json = schema.schemaJson(MessageResult),
             .concurrent = true,
             .background = .never,
             .ctx = self,
@@ -146,6 +148,24 @@ pub const Agents = struct {
             .execute = executeInterrupt,
         };
     }
+};
+
+pub const SpawnResult = struct {
+    agent: []const u8,
+    number: u32,
+    job: ?u32 = null,
+};
+
+pub const RecipientResult = struct {
+    number: u32,
+    agent: ?[]const u8 = null,
+    job: ?u32 = null,
+    sent: bool,
+    @"error": ?[]const u8 = null,
+};
+
+pub const MessageResult = struct {
+    recipients: []const RecipientResult,
 };
 
 pub const interrupt_tool_name = "agent__interrupt";
@@ -559,4 +579,18 @@ test "agent__interrupt validates agent number, calls spawner.interrupt, and rend
     }
 
     try testing.expect(std.mem.find(u8, tool.parameters_json, "\"required\":[\"agent\"]") != null);
+}
+
+test "agent__spawn and agent__message declare structured result schemas" {
+    var set: Agents = .{};
+    const spawn = set.tool();
+    try testing.expect(std.mem.find(u8, spawn.result_json, "\"agent\":{\"type\":\"string\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn.result_json, "\"number\":{\"type\":\"integer\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn.result_json, "\"job\":{\"type\":\"integer\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn.result_json, "\"required\":[\"agent\",\"number\"]") != null);
+
+    const msg = set.messageTool();
+    try testing.expect(std.mem.find(u8, msg.result_json, "\"recipients\":{\"type\":\"array\"") != null);
+    try testing.expect(std.mem.find(u8, msg.result_json, "\"sent\":{\"type\":\"boolean\"}") != null);
+    try testing.expect(std.mem.find(u8, msg.result_json, "\"error\":{\"type\":\"string\"}") != null);
 }
