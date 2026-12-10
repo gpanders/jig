@@ -1,7 +1,7 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
   import type { Level } from "../protocol.ts";
-  import { levels } from "../state.svelte.ts";
+  import { app, levels, shortPath } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import Picker from "./Picker.svelte";
   import { encode, imageFiles } from "./image.ts";
@@ -24,6 +24,9 @@
   const stop = $derived(feed.running && !pane.prompt.trim() && pane.attachments.length === 0);
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
   const placeholder = "Message jig";
+
+  const cwd = $derived(connection.agents.get(pane.agent)?.cwd || connection.session?.cwd || "");
+  const displayCwd = $derived(cwd ? shortPath(cwd) : "");
 
   const cost = $derived.by(() => {
     if (!feed.usage) return "";
@@ -169,40 +172,47 @@
   </button>
 </div>
 <div class="meta">
-  {#if connection.known(pane.agent)}
-    <Picker
-      title="Model"
-      label={feed.selection.model.split("/").pop() ?? ""}
-      values={connection.models.map((choice) => choice.name)}
-      value={feed.selection.model}
-      choose={(model) => request("set_model", { agent: pane.agent, model })}
-    />
-    {#if choices.length > 0}
+  {#if cwd}
+    <span class="cwd" title={cwd}>{displayCwd}</span>
+  {/if}
+  <div class="meta-right">
+    {#if connection.known(pane.agent)}
       <Picker
-        secondary
-        title="Thinking level"
-        label={feed.selection.level ?? ""}
-        values={choices}
-        value={feed.selection.level ?? ""}
-        choose={(level) => request("set_thinking", { agent: pane.agent, level: level as Level })}
+        title="Model"
+        label={feed.selection.model.split("/").pop() ?? ""}
+        values={connection.models.map((choice) => choice.name)}
+        value={feed.selection.model}
+        choose={(model) => request("set_model", { agent: pane.agent, model })}
       />
+      {#if choices.length > 0}
+        <Picker
+          secondary
+          title="Thinking level"
+          label={feed.selection.level ?? ""}
+          values={choices}
+          value={feed.selection.level ?? ""}
+          choose={(level) => request("set_thinking", { agent: pane.agent, level: level as Level })}
+        />
+      {/if}
+    {:else if feed.selection.model}
+      <span class="cost">{feed.selection.model.split("/").pop() ?? ""}</span>
     {/if}
-  {:else if feed.selection.model}
-    <span class="cost">{feed.selection.model.split("/").pop() ?? ""}</span>
-  {/if}
-  <span class="cost">{cost}</span>
-  {#if context}
-    <svg class="context" class:full={context.percent >= 80} viewBox="0 0 20 20">
-      <title>{context.title}</title>
-      <circle cx="10" cy="10" r="7" />
-      <circle class="used" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray={`${context.percent} 100`} />
-    </svg>
-  {/if}
-  {#if feed.available.has("compact")}
-    <button class="icon-button" title="Compact the conversation" onclick={() => pane.run("compact")}>
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v5M7 4.5l3 3 3-3M10 18v-5M7 15.5l3-3 3 3M4 10h12" /></svg>
-    </button>
-  {/if}
+    {#if app.options.cost && cost}
+      <span class="cost">{cost}</span>
+    {/if}
+    {#if context}
+      <svg class="context" class:full={context.percent >= 80} viewBox="0 0 20 20">
+        <title>{context.title}</title>
+        <circle cx="10" cy="10" r="7" />
+        <circle class="used" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray={`${context.percent} 100`} />
+      </svg>
+    {/if}
+    {#if feed.available.has("compact")}
+      <button class="icon-button" title="Compact the conversation" onclick={() => pane.run("compact")}>
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v5M7 4.5l3 3 3-3M10 18v-5M7 15.5l3-3 3 3M4 10h12" /></svg>
+      </button>
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -240,8 +250,14 @@
     .attach, .send { width: 36px; height: 36px; }
   }
   .meta {
-    display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+    display: flex; align-items: center; gap: 10px;
     padding: 6px 4px 0; font-size: var(--smaller); color: var(--muted);
+  }
+  .cwd {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .meta-right {
+    display: flex; align-items: center; gap: 10px; flex-shrink: 0; margin-left: auto;
   }
   .cost { font-variant-numeric: tabular-nums; }
   .context { width: 16px; height: 16px; transform: rotate(-90deg); fill: none; stroke-width: 2.6; }

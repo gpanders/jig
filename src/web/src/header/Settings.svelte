@@ -19,6 +19,7 @@
   <Segmented label="Tool calls" values={choices.tools} bind:value={app.options.tools} />
   <Segmented label="Thinking" values={choices.thinking} bind:value={app.options.thinking} />
   <Segmented label="Timestamps" values={[false, true]} bind:value={app.options.timestamps} />
+  <Segmented label="Cost" values={[false, true]} bind:value={app.options.cost} />
   <hr />
   <div>
     <button

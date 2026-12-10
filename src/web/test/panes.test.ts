@@ -5,7 +5,7 @@ import { Pane } from "../src/pane.svelte.ts";
 import type { AgentSnapshot, SessionEntry } from "../src/protocol.ts";
 import { ATTACH_ID, Rpc } from "../src/rpc.ts";
 import { sessionProject } from "../src/sidebar/store.svelte.ts";
-import { app, readOptions } from "../src/state.svelte.ts";
+import { app, readOptions, shortPath } from "../src/state.svelte.ts";
 
 function setup() {
   const sent: { method: string; params: unknown }[] = [];
@@ -354,4 +354,12 @@ test("sessionProject groups by configured session var and falls back to cwd", ()
   const invalid = readOptions({ group_by: 123 });
   assert.equal(invalid.options.group_by, "project");
   assert.equal(invalid.invalid.length, 1);
+
+  assert.equal(readOptions({}).options.cost, true);
+  assert.equal(readOptions({ cost: false }).options.cost, false);
+  assert.equal(readOptions({ cost: "no" }).invalid.length, 1);
+
+  assert.equal(shortPath("/Users/alice/work/repo"), "~/work/repo");
+  assert.equal(shortPath("/home/bob"), "~");
+  assert.equal(shortPath("/tmp/work"), "/tmp/work");
 });

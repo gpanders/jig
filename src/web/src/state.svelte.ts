@@ -9,6 +9,7 @@ export const defaults = {
   tools: "coalesced",
   divider: 900,
   timestamps: false,
+  cost: true,
   group_by: "project",
 };
 
@@ -23,6 +24,8 @@ export interface Options {
   /** Seconds between two prompts that put a divider between them. */
   divider: number;
   timestamps: boolean;
+  /** Whether to show the session cost estimate in the footer. */
+  cost: boolean;
   /** Session variable name used to group sidebar sessions, or empty to group by cwd. */
   group_by: string;
 }
@@ -99,4 +102,9 @@ export function levels(models: SessionChoice[], model: string): Level[] {
 
 export function startsOpen() {
   return app.look.sidebar && !narrow.matches;
+}
+
+/** Replaces a leading `/Users/<name>` or `/home/<name>` segment with `~`. */
+export function shortPath(path: string): string {
+  return path.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
 }
