@@ -52,6 +52,13 @@ export class Workspace {
     const host: PaneHost = {
       panes: () => [...this.panes.values()].filter((pane) => pane.connection === connection),
       focused: () => (this.focused?.connection === connection ? this.focused : undefined),
+      focusPane: (pane) => {
+        const tabIndex = model.tabOf(this.layout, pane.id);
+        if (tabIndex >= 0) {
+          this.layout.current = tabIndex;
+          this.focus(pane.id);
+        }
+      },
     };
     const connection = this.link.open(id, host);
     this.connections.set(id, connection);

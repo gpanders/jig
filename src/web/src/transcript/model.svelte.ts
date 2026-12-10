@@ -179,7 +179,11 @@ class Builder {
       case "tool_output": this.output(message.params.call_id, message.params.text); break;
       case "tool_progress": this.progress(message.params); break;
       case "tool_result": this.result(message.params); break;
-      case "notice": this.aside(new Notice(message.params.kind, message.params.content)); break;
+      case "notice":
+        if (Object.keys(message.params.content).length > 0) {
+          this.aside(new Notice(message.params.kind, message.params.content));
+        }
+        break;
       case "event": this.aside(new Event(message.params.source, message.params.text, message.params.body)); break;
       case "display":
         this.run = null;

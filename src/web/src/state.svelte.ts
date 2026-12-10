@@ -49,10 +49,18 @@ export interface Look {
   scheme: (typeof lookChoices.scheme)[number];
   sidebar: boolean;
   sidebarWidth: number;
+  notifications: boolean;
 }
 
 function loadLook(): Look {
-  const look: Look = { theme: "neutral", font: "sans", scheme: "system", sidebar: true, sidebarWidth: 250 };
+  const look: Look = {
+    theme: "neutral",
+    font: "sans",
+    scheme: "system",
+    sidebar: true,
+    sidebarWidth: 250,
+    notifications: true,
+  };
   try {
     const saved = JSON.parse(localStorage.getItem("jig.web.look") ?? "{}");
     for (const name of Object.keys(look) as (keyof Look)[]) {

@@ -98,8 +98,8 @@ test("a notice shows in the panes of the agents it lists, or in every pane", () 
   const main = open("s");
   const child = open("s/1");
   attach();
-  connection.handle({ method: "notice", params: { kind: "warning", content: { "text/plain": "careful" }, agents: ["s/1"] } });
-  connection.handle({ method: "notice", params: { kind: "info", content: { "text/plain": "hello" }, agents: [] } });
+  connection.handle({ method: "notice", params: { kind: "warning", content: { "text/plain": "careful" }, agents: ["s/1"], alert: null } });
+  connection.handle({ method: "notice", params: { kind: "info", content: { "text/plain": "hello" }, agents: [], alert: null } });
   assert.deepEqual(texts(main), ["hello"]);
   assert.deepEqual(texts(child), ["careful", "hello"]);
 });
@@ -386,6 +386,7 @@ test("linkifyParts and MIME-bundled notices handle markdown, segments, and plain
       kind: "info",
       content: { "text/markdown": md },
       agents: [],
+      alert: null,
     },
   });
   const notice = pane.feed.transcript.items[0];

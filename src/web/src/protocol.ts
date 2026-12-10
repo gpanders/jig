@@ -29,9 +29,11 @@ export interface Available { name: string; label: string; description: string; s
 
 export type AvailableSource = "core" | "extension";
 
-export interface Notice { kind: NoticeKind; content: Bundle; agents: Array<string> }
+export interface Notice { kind: NoticeKind; content: Bundle; agents: Array<string>; alert: NoticeAlert | null }
 
 export type NoticeKind = "err" | "warning" | "info";
+
+export interface NoticeAlert { title: string | null; body: string }
 
 export interface Compaction { tokens_before: number; tokens_after: number; elapsed_ms: number | null }
 
@@ -181,7 +183,7 @@ export interface Requests {
   unsubscribe: string;
   replay: ReplayRequest;
   send_prompt: { agent: string; text: string; images?: Array<Image>; interrupt?: boolean };
-  send_event: { agents: Array<string>; source: string; text: string; interrupt?: boolean; run_if_idle?: boolean };
+  send_event: { agents: Array<string>; source: string; text: string; interrupt?: boolean; run_if_idle?: boolean; visible?: boolean };
   interrupt: string;
   set_model: { agent: string; model: string };
   set_thinking: { agent: string; level: Level };

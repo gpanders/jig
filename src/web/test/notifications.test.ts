@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import { Connection } from "../src/connection.svelte.ts";
+import { Pane } from "../src/pane.svelte.ts";
+import { app } from "../src/state.svelte.ts";
+
+interface Sent {
+  title: string;
+  body: string;
+  tag?: string;
+  onclick?: (() => void) | null;
+  closed: boolean;
+}
+
+const originalNotification = (globalThis as Record<string, unknown>).Notification;
+const originalDocument = (globalThis as Record<string, unknown>).document;
+const originalWindow = (globalThis as Record<string, unknown>).window;
+
+function installFakeNotification(permission: NotificationPermission = "granted") {
+  const sent: Sent[] = [];
+  class FakeNotification {
+    static permission: NotificationPermission = permission;
+    static async requestPermission(): Promise<NotificationPermission> {
+      return FakeNotification.permission;
+    }
+    record: Sent;
+    constructor(title: string, opts?: NotificationOptions) {
+      this.record = { title, body: opts?.body ?? "", tag: opts?.tag, onclick: null, closed: false };
+      sent.push(this.record);
+    }
+    get onclick(): (() => void) | null {
+      return this.record.onclick ?? null;
+    }
+    set onclick(fn: (() => void) | null) {
+      this.record.onclick = fn;
+    }
+    close() {
+      this.record.closed = true;
+    }
+  }
+  (globalThis as Record<string, unknown>).Notification = FakeNotification;
+  return sent;
+}
+
+function setHidden(hidden: boolean) {
+  (globalThis as Record<string, unknown>).document = { hidden };
+}
+
+afterEach(() => {
+  app.look.notifications = true;
+  if (originalNotification === undefined) delete (globalThis as Record<string, unknown>).Notification;
+  else (globalThis as Record<string, unknown>).Notification = originalNotification;
+  if (originalDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+  else (globalThis as Record<string, unknown>).document = originalDocument;
+  if (originalWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+  else (globalThis as Record<string, unknown>).window = originalWindow;
+});
+
+test("notice with alert sends a browser notification and empty content skips the transcript", () => {
+  const sent = installFakeNotification("granted");
+  setHidden(false);
+  let focusedPane: Pane | null = null;
+  let windowFocused = false;
+  (globalThis as Record<string, unknown>).window = { focus: () => { windowFocused = true; } };
+
+  const panes: Pane[] = [];
+  const conn = new Connection(() => Promise.resolve(null), {
+    panes: () => panes,
+    focused: () => panes[0],
+    focusPane: (pane) => { focusedPane = pane; },
+  });
+  const pane = new Pane(conn, "s1");
+  panes.push(pane);
+
+  conn.handle({
+    method: "notice",
+    params: { kind: "info", content: {}, agents: [], alert: { title: "Build", body: "Ready for review" } },
+  });
+
+  assert.equal(pane.feed.transcript.items.length, 0);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Build");
+  assert.equal(sent[0].body, "Ready for review");
+  sent[0].onclick?.();
+  assert.equal(windowFocused, true);
+  assert.equal(focusedPane, pane);
+  assert.equal(sent[0].closed, true);
+
+  conn.handle({
+    method: "notice",
+    params: {
+      kind: "warning",
+      content: { "text/plain": "Line in transcript" },
+      agents: [],
+      alert: { title: null, body: "Alert body" },
+    },
+  });
+  assert.equal(pane.feed.transcript.items.length, 1);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].title, "Jig");
+  assert.equal(sent[1].body, "Alert body");
+});
+
+test("dialog_open and finished runs send browser notifications only while the page is hidden", () => {
+  const sent = installFakeNotification("granted");
+  const panes: Pane[] = [];
+  const conn = new Connection(() => Promise.resolve(null), {
+    panes: () => panes,
+    focused: () => panes[0],
+  });
+  const pane = new Pane(conn, "s1");
+  panes.push(pane);
+  conn.handle({
+    method: "agent_start",
+    params: {
+      id: "s1",
+      parent: null,
+      call: "",
+      name: "default",
+      title: "Fix deploy",
+      cwd: "/repo",
+      model: "m",
+      level: null,
+      started_ms: 1000,
+      waiting: null,
+      activity: null,
+      retry: null,
+      ended: null,
+      jobs: 0,
+      queued: 0,
+    },
+  });
+
+  setHidden(false);
+  conn.handle({
+    method: "dialog_open",
+    params: { id: 1, agent: "s1", activity: "Need approval", questions: [] },
+  });
+  assert.equal(sent.length, 0);
+
+  setHidden(true);
+  conn.handle({
+    method: "dialog_open",
+    params: { id: 2, agent: "s1", activity: "Approve deploy", questions: [] },
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Fix deploy");
+  assert.equal(sent[0].body, "Approve deploy");
+
+  conn.handle({
+    method: "agent_update",
+    params: {
+      id: "s1",
+      parent: null,
+      call: "",
+      name: "default",
+      title: "Fix deploy",
+      cwd: "/repo",
+      model: "m",
+      level: null,
+      started_ms: null,
+      waiting: null,
+      activity: null,
+      retry: null,
+      ended: { reason: "completed", time: 2000, error: "" },
+      jobs: 0,
+      queued: 0,
+    },
+  });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].title, "Fix deploy");
+  assert.equal(sent[1].body, "Finished");
+
+  app.look.notifications = false;
+  conn.handle({
+    method: "notice",
+    params: { kind: "info", content: {}, agents: [], alert: { title: "Muted", body: "Ignored" } },
+  });
+  assert.equal(sent.length, 2);
+});

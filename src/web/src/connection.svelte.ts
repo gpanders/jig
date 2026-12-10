@@ -5,6 +5,7 @@ import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
 import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice } from "./protocol.ts";
 import type { Notification, Request } from "./rpc.ts";
+import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
 import { accepts, REPLAY_PAGE } from "./transcript/model.svelte.ts";
@@ -13,6 +14,7 @@ import { accepts, REPLAY_PAGE } from "./transcript/model.svelte.ts";
 export interface PaneHost {
   panes(): Pane[];
   focused(): Pane | undefined;
+  focusPane?(pane: Pane): void;
 }
 
 /**
@@ -233,11 +235,21 @@ export class Connection {
         }
       }
     }
-    if (message.method === "notice" && (message.params.agents.length > 0 || !message.agent)) {
-      const listed = message.params.agents;
-      const feeds = listed.length > 0 ? listed.map((id) => this.feed(id)) : [...this.feeds.values()];
-      for (const feed of new Set(feeds)) feed?.transcript.handle(message);
-      return;
+    if (message.method === "notice") {
+      if (message.params.alert) {
+        const target = message.agent ?? message.params.agents[0] ?? this.root;
+        sendBrowserNotification(
+          message.params.alert.title ?? this.#titleFor(target),
+          message.params.alert.body,
+          { onClick: () => this.#focusAgent(target) },
+        );
+      }
+      if (message.params.agents.length > 0 || !message.agent) {
+        const listed = message.params.agents;
+        const feeds = listed.length > 0 ? listed.map((id) => this.feed(id)) : [...this.feeds.values()];
+        for (const feed of new Set(feeds)) feed?.transcript.handle(message);
+        return;
+      }
     }
     if (message.agent) {
       const feed = this.feed(message.agent);
@@ -286,6 +298,22 @@ export class Connection {
         this.#useAgent(message.params);
         const running = message.params.started_ms != null;
         if (running && !wasRunning) this.line = null;
+        if (wasRunning && !running && !message.params.parent && isPageHidden()) {
+          const ended = message.params.ended;
+          if (ended?.reason === "failed") {
+            sendBrowserNotification(
+              this.#titleFor(key),
+              firstLine(ended.error || "Run failed"),
+              { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
+            );
+          } else if (ended?.reason === "completed") {
+            sendBrowserNotification(
+              this.#titleFor(key),
+              "Finished",
+              { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
+            );
+          }
+        }
         const changed = !known || known.title !== message.params.title || (wasRunning && !running);
         if (!message.params.parent && changed) listSessions();
         const feed = this.feeds.get(key);
@@ -342,7 +370,33 @@ export class Connection {
   }
 
   #openDialog(dialog: Dialog) {
-    if (!this.dialogs.some((open) => open.id === dialog.id)) this.dialogs.push(dialog);
+    if (this.dialogs.some((open) => open.id === dialog.id)) return;
+    this.dialogs.push(dialog);
+    if (!isPageHidden()) return;
+    const target = dialog.agent ?? this.root;
+    const body = dialog.activity || dialog.questions[0]?.text.text || "Waiting for your input";
+    sendBrowserNotification(this.#titleFor(target), body, {
+      tag: `dialog:${this.root}:${dialog.id}`,
+      onClick: () => this.#focusAgent(target),
+    });
+  }
+
+  #titleFor(agentId: string): string {
+    const agent = this.agents.get(rootId(agentId));
+    if (agent?.title) return agent.title;
+    if (this.session?.cwd) {
+      const slash = this.session.cwd.lastIndexOf("/");
+      if (slash >= 0 && slash + 1 < this.session.cwd.length) return this.session.cwd.slice(slash + 1);
+      return this.session.cwd;
+    }
+    return "Jig";
+  }
+
+  #focusAgent(agentId: string) {
+    const key = rootId(agentId);
+    const panes = this.host.panes();
+    const target = panes.find((pane) => rootId(pane.agent) === key) ?? panes[0];
+    if (target) this.host.focusPane?.(target);
   }
 }
 
