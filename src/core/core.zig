@@ -6247,6 +6247,50 @@ test "a replay without stream sends each reply whole" {
     }
 }
 
+test "OOM while keeping a reply resyncs non-streaming subscribers after the journal persists it" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var dir = try tools.TestDir.init(io);
+        defer dir.deinit();
+        const journal = try testing.allocator.create(Journal);
+        errdefer testing.allocator.destroy(journal);
+        try journal.create(io, dir.tmp.dir, session_id, dir.root);
+        var journal_owned = true;
+        errdefer if (journal_owned) journal.close();
+        var options = testOptions(&.{});
+        options.cwd = dir.root;
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = dir.tmp.dir;
+        defer Loop.keep_tw.reset();
+        Loop.keep_tw.errorAlways(.text_delta, error.OutOfMemory);
+        var sub: EventLog = .{ .io = io };
+        defer sub.deinit();
+        var harness: Harness = undefined;
+        journal_owned = false;
+        try harness.initOptions(io, &.{.{ .thinking = &.{"hm"}, .text = &.{ "hel", "lo" } }}, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&sub, .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .stream = false,
+        } }));
+
+        try harness.run("go");
+        try sub.waitFor(.resync, 1);
+        try sub.waitFor(.replay_end, 1);
+
+        try expectNoStream(&sub);
+        try testing.expectEqual(1, sub.count(.reply));
+        const reply = sub.events.items[indexOf(&sub, .reply, 0).?].reply;
+        try testing.expectEqualStrings("hm", reply.thinking);
+        try testing.expectEqualStrings("hello", reply.text);
+        try Loop.keep_tw.end(.reset);
+    }
+}
+
 test "a child agent's tool notices and output reach the child's subscribers" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();

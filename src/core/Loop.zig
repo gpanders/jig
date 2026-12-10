@@ -5,6 +5,7 @@ const std = @import("std");
 const provider = @import("../providers/provider.zig");
 const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
+const tripwire = @import("../base/tripwire.zig");
 const models = @import("../providers/models.zig");
 const protocol = @import("../protocol/protocol.zig");
 const agents = @import("../prompt/agents.zig");
@@ -1327,6 +1328,9 @@ const Streaming = struct {
     text: std.ArrayList(u8) = .empty,
     /// `tool_call` messages.
     calls: std.ArrayList(protocol.Message) = .empty,
+    /// Set when keeping part of the reply ran out of memory, so `sendReply`
+    /// resyncs non-streaming subscribers after the journal persists the reply.
+    lost: bool = false,
 
     fn clear(self: *Streaming, gpa: Allocator) void {
         self.time = null;
@@ -1334,6 +1338,7 @@ const Streaming = struct {
         self.text.clearRetainingCapacity();
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.clearRetainingCapacity();
+        self.lost = false;
     }
 
     fn deinit(self: *Streaming, gpa: Allocator) void {
@@ -2341,18 +2346,33 @@ fn sendUsageAbove(self: *Loop, agent: *const Node) void {
     }
 }
 
-/// Keeps a copy of `message` when it is part of the reply of `agent`. Out
-/// of memory makes the subscribers without `stream` stale, so a resync
-/// replays the whole reply from the journal.
+pub const keep_tw = tripwire.Module(enum { text_delta }, error{OutOfMemory});
+
+/// Keeps a copy of `message` when it is part of `agent`'s reply. Out of memory
+/// marks `agent.streaming.lost` so `sendReply` resyncs non-streaming
+/// subscribers after the journal persists the reply.
 fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
+    if (message == .reply_start) {
+        streaming.time = message.reply_start.time;
+        streaming.lost = false;
+        return;
+    }
+    if (streaming.lost) return;
     switch (message) {
-        .reply_start => |reply| streaming.time = reply.time,
-        .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch
-            self.clients.loseFinished(agent.id, .reply),
-        .text_delta => |delta| streaming.text.appendSlice(gpa, delta) catch
-            self.clients.loseFinished(agent.id, .reply),
+        .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch {
+            streaming.lost = true;
+        },
+        .text_delta => |delta| {
+            keep_tw.check(.text_delta) catch {
+                streaming.lost = true;
+                return;
+            };
+            streaming.text.appendSlice(gpa, delta) catch {
+                streaming.lost = true;
+            };
+        },
         .stream_discard => |discard| {
             streaming.text.shrinkRetainingCapacity(streaming.text.items.len -| discard.text);
             streaming.thinking.shrinkRetainingCapacity(streaming.thinking.items.len -| discard.thinking);
@@ -2360,12 +2380,14 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
         .tool_call => |call| {
             if (call.parent != null) return;
             const copy: protocol.Message = .{
-                .tool_call = wire.own(@TypeOf(call), gpa, call) catch
-                    return self.clients.loseFinished(agent.id, .tool_call),
+                .tool_call = wire.own(@TypeOf(call), gpa, call) catch {
+                    streaming.lost = true;
+                    return;
+                },
             };
             streaming.calls.append(gpa, copy) catch {
                 copy.deinit(gpa);
-                self.clients.loseFinished(agent.id, .tool_call);
+                streaming.lost = true;
             };
         },
         else => {},
@@ -5068,6 +5090,7 @@ fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
     if (!self.clients.hasFinished(agent.id)) return;
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
+    if (streaming.lost) return self.clients.loseFinished(agent.id, .reply);
     const time = streaming.time orelse return;
     const text = streaming.text.items;
     if (!whole and std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return;
