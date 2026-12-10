@@ -381,6 +381,7 @@ pub const Transcript = struct {
                 self.apply(.{ .reply_start = .{ .time = reply.time } });
                 if (reply.thinking.len > 0) self.appendThinking(reply.thinking);
                 if (reply.text.len > 0) self.appendText(reply.text);
+                self.open_kind = null;
             },
             .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
@@ -1903,6 +1904,26 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     try testing.expectEqual(3, transcript.items.items.len);
     try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
     try testing.expectEqualStrings("retrying", transcript.items.items[2].notice.text);
+}
+
+test "a whole reply shows its thinking and text, and an event after it shows at once" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.setRunning(true);
+    transcript.apply(.{ .reply = .{ .time = 20, .thinking = try gpa.dupe(u8, "hm"), .text = try gpa.dupe(u8, "ok") } });
+    transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
+    try testing.expectEqual(3, transcript.items.items.len);
+    transcript.apply(.{ .reply = .{ .time = 30, .thinking = "", .text = try gpa.dupe(u8, "next") } });
+
+    const items = transcript.items.items;
+    try testing.expectEqual(4, items.len);
+    try testing.expectEqualStrings("hm", items[0].thinking.text.items);
+    try testing.expectEqualStrings("ok", items[1].assistant.text.items);
+    try testing.expectEqual(20, items[1].assistant.time);
+    try testing.expectEqualStrings("job 1 ended", items[2].event.text);
+    try testing.expectEqualStrings("next", items[3].assistant.text.items);
 }
 
 test "a prompt keeps its PNG images as pictures" {

@@ -150,6 +150,7 @@ class Builder {
         this.seen(this.replyTime);
         if (message.params.thinking) this.delta("thinking", message.params.thinking);
         if (message.params.text) this.delta("assistant", message.params.text);
+        this.open = null;
         break;
       case "user_message": {
         const { text, time, from, images } = message.params;
