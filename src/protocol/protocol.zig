@@ -389,22 +389,22 @@ pub const Snapshot = struct {
     }
 };
 
-/// Parameters for `status`. `session` is always returned; other fields are
-/// included only when requested.
+/// Parameters for `status`. The result always holds `session`. Each flag
+/// adds one field to the result.
 pub const StatusRequest = struct {
-    /// Agent to inspect for `details` and `usage`. Defaults to the root agent.
+    /// The agent for `details` and `usage`. The default is the root agent.
     agent: ?[]const u8 = null,
-    /// Include `AgentDetails` for `agent`.
+    /// Whether the result holds `AgentDetails` for `agent`.
     details: bool = false,
-    /// Include all agents in the tree and their run states.
+    /// Whether the result holds every agent in the tree with its run state.
     agents: bool = false,
-    /// Include background jobs in the job table.
+    /// Whether the result holds the background jobs in the job table.
     jobs: bool = false,
-    /// Include open dialogs.
+    /// Whether the result holds the open dialogs.
     dialogs: bool = false,
-    /// Include selectable models.
+    /// Whether the result holds the selectable models.
     models: bool = false,
-    /// Include the usage report for `agent`.
+    /// Whether the result holds the usage report for `agent`.
     usage: bool = false,
 };
 

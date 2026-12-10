@@ -14,11 +14,9 @@ jig = {}
 ---@field prompt? string Optional non-empty initial message sent from this context's agent.
 ---@field agent? string Optional agent definition name (defaults to `"default"`).
 
----@class jig.InterruptOptions Options passed to `ctx.interrupt`. Set at most one of `reason`, `prompt`, or `event`.
+---@class jig.InterruptOptions Options passed to `ctx.interrupt`.
 ---@field agent? integer Target agent number (defaults to this context's agent).
 ---@field reason? string Stops the active run with this warning notice and history marker instead of `"interrupted"`.
----@field prompt? string Non-empty prompt. Interrupts the active turn without a notice and sends this prompt immediately in the same run (or starts a run if idle).
----@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or starts a run if idle).
 
 ---@class jig.StopOptions Options passed to `ctx.stop`.
 ---@field agent? integer Target agent number (defaults to this context's agent).
