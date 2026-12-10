@@ -679,6 +679,7 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
         .jobs = true,
         .dialogs = true,
         .models = opts.full,
+        .usage = true,
     }, timeout_ms) catch |err| return reportCallError(ctx, conn, "status", err);
     defer reported.deinit(ctx.gpa);
 
@@ -740,6 +741,7 @@ fn writeInspectJson(
                 .models = reported.models orelse &.{},
             },
             .details = details,
+            .usage = reported.usage,
             .agents = agents_list,
             .jobs = jobs_list,
             .dialogs = dialogs_list,
@@ -770,6 +772,7 @@ fn writeInspectJson(
             .level = details.level,
         },
         .details = details,
+        .usage = reported.usage,
         .agents = agents_list,
         .jobs = compact_jobs,
         .dialogs = dialogs_list,
@@ -1588,12 +1591,14 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expectEqual(exit_ok, inspect_res.code);
     try testing.expect(std.mem.find(u8, inspect_res.stdout, "\"renamed-session\"") != null);
     try testing.expect(std.mem.find(u8, inspect_res.stdout, "\"models\"") == null);
+    try testing.expect(std.mem.find(u8, inspect_res.stdout, "\"usage\":") != null);
 
     const inspect_full = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "inspect", st.id, "--full", "--json",
     });
     try testing.expectEqual(exit_ok, inspect_full.code);
     try testing.expect(std.mem.find(u8, inspect_full.stdout, "\"models\"") != null);
+    try testing.expect(std.mem.find(u8, inspect_full.stdout, "\"usage\":") != null);
 
     const rpc_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "rpc", st.id, "status" });
     try testing.expectEqual(exit_ok, rpc_res.code);
