@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+const RefCounted = @import("../base/RefCounted.zig").RefCounted;
 const Sandbox = @import("../sandbox/sandbox.zig").Sandbox;
 const system_prompt = @import("../prompt/prompt.zig");
 const tools = @import("../tools/tools.zig");
@@ -18,18 +19,19 @@ problems: []const Core.Problem = &.{},
 /// The limits of the tools of the agents in the place. Null when there
 /// are none.
 sandbox: ?*const Sandbox = null,
-/// How many sessions use the place. Guarded by `Core.places_lock`.
-users: u32 = 0,
-/// Set on reload so future lookups build a fresh place while existing users
-/// keep this pointer valid until they leave.
-stale: std.atomic.Value(bool) = .init(false),
+/// Reference count and staleness tracking for this place.
+rc: RefCounted = .{},
 
 pub fn isStale(self: *const Place) bool {
-    return self.stale.load(.acquire);
+    return self.rc.isStale();
 }
 
 pub fn markStale(self: *Place) void {
-    self.stale.store(true, .release);
+    self.rc.markStale();
+}
+
+pub fn users(self: *const Place) u32 {
+    return self.rc.count();
 }
 
 /// Makes and frees the places of directories. A place keeps its own copy

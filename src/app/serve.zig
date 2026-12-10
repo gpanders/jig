@@ -9,6 +9,7 @@ const auth = @import("../providers/auth.zig");
 const compaction = @import("../core/compaction.zig");
 const config = @import("../providers/config.zig");
 const paths = @import("../base/paths.zig");
+const RetireQueue = @import("../base/RefCounted.zig").RetireQueue;
 const catalog = @import("../providers/catalog.zig");
 const extension = @import("../lua/extension.zig");
 const models = @import("../providers/models.zig");
@@ -761,7 +762,7 @@ pub const Reloader = struct {
     initial_host: ?*extension.Host = null,
     core: ?*Core = null,
     active_gen: ?*Generation = null,
-    retired: std.ArrayList(*Generation) = .empty,
+    retired: RetireQueue(*Generation) = .{},
 
     pub const max_retired_generations: usize = 16;
 
@@ -779,7 +780,7 @@ pub const Reloader = struct {
 
         fn stopHost(self: *Generation) void {
             if (self.host) |h| {
-                h.stopTimers();
+                _ = h.stopTimers(null);
                 h.sink = null;
                 h.core = .{};
                 h.jobs = null;
@@ -788,7 +789,7 @@ pub const Reloader = struct {
         }
 
         fn destroy(self: *Generation, gpa: std.mem.Allocator) void {
-            std.debug.assert(self.first_place.users == 0);
+            self.first_place.rc.assertUnreferenced();
             if (self.host) |h| {
                 self.stopHost();
                 h.destroy();
@@ -811,14 +812,22 @@ pub const Reloader = struct {
 
     pub fn stop(self: *Reloader) void {
         if (self.active_gen) |gen| gen.stopHost();
-        for (self.retired.items) |gen| gen.stopHost();
+        for (self.retired.items.items) |gen| gen.stopHost();
     }
 
     pub fn deinit(self: *Reloader) void {
         if (self.active_gen) |gen| gen.destroy(self.gpa);
-        for (self.retired.items) |gen| gen.destroy(self.gpa);
-        self.retired.deinit(self.gpa);
+        self.retired.destroyAll(self.gpa, self, destroyRetired);
         self.* = undefined;
+    }
+
+    fn readyToReap(self: *Reloader, gen: *Generation) bool {
+        const timers_idle = if (gen.host) |h| h.timersIdle() else true;
+        return self.core.?.placeUsers(&gen.first_place) == 0 and timers_idle;
+    }
+
+    fn destroyRetired(self: *Reloader, gen: *Generation) void {
+        gen.destroy(self.gpa);
     }
 
     fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
@@ -826,9 +835,9 @@ pub const Reloader = struct {
         const fp = self.fingerprint orelse return .needs_exec;
         if (!fp.matches(self.io, self.exe)) return .needs_exec;
         const core = self.core orelse return .needs_exec;
-        if (self.retired.items.len >= max_retired_generations) return .needs_exec;
+        if (self.retired.len() >= max_retired_generations) return .needs_exec;
 
-        try self.retired.ensureUnusedCapacity(self.gpa, 1);
+        try self.retired.ensureSlot(self.gpa);
         const gen = try self.gpa.create(Generation);
         gen.* = .{ .arena = .init(self.gpa) };
         errdefer gen.destroy(self.gpa);
@@ -956,7 +965,7 @@ pub const Reloader = struct {
             .prompt = &gen.prompt_source,
             .agents = &gen.agent_kinds,
             .sandbox = self.limits,
-            .users = 0,
+            .rc = .init(0),
         };
         gen.skill_specs = settings.resources.skills;
         gen.agent_settings = settings.agents;
@@ -979,10 +988,10 @@ pub const Reloader = struct {
         const self: *Reloader = @ptrCast(@alignCast(ctx));
         const gen: *Generation = @ptrCast(@alignCast(token));
         if (self.active_gen) |prev| {
-            if (prev.host) |h| h.beginStopTimers();
-            self.retired.appendAssumeCapacity(prev);
+            if (prev.host) |h| _ = h.stopTimers(.zero);
+            self.retired.retireAssumeCapacity(prev);
         } else if (self.initial_host) |h| {
-            h.beginStopTimers();
+            _ = h.stopTimers(.zero);
         }
         self.active_gen = gen;
         const core = self.core.?;
@@ -1005,19 +1014,7 @@ pub const Reloader = struct {
             if (policies.inFlight() > 0) return false;
         }
         if (self.initial_host) |h| if (!h.timersIdle()) return false;
-        const core = self.core.?;
-        var i: usize = 0;
-        while (i < self.retired.items.len) {
-            const gen = self.retired.items[i];
-            const timers_idle = if (gen.host) |h| h.timersIdle() else true;
-            if (core.placeUsers(&gen.first_place) == 0 and timers_idle) {
-                _ = self.retired.swapRemove(i);
-                gen.destroy(self.gpa);
-            } else {
-                i += 1;
-            }
-        }
-        return self.retired.items.len == 0;
+        return self.retired.reap(self, readyToReap, destroyRetired);
     }
 
     fn discard(ctx: *anyopaque, token: *anyopaque) void {
@@ -1450,7 +1447,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         core.sendNotice(.err, text);
     };
     defer if (options.host) |host| {
-        host.stopTimers();
+        _ = host.stopTimers(null);
         host.sink = null;
         host.core = .{};
         host.jobs = null;
@@ -1485,7 +1482,9 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     try core.start();
     defer core.stop();
     if (options.host) |host| host.startTimers();
-    defer if (options.host) |host| host.stopTimers();
+    defer if (options.host) |host| {
+        _ = host.stopTimers(null);
+    };
     defer if (options.reloader) |reloader| reloader.stop();
     if (options.servers) |servers| servers.start(core.notifier());
     defer if (options.servers) |servers| servers.stop();

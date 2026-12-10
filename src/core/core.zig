@@ -741,7 +741,7 @@ pub const Core = struct {
                 .prompt = options.prompt,
                 .agents = options.agents,
                 .sandbox = options.sandbox,
-                .users = 1,
+                .rc = .init(1),
             },
             .place_builder = options.places,
             .models = options.models,
@@ -1439,10 +1439,8 @@ pub const Core = struct {
     }
 
     /// Returns the number of active references to `place`.
-    pub fn placeUsers(self: *Core, place: *const Place) u32 {
-        self.places_lock.lockUncancelable(self.io);
-        defer self.places_lock.unlock(self.io);
-        return place.users;
+    pub fn placeUsers(_: *Core, place: *const Place) u32 {
+        return place.users();
     }
 
     /// Returns the place for `cwd` with its reference count incremented.
@@ -1461,27 +1459,28 @@ pub const Core = struct {
             self.places.appendAssumeCapacity(made);
             break :blk made;
         };
-        found.users += 1;
+        found.rc.acquire();
         return found;
     }
 
     /// Adds a user to `place`, which has one already.
-    pub fn enter(self: *Core, place: *Place) void {
-        self.places_lock.lockUncancelable(self.io);
-        defer self.places_lock.unlock(self.io);
-        std.debug.assert(place.users > 0);
-        place.users += 1;
+    pub fn enter(_: *Core, place: *Place) void {
+        place.rc.retain();
     }
 
     /// Drops a user of `place` and frees it when it has none.
     pub fn leave(self: *Core, place: *Place) void {
         self.places_lock.lockUncancelable(self.io);
-        defer self.places_lock.unlock(self.io);
-        std.debug.assert(place.users > 0);
-        place.users -= 1;
-        if (place.users > 0) return;
-        const index = std.mem.findScalar(*Place, self.places.items, place) orelse return;
+        if (!place.rc.release()) {
+            self.places_lock.unlock(self.io);
+            return;
+        }
+        const index = std.mem.findScalar(*Place, self.places.items, place) orelse {
+            self.places_lock.unlock(self.io);
+            return;
+        };
         _ = self.places.swapRemove(index);
+        self.places_lock.unlock(self.io);
         const builder = self.place_builder.?;
         builder.free(builder.ctx, place);
     }
@@ -9016,7 +9015,7 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
             }
 
             fn destroy(self: *Self, gpa: std.mem.Allocator) void {
-                std.debug.assert(self.place.users == 0);
+                self.place.rc.assertUnreferenced();
                 self.arena.deinit();
                 self.* = undefined;
                 gpa.destroy(self);

@@ -681,18 +681,6 @@ pub const Host = struct {
         self.lua_actor.wake();
     }
 
-    /// Cancels pending and in-flight timers without waiting for running timer
-    /// callbacks to return. Safe to call on the core Loop thread.
-    pub fn beginStopTimers(self: *Host) void {
-        {
-            self.timers_lock.lockUncancelable(self.io);
-            defer self.timers_lock.unlock(self.io);
-            self.timers_stopping = true;
-        }
-        self.stopPosted(.timer);
-        self.lua_actor.wake();
-    }
-
     /// Whether no timer callback is currently running on this host.
     pub fn timersIdle(self: *Host) bool {
         self.timers_lock.lockUncancelable(self.io);
@@ -700,19 +688,43 @@ pub const Host = struct {
         return self.running_timers == 0;
     }
 
-    /// Stops all pending and in-flight timers and waits until active timer
-    /// callbacks finish. Safe to call before detaching `core`.
-    pub fn stopTimers(self: *Host) void {
-        self.beginStopTimers();
+    /// Stops all pending and in-flight timers. Returns whether all timer
+    /// callbacks are now idle.
+    /// - `null`: wait until all active timer callbacks finish.
+    /// - `.zero`: signal stop and return immediately without blocking.
+    /// - positive duration: wait up to `timeout` for active callbacks to finish.
+    pub fn stopTimers(self: *Host, timeout: ?Io.Duration) bool {
+        {
+            self.timers_lock.lockUncancelable(self.io);
+            defer self.timers_lock.unlock(self.io);
+            self.timers_stopping = true;
+        }
+        self.stopPosted(.timer);
+        self.lua_actor.wake();
         self.timers_lock.lockUncancelable(self.io);
         defer self.timers_lock.unlock(self.io);
+        if (timeout) |dur| {
+            if (dur.nanoseconds == 0) return self.running_timers == 0;
+            const deadline = Io.Timeout.toDeadline(
+                .{ .duration = .{ .raw = dur, .clock = .awake } },
+                self.io,
+            );
+            while (self.running_timers > 0) {
+                self.timers_idle.waitTimeout(self.io, &self.timers_lock, deadline) catch |err| switch (err) {
+                    error.Timeout => return self.running_timers == 0,
+                    error.Canceled => continue,
+                };
+            }
+            return true;
+        }
         while (self.running_timers > 0) {
             self.timers_idle.waitUncancelable(self.io, &self.timers_lock);
         }
+        return true;
     }
 
     pub fn destroy(self: *Host) void {
-        self.stopTimers();
+        _ = self.stopTimers(null);
         self.stopPosted(null);
         self.lua_actor.deinit();
         self.stage = .ending;
@@ -14379,7 +14391,7 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
         t.host.core = .from(core);
         try core.start();
         defer core.stop();
-        defer t.host.stopTimers();
+        defer _ = t.host.stopTimers(null);
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
 
@@ -14466,7 +14478,7 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             t.host.core = .from(core);
             try core.start();
             defer core.stop();
-            defer t.host.stopTimers();
+            defer _ = t.host.stopTimers(null);
             const link = try core.connect(log.deliveries(), null);
             defer link.close();
 
