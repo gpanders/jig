@@ -113,6 +113,9 @@ const Clients = struct {
     returned: ?ReturnedPrompts = null,
     /// Borrowed from `Loop.custom_actions`, used to filter `.actions` per UI.
     custom_actions: []const actions.Scoped = &.{},
+    /// Whether the results sent now belong to calls of a reply that the
+    /// session did not record.
+    dropping: bool = false,
 
     const ReturnedPrompts = struct {
         text: []const u8,
@@ -168,6 +171,8 @@ const Clients = struct {
         peer: Peer,
         /// Owned.
         agent: []const u8,
+        /// Whether the client gets replies as they stream.
+        stream: bool = true,
     };
 
     /// The clients that a message goes to.
@@ -266,10 +271,13 @@ const Clients = struct {
 
     /// Makes `peer` a subscriber of the agent `id`, next to its other
     /// subscriptions. Takes ownership of `id`.
-    fn subscribe(self: *Clients, gpa: Allocator, peer: Peer, id: []const u8) Allocator.Error!void {
+    fn subscribe(self: *Clients, gpa: Allocator, peer: Peer, id: []const u8, stream: bool) Allocator.Error!void {
         errdefer gpa.free(id);
-        if (self.subscriptionIndex(peer.serial, id) != null) return gpa.free(id);
-        try self.subscriptions.append(gpa, .{ .peer = peer, .agent = id });
+        if (self.subscriptionIndex(peer.serial, id)) |index| {
+            self.subscriptions.items[index].stream = stream;
+            return gpa.free(id);
+        }
+        try self.subscriptions.append(gpa, .{ .peer = peer, .agent = id, .stream = stream });
     }
 
     fn subscriptionIndex(self: *const Clients, serial: u32, id: []const u8) ?usize {
@@ -516,7 +524,8 @@ const Clients = struct {
             defer self.subscriptions.unlockPointers();
             for (self.subscriptions.items, 0..) |subscription, index| {
                 const wanted = switch (audience) {
-                    .transcript => |agent| std.mem.eql(u8, subscription.agent, agent),
+                    .transcript => |agent| std.mem.eql(u8, subscription.agent, agent) and
+                        self.receives(subscription, message),
                     .session => !self.subscribedBefore(subscription.peer.serial, index),
                     .agents => |list| listed(list, subscription.agent) and
                         !self.listedBefore(subscription.peer.serial, index, list),
@@ -582,6 +591,7 @@ const Clients = struct {
             for (self.subscriptions.items) |subscription| {
                 if (!std.mem.eql(u8, subscription.agent, audience.transcript)) continue;
                 sent = true;
+                if (!self.receives(subscription, message)) continue;
                 const copy = self.cloneFiltered(gpa, subscription.peer, message) catch {
                     subscription.peer.lose(message);
                     continue;
@@ -684,6 +694,48 @@ const Clients = struct {
         before.send(copy, self.budget);
     }
 
+    /// Sends `message` to the subscriptions to `agent` without `stream`.
+    fn sendFinished(self: *Clients, gpa: Allocator, agent: []const u8, message: protocol.Message) void {
+        defer message.deinit(gpa);
+        self.subscriptions.lockPointers();
+        defer self.subscriptions.unlockPointers();
+        for (self.subscriptions.items) |subscription| {
+            if (subscription.stream or !std.mem.eql(u8, subscription.agent, agent)) continue;
+            const copy = self.cloneFiltered(gpa, subscription.peer, message) catch {
+                subscription.peer.lose(message);
+                continue;
+            };
+            subscription.peer.sendFor(subscription.agent, copy, self.budget);
+        }
+    }
+
+    /// Notes that a message of kind `tag` was lost for each subscription to
+    /// `agent` without `stream`.
+    fn loseFinished(self: *Clients, agent: []const u8, tag: std.meta.Tag(protocol.Message)) void {
+        for (self.subscriptions.items) |subscription| {
+            if (!subscription.stream and std.mem.eql(u8, subscription.agent, agent)) subscription.peer.lose(tag);
+        }
+    }
+
+    /// Whether a subscription to `agent` without `stream` exists.
+    fn hasFinished(self: *const Clients, agent: []const u8) bool {
+        for (self.subscriptions.items) |subscription| {
+            if (!subscription.stream and std.mem.eql(u8, subscription.agent, agent)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `subscription` gets `message` of its agent.
+    fn receives(self: *const Clients, subscription: Subscription, message: protocol.Message) bool {
+        if (subscription.stream) return true;
+        return switch (message) {
+            .reply_start, .text_delta, .thinking_delta, .stream_discard, .tool_output, .tool_progress => false,
+            .tool_call => |call| call.parent != null,
+            .tool_result => !self.dropping,
+            else => true,
+        };
+    }
+
     /// Whether `message` belongs to an agent's transcript, which only its
     /// subscribers get.
     fn forAgent(tag: std.meta.Tag(protocol.Message)) bool {
@@ -695,6 +747,7 @@ const Clients = struct {
             .text_delta,
             .thinking_delta,
             .stream_discard,
+            .reply,
             .tool_call,
             .tool_start,
             .tool_output,
@@ -1821,7 +1874,7 @@ fn resyncSubscriber(self: *Loop, serial: u32) void {
         if (fresh) subscription.peer.send(.resync, .exempt);
         const agent = self.agentWith(subscription.agent).?;
         self.catchUp(subscription.peer, agent, fresh);
-        self.replayTo(subscription.peer, agent, null, null);
+        self.replayTo(subscription.peer, agent, null, null, subscription.stream);
         fresh = false;
     }
 }
@@ -2811,9 +2864,9 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .attach => |ui| self.attach(reply, ui),
         .restart => |req| self.handleRestart(reply, req),
         .detach => self.detach(reply),
-        .subscribe => |id| {
-            defer self.core.gpa.free(id);
-            self.subscribe(reply, id);
+        .subscribe => |sub| {
+            defer deep.deinit(self.core.gpa, sub);
+            self.subscribe(reply, sub);
         },
         .unsubscribe => |id| {
             defer self.core.gpa.free(id);
@@ -3530,19 +3583,19 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
 
 /// Replays `agent`'s history (bounded by `before` and `limit`) and, when
 /// `before` is null, its active run state.
-fn replay(self: *Loop, agent: *Node, before: ?u64, limit: ?u32) void {
+fn replay(self: *Loop, agent: *Node, before: ?u64, limit: ?u32, stream: bool) void {
     const prepend = before != null;
     self.send(.{ .replay_start = .{ .prepend = prepend } });
-    const cursor: ?u64 = self.replayFile(agent, before, limit) catch |err| blk: {
+    const cursor: ?u64 = self.replayFile(agent, before, limit, stream) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };
     defer self.send(.{ .replay_end = .{ .cursor = cursor } });
     if (prepend) return;
-    self.replayLiveState(agent);
+    self.replayLiveState(agent, stream);
 }
 
-fn replayLiveState(self: *Loop, agent: *Node) void {
+fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
     const gpa = self.core.gpa;
     defer {
         agent.queued.lockPointers();
@@ -3571,14 +3624,14 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
         }
     }
     const streaming = &agent.streaming;
-    if (streaming.time) |time| self.send(.{ .reply_start = .{ .time = time } });
-    if (streaming.thinking.items.len > 0) {
-        self.sendCopy(self.rootAgent(), .thinking_delta, streaming.thinking.items);
-    }
-    if (streaming.text.items.len > 0) {
-        self.sendCopy(self.rootAgent(), .text_delta, streaming.text.items);
-    }
-    {
+    if (stream) {
+        if (streaming.time) |time| self.send(.{ .reply_start = .{ .time = time } });
+        if (streaming.thinking.items.len > 0) {
+            self.sendCopy(self.rootAgent(), .thinking_delta, streaming.thinking.items);
+        }
+        if (streaming.text.items.len > 0) {
+            self.sendCopy(self.rootAgent(), .text_delta, streaming.text.items);
+        }
         streaming.calls.lockPointers();
         defer streaming.calls.unlockPointers();
         for (streaming.calls.items) |call| {
@@ -3620,12 +3673,12 @@ fn replayLiveState(self: *Loop, agent: *Node) void {
                 .actions = call.actions,
             };
             self.sendCopy(self.rootAgent(), .tool_start, start);
-            if (call.output.items.len == 0) continue;
+            if (!stream or call.output.items.len == 0) continue;
             const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.tail() };
             self.sendCopy(self.rootAgent(), .tool_output, output);
         }
     }
-    self.replayJobOutputs(agent);
+    if (stream) self.replayJobOutputs(agent);
 }
 
 fn replayJobOutputs(self: *Loop, agent: *const Node) void {
@@ -3653,21 +3706,21 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
     self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
 }
 
-fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32) !?u64 {
+fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32, stream: bool) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
     if (agent.session) |session| if (!session.loaded) {
         const file = self.agentFile(agent.id) orelse return null;
         defer file.close(self.core.io);
-        return try self.replayFromFile(file, before, limit);
+        return try self.replayFromFile(file, before, limit, stream);
     };
     const journal = (if (agent.parent == null) self.core.root.journal else agent.journal) orelse return null;
     if (journal.openFile()) |file| {
-        return try self.replayFromFile(file, before, limit);
+        return try self.replayFromFile(file, before, limit, stream);
     }
     const text = try journal.snapshot(self.core.gpa);
     defer self.core.gpa.free(text);
-    return try self.replayText(text, before, limit);
+    return try self.replayText(text, before, limit, stream);
 }
 
 fn replayFromFile(
@@ -3675,6 +3728,7 @@ fn replayFromFile(
     file: std.Io.File,
     before: ?u64,
     limit: ?u32,
+    stream: bool,
 ) !?u64 {
     const Sink = struct {
         const Self = @This();
@@ -3691,7 +3745,7 @@ fn replayFromFile(
         file,
         before,
         limit,
-        .{ .dir = self.core.session_dir, .session_id = self.core.id },
+        .{ .dir = self.core.session_dir, .session_id = self.core.id, .stream = stream },
         Sink{ .loop = self },
     );
 }
@@ -3701,6 +3755,7 @@ fn replayText(
     text: []const u8,
     before: ?u64,
     limit: ?u32,
+    stream: bool,
 ) !?u64 {
     const Sink = struct {
         const Self = @This();
@@ -3716,7 +3771,7 @@ fn replayText(
         text,
         before,
         limit,
-        .{ .io = self.core.io, .dir = self.core.session_dir, .session_id = self.core.id },
+        .{ .io = self.core.io, .dir = self.core.session_dir, .session_id = self.core.id, .stream = stream },
         Sink{ .loop = self },
     );
 }
@@ -3788,7 +3843,7 @@ fn greet(self: *Loop, ui: Peer) void {
             if (subscription.peer.serial != ui.serial) continue;
             const agent = self.agentWith(subscription.agent).?;
             self.catchUp(ui, agent, false);
-            self.replayTo(ui, agent, null, null);
+            self.replayTo(ui, agent, null, null, subscription.stream);
         }
     }
     if (self.describeJobs(self.clients.acceptOf(ui.serial))) |list| {
@@ -4044,6 +4099,15 @@ fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_e
     self.answer(reply, .send_event);
 }
 
+/// The events that wait for `agent`, apart from job completions.
+fn sentEvents(agent: *const Node) usize {
+    var count: usize = 0;
+    for (agent.events.items) |pending| {
+        if (!pending.job) count += 1;
+    }
+    return count;
+}
+
 /// Delivers `pending` to `agent`. Without `run_if_idle`, an idle agent
 /// keeps the event in its history for its next run.
 fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent, run_if_idle: bool) void {
@@ -4140,15 +4204,6 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         lines.appendAssumeCapacity(.{ .number = number, .outcome = self.sendOne(sender, number, sending) });
     }
     sending.lines = lines.items;
-}
-
-/// The events that wait for `agent`, apart from job completions.
-fn sentEvents(agent: *const Node) usize {
-    var count: usize = 0;
-    for (agent.events.items) |pending| {
-        if (!pending.job) count += 1;
-    }
-    return count;
 }
 
 /// Sends the message or event of `sending` from `sender` (null for the user)
@@ -4914,6 +4969,15 @@ fn executeRun(
             }
         },
         .add_events => self.addEvents(agent) catch return self.runOutOfMemory(agent, remaining),
+        .drop_shown => {
+            self.clients.dropping = true;
+            defer self.clients.dropping = false;
+            _ = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+        },
+        .keep_reply, .keep_text => {
+            _ = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            self.sendReply(agent, command == .keep_reply);
+        },
         .record_interrupted => {
             agent.session.?.recordInterrupted(agent.stop_reason) catch return self.runOutOfMemory(agent, remaining);
         },
@@ -4943,6 +5007,34 @@ fn executeRun(
         },
     }
     return null;
+}
+
+/// Sends the reply that the session recorded to the subscriptions to `agent`
+/// without `stream`. Without `whole`, the session kept only its text, and
+/// only when the text is not blank.
+fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
+    if (!self.clients.hasFinished(agent.id)) return;
+    const gpa = self.core.gpa;
+    const streaming = &agent.streaming;
+    const time = streaming.time orelse return;
+    const text = streaming.text.items;
+    if (!whole and std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return;
+    const reply = wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
+        .time = time,
+        .thinking = if (whole) streaming.thinking.items else "",
+        .text = text,
+    }) catch return self.clients.loseFinished(agent.id, .reply);
+    self.clients.sendFinished(gpa, agent.id, .{ .reply = reply });
+    if (!whole) return;
+    streaming.calls.lockPointers();
+    defer streaming.calls.unlockPointers();
+    for (streaming.calls.items) |call| {
+        const copy = wire.own(@FieldType(protocol.Message, "tool_call"), gpa, call.tool_call) catch {
+            self.clients.loseFinished(agent.id, .tool_call);
+            continue;
+        };
+        self.clients.sendFinished(gpa, agent.id, .{ .tool_call = copy });
+    }
 }
 
 /// Handles `OutOfMemory` from a `Run.Command`. When the current run already
@@ -5113,8 +5205,7 @@ fn stepEnded(agent: *Node) Run.Event {
 }
 
 fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
-    // The reply goes to the session file in this step, or is dropped.
-    if (event == .streamed) agent.streaming.clear(self.core.gpa);
+    defer if (event == .streamed) agent.streaming.clear(self.core.gpa);
     if (agent.manual_compact) return self.compacted(agent, event);
     if (self.stopping and !agent.machine.stopping) {
         if (event == .out_of_memory) {
@@ -5541,19 +5632,19 @@ fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
 }
 
 /// Replays the transcript of `agent` to `peer` only.
-fn replayTo(self: *Loop, peer: Peer, agent: *Node, before: ?u64, limit: ?u32) void {
+fn replayTo(self: *Loop, peer: Peer, agent: *Node, before: ?u64, limit: ?u32, stream: bool) void {
     const prev = self.clients.focus(peer, agent.id);
     defer self.clients.unfocus(prev);
-    self.replay(agent, before, limit);
+    self.replay(agent, before, limit, stream);
 }
 
 /// Subscribes the client to the live agent `id`.
-fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
+fn subscribe(self: *Loop, reply: Reply, sub: protocol.Subscription) void {
     const gpa = self.core.gpa;
-    const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+    const agent = self.agentWith(sub.agent) orelse return self.fail(reply, .unknown_agent);
     const fresh = !self.clients.isSubscriber(reply.to.serial);
     const kept = gpa.dupe(u8, agent.id) catch return self.fail(reply, .busy);
-    self.clients.subscribe(gpa, reply.to, kept) catch return self.fail(reply, .busy);
+    self.clients.subscribe(gpa, reply.to, kept, sub.stream) catch return self.fail(reply, .busy);
     self.answer(reply, .subscribe);
     self.catchUp(reply.to, agent, fresh);
 }
@@ -5586,7 +5677,7 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
 fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) void {
     if (self.agentWith(req.agent)) |agent| {
         self.answer(reply, .replay);
-        self.replayTo(reply.to, agent, req.before, req.limit);
+        self.replayTo(reply.to, agent, req.before, req.limit, req.stream);
         return;
     }
     const file = self.agentFile(req.agent) orelse return self.fail(reply, .unknown_agent);
@@ -5595,7 +5686,7 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
     const before = self.clients.focus(reply.to, req.agent);
     defer self.clients.unfocus(before);
     self.send(.{ .replay_start = .{ .prepend = req.before != null } });
-    const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit) catch |err| blk: {
+    const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit, req.stream) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };

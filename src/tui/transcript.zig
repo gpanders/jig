@@ -377,6 +377,11 @@ pub const Transcript = struct {
                 self.open_kind = null;
                 self.release();
             },
+            .reply => |reply| {
+                self.apply(.{ .reply_start = .{ .time = reply.time } });
+                if (reply.thinking.len > 0) self.appendThinking(reply.thinking);
+                if (reply.text.len > 0) self.appendText(reply.text);
+            },
             .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
             .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),

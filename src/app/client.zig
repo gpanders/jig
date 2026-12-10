@@ -559,16 +559,11 @@ pub const ReplayCollector = struct {
                     .source = try self.arena.dupe(u8, ev.source),
                 });
             },
-            .reply_start => |started| {
+            .reply => |reply| {
                 try self.flushReply();
                 self.in_reply = true;
-                self.cur_time = started.time;
-            },
-            .text_delta => |delta| {
-                if (self.in_reply) try self.cur_text.appendSlice(self.arena, delta);
-            },
-            .stream_discard => |discard| {
-                if (self.in_reply) discardTail(&self.cur_text, discard.text);
+                self.cur_time = reply.time;
+                try self.cur_text.appendSlice(self.arena, reply.text);
             },
             .tool_call => |call| {
                 if (self.in_reply and self.include_tools) {
@@ -620,11 +615,6 @@ pub const ReplayCollector = struct {
     }
 };
 
-fn discardTail(buf: *std.ArrayList(u8), count: u64) void {
-    const n: usize = @intCast(@min(count, buf.items.len));
-    buf.shrinkRetainingCapacity(buf.items.len - n);
-}
-
 fn blockText(arena: Allocator, block: protocol.Block) Allocator.Error![]const u8 {
     return arena.dupe(u8, block.text);
 }
@@ -640,11 +630,11 @@ pub fn replayTurns(
     include_tools: bool,
     timeout_ms: ?u64,
 ) CallError![]Turn {
-    const sub = try conn.call(gpa, .{ .subscribe = agent_id }, timeout_ms);
+    const sub = try conn.call(gpa, .{ .subscribe = .{ .agent = agent_id, .stream = false } }, timeout_ms);
     owned.deinit(gpa, sub);
 
     conn.clearError();
-    const req_id = try conn.sendRequest(.{ .replay = .{ .agent = agent_id, .limit = limit } });
+    const req_id = try conn.sendRequest(.{ .replay = .{ .agent = agent_id, .limit = limit, .stream = false } });
     conn.active_id = req_id;
     conn.active_method = .replay;
     defer conn.active_method = null;
@@ -732,7 +722,6 @@ pub const Tracker = struct {
     running_jobs: std.StringHashMapUnmanaged(void) = .empty,
     open_dialogs: std.AutoHashMapUnmanaged(u32, void) = .empty,
     reply_buf: std.ArrayList(u8) = .empty,
-    in_reply: bool = false,
     saw_target_transition: bool = false,
 
     pub fn init(arena: Allocator, attached: protocol.Attached, target: []const u8) Allocator.Error!Tracker {
@@ -806,20 +795,15 @@ pub const Tracker = struct {
             .dialog_close => |id| {
                 _ = self.open_dialogs.remove(id);
             },
-            .reply_start => {
+            .reply => |reply| {
                 if (delivery_agent.len == 0 or std.mem.eql(u8, delivery_agent, self.target)) {
-                    self.in_reply = true;
                     self.reply_buf.clearRetainingCapacity();
+                    try self.reply_buf.appendSlice(self.arena, reply.text);
                 }
             },
-            .text_delta => |delta| {
-                if (self.in_reply and (delivery_agent.len == 0 or std.mem.eql(u8, delivery_agent, self.target))) {
-                    try self.reply_buf.appendSlice(self.arena, delta);
-                }
-            },
-            .stream_discard => |discard| {
-                if (self.in_reply and (delivery_agent.len == 0 or std.mem.eql(u8, delivery_agent, self.target))) {
-                    discardTail(&self.reply_buf, discard.text);
+            .prompt_start, .tool_result => {
+                if (delivery_agent.len == 0 or std.mem.eql(u8, delivery_agent, self.target)) {
+                    self.reply_buf.clearRetainingCapacity();
                 }
             },
             else => {},
@@ -1112,17 +1096,14 @@ test "resolveLive matches exact id, unique substring, and reports ambiguous matc
     try testing.expectEqualStrings(sock_a, direct.socket);
 }
 
-test "ReplayCollector reconstructs turns, handles stream_discard, and optionally collects tools" {
+test "ReplayCollector reconstructs turns from replies and optionally collects tools" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var col: ReplayCollector = .{ .arena = arena, .include_tools = true };
     try col.apply(.{ .user_message = .{ .text = "hi", .time = 10 } });
-    try col.apply(.{ .reply_start = .{ .time = 20 } });
-    try col.apply(.{ .text_delta = "hello bad" });
-    try col.apply(.{ .stream_discard = .{ .text = 3, .thinking = 0 } });
-    try col.apply(.{ .text_delta = "world" });
+    try col.apply(.{ .reply = .{ .time = 20, .thinking = "hm", .text = "hello world" } });
     try col.apply(.{ .tool_call = .{
         .id = "c1",
         .name = "bash",
@@ -1150,14 +1131,13 @@ test "ReplayCollector reconstructs turns, handles stream_discard, and optionally
 
     var no_tools: ReplayCollector = .{ .arena = arena, .include_tools = false };
     try no_tools.apply(.{ .user_message = .{ .text = "run it", .time = 1 } });
-    try no_tools.apply(.{ .reply_start = .{ .time = 2 } });
+    try no_tools.apply(.{ .reply = .{ .time = 2, .thinking = "", .text = "" } });
     try no_tools.apply(.{ .tool_call = .{
         .id = "c2",
         .name = "bash",
         .summary = .{ .text = "ls" },
     } });
-    try no_tools.apply(.{ .reply_start = .{ .time = 3 } });
-    try no_tools.apply(.{ .text_delta = "done" });
+    try no_tools.apply(.{ .reply = .{ .time = 3, .thinking = "", .text = "done" } });
     const filtered = try no_tools.finish();
     try testing.expectEqual(@as(usize, 2), filtered.len);
     try testing.expectEqual(Turn.Role.user, filtered[0].role);
@@ -1203,8 +1183,24 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
     try testing.expect(tracker.check(.quiescent, false) == null);
     try testing.expect(tracker.check(.idle, false) == null);
 
-    try tracker.apply(.{ .agent = "s1", .message = .{ .reply_start = .{ .time = 105 } } });
-    try tracker.apply(.{ .agent = "s1", .message = .{ .text_delta = "final answer" } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{
+        .time = 101,
+        .thinking = "",
+        .text = "checking",
+    } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .tool_result = .{
+        .call_id = "c9",
+        .is_error = false,
+        .summary = .{ .text = "ok" },
+        .time = 102,
+    } } });
+    try testing.expectEqualStrings("", tracker.reply_buf.items);
+
+    try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{
+        .time = 105,
+        .thinking = "",
+        .text = "final answer",
+    } } });
     try tracker.apply(.{ .message = .{ .agent_update = .{
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 110 } },

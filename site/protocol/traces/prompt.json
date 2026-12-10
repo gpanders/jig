@@ -15,7 +15,7 @@
   "line": {
    "id": 1,
    "result": {
-    "hash": "0d0922a3279dae9a",
+    "hash": "20d7745b745806eb",
     "options": null,
     "snapshot": {
      "session": {
@@ -62,7 +62,9 @@
   "line": {
    "id": 2,
    "method": "subscribe",
-   "params": "20260101T120000-5e55a1d0"
+   "params": {
+    "agent": "20260101T120000-5e55a1d0"
+   }
   }
  },
  {

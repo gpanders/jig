@@ -1,7 +1,7 @@
 // Generated from the Zig protocol types by src/web/protocol_ts.zig.
 // Run `mise run web-types` after changing them.
 
-export const protocolHash = "5d443facd7ce75fb";
+export const protocolHash = "20d7745b745806eb";
 
 export interface ReplayStart { prepend: boolean }
 
@@ -85,7 +85,9 @@ export type RestartPendingState = "none" | "waiting" | "forcing";
 
 export interface UiAction { name: string }
 
-export interface ReplayRequest { agent?: string; before?: number | null; limit?: number | null }
+export interface Subscription { agent: string; stream?: boolean }
+
+export interface ReplayRequest { agent?: string; before?: number | null; limit?: number | null; stream?: boolean }
 
 export interface Reply { id: number; answer: Answer }
 
@@ -141,6 +143,7 @@ export interface Notifications {
   text_delta: string;
   thinking_delta: string;
   stream_discard: { text: number; thinking: number };
+  reply: { time: number; thinking: string; text: string };
   tool_call: { id: string; parent: string | null; name: string; summary: Block; body: Array<Part> };
   tool_start: { call_id: string; started_ms: number; actions: Array<Available> };
   tool_output: { call_id: string; text: string };
@@ -174,7 +177,7 @@ export interface Notifications {
 export interface Requests {
   attach: { version?: number; name?: string; options?: unknown; actions?: Array<UiAction>; accept?: Array<string>; option_maps?: Array<string> };
   detach: null;
-  subscribe: string;
+  subscribe: Subscription;
   unsubscribe: string;
   replay: ReplayRequest;
   send_prompt: { agent: string; text: string; images?: Array<Image>; interrupt?: boolean };

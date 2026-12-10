@@ -1421,6 +1421,7 @@ pub const Tui = struct {
                         if (updated_job and !feed.replaying) try self.showChrome();
                     },
                     .reply_start => feed.transcript.apply(update),
+                    .reply,
                     .text_delta,
                     .thinking_delta,
                     .stream_discard,
@@ -1750,7 +1751,7 @@ pub const Tui = struct {
         if (self.session == null) return;
         feed.replay_cursor = null;
         feed.loading_replay_id = null;
-        try self.enqueue(.{ .subscribe = try self.gpa.dupe(u8, self.agentOf(feed)) });
+        try self.enqueue(.{ .subscribe = .{ .agent = try self.gpa.dupe(u8, self.agentOf(feed)) } });
         try self.enqueue(.{ .replay = .{
             .agent = try self.gpa.dupe(u8, self.agentOf(feed)),
             .limit = replay_page_limit,
@@ -5992,7 +5993,7 @@ test "messages for two agents go to their own panes" {
     const child = tui.pane;
     try testing.expect(child != root);
     const requests = harness.sent.requests.items;
-    try testing.expectEqualStrings("s/1", requests[requests.len - 2].method.subscribe);
+    try testing.expectEqualStrings("s/1", requests[requests.len - 2].method.subscribe.agent);
     try testing.expectEqualStrings("s/1", requests[requests.len - 1].method.replay.agent);
 
     try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
@@ -9124,7 +9125,7 @@ fn reattach(harness: *Harness, id: []const u8) !void {
 fn subscribedSince(arena: std.mem.Allocator, harness: *const Harness, from: usize) ![]const []const u8 {
     var agents: std.ArrayList([]const u8) = .empty;
     for (harness.sent.requests.items[from..]) |request| switch (request.method) {
-        .subscribe => |agent| try agents.append(arena, agent),
+        .subscribe => |sub| try agents.append(arena, sub.agent),
         else => {},
     };
     return agents.items;

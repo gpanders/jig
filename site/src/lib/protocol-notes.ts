@@ -2,7 +2,7 @@
 export const requests: Record<string, string> = {
   attach: "Join the session as a UI. The response holds everything the UI needs to draw it: the session, agents, their run states, jobs and open dialogs.",
   detach: "Leave the session as a UI. The connection can stay open.",
-  subscribe: "Start to receive the live messages of one agent: its actions and its transcript as it happens.",
+  subscribe: "Start to receive the live messages of one agent: its actions and its transcript as it happens. With stream false, each reply comes whole.",
   unsubscribe: "Stop receiving the live messages of one agent.",
   replay: "Send the past transcript of one agent, framed by replay_start and replay_end.",
   send_prompt: "Send a prompt to an agent. It waits in a queue while the agent runs. With interrupt set, it redirects the current run.",
@@ -58,6 +58,7 @@ export const messages: Record<string, { group: MessageGroup; text: string }> = {
   text_delta: { group: "Transcript", text: "The next piece of the reply's text, as the model streams it." },
   thinking_delta: { group: "Transcript", text: "The next piece of the model's reasoning, as it streams." },
   stream_discard: { group: "Transcript", text: "Take back streamed text from an attempt that failed and is about to be retried." },
+  reply: { group: "Transcript", text: "A finished reply, for a client that does not stream. Its calls follow." },
   tool_call: { group: "Tool calls", text: "The model asked for a tool call. It shows the tool and its arguments." },
   tool_start: { group: "Tool calls", text: "A tool call started to run. It lists the actions of the call, such as stop." },
   tool_output: { group: "Tool calls", text: "Output that a running tool printed, such as a line from a shell command." },

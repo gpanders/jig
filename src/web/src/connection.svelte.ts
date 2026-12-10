@@ -109,7 +109,7 @@ export class Connection {
 
   #subscribe(feed: Feed) {
     if (this.agents.has(feed.agent)) {
-      this.request("subscribe", feed.agent);
+      this.request("subscribe", { agent: feed.agent });
     }
     this.request("replay", { agent: feed.agent, limit: REPLAY_PAGE });
   }

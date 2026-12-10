@@ -610,7 +610,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     const script = try paths.join(arena, &.{ dir, "script" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data =
         \\{"method":"attach","params":{"version":1,"name":"recorder"}}
-        \\{"method":"subscribe","params":"SESSION"}
+        \\{"method":"subscribe","params":{"agent":"SESSION"}}
         \\{"method":"send_prompt","params":{"agent":"SESSION","text":"ping"}}
         \\{"idle":"SESSION"}
     });

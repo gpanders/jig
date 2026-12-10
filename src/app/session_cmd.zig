@@ -806,7 +806,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         tracker = try client.Tracker.init(ctx.arena, opened.attached, opened.agent_id);
         const sub = opened.conn.callTracking(
             ctx.gpa,
-            .{ .subscribe = opened.agent_id },
+            .{ .subscribe = .{ .agent = opened.agent_id, .stream = false } },
             &tracker,
             rpc_timeout,
         ) catch |err| return reportCallError(ctx, opened.conn, "subscribe", err);
@@ -1005,7 +1005,12 @@ fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
     defer opened.deinit(ctx.gpa);
 
     var tracker = try client.Tracker.init(ctx.arena, opened.attached, opened.agent_id);
-    const sub = opened.conn.callTracking(ctx.gpa, .{ .subscribe = opened.agent_id }, &tracker, rpc_timeout) catch |err|
+    const sub = opened.conn.callTracking(
+        ctx.gpa,
+        .{ .subscribe = .{ .agent = opened.agent_id, .stream = false } },
+        &tracker,
+        rpc_timeout,
+    ) catch |err|
         return reportCallError(ctx, opened.conn, "subscribe", err);
     owned.deinit(ctx.gpa, sub);
 
@@ -1066,7 +1071,7 @@ fn cmdEvents(ctx: *Context, args: []const []const u8) !u8 {
     };
     defer opened.deinit(ctx.gpa);
 
-    const sub = opened.conn.call(ctx.gpa, .{ .subscribe = opened.agent_id }, rpc_timeout) catch |err|
+    const sub = opened.conn.call(ctx.gpa, .{ .subscribe = .{ .agent = opened.agent_id } }, rpc_timeout) catch |err|
         return reportCallError(ctx, opened.conn, "subscribe", err);
     owned.deinit(ctx.gpa, sub);
 

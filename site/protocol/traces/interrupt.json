@@ -15,7 +15,7 @@
   "line": {
    "id": 1,
    "result": {
-    "hash": "0d0922a3279dae9a",
+    "hash": "20d7745b745806eb",
     "options": null,
     "snapshot": {
      "session": {
@@ -62,7 +62,9 @@
   "line": {
    "id": 2,
    "method": "subscribe",
-   "params": "20260101T120000-5e55a1d0"
+   "params": {
+    "agent": "20260101T120000-5e55a1d0"
+   }
   }
  },
  {
@@ -183,7 +185,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 0,
-    "time": 1767268800001
+    "time": 1767268800002
    }
   }
  },
@@ -278,7 +280,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-sleep",
-    "started_ms": 1767268800008,
+    "started_ms": 1767268800009,
     "actions": [
      {
       "name": "tool.stop",
@@ -423,7 +425,7 @@
      ]
     },
     "body": [],
-    "time": 1767268800012,
+    "time": 1767268800013,
     "elapsed_ms": null
    }
   }

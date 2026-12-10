@@ -487,7 +487,7 @@ fn promptFor(messages: *Messages, text: []const u8) !@FieldType(Request.Method, 
 fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
     const id = try rootId(messages);
     const ends = messages.count(.replay_end);
-    const sub: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
+    const sub: Request.Method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } };
     try testing.expect(
         core.send(.{ .id = std.math.maxInt(protocol.RequestId) - 1, .method = sub }),
     );
@@ -902,7 +902,7 @@ test "a second client finds a core by its session and gets its transcript throug
     var client: SocketClient = undefined;
     try client.init(testing.io, (try runtime.liveSocket(arena, testing.io, parent, id)).?, &watcher);
     defer client.deinit();
-    try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try client.send(.{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try watcher.waitFor(.replay_end, 1);
 
@@ -931,7 +931,7 @@ test "a core spawned with a client runs for a UI on its socket after that client
     try watcher.waitFor(.response, 1);
     tc.child.?.hangUp();
 
-    try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try client.send(.{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try watcher.waitFor(.replay_end, 1);
     try client.send(.{ .send_prompt = .{
@@ -988,7 +988,7 @@ test "Child.disconnect leaves a core running for another attached client" {
     child.disconnect();
     disconnected = true;
 
-    try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try client.send(.{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try watcher.waitFor(.replay_end, 1);
     try client.send(.{ .send_prompt = .{
@@ -1248,7 +1248,7 @@ test "serve resumes automatically when journal ends with a restart record" {
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     const root = try rootId(&messages);
     const sub_id = try testing.allocator.dupe(u8, root);
-    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .subscribe = sub_id } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .subscribe = .{ .agent = sub_id } } }));
     const rep_id = try testing.allocator.dupe(u8, root);
     try testing.expect(child.sink().send(.{ .id = 2, .method = .{ .replay = .{ .agent = rep_id } } }));
     try messages.waitFor(.replay_end, 1);
@@ -1619,7 +1619,7 @@ test "the built jig restarts into a new core that goes on with the session and s
 
     try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{} } }));
     const root = try testing.allocator.dupe(u8, first.id);
-    try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = root } }));
+    try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = .{ .agent = root } } }));
     const rep = try testing.allocator.dupe(u8, first.id);
     try testing.expect(core.send(.{ .id = 5, .method = .{ .replay = .{ .agent = rep } } }));
     try tc.messages.waitFor(.replay_end, 2);

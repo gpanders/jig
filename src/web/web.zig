@@ -1002,7 +1002,7 @@ pub const App = struct {
 
         const sub_json = std.json.Stringify.valueAlloc(
             arena,
-            .{ .id = @as(u32, 2), .method = "subscribe", .params = sid },
+            .{ .id = @as(u32, 2), .method = "subscribe", .params = .{ .agent = sid } },
             .{},
         ) catch return error.Unavailable;
         if (self.bridge.send(client_token, sub_json) != .ok) return error.Unavailable;

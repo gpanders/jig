@@ -523,6 +523,20 @@ pub const ReplayRequest = struct {
     /// enclosing turn boundary so tool results stay paired with their calls.
     /// Null replays from the agent's first record.
     limit: ?u32 = null,
+    /// Whether replies come as `reply_start` and deltas. Otherwise each
+    /// reply comes as one `reply`.
+    stream: bool = true,
+};
+
+/// Parameters for `subscribe`.
+pub const Subscription = struct {
+    /// Agent id (`<session id>/<n>`, or `<session id>` for the root).
+    agent: []const u8,
+    /// Whether the agent's replies come as `reply_start` and deltas, with
+    /// `tool_output` and `tool_progress`. Otherwise each reply comes as one
+    /// `reply` once the session records it, followed by its calls, and
+    /// `tool_output` and `tool_progress` do not come.
+    stream: bool = true,
 };
 
 /// Payload of `replay_start`.
@@ -709,6 +723,10 @@ pub const Message = union(enum) {
     /// Discards trailing streamed bytes from a failed attempt that is about
     /// to be retried.
     stream_discard: struct { text: u64, thinking: u64 },
+    /// A finished reply, sent in place of `reply_start` and its deltas to a
+    /// subscription or replay without `stream`. `time` is when the session
+    /// recorded it. The reply's calls follow as `tool_call` messages.
+    reply: struct { time: i64, thinking: []const u8, text: []const u8 },
     /// Tool call initiated by the model, with rendered display arguments.
     tool_call: struct {
         id: []const u8,
@@ -882,7 +900,7 @@ pub const Request = struct {
         /// attached first receives the agent's start and run state, and the
         /// start of each agent below it. An agent's id is
         /// `<session id>/<n>`, or `<session id>` alone for the root.
-        subscribe: []const u8,
+        subscribe: Subscription,
         /// The core stops sending the transcript of the agent with this id.
         /// The sender's other subscriptions stay.
         unsubscribe: []const u8,

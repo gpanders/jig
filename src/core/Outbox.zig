@@ -4,7 +4,7 @@
 //! The core queues messages with `put` without waiting while a dedicated
 //! writer task drains them to the client's sink. Adjacent text, thinking, and
 //! same-call tool output deltas coalesce in place. When queued bytes exceed
-//! `limit_bytes`, droppable messages are discarded (preserving responses,
+//! `limit_bytes`, droppable messages are discarded (preserving responses, replies,
 //! returned prompts, dialog messages, subscription ends and exempt state)
 //! until the writer catches up and requests a full state resync.
 //! A `resync` message marks the client current again.
@@ -382,6 +382,7 @@ fn textOf(message: *Message) ?*[]const u8 {
 fn canDrop(tag: std.meta.Tag(Message)) bool {
     return switch (tag) {
         .response,
+        .reply,
         .prompts_returned,
         .dialog_open,
         .dialog_close,

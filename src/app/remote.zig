@@ -979,7 +979,7 @@ test "a second client reaches the core through its socket and gets the transcrip
         // ziglint-ignore: Z026
         pumping.await(io) catch {};
     };
-    const subscribe: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, root) };
+    const subscribe: Request.Method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, root) } };
     try testing.expect(client.sink().send(.{ .id = 7, .method = subscribe }));
     const replay: Request.Method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, root) } };
     try testing.expect(client.sink().send(.{ .id = 8, .method = replay }));
@@ -1112,7 +1112,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     try testing.expectEqualStrings("fake/model", session.model);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, session.id) } },
+            .{ .id = 1, .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, session.id) } } },
         ),
     );
 

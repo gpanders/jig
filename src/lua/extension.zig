@@ -12236,7 +12236,7 @@ test "Lua tool and hook participate in an agent run" {
         try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try testing.expect(
             link.requests().send(
-                .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") } },
+                .{ .id = 1, .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s") } } },
             ),
         );
         try testing.expect(
@@ -12753,7 +12753,9 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
-        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+        link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+        } } }),
     );
     try testing.expect(link.requests().send(.{
         .id = 2,
@@ -12865,7 +12867,9 @@ test "turn_start event.events appends ephemeral events to one request without en
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
-        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+        link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+        } } }),
     );
     try testing.expect(link.requests().send(.{
         .id = 2,
@@ -13027,7 +13031,9 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             defer link.close();
             try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
             try testing.expect(
-                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                } } }),
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
@@ -13111,7 +13117,9 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             defer link.close();
             try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
             try testing.expect(
-                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                } } }),
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
@@ -13202,7 +13210,9 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             defer link.close();
             try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
             try testing.expect(
-                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                } } }),
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
@@ -13282,7 +13292,9 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                 defer link.close();
                 try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
                 try testing.expect(
-                    link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+                    link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+                        .agent = try testing.allocator.dupe(u8, sid),
+                    } } }),
                 );
                 for (prompts, 0..) |prompt, idx| {
                     try testing.expect(link.requests().send(.{
@@ -13468,7 +13480,9 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
-        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+        link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+        } } }),
     );
     try testing.expect(link.requests().send(.{
         .id = 2,
@@ -14150,7 +14164,9 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
 
         try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try testing.expect(
-            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+            link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+            } } }),
         );
         try testing.expect(link.requests().send(.{
             .id = 2,
@@ -14235,7 +14251,9 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
 
             try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
             try testing.expect(
-                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+                    .agent = try testing.allocator.dupe(u8, sid),
+                } } }),
             );
             try testing.expect(link.requests().send(.{
                 .id = 2,
@@ -14729,7 +14747,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                 try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
                 try testing.expect(link.requests().send(.{
                     .id = 1,
-                    .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
+                    .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s") } },
                 }));
                 try log.waitFor(.response, 2);
 
@@ -14930,7 +14948,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try testing.expect(link.requests().send(.{
             .id = 1,
-            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") },
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s") } },
         }));
         try log.waitFor(.response, 2);
 
@@ -14970,15 +14988,15 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
 
         try testing.expect(link.requests().send(.{
             .id = 11,
-            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/1") },
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s/1") } },
         }));
         try testing.expect(link.requests().send(.{
             .id = 12,
-            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/2") },
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s/2") } },
         }));
         try testing.expect(link.requests().send(.{
             .id = 13,
-            .method = .{ .subscribe = try testing.allocator.dupe(u8, "s/3") },
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s/3") } },
         }));
         try testing.expect(link.requests().send(.{
             .id = 14,

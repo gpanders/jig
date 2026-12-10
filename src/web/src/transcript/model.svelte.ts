@@ -80,13 +80,13 @@ export type Item = User | Divider | Notice | Event | Display | Text | Tool | Gro
 // The messages that build the transcript. A replay keeps them and builds the
 // newest first, so a long session shows without building all of it.
 const METHODS = new Set<string>([
-  "user_message", "reply_start", "thinking_delta", "text_delta", "stream_discard",
+  "user_message", "reply_start", "reply", "thinking_delta", "text_delta", "stream_discard",
   "tool_call", "tool_start", "tool_output", "tool_progress", "tool_result", "notice", "event", "display", "compaction",
 ]);
 
 type Built = Extract<Notification, {
   method:
-    | "user_message" | "reply_start" | "thinking_delta" | "text_delta" | "stream_discard"
+    | "user_message" | "reply_start" | "reply" | "thinking_delta" | "text_delta" | "stream_discard"
     | "tool_call" | "tool_start" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "event" | "display" | "compaction";
 }>;
 
@@ -142,6 +142,14 @@ class Builder {
         this.release();
         this.replyTime = message.params.time;
         this.seen(this.replyTime);
+        break;
+      case "reply":
+        this.open = null;
+        this.release();
+        this.replyTime = message.params.time;
+        this.seen(this.replyTime);
+        if (message.params.thinking) this.delta("thinking", message.params.thinking);
+        if (message.params.text) this.delta("assistant", message.params.text);
         break;
       case "user_message": {
         const { text, time, from, images } = message.params;

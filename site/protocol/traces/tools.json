@@ -15,7 +15,7 @@
   "line": {
    "id": 1,
    "result": {
-    "hash": "0d0922a3279dae9a",
+    "hash": "20d7745b745806eb",
     "options": null,
     "snapshot": {
      "session": {
@@ -62,7 +62,9 @@
   "line": {
    "id": 2,
    "method": "subscribe",
-   "params": "20260101T120000-5e55a1d0"
+   "params": {
+    "agent": "20260101T120000-5e55a1d0"
+   }
   }
  },
  {
@@ -214,7 +216,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800007
+    "time": 1767268800006
    }
   }
  },
@@ -334,7 +336,7 @@
       }
      }
     ],
-    "time": 1767268800013,
+    "time": 1767268800012,
     "elapsed_ms": null
    }
   }
@@ -345,7 +347,7 @@
    "method": "reply_start",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800015
+    "time": 1767268800014
    }
   }
  },
@@ -388,13 +390,13 @@
     "started_ms": null,
     "ended": {
      "reason": "completed",
-     "time": 1767268800015,
+     "time": 1767268800014,
      "error": null
     },
     "activity": null,
     "retry": null,
     "calls": 1,
-    "active_ms": 1767268800015
+    "active_ms": 1767268800014
    }
   }
  }

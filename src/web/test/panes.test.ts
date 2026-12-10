@@ -205,7 +205,8 @@ test("panes on one agent share one subscription", () => {
   const first = open("s/1");
   const second = open("s/1");
   attach();
-  const calls = (method: string) => sent.filter((call) => call.method === method && call.params === "s/1").length;
+  const target = (params: unknown) => (typeof params === "object" ? (params as { agent: string }).agent : params);
+  const calls = (method: string) => sent.filter((call) => call.method === method && target(call.params) === "s/1").length;
   assert.equal(calls("subscribe"), 1);
   assert.equal(first.feed, second.feed);
   first.close();
@@ -222,7 +223,7 @@ test("showing an agent in a pane moves the pane's subscription", () => {
   assert.equal(pane.agent, "s/1");
   assert.deepEqual(sent.slice(-3).map((call) => [call.method, call.params]), [
     ["unsubscribe", "s"],
-    ["subscribe", "s/1"],
+    ["subscribe", { agent: "s/1" }],
     ["replay", { agent: "s/1", limit: 120 }],
   ]);
 });

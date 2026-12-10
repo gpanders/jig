@@ -21,6 +21,8 @@ pub const Options = struct {
     dir: ?std.Io.Dir = null,
     session_id: []const u8 = "",
     page_bytes: usize = default_page_bytes,
+    /// Whether a reply comes as `reply_start` and deltas or as one `reply`.
+    stream: bool = true,
 };
 
 /// Replays a page of records directly from an open journal file without reading
@@ -192,9 +194,17 @@ fn emitRecord(
             sink.send(.{ .user_message = .{ .text = text, .from = from, .images = images, .time = user.time } });
         },
         .assistant => |*assistant| {
-            sink.send(.{ .reply_start = .{ .time = assistant.time } });
-            if (assistant.thinking.len > 0) sink.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
-            if (assistant.text.len > 0) sink.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
+            if (options.stream) {
+                sink.send(.{ .reply_start = .{ .time = assistant.time } });
+                if (assistant.thinking.len > 0) sink.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
+                if (assistant.text.len > 0) sink.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
+            } else {
+                sink.send(.{ .reply = try wire.own(@FieldType(protocol.Message, "reply"), gpa, .{
+                    .time = assistant.time,
+                    .thinking = assistant.thinking,
+                    .text = assistant.text,
+                }) });
+            }
             for (assistant.calls) |*call| {
                 const raw: Journal.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
                 const shown = switch (call.shown orelse raw) {

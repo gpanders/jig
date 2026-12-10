@@ -79,7 +79,7 @@ trap 'rm -f "$requests" "$fifo"' EXIT
 mkfifo "$fifo"
 printf '{"id":1,"method":"attach","params":{"version":1,"name":"instruments"}}\n' > "$requests"
 if [ -n "$session" ]; then
-    printf '{"id":2,"method":"subscribe","params":"%s"}\n' "$session" >> "$requests"
+    printf '{"id":2,"method":"subscribe","params":{"agent":"%s"}}\n' "$session" >> "$requests"
     printf '{"id":3,"method":"replay","params":{"agent":"%s"}}\n' "$session" >> "$requests"
 fi
 # The core ends on `stop`, so the recording ends with it and not at the limit.
