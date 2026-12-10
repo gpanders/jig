@@ -1392,6 +1392,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .problems = options.problems,
         .events = options.events,
         .vars = if (options.host) |host| &host.vars else null,
+        .initial_vars = if (options.earlier.*) |loaded_session| loaded_session.vars else "",
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
         .limits = options.limits,

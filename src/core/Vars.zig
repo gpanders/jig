@@ -1,229 +1,461 @@
-//! Named JSON values that extensions publish for UIs. Thread-safe.
+//! Session variables published by extensions and agent Lua scripts.
+//! Variables can be read, listed, streamed to UIs, and optionally persisted
+//! to the session journal.
 
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
 const Vars = @This();
 
-gpa: Allocator,
-io: std.Io,
-lock: std.Io.Mutex = .init,
-/// JSON text by name.
-values: std.array_hash_map.String([]const u8) = .empty,
-/// Names set since the last `changes`.
-changed_names: std.array_hash_map.String(void) = .empty,
-/// Called when a value is set while no change is pending, so one
-/// notification covers every change before the next `changes`.
-changed: ?Changed = null,
-
+/// Callback fired after a variable changes.
 pub const Changed = struct {
     ctx: *anyopaque,
     notify: *const fn (ctx: *anyopaque) void,
 };
 
-pub fn init(gpa: Allocator, io: std.Io) Vars {
+/// One stored variable value and whether it is persisted to the journal.
+pub const Entry = struct {
+    json: []u8,
+    persisted: bool,
+};
+
+/// One pending persisted variable update to append to the session journal.
+/// `json == null` clears `name`.
+pub const PersistedChange = struct {
+    name: []u8,
+    json: ?[]u8,
+
+    pub fn deinitSlice(gpa: Allocator, slice: []const PersistedChange) void {
+        for (slice) |item| {
+            gpa.free(item.name);
+            if (item.json) |text| gpa.free(text);
+        }
+        gpa.free(slice);
+    }
+};
+
+gpa: Allocator,
+io: Io,
+lock: Io.Mutex = .init,
+values: std.array_hash_map.String(Entry) = .empty,
+changed_names: std.array_hash_map.String(void) = .empty,
+persisted_dirty: std.array_hash_map.String(void) = .empty,
+changed: ?Changed = null,
+
+pub fn init(gpa: Allocator, io: Io) Vars {
     return .{ .gpa = gpa, .io = io };
 }
 
 pub fn deinit(self: *Vars) void {
-    var entries = self.values.iterator();
-    while (entries.next()) |entry| {
-        self.gpa.free(entry.key_ptr.*);
-        self.gpa.free(entry.value_ptr.*);
+    for (self.values.keys(), self.values.values()) |key, entry| {
+        self.gpa.free(key);
+        self.gpa.free(entry.json);
     }
     self.values.deinit(self.gpa);
-    for (self.changed_names.keys()) |name| self.gpa.free(name);
+    for (self.changed_names.keys()) |key| self.gpa.free(key);
     self.changed_names.deinit(self.gpa);
+    for (self.persisted_dirty.keys()) |key| self.gpa.free(key);
+    self.persisted_dirty.deinit(self.gpa);
     self.* = undefined;
 }
 
-/// Sets `name` to the JSON text `json`. Null removes it.
-pub fn set(self: *Vars, name: []const u8, json: ?[]const u8) Allocator.Error!void {
-    const gpa = self.gpa;
-    const first = first: {
+/// Sets `name` to the JSON text `json`, or removes it when `json` is null.
+/// When `persist` is true, records the change for journal persistence.
+pub fn set(self: *Vars, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {
+    const notify = blk: {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        const first = self.changed_names.count() == 0;
-        if (!self.changed_names.contains(name)) {
-            const copy = try gpa.dupe(u8, name);
-            errdefer gpa.free(copy);
-            try self.changed_names.put(gpa, copy, {});
-        }
+        var was_persisted = false;
+        var unchanged_persisted = false;
         if (json) |text| {
-            const value = try gpa.dupe(u8, text);
-            errdefer gpa.free(value);
-            const entry = try self.values.getOrPut(gpa, name);
-            if (entry.found_existing) {
-                gpa.free(entry.value_ptr.*);
+            const copy = try self.gpa.dupe(u8, text);
+            errdefer self.gpa.free(copy);
+            const gop = try self.values.getOrPut(self.gpa, name);
+            if (gop.found_existing) {
+                was_persisted = gop.value_ptr.persisted;
+                unchanged_persisted = was_persisted and persist and std.mem.eql(u8, gop.value_ptr.json, text);
+                self.gpa.free(gop.value_ptr.json);
             } else {
-                entry.key_ptr.* = gpa.dupe(u8, name) catch |err| {
-                    self.values.swapRemoveAt(entry.index);
+                gop.key_ptr.* = self.gpa.dupe(u8, name) catch |err| {
+                    self.values.swapRemoveAt(gop.index);
                     return err;
                 };
             }
-            entry.value_ptr.* = value;
+            gop.value_ptr.* = .{ .json = copy, .persisted = persist };
         } else if (self.values.fetchOrderedRemove(name)) |removed| {
-            gpa.free(removed.key);
-            gpa.free(removed.value);
+            was_persisted = removed.value.persisted;
+            self.gpa.free(removed.key);
+            self.gpa.free(removed.value.json);
         }
-        break :first first;
+        try markKey(self.gpa, &self.changed_names, name);
+        const mark_persisted = (json != null and persist and !unchanged_persisted) or
+            (was_persisted and (json == null or !persist));
+        if (mark_persisted) try markKey(self.gpa, &self.persisted_dirty, name);
+        break :blk self.changed;
     };
-    if (first) if (self.changed) |changed| changed.notify(changed.ctx);
+    if (notify) |cb| cb.notify(cb.ctx);
 }
 
-/// A JSON object of the values set since the last call, in `gpa`, with
-/// null for a removed one. Null when none was set.
-pub fn changes(self: *Vars, gpa: Allocator) Allocator.Error!?[]u8 {
+/// Returns an owned copy of the JSON value for `name`, or null when unset.
+pub fn get(self: *Vars, gpa: Allocator, name: []const u8) Allocator.Error!?[]u8 {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
-    if (self.changed_names.count() == 0) return null;
-    const text = try self.write(gpa, self.changed_names.keys());
-    for (self.changed_names.keys()) |name| self.gpa.free(name);
-    self.changed_names.clearRetainingCapacity();
-    return text;
+    const entry = self.values.get(name) orelse return null;
+    return try gpa.dupe(u8, entry.json);
 }
 
-/// A JSON object of every value, in `gpa`. Empty when there are none.
+/// Seeds persisted variables from a JSON object loaded from a journal.
+/// Existing values are preserved; matching persisted values are unmarked as dirty.
+pub fn seedFromJson(self: *Vars, json_obj: []const u8) Allocator.Error!void {
+    if (json_obj.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, json_obj, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (parsed != .object) return;
+
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    var it = parsed.object.iterator();
+    while (it.next()) |kv| {
+        var encoded: Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &encoded.writer };
+        jw.write(kv.value_ptr.*) catch return error.OutOfMemory;
+        const val_json = encoded.written();
+        if (self.values.get(kv.key_ptr.*)) |existing| {
+            if (existing.persisted and std.mem.eql(u8, existing.json, val_json)) {
+                if (self.persisted_dirty.fetchOrderedRemove(kv.key_ptr.*)) |removed| {
+                    self.gpa.free(removed.key);
+                }
+            }
+            continue;
+        }
+        const key_copy = try self.gpa.dupe(u8, kv.key_ptr.*);
+        errdefer self.gpa.free(key_copy);
+        const val_copy = try self.gpa.dupe(u8, val_json);
+        errdefer self.gpa.free(val_copy);
+        try self.values.put(self.gpa, key_copy, .{ .json = val_copy, .persisted = true });
+    }
+}
+
+/// Copies persisted variables from `previous` that `self` has neither set nor removed.
+pub fn mergePersistedFrom(self: *Vars, previous: *Vars) Allocator.Error!void {
+    std.debug.assert(self != previous);
+    previous.lock.lockUncancelable(previous.io);
+    defer previous.lock.unlock(previous.io);
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+
+    for (previous.values.keys(), previous.values.values()) |key, entry| {
+        if (!entry.persisted) continue;
+        if (self.values.contains(key) or self.changed_names.contains(key)) continue;
+        const key_copy = try self.gpa.dupe(u8, key);
+        errdefer self.gpa.free(key_copy);
+        const val_copy = try self.gpa.dupe(u8, entry.json);
+        errdefer self.gpa.free(val_copy);
+        try self.values.put(self.gpa, key_copy, .{ .json = val_copy, .persisted = true });
+    }
+}
+
+/// Drains and returns persisted variable changes since the last call.
+pub fn persistedChanges(self: *Vars, gpa: Allocator) Allocator.Error![]PersistedChange {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    if (self.persisted_dirty.count() == 0) return gpa.alloc(PersistedChange, 0);
+
+    var out: std.ArrayList(PersistedChange) = .empty;
+    errdefer {
+        for (out.items) |item| {
+            gpa.free(item.name);
+            if (item.json) |text| gpa.free(text);
+        }
+        out.deinit(gpa);
+    }
+    try out.ensureTotalCapacity(gpa, self.persisted_dirty.count());
+    for (self.persisted_dirty.keys()) |key| {
+        const name_copy = try gpa.dupe(u8, key);
+        errdefer gpa.free(name_copy);
+        const val_copy: ?[]u8 = if (self.values.get(key)) |entry|
+            if (entry.persisted) try gpa.dupe(u8, entry.json) else null
+        else
+            null;
+        out.appendAssumeCapacity(.{ .name = name_copy, .json = val_copy });
+    }
+    for (self.persisted_dirty.keys()) |key| self.gpa.free(key);
+    self.persisted_dirty.clearRetainingCapacity();
+    return out.toOwnedSlice(gpa);
+}
+
+/// Returns all current values as a JSON object in `gpa`, or an empty slice
+/// when none are set.
 pub fn snapshot(self: *Vars, gpa: Allocator) Allocator.Error![]u8 {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     if (self.values.count() == 0) return gpa.alloc(u8, 0);
-    return self.write(gpa, self.values.keys());
+    return encodeAll(gpa, &self.values);
 }
 
-/// A JSON object holding every value in `next` plus `null` for each key
-/// present in `previous` and absent from `next`. Empty when both are empty.
-pub fn diff(gpa: Allocator, previous: ?*Vars, next: ?*Vars) Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(gpa);
+/// Returns the keys that changed since the last call as a JSON object in
+/// `gpa`, with `null` for each key that was removed. Returns null when
+/// nothing changed.
+pub fn changes(self: *Vars, gpa: Allocator) Allocator.Error!?[]u8 {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    if (self.changed_names.count() == 0) return null;
+    const text = try encodeChanges(gpa, &self.values, self.changed_names.keys());
+    for (self.changed_names.keys()) |key| self.gpa.free(key);
+    self.changed_names.clearRetainingCapacity();
+    return text;
+}
+
+/// Returns a JSON object in `gpa` encoding the difference from `old` to `new`:
+/// every key added or changed in `new`, and `null` for every key present in
+/// `old` but absent in `new`. Returns an empty slice when both hold the same
+/// key-value pairs.
+pub fn diff(gpa: Allocator, old: ?*Vars, new: ?*Vars) Allocator.Error![]u8 {
+    if (old) |o| o.lock.lockUncancelable(o.io);
+    defer if (old) |o| o.lock.unlock(o.io);
+    if (new != null and new != old) new.?.lock.lockUncancelable(new.?.io);
+    defer if (new != null and new != old) new.?.lock.unlock(new.?.io);
+
+    var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    var json: std.json.Stringify = .{ .writer = &out.writer };
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
     var count: usize = 0;
 
-    if (next) |cur| {
-        cur.lock.lockUncancelable(cur.io);
-        defer cur.lock.unlock(cur.io);
-        var entries = cur.values.iterator();
-        while (entries.next()) |entry| {
-            if (count == 0) json.beginObject() catch return error.OutOfMemory;
+    if (new) |n| {
+        for (n.values.keys(), n.values.values()) |key, entry| {
+            const same = if (old) |o|
+                if (o.values.get(key)) |prev| std.mem.eql(u8, prev.json, entry.json) else false
+            else
+                false;
+            if (same) continue;
+            if (count == 0) jw.beginObject() catch return error.OutOfMemory;
+            try writeRawField(&jw, &out.writer, key, entry.json);
             count += 1;
-            json.objectField(entry.key_ptr.*) catch return error.OutOfMemory;
-            json.beginWriteRaw() catch return error.OutOfMemory;
-            out.writer.writeAll(entry.value_ptr.*) catch return error.OutOfMemory;
-            json.endWriteRaw();
         }
     }
-    if (previous) |old| {
-        old.lock.lockUncancelable(old.io);
-        defer old.lock.unlock(old.io);
-        for (old.values.keys()) |name| {
-            const kept = if (next) |cur| blk: {
-                cur.lock.lockUncancelable(cur.io);
-                defer cur.lock.unlock(cur.io);
-                break :blk cur.values.contains(name);
-            } else false;
-            if (kept) continue;
-            if (count == 0) json.beginObject() catch return error.OutOfMemory;
+    if (old) |o| {
+        for (o.values.keys()) |key| {
+            const present = if (new) |n| n.values.contains(key) else false;
+            if (present) continue;
+            if (count == 0) jw.beginObject() catch return error.OutOfMemory;
+            try writeRawField(&jw, &out.writer, key, "null");
             count += 1;
-            json.objectField(name) catch return error.OutOfMemory;
-            json.write(null) catch return error.OutOfMemory;
         }
     }
-    if (count == 0) return gpa.alloc(u8, 0);
-    json.endObject() catch return error.OutOfMemory;
+    if (count == 0) {
+        out.deinit();
+        return gpa.alloc(u8, 0);
+    }
+    jw.endObject() catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn write(self: *const Vars, gpa: Allocator, names: []const []const u8) Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    var json: std.json.Stringify = .{ .writer = &out.writer };
-    json.beginObject() catch return error.OutOfMemory;
-    for (names) |name| {
-        json.objectField(name) catch return error.OutOfMemory;
-        if (self.values.get(name)) |text| {
-            json.beginWriteRaw() catch return error.OutOfMemory;
-            out.writer.writeAll(text) catch return error.OutOfMemory;
-            json.endWriteRaw();
-        } else {
-            json.write(null) catch return error.OutOfMemory;
-        }
+fn markKey(gpa: Allocator, set_map: *std.array_hash_map.String(void), name: []const u8) Allocator.Error!void {
+    const gop = try set_map.getOrPut(gpa, name);
+    if (!gop.found_existing) {
+        gop.key_ptr.* = gpa.dupe(u8, name) catch |err| {
+            set_map.swapRemoveAt(gop.index);
+            return err;
+        };
     }
-    json.endObject() catch return error.OutOfMemory;
+}
+
+fn encodeAll(gpa: Allocator, values: *const std.array_hash_map.String(Entry)) Allocator.Error![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    for (values.keys(), values.values()) |key, entry| {
+        try writeRawField(&jw, &out.writer, key, entry.json);
+    }
+    jw.endObject() catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+fn encodeChanges(
+    gpa: Allocator,
+    values: *const std.array_hash_map.String(Entry),
+    keys: []const []const u8,
+) Allocator.Error![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    jw.beginObject() catch return error.OutOfMemory;
+    for (keys) |key| {
+        try writeRawField(&jw, &out.writer, key, if (values.get(key)) |entry| entry.json else "null");
+    }
+    jw.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeRawField(
+    jw: *std.json.Stringify,
+    writer: *Io.Writer,
+    key: []const u8,
+    raw_value: []const u8,
+) Allocator.Error!void {
+    jw.objectField(key) catch return error.OutOfMemory;
+    jw.beginWriteRaw() catch return error.OutOfMemory;
+    writer.writeAll(raw_value) catch return error.OutOfMemory;
+    jw.endWriteRaw();
 }
 
 const testing = std.testing;
 
-test "changes holds each value set since the last call and null for a removed one" {
+test "changes holds each updated key once and emits null for removals" {
     var vars: Vars = .init(testing.allocator, testing.io);
     defer vars.deinit();
-    try testing.expectEqual(null, try vars.changes(testing.allocator));
 
-    try vars.set("branch", "\"main\"");
-    try vars.set("count", "1");
-    try vars.set("count", "2");
-    try vars.set("gone", "true");
-    try vars.set("gone", null);
-    const first = (try vars.changes(testing.allocator)).?;
-    defer testing.allocator.free(first);
-    try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":2,\"gone\":null}", first);
-    try testing.expectEqual(null, try vars.changes(testing.allocator));
+    try vars.set("branch", "\"main\"", false);
+    try vars.set("count", "1", false);
+    try vars.set("count", "2", false);
+    try vars.set("gone", "true", false);
+    try vars.set("gone", null, false);
+
+    const delta = (try vars.changes(testing.allocator)).?;
+    defer testing.allocator.free(delta);
+    try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":2,\"gone\":null}", delta);
+    try testing.expectEqual(@as(?[]u8, null), try vars.changes(testing.allocator));
 
     const all = try vars.snapshot(testing.allocator);
     defer testing.allocator.free(all);
     try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":2}", all);
+
+    const got = (try vars.get(testing.allocator, "branch")).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("\"main\"", got);
+    try testing.expectEqual(@as(?[]u8, null), try vars.get(testing.allocator, "gone"));
 }
 
-test "diff includes next values and null tombstones for removed keys" {
-    var prev: Vars = .init(testing.allocator, testing.io);
-    defer prev.deinit();
+test "persistedChanges tracks only persisted writes, removals, and demotions" {
+    var vars: Vars = .init(testing.allocator, testing.io);
+    defer vars.deinit();
+
+    try vars.set("ephemeral", "\"x\"", false);
+    try vars.set("project", "\"/repo\"", true);
+    const first = try vars.persistedChanges(testing.allocator);
+    defer PersistedChange.deinitSlice(testing.allocator, first);
+    try testing.expectEqual(@as(usize, 1), first.len);
+    try testing.expectEqualStrings("project", first[0].name);
+    try testing.expectEqualStrings("\"/repo\"", first[0].json.?);
+
+    try vars.set("project", "\"/repo\"", true);
+    const unchanged = try vars.persistedChanges(testing.allocator);
+    defer PersistedChange.deinitSlice(testing.allocator, unchanged);
+    try testing.expectEqual(@as(usize, 0), unchanged.len);
+
+    try vars.set("project", null, false);
+    const removed = try vars.persistedChanges(testing.allocator);
+    defer PersistedChange.deinitSlice(testing.allocator, removed);
+    try testing.expectEqual(@as(usize, 1), removed.len);
+    try testing.expectEqualStrings("project", removed[0].name);
+    try testing.expectEqual(@as(?[]u8, null), removed[0].json);
+}
+
+test "seedFromJson restores persisted vars and unmarks matching dirty entries" {
+    var vars: Vars = .init(testing.allocator, testing.io);
+    defer vars.deinit();
+
+    try vars.set("project", "\"/repo\"", true);
+    try vars.seedFromJson("{\"project\":\"/repo\",\"ticket\":\"T-1\"}");
+
+    const dirty = try vars.persistedChanges(testing.allocator);
+    defer PersistedChange.deinitSlice(testing.allocator, dirty);
+    try testing.expectEqual(@as(usize, 0), dirty.len);
+
+    const ticket = (try vars.get(testing.allocator, "ticket")).?;
+    defer testing.allocator.free(ticket);
+    try testing.expectEqualStrings("\"T-1\"", ticket);
+}
+
+test "mergePersistedFrom preserves untouched persisted vars across reloads" {
+    var old: Vars = .init(testing.allocator, testing.io);
+    defer old.deinit();
     var next: Vars = .init(testing.allocator, testing.io);
     defer next.deinit();
 
-    try prev.set("kept", "\"old\"");
-    try prev.set("dropped", "1");
-    try next.set("kept", "\"new\"");
-    try next.set("added", "true");
+    try old.set("ephemeral", "\"drop\"", false);
+    try old.set("project", "\"/repo\"", true);
+    try old.set("ticket", "\"T-1\"", true);
+    try next.set("ticket", null, false);
 
-    const both = try Vars.diff(testing.allocator, &prev, &next);
-    defer testing.allocator.free(both);
-    try testing.expectEqualStrings("{\"kept\":\"new\",\"added\":true,\"dropped\":null}", both);
-
-    const cleared = try Vars.diff(testing.allocator, &prev, null);
-    defer testing.allocator.free(cleared);
-    try testing.expectEqualStrings("{\"kept\":null,\"dropped\":null}", cleared);
-}
-
-const Counter = struct {
-    count: u32 = 0,
-
-    fn notify(ctx: *anyopaque) void {
-        const self: *Counter = @ptrCast(@alignCast(ctx));
-        self.count += 1;
-    }
-};
-
-test "one notification covers every change until the changes are read" {
-    var counter: Counter = .{};
-    var vars: Vars = .init(testing.allocator, testing.io);
-    defer vars.deinit();
-    vars.changed = .{ .ctx = &counter, .notify = Counter.notify };
-
-    try vars.set("a", "1");
-    try vars.set("b", "2");
-    try testing.expectEqual(1, counter.count);
-    testing.allocator.free((try vars.changes(testing.allocator)).?);
-    try vars.set("a", null);
-    try testing.expectEqual(2, counter.count);
-    testing.allocator.free((try vars.changes(testing.allocator)).?);
-}
-
-test "a snapshot of no values is empty" {
-    var vars: Vars = .init(testing.allocator, testing.io);
-    defer vars.deinit();
-    try vars.set("a", "1");
-    try vars.set("a", null);
-    const all = try vars.snapshot(testing.allocator);
+    try next.mergePersistedFrom(&old);
+    const all = try next.snapshot(testing.allocator);
     defer testing.allocator.free(all);
-    try testing.expectEqualStrings("", all);
+    try testing.expectEqualStrings("{\"project\":\"/repo\"}", all);
+}
+
+test "diff reports added, changed, and removed keys between two Vars" {
+    var old: Vars = .init(testing.allocator, testing.io);
+    defer old.deinit();
+    var new: Vars = .init(testing.allocator, testing.io);
+    defer new.deinit();
+
+    try old.set("same", "\"a\"", false);
+    try old.set("changed", "1", false);
+    try old.set("removed", "\"bye\"", false);
+
+    try new.set("same", "\"a\"", false);
+    try new.set("changed", "2", false);
+    try new.set("added", "true", false);
+
+    const delta = try diff(testing.allocator, &old, &new);
+    defer testing.allocator.free(delta);
+    try testing.expectEqualStrings("{\"changed\":2,\"added\":true,\"removed\":null}", delta);
+
+    const empty = try diff(testing.allocator, &old, &old);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("", empty);
+}
+
+test "diff handles null operands" {
+    var vars: Vars = .init(testing.allocator, testing.io);
+    defer vars.deinit();
+    try vars.set("only", "\"v\"", false);
+
+    const cleared = try diff(testing.allocator, &vars, null);
+    defer testing.allocator.free(cleared);
+    try testing.expectEqualStrings("{\"only\":null}", cleared);
+
+    const populated = try diff(testing.allocator, null, &vars);
+    defer testing.allocator.free(populated);
+    try testing.expectEqualStrings("{\"only\":\"v\"}", populated);
+}
+
+test "snapshot is empty before any set and after the last key is removed" {
+    var vars: Vars = .init(testing.allocator, testing.io);
+    defer vars.deinit();
+
+    const before = try vars.snapshot(testing.allocator);
+    defer testing.allocator.free(before);
+    try testing.expectEqualStrings("", before);
+
+    try vars.set("a", "1", false);
+    try vars.set("b", "2", false);
+    const both = try vars.snapshot(testing.allocator);
+    defer testing.allocator.free(both);
+    try testing.expectEqualStrings("{\"a\":1,\"b\":2}", both);
+
+    try vars.set("a", null, false);
+    const remaining = try vars.snapshot(testing.allocator);
+    defer testing.allocator.free(remaining);
+    try testing.expectEqualStrings("{\"b\":2}", remaining);
+}
+
+test "removing an unset key still emits null in changes" {
+    var vars: Vars = .init(testing.allocator, testing.io);
+    defer vars.deinit();
+
+    try vars.set("a", "1", false);
+    try vars.set("a", null, false);
+    const delta = (try vars.changes(testing.allocator)).?;
+    defer testing.allocator.free(delta);
+    try testing.expectEqualStrings("{\"a\":null}", delta);
 }

@@ -134,8 +134,11 @@ pub const Core = struct {
     /// Snapshot of currently attached UIs and their declared actions.
     /// Guarded by `status_lock`.
     attached_uis: []const AttachedUi = &.{},
-    /// The values that extensions publish. Must outlive the core.
+    /// The session variables store. Points to the active extension host's
+    /// `Vars` or `owned_vars` when no host is attached.
     vars: ?*Vars,
+    /// Fallback `Vars` used when no extension host supplies one.
+    owned_vars: Vars,
     /// Runs the functions of extension actions.
     caller: ?actions.Caller,
     next_dialog: std.atomic.Value(u32) = .init(1),
@@ -521,6 +524,8 @@ pub const Core = struct {
         events: []const Notice = &.{},
         /// The values that extensions publish. Must outlive the core.
         vars: ?*Vars = null,
+        /// Persisted variables loaded from a resumed journal as a JSON object.
+        initial_vars: []const u8 = "",
         /// Runs the functions of extension actions.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
@@ -760,8 +765,12 @@ pub const Core = struct {
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
             .vars = options.vars,
+            .owned_vars = .init(gpa, io),
             .caller = options.caller,
         };
+        errdefer self.owned_vars.deinit();
+        if (self.vars == null) self.vars = &self.owned_vars;
+        if (options.initial_vars.len > 0) try self.vars.?.seedFromJson(options.initial_vars);
         self.current_first_place = &self.first_place;
         const root_title = try gpa.dupe(u8, options.title);
         errdefer gpa.free(root_title);
@@ -790,6 +799,7 @@ pub const Core = struct {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
         };
         if (self.vars) |vars| vars.changed = .{ .ctx = self, .notify = published };
+        self.flushPersistedVars();
         if (options.last_request) |last| {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
@@ -1950,6 +1960,7 @@ pub const Core = struct {
         self.drainEvents();
         if (self.caller) |caller| if (caller.set_changed) |set| set(caller.ctx, null);
         if (self.vars) |vars| vars.changed = null;
+        self.owned_vars.deinit();
         owned_mem.deinit(self.gpa, self.attached_uis);
         self.root.deinit();
         self.store.deinit();
@@ -1979,6 +1990,18 @@ pub const Core = struct {
     pub fn published(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .published) catch unreachable;
+    }
+
+    /// Writes pending persisted variable changes to the root session journal.
+    pub fn flushPersistedVars(self: *Core) void {
+        const vars = self.vars orelse return;
+        const journal = self.root.journal orelse return;
+        const pending = vars.persistedChanges(self.gpa) catch return;
+        defer Vars.PersistedChange.deinitSlice(self.gpa, pending);
+        for (pending) |item| {
+            // ziglint-ignore: Z026
+            journal.setVar(item.name, item.json) catch {};
+        }
     }
 
     /// Returns the actions that `agent` can run now, including extension
@@ -3857,10 +3880,10 @@ test "published values reach the UI as they change and in the attach snapshot" {
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        try vars.set("branch", "\"main\"");
+        try vars.set("branch", "\"main\"", false);
         try harness.log.waitFor(.vars, 1);
         try testing.expectEqualStrings("{\"branch\":\"main\"}", lastVars(&harness.log));
-        try vars.set("count", "1");
+        try vars.set("count", "1", false);
         try harness.log.waitFor(.vars, 2);
         try testing.expectEqualStrings("{\"count\":1}", lastVars(&harness.log));
 
@@ -3871,7 +3894,62 @@ test "published values reach the UI as they change and in the attach snapshot" {
         try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", vars_text);
         try harness.sendFrom(next.deliveries(), .detach);
         try next.waitFor(.response, 2);
+
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .vars = true } });
+        try probe.waitFor(.response, 1);
+        const status_resp = probe.events.items[0].response;
+        try testing.expectEqualStrings(
+            "{\"branch\":\"main\",\"count\":1}",
+            status_resp.outcome.result.status.vars.?.text,
+        );
     }
+}
+
+test "persisted vars flush to the session journal and restore via initial_vars" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sid = "20260102T030405-deadbeef";
+    const journal = try testing.allocator.create(Journal);
+    try journal.createDeferred(testing.allocator, io, tmp.dir, sid, "/work");
+    {
+        var vars: Vars = .init(testing.allocator, io);
+        defer vars.deinit();
+        var options = testOptions(&.{});
+        options.vars = &vars;
+        options.journal = journal;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        try vars.set("project", "\"/repo\"", true);
+        try harness.log.waitFor(.vars, 1);
+        try vars.set("ephemeral", "1", false);
+        try harness.log.waitFor(.vars, 2);
+        _ = try journal.user(.{ .text = "hi" }, 10);
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, sid, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try testing.expectEqualStrings("{\"project\":\"/repo\"}", loaded.vars);
+
+    var options = testOptions(&.{});
+    options.initial_vars = loaded.vars;
+    var harness2: Harness = undefined;
+    try harness2.initOptions(io, &.{}, options);
+    defer harness2.deinit();
+
+    var probe: EventLog = .{ .io = io };
+    defer probe.deinit();
+    try harness2.sendFrom(probe.deliveries(), .{ .status = .{ .vars = true } });
+    try probe.waitFor(.response, 1);
+    const status_resp = probe.events.items[0].response;
+    try testing.expectEqualStrings("{\"project\":\"/repo\"}", status_resp.outcome.result.status.vars.?.text);
 }
 
 /// The text of the last vars message that `log` got.

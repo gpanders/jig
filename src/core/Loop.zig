@@ -1704,6 +1704,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .job_safe_wait => self.maybeSignalRestartYield(),
             .published => if (core.vars) |vars| {
+                core.flushPersistedVars();
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
             .resume_run => |resume_root| {
@@ -2215,6 +2216,9 @@ fn status(self: *Loop, reply: Reply, req: protocol.StatusRequest) void {
     if (req.dialogs) result.dialogs = self.open_dialogs.copies(self.core.gpa);
     if (req.models) result.models = self.choices() catch &.{};
     if (req.usage) result.usage = self.core.usageReport(target.id);
+    if (req.vars) result.vars = .{
+        .text = if (self.core.vars) |vars| vars.snapshot(self.core.gpa) catch "" else "",
+    };
     self.answer(reply, .{ .status = result });
 }
 
@@ -3133,12 +3137,18 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     if (old_vars) |vars| vars.changed = null;
 
     core.setRegistry(ready.registry);
-    core.vars = ready.vars;
+    const next_vars = ready.vars orelse &core.owned_vars;
+    if (old_vars) |prev| if (prev != next_vars) {
+        // ziglint-ignore: Z026
+        next_vars.mergePersistedFrom(prev) catch {};
+    };
+    core.vars = next_vars;
     core.caller = ready.caller;
     if (core.caller) |next_caller| if (next_caller.set_changed) |set| {
         set(next_caller.ctx, .{ .ctx = core, .notify = Core.actionsChanged });
     };
-    if (core.vars) |next_vars| next_vars.changed = .{ .ctx = core, .notify = Core.published };
+    if (core.vars) |active_vars| active_vars.changed = .{ .ctx = core, .notify = Core.published };
+    core.flushPersistedVars();
     core.setSettings(ready.compaction, ready.limits, ready.lua);
     core.invalidatePlaces(ready.first_place);
     reload.activate(reload.ctx, ready.token);

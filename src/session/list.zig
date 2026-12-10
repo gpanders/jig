@@ -42,6 +42,8 @@ pub const Entry = struct {
     mtime_ms: i64,
     title: []const u8 = "",
     preview: []const u8,
+    /// Session variables encoded as a JSON object, or empty when none.
+    vars: []const u8 = "",
     /// True if an exclusive lock is held on the session's journal file.
     locked: bool,
     /// Unix socket path of a live core serving this session, if any.
@@ -70,6 +72,7 @@ pub const Known = struct {
     cwd: []const u8,
     title: []const u8 = "",
     preview: []const u8 = "",
+    vars: []const u8 = "",
     state: LiveState,
     socket: ?[]const u8 = null,
 };
@@ -112,6 +115,7 @@ pub fn list(
                 .mtime_ms = summary.mtime_ms,
                 .title = summary.title,
                 .preview = summary.preview,
+                .vars = summary.vars,
                 .locked = summary.locked,
             });
             moved += 1;
@@ -129,7 +133,6 @@ pub fn list(
         const cores = try runtime.liveCores(arena, io, parent);
         for (cores) |core| {
             if (hasKnown(known, core.id)) {
-                // Record the socket path if the known entry did not already carry one.
                 if (findIndex(entries.items, core.id)) |idx| {
                     if (entries.items[idx].socket == null) {
                         entries.items[idx].socket = try gpa.dupe(u8, core.socket);
@@ -137,14 +140,16 @@ pub fn list(
                 }
                 continue;
             }
-            const info = probeSocket(gpa, io, core.socket) orelse continue;
-            defer info.deinit(gpa);
+            const status = probeStatus(gpa, io, core.socket, .{ .vars = true }) orelse continue;
+            defer status.deinit(gpa);
+            const info = status.session;
             const id = if (info.id.len > 0) info.id else core.id;
             try mergeLive(gpa, arena, io, &entries, canonical_filter, now_ms, .{
                 .id = id,
                 .cwd = info.cwd,
                 .title = info.title,
                 .preview = info.preview,
+                .vars = if (status.vars) |v| v.text else "",
                 .state = .fromInfo(info),
                 .socket = core.socket,
             });
@@ -197,6 +202,11 @@ fn mergeLive(
             gpa.free(entry.preview);
             entry.preview = copy;
         }
+        if (item.vars.len > 0) {
+            const copy = try gpa.dupe(u8, item.vars);
+            if (entry.vars.len > 0) gpa.free(entry.vars);
+            entry.vars = copy;
+        }
         return;
     }
     if (canonical_filter) |wanted| {
@@ -212,6 +222,8 @@ fn mergeLive(
     errdefer gpa.free(title);
     const preview = try gpa.dupe(u8, item.preview);
     errdefer gpa.free(preview);
+    const vars = try gpa.dupe(u8, item.vars);
+    errdefer gpa.free(vars);
     const socket: ?[]const u8 = if (item.socket) |sock| try gpa.dupe(u8, sock) else null;
     errdefer if (socket) |sock| gpa.free(sock);
     try entries.append(gpa, .{
@@ -220,6 +232,7 @@ fn mergeLive(
         .mtime_ms = now_ms,
         .title = title,
         .preview = preview,
+        .vars = vars,
         .locked = false,
         .socket = socket,
         .live = item.state,
@@ -240,15 +253,25 @@ fn entryOrder(_: void, a: Entry, b: Entry) bool {
 
 const probe_timeout_ms = 250;
 
-/// Connects to `socket_path`, sends a single `status` request, and returns the
-/// parsed `SessionInfo`. Returns null if the core is unreachable or slow.
-pub fn probeSocket(gpa: Allocator, io: Io, socket_path: []const u8) ?protocol.SessionInfo {
+/// Connects to `socket_path`, sends a single `status` request with `req`, and
+/// returns the parsed `Status`. Returns null if the core is unreachable or slow.
+pub fn probeStatus(gpa: Allocator, io: Io, socket_path: []const u8, req: protocol.StatusRequest) ?protocol.Status {
     const address = runtime.unixAddress(socket_path) catch return null;
     const stream = address.connect(io) catch return null;
     defer stream.close(io);
     var timer = io.concurrent(hangUpLate, .{ io, stream }) catch return null;
     defer timer.cancel(io);
-    return askStatus(gpa, io, stream);
+    return askStatus(gpa, io, stream, req);
+}
+
+/// Connects to `socket_path`, sends a single `status` request, and returns the
+/// parsed `SessionInfo`. Returns null if the core is unreachable or slow.
+pub fn probeSocket(gpa: Allocator, io: Io, socket_path: []const u8) ?protocol.SessionInfo {
+    var result = probeStatus(gpa, io, socket_path, .{}) orelse return null;
+    const info = result.session;
+    result.session = .{};
+    result.deinit(gpa);
+    return info;
 }
 
 /// Shuts `stream` down after the probe timeout, which ends a read that waits on it.
@@ -258,10 +281,15 @@ fn hangUpLate(io: Io, stream: Io.net.Stream) void {
     stream.shutdown(io, .both) catch {};
 }
 
-fn askStatus(gpa: Allocator, io: Io, stream: Io.net.Stream) ?protocol.SessionInfo {
-    var write_buf: [128]u8 = undefined;
+fn askStatus(
+    gpa: Allocator,
+    io: Io,
+    stream: Io.net.Stream,
+    req: protocol.StatusRequest,
+) ?protocol.Status {
+    var write_buf: [256]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
-    wire.writeRequest(&writer.interface, .{ .id = 0, .method = .{ .status = .{} } }) catch return null;
+    wire.writeRequest(&writer.interface, .{ .id = 0, .method = .{ .status = req } }) catch return null;
     writer.interface.flush() catch return null;
 
     var read_buf: [4096]u8 = undefined;
@@ -276,13 +304,7 @@ fn askStatus(gpa: Allocator, io: Io, stream: Io.net.Stream) ?protocol.SessionInf
     switch (message) {
         .response => |resp| switch (resp.outcome) {
             .result => |res| switch (res) {
-                .status => |result| {
-                    var rest = result;
-                    const info = rest.session;
-                    rest.session = .{};
-                    rest.deinit(gpa);
-                    return info;
-                },
+                .status => |result| return result,
                 else => {
                     message.deinit(gpa);
                     return null;

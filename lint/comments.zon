@@ -42,7 +42,6 @@
         .{ .path = "session/Journal.zig", .lines = 10 },
         .{ .path = "session/Store.zig", .lines = 2 },
         .{ .path = "session/dirs.zig", .lines = 25 },
-        .{ .path = "session/list.zig", .lines = 1 },
         .{ .path = "testing.zig", .lines = 2 },
         .{ .path = "tools/bash.zig", .lines = 30 },
         .{ .path = "tools/bash/OutputFile.zig", .lines = 2 },

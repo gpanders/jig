@@ -6592,7 +6592,7 @@ fn varNewIndex(state_or_null: ?State) callconv(.c) c_int {
     if (c.lua_type(state, 2) != c.LUA_TSTRING) lua.raise(state, "jig.var: a name must be a string", .{});
     const name = lua.string(state, 2).?;
     const json = if (c.lua_type(state, 3) == c.LUA_TNIL) null else encode(state, host.jobArena(), 3, "jig.var");
-    host.vars.set(name, json) catch outOfMemory(state);
+    host.vars.set(name, json, false) catch outOfMemory(state);
     c.lua_settop(state, 3);
     c.lua_rawset(state, c.lua_upvalueindex(2));
     return 0;

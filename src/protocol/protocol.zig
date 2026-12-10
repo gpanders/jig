@@ -406,6 +406,8 @@ pub const StatusRequest = struct {
     models: bool = false,
     /// Whether the result holds the usage report for `agent`.
     usage: bool = false,
+    /// Whether the result holds the session variables object.
+    vars: bool = false,
 };
 
 /// The result of `status`.
@@ -417,6 +419,7 @@ pub const Status = struct {
     dialogs: ?[]const Dialog = null,
     models: ?[]const Session.Choice = null,
     usage: ?UsageReport = null,
+    vars: ?Json = null,
 
     pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
