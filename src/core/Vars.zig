@@ -61,6 +61,13 @@ pub fn deinit(self: *Vars) void {
     self.* = undefined;
 }
 
+/// Installs or clears the change notification callback under `self.lock`.
+pub fn setChanged(self: *Vars, changed: ?Changed) void {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    self.changed = changed;
+}
+
 /// Sets `name` to the JSON text `json`, or removes it when `json` is null.
 /// When `persist` is true, records the change for journal persistence.
 pub fn set(self: *Vars, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {

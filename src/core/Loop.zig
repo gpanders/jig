@@ -1212,8 +1212,6 @@ pub const Node = struct {
     resume_on_restart: bool = false,
     /// Whether this restored child agent must resume once startup completes.
     pending_resume: bool = false,
-    /// Whether this agent's `session.place` should be refreshed before its next turn.
-    pending_place_refresh: bool = false,
     activity_text: ?[]const u8 = null,
     retry: ?protocol.Retry = null,
     /// The activity that its last `activity` reported.
@@ -1672,10 +1670,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 const moved = self.moving.?;
                 self.moving = null;
-                if (moved.pending_place_refresh) {
-                    moved.pending_place_refresh = false;
-                    if (moved.session) |session| session.refreshPlace();
-                }
+                _ = ensureFreshPlace(moved);
                 if (!self.stopping and !moved.manual_compact) {
                     if (moved.queued.items.len > 0) {
                         self.advanceAgent(moved, .{ .prompted = @intCast(moved.queued.items.len) });
@@ -3149,9 +3144,9 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     }
 
     const core = self.core;
-    const old_vars = core.vars;
+    const old_vars = core.currentVars();
     if (core.caller) |old_caller| if (old_caller.set_changed) |set| set(old_caller.ctx, null);
-    if (old_vars) |vars| vars.changed = null;
+    if (old_vars) |vars| vars.setChanged(null);
 
     core.setRegistry(ready.registry);
     const next_vars = ready.vars orelse &core.owned_vars;
@@ -3159,12 +3154,12 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
         // ziglint-ignore: Z026
         next_vars.mergePersistedFrom(prev) catch {};
     };
-    core.vars = next_vars;
+    _ = core.swapVars(next_vars);
     core.caller = ready.caller;
     if (core.caller) |next_caller| if (next_caller.set_changed) |set| {
         set(next_caller.ctx, .{ .ctx = core, .notify = Core.actionsChanged });
     };
-    if (core.vars) |active_vars| active_vars.changed = .{ .ctx = core, .notify = Core.published };
+    next_vars.setChanged(.{ .ctx = core, .notify = Core.published });
     core.flushPersistedVars();
     core.setSettings(ready.compaction, ready.limits, ready.lua);
     core.invalidatePlaces(ready.first_place);
@@ -3174,11 +3169,8 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     self.tree.list.lockPointers();
     defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| {
-        if (agent.session == null or agent.isActive() or agent.compacting or self.moving == agent) {
-            agent.pending_place_refresh = true;
-        } else if (agent.session) |session| {
-            agent.pending_place_refresh = false;
-            session.refreshPlace();
+        if (agent.session != null and !agent.isActive() and !agent.compacting and self.moving != agent) {
+            _ = ensureFreshPlace(agent);
         }
     }
 
@@ -3200,6 +3192,13 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     self.answer(event.reply, .{ .restart = .{ .outcome = .reloaded } });
 }
 
+fn ensureFreshPlace(agent: *Node) bool {
+    const session = agent.session orelse return false;
+    if (!session.place.isStale()) return true;
+    session.refreshPlace() catch return false;
+    return !session.place.isStale();
+}
+
 fn maybeReclaimReload(self: *Loop) void {
     if (!self.has_retired_reload or !self.atSafePoint()) return;
     const reload = self.core.reload orelse {
@@ -3214,16 +3213,9 @@ fn maybeReclaimReload(self: *Loop) void {
     defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| {
         const session = agent.session orelse return;
-        if (agent.pending_place_refresh or session.place.stale) {
-            session.refreshPlace();
-            if (session.place.stale) {
-                agent.pending_place_refresh = true;
-                return;
-            }
-            agent.pending_place_refresh = false;
-        }
+        if (!ensureFreshPlace(agent)) return;
         session.pruneStaleLeft();
-        assert(!session.place.stale);
+        assert(!session.place.isStale());
     }
     if (reclaim(reload.ctx)) self.has_retired_reload = false;
 }
@@ -4649,6 +4641,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.cwd = child_cwd;
     child.active_ms = std.Io.Clock.real.now(core.io).toMilliseconds();
     session.out = child.directSink();
+    _ = ensureFreshPlace(child);
     const added = wire.own(protocol.AgentSnapshot, core.gpa, snapshotOf(child)) catch {
         core.gpa.free(child.title);
         core.gpa.free(child.cwd);
@@ -4962,11 +4955,8 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         .run_hooks => |hooks| switch (hooks) {
             .start => {
                 if (!core.currentRegistry().hasRunStart()) return .{ .hooks_ran = .start };
+                _ = ensureFreshPlace(agent);
                 const session = agent.session.?;
-                if (agent.pending_place_refresh) {
-                    agent.pending_place_refresh = false;
-                    session.refreshPlace();
-                }
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
                 return null;
@@ -4975,11 +4965,8 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 if (agent.machine.out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 }
+                _ = ensureFreshPlace(agent);
                 const session = agent.session.?;
-                if (agent.pending_place_refresh) {
-                    agent.pending_place_refresh = false;
-                    session.refreshPlace();
-                }
                 const run = session.metadata();
                 self.workers.start(core.io, workBeforeEnd, .{ core, agent, session.notifier(), run }) catch {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
@@ -4988,11 +4975,8 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             },
             .end => {
                 if (!core.currentRegistry().hasRunEnd()) return .{ .hooks_ran = .end };
+                _ = ensureFreshPlace(agent);
                 const session = agent.session.?;
-                if (agent.pending_place_refresh) {
-                    agent.pending_place_refresh = false;
-                    session.refreshPlace();
-                }
                 const args = .{ core, agent, session.notifier(), session.metadata() };
                 self.workers.start(core.io, workEnd, args) catch return .{ .hooks_ran = .end };
                 return null;
@@ -5046,10 +5030,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             },
         },
         .quiesced => {
-            if (agent.pending_place_refresh) {
-                agent.pending_place_refresh = false;
-                if (agent.session) |session| session.refreshPlace();
-            }
+            _ = ensureFreshPlace(agent);
             self.quiesced(agent);
         },
         .run => |run_cmd| {
@@ -5067,10 +5048,7 @@ fn executeRun(
 ) ?Agent.Event {
     switch (command) {
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
-            if (command == .prepare and agent.pending_place_refresh) {
-                agent.pending_place_refresh = false;
-                if (agent.session) |session| session.refreshPlace();
-            }
+            if (command == .prepare) _ = ensureFreshPlace(agent);
             if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
@@ -5213,6 +5191,7 @@ fn restore(returned: Returned) void {
     returned.agent.session = returned.session;
     returned.session.flushTitle();
     returned.agent.flushDisplays();
+    _ = ensureFreshPlace(returned.agent);
 }
 
 fn worker(agent: *Node, session: *Session, command: Run.Command) void {

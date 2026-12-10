@@ -58,8 +58,9 @@ journal: ?*Journal = null,
 unrecorded: std.atomic.Value(bool) = .init(false),
 journaled: ?struct { model: []const u8, wanted: protocol.Level } = null,
 /// The working directory that the journal holds last. Null until the first
-/// request, which takes the directory where the session began.
-journaled_cwd: ?[]const u8 = null,
+/// request, which takes the directory where the session began. Owned by
+/// `core.gpa`.
+journaled_cwd: ?[]u8 = null,
 /// The context of the last request, or a guess after a compaction.
 context_tokens: u64 = 0,
 used: meter.Used = .{},
@@ -244,7 +245,7 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     if (saved_cwd) |cwd| {
         // ziglint-ignore: Z026
         self.moveTo(cwd) catch {};
-        self.journaled_cwd = self.place.cwd;
+        self.setJournaledCwd(self.place.cwd);
     }
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
@@ -329,6 +330,7 @@ pub fn deinit(self: *Session) void {
     meter.freeUsed(gpa, &self.used);
     if (self.last) |last| gpa.free(last.model);
     self.seen.deinit();
+    if (self.journaled_cwd) |cwd| gpa.free(cwd);
     gpa.free(self.title);
     self.useFile(null);
     self.memory.deinit();
@@ -970,15 +972,22 @@ fn recordSelection(self: *Session, now: Core.Chosen) void {
     self.keep(journal.selection(now.name, now.selection.wanted));
 }
 
+fn setJournaledCwd(self: *Session, cwd: []const u8) void {
+    const gpa = self.core.gpa;
+    const copy = gpa.dupe(u8, cwd) catch return;
+    if (self.journaled_cwd) |prev| gpa.free(prev);
+    self.journaled_cwd = copy;
+}
+
 fn recordCwd(self: *Session) void {
     const cwd = self.place.cwd;
     const last = self.journaled_cwd orelse {
-        self.journaled_cwd = cwd;
+        self.setJournaledCwd(cwd);
         return;
     };
     if (std.mem.eql(u8, last, cwd)) return;
     const journal = self.recorder() orelse return;
-    self.journaled_cwd = cwd;
+    self.setJournaledCwd(cwd);
     self.keep(journal.changeDir(cwd));
 }
 
@@ -1588,25 +1597,26 @@ fn realPathOf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]
 pub fn restoreCwd(self: *Session, cwd: []const u8) !void {
     if (std.mem.eql(u8, cwd, self.place.cwd)) return;
     const dir = std.Io.Dir.cwd().openDir(self.core.io, cwd, .{}) catch |err| {
-        self.journaled_cwd = self.memory.allocator().dupe(u8, cwd) catch null;
+        self.setJournaledCwd(cwd);
         return err;
     };
     dir.close(self.core.io);
     try self.moveTo(cwd);
-    self.journaled_cwd = self.place.cwd;
+    self.setJournaledCwd(self.place.cwd);
 }
 
 /// Moves the session to `cwd` while it does not run. A session with no file
 /// yet keeps the new directory in its header.
 pub fn enter(self: *Session, cwd: []const u8) !void {
-    const before = self.place.cwd;
+    const before = self.core.gpa.dupe(u8, self.place.cwd) catch null;
+    defer if (before) |b| self.core.gpa.free(b);
     try self.moveTo(cwd);
     const journal = self.journal orelse return;
     if (journal.isPending()) {
         try journal.changeDir(self.place.cwd);
-        self.journaled_cwd = self.place.cwd;
+        self.setJournaledCwd(self.place.cwd);
     } else if (self.journaled_cwd == null) {
-        self.journaled_cwd = before;
+        if (before) |b| self.setJournaledCwd(b);
     }
 }
 
@@ -1615,15 +1625,15 @@ const left_places_max = 64;
 /// Moves the session to the place of the directory `cwd`. It keeps a bounded
 /// history of recently left places until the session ends.
 pub fn moveTo(self: *Session, cwd: []const u8) !void {
-    if (std.mem.eql(u8, self.place.cwd, cwd)) return;
+    if (!self.place.isStale() and std.mem.eql(u8, self.place.cwd, cwd)) return;
     try self.swapPlace(cwd);
 }
 
 /// Replaces `self.place` with a fresh place for its current working directory,
 /// retaining the previous place in `self.left` for any active background jobs
 /// and updating `self.seen.cwd`.
-pub fn refreshPlace(self: *Session) void {
-    self.swapPlace(self.place.cwd) catch {}; // ziglint-ignore: Z026
+pub fn refreshPlace(self: *Session) !void {
+    try self.swapPlace(self.place.cwd);
 }
 
 /// Releases and removes stale places retained in `self.left`. Call only when
@@ -1637,7 +1647,7 @@ pub fn pruneStaleLeft(self: *Session) void {
         defer core.status_lock.unlock(core.io);
         var i: usize = 0;
         while (i < self.left.items.len) {
-            if (self.left.items[i].stale) {
+            if (self.left.items[i].isStale()) {
                 dropped[count] = self.left.orderedRemove(i);
                 count += 1;
             } else {

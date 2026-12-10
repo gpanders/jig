@@ -236,17 +236,33 @@ pub const SessionEnv = struct {
         read.insert(.skills);
         for (skill_found.notices) |text| try problems.append(arena, .{ .source = .skills, .text = text });
 
-        built.source = self.prompt_source.*;
-        built.source.cwd = owned_cwd;
-        built.source.context = try dupeStrings(arena, self.prompt_source.context);
-        built.source.skills = skill_dirs;
-        built.source.agents = try agents.section(arena, found.definitions);
-        built.source.sandbox = "";
+        const agents_section = try agents.section(arena, found.definitions);
+        const context_files = try dupeStrings(arena, self.prompt_source.context);
+        const config_dir = if (self.prompt_source.config_dir) |dir| try arena.dupe(u8, dir) else null;
+        const docs_dir = try arena.dupe(u8, self.prompt_source.docs);
+        var sandbox_desc: []const u8 = "";
         if (try self.limitsFor(arena, owned_cwd, &problems)) |limits| {
             read.insert(.sandbox_rules);
             built.limits = limits;
-            built.source.sandbox = try limits.policy.describe(arena);
+            sandbox_desc = try limits.policy.describe(arena);
         }
+        var built_source: system_prompt.Source = undefined;
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(system_prompt.Source))) |tag| {
+            const name = @tagName(tag);
+            @field(built_source, name) = switch (tag) {
+                .io => self.prompt_source.io,
+                .cwd => owned_cwd,
+                .config_dir => config_dir,
+                .context => context_files,
+                .context_cache => self.prompt_source.context_cache,
+                .skills => skill_dirs,
+                .skill_cache => self.prompt_source.skill_cache,
+                .agents => agents_section,
+                .docs => docs_dir,
+                .sandbox => sandbox_desc,
+            };
+        }
+        built.source = built_source;
         built.kinds = .{ .definitions = found.definitions, .root_agent = found.root };
         built.place = .{
             .cwd = owned_cwd,
@@ -755,7 +771,7 @@ pub const Reloader = struct {
         registry: Registry = undefined,
         prompt_source: system_prompt.Source = undefined,
         agent_kinds: tools.agent.Agents = .{},
-        first_place: Place = undefined,
+        first_place: Place = .{ .cwd = "" },
         shim_rules: shims.Rules = .{},
         skill_specs: []const []const u8 = &.{},
         agent_settings: []const agents.Named = &.{},
@@ -772,11 +788,13 @@ pub const Reloader = struct {
         }
 
         fn destroy(self: *Generation, gpa: std.mem.Allocator) void {
+            std.debug.assert(self.first_place.users == 0);
             if (self.host) |h| {
                 self.stopHost();
                 h.destroy();
             }
             self.arena.deinit();
+            self.* = undefined;
             gpa.destroy(self);
         }
     };
@@ -961,10 +979,10 @@ pub const Reloader = struct {
         const self: *Reloader = @ptrCast(@alignCast(ctx));
         const gen: *Generation = @ptrCast(@alignCast(token));
         if (self.active_gen) |prev| {
-            if (prev.host) |h| h.stopTimers();
+            if (prev.host) |h| h.beginStopTimers();
             self.retired.appendAssumeCapacity(prev);
         } else if (self.initial_host) |h| {
-            h.stopTimers();
+            h.beginStopTimers();
         }
         self.active_gen = gen;
         const core = self.core.?;
@@ -986,9 +1004,20 @@ pub const Reloader = struct {
             const policies: *shims.Policies = @ptrCast(@alignCast(set.decider.ctx));
             if (policies.inFlight() > 0) return false;
         }
-        for (self.retired.items) |gen| gen.destroy(self.gpa);
-        self.retired.clearRetainingCapacity();
-        return true;
+        if (self.initial_host) |h| if (!h.timersIdle()) return false;
+        const core = self.core.?;
+        var i: usize = 0;
+        while (i < self.retired.items.len) {
+            const gen = self.retired.items[i];
+            const timers_idle = if (gen.host) |h| h.timersIdle() else true;
+            if (core.placeUsers(&gen.first_place) == 0 and timers_idle) {
+                _ = self.retired.swapRemove(i);
+                gen.destroy(self.gpa);
+            } else {
+                i += 1;
+            }
+        }
+        return self.retired.items.len == 0;
     }
 
     fn discard(ctx: *anyopaque, token: *anyopaque) void {

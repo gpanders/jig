@@ -798,7 +798,7 @@ pub const Core = struct {
         if (self.caller) |caller| if (caller.set_changed) |set| {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
         };
-        if (self.vars) |vars| vars.changed = .{ .ctx = self, .notify = published };
+        if (self.vars) |vars| vars.setChanged(.{ .ctx = self, .notify = published });
         self.flushPersistedVars();
         if (options.last_request) |last| {
             const total = last.usage.total();
@@ -1421,12 +1421,33 @@ pub const Core = struct {
         self.jobs.setMaxRunning(next_limits.jobs);
     }
 
+    pub fn currentVars(self: *Core) ?*Vars {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return self.vars;
+    }
+
+    pub fn swapVars(self: *Core, next: ?*Vars) ?*Vars {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const old = self.vars;
+        self.vars = next;
+        return old;
+    }
+
     pub fn invalidatePlaces(self: *Core, next_first: *Place) void {
         self.places_lock.lockUncancelable(self.io);
         defer self.places_lock.unlock(self.io);
-        self.current_first_place.stale = true;
+        self.current_first_place.markStale();
         self.current_first_place = next_first;
-        for (self.places.items) |place| place.stale = true;
+        for (self.places.items) |place| place.markStale();
+    }
+
+    /// Returns the number of active references to `place`.
+    pub fn placeUsers(self: *Core, place: *const Place) u32 {
+        self.places_lock.lockUncancelable(self.io);
+        defer self.places_lock.unlock(self.io);
+        return place.users;
     }
 
     /// Returns the place for `cwd` with its reference count incremented.
@@ -1435,7 +1456,7 @@ pub const Core = struct {
         self.places_lock.lockUncancelable(self.io);
         defer self.places_lock.unlock(self.io);
         const found = for (self.places.items) |place| {
-            if (!place.stale and std.mem.eql(u8, place.cwd, cwd)) break place;
+            if (!place.isStale() and std.mem.eql(u8, place.cwd, cwd)) break place;
         } else if (self.place_builder == null or std.mem.eql(u8, self.current_first_place.cwd, cwd))
             self.current_first_place
         else blk: {
@@ -1960,7 +1981,7 @@ pub const Core = struct {
         while (self.inbox.take(self.io)) |incoming| incoming.deinit(self.gpa);
         self.drainEvents();
         if (self.caller) |caller| if (caller.set_changed) |set| set(caller.ctx, null);
-        if (self.vars) |vars| vars.changed = null;
+        if (self.currentVars()) |vars| vars.setChanged(null);
         self.owned_vars.deinit();
         owned_mem.deinit(self.gpa, self.attached_uis);
         self.root.deinit();
@@ -1995,7 +2016,7 @@ pub const Core = struct {
 
     /// Writes pending persisted variable changes to the root session journal.
     pub fn flushPersistedVars(self: *Core) void {
-        const vars = self.vars orelse return;
+        const vars = self.currentVars() orelse return;
         const journal = self.root.journal orelse return;
         const pending = vars.persistedChanges(self.gpa) catch return;
         defer Vars.PersistedChange.deinitSlice(self.gpa, pending);
@@ -2753,7 +2774,7 @@ pub const Core = struct {
 
     fn luaVarsGet(ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]u8 {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const vars = self.vars orelse return null;
+        const vars = self.currentVars() orelse return null;
         return vars.get(arena, name);
     }
 
@@ -2764,13 +2785,13 @@ pub const Core = struct {
         persist: bool,
     ) std.mem.Allocator.Error!void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const vars = self.vars orelse return;
+        const vars = self.currentVars() orelse return;
         try vars.set(name, json, persist);
     }
 
     fn luaVarsList(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const vars = self.vars orelse return arena.alloc(u8, 0);
+        const vars = self.currentVars() orelse return arena.alloc(u8, 0);
         return vars.snapshot(arena);
     }
 
@@ -8962,14 +8983,14 @@ test "Session.refreshPlace retains the old place in left and updates seen.cwd" {
         const old = harness.core.root.place;
         var next_place: Place = .{ .cwd = "/tmp/refreshed-place" };
         harness.core.invalidatePlaces(&next_place);
-        harness.core.root.refreshPlace();
+        try testing.expect(old.isStale());
+        try harness.core.root.refreshPlace();
 
         try testing.expect(harness.core.root.place == &next_place);
         try testing.expectEqualStrings("/tmp/refreshed-place", harness.core.root.seen.cwd);
         try testing.expectEqual(1, harness.core.root.left.items.len);
         try testing.expect(harness.core.root.left.items[0] == old);
 
-        old.stale = true;
         harness.core.root.pruneStaleLeft();
         try testing.expectEqual(0, harness.core.root.left.items.len);
     }
@@ -8980,32 +9001,107 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = sim.io(0);
+        const Gen = struct {
+            const Self = @This();
+            arena: std.heap.ArenaAllocator,
+            agents_set: tools.agent.Agents = .{},
+            place: Place = .{ .cwd = "" },
+
+            fn create(gpa: std.mem.Allocator, index: usize) !*Self {
+                const self = try gpa.create(Self);
+                errdefer gpa.destroy(self);
+                self.* = .{ .arena = .init(gpa) };
+                errdefer self.arena.deinit();
+                const a = self.arena.allocator();
+                const cwd = try a.print("/tmp/reloaded-{d}", .{index});
+                const model = try a.print("gen-{d}-model", .{index});
+                self.agents_set = .{ .root_agent = .{ .name = "default", .description = "", .model = model } };
+                self.place = .{ .cwd = cwd, .agents = &self.agents_set };
+                return self;
+            }
+
+            fn destroy(self: *Self, gpa: std.mem.Allocator) void {
+                std.debug.assert(self.place.users == 0);
+                self.arena.deinit();
+                self.* = undefined;
+                gpa.destroy(self);
+            }
+        };
+
+        const HookSpy = struct {
+            const Self = @This();
+            gpa: std.mem.Allocator,
+            last_cwd: ?[]u8 = null,
+            last_model: ?[]u8 = null,
+
+            fn deinit(self: *Self) void {
+                if (self.last_cwd) |s| self.gpa.free(s);
+                if (self.last_model) |s| self.gpa.free(s);
+                self.* = undefined;
+            }
+
+            fn runStart(
+                ctx: ?*anyopaque,
+                run: tools.Context.Metadata,
+                _: ?*const Latch,
+                _: *Diagnostics,
+            ) anyerror!void {
+                const self: *Self = @ptrCast(@alignCast(ctx.?));
+                if (self.last_cwd) |s| self.gpa.free(s);
+                self.last_cwd = if (run.cwd) |cwd| try self.gpa.dupe(u8, cwd) else null;
+                if (self.last_model) |s| self.gpa.free(s);
+                self.last_model = if (run.agent) |def|
+                    if (def.model) |m| try self.gpa.dupe(u8, m) else null
+                else
+                    null;
+            }
+        };
+
         const TrackingReload = struct {
             const Self = @This();
+            gpa: std.mem.Allocator,
             registry: *const Registry,
-            places: [2]Place = .{ .{ .cwd = "/tmp/reloaded-1" }, .{ .cwd = "/tmp/reloaded-2" } },
+            active: ?*Gen = null,
+            retired: std.ArrayList(*Gen) = .empty,
             activated: usize = 0,
             reclaimed: usize = 0,
 
+            fn deinit(self: *Self) void {
+                if (self.active) |g| g.destroy(self.gpa);
+                for (self.retired.items) |g| g.destroy(self.gpa);
+                self.retired.deinit(self.gpa);
+                self.* = undefined;
+            }
+
             fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
                 const self: *Self = @ptrCast(@alignCast(ctx));
-                const idx = @min(self.activated, self.places.len - 1);
+                try self.retired.ensureUnusedCapacity(self.gpa, 1);
+                const gen = try Gen.create(self.gpa, self.activated + 1);
                 return .{ .ready = .{
-                    .token = self,
+                    .token = gen,
                     .registry = self.registry,
-                    .first_place = &self.places[idx],
+                    .first_place = &gen.place,
                 } };
             }
 
-            fn activate(ctx: *anyopaque, _: *anyopaque) void {
+            fn activate(ctx: *anyopaque, token: *anyopaque) void {
                 const self: *Self = @ptrCast(@alignCast(ctx));
+                const gen: *Gen = @ptrCast(@alignCast(token));
+                if (self.active) |prev| self.retired.appendAssumeCapacity(prev);
+                self.active = gen;
                 self.activated += 1;
             }
 
-            fn discard(_: *anyopaque, _: *anyopaque) void {}
+            fn discard(ctx: *anyopaque, token: *anyopaque) void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                const gen: *Gen = @ptrCast(@alignCast(token));
+                gen.destroy(self.gpa);
+            }
 
             fn reclaim(ctx: *anyopaque) bool {
                 const self: *Self = @ptrCast(@alignCast(ctx));
+                for (self.retired.items) |gen| gen.destroy(self.gpa);
+                self.retired.clearRetainingCapacity();
                 self.reclaimed += 1;
                 return true;
             }
@@ -9013,9 +9109,13 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
+        var spy: HookSpy = .{ .gpa = testing.allocator };
+        defer spy.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.hook(.{ .name = "spy", .ctx = &spy, .run_start = HookSpy.runStart });
         const reg = builder.registry();
-        var tracker: TrackingReload = .{ .registry = &reg };
+        var tracker: TrackingReload = .{ .gpa = testing.allocator, .registry = &reg };
+        defer tracker.deinit();
         var options = testOptions(&.{});
         options.registry = &reg;
         options.reload = .{
@@ -9029,6 +9129,7 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         try harness.initOptions(io, &.{
             .{ .text = &.{"busy"}, .hold = true },
             .{ .text = &.{"busy2"}, .hold = true },
+            .{ .text = &.{"after-reclaim"} },
         }, options);
         defer harness.deinit();
 
@@ -9044,8 +9145,8 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         try harness.waitIdle("");
         _ = try harness.roundTrip(.{ .status = .{} });
         try testing.expectEqual(1, tracker.reclaimed);
-        try testing.expect(initial_place.stale);
-        try testing.expect(harness.core.root.place == &tracker.places[0]);
+        try testing.expect(initial_place.isStale());
+        try testing.expect(harness.core.root.place == &tracker.active.?.place);
         try testing.expectEqual(0, harness.core.root.left.items.len);
 
         harness.script.released.reset();
@@ -9060,10 +9161,71 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         try harness.waitIdle("");
         _ = try harness.roundTrip(.{ .status = .{} });
         try testing.expectEqual(2, tracker.reclaimed);
-        try testing.expect(tracker.places[0].stale);
-        try testing.expect(harness.core.root.place == &tracker.places[1]);
+        try testing.expect(harness.core.root.place == &tracker.active.?.place);
         try testing.expectEqual(0, harness.core.root.left.items.len);
+
+        try harness.run("go3");
+        try testing.expectEqualStrings("/tmp/reloaded-2", spy.last_cwd.?);
+        try testing.expectEqualStrings("gen-2-model", spy.last_model.?);
     }
+}
+
+test "Session.journaled_cwd stays valid after reload frees a built Place" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "a", .default_dir);
+    try tmp.dir.createDir(io, "b", .default_dir);
+
+    var a_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const a_dir = try tmp.dir.openDir(io, "a", .{});
+    defer a_dir.close(io);
+    const a_real = a_buf[0..try a_dir.realPath(io, &a_buf)];
+
+    var b_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const b_dir = try tmp.dir.openDir(io, "b", .{});
+    defer b_dir.close(io);
+    const b_real = b_buf[0..try b_dir.realPath(io, &b_buf)];
+
+    const PlaceMaker = struct {
+        const Self = @This();
+        gpa: std.mem.Allocator,
+        fn build(raw: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const place = try self.gpa.create(Place);
+            errdefer self.gpa.destroy(place);
+            place.* = .{ .cwd = try self.gpa.dupe(u8, cwd) };
+            return place;
+        }
+        fn destroy(raw: *anyopaque, place: *Place) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.gpa.free(place.cwd);
+            self.gpa.destroy(place);
+        }
+    };
+
+    var maker: PlaceMaker = .{ .gpa = testing.allocator };
+    var options = testOptions(&.{});
+    options.cwd = a_real;
+    options.places = .{ .ctx = &maker, .build = PlaceMaker.build, .free = PlaceMaker.destroy };
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .text = &.{"first"} },
+        .{ .text = &.{"second"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.core.root.enter(b_real);
+    try harness.run("turn 1");
+
+    var next_first: Place = .{ .cwd = a_real };
+    harness.core.invalidatePlaces(&next_first);
+    try harness.core.root.refreshPlace();
+    harness.core.root.pruneStaleLeft();
+
+    try harness.run("turn 2");
+    try testing.expectEqualStrings(b_real, harness.core.root.journaled_cwd.?);
 }
 
 test "prompts submitted while a restart waits on a background job stay queued and flush on restart" {

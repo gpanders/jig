@@ -681,9 +681,9 @@ pub const Host = struct {
         self.lua_actor.wake();
     }
 
-    /// Stops all pending and in-flight timers and waits until active timer
-    /// callbacks finish. Safe to call before detaching `core`.
-    pub fn stopTimers(self: *Host) void {
+    /// Cancels pending and in-flight timers without waiting for running timer
+    /// callbacks to return. Safe to call on the core Loop thread.
+    pub fn beginStopTimers(self: *Host) void {
         {
             self.timers_lock.lockUncancelable(self.io);
             defer self.timers_lock.unlock(self.io);
@@ -691,6 +691,19 @@ pub const Host = struct {
         }
         self.stopPosted(.timer);
         self.lua_actor.wake();
+    }
+
+    /// Whether no timer callback is currently running on this host.
+    pub fn timersIdle(self: *Host) bool {
+        self.timers_lock.lockUncancelable(self.io);
+        defer self.timers_lock.unlock(self.io);
+        return self.running_timers == 0;
+    }
+
+    /// Stops all pending and in-flight timers and waits until active timer
+    /// callbacks finish. Safe to call before detaching `core`.
+    pub fn stopTimers(self: *Host) void {
+        self.beginStopTimers();
         self.timers_lock.lockUncancelable(self.io);
         defer self.timers_lock.unlock(self.io);
         while (self.running_timers > 0) {
