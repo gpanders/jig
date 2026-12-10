@@ -6721,7 +6721,7 @@ test "status reports running background jobs while idle" {
     }
 }
 
-test "background lua job wakes idle agent with jig.send without exiting" {
+test "background lua job wakes idle agent with jig.send, or records a quiet event without a run" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -6735,6 +6735,7 @@ test "background lua job wakes idle agent with jig.send without exiting" {
             io: std.Io,
             first: std.Io.Event = .unset,
             second: std.Io.Event = .unset,
+            third: std.Io.Event = .unset,
             finish: std.Io.Event = .unset,
 
             fn exec(
@@ -6748,6 +6749,8 @@ test "background lua job wakes idle agent with jig.send without exiting" {
                     self.first.waitUncancelable(self.io);
                 } else if (std.mem.find(u8, args_json, "second") != null) {
                     self.second.waitUncancelable(self.io);
+                } else if (std.mem.find(u8, args_json, "third") != null) {
+                    self.third.waitUncancelable(self.io);
                 } else {
                     self.finish.waitUncancelable(self.io);
                 }
@@ -6757,6 +6760,7 @@ test "background lua job wakes idle agent with jig.send without exiting" {
         var gate: WatcherGate = .{ .io = io };
         defer gate.first.set(io);
         defer gate.second.set(io);
+        defer gate.third.set(io);
         defer gate.finish.set(io);
 
         var builder: Registry.Builder = try .init(arena);
@@ -6778,6 +6782,8 @@ test "background lua job wakes idle agent with jig.send without exiting" {
             \\jig.tools.wait_gate({ which = "second" })
             \\local ok2, err2 = jig.send({ event = { source = "watcher", text = "alert two" } })
             \\assert(ok2 ~= nil and err2 == nil)
+            \\jig.tools.wait_gate({ which = "third" })
+            \\assert(jig.send({ event = { text = "quiet note" }, run_if_idle = false }))
             \\jig.tools.wait_gate({ which = "finish" })
             \\return "watcher stopped"
         ;
@@ -6819,9 +6825,24 @@ test "background lua job wakes idle agent with jig.send without exiting" {
         try testing.expectEqualStrings("watcher", last2.event.source);
         try testing.expectEqualStrings("alert two", last2.event.text);
 
+        const events = harness.log.count(.event);
+        gate.third.set(io);
+        try harness.log.waitFor(.event, events + 1);
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{} });
+        try probe.waitFor(.response, 1);
+        try testing.expectEqual(.idle, probe.events.items[0].response.outcome.result.status.session.state);
+        try testing.expectEqual(3, harness.log.runEnds());
+        try testing.expectEqual(4, harness.script.requests.items.len);
+
         gate.finish.set(io);
         try harness.log.waitForRunEnds(4);
         try testing.expectEqual(@as(usize, 0), harness.core.jobs.running());
+        const req3 = harness.request(4);
+        const quiet = req3.messages[req3.messages.len - 2];
+        try testing.expectEqual(.event, std.meta.activeTag(quiet));
+        try testing.expectEqualStrings("quiet note", quiet.event.text);
     }
 }
 
