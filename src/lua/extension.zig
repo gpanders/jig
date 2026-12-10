@@ -2543,8 +2543,11 @@ const ToolRun = struct {
         c.lua_settop(state, c.lua_gettop(state) - results + 3);
         const is_error = c.lua_type(state, -2) != c.LUA_TNIL;
         const has_text = c.lua_type(state, -1) != c.LUA_TNIL;
+        if (has_text and c.lua_type(state, -1) != c.LUA_TSTRING) {
+            lua.raise(state, "execute: text must be a string", .{});
+        }
         const kind = c.lua_type(state, -3);
-        const same_text = kind == c.LUA_TSTRING and has_text and c.lua_type(state, -1) == c.LUA_TSTRING and
+        const same_text = kind == c.LUA_TSTRING and has_text and
             std.mem.eql(u8, lua.string(state, -3).?, lua.string(state, -1).?);
         const plain = !is_error and kind == c.LUA_TSTRING and (!has_text or same_text);
         const details_json = if (kind == c.LUA_TNIL or plain) "" else encode(state, self.arena, -3, "execute");
@@ -7542,6 +7545,10 @@ test "a Lua tool's execute and ctx.tools calls return the result first and the m
             \\  execute = function() return nil, "oops" end,
             \\  renderresult = function(_, r) return r.result .. ":" .. r.text end,
             \\}
+            \\jig.tool {
+            \\  name = "bad_text",
+            \\  execute = function() return "ok", nil, { count = 1 } end,
+            \\}
             \\jig.tool { name = "probe", execute = function(ctx)
             \\  local result, err, text = ctx.tools.counted.execute({})
             \\  assert(result.count == 3 and err == nil and text == '{"count":3}', tostring(text))
@@ -7578,6 +7585,9 @@ test "a Lua tool's execute and ctx.tools calls return the result first and the m
         const str_both = t.call("str_both", "{}");
         try testing.expectEqualStrings("model text", str_both.text);
         try testing.expectEqualStrings("\"short\"", str_both.details_json);
+        const bad_text = t.call("bad_text", "{}");
+        try testing.expect(bad_text.is_error);
+        try testing.expect(std.mem.find(u8, bad_text.text, "execute: text must be a string") != null);
         const partial_err = t.call("partial_err", "{}");
         try testing.expect(partial_err.is_error);
         try testing.expectEqualStrings("failed", partial_err.text);
