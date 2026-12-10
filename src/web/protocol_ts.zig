@@ -54,7 +54,6 @@ const proxied = fields(&.{ Cores.SessionJson, Cores.Live, content.Code }, &.{});
 
 pub fn write(w: *Writer) Writer.Error!void {
     try w.writeAll(header);
-    try w.print("export const protocolHash = \"{s}\";\n\n", .{protocol.hash});
     inline for (declared) |T| try declare(w, T);
     try envelope(w, protocol.Message, "Notifications", "response");
     try w.writeAll("\n");

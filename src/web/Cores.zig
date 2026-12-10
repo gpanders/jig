@@ -1097,7 +1097,7 @@ const fake_core_script =
     \\n=0
     \\while IFS= read -r _line; do
     \\  n=$((n+1))
-    \\  printf '{"id":%d,"result":{"hash":"","session":{"id":"s1","cwd":"","preview":""}}}\n' "$n"
+    \\  printf '{"id":%d,"result":{"session":{"id":"s1","cwd":"","preview":""}}}\n' "$n"
     \\done
     \\
 ;

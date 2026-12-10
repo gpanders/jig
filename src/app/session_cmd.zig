@@ -228,11 +228,6 @@ fn reportCallError(ctx: *Context, conn: ?*const client.Conn, op: []const u8, err
             try ctx.stderr.print("jig session: {s}: connection closed by core\n", .{op});
             return exit_err;
         },
-        error.IncompatibleCore => {
-            const core_hash = if (conn) |c| c.core_hash orelse "" else "";
-            try ctx.stderr.print("jig session: {s}: {s}\n", .{ op, try client.mismatchText(ctx.arena, core_hash) });
-            return exit_err;
-        },
         error.ProtocolError => {
             try ctx.stderr.print(
                 "jig session: {s}: protocol mismatch with running core " ++

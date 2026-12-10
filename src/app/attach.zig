@@ -5,7 +5,6 @@ const Child = @import("child.zig").Child;
 const streamOf = @import("child.zig").streamOf;
 const helpers = @import("../testing.zig");
 const protocol = @import("../protocol/protocol.zig");
-const client = @import("client.zig");
 const Registry = @import("../tools/registry.zig").Registry;
 const remote = @import("remote.zig");
 const Journal = @import("../session/Journal.zig");
@@ -406,9 +405,6 @@ pub fn runUi(
         const outcome = ui.run(active.child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => {
                 if (fallback) |prev| if (prev != active and !prev.isEnded()) {
-                    if (ui.incompatible_hash) |hash| {
-                        logging.writeFileOnly(.err, .tui, "{s}", .{try client.mismatchText(arena, hash)});
-                    }
                     fallback = null;
                     active.setActive(false);
                     prev.setActive(true);
@@ -420,10 +416,7 @@ pub fn runUi(
                     .session_cwd = try sessionCwd(arena, ui.session),
                     .failure = try stopReason(
                         arena,
-                        if (ui.incompatible_hash) |hash|
-                            try client.mismatchText(arena, hash)
-                        else
-                            "the core uses a different protocol version than this UI; restart jig",
+                        "the core uses a different protocol version than this UI; restart jig",
                         "",
                         ui.pane.editor.slice(),
                     ),

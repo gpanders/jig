@@ -2198,14 +2198,13 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Snapshot {
 }
 
 fn status(self: *Loop, reply: Reply, agent_id: ?[]const u8) void {
-    const gpa = self.core.gpa;
-    var result: protocol.Status = .{ .hash = gpa.dupe(u8, protocol.hash) catch "", .session = self.sessionInfo() };
-    if (agent_id) |id| {
-        const agent = self.agentWith(id) orelse {
-            result.deinit(gpa);
-            return self.fail(reply, .unknown_agent);
-        };
-        result.details = self.sessionDetails(agent);
+    const agent = if (agent_id) |id|
+        self.agentWith(id) orelse return self.fail(reply, .unknown_agent)
+    else
+        null;
+    var result: protocol.Status = .{ .session = self.sessionInfo() };
+    if (agent) |target| {
+        result.details = self.sessionDetails(target);
         result.snapshot = self.snapshot(self.clients.acceptOf(reply.to.serial));
     }
     self.answer(reply, .{ .status = result });
@@ -3894,7 +3893,6 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
         return;
     };
     const reply: protocol.Attached = .{
-        .hash = gpa.dupe(u8, protocol.hash) catch "",
         .options = .{ .text = gpa.dupe(u8, attached.options) catch "" },
         .snapshot = self.snapshot(pending.accept),
     };

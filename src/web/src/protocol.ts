@@ -1,8 +1,6 @@
 // Generated from the Zig protocol types by src/web/protocol_ts.zig.
 // Run `mise run web-types` after changing them.
 
-export const protocolHash = "20d7745b745806eb";
-
 export interface ReplayStart { prepend: boolean }
 
 export interface ReplayEnd { cursor: number | null }
@@ -101,7 +99,7 @@ export interface RestartRequest { mode?: RestartRequestMode }
 
 export type RestartRequestMode = "auto" | "force" | "cancel";
 
-export interface Attached { hash: string; options: unknown; snapshot: Snapshot }
+export interface Attached { options: unknown; snapshot: Snapshot }
 
 export interface Snapshot { session: Session; dialogs: Array<Dialog>; agents: Array<AgentSnapshot>; jobs: Array<Job>; usage: UsageReport | null }
 
@@ -115,7 +113,7 @@ export interface RestartResult { outcome: RestartResultOutcome; reason: string }
 
 export type RestartResultOutcome = "restarting" | "pending" | "cancelled" | "reloaded";
 
-export interface Status { hash: string; session: SessionInfo; details: AgentDetails | null; snapshot: Snapshot | null }
+export interface Status { session: SessionInfo; details: AgentDetails | null; snapshot: Snapshot | null }
 
 export interface SessionInfo { id: string; cwd: string; title: string; preview: string; state: SessionInfoState; activity: string; jobs: number }
 
