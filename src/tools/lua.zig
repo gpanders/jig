@@ -208,7 +208,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "returns are kept. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
             "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
             "Tools: `local result, err, text = jig.tools.<name>(args)`. `result` holds the tool's fields, or its " ++
-            "text when it has none. `text` is what the model reads. `background = true` detaches. " ++
+            "text when it has none. `text` is the text formatted for the model. `background = true` detaches. " ++
             "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
             "`jig.models.text`).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
@@ -244,7 +244,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
     };
     var namespaces: std.array_hash_map.String(usize) = .empty;
     var unlisted: std.ArrayList(UnlistedEntry) = .empty;
-    var result_types: ResultTypes = .empty;
+    var result_types = try collectResultTypes(arena, offered);
 
     for (offered.keys(), offered.values()) |name, def| {
         if (!def.visibility.inLua()) continue;
@@ -299,8 +299,31 @@ fn luaParametersJson(arena: Allocator, def: tools.Definition) Allocator.Error![]
     return def.parameters_json;
 }
 
-/// Maps each result type already written to the alias that names it.
-const ResultTypes = std.array_hash_map.String([]const u8);
+/// Tracks shared long result types and their emitted aliases.
+const ResultTypes = struct {
+    counts: std.array_hash_map.String(usize) = .empty,
+    aliases: std.array_hash_map.String([]const u8) = .empty,
+};
+
+fn collectResultTypes(arena: Allocator, offered: tools.Set) Allocator.Error!ResultTypes {
+    var result_types: ResultTypes = .{};
+    for (offered.values()) |def| {
+        if (!def.visibility.inLua() or !def.visibility.inDirect() or def.result_json.len == 0) continue;
+        const full = try formatResultType(arena, def.result_json);
+        if (full.len < 64) continue;
+        const entry = try result_types.counts.getOrPut(arena, full);
+        if (entry.found_existing) entry.value_ptr.* += 1 else entry.value_ptr.* = 1;
+    }
+    return result_types;
+}
+
+fn formatResultType(arena: Allocator, result_json: []const u8) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, result_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "any",
+    };
+    return formatSchemaType(arena, parsed, 0);
+}
 
 fn appendToolSignature(
     arena: Allocator,
@@ -309,6 +332,12 @@ fn appendToolSignature(
     out: *std.ArrayList(u8),
     result_types: ?*ResultTypes,
 ) Allocator.Error!void {
+    const result_type: ?[]const u8 = if (def.result_json.len == 0)
+        null
+    else blk: {
+        const full = try formatResultType(arena, def.result_json);
+        break :blk try resultTypeName(arena, name, full, out, result_types);
+    };
     const params_json = try luaParametersJson(arena, def);
     const param_info = rootParamType(arena, params_json) catch ParamInfo{
         .type_text = "table",
@@ -319,12 +348,16 @@ fn appendToolSignature(
     } else {
         try out.print(arena, "---@param args {s}\n", .{param_info.type_text});
     }
-    if (def.result_json.len == 0) {
-        try out.appendSlice(arena, "---@return any result, string? err, string? text\n");
+    if (result_type) |rt| {
+        if (std.mem.eql(u8, rt, "any") or std.mem.eql(u8, rt, "nil")) {
+            try out.print(arena, "---@return {s} result, string? err, string? text\n", .{rt});
+        } else if (rt.len > 0 and rt[0] != '{' and std.mem.findScalar(u8, rt, '|') != null) {
+            try out.print(arena, "---@return ({s})? result, string? err, string? text\n", .{rt});
+        } else {
+            try out.print(arena, "---@return {s}? result, string? err, string? text\n", .{rt});
+        }
     } else {
-        const full = if (rootParamType(arena, def.result_json)) |info| info.type_text else |_| "table";
-        const result_type = try resultTypeName(arena, name, full, out, result_types);
-        try out.print(arena, "---@return {s}? result, string? err, string? text\n", .{result_type});
+        try out.appendSlice(arena, "---@return any result, string? err, string? text\n");
     }
     if (isLuaIdentifier(name)) {
         try out.print(arena, "function jig.tools.{s}(args) end\n", .{name});
@@ -335,8 +368,8 @@ fn appendToolSignature(
     }
 }
 
-/// The name for result type `full` of tool `name`. A type that several tools
-/// share is written once as an alias and named by it.
+/// Returns the type expression for tool `name`'s result, emitting a shared
+/// `---@alias` before the tool's docblock for long repeated types.
 fn resultTypeName(
     arena: Allocator,
     name: []const u8,
@@ -345,11 +378,11 @@ fn resultTypeName(
     result_types: ?*ResultTypes,
 ) Allocator.Error![]const u8 {
     const seen = result_types orelse return full;
-    if (full.len < 64) return full;
-    const entry = try seen.getOrPut(arena, full);
-    if (entry.found_existing) return entry.value_ptr.*;
+    if ((seen.counts.get(full) orelse 0) < 2) return full;
+    if (seen.aliases.get(full)) |existing| return existing;
+    if (!isLuaIdentifier(name)) return full;
     const alias = try arena.print("jig.result.{s}", .{name});
-    entry.value_ptr.* = alias;
+    try seen.aliases.put(arena, full, alias);
     try out.print(arena, "---@alias {s} {s}\n", .{ alias, full });
     return alias;
 }
@@ -3175,7 +3208,33 @@ test "the lua tool's description lists the result fields of a tool with a result
     try appendToolSignature(arena, "bash", try bash_tool.definition(arena), &out, null);
     try testing.expect(std.mem.find(u8, out.items, "---@return { output?: string, code?: integer, ") != null);
     try testing.expect(std.mem.find(u8, out.items, "elapsed?: number") != null);
+    try testing.expect(std.mem.find(u8, out.items, "\"timed_out\"|\"aborted\"|\"stopped\"") != null);
+    try testing.expect(std.mem.find(u8, out.items, "\"none\"") == null);
     try testing.expect(std.mem.find(u8, out.items, "}? result, string? err, string? text\n") != null);
+
+    var prim_out: std.ArrayList(u8) = .empty;
+    try appendToolSignature(arena, "label", .{
+        .description = "Returns a label.",
+        .parameters_json = "{}",
+        .result_json = "{\"type\":\"string\"}",
+    }, &prim_out, null);
+    try testing.expect(std.mem.find(
+        u8,
+        prim_out.items,
+        "---@return string? result, string? err, string? text\n",
+    ) != null);
+
+    var arr_out: std.ArrayList(u8) = .empty;
+    try appendToolSignature(arena, "ids", .{
+        .description = "Returns ids.",
+        .parameters_json = "{}",
+        .result_json = "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}",
+    }, &arr_out, null);
+    try testing.expect(std.mem.find(
+        u8,
+        arr_out.items,
+        "---@return integer[]? result, string? err, string? text\n",
+    ) != null);
 }
 
 test "a lua script reads a bash call's output and exit code from its result" {
@@ -3932,6 +3991,40 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     }
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
+    const alias_pos = std.mem.find(u8, desc, "---@alias jig.result.bash ") orelse return error.TestUnexpectedResult;
+    const bash_return = std.mem.find(
+        u8,
+        desc,
+        "---@return jig.result.bash? result, string? err, string? text\nfunction jig.tools.bash(args) end",
+    ) orelse return error.TestUnexpectedResult;
+    const bash_param = std.mem.findLast(u8, desc[0..bash_return], "---@param args") orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(alias_pos < bash_param);
+    try testing.expect(std.mem.find(
+        u8,
+        desc,
+        "---@return jig.result.bash? result, string? err, string? text\nfunction jig.tools.job__wait(args) end",
+    ) != null);
+    try testing.expect(std.mem.find(u8, desc, "---@alias jig.result.read ") == null);
+
+    const long_schema =
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"alpha\":{\"type\":\"string\"},\"beta\":{\"type\":\"string\"}," ++
+        "\"gamma\":{\"type\":\"string\"},\"delta\":{\"type\":\"string\"}}}";
+    var custom: tools.Set = .empty;
+    try custom.put(arena, "dash-one", .{
+        .description = "First.",
+        .parameters_json = "{}",
+        .result_json = long_schema,
+    });
+    try custom.put(arena, "dash-two", .{
+        .description = "Second.",
+        .parameters_json = "{}",
+        .result_json = long_schema,
+    });
+    const custom_desc = try describe(arena, custom, .{});
+    try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
+    try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
     try testing.expect(desc.len < 4000);
 }

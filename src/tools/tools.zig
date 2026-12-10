@@ -532,7 +532,7 @@ pub const Tool = struct {
     name: []const u8,
     description: []const u8,
     parameters_json: []const u8,
-    /// The JSON Schema of the result that Lua callers receive, or empty.
+    /// JSON Schema for Lua call results, or empty.
     result_json: []const u8 = "",
     /// Markdown guideline lines added to the system prompt while registered.
     prompt: []const []const u8 = &.{},
@@ -666,7 +666,7 @@ fn hasResultData(comptime module: type) bool {
     return @typeInfo(ResultData(module)).@"struct".field_names.len > 0;
 }
 
-/// The type of the data that `module.resultData` returns.
+/// Result data type returned by `module.resultData`.
 fn ResultData(comptime module: type) type {
     return @typeInfo(@typeInfo(@TypeOf(module.resultData)).@"fn".return_type.?).error_union.payload;
 }
@@ -742,6 +742,7 @@ fn Builtin(comptime module: type) type {
             text: []const u8,
             details_json: []const u8,
         ) Allocator.Error!RenderedResult {
+            if (comptime !hasResultData(module)) return module.renderResult(arena, text, .{});
             const data = std.json.parseFromSliceLeaky(
                 module.Data,
                 arena,
@@ -823,18 +824,18 @@ fn executeTool(
         };
     }
 
-    // Details and content only reach Lua and the UI, so running out of memory leaves them out.
-    const data = module.resultData(arena, output) catch null;
-    const details_json = if (!hasResultData(module))
-        ""
-    else if (data) |found|
-        std.json.Stringify.valueAlloc(arena, found, .{ .emit_null_optional_fields = false }) catch ""
-    else
-        "";
-    const shown: RenderedResult = if (data) |found|
-        module.renderResult(arena, output.text, found) catch .{}
-    else
-        .{};
+    const details_json, const shown: RenderedResult = if (comptime hasResultData(module)) blk: {
+        const data = module.resultData(arena, output) catch null;
+        const json = if (data) |found|
+            std.json.Stringify.valueAlloc(arena, found, .{ .emit_null_optional_fields = false }) catch ""
+        else
+            "";
+        const rendered: RenderedResult = if (data) |found|
+            module.renderResult(arena, output.text, found) catch .{}
+        else
+            .{};
+        break :blk .{ json, rendered };
+    } else .{ "", module.renderResult(arena, output.text, .{}) catch .{} };
     const images = if (@hasField(@TypeOf(output), "images")) output.images else &.{};
     const body = withImages(arena, shown.body, images, output.text) catch shown.body;
     return .{

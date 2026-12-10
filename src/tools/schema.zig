@@ -288,16 +288,13 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
             try jw.endObject();
         },
         .pointer => |info| {
+            if (info.size != .slice) @compileError("unsupported schema type: " ++ @typeName(T));
             if (info.child == u8) return writeType(jw, "string");
             try jw.beginObject();
             try jw.objectField("type");
             try jw.write("array");
             try jw.objectField("items");
             try writeJson(jw, info.child);
-            try jw.endObject();
-        },
-        .@"union" => {
-            try jw.beginObject();
             try jw.endObject();
         },
         .int => try writeType(jw, "integer"),

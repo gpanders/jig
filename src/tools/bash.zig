@@ -73,13 +73,15 @@ pub const Output = struct {
     body: tools.content.Body = &.{},
 };
 
-/// What `resultData` returns for a call. Fields that do not apply are null.
+/// Result data returned by `resultData`. Fields that do not apply are null.
 pub const Data = struct {
+    pub const KillReason = enum(u8) { timed_out, aborted, stopped };
+
     output: ?[]const u8 = null,
     code: ?i32 = null,
     /// The signal that killed a job.
     signal: ?u32 = null,
-    killed: ?Killed = null,
+    killed: ?KillReason = null,
     /// Seconds that the command ran.
     elapsed: ?f64 = null,
     job: ?u32 = null,
@@ -109,7 +111,7 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
     const job = output.job orelse return .{
         .output = output.output,
         .code = output.details.exit_code,
-        .killed = if (output.details.killed == .none) null else output.details.killed,
+        .killed = killReason(output.details.killed),
         .elapsed = @as(f64, @floatFromInt(output.details.elapsed_ms)) / std.time.ms_per_s,
         .omitted = omitted,
         .denied = denied,
@@ -157,6 +159,15 @@ pub const JobView = struct {
 };
 
 pub const Killed = enum(u8) { none, timed_out, aborted, stopped };
+
+fn killReason(killed: Killed) ?Data.KillReason {
+    return switch (killed) {
+        .none => null,
+        .timed_out => .timed_out,
+        .aborted => .aborted,
+        .stopped => .stopped,
+    };
+}
 
 fn waitForDetach(io: std.Io, detach: *Latch) bool {
     return detach.wait(io, .none);
@@ -1682,7 +1693,7 @@ pub fn renderResult(
         return .{ .summary = summary, .body = body };
     }
     const seconds = data.elapsed orelse 0;
-    const summary = switch (data.killed orelse .none) {
+    const summary = if (data.killed) |killed| switch (killed) {
         .aborted => try tools.content.role(
             arena,
             try arena.print("aborted after {d:.2}s", .{seconds}),
@@ -1698,19 +1709,18 @@ pub fn renderResult(
             try arena.print("timed out after {d:.2}s", .{seconds}),
             .warning,
         ),
-        .none => if (data.code == 0)
-            try tools.content.role(
-                arena,
-                try arena.print("{d:.2}s", .{seconds}),
-                .muted,
-            )
-        else
-            try tools.content.role(
-                arena,
-                try arena.print("exit {d}, {d:.2}s", .{ data.code orelse 1, seconds }),
-                .err,
-            ),
-    };
+    } else if (data.code == 0)
+        try tools.content.role(
+            arena,
+            try arena.print("{d:.2}s", .{seconds}),
+            .muted,
+        )
+    else
+        try tools.content.role(
+            arena,
+            try arena.print("exit {d}, {d:.2}s", .{ data.code orelse 1, seconds }),
+            .err,
+        );
     return .{ .summary = summary, .body = body };
 }
 

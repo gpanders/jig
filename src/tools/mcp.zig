@@ -1161,7 +1161,7 @@ const Connection = struct {
                 .description = try arena.dupe(u8, description),
                 .parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{}),
                 .result_json = if (item.object.get("outputSchema")) |output|
-                    try std.json.Stringify.valueAlloc(arena, output, .{})
+                    if (output == .object) try std.json.Stringify.valueAlloc(arena, output, .{}) else ""
                 else
                     "",
                 .annotations = try parseAnnotations(arena, item),
@@ -1918,9 +1918,9 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
     const failed = if (result.object.get("isError")) |flag| flag == .bool and flag.bool else false;
     const text = resultText(arena, result) catch return tools.fail(arena, "out of memory", .{});
     var output = tools.plainResult(arena, text, failed);
-    if (result.object.get("structuredContent")) |structured| {
+    if (result.object.get("structuredContent")) |structured| if (structured != .null) {
         output.details_json = std.json.Stringify.valueAlloc(arena, structured, .{}) catch "";
-    }
+    };
     return output;
 }
 
@@ -1951,7 +1951,7 @@ fn resultText(arena: Allocator, result: std.json.Value) Allocator.Error![]const 
             out.writer.print("[{s} left out]", .{kind}) catch return error.OutOfMemory;
         }
     };
-    if (out.written().len == 0) if (result.object.get("structuredContent")) |structured| {
+    if (out.written().len == 0) if (result.object.get("structuredContent")) |structured| if (structured != .null) {
         std.json.Stringify.value(structured, .{}, &out.writer) catch return error.OutOfMemory;
     };
     return out.written();
@@ -2148,6 +2148,7 @@ const FakeServer = struct {
                         "\"nextCursor\":\"2\"}"
                 else
                     "{\"tools\":[{\"name\":\"drop.all\",\"inputSchema\":{\"type\":\"object\"}," ++
+                        "\"outputSchema\":null," ++
                         "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true," ++
                         "\"idempotentHint\":\"bad\"}}," ++
                         "{\"name\":\"hidden\",\"inputSchema\":{\"type\":\"object\"}}]}";
@@ -2176,13 +2177,21 @@ const FakeServer = struct {
                 } else &.{
                     .{ .name = "content-type", .value = "application/json" },
                 };
-                const call_body = try arena.print(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[" ++
-                        "{{\"type\":\"text\",\"text\":\"found {s}\"}}," ++
-                        "{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}]," ++
-                        "\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}",
-                    .{ id, q, q, std.mem.eql(u8, q, "bad") },
-                );
+                const call_body = if (std.mem.eql(u8, q, "plain"))
+                    try arena.print(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[" ++
+                            "{{\"type\":\"text\",\"text\":\"plain only\"}}]," ++
+                            "\"structuredContent\":null,\"isError\":false}}}}",
+                        .{id},
+                    )
+                else
+                    try arena.print(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[" ++
+                            "{{\"type\":\"text\",\"text\":\"found {s}\"}}," ++
+                            "{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}]," ++
+                            "\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}",
+                        .{ id, q, q, std.mem.eql(u8, q, "bad") },
+                    );
                 try request.respond(call_body, .{ .extra_headers = resp_headers });
             } else {
                 const err_body = try arena.print(
@@ -2402,6 +2411,10 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     const context: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
     const found = listed[0].execute(listed[0], context, arena, "{\"q\":\"cats\"}");
     try testing.expect(!found.is_error);
+    const plain = listed[0].execute(listed[0], context, arena, "{\"q\":\"plain\"}");
+    try testing.expect(!plain.is_error);
+    try testing.expectEqualStrings("plain only", plain.text);
+    try testing.expectEqualStrings("", plain.details_json);
     try testing.expectEqualStrings("found cats\n[image left out]", found.text);
     try testing.expectEqualStrings("{\"q\":\"cats\"}", found.details_json);
     try testing.expect(listed[0].execute(listed[0], context, arena, "{\"q\":\"bad\"}").is_error);
@@ -2411,6 +2424,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         \\notifications/initialized s-1 core
         \\tools/list s-1 core
         \\tools/list s-1 core
+        \\tools/call s-1 core
         \\tools/call s-1 core
         \\tools/call s-1 core
         \\
