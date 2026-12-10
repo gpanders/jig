@@ -57,6 +57,7 @@ pub const FailOnce = struct {
 };
 
 pub const Sim = @import("testing/Sim.zig");
+pub const GuardAllocator = @import("testing/GuardAllocator.zig");
 
 /// How long a test waits for an event before it fails.
 const event_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };

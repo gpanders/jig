@@ -683,6 +683,7 @@ test {
     _ = @import("base/Latch.zig");
     _ = @import("base/Locked.zig");
     _ = @import("base/RefCounted.zig");
+    _ = @import("testing/GuardAllocator.zig");
     _ = @import("base/cli.zig");
     _ = @import("base/paths.zig");
     _ = @import("base/pending.zig");

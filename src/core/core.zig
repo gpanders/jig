@@ -9101,6 +9101,8 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
             }
         };
 
+        var guard_alloc: helpers.GuardAllocator = .init(testing.allocator, io);
+        defer guard_alloc.deinit();
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var spy: HookSpy = .{ .gpa = testing.allocator };
@@ -9108,7 +9110,7 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.hook(.{ .name = "spy", .ctx = &spy, .run_start = HookSpy.runStart });
         const reg = builder.registry();
-        var tracker: TrackingReload = .{ .gpa = testing.allocator, .registry = &reg };
+        var tracker: TrackingReload = .{ .gpa = guard_alloc.allocator(), .registry = &reg };
         defer tracker.deinit();
         var options = testOptions(&.{});
         options.registry = &reg;
@@ -9198,7 +9200,9 @@ test "Session.journaled_cwd stays valid after reload frees a built Place" {
         }
     };
 
-    var maker: PlaceMaker = .{ .gpa = testing.allocator };
+    var guard_alloc: helpers.GuardAllocator = .init(testing.allocator, io);
+    defer guard_alloc.deinit();
+    var maker: PlaceMaker = .{ .gpa = guard_alloc.allocator() };
     var options = testOptions(&.{});
     options.cwd = a_real;
     options.places = .{ .ctx = &maker, .build = PlaceMaker.build, .free = PlaceMaker.destroy };
@@ -9220,6 +9224,222 @@ test "Session.journaled_cwd stays valid after reload frees a built Place" {
 
     try harness.run("turn 2");
     try testing.expectEqualStrings(b_real, harness.core.root.journaled_cwd.?);
+}
+
+fn fuzzReloadSchedule(input: []const u8) !void {
+    const seed: u64 = if (input.len >= 2)
+        (@as(u64, input[0]) << 8) | input[1]
+    else if (input.len == 1)
+        input[0]
+    else
+        0;
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .seed = seed });
+    defer sim.deinit();
+    const io = sim.io(0);
+
+    const Gen = struct {
+        const Self = @This();
+        arena: std.heap.ArenaAllocator,
+        vars: Vars,
+        agents_set: tools.agent.Agents = .{},
+        place: Place = .{ .cwd = "" },
+
+        fn create(gpa: std.mem.Allocator, gen_io: std.Io, index: usize) !*Self {
+            const self = try gpa.create(Self);
+            errdefer gpa.destroy(self);
+            self.* = .{ .arena = .init(gpa), .vars = .init(gpa, gen_io) };
+            errdefer {
+                self.vars.deinit();
+                self.arena.deinit();
+            }
+            const a = self.arena.allocator();
+            const cwd = try a.print("/tmp/fuzz-gen-{d}", .{index});
+            const model = try a.print("fuzz-model-{d}", .{index});
+            self.agents_set = .{ .root_agent = .{ .name = "default", .description = "", .model = model } };
+            self.place = .{ .cwd = cwd, .agents = &self.agents_set };
+            return self;
+        }
+
+        fn destroy(self: *Self, gpa: std.mem.Allocator) void {
+            self.place.rc.assertUnreferenced();
+            self.vars.deinit();
+            self.arena.deinit();
+            self.* = undefined;
+            gpa.destroy(self);
+        }
+    };
+
+    const HookSpy = struct {
+        const Self = @This();
+        gpa: std.mem.Allocator,
+        last_cwd: ?[]u8 = null,
+        last_model: ?[]u8 = null,
+
+        fn deinit(self: *Self) void {
+            if (self.last_cwd) |s| self.gpa.free(s);
+            if (self.last_model) |s| self.gpa.free(s);
+            self.* = undefined;
+        }
+
+        fn runStart(
+            ctx: ?*anyopaque,
+            run: tools.Context.Metadata,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            if (self.last_cwd) |s| self.gpa.free(s);
+            self.last_cwd = if (run.cwd) |cwd| try self.gpa.dupe(u8, cwd) else null;
+            if (self.last_model) |s| self.gpa.free(s);
+            self.last_model = if (run.agent) |def|
+                if (def.model) |m| try self.gpa.dupe(u8, m) else null
+            else
+                null;
+        }
+    };
+
+    const FuzzReload = struct {
+        const Self = @This();
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        registry: *const Registry,
+        active: ?*Gen = null,
+        retired: std.ArrayList(*Gen) = .empty,
+        activated: usize = 0,
+
+        fn deinit(self: *Self) void {
+            if (self.active) |g| g.destroy(self.gpa);
+            for (self.retired.items) |g| g.destroy(self.gpa);
+            self.retired.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.retired.ensureUnusedCapacity(self.gpa, 1);
+            const gen = try Gen.create(self.gpa, self.io, self.activated + 1);
+            return .{ .ready = .{
+                .token = gen,
+                .registry = self.registry,
+                .first_place = &gen.place,
+                .vars = &gen.vars,
+            } };
+        }
+
+        fn activate(ctx: *anyopaque, token: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const gen: *Gen = @ptrCast(@alignCast(token));
+            if (self.active) |prev| self.retired.appendAssumeCapacity(prev);
+            self.active = gen;
+            self.activated += 1;
+        }
+
+        fn discard(ctx: *anyopaque, token: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const gen: *Gen = @ptrCast(@alignCast(token));
+            gen.destroy(self.gpa);
+        }
+
+        fn reclaim(ctx: *anyopaque) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            var i: usize = 0;
+            while (i < self.retired.items.len) {
+                const gen = self.retired.items[i];
+                if (gen.place.users() == 0) {
+                    _ = self.retired.swapRemove(i);
+                    gen.destroy(self.gpa);
+                } else {
+                    i += 1;
+                }
+            }
+            return self.retired.items.len == 0;
+        }
+    };
+
+    var guard_alloc: helpers.GuardAllocator = .init(testing.allocator, io);
+    defer guard_alloc.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var spy: HookSpy = .{ .gpa = testing.allocator };
+    defer spy.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "fuzz-spy", .ctx = &spy, .run_start = HookSpy.runStart });
+    const reg = builder.registry();
+
+    var reloader: FuzzReload = .{ .gpa = guard_alloc.allocator(), .io = io, .registry = &reg };
+    defer reloader.deinit();
+
+    var steps: [16]Scripted.Step = undefined;
+    for (&steps) |*s| s.* = .{ .text = &.{"ok"}, .hold = true };
+    var options = testOptions(&.{});
+    options.registry = &reg;
+    options.reload = .{
+        .ctx = &reloader,
+        .prepare = FuzzReload.prepare,
+        .activate = FuzzReload.activate,
+        .discard = FuzzReload.discard,
+        .reclaim = FuzzReload.reclaim,
+    };
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &steps, options);
+    defer harness.deinit();
+
+    const ops = input[if (input.len >= 2) 2 else input.len..];
+    const max_ops = @min(ops.len, 10);
+    var busy = false;
+    var deltas: usize = 0;
+    for (ops[0..max_ops]) |byte| {
+        switch (byte % 5) {
+            0 => if (!busy and deltas < 12) {
+                harness.script.released.reset();
+                try harness.submit("step");
+                deltas += 1;
+                try harness.log.waitFor(.text_delta, deltas);
+                busy = true;
+            },
+            1 => if (busy) {
+                harness.script.release();
+                try harness.waitIdle("");
+                busy = false;
+            },
+            2 => {
+                _ = try harness.roundTrip(.{ .restart = .{} });
+            },
+            3 => if (harness.core.currentVars()) |vars| {
+                try vars.set("k", "\"v\"", false);
+            },
+            4 => {
+                _ = try harness.roundTrip(.{ .status = .{} });
+            },
+            else => unreachable,
+        }
+    }
+
+    if (busy) {
+        harness.script.release();
+        try harness.waitIdle("");
+    }
+    _ = try harness.roundTrip(.{ .status = .{} });
+    try testing.expectEqual(@as(usize, 0), reloader.retired.items.len);
+    try testing.expect(!harness.core.root.place.isStale());
+    try testing.expectEqual(@as(usize, 0), harness.core.root.left.items.len);
+
+    harness.script.release();
+    try harness.run("final");
+    if (reloader.active) |active| {
+        try testing.expectEqualStrings(active.place.cwd, spy.last_cwd.?);
+        try testing.expectEqualStrings(active.agents_set.root().model.?, spy.last_model.?);
+    }
+}
+
+test "fuzz in-place reload schedules keep places and generations sound" {
+    try helpers.fuzzBytes(32, fuzzReloadSchedule, &.{
+        &.{ 0, 0, 0, 2, 1, 0, 2, 1, 4 },
+        &.{ 0, 1, 0, 2, 3, 2, 1, 3, 4 },
+        &.{ 0, 2, 2, 2, 0, 2, 3, 1, 4 },
+    });
 }
 
 test "prompts submitted while a restart waits on a background job stay queued and flush on restart" {

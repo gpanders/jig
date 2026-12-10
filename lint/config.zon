@@ -1,7 +1,7 @@
 .{
     .imports = .{
         .root = "src",
-        .skip = .{ "main.zig", "testing.zig", "testing/Sim.zig", "test_runner.zig", "test_timing.zig", "wasm.zig" },
+        .skip = .{ "main.zig", "testing.zig", "testing/Sim.zig", "testing/GuardAllocator.zig", "test_runner.zig", "test_timing.zig", "wasm.zig" },
         .modules = .{
             .{ .name = "base" },
             .{ .name = "protocol", .may_import = .{"base"} },
@@ -103,6 +103,7 @@
             .{ .path = "sandbox/shims.zig", .uses = 3 },
             .{ .path = "test_runner.zig", .uses = 5 },
             .{ .path = "testing.zig", .uses = 1 },
+            .{ .path = "testing/GuardAllocator.zig", .uses = 6 },
             .{ .path = "tools/bash.zig", .uses = 44 },
             .{ .path = "tools/mcp.zig", .uses = 3 },
             .{ .path = "tui/tui.zig", .uses = 1 },
