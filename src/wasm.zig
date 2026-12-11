@@ -6,6 +6,7 @@ const options = @import("wasm_options");
 const agent = @import("wasm/agent.zig");
 const journal = @import("wasm/journal.zig");
 const outbox = @import("wasm/outbox.zig");
+const tree = @import("wasm/tree.zig");
 
 pub const panic = std.debug.no_panic;
 
@@ -14,5 +15,6 @@ comptime {
         .agent => _ = agent,
         .journal => _ = journal,
         .outbox => _ = outbox,
+        .tree => _ = tree,
     }
 }

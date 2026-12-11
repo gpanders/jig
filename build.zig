@@ -286,8 +286,8 @@ pub fn build(b: *std.Build) void {
     const review_step = b.step("review-facts", "Write facts about the source for review");
     review_step.dependOn(&install_review.step);
     const wasm_step = b.step("wasm", "Build the WebAssembly modules of the review site");
-    const WasmModule = enum { agent, journal, outbox };
-    for ([_]WasmModule{ .agent, .journal, .outbox }) |module| {
+    const WasmModule = enum { agent, journal, outbox, tree };
+    for ([_]WasmModule{ .agent, .journal, .outbox, .tree }) |module| {
         const wasm_target = b.resolveTargetQuery(.{
             .cpu_arch = .wasm32,
             .os_tag = if (module == .journal) .wasi else .freestanding,
