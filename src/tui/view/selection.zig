@@ -618,23 +618,22 @@ test "a table cell that fits is a separate region" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var drawn: Drawn = undefined;
-    try drawn.init(arena, try markdownWidget(arena, "| name | size |\n| --- | ---: |\n| a.zig | 12 |"), 3, 20);
+    try drawn.init(arena, try markdownWidget(arena, "| name | size |\n| --- | ---: |\n| a.zig | 12 |"), 5, 20);
     defer drawn.deinit();
 
-    // "a.zig │   12"
     try testing.expectEqualStrings(
         "a.zig",
-        try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 4 } }, .source),
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 3, .col = 2 }, .head = .{ .row = 3, .col = 6 } }, .source),
     );
     try testing.expectEqualStrings(
         "| a.zig | 12 |",
-        try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 12 } }, .source),
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 3, .col = 2 }, .head = .{ .row = 3, .col = 13 } }, .source),
     );
     try testing.expectEqualStrings(
         "a.zig\n12",
         try drawn.frame.text(
             arena,
-            .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 12 } },
+            .{ .anchor = .{ .row = 3, .col = 2 }, .head = .{ .row = 3, .col = 13 } },
             .rendered,
         ),
     );
@@ -880,19 +879,45 @@ test "a selection of all of rendered markdown copies all of its source" {
     try testing.expectEqual(0, failed);
 }
 
-test "a cell of a table that does not fit wraps after its head and copies as one line" {
+test "a wrapped table cell stays inside its box column and copies as one line" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var drawn: Drawn = undefined;
-    try drawn.init(arena, try markdownWidget(arena, "| name | size |\n| --- | --- |\n| a long name | 12 |"), 4, 11);
+    try drawn.init(arena, try markdownWidget(arena, "| name | size |\n| --- | --- |\n| a long name | 12 |"), 7, 17);
     defer drawn.deinit();
 
-    try testing.expectEqualStrings("name: a", std.mem.trimEnd(u8, try drawn.fixture.row(0, arena), " "));
-    try testing.expectEqualStrings("      long", std.mem.trimEnd(u8, try drawn.fixture.row(1, arena), " "));
+    try testing.expectEqualStrings(
+        "│ a long │ 12   │",
+        std.mem.trimEnd(u8, try drawn.fixture.row(3, arena), " "),
+    );
+    try testing.expectEqualStrings(
+        "│ name   │      │",
+        std.mem.trimEnd(u8, try drawn.fixture.row(4, arena), " "),
+    );
     try testing.expectEqualStrings(
         "a long name",
-        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 2, .col = 10 } }, .source),
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 3, .col = 2 }, .head = .{ .row = 4, .col = 7 } }, .source),
+    );
+    try testing.expectEqualStrings(
+        "a long name",
+        try drawn.frame.text(
+            arena,
+            .{ .anchor = .{ .row = 3, .col = 2 }, .head = .{ .row = 4, .col = 7 } },
+            .rendered,
+        ),
+    );
+    try testing.expectEqualStrings(
+        "| name | size |\n| --- | --- |\n| a long name | 12 |",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 6, .col = 16 } }, .source),
+    );
+    try testing.expectEqualStrings(
+        "name\nsize\na long name\n12",
+        try drawn.frame.text(
+            arena,
+            .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 6, .col = 16 } },
+            .rendered,
+        ),
     );
 }
 

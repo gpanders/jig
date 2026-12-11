@@ -17,6 +17,7 @@ const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
 const view_text = @import("text.zig");
 const merge = @import("theme.zig").merge;
+const selections = @import("selection.zig");
 const Memo = @import("Memo.zig");
 
 const testing = std.testing;
@@ -394,11 +395,35 @@ const Rule = struct {
     }
 };
 
-/// A table in columns when it fits the width, else each row as lines of
-/// "head: cell".
+/// A box-drawn Unicode table with proportional column widths and wrapped cells.
 const Table = struct {
     table: Block.Table,
     ctx: Context,
+
+    const min_col_cap: usize = 12;
+    const max_rows: u16 = std.math.maxInt(u16) - 3;
+
+    const CellMetrics = struct {
+        natural: usize = 0,
+        max_word: usize = 0,
+        max_grapheme: usize = 1,
+    };
+
+    const ColumnMetrics = struct {
+        natural: []usize,
+        min_width: []usize,
+        floor: []usize,
+    };
+
+    const RuleChars = struct {
+        left: []const u8,
+        mid: []const u8,
+        right: []const u8,
+    };
+
+    const top_rule: RuleChars = .{ .left = "┌", .mid = "┬", .right = "┐" };
+    const mid_rule: RuleChars = .{ .left = "├", .mid = "┼", .right = "┤" };
+    const bot_rule: RuleChars = .{ .left = "└", .mid = "┴", .right = "┘" };
 
     fn widget(self: *const Table) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -412,184 +437,481 @@ const Table = struct {
     fn cellRuns(self: *const Table, arena: Allocator, cell: []const Inline, style: vaxis.Style) Allocator.Error!Runs {
         var runs: Runs = .{};
         try appendInlines(arena, &runs, cell, style, .{}, self.ctx);
-        // A cell stays on one line.
         for (runs.segments.items) |*segment| {
             if (std.mem.eql(u8, segment.text, "\n")) segment.text = " ";
         }
         return runs;
     }
 
-    fn widthOf(ctx: vxfw.DrawContext, segments: []const vaxis.Segment) usize {
-        var width: usize = 0;
-        for (segments) |segment| width += ctx.stringWidth(segment.text);
-        return width;
-    }
-
     fn draw(self: *const Table, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        const columns = self.table.aligns.len;
+        if (columns == 0 or width == 0) return vxfw.Surface.empty(self.widget());
         const arena = ctx.arena;
         const base = self.ctx.base;
-        const table = self.table;
-        const columns = table.aligns.len;
 
-        const rows = try arena.alloc([]Runs, table.rows.len + 1);
+        const rows = try arena.alloc([]Runs, self.table.rows.len + 1);
         rows[0] = try arena.alloc(Runs, columns);
         const head_style = merge(base, self.ctx.theme.strong);
-        for (rows[0], table.head) |*cell, head| cell.* = try self.cellRuns(arena, head, head_style);
-        for (rows[1..], table.rows) |*row, cells| {
+        for (rows[0], self.table.head) |*cell, head| cell.* = try self.cellRuns(arena, head, head_style);
+        for (rows[1..], self.table.rows) |*row, cells| {
             row.* = try arena.alloc(Runs, columns);
             for (row.*, cells) |*cell, content| cell.* = try self.cellRuns(arena, content, base);
         }
-        const widths = try arena.alloc(usize, columns);
-        @memset(widths, 0);
-        for (rows) |row| for (row, widths) |cell, *most| {
-            most.* = @max(most.*, widthOf(ctx, cell.segments.items));
-        };
-        var total: usize = 3 * (columns -| 1);
-        for (widths) |column_width| total += column_width;
 
-        if (total <= width) return (try self.inColumns(ctx, rows, widths)).draw(ctx);
-        return (try self.byRow(arena, rows)).draw(ctx);
+        const metrics = try measureColumns(arena, ctx, rows, columns);
+        const overhead: usize = 3 * columns + 1;
+        var min_content: usize = 0;
+        for (metrics.floor) |floor| min_content += floor;
+
+        if (width < overhead + min_content) {
+            return self.drawNarrow(ctx, rows, metrics, width);
+        }
+        const widths = try allocateWidths(arena, metrics, width - overhead);
+        return self.drawBox(ctx, rows, widths);
     }
 
-    /// One row of cells for each row of the table, each cell its own region.
-    fn inColumns(
+    fn drawBox(
         self: *const Table,
         ctx: vxfw.DrawContext,
         rows: []const []const Runs,
         widths: []const usize,
-    ) Allocator.Error!vxfw.Widget {
+    ) Allocator.Error!vxfw.Surface {
         const arena = ctx.arena;
-        const decoration = self.ctx.theme.decoration;
-        const separator = try arena.dupe(vaxis.Segment, &.{.{ .text = " \u{2502} ", .style = decoration }});
+        const columns = widths.len;
+        const limit: u16 = @min(ctx.max.height orelse max_rows, max_rows);
+        if (limit == 0) return vxfw.Surface.empty(self.widget());
+
+        var table_width: usize = 3 * columns + 1;
+        for (widths) |col_w| table_width += col_w;
+        std.debug.assert(table_width <= ctx.max.width.?);
+
+        const drawn_cells = try arena.alloc([]?vxfw.Surface, rows.len);
+        const row_heights = try arena.alloc(u16, rows.len);
+        var has_wrapped_body = false;
+
+        for (rows, drawn_cells, row_heights, 0..) |row, *row_surfaces, *row_h, r_idx| {
+            row_surfaces.* = try arena.alloc(?vxfw.Surface, columns);
+            var max_h: u16 = 1;
+            for (row, widths, self.table.aligns, row_surfaces.*) |cell, col_w, alignment, *out| {
+                if (cell.segments.items.len == 0) {
+                    out.* = null;
+                    continue;
+                }
+                const cell_w: u16 = @intCast(col_w);
+                const cell_ctx = ctx.withConstraints(
+                    .{ .width = cell_w, .height = 0 },
+                    .{ .width = cell_w, .height = limit },
+                );
+                const surf = try (try self.cellWidget(arena, cell, alignment, true)).draw(cell_ctx);
+                if (surf.size.height > 0) {
+                    out.* = surf;
+                    max_h = @max(max_h, surf.size.height);
+                } else {
+                    out.* = null;
+                }
+            }
+            row_h.* = max_h;
+            if (r_idx >= 1 and max_h > 1) has_wrapped_body = true;
+        }
+
+        const total_height = computeBoxHeight(row_heights, has_wrapped_body, limit);
+        var surface = try vxfw.Surface.init(
+            arena,
+            self.widget(),
+            .{ .width = @intCast(table_width), .height = total_height },
+        );
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try self.paintBox(&surface, &children, ctx, rows, drawn_cells, row_heights, widths, has_wrapped_body);
+        surface.children = children.items;
+        return surface;
+    }
+
+    fn paintBox(
+        self: *const Table,
+        surface: *vxfw.Surface,
+        children: *std.ArrayList(vxfw.SubSurface),
+        ctx: vxfw.DrawContext,
+        rows: []const []const Runs,
+        drawn_cells: []const []const ?vxfw.Surface,
+        row_heights: []const u16,
+        widths: []const usize,
+        has_wrapped_body: bool,
+    ) Allocator.Error!void {
+        const limit = surface.size.height;
+        const border_style = self.ctx.theme.decoration;
+        var y: u16 = 0;
+
+        if (y < limit) {
+            drawRuleRow(surface, y, widths, top_rule, border_style);
+            y += 1;
+        }
+        for (rows, drawn_cells, row_heights, 0..) |row, row_surfaces, row_h, r_idx| {
+            if (r_idx == 1 and y < limit) {
+                drawRuleRow(surface, y, widths, mid_rule, border_style);
+                y += 1;
+            } else if (r_idx > 1 and has_wrapped_body and y < limit) {
+                drawRuleRow(surface, y, widths, mid_rule, border_style);
+                y += 1;
+            }
+            if (y >= limit) break;
+            const shown_h: u16 = @min(row_h, limit - y);
+            drawVerticalBorders(surface, y, shown_h, widths, border_style);
+            try self.placeRowCells(children, ctx, row, row_surfaces, widths, y, shown_h);
+            y += shown_h;
+        }
+        if (y < limit) drawRuleRow(surface, y, widths, bot_rule, border_style);
+    }
+
+    fn placeRowCells(
+        self: *const Table,
+        children: *std.ArrayList(vxfw.SubSurface),
+        ctx: vxfw.DrawContext,
+        row: []const Runs,
+        row_surfaces: []const ?vxfw.Surface,
+        widths: []const usize,
+        y: u16,
+        shown_h: u16,
+    ) Allocator.Error!void {
+        var col_x: u16 = 2;
+        for (row, row_surfaces, widths, self.table.aligns) |cell, maybe_surf, col_w, alignment| {
+            if (maybe_surf) |surf| {
+                const placed_surf = if (surf.size.height <= shown_h) surf else blk: {
+                    const cell_w: u16 = @intCast(col_w);
+                    const clipped_ctx = ctx.withConstraints(
+                        .{ .width = cell_w, .height = 0 },
+                        .{ .width = cell_w, .height = shown_h },
+                    );
+                    break :blk try (try self.cellWidget(ctx.arena, cell, alignment, true)).draw(clipped_ctx);
+                };
+                if (placed_surf.size.height > 0) {
+                    try children.append(ctx.arena, .{
+                        .origin = .{ .row = y, .col = col_x },
+                        .surface = placed_surf,
+                    });
+                }
+            }
+            col_x += @as(u16, @intCast(col_w)) + 3;
+        }
+    }
+
+    fn cellWidget(
+        self: *const Table,
+        arena: Allocator,
+        cell: Runs,
+        alignment: markdown.Align,
+        softwrap: bool,
+    ) Allocator.Error!vxfw.Widget {
+        const rich = try arena.create(vxfw.RichText);
+        rich.* = .{
+            .text = cell.segments.items,
+            .text_align = switch (alignment) {
+                .center => .center,
+                .right => .right,
+                .none, .left => .left,
+            },
+            .softwrap = softwrap,
+            .overflow = .clip,
+            .width_basis = .parent,
+        };
+        var plain_text: std.ArrayList(u8) = .empty;
+        for (cell.segments.items) |segment| try plain_text.appendSlice(arena, segment.text);
+        const rendered: ?selections.Rendered = if (self.ctx.origin) |origin| .{
+            .origin = origin,
+            .pieces = cell.pieces.items,
+        } else null;
+        return selections.region(arena, plain_text.items, rich.widget(), rendered);
+    }
+
+    fn drawNarrow(
+        self: *const Table,
+        ctx: vxfw.DrawContext,
+        rows: []const []const Runs,
+        metrics: ColumnMetrics,
+        width: u16,
+    ) Allocator.Error!vxfw.Surface {
+        const arena = ctx.arena;
         var children: std.ArrayList(vxfw.Widget) = .empty;
         for (rows, 0..) |row, index| {
-            var placed: std.ArrayList(Placed) = .empty;
-            var col: usize = 0;
-            for (row, widths, self.table.aligns, 0..) |cell, column_width, alignment, at| {
-                if (at > 0) {
-                    try placed.append(arena, .{ .col = col, .width = 3, .child = try plain(arena, separator) });
-                    col += 3;
-                }
-                const cell_width = widthOf(ctx, cell.segments.items);
-                const pad = column_width - cell_width;
-                const left = switch (alignment) {
-                    .right => pad,
-                    .center => pad / 2,
-                    else => 0,
-                };
-                if (cell_width > 0) try placed.append(
-                    arena,
-                    .{
-                        .col = col + left,
-                        .width = cell_width,
-                        .child = try textWidget(arena, cell.segments.items, cell.pieces.items, false, self.ctx),
-                    },
-                );
-                col += column_width;
-            }
-            try children.append(arena, try cellRow(arena, placed.items));
-            if (index == 0) {
-                var rule: std.ArrayList(vaxis.Segment) = .empty;
-                for (widths, 0..) |column_width, at| {
-                    if (at > 0) try rule.append(arena, .{ .text = "\u{2500}\u{253c}\u{2500}", .style = decoration });
-                    try rule.append(
-                        arena,
-                        .{ .text = try repeat(arena, "\u{2500}", column_width), .style = decoration },
-                    );
-                }
-                try children.append(arena, try plain(arena, rule.items));
-            }
-        }
-        const out = try arena.create(view_text.Column);
-        out.* = .{ .children = children.items };
-        return out.widget();
-    }
-
-    /// Each row of the table as lines of "head: cell", a blank row apart.
-    /// The cell wraps after its head.
-    fn byRow(self: *const Table, arena: Allocator, rows: []const []const Runs) Allocator.Error!vxfw.Widget {
-        var children: std.ArrayList(vxfw.Widget) = .empty;
-        for (rows[1..], 0..) |row, index| {
             if (index > 0) try children.append(arena, blank());
-            for (row, rows[0]) |cell, head| {
-                const head_segments = head.segments.items;
-                const prefix = try arena.alloc(vaxis.Segment, head_segments.len + 1);
-                @memcpy(prefix[0..head_segments.len], head_segments);
-                prefix[head_segments.len] = .{ .text = ": ", .style = self.ctx.theme.decoration };
-                const hanging = try arena.create(view_text.Hanging);
-                hanging.* = .{
-                    .prefix = prefix,
-                    .child = try textWidget(arena, cell.segments.items, cell.pieces.items, true, self.ctx),
-                };
-                try children.append(arena, hanging.widget());
+            for (row, metrics.floor) |cell, floor| {
+                if (cell.segments.items.len == 0) continue;
+                try children.append(arena, try self.cellWidget(arena, cell, .left, width >= floor));
             }
         }
         const out = try arena.create(view_text.Column);
         out.* = .{ .children = children.items };
-        return out.widget();
-    }
-};
-
-/// Styled text on one row that is never copied.
-fn plain(arena: Allocator, segments: []const vaxis.Segment) Allocator.Error!vxfw.Widget {
-    const rich = try arena.create(vxfw.RichText);
-    rich.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-    return rich.widget();
-}
-
-const Placed = struct {
-    col: usize,
-    width: usize,
-    child: vxfw.Widget,
-};
-
-/// A row of children, each at its own column.
-const CellRow = struct {
-    cells: []const Placed,
-
-    fn widget(self: *const CellRow) vxfw.Widget {
-        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+        return out.widget().draw(ctx);
     }
 
-    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
-        const self: *const CellRow = @ptrCast(@alignCast(ptr));
-        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
-        const children = try ctx.arena.alloc(vxfw.SubSurface, self.cells.len);
-        for (children, self.cells) |*child, cell| {
-            const cell_width: u16 = @intCast(@min(cell.width, width -| @min(cell.col, width)));
-            child.* = .{
-                .origin = .{ .row = 0, .col = @intCast(@min(cell.col, width)) },
-                .surface = try cell.child.draw(
-                    ctx.withConstraints(.{ .width = cell_width, .height = 1 }, .{ .width = cell_width, .height = 1 }),
-                ),
-            };
+    fn measureCell(ctx: vxfw.DrawContext, segments: []const vaxis.Segment) CellMetrics {
+        var result: CellMetrics = .{};
+        var word_width: usize = 0;
+        for (segments) |segment| {
+            var iter = ctx.graphemeIterator(segment.text);
+            while (iter.next()) |grapheme| {
+                const bytes = grapheme.bytes(segment.text);
+                if (std.mem.eql(u8, bytes, " ")) {
+                    result.natural += 1;
+                    result.max_word = @max(result.max_word, word_width);
+                    word_width = 0;
+                } else if (std.mem.eql(u8, bytes, "\t")) {
+                    result.natural += 8;
+                    result.max_word = @max(result.max_word, word_width);
+                    word_width = 0;
+                } else {
+                    const grapheme_w = ctx.stringWidth(bytes);
+                    result.natural += grapheme_w;
+                    word_width += grapheme_w;
+                    result.max_grapheme = @max(result.max_grapheme, grapheme_w);
+                }
+            }
         }
-        return .{
-            .size = .{ .width = width, .height = 1 },
-            .widget = self.widget(),
-            .buffer = &.{},
-            .children = children,
-        };
+        result.max_word = @max(result.max_word, word_width);
+        return result;
+    }
+
+    fn measureColumns(
+        arena: Allocator,
+        ctx: vxfw.DrawContext,
+        rows: []const []const Runs,
+        columns: usize,
+    ) Allocator.Error!ColumnMetrics {
+        const natural = try arena.alloc(usize, columns);
+        const max_word = try arena.alloc(usize, columns);
+        const floor = try arena.alloc(usize, columns);
+        @memset(natural, 0);
+        @memset(max_word, 0);
+        @memset(floor, 1);
+
+        for (rows) |row| {
+            for (row, 0..) |cell, col| {
+                const cell_metrics = measureCell(ctx, cell.segments.items);
+                natural[col] = @max(natural[col], cell_metrics.natural);
+                max_word[col] = @max(max_word[col], cell_metrics.max_word);
+                floor[col] = @max(floor[col], cell_metrics.max_grapheme);
+            }
+        }
+
+        const min_width = try arena.alloc(usize, columns);
+        for (0..columns) |col| {
+            natural[col] = @max(natural[col], floor[col]);
+            const cap = @min(natural[col], min_col_cap);
+            min_width[col] = std.math.clamp(max_word[col], floor[col], cap);
+        }
+        return .{ .natural = natural, .min_width = min_width, .floor = floor };
+    }
+
+    fn allocateWidths(
+        arena: Allocator,
+        metrics: ColumnMetrics,
+        available: usize,
+    ) Allocator.Error![]usize {
+        const columns = metrics.natural.len;
+        std.debug.assert(columns > 0);
+        const widths = try arena.alloc(usize, columns);
+
+        var natural_sum: usize = 0;
+        var floor_sum: usize = 0;
+        for (metrics.natural, metrics.floor) |nat, flr| {
+            natural_sum += nat;
+            floor_sum += flr;
+        }
+        std.debug.assert(available >= floor_sum);
+        if (natural_sum <= available) {
+            @memcpy(widths, metrics.natural);
+            return widths;
+        }
+
+        const locked = try arena.alloc(bool, columns);
+        @memset(locked, false);
+        var remaining = available;
+        var unlocked = columns;
+        var unlocked_floor = floor_sum;
+
+        for (0..columns) |_| {
+            if (unlocked == 0) break;
+            const fair = remaining / unlocked;
+            var locked_any = false;
+            for (0..columns) |col| {
+                if (locked[col]) continue;
+                const extra_over_floor = metrics.natural[col] - metrics.floor[col];
+                if (metrics.natural[col] <= fair and extra_over_floor <= remaining - unlocked_floor) {
+                    widths[col] = metrics.natural[col];
+                    locked[col] = true;
+                    remaining -= metrics.natural[col];
+                    unlocked -= 1;
+                    unlocked_floor -= metrics.floor[col];
+                    locked_any = true;
+                }
+            }
+            if (!locked_any) break;
+        }
+
+        try allocateUnlocked(arena, widths, metrics, locked, remaining, unlocked_floor);
+
+        var allocated: usize = 0;
+        for (widths, metrics.floor, metrics.natural) |w, flr, nat| {
+            std.debug.assert(w >= flr);
+            std.debug.assert(w <= nat);
+            allocated += w;
+        }
+        std.debug.assert(allocated <= available);
+        return widths;
+    }
+
+    fn allocateUnlocked(
+        arena: Allocator,
+        widths: []usize,
+        metrics: ColumnMetrics,
+        locked: []const bool,
+        remaining: usize,
+        unlocked_floor: usize,
+    ) Allocator.Error!void {
+        const columns = widths.len;
+        var unlocked_min: usize = 0;
+        for (0..columns) |col| {
+            if (!locked[col]) unlocked_min += metrics.min_width[col];
+        }
+        const weights = try arena.alloc(usize, columns);
+        const caps = try arena.alloc(usize, columns);
+        const use_min = unlocked_min <= remaining;
+        const base_widths = if (use_min) metrics.min_width else metrics.floor;
+        const upper_widths = if (use_min) metrics.natural else metrics.min_width;
+        const base_sum = if (use_min) unlocked_min else unlocked_floor;
+        for (0..columns) |col| {
+            if (locked[col]) {
+                weights[col] = 0;
+                caps[col] = 0;
+            } else {
+                widths[col] = base_widths[col];
+                const demand = upper_widths[col] - base_widths[col];
+                weights[col] = demand;
+                caps[col] = demand;
+            }
+        }
+        try distributeProportional(arena, widths, weights, caps, locked, remaining - base_sum);
+    }
+
+    fn distributeProportional(
+        arena: Allocator,
+        widths: []usize,
+        weights: []const usize,
+        caps: []usize,
+        locked: []const bool,
+        surplus: usize,
+    ) Allocator.Error!void {
+        if (surplus == 0) return;
+        const columns = widths.len;
+        var total_weight: u128 = 0;
+        for (0..columns) |col| {
+            if (!locked[col]) total_weight += weights[col];
+        }
+        var leftover = surplus;
+        const remainders = try arena.alloc(u128, columns);
+        @memset(remainders, 0);
+
+        if (total_weight > 0) {
+            for (0..columns) |col| {
+                if (locked[col] or caps[col] == 0) continue;
+                const prod = @as(u128, surplus) * @as(u128, weights[col]);
+                const share: usize = @intCast(@min(@as(u128, caps[col]), prod / total_weight));
+                widths[col] += share;
+                caps[col] -= share;
+                leftover -= share;
+                remainders[col] = prod % total_weight;
+            }
+        }
+
+        const picked = try arena.alloc(bool, columns);
+        @memset(picked, false);
+        while (leftover > 0) {
+            var best: ?usize = null;
+            for (0..columns) |col| {
+                if (locked[col] or caps[col] == 0 or picked[col]) continue;
+                if (best) |prev| {
+                    if (remainders[col] > remainders[prev] or
+                        (remainders[col] == remainders[prev] and weights[col] > weights[prev]))
+                    {
+                        best = col;
+                    }
+                } else {
+                    best = col;
+                }
+            }
+            const col = best orelse {
+                @memset(picked, false);
+                var any_cap = false;
+                for (0..columns) |c| {
+                    if (!locked[c] and caps[c] > 0) any_cap = true;
+                }
+                if (!any_cap) break;
+                continue;
+            };
+            widths[col] += 1;
+            caps[col] -= 1;
+            picked[col] = true;
+            leftover -= 1;
+        }
+    }
+
+    fn computeBoxHeight(row_heights: []const u16, has_wrapped_body: bool, limit: u16) u16 {
+        var total: usize = 1;
+        for (row_heights, 0..) |row_h, r_idx| {
+            if (r_idx == 1) {
+                total += 1;
+            } else if (r_idx > 1 and has_wrapped_body) {
+                total += 1;
+            }
+            total += row_h;
+        }
+        total += 1;
+        return @intCast(@min(total, limit));
+    }
+
+    fn drawRuleRow(
+        surface: *vxfw.Surface,
+        y: u16,
+        widths: []const usize,
+        chars: RuleChars,
+        style: vaxis.Style,
+    ) void {
+        var col: u16 = 0;
+        surface.writeCell(col, y, .{ .char = .{ .grapheme = chars.left, .width = 1 }, .style = style });
+        col += 1;
+        for (widths, 0..) |col_w, idx| {
+            if (idx > 0) {
+                surface.writeCell(col, y, .{ .char = .{ .grapheme = chars.mid, .width = 1 }, .style = style });
+                col += 1;
+            }
+            for (0..col_w + 2) |_| {
+                surface.writeCell(col, y, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+                col += 1;
+            }
+        }
+        surface.writeCell(col, y, .{ .char = .{ .grapheme = chars.right, .width = 1 }, .style = style });
+        std.debug.assert(col + 1 == surface.size.width);
+    }
+
+    fn drawVerticalBorders(
+        surface: *vxfw.Surface,
+        y: u16,
+        height: u16,
+        widths: []const usize,
+        style: vaxis.Style,
+    ) void {
+        for (0..height) |dy| {
+            const row = y + @as(u16, @intCast(dy));
+            var col: u16 = 0;
+            surface.writeCell(col, row, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+            for (widths) |col_w| {
+                col += @as(u16, @intCast(col_w)) + 3;
+                surface.writeCell(col, row, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+            }
+            std.debug.assert(col + 1 == surface.size.width);
+        }
     }
 };
-
-fn cellRow(arena: Allocator, cells: []const Placed) Allocator.Error!vxfw.Widget {
-    const out = try arena.create(CellRow);
-    out.* = .{ .cells = cells };
-    return out.widget();
-}
-
-fn repeat(arena: Allocator, text: []const u8, count: usize) Allocator.Error![]const u8 {
-    if (text.len == 0 or count == 0) return "";
-    const out = try arena.alloc(u8, text.len * count);
-    var offset: usize = 0;
-    for (0..count) |_| {
-        @memcpy(out[offset..][0..text.len], text);
-        offset += text.len;
-    }
-    return out;
-}
 
 /// Incrementally parses a growing reply, caching finished blocks and reparsing
 /// only the trailing block.
@@ -733,8 +1055,8 @@ test "markup shows as styles, not as its characters" {
     try testing.expectEqual(strong_fg, cellAt(sub, 0, 0).?.style.fg);
     try testing.expect(cellAt(sub, 0, 0).?.style.italic);
     try testing.expect(!cellAt(sub, 0, 0).?.style.bold);
-    try testing.expectEqual(strong_fg, cellAt(sub, 0, 2).?.style.fg);
-    try testing.expect(cellAt(sub, 0, 2).?.style.italic);
+    try testing.expectEqual(strong_fg, cellAt(sub, 2, 3).?.style.fg);
+    try testing.expect(cellAt(sub, 2, 3).?.style.italic);
 }
 
 test "paragraph wraps at width while soft breaks join lines" {
@@ -783,7 +1105,11 @@ test "code blocks preserve lines with language while quotes get a gutter" {
     try testing.expectEqualStrings("\u{2500}", cellAt(surface, 29, 6).?.char.grapheme);
 }
 
-test "table renders in columns when wide enough or row by row when narrow" {
+fn rowDisplayWidth(ctx: vxfw.DrawContext, text: []const u8) usize {
+    return ctx.stringWidth(text);
+}
+
+test "narrow table fits naturally with box borders and alignment" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -791,20 +1117,197 @@ test "table renders in columns when wide enough or row by row when narrow" {
 
     const text = "| name | size |\n| --- | ---: |\n| a.zig | 12 |\n| b | 3 |";
     const wide = try drawText(arena, text, 40);
-    try testing.expectEqualStrings("name  \u{2502} size", try rowText(arena, wide, 0));
-    try testing.expect(cellAt(wide, 0, 0).?.style.bold);
-    try testing.expectEqualStrings(
-        "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
-        try rowText(arena, wide, 1),
-    );
-    try testing.expectEqualStrings("a.zig \u{2502}   12", try rowText(arena, wide, 2));
-    try testing.expectEqualStrings("b     \u{2502}    3", try rowText(arena, wide, 3));
+    try testing.expectEqual(@as(u16, 6), wide.size.height);
+    try testing.expectEqualStrings("┌───────┬──────┐", try rowText(arena, wide, 0));
+    try testing.expectEqualStrings("│ name  │ size │", try rowText(arena, wide, 1));
+    try testing.expectEqualStrings("├───────┼──────┤", try rowText(arena, wide, 2));
+    try testing.expectEqualStrings("│ a.zig │   12 │", try rowText(arena, wide, 3));
+    try testing.expectEqualStrings("│ b     │    3 │", try rowText(arena, wide, 4));
+    try testing.expectEqualStrings("└───────┴──────┘", try rowText(arena, wide, 5));
+    try testing.expect(cellAt(wide, 2, 1).?.style.bold);
+    try testing.expectEqual(default_theme.decoration, cellAt(wide, 0, 0).?.style);
+    try testing.expectEqual(default_theme.decoration, cellAt(wide, 0, 1).?.style);
+    try testing.expectEqual(default_theme.decoration, cellAt(wide, 8, 3).?.style);
+}
 
-    const narrow = try drawText(arena, text, 11);
-    try testing.expectEqualStrings("name: a.zig", try rowText(arena, narrow, 0));
-    try testing.expectEqualStrings("size: 12", try rowText(arena, narrow, 1));
-    try testing.expectEqualStrings("", try rowText(arena, narrow, 2));
-    try testing.expectEqualStrings("name: b", try rowText(arena, narrow, 3));
+test "wide table allocates widths proportionally and wraps cells inside box borders" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const text =
+        \\| Group | Fields | Actual owner / lifetime |
+        \\| --- | --- | --- |
+        \\| Env | `cwd`, `env`, `home`, `config_dir` | Process lifetime; immutable after startup initialization |
+        \\| Host | `socket_path`, `pid`, `listen_fd` | Session daemon; stays alive across client reconnects |
+        \\| Call | `id`, `name`, `args`, `result_buf` | Tool invocation; freed once tool result is recorded |
+        \\| Turn | `messages`, `usage`, `tool_calls`, `stream_buf` | Per-turn arena reset when the assistant finishes |
+    ;
+
+    for ([_]u16{ 80, 100, 120 }) |max_width| {
+        const surface = try drawText(arena, text, max_width);
+        const ctx = testContext(arena, max_width);
+        try testing.expect(surface.size.width <= max_width);
+        try testing.expect(surface.size.height >= 8);
+
+        const top = try rowText(arena, surface, 0);
+        const bottom = try rowText(arena, surface, surface.size.height - 1);
+        try testing.expect(std.mem.startsWith(u8, top, "┌"));
+        try testing.expect(std.mem.endsWith(u8, top, "┐"));
+        try testing.expect(std.mem.startsWith(u8, bottom, "└"));
+        try testing.expect(std.mem.endsWith(u8, bottom, "┘"));
+
+        const table_width = rowDisplayWidth(ctx, top);
+        try testing.expect(table_width <= max_width);
+
+        var sep_cols: [4]u16 = undefined;
+        var sep_count: usize = 0;
+        for (0..surface.size.width) |c| {
+            const g = (cellAt(surface, @intCast(c), 0) orelse continue).char.grapheme;
+            if (std.mem.eql(u8, g, "┌") or std.mem.eql(u8, g, "┬") or std.mem.eql(u8, g, "┐")) {
+                sep_cols[sep_count] = @intCast(c);
+                sep_count += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 4), sep_count);
+        try testing.expectEqual(@as(u16, 8), sep_cols[1]);
+
+        var divider_rows: usize = 0;
+        for (0..surface.size.height) |r| {
+            const line = try rowText(arena, surface, @intCast(r));
+            try testing.expectEqual(table_width, rowDisplayWidth(ctx, line));
+            try testing.expect(std.mem.find(u8, line, "Group:") == null);
+            const left = cellAt(surface, 0, @intCast(r)).?.char.grapheme;
+            if (std.mem.eql(u8, left, "├")) {
+                divider_rows += 1;
+                try testing.expectEqualStrings("┼", cellAt(surface, sep_cols[1], @intCast(r)).?.char.grapheme);
+                try testing.expectEqualStrings("┼", cellAt(surface, sep_cols[2], @intCast(r)).?.char.grapheme);
+                try testing.expectEqualStrings("┤", cellAt(surface, sep_cols[3], @intCast(r)).?.char.grapheme);
+            } else if (std.mem.eql(u8, left, "│")) {
+                for (sep_cols) |sc| {
+                    const border = cellAt(surface, sc, @intCast(r)).?;
+                    try testing.expectEqualStrings("│", border.char.grapheme);
+                    try testing.expectEqual(default_theme.decoration, border.style);
+                }
+            }
+        }
+        if (max_width == 80) {
+            try testing.expectEqual(@as(usize, 4), divider_rows);
+            try testing.expectEqual(@as(usize, 80), table_width);
+        }
+    }
+}
+
+test "table alignment applies to single-line and wrapped lines" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const single = "| L | C | R |\n| :--- | :---: | ---: |\n| a | hi | 7 |\n| abcd | center | 12345 |";
+    const s = try drawText(arena, single, 60);
+    try testing.expectEqualStrings("│ L    │   C    │     R │", try rowText(arena, s, 1));
+    try testing.expectEqualStrings("│ a    │   hi   │     7 │", try rowText(arena, s, 3));
+    try testing.expectEqualStrings("│ abcd │ center │ 12345 │", try rowText(arena, s, 4));
+
+    const wrapped = "| L | C | R |\n| :--- | :---: | ---: |\n| ab cd | ef gh | ij kl |";
+    const w = try drawText(arena, wrapped, 22);
+    try testing.expectEqualStrings("│ L    │  C   │    R │", try rowText(arena, w, 1));
+    try testing.expectEqualStrings("│ ab   │  ef  │   ij │", try rowText(arena, w, 3));
+    try testing.expectEqualStrings("│ cd   │  gh  │   kl │", try rowText(arena, w, 4));
+}
+
+test "table preserves inline styles and wide unicode alignment while wrapping" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const md =
+        \\| Col | Content |
+        \\| --- | --- |
+        \\| style | **bold** and `code` and [link](https://example.com) |
+        \\| wide | 日本語テスト 漢字 |
+    ;
+    const surface = try drawText(arena, md, 30);
+    const ctx = testContext(arena, 30);
+    const top = try rowText(arena, surface, 0);
+    const table_width = rowDisplayWidth(ctx, top);
+    try testing.expect(table_width <= 30);
+
+    var saw_bold = false;
+    var saw_code = false;
+    var saw_link = false;
+    var saw_cjk = false;
+    for (0..surface.size.height) |r| {
+        const line = try rowText(arena, surface, @intCast(r));
+        try testing.expectEqual(table_width, rowDisplayWidth(ctx, line));
+        for (0..surface.size.width) |c| {
+            const cell = cellAt(surface, @intCast(c), @intCast(r)) orelse continue;
+            if (r >= 3 and cell.style.bold and std.mem.eql(u8, cell.char.grapheme, "b")) saw_bold = true;
+            if (r >= 3 and cell.style.fg.eql(default_theme.code.fg) and std.mem.eql(u8, cell.char.grapheme, "c")) {
+                saw_code = true;
+            }
+            if (std.mem.eql(u8, cell.link.uri, "https://example.com")) saw_link = true;
+            if (std.mem.eql(u8, cell.char.grapheme, "日")) {
+                try testing.expectEqual(@as(u8, 2), cell.char.width);
+                saw_cjk = true;
+            }
+        }
+    }
+    try testing.expect(saw_bold);
+    try testing.expect(saw_code);
+    try testing.expect(saw_link);
+    try testing.expect(saw_cjk);
+}
+
+test "empty cells, header-only tables, and extremely narrow widths render cleanly" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const header_only = try drawText(arena, "| a | b |\n| --- | --- |", 30);
+    try testing.expectEqual(@as(u16, 3), header_only.size.height);
+    try testing.expectEqualStrings("┌───┬───┐", try rowText(arena, header_only, 0));
+    try testing.expectEqualStrings("│ a │ b │", try rowText(arena, header_only, 1));
+    try testing.expectEqualStrings("└───┴───┘", try rowText(arena, header_only, 2));
+
+    const empty_cells = try drawText(arena, "| a | b |\n| --- | --- |\n|  | x |\n|  |  |", 30);
+    try testing.expectEqual(@as(u16, 6), empty_cells.size.height);
+    try testing.expectEqualStrings("│   │ x │", try rowText(arena, empty_cells, 3));
+    try testing.expectEqualStrings("│   │   │", try rowText(arena, empty_cells, 4));
+
+    const wide_chars = "| A | B | C |\n| --- | --- | --- |\n| 日本 | hello world | `code` |";
+    for ([_]u16{ 0, 1, 2, 4, 8, 12, 13, 14 }) |w| {
+        const narrow = try drawText(arena, wide_chars, w);
+        try testing.expect(narrow.size.width <= w);
+    }
+
+    const wrapped_header = "| Long Header Title | Value |\n| --- | ---: |\n| item | 42 |";
+    const hdr = try drawText(arena, wrapped_header, 20);
+    try testing.expect(hdr.size.width <= 20);
+    try testing.expectEqualStrings("│ Long     │ Value │", try rowText(arena, hdr, 1));
+    try testing.expectEqualStrings("│ Header   │       │", try rowText(arena, hdr, 2));
+    try testing.expectEqualStrings("│ Title    │       │", try rowText(arena, hdr, 3));
+    try testing.expectEqualStrings(
+        "├──────────┼───────┤",
+        try rowText(arena, hdr, 4),
+    );
+    try testing.expectEqualStrings("│ item     │    42 │", try rowText(arena, hdr, 5));
+
+    const clipped_ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 20, .height = 4 },
+        .cell_size = .{},
+    };
+    const clipped = try (try widget(arena, wrapped_header, default_theme, null, .{}, .join, false)).draw(clipped_ctx);
+    try testing.expectEqual(@as(u16, 4), clipped.size.height);
+    for (clipped.children) |child| {
+        try testing.expect(child.origin.row + child.surface.size.height <= clipped.size.height);
+    }
 }
 
 test "a growing reply parses its finished blocks once and its last block each time" {

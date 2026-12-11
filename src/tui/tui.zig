@@ -12751,7 +12751,17 @@ test "steady-state Tui.draw makes zero heap allocations" {
     defer tui.deinit();
     tui.width = 80;
     tui.height = 24;
-    tui.pane.feed.transcript.apply(.{ .reply = .{ .time = 1, .thinking = "", .text = try gpa.dupe(u8, "world") } });
+    tui.pane.feed.transcript.apply(.{
+        .reply = .{
+            .time = 1,
+            .thinking = "",
+            .text = try gpa.dupe(
+                u8,
+                "world\n\n| Group | Fields | Owner |\n| --- | --- | --- |\n" ++
+                    "| Env | `cwd`, `env`, `home` | Process lifetime after startup |",
+            ),
+        },
+    });
 
     var screen = try vaxis.Screen.init(testing.allocator, .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(testing.allocator);
