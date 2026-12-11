@@ -744,3 +744,43 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
   await evalFrame(`document.getElementById("btn-secret").click()`);
   await untilFrame(`document.getElementById("secret")?.textContent?.includes("action not allowed")`);
 });
+
+test("split dividers resize panes with mouse drag, persist across reload, and equalize on double-click", { skip }, async () => {
+  await load();
+  await until(`document.querySelector('header button[aria-label="Split right"]')`);
+  await evaluate(`document.querySelector('header button[aria-label="Split right"]').click()`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await until(`document.querySelector(".divider.row")`);
+
+  const before = await evaluate(`(() => {
+    const panes = [...document.querySelectorAll(".pane")].map((el) => el.getBoundingClientRect().width);
+    const d = document.querySelector(".divider.row").getBoundingClientRect();
+    return { panes, x: d.left + d.width / 2, y: d.top + d.height / 2 };
+  })()`);
+  assert.ok(Math.abs(before.panes[0] - before.panes[1]) < 4);
+
+  await devtools.send("Input.dispatchMouseEvent", {
+    type: "mousePressed", x: before.x, y: before.y, button: "left", clickCount: 1,
+  }, session);
+  await devtools.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved", x: before.x + 120, y: before.y, button: "left", buttons: 1,
+  }, session);
+  await devtools.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: before.x + 120, y: before.y, button: "left", clickCount: 1,
+  }, session);
+
+  const afterDrag = await evaluate(`[...document.querySelectorAll(".pane")].map((el) => el.getBoundingClientRect().width)`);
+  assert.ok(afterDrag[0] - before.panes[0] > 90, `expected left pane to grow: ${before.panes[0]} -> ${afterDrag[0]}`);
+  assert.ok(before.panes[1] - afterDrag[1] > 90, `expected right pane to shrink: ${before.panes[1]} -> ${afterDrag[1]}`);
+
+  await devtools.send("Page.reload", {}, session);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  const afterReload = await evaluate(`[...document.querySelectorAll(".pane")].map((el) => el.getBoundingClientRect().width)`);
+  assert.ok(Math.abs(afterReload[0] - afterDrag[0]) < 4);
+
+  await evaluate(`document.querySelector(".divider.row").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`);
+  await until(`(() => {
+    const w = [...document.querySelectorAll(".pane")].map((el) => el.getBoundingClientRect().width);
+    return Math.abs(w[0] - w[1]) < 4;
+  })()`);
+});

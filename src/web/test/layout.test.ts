@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { close, closeTab, focus, focusNext, isLayout, newTab, nextTab, panesOf, single, split, zoom } from "../src/layout.ts";
-import type { Layout } from "../src/layout.ts";
+import {
+  close,
+  closeTab,
+  focus,
+  focusNext,
+  isLayout,
+  newTab,
+  nextTab,
+  panesOf,
+  renamePanes,
+  resetSplit,
+  resizeSplit,
+  single,
+  split,
+  weightsOf,
+  zoom,
+} from "../src/layout.ts";
+import type { Layout, SplitNode } from "../src/layout.ts";
 
 function shape(layout: Layout) {
   return layout.tabs.map((tab) => tab.root);
@@ -165,4 +181,80 @@ test("isLayout rejects malformed or duplicate-pane layouts", () => {
     false,
   );
   assert.equal(isLayout(single(1)), true);
+  assert.equal(
+    isLayout({
+      tabs: [{ root: { split: "row", children: [{ pane: 1 }, { pane: 2 }], sizes: [2, 1] }, focused: 1, zoomed: false }],
+      current: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    isLayout({
+      tabs: [{ root: { split: "row", children: [{ pane: 1 }, { pane: 2 }], sizes: [1] }, focused: 1, zoomed: false }],
+      current: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    isLayout({
+      tabs: [{ root: { split: "row", children: [{ pane: 1 }, { pane: 2 }], sizes: [1, 0] }, focused: 1, zoomed: false }],
+      current: 0,
+    }),
+    false,
+  );
+});
+
+test("resizeSplit adjusts adjacent weights within bounds and resetSplit equalizes them", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 2, "row", 3);
+  const root = layout.tabs[0].root as SplitNode;
+  assert.deepEqual(weightsOf(root), [1, 1, 1]);
+
+  resizeSplit(root, 0, 0.5, 0.2);
+  assert.deepEqual(root.sizes, [1.5, 0.5, 1]);
+
+  resizeSplit(root, 0, 5, 0.2);
+  assert.ok(Math.abs(root.sizes![0] - 1.8) < 1e-9);
+  assert.ok(Math.abs(root.sizes![1] - 0.2) < 1e-9);
+  assert.equal(root.sizes![2], 1);
+
+  resetSplit(root);
+  assert.equal(root.sizes, undefined);
+  assert.deepEqual(weightsOf(root), [1, 1, 1]);
+});
+
+test("splitting, closing, flattening, and renaming panes preserve custom split weights", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  const root = layout.tabs[0].root as SplitNode;
+  resizeSplit(root, 0, 0.4, 0.1);
+  assert.ok(Math.abs(root.sizes![0] - 1.4) < 1e-9);
+  assert.ok(Math.abs(root.sizes![1] - 0.6) < 1e-9);
+
+  split(layout, 2, "row", 3);
+  assert.equal(root.sizes!.length, 3);
+  assert.ok(Math.abs(root.sizes![0] - 1.4) < 1e-9);
+  assert.ok(Math.abs(root.sizes![1] - 0.3) < 1e-9);
+  assert.ok(Math.abs(root.sizes![2] - 0.3) < 1e-9);
+
+  close(layout, 3);
+  assert.equal(root.sizes!.length, 2);
+  assert.ok(Math.abs(root.sizes![0] - 1.4) < 1e-9);
+  assert.ok(Math.abs(root.sizes![1] - 0.3) < 1e-9);
+
+  split(layout, 2, "column", 4);
+  split(layout, 4, "row", 5);
+  const innerRow = (root.children[1] as SplitNode).children[1] as SplitNode;
+  resizeSplit(innerRow, 0, 0.5, 0.1);
+  close(layout, 2);
+  assert.equal(root.children.length, 3);
+  assert.equal(root.sizes!.length, 3);
+  assert.ok(Math.abs(root.sizes![0] - 1.4) < 1e-9);
+  assert.ok(Math.abs(root.sizes![1] + root.sizes![2] - 0.3) < 1e-9);
+  assert.ok(Math.abs(root.sizes![1] / root.sizes![2] - 3) < 1e-9);
+
+  renamePanes(layout, (id) => id + 10);
+  const renamed = layout.tabs[0].root as SplitNode;
+  assert.deepEqual(renamed.sizes, root.sizes);
 });

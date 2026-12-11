@@ -1,5 +1,6 @@
-/** Panes side by side ("row") or stacked ("column"), each with an equal share. */
-export type Node = { pane: number } | { split: Direction; children: Node[] };
+/** Panes side by side ("row") or stacked ("column"), optionally with relative weights. */
+export type SplitNode = { split: Direction; children: Node[]; sizes?: number[] };
+export type Node = { pane: number } | SplitNode;
 
 export type Direction = "row" | "column";
 
@@ -50,10 +51,40 @@ function insert(node: Node, pane: number, direction: Direction, added: number): 
   const at = node.children.findIndex((child) => "pane" in child && child.pane === pane);
   if (at >= 0 && node.split === direction) {
     node.children.splice(at + 1, 0, { pane: added });
+    if (node.sizes && node.sizes.length === node.children.length - 1) {
+      const half = node.sizes[at] / 2;
+      node.sizes.splice(at, 1, half, half);
+    }
     return node;
   }
   node.children = node.children.map((child) => insert(child, pane, direction, added));
   return node;
+}
+
+/** Returns the positive relative weights of `node`'s children. */
+export function weightsOf(node: SplitNode): number[] {
+  if (node.sizes && node.sizes.length === node.children.length) return node.sizes;
+  return node.children.map(() => 1);
+}
+
+/**
+ * Shifts weight `delta` from child `index + 1` to child `index` within `node`,
+ * keeping their combined weight constant and clamping each side to `minShare`.
+ */
+export function resizeSplit(node: SplitNode, index: number, delta: number, minShare: number, base?: readonly number[]) {
+  if (index < 0 || index + 1 >= node.children.length) return;
+  const current = base && base.length === node.children.length ? [...base] : [...weightsOf(node)];
+  const pair = current[index] + current[index + 1];
+  const floor = Math.min(Math.max(minShare, 1e-6), pair / 2);
+  const left = Math.min(Math.max(current[index] + delta, floor), pair - floor);
+  current[index] = left;
+  current[index + 1] = pair - left;
+  node.sizes = current;
+}
+
+/** Resets `node`'s children back to equal shares. */
+export function resetSplit(node: SplitNode) {
+  delete node.sizes;
 }
 
 /**
@@ -76,15 +107,32 @@ export function close(layout: Layout, pane: number): number[] {
 
 function without(node: Node, pane: number): Node | null {
   if ("pane" in node) return node.pane === pane ? null : node;
+  const prevSizes = node.sizes && node.sizes.length === node.children.length ? node.sizes : null;
   const children: Node[] = [];
-  for (const child of node.children) {
+  const sizes: number[] = [];
+  let hasCustomSizes = prevSizes != null;
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i];
+    const slotWeight = prevSizes ? prevSizes[i] : 1;
     const kept = without(child, pane);
     if (!kept) continue;
-    if ("split" in kept && kept.split === node.split) children.push(...kept.children);
-    else children.push(kept);
+    if ("split" in kept && kept.split === node.split) {
+      if (kept.sizes) hasCustomSizes = true;
+      const inner = weightsOf(kept);
+      const innerSum = inner.reduce((a, b) => a + b, 0);
+      for (let j = 0; j < kept.children.length; j++) {
+        children.push(kept.children[j]);
+        sizes.push((inner[j] / innerSum) * slotWeight);
+      }
+    } else {
+      children.push(kept);
+      sizes.push(slotWeight);
+    }
   }
   if (children.length <= 1) return children[0] ?? null;
   node.children = children;
+  if (hasCustomSizes) node.sizes = sizes;
+  else delete node.sizes;
   return node;
 }
 
@@ -139,11 +187,18 @@ export function isLayout(value: unknown): value is Layout {
     if (!node || typeof node !== "object") return false;
     const candidate = node as Record<string, unknown>;
     if ("pane" in candidate) return Number.isInteger(candidate.pane);
+    const sizesValid =
+      candidate.sizes === undefined
+      || (Array.isArray(candidate.sizes)
+        && Array.isArray(candidate.children)
+        && candidate.sizes.length === candidate.children.length
+        && candidate.sizes.every((s) => typeof s === "number" && Number.isFinite(s) && s > 0));
     return (
       (candidate.split === "row" || candidate.split === "column")
       && Array.isArray(candidate.children)
       && candidate.children.length > 0
       && candidate.children.every(isNode)
+      && sizesValid
     );
   };
   if (
@@ -168,8 +223,12 @@ export function isLayout(value: unknown): value is Layout {
 
 /** Renames each pane of `layout` by `rename`. */
 export function renamePanes(layout: Layout, rename: (pane: number) => number) {
-  const walk = (node: Node): Node =>
-    "pane" in node ? { pane: rename(node.pane) } : { split: node.split, children: node.children.map(walk) };
+  const walk = (node: Node): Node => {
+    if ("pane" in node) return { pane: rename(node.pane) };
+    const next: SplitNode = { split: node.split, children: node.children.map(walk) };
+    if (node.sizes) next.sizes = [...node.sizes];
+    return next;
+  };
   for (const tab of layout.tabs) {
     tab.root = walk(tab.root);
     tab.focused = rename(tab.focused);
