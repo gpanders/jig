@@ -265,41 +265,132 @@ pub const Pending = struct {
     provider: []const u8,
     argv: []const []const u8,
     arena: std.heap.ArenaAllocator,
+    mu: Io.Mutex = .init,
     done: Latch = .{},
+    running: bool = false,
+    generation: u64 = 0,
     result: Result = .{ .problem = "its auth command was stopped" },
+    runner: ?*Commands = null,
 
     pub const Result = union(enum) {
         token: []const u8,
         problem: []const u8,
     };
 
-    /// Waits until the command finishes and returns its token or failure reason.
-    pub fn wait(self: *Pending, io: Io) Io.Cancelable!Result {
-        try self.done.event.wait(io);
-        return self.result;
+    pub const OwnedResult = struct {
+        result: Result,
+        generation: u64 = 0,
+
+        pub fn deinit(self: OwnedResult, gpa: Allocator) void {
+            switch (self.result) {
+                .token => |tok| gpa.free(tok),
+                .problem => |reason| gpa.free(reason),
+            }
+        }
+    };
+
+    /// Whether this entry is backed by a live `Commands` runner that can re-run the command.
+    pub fn canRefresh(self: *Pending, io: Io) bool {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.runner != null;
     }
 
-    /// Waits until the command finishes or `abort` is set.
-    pub fn waitOrAbort(self: *const Pending, io: Io, abort: *const Latch) error{Aborted}!Result {
-        if (self.done.isSet()) return self.result;
-        if (abort.isSet()) return error.Aborted;
-        var woke: Io.Event = .unset;
-        var on_done: Latch.Listener = .{ .event = &woke };
-        var on_abort: Latch.Listener = .{ .event = &woke };
-        self.done.listen(io, &on_done);
-        defer self.done.unlisten(io, &on_done);
-        abort.listen(io, &on_abort);
-        defer abort.unlisten(io, &on_abort);
-        while (!self.done.isSet() and !abort.isSet()) {
-            woke.wait(io) catch return error.Aborted;
+    /// Waits until the current command run finishes and returns an owned copy of its result.
+    pub fn wait(self: *Pending, gpa: Allocator, io: Io) error{ OutOfMemory, Canceled }!OwnedResult {
+        while (true) {
+            try self.done.event.wait(io);
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.running or !self.done.isSet()) continue;
+            return try self.cloneLocked(gpa);
         }
-        if (self.done.isSet()) return self.result;
-        return error.Aborted;
+    }
+
+    /// Waits until the command finishes or `abort` is set. If the last attempt failed and a
+    /// live runner is attached, starts a fresh attempt instead of returning the stale error.
+    pub fn resolveOrAbort(
+        self: *Pending,
+        gpa: Allocator,
+        io: Io,
+        abort: *const Latch,
+    ) error{ OutOfMemory, Aborted }!OwnedResult {
+        const retry_runner: ?*Commands = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (!self.running and self.done.isSet() and self.result == .problem) {
+                break :blk self.runner;
+            }
+            break :blk null;
+        };
+        if (retry_runner) |runner| runner.trigger(self, .if_failed);
+        return self.awaitOwned(gpa, io, abort);
+    }
+
+    /// Re-runs the auth command when the cached generation still matches `failed_generation`,
+    /// coalescing concurrent refresh callers into one command execution.
+    pub fn refreshOrAbort(
+        self: *Pending,
+        gpa: Allocator,
+        io: Io,
+        failed_generation: u64,
+        abort: *const Latch,
+    ) error{ OutOfMemory, Aborted }!OwnedResult {
+        const runner: ?*Commands = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            break :blk self.runner;
+        };
+        if (runner) |r| r.trigger(self, .{ .if_generation = failed_generation });
+        return self.awaitOwned(gpa, io, abort);
+    }
+
+    fn awaitOwned(
+        self: *Pending,
+        gpa: Allocator,
+        io: Io,
+        abort: *const Latch,
+    ) error{ OutOfMemory, Aborted }!OwnedResult {
+        while (true) {
+            if (abort.isSet()) return error.Aborted;
+            self.mu.lockUncancelable(io);
+            if (!self.running and self.done.isSet()) {
+                defer self.mu.unlock(io);
+                return try self.cloneLocked(gpa);
+            }
+            self.mu.unlock(io);
+
+            var woke: Io.Event = .unset;
+            var on_done: Latch.Listener = .{ .event = &woke };
+            var on_abort: Latch.Listener = .{ .event = &woke };
+            self.done.listen(io, &on_done);
+            defer self.done.unlisten(io, &on_done);
+            abort.listen(io, &on_abort);
+            defer abort.unlisten(io, &on_abort);
+            while (!self.done.isSet() and !abort.isSet()) {
+                woke.wait(io) catch return error.Aborted;
+            }
+            if (abort.isSet()) return error.Aborted;
+        }
+    }
+
+    fn cloneLocked(self: *const Pending, gpa: Allocator) Allocator.Error!OwnedResult {
+        return .{
+            .result = switch (self.result) {
+                .token => |tok| .{ .token = try gpa.dupe(u8, tok) },
+                .problem => |reason| .{ .problem = try gpa.dupe(u8, reason) },
+            },
+            .generation = self.generation,
+        };
     }
 
     /// Sets the result and wakes waiters.
     pub fn resolveNow(self: *Pending, io: Io, result: Result) void {
+        self.mu.lockUncancelable(io);
         self.result = result;
+        self.running = false;
+        self.generation += 1;
+        self.mu.unlock(io);
         self.done.set(io);
     }
 };
@@ -311,6 +402,8 @@ pub const Commands = struct {
     env: *const Environ.Map,
     timeout: Io.Duration,
     entries: []Pending,
+    mu: Io.Mutex = .init,
+    stopping: bool = false,
     group: Io.Group = .init,
     stopped: Latch = .{},
     on_failure: ?Failure = null,
@@ -318,6 +411,12 @@ pub const Commands = struct {
     pub const Failure = struct {
         ctx: *anyopaque,
         report: *const fn (ctx: *anyopaque, provider: []const u8, reason: []const u8) void,
+    };
+
+    const Trigger = union(enum) {
+        always,
+        if_failed,
+        if_generation: u64,
     };
 
     /// Creates pending entries for command sources. When `providers` is non-null,
@@ -378,29 +477,105 @@ pub const Commands = struct {
     /// Starts running each command in the background. `on_failure` receives
     /// non-cancellation errors.
     pub fn start(self: *Commands, on_failure: ?Failure) void {
+        self.mu.lockUncancelable(self.io);
         self.on_failure = on_failure;
+        self.stopping = false;
         for (self.entries) |*entry| {
-            self.group.concurrent(self.io, runOne, .{ self, entry }) catch {
-                const reason = "its auth command cannot run";
-                entry.result = .{ .problem = reason };
-                entry.done.set(self.io);
-                if (on_failure) |f| f.report(f.ctx, entry.provider, reason);
-            };
+            entry.mu.lockUncancelable(self.io);
+            entry.runner = self;
+            entry.mu.unlock(self.io);
         }
+        self.mu.unlock(self.io);
+        for (self.entries) |*entry| self.trigger(entry, .always);
+    }
+
+    /// Re-runs every configured auth command in the background to pick up renewed credentials.
+    pub fn refresh(self: *Commands) void {
+        for (self.entries) |*entry| self.trigger(entry, .always);
+    }
+
+    fn trigger(self: *Commands, entry: *Pending, when: Trigger) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.stopping) return;
+
+        entry.mu.lockUncancelable(self.io);
+        const should_run = !entry.running and switch (when) {
+            .always => true,
+            .if_failed => entry.done.isSet() and entry.result == .problem,
+            .if_generation => |gen| entry.generation == gen,
+        };
+        if (!should_run) {
+            entry.mu.unlock(self.io);
+            return;
+        }
+        entry.running = true;
+        entry.done.clear(self.io);
+        entry.mu.unlock(self.io);
+
+        self.group.concurrent(self.io, runOne, .{ self, entry }) catch {
+            const reason = "its auth command cannot run";
+            entry.mu.lockUncancelable(self.io);
+            entry.result = .{ .problem = reason };
+            entry.running = false;
+            entry.generation += 1;
+            entry.mu.unlock(self.io);
+            entry.done.set(self.io);
+            if (self.on_failure) |f| f.report(f.ctx, entry.provider, reason);
+        };
     }
 
     /// Cancels and joins all running auth commands.
     pub fn stop(self: *Commands) void {
+        self.mu.lockUncancelable(self.io);
+        self.stopping = true;
+        self.mu.unlock(self.io);
         self.stopped.set(self.io);
         self.group.cancel(self.io);
+        self.mu.lockUncancelable(self.io);
         self.on_failure = null;
+        for (self.entries) |*entry| {
+            entry.mu.lockUncancelable(self.io);
+            entry.runner = null;
+            entry.running = false;
+            entry.mu.unlock(self.io);
+            entry.done.set(self.io);
+        }
+        self.mu.unlock(self.io);
+    }
+
+    fn finish(self: *Commands, entry: *Pending, next: Pending.Result, report_reason: ?[]const u8) void {
+        entry.mu.lockUncancelable(self.io);
+        _ = entry.arena.reset(.retain_capacity);
+        const arena = entry.arena.allocator();
+        entry.result = switch (next) {
+            .token => |tok| if (arena.dupe(u8, tok)) |copy|
+                .{ .token = copy }
+            else |_|
+                .{ .problem = "out of memory" },
+            .problem => |reason| if (arena.dupe(u8, reason)) |copy|
+                .{ .problem = copy }
+            else |_|
+                .{ .problem = "out of memory" },
+        };
+        entry.running = false;
+        entry.generation += 1;
+        entry.mu.unlock(self.io);
+        entry.done.set(self.io);
+        if (report_reason) |reason| {
+            self.mu.lockUncancelable(self.io);
+            const failure = self.on_failure;
+            self.mu.unlock(self.io);
+            if (failure) |f| f.report(f.ctx, entry.provider, reason);
+        }
     }
 
     fn runOne(self: *Commands, entry: *Pending) void {
-        defer entry.done.set(self.io);
-        const arena = entry.arena.allocator();
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
         const outcome = runCommand(
-            arena,
+            scratch,
             self.io,
             .{ .env = self.env, .timeout = self.timeout, .now_ms = 0 },
             entry.provider,
@@ -408,26 +583,29 @@ pub const Commands = struct {
             entry.argv,
             &self.stopped,
         ) catch |err| switch (err) {
-            error.Canceled => return,
+            error.Canceled => {
+                entry.mu.lockUncancelable(self.io);
+                entry.running = false;
+                entry.mu.unlock(self.io);
+                entry.done.set(self.io);
+                return;
+            },
             error.OutOfMemory => {
-                entry.result = .{ .problem = "out of memory" };
-                if (self.on_failure) |f| f.report(f.ctx, entry.provider, "out of memory");
+                self.finish(entry, .{ .problem = "out of memory" }, "out of memory");
                 return;
             },
         };
         if (outcome.problem) |reason| {
-            entry.result = .{ .problem = reason };
-            if (self.on_failure) |f| f.report(f.ctx, entry.provider, reason);
+            self.finish(entry, .{ .problem = reason }, reason);
             return;
         }
         const tok = outcome.token.?;
         if (!http.isValue(tok)) {
             const reason = "its credential is not a valid header value";
-            entry.result = .{ .problem = reason };
-            if (self.on_failure) |f| f.report(f.ctx, entry.provider, reason);
+            self.finish(entry, .{ .problem = reason }, reason);
             return;
         }
-        entry.result = .{ .token = tok };
+        self.finish(entry, .{ .token = tok }, null);
     }
 };
 
@@ -750,14 +928,75 @@ fn promptVars(
     }
 }
 
+fn findCommand(sources: []const Source, provider: []const u8) ?[]const []const u8 {
+    for (sources) |source| {
+        if (std.mem.eql(u8, source.provider, provider)) return source.command;
+    }
+    return null;
+}
+
+fn runInteractiveCommand(
+    arena: Allocator,
+    io: Io,
+    env: *const Environ.Map,
+    provider: []const u8,
+    argv: []const []const u8,
+    out: *Io.Writer,
+) !u8 {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env,
+        .stdin = .inherit,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    }) catch |err| {
+        try out.print("Auth command for {s} could not run: {t}\n", .{ provider, err });
+        return 1;
+    };
+    defer child.kill(io);
+
+    var buf: [4096]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &buf);
+    const stdout = reader.interface.allocRemaining(arena, .limited(Run.limit)) catch |err| {
+        try out.print("Auth command for {s} failed to read output: {t}\n", .{ provider, err });
+        return 1;
+    };
+    const term = child.wait(io) catch |err| {
+        try out.print("Auth command for {s} failed: {t}\n", .{ provider, err });
+        return 1;
+    };
+    const failed = switch (term) {
+        .exited => |code| code != 0,
+        else => true,
+    };
+    if (failed) {
+        try out.print("Auth command for {s} failed\n", .{provider});
+        return 1;
+    }
+    const token = std.mem.trim(u8, stdout, " \r\n");
+    if (token.len == 0) {
+        try out.print("Auth command for {s} printed no credential\n", .{provider});
+        return 1;
+    }
+    if (!http.isValue(token)) {
+        try out.print("Auth command for {s} printed an invalid credential\n", .{provider});
+        return 1;
+    }
+    try out.print("Authenticated {s}\n", .{provider});
+    return 0;
+}
+
 /// `jig auth` with `args`, the arguments after `auth`, on the credential
-/// file at `path`. `login` reads the key from one line of `input`. Returns
-/// the exit code: 2 for a wrong use.
+/// file at `path`. For command-backed providers, `login` runs the configured
+/// command interactively; otherwise it reads the key from one line of `input`.
+/// Returns the exit code: 2 for a wrong use.
 pub fn command(
     arena: Allocator,
     io: Io,
+    env: *const Environ.Map,
     path: []const u8,
     providers: []const config.ProviderEntry,
+    sources: []const Source,
     args: []const []const u8,
     input: *Io.Reader,
     out: *Io.Writer,
@@ -771,14 +1010,23 @@ pub fn command(
     }
 
     const provider = args[1];
+    const auth_argv = findCommand(sources, provider);
     if (std.mem.eql(u8, args[0], "logout")) {
         const removed = removeEntry(arena, io, path, provider) catch |err| return reportLoadError(path, out, err);
         if (!removed) {
-            try out.print("No credential for {s} is stored\n", .{provider});
+            if (auth_argv != null) {
+                try out.print("{s} uses an auth command; log out with that tool directly\n", .{provider});
+            } else {
+                try out.print("No credential for {s} is stored\n", .{provider});
+            }
             return 1;
         }
         try out.print("Removed credentials for {s}\n", .{provider});
         return 0;
+    }
+
+    if (auth_argv) |argv| {
+        return runInteractiveCommand(arena, io, env, provider, argv, out);
     }
 
     _ = load(arena, io, path) catch |err| return reportLoadError(path, out, err);
@@ -1076,12 +1324,15 @@ test "async auth commands resolve tokens, validate header values, report failure
     commands.start(.{ .ctx = &rec, .report = Recorder.report });
     defer commands.stop();
 
-    const ok = try commands.find("ok").?.wait(testing.io);
-    try testing.expectEqualStrings("from-cmd", ok.token);
-    const bad = try commands.find("bad_val").?.wait(testing.io);
-    try testing.expectEqualStrings("its credential is not a valid header value", bad.problem);
-    const fail = try commands.find("fail").?.wait(testing.io);
-    try testing.expectEqualStrings("its auth command failed: boom", fail.problem);
+    const ok = try commands.find("ok").?.wait(testing.allocator, testing.io);
+    defer ok.deinit(testing.allocator);
+    try testing.expectEqualStrings("from-cmd", ok.result.token);
+    const bad = try commands.find("bad_val").?.wait(testing.allocator, testing.io);
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqualStrings("its credential is not a valid header value", bad.result.problem);
+    const fail = try commands.find("fail").?.wait(testing.allocator, testing.io);
+    defer fail.deinit(testing.allocator);
+    try testing.expectEqualStrings("its auth command failed: boom", fail.result.problem);
 
     commands.stop();
     try testing.expectEqual(2, rec.items.items.len);
@@ -1098,10 +1349,56 @@ test "async auth commands resolve tokens, validate header values, report failure
         slow.stop();
         const took = started.durationTo(Io.Clock.awake.now(testing.io));
         try testing.expect(took.toSeconds() < 4);
-        const stopped = try slow.find("slow").?.wait(testing.io);
-        try testing.expectEqualStrings("its auth command was stopped", stopped.problem);
+        const stopped = try slow.find("slow").?.wait(testing.allocator, testing.io);
+        defer stopped.deinit(testing.allocator);
+        try testing.expectEqualStrings("its auth command was stopped", stopped.result.problem);
     }
     try testing.expectEqual(0, stop_rec.items.items.len);
+}
+
+test "async auth commands retry after failure and refresh tokens on demand" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    const token_file = try Io.Dir.path.join(arena, &.{ root, "token" });
+
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    var commands = try Commands.init(testing.allocator, testing.io, &env, &.{
+        .{ .provider = "gw", .command = &.{ "/bin/sh", "-c", try arena.print("cat \"{s}\"", .{token_file}) } },
+    }, null, .fromSeconds(5));
+    defer commands.deinit();
+    commands.start(null);
+    defer commands.stop();
+
+    const pending = commands.find("gw").?;
+    const first = try pending.wait(testing.allocator, testing.io);
+    defer first.deinit(testing.allocator);
+    try testing.expect(first.result == .problem);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "fresh-1\n" });
+    var abort: Latch = .{};
+    const recovered = try pending.resolveOrAbort(testing.allocator, testing.io, &abort);
+    defer recovered.deinit(testing.allocator);
+    try testing.expectEqualStrings("fresh-1", recovered.result.token);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "fresh-2\n" });
+    const refreshed = try pending.refreshOrAbort(testing.allocator, testing.io, recovered.generation, &abort);
+    defer refreshed.deinit(testing.allocator);
+    try testing.expectEqualStrings("fresh-2", refreshed.result.token);
+    try testing.expect(refreshed.generation > recovered.generation);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "fresh-3\n" });
+    commands.refresh();
+    const reloaded = try pending.wait(testing.allocator, testing.io);
+    defer reloaded.deinit(testing.allocator);
+    try testing.expectEqualStrings("fresh-3", reloaded.result.token);
 }
 
 test "credential file entries are flat objects with a type field" {
@@ -1204,7 +1501,9 @@ const Cli = struct {
     arena_state: std.heap.ArenaAllocator,
     path: []const u8,
     out: Io.Writer.Allocating,
+    env: Environ.Map,
     providers: []const config.ProviderEntry,
+    sources: []const Source,
 
     fn init(self: *Cli, io: Io) !void {
         self.io = io;
@@ -1214,10 +1513,14 @@ const Cli = struct {
         const root = buffer[0..try self.tmp.dir.realPath(io, &buffer)];
         self.path = try Io.Dir.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
         self.out = .init(testing.allocator);
+        self.env = .init(testing.allocator);
+        try self.env.put("PATH", "/usr/bin:/bin");
         self.providers = &.{};
+        self.sources = &.{};
     }
 
     fn deinit(self: *Cli) void {
+        self.env.deinit();
         self.out.deinit();
         self.arena_state.deinit();
         self.tmp.cleanup();
@@ -1230,8 +1533,10 @@ const Cli = struct {
         return command(
             self.arena_state.allocator(),
             self.io,
+            &self.env,
             self.path,
             self.providers,
+            self.sources,
             args,
             &input,
             &self.out.writer,
@@ -1347,6 +1652,28 @@ test "jig auth logout removes entry and prints usage on bad args" {
         try testing.expectEqual(2, try cli.run(args, ""));
         try testing.expect(std.mem.find(u8, cli.out.written(), "jig auth login <provider|mcp:server>") != null);
     }
+}
+
+test "jig auth login runs configured auth command instead of prompting for a key" {
+    var cli: Cli = undefined;
+    try cli.init(testing.io);
+    defer cli.deinit();
+    cli.sources = &.{
+        .{ .provider = "gw", .command = &.{ "printf", "secret-jwt\\n" } },
+        .{ .provider = "broken", .command = &.{ "/bin/sh", "-c", "exit 1" } },
+    };
+
+    try testing.expectEqual(0, try cli.run(&.{ "login", "gw" }, ""));
+    try testing.expect(std.mem.find(u8, cli.out.written(), "Authenticated gw") != null);
+    try testing.expect(std.mem.find(u8, cli.out.written(), "Key for") == null);
+    try testing.expect(std.mem.find(u8, cli.out.written(), "secret-jwt") == null);
+    try testing.expectEqual(0, (try cli.stored()).map.count());
+
+    try testing.expectEqual(1, try cli.run(&.{ "login", "broken" }, ""));
+    try testing.expect(std.mem.find(u8, cli.out.written(), "Auth command for broken failed") != null);
+
+    try testing.expectEqual(1, try cli.run(&.{ "logout", "gw" }, ""));
+    try testing.expect(std.mem.find(u8, cli.out.written(), "uses an auth command") != null);
 }
 
 test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {

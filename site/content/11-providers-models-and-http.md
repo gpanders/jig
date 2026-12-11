@@ -4,6 +4,6 @@
 
 `net/http.zig` implements jig's HTTP/1.1 client over plain TCP or `net/tls.zig` (which wraps mbedTLS). Both modules are documented workarounds. Zig 0.17's `std.http.Client` cannot plug in an external TLS backend. Its built-in TLS client lacks P-521 support. Each module documents what Zig stdlib changes are needed before it can be removed. HTTP requests honor the agent's abort latch, including during DNS resolution and catalog downloads.
 
-Providers can obtain credentials from an `auth.command`. These commands execute in the background at startup. Outbound requests wait on either the provider token or the agent's abort latch.
+Providers can obtain credentials from an `auth.command`. These commands execute in the background at startup and on in-process reload. Outbound requests wait on either the provider token or the agent's abort latch, retry a failed command on the next request, and refresh the token once after an HTTP 401 response.
 
 Compaction replaces older conversation history with a summary for subsequent provider requests while preserving the full history in the journal. Compaction runs automatically before a request when context exceeds the model window minus `reserve`, once after a provider rejects a request for context length, or when triggered manually via `compact`.

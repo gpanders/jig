@@ -178,7 +178,7 @@ Catalog rules:
 
 `jig.auth` configures where each provider gets its credential. Providers hold no secrets directly. Jig checks sources in this order:
 
-1. `command`: a program and its arguments, run once per core outside the sandbox (30-second timeout). Jig does not use a shell. To run a shell command, run the shell, as in `{ "/bin/sh", "-c", "pass show llm | head -n 1" }`. Commands run in the background on startup. Requests and catalog fetches for that provider wait until its command finishes. Its trimmed standard output is the credential. If the command fails or returns empty output, Jig reports a notice and does not check later sources.
+1. `command`: a program and its arguments, run outside the sandbox (30-second timeout in the background). Jig does not use a shell. To run a shell command, run the shell, as in `{ "/bin/sh", "-c", "pass show llm | head -n 1" }`. Commands run in the background on startup and on reload. Requests and catalog fetches for that provider wait until its command finishes. Its trimmed standard output is the credential. If a command fails, Jig reports a notice and retries it on the next request instead of checking later sources. If the provider rejects a request with HTTP 401, Jig re-runs the command once and retries the request.
 2. Stored credential: saved by `jig auth login <provider>` in `$XDG_STATE_HOME/jig/auth.json` (default: `~/.local/state/jig/auth.json`). Remove it with `jig auth logout <provider>`. If a stored OAuth token is expired, Jig reports a notice and does not check later sources.
 3. `env`: a non-empty environment variable name.
 
@@ -187,11 +187,11 @@ jig.auth["local-llm"] = { command = { "pass", "show", "local-llm" } }
 jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
 ```
 
-`jig auth login <provider>` prompts for the key. It then prompts once for each `${NAME}` in the provider URL and headers:
+If `jig.auth.<provider>.command` is set, `jig auth login <provider>` runs that command interactively (inheriting standard input and standard error, with no timeout) and validates its credential output without modifying `auth.json`. Otherwise, `jig auth login <provider>` prompts for the key and then prompts once for each `${NAME}` in the provider URL and headers:
 
 - Jig shows what you type for a value in the URL, such as an account ID. It hides what you type for the key and for values in headers.
 - An empty answer stores nothing for that value. A `${NAME:-fallback}` then uses its fallback.
-- An empty key with at least one value stores only the values. Use this when the key comes from `command` or `env`.
+- An empty key with at least one value stores only the values. Use this when the key comes from `env`.
 - A new login replaces everything stored for the provider.
 
 `jig auth login` loads `init.lua`, so it also works for providers that `init.lua` defines. It writes errors in `init.lua` to standard error.

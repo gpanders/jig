@@ -52,8 +52,10 @@ pub fn authCommand(
     return auth.command(
         arena,
         io,
+        env,
         path,
         settings.providers,
+        settings.auth,
         args,
         &in.interface,
         &out.interface,

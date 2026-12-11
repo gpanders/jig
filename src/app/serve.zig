@@ -759,6 +759,7 @@ pub const Reloader = struct {
     servers: ?*mcp.Servers = null,
     session_env: *SessionEnv,
     shim_set: ?*shims.Shims = null,
+    auth_commands: ?*auth.Commands = null,
     initial_host: ?*extension.Host = null,
     core: ?*Core = null,
     active_gen: ?*Generation = null,
@@ -1004,6 +1005,7 @@ pub const Reloader = struct {
             const policies: *shims.Policies = @ptrCast(@alignCast(set.decider.ctx));
             policies.swapRules(&gen.shim_rules);
         }
+        if (self.auth_commands) |commands| commands.refresh();
         if (gen.host) |h| h.startTimers();
     }
 
@@ -1259,7 +1261,8 @@ pub const Catalogs = struct {
         defer if (first) core.catalogProgress(.idle);
 
         if (self.auth_commands) |commands| if (commands.find(name)) |pending| {
-            switch (try pending.wait(self.io)) {
+            const owned = try pending.wait(scratch, self.io);
+            switch (owned.result) {
                 .token => |tok| if (request.credential_header) |placement| {
                     request.credential = .{
                         .name = placement.name,

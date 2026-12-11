@@ -630,6 +630,7 @@ pub fn main(init: std.process.Init) !void {
         .servers = servers,
         .session_env = &session_env,
         .shim_set = shim_set,
+        .auth_commands = if (auth_commands.entries.len > 0) &auth_commands else null,
         .initial_host = host,
     };
     defer reloader.deinit();

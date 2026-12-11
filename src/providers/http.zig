@@ -166,17 +166,21 @@ pub const Http = struct {
             ) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
         else
             self.uri;
+        var owned_token: ?auth.Pending.OwnedResult = null;
+        defer if (owned_token) |t| t.deinit(self.gpa);
         var credential: ?[]const u8 = null;
         defer if (credential) |value| self.gpa.free(value);
+        var cred_index: ?usize = null;
         var headers: std.ArrayList(std.http.Header) = .empty;
         defer headers.deinit(self.gpa);
         try headers.append(self.gpa, .{ .name = "accept", .value = "text/event-stream" });
         for (api.headers) |header| {
             if (!self.given(header.name)) try headers.append(self.gpa, header);
         }
+        const placement = self.options.credential_header orelse api.credential_header;
         const resolved_token: ?[]const u8 = if (self.options.pending_token) |pending| blk: {
-            const outcome = try pending.waitOrAbort(self.io, abort);
-            switch (outcome) {
+            owned_token = try pending.resolveOrAbort(self.gpa, self.io, abort);
+            switch (owned_token.?.result) {
                 .token => |tok| break :blk tok,
                 .problem => |reason| {
                     diagnostics.retryable = false;
@@ -188,12 +192,9 @@ pub const Http = struct {
             }
         } else self.options.token;
         if (resolved_token) |token| if (token.len > 0) {
-            const placement = self.options.credential_header orelse api.credential_header;
             if (!self.given(placement.name)) {
-                credential = if (placement.scheme) |scheme| try self.gpa.print(
-                    "{s} {s}",
-                    .{ scheme, token },
-                ) else try self.gpa.dupe(u8, token);
+                credential = try formatCredential(self.gpa, placement, token);
+                cred_index = headers.items.len;
                 try headers.append(self.gpa, .{ .name = placement.name, .value = credential.? });
             }
         };
@@ -220,21 +221,54 @@ pub const Http = struct {
 
         var req: http_client.Request = undefined;
         var response: http_client.Response = undefined;
-        const started = std.Io.Clock.awake.now(self.io);
-        {
-            const span = trace.begin("http.wait");
-            defer span.end();
-            if (abort.isSet()) return error.Aborted;
-            progress.mark(self.io);
-            log.debug("request_start model={s} body_bytes={d}", .{ request.model.name, body.written().len });
-            self.send(
-                &req,
-                &response,
-                uri,
-                body.written(),
-                headers.items,
-            ) catch |err| return logSendError(request.model.name, err, diagnostics, self.io, started);
-            progress.mark(self.io);
+        var started = std.Io.Clock.awake.now(self.io);
+        var refreshed = false;
+        while (true) {
+            started = std.Io.Clock.awake.now(self.io);
+            {
+                const span = trace.begin("http.wait");
+                defer span.end();
+                if (abort.isSet()) return error.Aborted;
+                progress.mark(self.io);
+                log.debug("request_start model={s} body_bytes={d}", .{ request.model.name, body.written().len });
+                self.send(
+                    &req,
+                    &response,
+                    uri,
+                    body.written(),
+                    headers.items,
+                ) catch |err| return logSendError(request.model.name, err, diagnostics, self.io, started);
+                progress.mark(self.io);
+            }
+            if (response.head.status != .unauthorized or refreshed) break;
+            const pending = self.options.pending_token orelse break;
+            if (!pending.canRefresh(self.io)) break;
+            refreshed = true;
+            req.deinit();
+            const failed_gen = if (owned_token) |t| t.generation else 0;
+            const next = try pending.refreshOrAbort(self.gpa, self.io, failed_gen, abort);
+            if (owned_token) |prev| prev.deinit(self.gpa);
+            owned_token = next;
+            switch (next.result) {
+                .problem => |reason| {
+                    diagnostics.retryable = false;
+                    return diagnostics.fail(
+                        "the provider {s} is not available: {s}",
+                        .{ pending.provider, reason },
+                    );
+                },
+                .token => |tok| if (tok.len > 0 and !self.given(placement.name)) {
+                    const next_cred = try formatCredential(self.gpa, placement, tok);
+                    if (credential) |old| self.gpa.free(old);
+                    credential = next_cred;
+                    if (cred_index) |idx| {
+                        headers.items[idx].value = next_cred;
+                    } else {
+                        cred_index = headers.items.len;
+                        try headers.append(self.gpa, .{ .name = placement.name, .value = next_cred });
+                    }
+                },
+            }
         }
         defer req.deinit();
         const ttfb_ms = started.untilNow(self.io, .awake).toMilliseconds();
@@ -350,6 +384,17 @@ pub const Http = struct {
     }
 
     /// Whether the provider sets a header with this name, which replaces the one of the shape.
+    fn formatCredential(
+        gpa: Allocator,
+        placement: models.CredentialHeader,
+        token: []const u8,
+    ) Allocator.Error![]u8 {
+        return if (placement.scheme) |scheme|
+            try gpa.print("{s} {s}", .{ scheme, token })
+        else
+            try gpa.dupe(u8, token);
+    }
+
     fn given(self: *const Http, name: []const u8) bool {
         for (self.options.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, name)) return true;
@@ -1585,6 +1630,115 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         abort.set(testing.io);
         try testing.expectError(error.Aborted, task.await(testing.io));
     }
+}
+
+test "HTTP 401 refreshes a command-backed token and retries once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    const token_file = try std.Io.Dir.path.join(arena, &.{ root, "token" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "token", .data = "stale-token\n" });
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    var commands = try auth.Commands.init(testing.allocator, testing.io, &env, &.{
+        .{ .provider = "mock", .command = &.{ "/bin/sh", "-c", try arena.print("cat \"{s}\"", .{token_file}) } },
+    }, null, .fromSeconds(5));
+    defer commands.deinit();
+    commands.start(null);
+    defer commands.stop();
+
+    const pending = commands.find("mock").?;
+    const initial = try pending.wait(testing.allocator, testing.io);
+    defer initial.deinit(testing.allocator);
+    try testing.expectEqualStrings("stale-token", initial.result.token);
+
+    const TwoStepServer = struct {
+        const Self = @This();
+        io: std.Io,
+        dir: std.Io.Dir,
+        listener: std.Io.net.Server,
+        task: std.Io.Future(void),
+        url_buf: [64]u8 = undefined,
+        url_len: usize = 0,
+        saw_fresh: bool = false,
+
+        fn start(self: *Self, io: std.Io, dir: std.Io.Dir) !void {
+            self.io = io;
+            self.dir = dir;
+            self.saw_fresh = false;
+            const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+            self.listener = try addr.listen(io, .{ .reuse_address = true });
+            const text = std.mem.print(
+                &self.url_buf,
+                "http://127.0.0.1:{d}/v1/chat/completions",
+                .{self.listener.socket.address.getPort()},
+            ) catch unreachable;
+            self.url_len = text.len;
+            self.task = try io.concurrent(serve, .{self});
+        }
+
+        fn deinit(self: *Self) void {
+            self.task.cancel(self.io);
+            self.listener.deinit(self.io);
+            self.* = undefined;
+        }
+
+        fn serve(self: *Self) void {
+            for (0..2) |attempt| {
+                const stream = self.listener.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var reader = stream.reader(self.io, &rbuf);
+                var raw: std.ArrayList(u8) = .empty;
+                defer raw.deinit(testing.allocator);
+                readRequest(&reader.interface, &raw) catch return;
+                if (attempt == 0) {
+                    self.dir.writeFile(self.io, .{ .sub_path = "token", .data = "fresh-token\n" }) catch return;
+                    const resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n" ++
+                        "Connection: close\r\nContent-Length: 25\r\n\r\n{\"error\":\"invalid_token\"}";
+                    reply(self.io, stream, resp) catch return;
+                } else {
+                    self.saw_fresh = std.mem.find(u8, raw.items, "authorization: Bearer fresh-token\r\n") != null;
+                    const resp = stream_head ++ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+                    reply(self.io, stream, resp) catch return;
+                }
+            }
+        }
+    };
+
+    var server: TwoStepServer = undefined;
+    try server.start(testing.io, tmp.dir);
+    defer server.deinit();
+
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Latch = .{};
+    var diagnostics: Diagnostics = .{};
+    var client = try Http.init(testing.allocator, testing.io, .{
+        .url = server.url_buf[0..server.url_len],
+        .token = null,
+        .pending_token = pending,
+    });
+    defer client.deinit();
+    const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
+            recorder.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
+    server.task.await(testing.io);
+    try testing.expect(server.saw_fresh);
 }
 
 test "every shape parses SSE framing, skips empty events and rejects truncated streams" {
