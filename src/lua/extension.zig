@@ -3958,7 +3958,7 @@ const NestedCall = struct {
         const self: *NestedCall = @ptrCast(@alignCast(ctx));
         const arena = self.running.arena;
         self.result = switch (self.replaced) {
-            .itself => self.target.execute(self.target, self.ctx, arena, self.args),
+            .itself => self.target.run(self.ctx, arena, self.args),
             .through_hooks => self.ctx.runtime.?.tools.?.registry.callTool(self.ctx, arena, self.target, self.args),
         };
     }

@@ -1584,7 +1584,7 @@ pub fn main(core: *Core, root: *Session) void {
     root.out = root_agent.directSink();
     self.tree = .init(&root_agent, core.retry.max_retries);
     defer self.tree.deinit(core.gpa);
-    self.restoreChildren();
+    self.restoreAll();
     for (core.startup_events) |event| {
         const copy = wire.own(Notice, core.gpa, event) catch {
             self.lose(self.rootAgent(), .notice);
@@ -1661,6 +1661,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.received(target, disp.message);
             },
             .render_progress => |task| self.dispatchRenderProgress(task),
+            .jobs_resumed => self.workers.ended(),
             .progress_rendered => |maybe_posted| {
                 self.workers.ended();
                 const posted = maybe_posted orelse continue;
@@ -3788,6 +3789,7 @@ fn restart(self: *Loop) void {
     const has_file = if (self.core.root.journal) |journal| journal.hasFile() else false;
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
     if (kept.len > 0) {
+        self.flushPendingForRestart();
         self.recordRestartJournals();
     }
     const err = replace.run(replace.ctx, kept, model, current.wanted);
@@ -3798,6 +3800,8 @@ fn restart(self: *Loop) void {
 fn recordRestartJournals(self: *Loop) void {
     var trackers: std.ArrayList(Journal.Restart.Tracker) = .empty;
     defer trackers.deinit(self.core.gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
+    defer arena_state.deinit();
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
@@ -3813,16 +3817,33 @@ fn recordRestartJournals(self: *Loop) void {
                 .call_id = tracker.call_id,
             }) catch continue;
         };
-        if (agent.parent() != null and !agent.resume_on_restart and trackers.items.len == 0) continue;
+        _ = arena_state.reset(.retain_capacity);
+        const jobs = self.continuingJobs(arena_state.allocator(), agent) catch &.{};
+        if (agent.parent() != null and !agent.resume_on_restart and trackers.items.len == 0 and jobs.len == 0) continue;
         if (!self.load(agent)) continue;
         switch (agent.session.state) {
             .owned => |session| if (session.journal) |journal| {
                 // ziglint-ignore: Z026
-                journal.restart(agent.resume_on_restart, trackers.items) catch {};
+                journal.restart(agent.resume_on_restart, trackers.items, jobs) catch {};
             },
             .borrowed => {},
         }
     }
+}
+
+/// The jobs of `agent` in a continue step, for its restart record.
+fn continuingJobs(self: *Loop, arena: Allocator, agent: *const Node) Allocator.Error![]const Journal.Restart.Job {
+    if (self.restart_forced) return &.{};
+    const listed = try self.core.jobs.continuing(arena, agent.id);
+    const jobs = try arena.alloc(Journal.Restart.Job, listed.len);
+    for (listed, jobs) |job, *out| out.* = .{
+        .id = job.id,
+        .tool = job.tool,
+        .label = job.label,
+        .call_id = job.call_id,
+        .state = job.state,
+    };
+    return jobs;
 }
 
 fn clearRestartState(self: *Loop, resume_paused: bool) void {
@@ -5059,7 +5080,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
 /// Adds the child agents that the files of the session hold to the tree,
 /// without their history. A parent comes before its children, since it has
 /// the lower number.
-fn restoreChildren(self: *Loop) void {
+fn restoreChildren(self: *Loop, resuming: ?*Core.Resuming) void {
     const core = self.core;
     const dir = core.session_dir orelse return;
     const numbers = Journal.agentNumbers(core.gpa, core.io, dir, core.id) catch {
@@ -5070,6 +5091,7 @@ fn restoreChildren(self: *Loop) void {
     for (numbers) |number| {
         const restored = core.restoreAgent(number) orelse continue;
         defer Journal.freeTrackers(core.gpa, restored.trackers);
+        defer deep.deinit(core.gpa, restored.jobs);
         const child = self.addRestored(restored.session) catch {
             restored.session.destroy();
             core.sendNotice(.err, "out of memory; a child agent of the session is missing");
@@ -5077,7 +5099,56 @@ fn restoreChildren(self: *Loop) void {
         };
         if (restored.resume_run) setFact(child, .restored);
         self.restoreTrackers(child, restored.trackers);
+        if (resuming) |into| self.addResuming(into, child, restored.jobs);
     }
+}
+
+/// Restores the child agents and resumes the jobs that the restart records list.
+fn restoreAll(self: *Loop) void {
+    const core = self.core;
+    const resuming = core.gpa.create(Core.Resuming) catch {
+        core.sendNotice(.err, "out of memory; jobs could not resume");
+        return self.restoreChildren(null);
+    };
+    resuming.* = .{ .arena = .init(core.gpa) };
+    self.addResuming(resuming, self.rootAgent(), core.restart_jobs);
+    self.restoreChildren(resuming);
+    self.startResuming(resuming);
+}
+
+/// Adds the jobs of `owner` that a restart record lists to `resuming`.
+fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []const Journal.Restart.Job) void {
+    const arena = resuming.arena.allocator();
+    const session = owner.session.require();
+    for (jobs) |job| {
+        const copy = deep.dupe(arena, job) catch break;
+        resuming.calls.append(arena, .{
+            .ctx = session.resumeContext(copy.call_id),
+            .tool = self.core.currentRegistry().find(copy.tool),
+            .job = .{
+                .id = copy.id,
+                .tool = copy.tool,
+                .label = if (copy.label.len > 0) copy.label else copy.tool,
+                .call_id = copy.call_id,
+                .state = copy.state,
+            },
+        }) catch break;
+    } else return;
+    self.core.sendNotice(.err, "out of memory; jobs could not resume");
+}
+
+/// Starts the jobs in `resuming` on a worker, since a job that starts on the
+/// loop can block it on its own queue.
+fn startResuming(self: *Loop, resuming: *Core.Resuming) void {
+    const core = self.core;
+    for (resuming.calls.items) |call| core.jobs.reserveId(call.job.id);
+    if (resuming.calls.items.len > 0) {
+        if (self.workers.start(core.io, Core.resumeJobsWorker, .{ core, resuming })) |_| {
+            return;
+        } else |_| core.sendNotice(.err, "jobs could not resume: no task is free");
+    }
+    resuming.arena.deinit();
+    core.gpa.destroy(resuming);
 }
 
 fn restoreTrackers(self: *Loop, child: *Node, trackers: []const Journal.Restart.Tracker) void {

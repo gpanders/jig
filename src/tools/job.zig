@@ -466,6 +466,18 @@ pub const Jobs = struct {
             return self.job.jobs.io;
         }
 
+        /// Records the state of the call's current continue step. A restart
+        /// resumes the job from it.
+        pub fn setNext(self: Handle, state: []const u8) Allocator.Error!void {
+            const jobs = self.job.jobs;
+            const copy = try jobs.gpa.dupe(u8, state);
+            jobs.mutex.lockUncancelable(jobs.io);
+            const old = self.job.next_state;
+            self.job.next_state = copy;
+            jobs.mutex.unlock(jobs.io);
+            if (old.len > 0) jobs.gpa.free(old);
+        }
+
         pub fn gpa(self: Handle) Allocator {
             return self.job.jobs.gpa;
         }
@@ -523,6 +535,9 @@ pub const Jobs = struct {
         agent_tracker: bool = false,
         /// Optional restart yield point checked dynamically for safe waits.
         restart_point: ?*const tools.Context.RestartPoint = null,
+        /// The JSON state of the call's current continue step, when the job
+        /// resumes one.
+        next_state: []const u8 = "",
         tool: []const u8,
         label: []const u8,
         call_id: []const u8 = "",
@@ -650,6 +665,95 @@ pub const Jobs = struct {
         tool: *const tools.Tool,
         args_json: []const u8,
     ) Error!u32 {
+        return self.startCallState(ctx, tool, args_json, .{
+            .tool = tool.name,
+            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
+            .call_id = ctx.call.call_id,
+        });
+    }
+
+    /// A running job in a continue step. A restart can resume it.
+    pub const Continuing = struct {
+        id: u32,
+        tool: []const u8,
+        label: []const u8,
+        call_id: []const u8,
+        /// The JSON state of the current continue step.
+        state: []const u8,
+    };
+
+    /// Copies into `arena` the jobs of `agent_id` that are in a continue
+    /// step, or whose last continue step returned before their end reached
+    /// the agent.
+    pub fn continuing(self: *Jobs, arena: Allocator, agent_id: []const u8) Allocator.Error![]const Continuing {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var out: std.ArrayList(Continuing) = .empty;
+        for (self.entries.values()) |job| {
+            if (job.status != null and !job.notifying) continue;
+            if (job.next_state.len == 0) continue;
+            if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
+            try out.append(arena, .{
+                .id = job.id,
+                .tool = try arena.dupe(u8, job.tool),
+                .label = try arena.dupe(u8, job.label),
+                .call_id = try arena.dupe(u8, job.call_id),
+                .state = try arena.dupe(u8, job.next_state),
+            });
+        }
+        return out.items;
+    }
+
+    /// Keeps new jobs from taking `id`, so that a job resumed later with
+    /// `resumeCall` keeps it.
+    pub fn reserveId(self: *Jobs, id: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.next_id = @max(self.next_id, id + 1);
+    }
+
+    /// Starts a job with the id of `resumed` that runs the continue step of
+    /// `tool` from its saved state. Without `tool`, or when the tool has no
+    /// continue step, the job fails.
+    pub fn resumeCall(self: *Jobs, ctx: tools.Context, tool: ?*const tools.Tool, resumed: Continuing) Error!u32 {
+        const found = tool orelse &unavailable;
+        return self.startCallState(ctx, found, resumed.state, .{
+            .id = resumed.id,
+            .tool = resumed.tool,
+            .label = resumed.label,
+            .call_id = resumed.call_id,
+            .next_state = resumed.state,
+        });
+    }
+
+    const unavailable: tools.Tool = .{
+        .name = "unavailable",
+        .description = "",
+        .parameters_json = "{}",
+        .execute = failUnavailable,
+        .@"continue" = failUnavailable,
+    };
+
+    fn failUnavailable(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+        const job = ctx.call.job orelse return tools.fail(arena, "cannot resume: the tool is not available", .{});
+        return tools.fail(arena, "cannot resume: the tool {s} is not available", .{job.job.tool});
+    }
+
+    const CallLabels = struct {
+        id: ?u32 = null,
+        tool: []const u8,
+        label: []const u8,
+        call_id: []const u8,
+        next_state: []const u8 = "",
+    };
+
+    fn startCallState(
+        self: *Jobs,
+        ctx: tools.Context,
+        tool: *const tools.Tool,
+        args_json: []const u8,
+        labels: CallLabels,
+    ) Error!u32 {
         const agent_id = ctx.env.metadata.agent_id orelse "";
         const state = try self.gpa.create(CallState);
         errdefer self.gpa.destroy(state);
@@ -658,6 +762,7 @@ pub const Jobs = struct {
             .tool = tool,
             .ctx = undefined,
             .args_json = "",
+            .resumed = labels.next_state.len > 0,
             .restart_point = .{
                 .pending = &self.restart_yield,
                 .on_safe_wait = .{ .ctx = self, .notify = notifySafeWait },
@@ -668,10 +773,12 @@ pub const Jobs = struct {
         errdefer state.ctx.release();
 
         return self.startTask(agent_id, .{
+            .id = labels.id,
             .restart_point = &state.restart_point,
-            .tool = tool.name,
-            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
-            .call_id = ctx.call.call_id,
+            .tool = labels.tool,
+            .label = labels.label,
+            .call_id = labels.call_id,
+            .next_state = labels.next_state,
             .started = Io.Clock.awake.now(self.io),
             .state = state,
             .run = CallState.run,
@@ -688,8 +795,8 @@ pub const Jobs = struct {
         tool: *const tools.Tool,
         args_json: []const u8,
     ) tools.Result {
-        const turn = ctx.turn orelse return tool.execute(tool, ctx, arena, args_json);
-        const detach = turn.detach orelse return tool.execute(tool, ctx, arena, args_json);
+        const turn = ctx.turn orelse return tool.run(ctx, arena, args_json);
+        const detach = turn.detach orelse return tool.run(ctx, arena, args_json);
         const state = self.gpa.create(DetachState) catch return tools.fail(arena, "out of memory", .{});
         const started = Io.Clock.awake.now(self.io);
         state.init(self, tool, ctx, args_json, &self.restart_yield, .{
@@ -703,7 +810,7 @@ pub const Jobs = struct {
         defer if (!handed) state.destroy();
 
         state.worker = self.io.concurrent(DetachState.exec, .{state}) catch {
-            return tool.execute(tool, ctx, arena, args_json);
+            return tool.run(ctx, arena, args_json);
         };
         state.has_worker = true;
 
@@ -834,6 +941,8 @@ pub const Jobs = struct {
         errdefer self.gpa.free(tool_name);
         const label = try self.gpa.dupe(u8, task.label);
         errdefer self.gpa.free(label);
+        const next_state = if (task.next_state.len > 0) try self.gpa.dupe(u8, task.next_state) else "";
+        errdefer if (next_state.len > 0) self.gpa.free(next_state);
         const elapsed_ns = @max(task.started.untilNow(self.io, .awake).nanoseconds, 0);
         const elapsed_ms: i64 = @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms));
         const started_ms = Io.Clock.real.now(self.io).toMilliseconds() - elapsed_ms;
@@ -846,6 +955,7 @@ pub const Jobs = struct {
             .call_id = call_id,
             .tool = tool_name,
             .label = label,
+            .next_state = next_state,
             .started = task.started,
             .started_ms = started_ms,
             .sandbox_call = task.sandbox_call,
@@ -1301,8 +1411,8 @@ pub const Jobs = struct {
         if (listener) |l| if (l.on_safe_wait) |cb| cb(l.ctx);
     }
 
-    /// Running jobs that neither persist as agent trackers nor are currently
-    /// parked in a restart-safe wait primitive.
+    /// Running jobs that neither persist as agent trackers, nor are in a
+    /// continue step, nor are parked in a restart-safe wait primitive.
     pub fn runningNonYieldable(self: *Jobs) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1310,6 +1420,7 @@ pub const Jobs = struct {
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
             if (job.agent_tracker) continue;
+            if (job.next_state.len > 0) continue;
             if (job.status == null) if (job.restart_point) |rp| if (rp.inSafeWait()) continue;
             count += 1;
         }
@@ -1330,8 +1441,9 @@ pub const Jobs = struct {
         return self.runningCount(null, false);
     }
 
-    /// Running jobs excluding active child-agent tracker jobs that persist across
-    /// restart. Completing trackers whose end event is in flight still count.
+    /// Running jobs excluding the jobs that persist across a restart: active
+    /// child-agent trackers and jobs in a continue step. Completing jobs whose
+    /// end event is in flight still count.
     pub fn runningNonAgent(self: *Jobs) usize {
         return self.runningCount(null, true);
     }
@@ -1348,7 +1460,8 @@ pub const Jobs = struct {
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
-            if (exclude_agent_trackers and job.agent_tracker and !job.delivering and job.status == null) continue;
+            if (exclude_agent_trackers and job.next_state.len > 0) continue;
+            if (exclude_agent_trackers and !job.delivering and job.status == null and job.agent_tracker) continue;
             if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
             count += 1;
         }
@@ -1389,6 +1502,8 @@ const CallState = struct {
     tool: *const tools.Tool,
     ctx: tools.Context,
     args_json: []const u8,
+    /// Whether `args_json` holds the state of a continue step to resume.
+    resumed: bool = false,
     allowed: ?[]const []const u8 = null,
     restart_point: tools.Context.RestartPoint,
 
@@ -1416,7 +1531,11 @@ const CallState = struct {
                 .on_result = Job.sendNestedResult,
             };
         }
-        const result = self.tool.execute(self.tool, self.ctx, self.arena.allocator(), self.args_json);
+        const arena = self.arena.allocator();
+        const result = if (self.resumed)
+            self.tool.resumeFrom(self.ctx, arena, self.args_json)
+        else
+            self.tool.run(self.ctx, arena, self.args_json);
         return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
     }
 
@@ -1567,8 +1686,7 @@ const DetachState = struct {
     }
 
     fn exec(self: *DetachState) void {
-        self.result = self.call.tool.execute(
-            self.call.tool,
+        self.result = self.call.tool.run(
             self.call.ctx,
             self.call.arena.allocator(),
             self.call.args_json,
@@ -1900,6 +2018,9 @@ const Job = struct {
     deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
     handoff: ?Jobs.Handoff = null,
     handoff_label: ?[]const u8 = null,
+    /// The JSON state of the call's current continue step, owned by
+    /// `jobs.gpa`. Empty while the call has no continue step.
+    next_state: []const u8 = "",
     task: Io.Future(void) = undefined,
     has_task: bool = false,
     /// Set once `reserveSlot` commits so worker tasks never touch uninitialized state.
@@ -1949,6 +2070,7 @@ const Job = struct {
     fn deinit(self: *Job, gpa: Allocator, io: Io) void {
         if (self.handoff) |pending| pending.deinit(gpa, io, pending.state);
         if (self.handoff_label) |label| gpa.free(label);
+        if (self.next_state.len > 0) gpa.free(self.next_state);
         if (self.deinit_fn) |drop| drop(gpa, io, self.state);
         gpa.free(self.agent_id);
         gpa.free(self.call_id);
@@ -3904,4 +4026,136 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
     try testing.expectEqualStrings("done", stayed.text);
     try testing.expectEqual(@as(usize, 2), full_probe.cd_calls);
     try testing.expectEqual(@as(usize, 2), full_probe.activity_calls);
+}
+
+const Stepper = struct {
+    var entered: Io.Event = .unset;
+
+    fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+        return tools.continueWith(arena, .{ .phase = "wait" });
+    }
+
+    fn step(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
+        if (std.mem.eql(u8, state_json, "{\"phase\":\"wait\"}")) {
+            var wake: Io.Event = .unset;
+            var on_abort: Latch.Listener = .{ .event = &wake };
+            ctx.call.abort.listen(ctx.env.io, &on_abort);
+            defer ctx.call.abort.unlisten(ctx.env.io, &on_abort);
+            entered.set(ctx.env.io);
+            if (!ctx.call.abort.isSet()) wake.waitUncancelable(ctx.env.io);
+            return tools.plainResult(arena, "stopped", true);
+        }
+        return tools.plainResult(arena, arena.print("resumed at {s}", .{state_json}) catch "", false);
+    }
+
+    const tool: tools.Tool = .{
+        .name = "stepper",
+        .description = "Waits in a continue step.",
+        .parameters_json = "{}",
+        .execute = execute,
+        .@"continue" = step,
+    };
+};
+
+test "a job in a continue step is listed for a restart and does not block it" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(Stepper.tool);
+    const reg = builder.registry();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort, .call_id = "c1" },
+        .runtime = .{ .direct_jobs = &jobs },
+    };
+    Stepper.entered = .unset;
+    try testing.expect(!reg.call(ctx, arena, "stepper", "{\"background\":true}").is_error);
+    Stepper.entered.waitUncancelable(testing.io);
+
+    try testing.expectEqual(1, jobs.running());
+    try testing.expectEqual(0, jobs.runningNonYieldable());
+    try testing.expectEqual(0, jobs.runningNonAgent());
+    const listed = try jobs.continuing(arena, "s");
+    try testing.expectEqual(1, listed.len);
+    try testing.expectEqual(1, listed[0].id);
+    try testing.expectEqualStrings("stepper", listed[0].tool);
+    try testing.expectEqualStrings("c1", listed[0].call_id);
+    try testing.expectEqualStrings("{\"phase\":\"wait\"}", listed[0].state);
+    try testing.expectEqual(0, (try jobs.continuing(arena, "other")).len);
+}
+
+test "a resumed job keeps its id and runs its continue step from the saved state" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .direct_jobs = &jobs },
+    };
+    const id = try jobs.resumeCall(ctx, &Stepper.tool, .{
+        .id = 7,
+        .tool = "stepper",
+        .label = "stepper",
+        .call_id = "c1",
+        .state = "{\"n\":2}",
+    });
+    try testing.expectEqual(7, id);
+    const done = reg.call(ctx, arena, "job__wait", "{\"id\":7,\"timeout\":5}");
+    try testing.expect(std.mem.find(u8, done.text, "resumed at {\"n\":2}") != null);
+
+    const gone = try jobs.resumeCall(ctx, null, .{
+        .id = 8,
+        .tool = "gone",
+        .label = "gone",
+        .call_id = "c2",
+        .state = "{}",
+    });
+    const failed = reg.call(ctx, arena, "job__wait", "{\"id\":8,\"timeout\":5}");
+    try testing.expectEqual(8, gone);
+    try testing.expect(std.mem.find(u8, failed.text, "cannot resume: the tool gone is not available") != null);
+}
+
+test "a new job does not take an id reserved for a job that resumes later" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .direct_jobs = &jobs },
+    };
+    jobs.reserveId(1);
+    const fresh = try jobs.startCall(ctx, &Stepper.tool, "{}");
+    const resumed = try jobs.resumeCall(ctx, &Stepper.tool, .{
+        .id = 1,
+        .tool = "stepper",
+        .label = "stepper",
+        .call_id = "c1",
+        .state = "{\"n\":1}",
+    });
+    try testing.expectEqual(2, fresh);
+    try testing.expectEqual(1, resumed);
+    _ = try jobs.wait(arena, "s", resumed, 5_000, &abort, null);
+    abort.set(testing.io);
 }

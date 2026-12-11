@@ -1408,17 +1408,7 @@ fn callContext(
     const hidden = self.hides(batch.stream, call.id);
     const scoped_id = if (self.isRoot()) call.id else try arena.print("{s}/{s}", .{ self.id, call.id });
     return .{
-        .env = .{
-            .io = core.io,
-            .gpa = core.gpa,
-            .environ = core.environ,
-            .sandbox = self.place.sandbox,
-            .skills = if (self.place.prompt) |src| .{ .dirs = src.skills, .cache = src.skill_cache } else null,
-            .spill = self.core.spill,
-            .lua = core.currentLua(),
-            .depth = self.depth,
-            .metadata = run,
-        },
+        .env = self.toolEnv(run),
         .call = .{
             .abort = &self.abort,
             .call_id = scoped_id,
@@ -1440,6 +1430,41 @@ fn callContext(
             .actions = queue,
         },
     };
+}
+
+/// A context for a job of this agent that resumes outside a turn. The job
+/// may use every tool that the agent may use.
+pub fn resumeContext(self: *Session, call_id: []const u8) tools.Context {
+    const core = self.core;
+    return .{
+        .env = self.toolEnv(self.metadata()),
+        .call = .{ .abort = &self.abort, .call_id = call_id },
+        .runtime = if (core.runtime(self.id)) |rt| rt.withTools(.{
+            .registry = core.currentRegistry(),
+            .ctx = self,
+            .allows = sessionAllows,
+        }) else null,
+    };
+}
+
+fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
+    const core = self.core;
+    return .{
+        .io = core.io,
+        .gpa = core.gpa,
+        .environ = core.environ,
+        .sandbox = self.place.sandbox,
+        .skills = if (self.place.prompt) |src| .{ .dirs = src.skills, .cache = src.skill_cache } else null,
+        .spill = core.spill,
+        .lua = core.currentLua(),
+        .depth = self.depth,
+        .metadata = run,
+    };
+}
+
+fn sessionAllows(ctx: ?*const anyopaque, name: []const u8) bool {
+    const self: *const Session = @ptrCast(@alignCast(ctx.?));
+    return self.mayUse(name);
 }
 
 /// Emits a display or surface update on behalf of `agent_id`.

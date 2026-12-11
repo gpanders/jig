@@ -30,6 +30,12 @@ Tool execution separates capabilities into four types on `tools.Context`:
 
 `Builtin(module)` inspects `module.definition.execute` at compile time and projects only its declared parameter types (`Context`, `Env`, `Call`, `Runtime`, `?Runtime`, `Turn`, `?Turn`, `?*Seen`, `Detail`, `Allocator`, and `Args`). A tool declaring non-optional `Runtime` or `Turn` returns an error result when that capability is absent. `Builtin` rejects at compile time any tool that requires `Turn` without setting `.background = .never`.
 
+## Continue steps
+
+A tool call runs as a series of steps. `execute` is the first step. A step returns a `Result`. When the result sets `next`, the call has not finished: `next` holds the JSON state of the next step, and `Tool.continue` runs that step from the state. The call ends when a step returns a result without `next`. A continue step never receives `Turn`.
+
+A job records the state of its current continue step. At a restart, a job in a continue step does not block the restart. The `restart` record lists the job with its tool, call id, and state. The new core starts the job again with the same id and runs the continue step from the saved state. If the tool is no longer available, the resumed job fails. A tool without `continue` runs all its work in `execute`, so a restart waits for it or stops it.
+
 ## Sandbox
 
 The sandbox is disabled unless `jig.sandbox` is configured. Reads are permitted by default while writes are denied outside `/dev/null`. Access to jig's credential file is always denied. On macOS, the kernel sandbox enforces rules for `read`, `write`, `edit`, `display` (when reading a `path`), `skill`, and `bash`, including network and per-command rules. On Linux, jig checks file access for `read`, `write`, `edit`, `display` (when reading a `path`), and `skill`, and filters the environment passed to `bash`.

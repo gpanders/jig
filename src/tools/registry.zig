@@ -345,7 +345,7 @@ pub const Registry = struct {
                 }
             }
         }
-        return tool.execute(tool, ctx, arena, run_args);
+        return tool.run(ctx, arena, run_args);
     }
 
     fn startGenericJob(

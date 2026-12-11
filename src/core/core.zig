@@ -84,6 +84,8 @@ pub const Core = struct {
     startup_events: []const Notice,
     /// Active surfaces owned by this session (persisted and non-persisted).
     surfaces: Surfaces,
+    /// The root's jobs that the loop resumes when it starts.
+    restart_jobs: []const Journal.Restart.Job = &.{},
     /// The loop changes it, `full_names` and the selections of `sessions`
     /// together while it holds `status_lock`. Other tasks read them while
     /// they hold it.
@@ -236,6 +238,8 @@ pub const Core = struct {
         render_progress: RenderProgress,
         /// Completion of a `renderProgressWorker` task (null on OOM; still decrements workers).
         progress_rendered: ?JobOutput,
+        /// A `resumeJobsWorker` task started the jobs that it was given.
+        jobs_resumed,
         /// The `run_end` hooks of this agent's run ran.
         done: *Loop.Node,
         /// A running background job entered a restart-safe wait primitive.
@@ -579,6 +583,9 @@ pub const Core = struct {
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the core's allocator must own them.
         history: Journal.History.Slice = .empty,
+        /// The root's jobs to resume from the earlier core's restart record.
+        /// The core keeps a copy.
+        restart_jobs: []const Journal.Restart.Job = &.{},
         used: meter.Used = .{},
         /// The last request of the earlier conversation. The core keeps a
         /// copy.
@@ -861,6 +868,8 @@ pub const Core = struct {
         );
         defer freeInitialSurfaces(gpa, initial_surfaces);
         try self.surfaces.loadInitial(initial_surfaces);
+        self.restart_jobs = try owned_mem.dupe(gpa, options.restart_jobs);
+        errdefer owned_mem.deinit(gpa, self.restart_jobs);
         self.current_first_place = &self.first_place;
         const root_title = try gpa.dupe(u8, options.title);
         errdefer gpa.free(root_title);
@@ -1949,6 +1958,7 @@ pub const Core = struct {
             .display => |disp| disp.deinit(self.gpa),
             .render_progress => |work| work.deinit(self.gpa),
             .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
+            .jobs_resumed => {},
             .wake => |given| given.deinit(self.gpa),
             .trigger => |asked| {
                 self.gpa.free(asked.agent);
@@ -2080,6 +2090,7 @@ pub const Core = struct {
         self.owned_vars.deinit();
         owned_mem.deinit(self.gpa, self.attached_uis);
         self.surfaces.deinit();
+        owned_mem.deinit(self.gpa, self.restart_jobs);
         self.root.deinit();
         self.store.deinit();
         self.gpa.free(self.id);
@@ -3038,6 +3049,35 @@ pub const Core = struct {
             .message = .{ .tool_progress = .{ .call_id = cid, .text = copy } },
         };
         self.events.put(self.io, .{ .posted = posted }) catch posted.deinit(self.gpa);
+    }
+
+    /// Jobs of a restarted core to start again from their continue steps.
+    pub const Resuming = struct {
+        arena: std.heap.ArenaAllocator,
+        calls: std.ArrayList(Call) = .empty,
+
+        pub const Call = struct {
+            ctx: tools.Context,
+            tool: ?*const tools.Tool,
+            job: Jobs.Continuing,
+        };
+    };
+
+    /// Starts each job in `resuming`, off the loop, and frees it.
+    pub fn resumeJobsWorker(self: *Core, resuming: *Resuming) void {
+        defer {
+            resuming.arena.deinit();
+            self.gpa.destroy(resuming);
+        }
+        for (resuming.calls.items) |call| {
+            _ = self.jobs.resumeCall(call.ctx, call.tool, call.job) catch |err| {
+                var buffer: [160]u8 = undefined;
+                const text = std.mem.print(&buffer, "job {d} could not resume: {t}", .{ call.job.id, err }) catch
+                    "a job could not resume";
+                self.sendNotice(.err, text);
+            };
+        }
+        self.events.putUncancelable(self.io, .jobs_resumed) catch unreachable;
     }
 
     pub fn renderProgressWorker(self: *Core, work: RenderProgress) void {
@@ -4184,6 +4224,8 @@ pub const Core = struct {
         session: *Session,
         resume_run: bool,
         trackers: []Journal.Restart.Tracker,
+        /// The agent's jobs to resume, owned by the core's allocator.
+        jobs: []const Journal.Restart.Job,
     };
 
     pub fn restoreAgent(self: *Core, number: u32) ?RestoredAgent {
@@ -4219,7 +4261,10 @@ pub const Core = struct {
         const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
         const trackers = Journal.dupeTrackers(gpa, loaded.restart_trackers) catch
             return self.cannotRestore(number, error.OutOfMemory);
-        errdefer Journal.freeTrackers(gpa, trackers);
+        const jobs = owned_mem.dupe(gpa, loaded.restart_jobs) catch {
+            Journal.freeTrackers(gpa, trackers);
+            return self.cannotRestore(number, error.OutOfMemory);
+        };
         const resume_run = loaded.resume_run;
         const session = Session.restore(self, .{
             .number = number,
@@ -4233,10 +4278,14 @@ pub const Core = struct {
             .place = place,
             .file = file,
             .loaded = &loaded,
-        }) catch return self.cannotRestore(number, error.OutOfMemory);
+        }) catch {
+            Journal.freeTrackers(gpa, trackers);
+            owned_mem.deinit(gpa, jobs);
+            return self.cannotRestore(number, error.OutOfMemory);
+        };
         keep_file = true;
         self.addRestoredUsage(session);
-        return .{ .session = session, .resume_run = resume_run, .trackers = trackers };
+        return .{ .session = session, .resume_run = resume_run, .trackers = trackers, .jobs = jobs };
     }
 
     fn resolveRestoredAgent(
@@ -9077,6 +9126,139 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
         };
         try testing.expect(saw_job_end);
         try testing.expect(saw_parent_reply);
+    }
+}
+
+test "a restart resumes a job in a continue step with its id and delivers its result" {
+    const Waiter = struct {
+        const Self = @This();
+        io: std.Io,
+        hold: bool,
+        entered: std.Io.Event = .unset,
+
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.continueWith(arena, .{ .phase = "wait" });
+        }
+
+        fn step(
+            waiting: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            state: []const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
+            if (self.hold) {
+                var wake: std.Io.Event = .unset;
+                var on_abort: Latch.Listener = .{ .event = &wake };
+                ctx.call.abort.listen(self.io, &on_abort);
+                defer ctx.call.abort.unlisten(self.io, &on_abort);
+                self.entered.set(self.io);
+                if (!ctx.call.abort.isSet()) wake.waitUncancelable(self.io);
+                return tools.plainResult(arena, "stopped", true);
+            }
+            return tools.plainResult(arena, arena.print("resumed {s}", .{state}) catch "", false);
+        }
+
+        fn definition(self: *Self) tools.Tool {
+            return .{
+                .name = "waiter",
+                .description = "Waits in a continue step",
+                .parameters_json = "{}",
+                .execute = execute,
+                .@"continue" = step,
+                .ctx = self,
+            };
+        }
+    };
+
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261211T190001-01234567";
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, tmp.dir, sid, tmp.path());
+            var waiter: Waiter = .{ .io = io, .hold = true };
+            var builder: Registry.Builder = try .init(arena);
+            for (tools.builtin) |t| try builder.register(t.*);
+            try builder.register(waiter.definition());
+            const registry = builder.registry();
+
+            var restart: FailingRestart = .{ .io = io };
+            var options = testOptions(&.{});
+            options.session_id = sid;
+            options.session_dir = tmp.dir;
+            options.journal = journal;
+            options.registry = &registry;
+            options.restart = restart.hook();
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{
+                    .calls = &.{toolCall("c1", "waiter", "{\"background\":true}")},
+                    .finish = .tool_calls,
+                    .prompt = "go",
+                },
+                .{ .text = &.{"waiting"}, .prompt = "go" },
+            }, options);
+            defer harness.deinit();
+
+            try harness.run("go");
+            waiter.entered.waitUncancelable(io);
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+            try restart.called.waitTimeout(
+                io,
+                .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+            );
+            try testing.expect(restart.asked);
+        }
+
+        const resumed_journal = try testing.allocator.create(Journal);
+        var opened = try resumed_journal.open(testing.allocator, io, tmp.dir, sid, null);
+        defer opened.deinit(testing.allocator);
+        try testing.expectEqual(1, opened.restart_jobs.len);
+        try testing.expectEqual(1, opened.restart_jobs[0].id);
+        try testing.expectEqualStrings("waiter", opened.restart_jobs[0].tool);
+        try testing.expectEqualStrings("c1", opened.restart_jobs[0].call_id);
+        try testing.expectEqualStrings("{\"phase\":\"wait\"}", opened.restart_jobs[0].state);
+
+        var waiter2: Waiter = .{ .io = io, .hold = false };
+        var builder2: Registry.Builder = try .init(arena);
+        for (tools.builtin) |t| try builder2.register(t.*);
+        try builder2.register(waiter2.definition());
+        const registry2 = builder2.registry();
+        var options2 = testOptions(&.{});
+        options2.session_id = sid;
+        options2.session_dir = tmp.dir;
+        options2.journal = resumed_journal;
+        options2.history = opened.history;
+        opened.history = .empty;
+        options2.restart_jobs = opened.restart_jobs;
+        options2.registry = &registry2;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{
+            .{ .text = &.{"got the job"}, .prompt = "go" },
+        }, options2);
+        defer resumed.deinit();
+
+        try testing.expect(!opened.resume_run);
+        try resumed.log.waitFor(.text_delta, 1);
+        try resumed.waitIdle("");
+        const answered = resumed.script.answered(0) orelse return error.TestUnexpectedResult;
+        const delivered = for (answered.messages) |message| switch (message) {
+            .event => |event| if (std.mem.startsWith(u8, event.text, "job 1 (waiter) completed")) {
+                break std.mem.find(u8, event.text, "resumed {\"phase\":\"wait\"}") != null;
+            },
+            else => {},
+        } else false;
+        try testing.expect(delivered);
     }
 }
 

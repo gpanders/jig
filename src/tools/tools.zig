@@ -563,7 +563,17 @@ pub const Result = struct {
     body: content.Body = &.{},
     /// Nested tool calls made while this call ran, kept in the journal for UI replay.
     nested: []const NestedCall = &.{},
+    /// The JSON state of the call's next step. A call whose step returns it
+    /// has not finished: `Tool.continue` runs the next step from the state.
+    next: ?[]const u8 = null,
 };
+
+/// Ends a step of a call with `state`, which the tool's next step receives
+/// as JSON. The state holds plain data only.
+pub fn continueWith(arena: Allocator, state: anytype) Result {
+    const json = std.json.Stringify.valueAlloc(arena, state, .{}) catch return fail(arena, "out of memory", .{});
+    return .{ .text = "", .next = json };
+}
 
 /// UI display of a tool call. `summary` is the collapsed line after the tool
 /// name; `body` holds MIME-bundled parts shown above the result when open
@@ -698,6 +708,16 @@ pub const Tool = struct {
     namespace_description: ?[]const u8 = null,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
+    /// Runs the next step of a call from the JSON state that the step before
+    /// it returned. It never receives the turn. A step must be safe to run
+    /// again from its state, because a restart runs the current step again.
+    /// Null when the tool's calls end in one step.
+    @"continue": ?*const fn (
+        tool: *const Tool,
+        ctx: Context,
+        arena: Allocator,
+        state_json: []const u8,
+    ) Result = null,
 
     pub const Background = provider.ToolBackground;
 
@@ -719,6 +739,30 @@ pub const Tool = struct {
         if (self.isReadOnly()) return .read_only;
         if (self.concurrent) return .same_tool;
         return .serial;
+    }
+
+    /// Runs a call of the tool: `execute`, then each continue step until a
+    /// step returns a result.
+    pub fn run(self: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
+        return self.steps(ctx, arena, self.execute(self, ctx, arena, args_json));
+    }
+
+    /// Runs a call of the tool from the state of its current continue step.
+    pub fn resumeFrom(self: *const Tool, ctx: Context, arena: Allocator, state_json: []const u8) Result {
+        return self.steps(ctx, arena, .{ .text = "", .next = state_json });
+    }
+
+    fn steps(self: *const Tool, ctx: Context, arena: Allocator, first: Result) Result {
+        var result = first;
+        var step_ctx = ctx;
+        step_ctx.turn = null;
+        if (ctx.call.job != null) step_ctx.call.restart = null;
+        while (result.next) |state| {
+            const step = self.@"continue" orelse return fail(arena, "{s} has no continue step", .{self.name});
+            if (ctx.call.job) |handle| handle.setNext(state) catch return fail(arena, "out of memory", .{});
+            result = step(self, step_ctx, arena, state);
+        }
+        return result;
     }
 
     /// Effective background policy for this tool under `mode`.
@@ -2262,4 +2306,70 @@ test "Builtin rejects missing required Runtime and permits optional capabilities
     const some = opt_tool.execute(opt_tool, both, arena, "{}");
     try testing.expect(!some.is_error);
     try testing.expectEqualStrings("true:true", some.text);
+}
+
+const Counter = struct {
+    const State = struct { n: u32 };
+
+    fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
+        return continueWith(arena, State{ .n = 1 });
+    }
+
+    fn step(_: *const Tool, ctx: Context, arena: Allocator, state_json: []const u8) Result {
+        if (ctx.turn != null) return fail(arena, "a continue step received the turn", .{});
+        const state = std.json.parseFromSliceLeaky(State, arena, state_json, .{}) catch
+            return fail(arena, "invalid state: {s}", .{state_json});
+        if (state.n == 3) return .{ .text = "counted 3" };
+        return continueWith(arena, State{ .n = state.n + 1 });
+    }
+
+    const tool: Tool = .{
+        .name = "counter",
+        .description = "Counts to 3 in steps.",
+        .parameters_json = "{}",
+        .execute = execute,
+        .@"continue" = step,
+    };
+};
+
+test "a call runs its continue steps without the turn until a step returns a result" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+        .turn = .{},
+    };
+    const result = Counter.tool.run(ctx, arena_state.allocator(), "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("counted 3", result.text);
+    try testing.expectEqual(null, result.next);
+}
+
+test "a resumed call runs its continue step from the saved state" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const result = Counter.tool.resumeFrom(ctx, arena_state.allocator(), "{\"n\":3}");
+    try testing.expectEqualStrings("counted 3", result.text);
+}
+
+test "a continuation from a tool without a continue step fails the call" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    var tool = Counter.tool;
+    tool.@"continue" = null;
+    const result = tool.run(ctx, arena_state.allocator(), "{}");
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("counter has no continue step", result.text);
 }
