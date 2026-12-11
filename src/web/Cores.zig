@@ -844,7 +844,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
         entry.older_core = entry.locked and entry.live == null;
         try result.append(arena, entry);
     }
-    std.mem.sort(SessionJson, result.items, {}, sessionNewer);
+    std.sort.heap(SessionJson, result.items, {}, sessionNewer);
     return result.items;
 }
 

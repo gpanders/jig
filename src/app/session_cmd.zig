@@ -463,7 +463,7 @@ fn collectLsRows(
         }
     }
 
-    std.mem.sort(LsRow, rows.items, {}, lsRowOrder);
+    std.sort.heap(LsRow, rows.items, {}, lsRowOrder);
     return rows.items;
 }
 

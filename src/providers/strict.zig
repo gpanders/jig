@@ -89,7 +89,7 @@ pub fn selectAnthropic(
             .optional_params = result.optional_params,
         });
     }
-    std.mem.sort(Candidate, candidates.items, {}, struct {
+    std.sort.heap(Candidate, candidates.items, {}, struct {
         fn lessThan(_: void, a: Candidate, b: Candidate) bool {
             if (a.optional_params != b.optional_params) return a.optional_params < b.optional_params;
             return a.index < b.index;

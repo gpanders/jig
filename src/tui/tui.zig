@@ -4627,7 +4627,7 @@ pub const Tui = struct {
         for (self.surfaces.items, entries, 0..) |*surf, *dst, order| {
             dst.* = .{ .surf = surf, .order = order };
         }
-        std.mem.sort(Entry, entries, {}, lessThan);
+        std.sort.heap(Entry, entries, {}, lessThan);
 
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
         var ids_buf: std.ArrayList([]const u8) = .empty;
@@ -4725,7 +4725,7 @@ pub const Tui = struct {
                 agent_run.started_ms orelse 0;
             dst.* = .{ .agent = agent, .tier = tier, .active_ms = active_ms, .order = order };
         }
-        std.mem.sort(Entry, entries, {}, lessThan);
+        std.sort.heap(Entry, entries, {}, lessThan);
 
         var ids_buf: std.ArrayList([]const u8) = .empty;
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
@@ -5042,7 +5042,7 @@ pub const Tui = struct {
             };
         }
 
-        std.mem.sort(Row, rows.items, {}, lessThan);
+        std.sort.insertion(Row, rows.items, {}, lessThan);
 
         const items = try arena.alloc(dialogs_ui.Option, rows.items.len);
         try self.palette_entries.ensureTotalCapacityPrecise(self.gpa, rows.items.len);

@@ -1153,7 +1153,7 @@ fn listDirsJson(
         } else |_| {}
     }
 
-    std.mem.sort([]const u8, matches.items, {}, dirNameLess);
+    std.sort.heap([]const u8, matches.items, {}, dirNameLess);
     const limited = matches.items[0..@min(matches.items.len, max_dir_entries)];
     var out: Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };

@@ -2213,7 +2213,7 @@ pub fn agentNumbers(gpa: Allocator, io: Io, dir: Io.Dir, session_id: []const u8)
         if (number == 0) continue;
         try numbers.append(gpa, number);
     }
-    std.mem.sort(u32, numbers.items, {}, std.sort.asc(u32));
+    std.sort.heap(u32, numbers.items, {}, std.sort.asc(u32));
     return numbers.toOwnedSlice(gpa);
 }
 

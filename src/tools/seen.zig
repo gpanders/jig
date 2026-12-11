@@ -91,7 +91,7 @@ pub const Seen = struct {
         }
 
         // Reads can run at the same time, so the order they were recorded in varies.
-        std.mem.sort([]const u8, names.items, {}, lessThan);
+        std.sort.heap([]const u8, names.items, {}, lessThan);
         const list = try std.mem.join(arena, ", ", names.items);
         if (names.items.len == 1) {
             return try arena.print(

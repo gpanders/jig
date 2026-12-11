@@ -156,7 +156,7 @@ pub fn list(
         }
     }
 
-    std.mem.sort(Entry, entries.items, {}, entryOrder);
+    std.sort.heap(Entry, entries.items, {}, entryOrder);
     return entries.toOwnedSlice(gpa);
 }
 

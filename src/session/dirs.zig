@@ -545,7 +545,7 @@ pub fn search(
         }
     }
 
-    std.mem.sort(SearchMatch, results.items, {}, searchMatchNewer);
+    std.sort.heap(SearchMatch, results.items, {}, searchMatchNewer);
     return results.items[0..@min(results.items.len, max_results)];
 }
 
@@ -757,7 +757,7 @@ pub fn list(gpa: Allocator, io: Io, root_path: []const u8, cwd: ?[]const u8) ![]
             try scanDir(gpa, io, sub, &results);
         }
     }
-    std.mem.sort(Summary, results.items, {}, summaryNewer);
+    std.sort.heap(Summary, results.items, {}, summaryNewer);
     return try results.toOwnedSlice(gpa);
 }
 
