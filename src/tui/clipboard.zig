@@ -1,44 +1,14 @@
-//! Images from the system clipboard and from pasted file paths.
-//!
-//! Platform-specific clipboard readers live under `clipboard/` and are
-//! temporary until libvaxis supports the Kitty clipboard protocol (OSC 5522 /
-//! mode 5522).
+//! Image encoding and dropped image file path loading for TUI paste.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const ui_content = @import("../protocol/content.zig");
 const jig_testing = @import("../testing.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const macos = @import("clipboard/macos.zig");
-const unix = @import("clipboard/unix.zig");
-
-const backend = switch (builtin.os.tag) {
-    .macos => macos,
-    .linux, .freebsd, .netbsd, .openbsd => unix,
-    else => struct {
-        pub fn readImageBytes(
-            _: Allocator,
-            _: Io,
-            _: ?*const std.process.Environ.Map,
-        ) Allocator.Error!?[]u8 {
-            return null;
-        }
-    },
-};
-
 /// An image with its bytes in base64. The caller owns both strings.
 pub const Image = ui_content.Image;
-
-/// The image in the system clipboard, or null when it holds none or the
-/// platform has no backend to read it.
-pub fn readImage(gpa: Allocator, io: Io, env: ?*const std.process.Environ.Map) Allocator.Error!?Image {
-    const bytes = try backend.readImageBytes(gpa, io, env) orelse return null;
-    defer gpa.free(bytes);
-    return encode(gpa, bytes);
-}
 
 /// The image in the file that `text` names, or null when `text` is not the
 /// path of one regular image file of at most `ui_content.max_image_bytes`.
@@ -103,7 +73,7 @@ fn unescape(buffer: []u8, raw: []const u8) []u8 {
 
 /// `bytes` in base64 with its media type, or null when they are not an
 /// image of at most `ui_content.max_image_bytes`.
-fn encode(gpa: Allocator, bytes: []const u8) Allocator.Error!?Image {
+pub fn encode(gpa: Allocator, bytes: []const u8) Allocator.Error!?Image {
     if (bytes.len > ui_content.max_image_bytes) return null;
     const media_type = ui_content.imageType(bytes) orelse return null;
     const encoder = std.base64.standard.Encoder;
@@ -152,8 +122,4 @@ test "a pasted path of an image file gives the image" {
     try testing.expectEqual(null, try imageAtPath(testing.allocator, testing.io, tmp.path()));
     try testing.expectEqual(null, try imageAtPath(testing.allocator, testing.io, "a few words"));
     try testing.expectEqual(null, try imageAtPath(testing.allocator, testing.io, "/no/such/file.png"));
-}
-
-test {
-    _ = backend;
 }

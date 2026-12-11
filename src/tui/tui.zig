@@ -46,6 +46,12 @@ pub const Event = union(enum) {
     winsize: vaxis.Winsize,
     /// Bracketed or OSC 52 paste text. The TUI frees it.
     paste: []const u8,
+    /// Reply to an OSC 5522 clipboard read. The TUI frees it.
+    clipboard: vaxis.clipboard.Contents,
+    /// MIME types offered on an OSC 5522 paste event. The TUI frees them.
+    clipboard_types: vaxis.clipboard.Types,
+    /// Failed OSC 5522 clipboard read.
+    clipboard_error: vaxis.clipboard.Error,
     /// Terminal RGB color report from an OSC 4/10/11 query.
     color_report: vaxis.Color.Report,
     /// A message from the core. The TUI frees it.
@@ -274,6 +280,9 @@ pub const Tui = struct {
         mouse: vaxis.Mouse,
         winsize: vaxis.Winsize,
         paste: []const u8,
+        clipboard: vaxis.clipboard.Contents,
+        clipboard_types: vaxis.clipboard.Types,
+        clipboard_error: vaxis.clipboard.Error,
         color_report: vaxis.Color.Report,
     };
 
@@ -481,12 +490,7 @@ pub const Tui = struct {
             var out: [1]Event = undefined;
             const n = self.events.getUncancelable(self.io, &out, 0) catch break;
             if (n == 0) break;
-            switch (out[0]) {
-                .core => |unread| unread.deinit(self.gpa),
-                .core_ended => |output| self.gpa.free(output),
-                .paste => |text| self.gpa.free(text),
-                else => {},
-            }
+            self.deinitEvent(out[0]);
         }
         self.ctx.cmds.deinit(self.gpa);
         self.clearJobs();
@@ -552,6 +556,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
+        if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
         self.palette.rgb = self.vx.caps.rgb;
         self.screen.palette = &self.palette;
         if (self.palette.rgb) self.queryPalette(writer);
@@ -594,7 +599,27 @@ pub const Tui = struct {
             self.tty_forwarder = null;
         }
         while (self.tty_loop.tryEvent() catch null) |event| {
-            if (event == .paste) self.gpa.free(event.paste);
+            self.deinitTtyEvent(event);
+        }
+    }
+
+    fn deinitTtyEvent(self: *Tui, event: TtyEvent) void {
+        switch (event) {
+            .paste => |text| self.gpa.free(text),
+            .clipboard => |contents| contents.deinit(self.gpa),
+            .clipboard_types => |types| types.deinit(self.gpa),
+            else => {},
+        }
+    }
+
+    fn deinitEvent(self: *Tui, event: Event) void {
+        switch (event) {
+            .core => |unread| unread.deinit(self.gpa),
+            .core_ended => |output| self.gpa.free(output),
+            .paste => |text| self.gpa.free(text),
+            .clipboard => |contents| contents.deinit(self.gpa),
+            .clipboard_types => |types| types.deinit(self.gpa),
+            else => {},
         }
     }
 
@@ -605,10 +630,13 @@ pub const Tui = struct {
                 .mouse => |m| .{ .mouse = m },
                 .winsize => |w| .{ .winsize = w },
                 .paste => |text| .{ .paste = text },
+                .clipboard => |contents| .{ .clipboard = contents },
+                .clipboard_types => |types| .{ .clipboard_types = types },
+                .clipboard_error => |err| .{ .clipboard_error = err },
                 .color_report => |report| .{ .color_report = report },
             };
             self.events.putOne(self.io, mapped) catch {
-                if (mapped == .paste) self.gpa.free(mapped.paste);
+                self.deinitEvent(mapped);
                 return;
             };
         } else |_| {}
@@ -637,6 +665,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
+        if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
         if (self.signal_resize) {
             try self.tty_loop.installResizeHandler();
         }
@@ -668,6 +697,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
+        if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
         for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
         // The shell, not jig, got the signals of a resize while jig was stopped.
         try self.resize(try self.tty.getWinsize());
@@ -1262,6 +1292,15 @@ pub const Tui = struct {
                 defer self.gpa.free(text);
                 try self.applyPaste(text);
             },
+            .clipboard => |contents| {
+                defer contents.deinit(self.gpa);
+                try self.applyClipboard(contents);
+            },
+            .clipboard_types => |types| {
+                defer types.deinit(self.gpa);
+                try self.handleClipboardTypes(types);
+            },
+            .clipboard_error => |err| try self.handleClipboardError(err),
             .color_report => |report| {
                 self.palette.record(report);
                 self.screen.palette = &self.palette;
@@ -5411,12 +5450,20 @@ pub const Tui = struct {
     }
 
     fn pasteImage(self: *Tui) !void {
-        const image = try clipboard.readImage(self.gpa, self.io, self.env_map) orelse
-            return self.note(self.pane.feed, .warning, "The clipboard holds no image");
-        defer self.gpa.free(image.media_type);
-        defer self.gpa.free(image.data);
-        try self.pane.editor.insertImage(image.media_type, image.data);
-        self.dirty = true;
+        if (self.pane.feed.surface != null) return;
+        if (!self.opened or !self.vx.caps.clipboard) {
+            return self.note(
+                self.pane.feed,
+                .warning,
+                "The terminal does not support the Kitty clipboard protocol",
+            );
+        }
+        try self.vx.requestClipboard(
+            self.tty.writer(),
+            .clipboard,
+            "image/png image/jpeg image/gif image/webp",
+            null,
+        );
     }
 
     fn editorCommand(self: *const Tui) ?[]const u8 {
@@ -5834,6 +5881,91 @@ pub const Tui = struct {
         try self.pane.editor.insertImage(image.media_type, image.data);
     }
 
+    fn selectClipboardMime(types: vaxis.clipboard.Types, allow_image: bool) ?[]const u8 {
+        var text_param: ?[]const u8 = null;
+        var image_mime: ?[]const u8 = null;
+        var iter = types.iterator();
+        while (iter.next()) |mime| {
+            if (std.mem.eql(u8, mime, "text/plain")) return mime;
+            if (text_param == null and std.mem.startsWith(u8, mime, "text/plain;")) {
+                text_param = mime;
+                continue;
+            }
+            if (!allow_image) continue;
+            if (std.mem.eql(u8, mime, "image/png")) {
+                image_mime = mime;
+            } else if (image_mime == null and content.isSupportedImageType(mime)) {
+                image_mime = mime;
+            }
+        }
+        return text_param orelse image_mime;
+    }
+
+    fn writeClipboardRequest(
+        self: *Tui,
+        writer: *std.Io.Writer,
+        types: vaxis.clipboard.Types,
+    ) !void {
+        if (!self.dialogs.hasModal() and self.info.isOpen()) return;
+        const allow_image = self.dialogs.isEmpty();
+        if (allow_image and self.pane.feed.surface != null) return;
+        const mime = selectClipboardMime(types, allow_image) orelse return;
+        try self.vx.requestClipboard(writer, types.location, mime, types.password);
+    }
+
+    fn handleClipboardTypes(self: *Tui, types: vaxis.clipboard.Types) !void {
+        if (!self.opened) return;
+        try self.writeClipboardRequest(self.tty.writer(), types);
+    }
+
+    fn applyClipboard(self: *Tui, contents: vaxis.clipboard.Contents) !void {
+        for (contents.items) |item| {
+            if (std.mem.eql(u8, item.mime, "text/plain") or
+                std.mem.startsWith(u8, item.mime, "text/plain;"))
+            {
+                return self.applyPaste(item.data);
+            }
+        }
+        if ((!self.dialogs.hasModal() and self.info.isOpen()) or
+            !self.dialogs.isEmpty() or
+            self.pane.feed.surface != null)
+        {
+            return;
+        }
+        for (contents.items) |item| {
+            if (!content.isSupportedImageType(item.mime)) continue;
+            if (item.data.len > content.max_image_bytes) {
+                try self.note(self.pane.feed, .warning, "Pasted image is larger than 5 MB");
+                self.dirty = true;
+                return;
+            }
+            const image = try clipboard.encode(self.gpa, item.data) orelse {
+                try self.note(self.pane.feed, .warning, "The clipboard holds no supported image");
+                self.dirty = true;
+                return;
+            };
+            defer self.gpa.free(image.media_type);
+            defer self.gpa.free(image.data);
+            try self.pane.editor.insertImage(image.media_type, image.data);
+            self.unseen = false;
+            self.dirty = true;
+            return;
+        }
+    }
+
+    fn handleClipboardError(self: *Tui, err: vaxis.clipboard.Error) !void {
+        if (self.pane.feed.surface != null) return;
+        const message = switch (err.status) {
+            .unavailable => "Clipboard content is unavailable",
+            .denied => "Clipboard read was denied by the terminal",
+            .busy => "Clipboard is busy",
+            .too_large => "Pasted clipboard content is too large",
+            .unknown => "Could not read the clipboard",
+        };
+        try self.note(self.pane.feed, .warning, message);
+        self.dirty = true;
+    }
+
     fn focusedPaneWidth(self: *const Tui) u16 {
         if (self.pane.view.last) |surface| return surface.size.width;
         if (self.currentTab().layout.count() < 2 or self.currentTab().zoomed) return self.width;
@@ -5996,6 +6128,9 @@ fn readTerminal(tui: *Tui, reads: []const []const u8) !void {
             const event: Event = switch (result.event orelse continue) {
                 .key_press => |key| .{ .key_press = key },
                 .paste => |text| .{ .paste = text },
+                .clipboard => |contents| .{ .clipboard = contents },
+                .clipboard_types => |types| .{ .clipboard_types = types },
+                .clipboard_error => |err| .{ .clipboard_error = err },
                 else => continue,
             };
             try testing.expect(try tui.handle(event));
@@ -6047,6 +6182,102 @@ test "unread paste events queued on shutdown are freed" {
     try harness.init(testing.io);
     defer harness.deinit();
     try harness.tui.events.putOne(testing.io, .{ .paste = try testing.allocator.dupe(u8, "queued") });
+    try harness.tui.events.putOne(testing.io, .{ .clipboard_types = .{
+        .password = try testing.allocator.dupe(u8, "pw"),
+        .list = try testing.allocator.dupe(u8, "text/plain"),
+    } });
+    const items = try testing.allocator.alloc(vaxis.clipboard.Item, 1);
+    items[0] = .{
+        .mime = try testing.allocator.dupe(u8, "text/plain"),
+        .data = try testing.allocator.dupe(u8, "body"),
+    };
+    try harness.tui.events.putOne(testing.io, .{ .clipboard = .{ .items = items } });
+}
+
+test "a clipboard paste reads text before an image jig can send" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer tui.vx.deinit(testing.allocator, &out.writer);
+    tui.vx.setPasteAllocator(testing.allocator);
+
+    try tui.writeClipboardRequest(&out.writer, .{
+        .password = "secret",
+        .list = "image/png text/plain text/html",
+    });
+    try testing.expectEqualStrings(
+        "\x1b]5522;type=read:pw=c2VjcmV0:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+        out.written(),
+    );
+
+    out.clearRetainingCapacity();
+    try tui.writeClipboardRequest(&out.writer, .{
+        .password = "secret",
+        .list = "text/html image/tiff image/jpeg image/png",
+    });
+    try testing.expectEqualStrings(
+        "\x1b]5522;type=read:pw=c2VjcmV0:name=UGFzdGUgZXZlbnQ=;aW1hZ2UvcG5n\x1b\\",
+        out.written(),
+    );
+
+    out.clearRetainingCapacity();
+    try tui.writeClipboardRequest(&out.writer, .{
+        .location = .primary,
+        .list = "text/html image/webp",
+    });
+    try testing.expectEqualStrings(
+        "\x1b]5522;type=read:loc=primary;aW1hZ2Uvd2VicA==\x1b\\",
+        out.written(),
+    );
+
+    out.clearRetainingCapacity();
+    try tui.writeClipboardRequest(&out.writer, .{
+        .list = "text/html image/tiff",
+    });
+    try testing.expectEqualStrings("", out.written());
+
+    try testing.expectEqualStrings(
+        "text/plain;charset=utf-8",
+        Tui.selectClipboardMime(.{ .list = "image/png text/plain;charset=utf-8" }, true).?,
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        Tui.selectClipboardMime(.{ .list = "image/png" }, false),
+    );
+}
+
+test "a clipboard reply pastes its text, or else its image" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try readTerminal(tui, &.{
+        "\x1b]5522;type=read:status=OK\x1b\\" ++
+            "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;aGVsbG8gd29ybGQ=\x1b\\" ++
+            "\x1b]5522;type=read:status=DONE\x1b\\",
+    });
+    try testing.expectEqualStrings("hello world", tui.pane.editor.slice());
+
+    try readTerminal(tui, &.{
+        "\x1b]5522;type=read:status=OK\x1b\\" ++
+            "\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;iVBORw0KGgo=\x1b\\" ++
+            "\x1b]5522;type=read:status=DONE\x1b\\",
+    });
+    try testing.expectEqual(@as(usize, 1), tui.pane.editor.pastes.items.len);
+    try testing.expectEqualStrings("image/png", tui.pane.editor.pastes.items[0].media_type);
+    try testing.expectEqualStrings("iVBORw0KGgo=", tui.pane.editor.pastes.items[0].content);
+
+    try readTerminal(tui, &.{"\x1b]5522;type=read:status=EPERM\x1b\\"});
+    const last = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1];
+    try testing.expectEqual(protocol.Notice.Kind.warning, last.notice.kind);
+    try testing.expectEqualStrings("Clipboard read was denied by the terminal", last.notice.text());
 }
 
 /// A widget that re-arms itself, like the spinner does.
