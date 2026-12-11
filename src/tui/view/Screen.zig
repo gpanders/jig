@@ -37,6 +37,8 @@ key_hints: []const KeyHint = &.{},
 last: ?vxfw.Surface = null,
 /// The panes of the frame being drawn.
 panes: []const Pane = &.{},
+/// Vertical split dividers drawn between side-by-side panes.
+dividers: []const Divider = &.{},
 /// The tabs in the top row. None shows for fewer than two.
 tabs: []const Tab = &.{},
 /// The last drawn frame's width method.
@@ -47,6 +49,12 @@ pub const KeyHint = struct {
     key: []const u8,
     label: []const u8,
     more: bool = false,
+};
+
+/// One vertical split divider drawn between adjacent panes.
+pub const Divider = struct {
+    rect: layout.Rect,
+    active: bool = false,
 };
 
 /// A pane to draw: its view, the transcript it shows and its prompt.
@@ -305,6 +313,26 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
             hints_bottom = rect.y +| bar_rows +| view.hints_bottom;
             now_ms = view.builder.now_ms;
         }
+    }
+    for (self.dividers) |divider| {
+        const rect = clip(divider.rect, pane_bounds);
+        if (rect.width == 0 or rect.height == 0) continue;
+        const bar = try vxfw.Surface.init(
+            ctx.arena,
+            self.widget(),
+            .{ .width = rect.width, .height = rect.height },
+        );
+        const style = if (divider.active) self.theme.scrollbar_drag else self.theme.border;
+        for (0..rect.height) |row| {
+            bar.writeCell(0, @intCast(row), .{
+                .char = .{ .grapheme = "│", .width = 1 },
+                .style = style,
+            });
+        }
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = rect.y, .col = rect.x },
+            .surface = bar,
+        });
     }
     if (docked) |d| if (dock_height > 0) {
         const dock_origin: vxfw.Point = .{

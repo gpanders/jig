@@ -337,6 +337,32 @@ pub fn placement(
     return tab.layout.place(gpa, area);
 }
 
+/// The divider under `(col, row)` within `screen_area`, or null when zoomed
+/// or outside all split boundaries.
+pub fn dividerAt(
+    self: *const Workspace,
+    screen_area: layout.Rect,
+    col: i32,
+    row: i32,
+) ?layout.Tree(*Pane).Divider {
+    const tab = self.currentTab();
+    if (tab.zoomed or tab.layout.count() < 2 or col < 0 or row < 0) return null;
+    const area = self.paneArea(screen_area);
+    return tab.layout.dividerAt(area, @intCast(col), @intCast(row), min_pane_width, min_pane_height);
+}
+
+/// Writes vertical split divider rects of the current tab within `screen_area`
+/// into `out` and returns the filled slice.
+pub fn verticalDividers(
+    self: *const Workspace,
+    screen_area: layout.Rect,
+    out: []layout.Rect,
+) []layout.Rect {
+    const tab = self.currentTab();
+    if (tab.zoomed or tab.layout.count() < 2) return out[0..0];
+    return tab.layout.verticalDividers(self.paneArea(screen_area), out);
+}
+
 /// The pane under `(col, row)` while several panes show.
 pub fn paneAt(
     self: *const Workspace,

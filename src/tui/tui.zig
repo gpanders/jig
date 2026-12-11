@@ -178,6 +178,13 @@ pub const Tui = struct {
     next_shape: vaxis.Mouse.Shape = .default,
     /// Active wheel scroll target, held until wheel events pause.
     wheel: ?Wheel = null,
+    /// Active mouse drag on a split divider.
+    divider_drag: ?DividerDrag = null,
+    /// Split divider rect currently under the mouse pointer.
+    hovered_divider: ?layout.Rect = null,
+    /// Timestamp and rect of the last divider press, for double-click equalize.
+    last_divider_click_ms: i64 = 0,
+    last_divider_click_rect: ?layout.Rect = null,
     /// True when state changed since the last rendered frame.
     dirty: bool = true,
     /// True when an interactive or non-streaming event should render without waiting for the 60fps window.
@@ -702,7 +709,117 @@ pub const Tui = struct {
         self.dirty = true;
     }
 
+    const DividerDrag = struct {
+        divider: layout.Tree(*Pane).Divider,
+        moved: bool = false,
+    };
+
+    const divider_double_click_ms: i64 = 400;
+
+    fn clearDividerState(self: *Tui) void {
+        self.divider_drag = null;
+        self.hovered_divider = null;
+        self.last_divider_click_rect = null;
+    }
+
+    fn dividerCursor(axis: layout.Axis) vaxis.Mouse.Shape {
+        return if (axis == .vertical) .@"ew-resize" else .@"ns-resize";
+    }
+
+    fn sameRect(a: ?layout.Rect, b: ?layout.Rect) bool {
+        const ra = a orelse return b == null;
+        const rb = b orelse return false;
+        return std.meta.eql(ra, rb);
+    }
+
+    fn handleDividerMouse(self: *Tui, mouse: vaxis.Mouse) !bool {
+        if (mouse.col < 0 or mouse.row < 0) {
+            if (self.divider_drag != null and mouse.type == .release) {
+                self.divider_drag = null;
+                self.dirty = true;
+                self.urgent_frame = true;
+                return true;
+            }
+            return self.divider_drag != null;
+        }
+        const col: u16 = @intCast(mouse.col);
+        const row: u16 = @intCast(mouse.row);
+        if (self.divider_drag) |*drag| {
+            return self.continueDividerDrag(drag, mouse, col, row);
+        }
+        const area = self.screen.area(self.width, self.height);
+        const hit = self.workspace.dividerAt(area, mouse.col, mouse.row);
+        const hit_rect: ?layout.Rect = if (hit) |d| d.rect else null;
+        if (!sameRect(self.hovered_divider, hit_rect)) {
+            self.hovered_divider = hit_rect;
+            self.dirty = true;
+            self.urgent_frame = true;
+        }
+        const divider = hit orelse return false;
+        if (mouse.type == .press and mouse.button == .left) {
+            const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            const is_double = sameRect(self.last_divider_click_rect, divider.rect) and
+                now - self.last_divider_click_ms <= divider_double_click_ms;
+            if (is_double) {
+                self.last_divider_click_rect = null;
+                if (layout.Tree(*Pane).resetSplit(divider.node)) {
+                    self.screen.last = null;
+                    self.dirty = true;
+                    self.urgent_frame = true;
+                }
+                self.showShape(dividerCursor(divider.axis));
+                return true;
+            }
+            self.last_divider_click_ms = now;
+            self.last_divider_click_rect = divider.rect;
+            self.divider_drag = .{ .divider = divider };
+            self.showShape(dividerCursor(divider.axis));
+            self.dirty = true;
+            self.urgent_frame = true;
+            return true;
+        }
+        if (mouse.type == .motion) {
+            self.showShape(dividerCursor(divider.axis));
+            return true;
+        }
+        return false;
+    }
+
+    fn continueDividerDrag(self: *Tui, drag: *DividerDrag, mouse: vaxis.Mouse, col: u16, row: u16) !bool {
+        switch (mouse.type) {
+            .drag, .motion => {
+                const target = if (drag.divider.axis == .vertical) col else row;
+                drag.moved = true;
+                if (layout.Tree(*Pane).resizeDivider(drag.divider, target)) {
+                    self.screen.last = null;
+                }
+                self.hovered_divider = null;
+                self.showShape(dividerCursor(drag.divider.axis));
+                self.dirty = true;
+                self.urgent_frame = true;
+                return true;
+            },
+            .release => {
+                const was_moved = drag.moved;
+                const axis = drag.divider.axis;
+                self.divider_drag = null;
+                if (!was_moved and axis == .horizontal) {
+                    if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
+                }
+                const area = self.screen.area(self.width, self.height);
+                const hover = self.workspace.dividerAt(area, mouse.col, mouse.row);
+                self.hovered_divider = if (hover) |d| d.rect else null;
+                self.showShape(if (hover) |d| dividerCursor(d.axis) else .default);
+                self.dirty = true;
+                self.urgent_frame = true;
+                return true;
+            },
+            else => return true,
+        }
+    }
+
     fn resize(self: *Tui, size: vaxis.Winsize) !void {
+        self.clearDividerState();
         try self.vx.resize(self.gpa, self.tty.writer(), size);
         // Selection rows wrap at the old width.
         if (size.cols != self.width) {
@@ -1274,6 +1391,7 @@ pub const Tui = struct {
                             },
                         }
                     }
+                    if (try self.handleDividerMouse(mouse)) return true;
                     if (mouse.type == .press) {
                         if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
                     }
@@ -2091,6 +2209,7 @@ pub const Tui = struct {
         if (self.wheel) |wheel| if (wheel.pane == pane) {
             self.wheel = null;
         };
+        self.clearDividerState();
         self.screen.last = null;
         var drop_err: ?anyerror = null;
         if (result.orphan) |old_feed| {
@@ -2131,6 +2250,7 @@ pub const Tui = struct {
             try open_pane_tw.check(.notify_refused);
             return self.notify("the screen has no room for another pane there");
         };
+        self.clearDividerState();
         self.screen.last = null;
         try open_pane_tw.check(.focus);
         if (opened.subscribe) |feed| try self.syncFeedRun(feed);
@@ -2197,6 +2317,7 @@ pub const Tui = struct {
             self.rootId(),
             self.workspaceDefaults(),
         ) orelse return;
+        self.clearDividerState();
         try self.showTab(tab_index);
     }
 
@@ -2217,6 +2338,7 @@ pub const Tui = struct {
     /// it in layout order. Closing the last pane of a tab closes the tab. The
     /// last pane of the last tab stays open.
     pub fn closePane(self: *Tui, pane: *Pane) !void {
+        self.clearDividerState();
         switch (try self.workspace.closePane(self.gpa, pane)) {
             .keep => return,
             .close_tab => return self.closeTab(),
@@ -2230,6 +2352,7 @@ pub const Tui = struct {
     /// Closes the current tab and shows the tab before it, or the next one
     /// when it is first. The last tab stays open.
     fn closeTab(self: *Tui) !void {
+        self.clearDividerState();
         const closed = try self.workspace.closeTab(self.gpa) orelse return;
         defer self.gpa.free(closed.panes);
         var first_err: ?anyerror = null;
@@ -2261,6 +2384,7 @@ pub const Tui = struct {
     fn showTab(self: *Tui, index: u16) !void {
         const pane = self.workspace.showTab(index);
         self.wheel = null;
+        self.clearDividerState();
         self.screen.last = null;
         try self.focusPane(pane);
     }
@@ -4264,6 +4388,7 @@ pub const Tui = struct {
             self.height,
         );
         if (opened) |pane| {
+            self.clearDividerState();
             pane.feed.transcript.setSurface(heading, stored_ptr.parts);
             self.workspace.dropFrames(pane.feed);
             try self.showChrome();
@@ -4318,6 +4443,7 @@ pub const Tui = struct {
     }
 
     pub fn openSurface(self: *Tui, surface_id: []const u8, split: Split) !void {
+        self.clearDividerState();
         if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
             for (self.workspace.tabs.items, 0..) |tab, idx| {
                 if (tab.layout.contains(existing)) {
@@ -5713,6 +5839,7 @@ pub const Tui = struct {
                 const tab = self.currentTab();
                 if (tab.layout.count() == 1) return .passed;
                 tab.zoomed = !tab.zoomed;
+                self.clearDividerState();
                 self.dirty = true;
             },
             .restart => {
@@ -5992,6 +6119,24 @@ pub const Tui = struct {
                 .focused = pane == self.pane,
             };
         }
+        var div_rects: [64]layout.Rect = undefined;
+        const vdivs = self.workspace.verticalDividers(self.screen.area(win.width, win.height), &div_rects);
+        const screen_divs = try arena.alloc(Screen.Divider, vdivs.len);
+        const active_rect: ?layout.Rect = if (self.divider_drag) |drag|
+            if (drag.divider.axis == .vertical) drag.divider.rect else null
+        else
+            self.hovered_divider;
+        for (vdivs, screen_divs) |rect, *out| {
+            const is_active = if (self.divider_drag) |drag|
+                drag.divider.axis == .vertical and drag.divider.index < drag.divider.node.split.children.items.len and
+                    rect.y == drag.divider.rect.y and rect.height == drag.divider.rect.height and
+                    rect.x >= drag.divider.pair_start and rect.x <= drag.divider.pair_start +| drag.divider.pair_size
+            else
+                sameRect(active_rect, rect);
+            out.* = .{ .rect = rect, .active = is_active };
+        }
+        self.screen.dividers = screen_divs;
+        defer self.screen.dividers = &.{};
         self.screen.tabs = if (self.workspace.tabs.items.len > 1) try self.tabBar(arena) else &.{};
         defer self.screen.tabs = &.{};
         try self.screen.render(win, panes);
@@ -13127,6 +13272,95 @@ test "surface panes do not show background jobs strip" {
     try testing.expectEqual(KeyResult.handled, try tui.runUiAction("enter_mode", "{\"name\":\"jobs\"}"));
     try testing.expect(!tui.hasActiveMode("jobs"));
     try testing.expectEqual(items_before, surf_pane.feed.transcript.items.items.len);
+}
+
+test "dragging a vertical split divider resizes panes, sets cursor shape, and double-click equalizes" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 101;
+    tui.height = 30;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try tui.openPane("s1/1", .vertical);
+
+    const before = try tui.placement(testing.allocator);
+    defer testing.allocator.free(before);
+    try testing.expectEqual(@as(u16, 50), before[0].rect.width);
+    try testing.expectEqual(@as(u16, 50), before[1].rect.width);
+
+    const sendMouse = struct {
+        fn send(t: *Tui, col: i16, row: i16, button: vaxis.Mouse.Button, kind: vaxis.Mouse.Type) !void {
+            try testing.expect(try t.handle(.{
+                .mouse = .{ .col = col, .row = row, .button = button, .type = kind, .mods = .{} },
+            }));
+        }
+    }.send;
+
+    try sendMouse(tui, 50, 5, .none, .motion);
+    try testing.expectEqual(vaxis.Mouse.Shape.@"ew-resize", tui.mouse_shape);
+
+    try sendMouse(tui, 50, 5, .left, .press);
+    try sendMouse(tui, 70, 5, .left, .drag);
+    try sendMouse(tui, 70, 5, .left, .release);
+
+    const after = try tui.placement(testing.allocator);
+    defer testing.allocator.free(after);
+    try testing.expectEqual(@as(u16, 70), after[0].rect.width);
+    try testing.expectEqual(@as(u16, 30), after[1].rect.width);
+
+    try sendMouse(tui, 70, 5, .left, .press);
+    try sendMouse(tui, 70, 5, .left, .release);
+    try sendMouse(tui, 70, 5, .left, .press);
+    const reset = try tui.placement(testing.allocator);
+    defer testing.allocator.free(reset);
+    try testing.expectEqual(@as(u16, 50), reset[0].rect.width);
+    try testing.expectEqual(@as(u16, 50), reset[1].rect.width);
+}
+
+test "dragging a horizontal split bar resizes panes while a plain click focuses the pane" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 80;
+    tui.height = 30;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    const top = tui.pane;
+    try tui.openPane("s1/1", .horizontal);
+    const bottom = tui.pane;
+    try tui.focusPane(top);
+
+    const before = try tui.placement(testing.allocator);
+    defer testing.allocator.free(before);
+    const boundary = before[1].rect.y;
+    const row_i16: i16 = @intCast(boundary);
+    try testing.expectEqual(before[0].rect.height, boundary);
+
+    const sendMouse = struct {
+        fn send(t: *Tui, col: i16, row: i16, button: vaxis.Mouse.Button, kind: vaxis.Mouse.Type) !void {
+            try testing.expect(try t.handle(.{
+                .mouse = .{ .col = col, .row = row, .button = button, .type = kind, .mods = .{} },
+            }));
+        }
+    }.send;
+
+    try sendMouse(tui, 10, row_i16, .none, .motion);
+    try testing.expectEqual(vaxis.Mouse.Shape.@"ns-resize", tui.mouse_shape);
+
+    try sendMouse(tui, 10, row_i16, .left, .press);
+    try sendMouse(tui, 10, row_i16, .left, .release);
+    try testing.expectEqual(bottom, tui.pane);
+
+    tui.last_divider_click_rect = null;
+    try sendMouse(tui, 10, row_i16, .left, .press);
+    try sendMouse(tui, 10, row_i16 + 4, .left, .drag);
+    try sendMouse(tui, 10, row_i16 + 4, .left, .release);
+
+    const after = try tui.placement(testing.allocator);
+    defer testing.allocator.free(after);
+    try testing.expectEqual(boundary + 4, after[0].rect.height);
+    try testing.expectEqual(before[1].rect.height - 4, after[1].rect.height);
 }
 
 test {
