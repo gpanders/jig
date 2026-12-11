@@ -106,3 +106,24 @@ Each UI shows a dialog in its own way. A dialog stays open while no UI is attach
 [examples/tools/question.lua](../examples/tools/question.lua) is a tool that asks the user questions and waits for the answers.
 
 A `tool_call` hook may return a dialog handle. The tool call waits for the response. The return value of the dialog's `execute` function becomes the hook's result. Without `execute`, any answer lets the call run. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
+
+`jig.ui.dialog` is also available in the sandboxed `lua` tool. Unclosed dialogs close automatically when a `lua` script exits.
+
+## Surfaces
+
+Named surfaces are side views displayed alongside agent transcripts in attached UIs. Both extension Lua and the sandboxed `lua` tool manage surfaces through `jig.ui.surfaces`:
+
+- `jig.ui.surfaces.set(id, surface?, opts?)`: creates or updates surface `id`, or removes it when `surface` is `nil`.
+  - `surface` is `{ title?, body, data?, actions? }`. `body` accepts plain text, styled spans, or a list of MIME-bundled parts (`jig.Part[]`). `data` is an optional JSON-encodable payload delivered incrementally to interactive HTML/SVG views via `window.jig.onUpdate` without reloading the iframe. `actions` is an allowlist of session action names callable via `window.jig.action`.
+  - `opts` accepts `{ persist = true }` to save the surface in the session journal across restarts. Without `persist = true`, the surface stays in memory for live UIs and does not write journal records or artifacts.
+- `jig.ui.surfaces.get(id)`: returns `{ id, agent, title, body, data?, actions, version }` or `nil`.
+- `jig.ui.surfaces.list()`: returns all live surfaces in creation order.
+
+```lua
+jig.ui.surfaces.set("status", {
+  title = "Build status",
+  body = { "Status: ", { "passing", { role = "added", bold = true } } },
+})
+```
+
+Removing a surface emits `surface_remove` so attached UIs close panes viewing it. Persisted and non-persisted surfaces each retain up to 64 live entries with separate LRU eviction.

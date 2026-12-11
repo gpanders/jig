@@ -585,7 +585,8 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         "side view.\n" ++
         "- Pass path for files on disk (with optional start_line, end_line, and annotations) or content with " ++
         "mime.\n" ++
-        "- For live HTML/SVG surfaces, pass a stable content shell with changing JSON data and optional actions.\n" ++
+        "- For interactive surfaces with live JSON data, allowlisted actions, or removal, use jig.ui.surfaces in " ++
+        "lua.\n" ++
         "- Displayed content is visible only to the user; use read when you need to inspect a file or image " ++
         "yourself.\n\n" ++
         \\## edit

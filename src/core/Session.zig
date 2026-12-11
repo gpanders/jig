@@ -1596,28 +1596,15 @@ fn emitDisplayImpl(
 
     if (!core.loop_running.load(.acquire)) return error.Unavailable;
 
-    const json_data: []const u8 = item.json_data orelse "";
     if (item.surface) |surface_id| {
-        const data_file: []const u8 = if (json_data.len > 0) blk: {
-            if (core.session_dir) |dir| {
-                const data_num = core.next_artifact.fetchAdd(1, .monotonic);
-                const name = try arena.print("a{d}.json", .{data_num});
-                try Journal.writeArtifact(core.io, dir, core.id, name, json_data);
-                break :blk name;
-            }
-            break :blk "";
-        } else "";
         return core.setSurfacePrebuilt(.{
             .id = surface_id,
             .agent = agent_id,
             .title = item.title orelse "",
             .parts = &wire_parts,
-            .data = json_data,
-            .actions = item.actions,
             .time = time,
             .persist = true,
             .journal_parts = &jparts,
-            .data_file = data_file,
         });
     }
 

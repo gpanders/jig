@@ -681,10 +681,10 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
     "</script>",
   ].join("");
 
-  const luaDisplay = (dataLua) =>
-    `lua jig.tools.display({ surface = "live-dash", title = "Live Dash", mime = "text/html", content = ${JSON.stringify(html)}, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } })`;
+  const luaSurface = (dataLua) =>
+    `lua jig.ui.surfaces.set("live-dash", { title = "Live Dash", body = { { bundle = { ["text/html"] = ${JSON.stringify(html)}, ["text/plain"] = "Live Dash" } } }, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } }, { persist = true })`;
 
-  await evaluate(`send(0, ${JSON.stringify(luaDisplay('{ step = 1, label = "init" }'))})`);
+  await evaluate(`send(0, ${JSON.stringify(luaSurface('{ step = 1, label = "init" }'))})`);
   await until(`document.querySelector(".surface-view iframe.artifact-frame")`);
 
   const surfaceMeta = await evaluate(`(() => {
@@ -707,7 +707,7 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
 
   // Mutate iframe DOM state and send an incremental update with unchanged HTML and new JSON data.
   await evalFrame(`document.getElementById("note").value = "keep-me"`);
-  await evaluate(`send(0, ${JSON.stringify(luaDisplay('{ step = 2, label = "updated" }'))})`);
+  await evaluate(`send(0, ${JSON.stringify(luaSurface('{ step = 2, label = "updated" }'))})`);
   await untilFrame(`document.getElementById("data")?.textContent?.includes('"step":2')`);
 
   assert.equal(await evalFrame(`document.getElementById("note").value`), "keep-me");
@@ -743,6 +743,10 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
   await untilFrame(`document.getElementById("echo")?.textContent?.includes('"ok":true')`);
   await evalFrame(`document.getElementById("btn-secret").click()`);
   await untilFrame(`document.getElementById("secret")?.textContent?.includes("action not allowed")`);
+
+  // Removing the surface via jig.ui.surfaces.set(id, nil) closes the surface pane cleanly.
+  await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("live-dash", nil)')})`);
+  await until(`!document.querySelector(".surface-view")`);
 });
 
 test("split dividers resize panes with mouse drag, persist across reload, and equalize on double-click", { skip }, async () => {

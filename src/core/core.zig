@@ -23350,7 +23350,7 @@ test "display with surface broadcasts surface_update, snapshots on attach, and r
     try testing.expectEqualStrings("# Updated", surf.parts[0].bundle.get(tools.content.mime_markdown).?.text);
 }
 
-test "surface display with data and actions persists, negotiates json, and enforces allowlist" {
+test "jig.ui.surfaces.set with data and actions persists, negotiates json, and enforces allowlist" {
     const io = testing.io;
     var tmp = try helpers.TempDir.init(io);
     defer tmp.cleanup();
@@ -23401,20 +23401,33 @@ test "surface display with data and actions persists, negotiates json, and enfor
         var builder: Registry.Builder = try .init(arena_state.allocator());
         const reg = builder.registry();
 
-        const call1: ToolCall = .{
-            .id = "c-live-1",
-            .name = "display",
-            .args_json = "{\"surface\":\"dash\",\"title\":\"Dashboard\",\"mime\":\"text/html\"," ++
-                "\"content\":\"<div id='app'></div>\",\"data\":{\"count\":1}," ++
-                "\"actions\":[\"dash.refresh\",\"dash.fail\"]}",
-        };
-        const call2: ToolCall = .{
-            .id = "c-live-2",
-            .name = "display",
-            .args_json = "{\"surface\":\"dash\",\"title\":\"Dashboard\",\"mime\":\"text/html\"," ++
-                "\"content\":\"<div id='app'></div>\",\"data\":{\"count\":2,\"items\":[\"x\"]}," ++
-                "\"actions\":[\"dash.refresh\",\"dash.fail\"]}",
-        };
+        const script1 =
+            \\jig.ui.surfaces.set("dash", {
+            \\  title = "Dashboard",
+            \\  body = { { bundle = { ["text/html"] = "<div id='app'></div>", ["text/plain"] = "Dashboard" } } },
+            \\  data = { count = 1 },
+            \\  actions = { "dash.refresh", "dash.fail" },
+            \\}, { persist = true })
+        ;
+        const script2 =
+            \\jig.ui.surfaces.set("dash", {
+            \\  title = "Dashboard",
+            \\  body = { { bundle = { ["text/html"] = "<div id='app'></div>", ["text/plain"] = "Dashboard" } } },
+            \\  data = { count = 2, items = { "x" } },
+            \\  actions = { "dash.refresh", "dash.fail" },
+            \\}, { persist = true })
+        ;
+        var args1: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer args1.deinit();
+        var js1: std.json.Stringify = .{ .writer = &args1.writer };
+        try js1.write(.{ .script = script1 });
+        var args2: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer args2.deinit();
+        var js2: std.json.Stringify = .{ .writer = &args2.writer };
+        try js2.write(.{ .script = script2 });
+
+        const call1: ToolCall = .{ .id = "c-live-1", .name = "lua", .args_json = args1.written() };
+        const call2: ToolCall = .{ .id = "c-live-2", .name = "lua", .args_json = args2.written() };
 
         var custom: ResultCaller = .{};
         var options = testOptions(&.{});
