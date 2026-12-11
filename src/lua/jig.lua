@@ -44,7 +44,7 @@ jig = {}
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
----@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ number, agent, job }`, or nil and an error string.
+---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ number, agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
 ---@field send fun(options: jig.SendOptions): any, string?, string? Delivers a prompt or event from this context's agent (or as the user when the context has no agent). Returns `(result, nil, text)` or `(nil, err, text)`, in the same order as a tool call.
 ---@field wait fun(agent: integer): string?, string? Waits until `agent` becomes quiescent and returns its result text, or nil and an error string. Raises an error outside a yieldable callback.
 ---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current run of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.

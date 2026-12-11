@@ -466,6 +466,15 @@ pub const Jobs = struct {
             return self.job.jobs.io;
         }
 
+        /// Marks the call's continue steps as ended. Until the job ends, a
+        /// restart still resumes it from the state of its last step.
+        pub fn endSteps(self: Handle) void {
+            const jobs = self.job.jobs;
+            jobs.mutex.lockUncancelable(jobs.io);
+            defer jobs.mutex.unlock(jobs.io);
+            self.job.steps_ended = true;
+        }
+
         /// Records the state of the call's current continue step. A restart
         /// resumes the job from it.
         pub fn setNext(self: Handle, state: []const u8) Allocator.Error!void {
@@ -528,11 +537,8 @@ pub const Jobs = struct {
 
     /// Generic background task specification registered with `Jobs.startTask`.
     pub const Task = struct {
-        /// Optional preserved job id (used when restoring jobs across restart).
+        /// The job's id. Null for the next free id.
         id: ?u32 = null,
-        /// True when this job only tracks a child agent (`Core.Tracker`) whose
-        /// state persists across restarts.
-        agent_tracker: bool = false,
         /// Optional restart yield point checked dynamically for safe waits.
         restart_point: ?*const tools.Context.RestartPoint = null,
         /// The JSON state of the call's current continue step, when the job
@@ -672,6 +678,17 @@ pub const Jobs = struct {
         });
     }
 
+    /// Starts a job for the caller in `ctx` that runs the continue steps of
+    /// `tool` from `state`.
+    pub fn continueCall(self: *Jobs, ctx: tools.Context, tool: *const tools.Tool, state: []const u8) Error!u32 {
+        return self.startCallState(ctx, tool, state, .{
+            .tool = tool.name,
+            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
+            .call_id = ctx.call.call_id,
+            .next_state = state,
+        });
+    }
+
     /// A running job in a continue step. A restart can resume it.
     pub const Continuing = struct {
         id: u32,
@@ -680,6 +697,8 @@ pub const Jobs = struct {
         call_id: []const u8,
         /// The JSON state of the current continue step.
         state: []const u8,
+        /// Whether the last continue step has returned.
+        steps_ended: bool = false,
     };
 
     /// Copies into `arena` the jobs of `agent_id` that are in a continue
@@ -699,6 +718,7 @@ pub const Jobs = struct {
                 .label = try arena.dupe(u8, job.label),
                 .call_id = try arena.dupe(u8, job.call_id),
                 .state = try arena.dupe(u8, job.next_state),
+                .steps_ended = job.steps_ended or job.status != null,
             });
         }
         return out.items;
@@ -949,7 +969,6 @@ pub const Jobs = struct {
         job.* = .{
             .jobs = self,
             .id = task.id orelse 0,
-            .agent_tracker = task.agent_tracker,
             .restart_point = task.restart_point,
             .agent_id = owner,
             .call_id = call_id,
@@ -1411,28 +1430,19 @@ pub const Jobs = struct {
         if (listener) |l| if (l.on_safe_wait) |cb| cb(l.ctx);
     }
 
-    /// Running jobs that neither persist as agent trackers, nor are in a
-    /// continue step, nor are parked in a restart-safe wait primitive.
+    /// Running jobs that are neither in a continue step nor parked in a
+    /// restart-safe wait primitive.
     pub fn runningNonYieldable(self: *Jobs) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
-            if (job.agent_tracker) continue;
             if (job.next_state.len > 0) continue;
             if (job.status == null) if (job.restart_point) |rp| if (rp.inSafeWait()) continue;
             count += 1;
         }
         return count;
-    }
-
-    /// Marks a tracker job as delivering its completion event so
-    /// `runningNonAgent` waits until its end event is handled by the loop.
-    pub fn markDelivering(self: *Jobs, id: u32) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.entries.get(id)) |job| job.delivering = true;
     }
 
     /// How many jobs still run across all agents (including ones whose end
@@ -1441,10 +1451,9 @@ pub const Jobs = struct {
         return self.runningCount(null, false);
     }
 
-    /// Running jobs excluding the jobs that persist across a restart: active
-    /// child-agent trackers and jobs in a continue step. Completing jobs whose
-    /// end event is in flight still count.
-    pub fn runningNonAgent(self: *Jobs) usize {
+    /// Running jobs that a restart cannot resume: the jobs not in a continue
+    /// step. Completing jobs whose end event is in flight still count.
+    pub fn runningUnresumable(self: *Jobs) usize {
         return self.runningCount(null, true);
     }
 
@@ -1454,14 +1463,13 @@ pub const Jobs = struct {
         return self.runningCount(agent_id, false);
     }
 
-    fn runningCount(self: *Jobs, agent_id: ?[]const u8, exclude_agent_trackers: bool) usize {
+    fn runningCount(self: *Jobs, agent_id: ?[]const u8, exclude_continuing: bool) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
-            if (exclude_agent_trackers and job.next_state.len > 0) continue;
-            if (exclude_agent_trackers and !job.delivering and job.status == null and job.agent_tracker) continue;
+            if (exclude_continuing and job.next_state.len > 0) continue;
             if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
             count += 1;
         }
@@ -1994,9 +2002,7 @@ fn formatRestartYieldHeader(
 const Job = struct {
     jobs: *Jobs,
     id: u32,
-    agent_tracker: bool = false,
     restart_point: ?*const tools.Context.RestartPoint = null,
-    delivering: bool = false,
     agent_id: []const u8,
     call_id: []const u8,
     tool: []const u8,
@@ -2021,6 +2027,9 @@ const Job = struct {
     /// The JSON state of the call's current continue step, owned by
     /// `jobs.gpa`. Empty while the call has no continue step.
     next_state: []const u8 = "",
+    /// Set once the call's last continue step returns. `next_state` keeps the
+    /// state of that step until the job ends.
+    steps_ended: bool = false,
     task: Io.Future(void) = undefined,
     has_task: bool = false,
     /// Set once `reserveSlot` commits so worker tasks never touch uninitialized state.
@@ -4081,7 +4090,7 @@ test "a job in a continue step is listed for a restart and does not block it" {
 
     try testing.expectEqual(1, jobs.running());
     try testing.expectEqual(0, jobs.runningNonYieldable());
-    try testing.expectEqual(0, jobs.runningNonAgent());
+    try testing.expectEqual(0, jobs.runningUnresumable());
     const listed = try jobs.continuing(arena, "s");
     try testing.expectEqual(1, listed.len);
     try testing.expectEqual(1, listed[0].id);
@@ -4158,4 +4167,58 @@ test "a new job does not take an id reserved for a job that resumes later" {
     try testing.expectEqual(1, resumed);
     _ = try jobs.wait(arena, "s", resumed, 5_000, &abort, null);
     abort.set(testing.io);
+}
+
+test "a background call runs the first step in the caller and continues as a job" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    const Later = struct {
+        var first_ran_in_turn: bool = false;
+
+        fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            first_ran_in_turn = ctx.call.job == null;
+            var result = tools.continueWith(arena, .{ .n = 1 });
+            result.text = "started";
+            result.details_json = "{\"number\":1}";
+            return result;
+        }
+
+        fn step(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            if (ctx.call.job == null) return tools.plainResult(arena, "not in a job", true);
+            return tools.plainResult(arena, "finished", false);
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "later",
+        .description = "Continues later.",
+        .parameters_json = "{}",
+        .background = .always,
+        .execute = Later.execute,
+        .@"continue" = Later.step,
+    });
+    const reg = builder.registry();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .direct_jobs = &jobs },
+    };
+    const started = reg.call(ctx, arena, "later", "{}");
+    try testing.expect(!started.is_error);
+    try testing.expect(Later.first_ran_in_turn);
+    try testing.expect(started.next == null);
+    try testing.expectEqualStrings(
+        "started\n[job 1 continues in the background; check or stop it with the job__* tools]",
+        started.text,
+    );
+    try testing.expectEqualStrings("{\"job\":1,\"number\":1}", started.details_json);
+    const done = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
+    try testing.expect(std.mem.find(u8, done.text, "finished") != null);
 }

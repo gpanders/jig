@@ -14,7 +14,7 @@ One code path for all agents keeps the core small. A feature built for the root 
 
 Spawning a child returns at once. The parent continues while the child runs. When the child finishes, its result arrives at the parent as an event. If the parent is idle, the event starts a new run.
 
-Jig tracks this work with jobs. A job is background work owned by one agent. It is either a child agent's run or a tool call run in the background, such as a long build. Both kinds use the same job tools: an agent can check a job, read its output, wait for it, or stop it. Usually an agent does none of these. It ends its turn. The job's completion event starts its next run.
+Jig does this work with jobs. A job is a tool call that runs in the background, such as a long build. A call to `agent__spawn` is a job too. Its first step starts the child in the foreground. Its next step waits for the child in the background. An agent can check a job, read its output, wait for it, or stop it. Usually an agent does none of these. It ends its turn. The job's completion event starts its next run. A restart does not end the wait. The new core runs the job's wait step again (section 8).
 
 A model that blocks on a child loses its turn and cannot react to anything else. With background jobs, one agent can run several children at the same time and still answer the user.
 
@@ -22,13 +22,13 @@ A model that blocks on a child loses its turn and cannot react to anything else.
 
 An agent owns every agent below it. An agent can interrupt or stop itself and any agent below it. Only a strict ancestor can wait for an agent. Any agent can send a message to any other agent. A sibling or a cousin can message an agent, but it does not own the agent. The user is above the root, so the user owns every agent.
 
-When an agent sends a message to one of its descendants, Jig opens a job that tracks the recipient. When the recipient becomes quiescent, the job ends and the sender receives the recipient's last reply. Another message from the same sender to a busy recipient joins the open job. A message to a sibling or a cousin opens no job, and no agent waits for its result.
+When an agent sends a message to one of its descendants, the `agent__message` call continues as a job that waits for the recipient. When the recipient becomes quiescent, the job ends and the sender receives the recipient's last reply. Another message from the same sender to a busy recipient joins the job that already waits for it. A message to a sibling or a cousin opens no job. No agent waits for its result. A Lua extension that spawns or messages an agent outside a tool call opens no job either. It waits with `ctx.wait`.
 
 A recipient is quiescent when it is idle with no queued input and no running jobs of its own. A child waiting for its own children has not finished. Results move up the tree one level at a time.
 
-Each busy recipient has one reply. Every job that tracks the recipient and every wait on it share the reply. When the recipient becomes quiescent, the Loop resolves the reply once. A wait holds the reply but opens no job.
+Each busy recipient has one reply. Every wait on the recipient shares the reply. When the recipient becomes quiescent, the Loop resolves the reply once.
 
-Stopping the job that tracks a recipient stops the recipient.
+Stopping a job that waits for a recipient stops the recipient.
 
 ## Children stay in the tree
 
@@ -60,4 +60,4 @@ The figure below runs the real tree and agent state machines, compiled to WebAss
 
 Jig limits the number of busy child agents, the depth of the tree, and the number of running jobs. Quiescent children do not count toward the limit on agents. The tree refuses a spawn that would pass the depth limit or the agent limit. The [configuration reference](https://tangled.org/gpanders.com/jig/blob/master/docs/configuration.md) lists the defaults.
 
-The tree's rules are in [Tree](core/Tree.zig). The [Loop](core/Loop.zig) carries them out. Replies and trackers are in [Core](core/core.zig). Jobs are in [job.zig](tools/job.zig).
+The tree's rules are in [Tree](core/Tree.zig). The [Loop](core/Loop.zig) carries them out. Replies are in [Core](core/core.zig). Jobs are in [job.zig](tools/job.zig).

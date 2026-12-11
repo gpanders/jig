@@ -41,7 +41,7 @@ A callback's `ctx` holds its runtime context. Its fields are `now`, `cwd`, `sess
 
 - `set("title" | "activity" | "model" | "thinking", value)` updates the context's agent.
 - `history`, `usage`, and `compact` read the agent's conversation and trigger compaction.
-- `spawn{ title, prompt, agent? }` creates a child agent, sends its initial prompt, and returns `{ number, agent, job }`.
+- `spawn{ title, prompt, agent? }` creates a child agent, sends its initial prompt, and returns `{ number, agent }`. It opens no job.
 - `send{ to?, text | event, interrupt? }` delivers a prompt or event (defaulting to the context's own agent when `to` is omitted).
 - `wait(n)` yields until agent `n` becomes quiescent and returns its result.
 - `interrupt{ agent?, reason? }` ends a run. `stop{ agent? }` stops an agent and all of its jobs.

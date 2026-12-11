@@ -2645,6 +2645,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .namespace_description = if (base) |b| b.namespace_description else null,
         .ctx = kept,
         .execute = runTool,
+        .@"continue" = if (kept.execute == null and base != null and base.?.@"continue" != null) runContinue else null,
         .render_call = showCall,
         .render_progress = if (render_progress != null or (base != null and base.?.render_progress != null))
             showProgress
@@ -2943,7 +2944,21 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         exec_at = lt.base.?;
     }
 
-    var result = exec_at.execute(exec_at, ctx, arena, args_json);
+    return renderNative(self, ctx, arena, exec_at.execute(exec_at, ctx, arena, args_json));
+}
+
+/// Runs the continue step of the tool that `self` extends.
+fn runContinue(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
+    const base = luaTool(self).?.base.?;
+    const result = base.@"continue".?(base, ctx, arena, state_json);
+    if (result.next != null) return result;
+    return renderNative(self, ctx, arena, result);
+}
+
+/// `result` of a native tool, shown with the Lua `renderresult` of `self`.
+fn renderNative(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, given: tools.Result) tools.Result {
+    const host = luaTool(self).?.host;
+    var result = given;
     switch (Renderer.of("render_result", self)) {
         .lua => |renderer| {
             var show: ResultShow = .{
@@ -3193,10 +3208,6 @@ fn ctxSpawn(state_or_null: ?State) callconv(.c) c_int {
             c.lua_setfield(state, -2, "number");
             lua.pushString(state, started.agent);
             c.lua_setfield(state, -2, "agent");
-            if (started.job) |job_id| {
-                c.lua_pushinteger(state, @intCast(job_id));
-                c.lua_setfield(state, -2, "job");
-            }
             return 1;
         },
         .err => |msg| pushFailure(state, msg),
@@ -10622,7 +10633,24 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             }.run,
         });
 
+        try t.builder.register(.{
+            .name = "steps",
+            .description = "Two steps.",
+            .parameters_json = "{}",
+            .execute = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
+                    return tools.continueWith(a, .{ .n = 1 });
+                }
+            }.run,
+            .@"continue" = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, state: []const u8) tools.Result {
+                    return tools.plainResult(a, state, false);
+                }
+            }.run,
+        });
+
         try t.loadClean(
+            \\jig.tool { name = "more_steps", extends = "steps" }
             \\-- Extend MCP-like tool in place, overriding only rendercall (no name/execute/description/parameters).
             \\jig.tool {
             \\  extends = "svc__run",
@@ -10697,13 +10725,15 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
         const ext_agent = made.find("agent__spawn").?;
         try testing.expectEqualStrings("Custom agent.", ext_agent.description);
         try testing.expect(ext_agent.concurrent);
-        try testing.expectEqual(tools.Tool.Background.never, ext_agent.background);
+        try testing.expectEqual(tools.Tool.Background.always, ext_agent.background);
         try testing.expect(ext_agent.prompt_for != null);
         var offered: tools.Set = .empty;
         try offered.put(arena, "agent__spawn", try ext_agent.definition(arena));
         try offered.put(arena, "lua", .{ .description = "Lua", .parameters_json = "{}", .visibility = .direct });
         const agent_lines = try ext_agent.prompt_for.?(ext_agent, arena, ext_agent.prompt, offered);
         try testing.expectEqualStrings(tools.agent.lua_guideline, agent_lines[agent_lines.len - 1]);
+
+        try testing.expectEqualStrings("{\"n\":1}", t.call("more_steps", "{}").text);
 
         const dyn_inherit = made.find("dyn_inherit").?;
         const dyn_lines = try dyn_inherit.prompt_for.?(dyn_inherit, arena, dyn_inherit.prompt, offered);
@@ -15661,7 +15691,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
                 self.spawn_calls += 1;
                 const num: u32 = @intCast(self.spawn_calls);
                 const id = arena.print("s/{d}", .{num}) catch "s/1";
-                return .{ .ok = .{ .agent = id, .number = num, .job = num + 10 } };
+                return .{ .ok = .{ .agent = id, .number = num } };
             }
 
             fn send(
@@ -15733,9 +15763,9 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             \\  name = "waiter",
             \\  execute = function(ctx)
             \\    local s1 = assert(ctx.spawn({ title = "task", prompt = "go" }))
-            \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == 11)
+            \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other" }))
-            \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == 12)
+            \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == nil)
             \\    assert(ctx.send({ text = "self prompt", interrupt = true }) == "sent as user")
             \\    assert(not pcall(ctx.spawn, "bad"))
             \\    assert(not pcall(ctx.spawn, { title = "", prompt = "go" }))
@@ -15817,7 +15847,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                     \\  name = "compose_spawn",
                     \\  execute = function(ctx)
                     \\    local child = assert(ctx.spawn({ title = "work", prompt = "do it" }))
-                    \\    assert(child.number == 1 and child.agent == "s/1" and child.job == 1)
+                    \\    assert(child.number == 1 and child.agent == "s/1" and child.job == nil)
                     \\    return assert(ctx.wait(child.number))
                     \\  end,
                     \\})
@@ -15930,11 +15960,11 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
         const via_spawn = try Runner.run(.compose_spawn, arena, io);
         const via_agent = try Runner.run(.agent_start, arena, io);
         try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_spawn);
-        try testing.expectEqualStrings(via_spawn, via_agent);
+        try testing.expect(std.mem.endsWith(u8, via_agent, "\n\n" ++ "agent 1 finished\n\nchild answer"));
     }
 }
 
-test "Lua ctx permissions table, self-wait refusal, hook ownership job, action stop, and depth limit" {
+test "Lua ctx permissions table, self-wait refusal, a hook's message, action stop, and depth limit" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -15944,12 +15974,12 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         defer t.deinit();
 
         try t.loadClean(
-            \\hook_job_result = nil
+            \\hook_send_result = nil
             \\action_stop_result = nil
             \\user_perms_ok = false
             \\jig.on("run_end", function(ctx)
-            \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_job_result == nil then
-            \\    hook_job_result = select(3, ctx.send({ to = 1, text = "from hook" }))
+            \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_send_result == nil then
+            \\    hook_send_result = select(3, ctx.send({ to = 1, text = "from hook" }))
             \\  end
             \\end)
             \\jig.on("ui_attach", function(ctx)
@@ -16009,7 +16039,7 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
             \\      assert(ctx.stop({ agent = 3 }) ~= nil)
             \\      -- Depth limit 2: spawning from depth 1 succeeds (agent 4 at depth 2).
             \\      local s4 = assert(ctx.spawn({ title = "leaf", prompt = "init-4" }))
-            \\      assert(s4.number == 4 and s4.agent == "s/4" and s4.job ~= nil)
+            \\      assert(s4.number == 4 and s4.agent == "s/4" and s4.job == nil)
             \\      assert(ctx.wait(4) == "agent 4 finished\n\nleaf ready")
             \\      return "child-ok"
             \\    end
@@ -16037,19 +16067,14 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
 
         var script: helpers.Scripted = .init(io, &.{
             .{ .text = &.{"c1 ready"}, .prompt = "init-1" },
-            .{ .text = &.{"root woke c1"} },
             .{ .text = &.{"c2 ready"}, .prompt = "init-2" },
-            .{ .text = &.{"root woke c2"} },
             .{ .text = &.{"g3 ready"}, .prompt = "init-3" },
-            .{ .text = &.{"c1 woke g3"}, .prompt = "init-1" },
             .{ .calls = &.{tc("p0", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "check-root" },
             .{ .text = &.{"root-done"}, .prompt = "check-root" },
             .{ .text = &.{"hook-reply"}, .prompt = "init-1" },
-            .{ .text = &.{"root-noticed-hook-job"}, .prompt = "check-root" },
             .{ .calls = &.{tc("p1", "check_perms", "{}")}, .finish = .tool_calls, .prompt = "init-1" },
             .{ .text = &.{"leaf ready"}, .prompt = "init-4" },
             .{ .text = &.{"child-done"}, .prompt = "init-1" },
-            .{ .text = &.{"child-noticed-4"}, .prompt = "init-1" },
             .{ .calls = &.{tc("p3", "try_spawn_deep", "{}")}, .finish = .tool_calls, .prompt = "init-3" },
             .{ .text = &.{"depth-done"}, .prompt = "init-3" },
             .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "init-2" },
@@ -16101,15 +16126,15 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
         const arena = arena_state.allocator();
         var wait_abort: Latch = .{};
         try testing.expectEqual(@as(u32, 1), core.spawnFrom(arena, "s", "c1", null, "init-1", null).ok.number);
-        try script.waitForCount(2);
+        try script.waitForCount(1);
         _ = core.waitFrom(arena, null, 1, &wait_abort);
         _ = core.waitFrom(arena, null, 0, &wait_abort);
         try testing.expectEqual(@as(u32, 2), core.spawnFrom(arena, "s", "c2", null, "init-2", null).ok.number);
-        try script.waitForCount(4);
+        try script.waitForCount(2);
         _ = core.waitFrom(arena, null, 2, &wait_abort);
         _ = core.waitFrom(arena, null, 0, &wait_abort);
         try testing.expectEqual(@as(u32, 3), core.spawnFrom(arena, "s/1", "g3", null, "init-3", null).ok.number);
-        try script.waitForCount(6);
+        try script.waitForCount(3);
         _ = core.waitFrom(arena, null, 3, &wait_abort);
         _ = core.waitFrom(arena, null, 1, &wait_abort);
         _ = core.waitFrom(arena, null, 0, &wait_abort);
@@ -16122,13 +16147,10 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
                 .text = try testing.allocator.dupe(u8, "check-root"),
             } },
         }));
-        try script.waitForCount(10);
+        try script.waitForCount(6);
         _ = core.waitFrom(arena, null, 0, &wait_abort);
         _ = core.waitFrom(arena, null, 1, &wait_abort);
-        try t.loadClean(
-            \\assert(hook_job_result and hook_job_result:find('job ', 1, true)
-            \\  and hook_job_result:find('tracks agent 1', 1, true))
-        );
+        try t.loadClean("assert(hook_send_result == 'sent to agent 1', tostring(hook_send_result))");
 
         try testing.expect(link.requests().send(.{
             .id = 11,
@@ -16149,8 +16171,8 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
                 .text = try testing.allocator.dupe(u8, "check-child"),
             } },
         }));
-        try script.waitForStep(12);
-        const child_msgs = script.answered(12).?.messages;
+        try script.waitForStep(8);
+        const child_msgs = script.answered(8).?.messages;
         var saw_child_ok = false;
         for (child_msgs) |msg| {
             if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.text, "child-ok")) saw_child_ok = true;
@@ -16165,8 +16187,8 @@ test "Lua ctx permissions table, self-wait refusal, hook ownership job, action s
                 .text = try testing.allocator.dupe(u8, "check-depth"),
             } },
         }));
-        try script.waitForStep(15);
-        const depth_msgs = script.answered(15).?.messages;
+        try script.waitForStep(10);
+        const depth_msgs = script.answered(10).?.messages;
         try testing.expectEqualStrings("depth-ok", depth_msgs[depth_msgs.len - 1].tool_result.text);
 
         try t.loadClean("check_user_perms = true");

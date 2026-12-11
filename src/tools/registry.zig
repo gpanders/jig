@@ -335,7 +335,10 @@ pub const Registry = struct {
                 run_args = stripped.args_json;
             }
         }
-        if (run_bg) return startGenericJob(ctx, arena, tool, run_args);
+        if (run_bg) {
+            if (tool.@"continue" != null) return continueInBackground(ctx, arena, tool, run_args);
+            return startGenericJob(ctx, arena, tool, run_args);
+        }
         const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
         if (can_detach and effective_bg != .never and !tool.handles_detach) {
             if (ctx.runtime) |rt| {
@@ -346,6 +349,40 @@ pub const Registry = struct {
             }
         }
         return tool.run(ctx, arena, run_args);
+    }
+
+    /// Runs the first step of `tool` in the caller and its continue steps
+    /// in a job. Runs them in the caller when no job can start.
+    fn continueInBackground(
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        args_json: []const u8,
+    ) tools.Result {
+        const first = tool.execute(tool, ctx, arena, args_json);
+        const state = first.next orelse return first;
+        const lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse
+            return tool.resumeFrom(ctx, arena, state);
+        defer lease.release();
+        const id = lease.jobs.continueCall(ctx, tool, state) catch return tool.resumeFrom(ctx, arena, state);
+        var result = first;
+        result.next = null;
+        const note = "continues in the background; check or stop it with the job__* tools]";
+        result.text = (if (first.text.len > 0)
+            arena.print("{s}\n[job {d} {s}", .{ first.text, id, note })
+        else
+            arena.print("[job {d} {s}", .{ id, note })) catch return tools.fail(arena, "out of memory", .{});
+        result.details_json = withJob(arena, first.details_json, id) catch
+            return tools.fail(arena, "out of memory", .{});
+        return result;
+    }
+
+    fn withJob(arena: Allocator, details_json: []const u8, id: u32) Allocator.Error![]const u8 {
+        const rest = std.mem.trimStart(u8, details_json, " ");
+        if (rest.len < 2 or rest[0] != '{') return arena.print("{{\"job\":{d}}}", .{id});
+        const inner = std.mem.trimStart(u8, rest[1..], " ");
+        const separator = if (inner.len > 0 and inner[0] == '}') "" else ",";
+        return arena.print("{{\"job\":{d}{s}{s}", .{ id, separator, inner });
     }
 
     fn startGenericJob(

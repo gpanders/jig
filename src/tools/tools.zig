@@ -742,7 +742,8 @@ pub const Tool = struct {
     }
 
     /// Runs a call of the tool: `execute`, then each continue step until a
-    /// step returns a result.
+    /// step returns a result. The result keeps the details of `execute` when
+    /// the last step sets none.
     pub fn run(self: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
         return self.steps(ctx, arena, self.execute(self, ctx, arena, args_json));
     }
@@ -762,6 +763,8 @@ pub const Tool = struct {
             if (ctx.call.job) |handle| handle.setNext(state) catch return fail(arena, "out of memory", .{});
             result = step(self, step_ctx, arena, state);
         }
+        if (first.next != null) if (ctx.call.job) |handle| handle.endSteps();
+        if (result.details_json.len == 0) result.details_json = first.details_json;
         return result;
     }
 

@@ -19,10 +19,11 @@ const namespace_description =
     \\running (it has a run), idle (no run, but jobs) or quiescent (no run, no
     \\jobs, no unread messages). A message from another agent comes as a
     \\prompt in `<message from="N">` tags. To answer it, send a message to
-    \\agent N. A message to an agent below you makes you the owner of that
-    \\work: you get a job that ends with the agent's last reply when it
-    \\becomes quiescent. A message to any other agent returns at once. Block
-    \\on a job with `job__wait`. Stop work you own with `job__stop`.
+    \\agent N. A message to an agent below you continues in the background
+    \\as a job that ends with the agent's last reply when the agent becomes
+    \\quiescent. When one of your jobs already waits for that agent, the
+    \\message joins that job. A message to any other agent returns at once.
+    \\Block on a job with `job__wait`. Stop a job with `job__stop`.
 ;
 
 pub const preamble =
@@ -70,8 +71,9 @@ pub const spawn_tool: tools.Tool = .{
     .prompt = guidelines,
     .prompt_for = promptFor,
     .concurrent = true,
-    .background = .never,
+    .background = .always,
     .execute = execute,
+    .@"continue" = waitStep,
     .render_call = render,
 };
 
@@ -83,8 +85,9 @@ pub const message_tool: tools.Tool = .{
     .parameters_json = schema.schemaJson(MessageSchema),
     .result_json = schema.schemaJson(MessageResult),
     .concurrent = true,
-    .background = .never,
+    .background = .always,
     .execute = executeMessage,
+    .@"continue" = waitStep,
     .render_call = renderMessage,
 };
 
@@ -117,6 +120,47 @@ pub const MessageResult = struct {
     recipients: []const RecipientResult,
 };
 
+/// The state of the continue step of `agent__spawn` and `agent__message`.
+const WaitState = struct {
+    agents: []const u32,
+};
+
+/// `result` with a continue step that waits for `agents`. Without agents,
+/// the result is final.
+pub fn waitFor(arena: Allocator, result: tools.Result, agents_list: []const u32) tools.Result {
+    if (result.is_error or agents_list.len == 0) return result;
+    var waiting = result;
+    waiting.next = std.json.Stringify.valueAlloc(arena, WaitState{ .agents = agents_list }, .{}) catch
+        return tools.fail(arena, "out of memory", .{});
+    return waiting;
+}
+
+/// The agents that a continue step of the tool `name` waits for, from its
+/// state. Empty for other tools.
+pub fn waitingFor(arena: Allocator, name: []const u8, state_json: []const u8) []const u32 {
+    if (!std.mem.eql(u8, name, tool_name) and !std.mem.eql(u8, name, message_tool_name)) return &.{};
+    const state = std.json.parseFromSliceLeaky(WaitState, arena, state_json, .{ .ignore_unknown_fields = true }) catch
+        return &.{};
+    return state.agents;
+}
+
+fn waitStep(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
+    const state = std.json.parseFromSliceLeaky(WaitState, arena, state_json, .{ .ignore_unknown_fields = true }) catch
+        return tools.fail(arena, "invalid state: {s}", .{state_json});
+    const rt = ctx.runtime orelse return tools.fail(arena, "agents cannot be waited on here", .{});
+    if (state.agents.len == 1) return rt.waitAgent(ctx.call, arena, state.agents[0]);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var any_error = false;
+    for (state.agents, 0..) |number, index| {
+        const reply = rt.waitAgent(ctx.call, arena, number);
+        any_error = any_error or reply.is_error;
+        if (index > 0) out.writer.writeAll("\n\n") catch return tools.fail(arena, "out of memory", .{});
+        out.writer.print("agent {d}:\n{s}", .{ number, reply.text }) catch
+            return tools.fail(arena, "out of memory", .{});
+    }
+    return tools.plainResult(arena, out.written(), any_error);
+}
+
 pub const interrupt_tool_name = "agent__interrupt";
 
 const interrupt_description =
@@ -144,7 +188,7 @@ fn executeInterrupt(
 const description =
     \\Start a child agent with a fresh conversation to do one task. It sees
     \\none of this conversation, only the prompt. The call returns at once
-    \\with the agent's number and the number of the job that tracks it. The
+    \\with the agent's number and continues in the background as a job. The
     \\job ends with the agent's last reply. Child agents run at the same time.
 ;
 
@@ -160,11 +204,11 @@ const guidelines: []const []const u8 = &.{
 
 pub const lua_guideline =
     "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__spawn` from a `lua` script " ++
-    "(use `background = true` and `timeout = 0` for long runs). It returns `result.number` and `result.job`. " ++
-    "`jig.tools.job__wait{ id = result.job, timeout = 300 }` returns the child agent's last reply in " ++
-    "`result.output` (and as its third return value `text`). " ++
+    "(use `background = true` and `timeout = 0` for long runs). It waits for the child agent, returns " ++
+    "`result.number`, and returns the agent's last reply as its third return value `text`. " ++
     "`jig.tools.agent__message{ to = result.number, text = ... }` then runs the child agent again and returns " ++
-    "`result.recipients[1].job` to wait on.";
+    "its next reply the same way. Pass `background = true` to either call to get `result.job` and wait on it " ++
+    "later with `jig.tools.job__wait`.";
 
 pub const message_tool_name = "agent__message";
 
@@ -578,4 +622,60 @@ test "agent__spawn and agent__message declare structured result schemas" {
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"recipients\":{\"type\":\"array\"") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"sent\":{\"type\":\"boolean\"}") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"error\":{\"type\":\"string\"}") != null);
+}
+
+/// The agents that the last continue step waited for.
+const Waited = struct {
+    numbers: [4]u32 = undefined,
+    count: usize = 0,
+
+    fn wait(ctx: *anyopaque, _: []const u8, _: tools.Call, arena: Allocator, number: u32) tools.Result {
+        const self: *Waited = @ptrCast(@alignCast(ctx));
+        self.numbers[self.count] = number;
+        self.count += 1;
+        const text = arena.print("reply of {d}", .{number}) catch "";
+        return tools.plainResult(arena, text, number == 3);
+    }
+};
+
+test "the continue step of the agent tools waits for each agent in its state" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var waited: Waited = .{};
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .ptr = &waited, .vtable = &.{ .wait_agent = Waited.wait } },
+    };
+    const one = spawn_tool.@"continue".?(&spawn_tool, ctx, arena, "{\"agents\":[2]}");
+    try testing.expectEqualStrings("reply of 2", one.text);
+    try testing.expect(!one.is_error);
+    try testing.expect(one.next == null);
+
+    const both = message_tool.@"continue".?(&message_tool, ctx, arena, "{\"agents\":[1,3]}");
+    try testing.expectEqualStrings("agent 1:\nreply of 1\n\nagent 3:\nreply of 3", both.text);
+    try testing.expect(both.is_error);
+    try testing.expectEqualSlices(u32, &.{ 2, 1, 3 }, waited.numbers[0..waited.count]);
+}
+
+test "waitingFor lists the agents that a job of an agent tool waits for" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualSlices(u32, &.{ 1, 4 }, waitingFor(arena, message_tool_name, "{\"agents\":[1,4]}"));
+    try testing.expectEqualSlices(u32, &.{2}, waitingFor(arena, tool_name, "{\"agents\":[2]}"));
+    try testing.expectEqual(0, waitingFor(arena, "bash", "{\"agents\":[2]}").len);
+    try testing.expectEqual(0, waitingFor(arena, tool_name, "not json").len);
+}
+
+test "agent__spawn continues by waiting for the agent it started" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const result = waitFor(arena, tools.plainResult(arena, "started agent 5", false), &.{5});
+    try testing.expectEqualStrings("started agent 5", result.text);
+    try testing.expectEqualStrings("{\"agents\":[5]}", result.next.?);
+    try testing.expect(waitFor(arena, tools.plainResult(arena, "sent", false), &.{}).next == null);
 }

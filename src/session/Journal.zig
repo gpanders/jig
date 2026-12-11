@@ -312,17 +312,8 @@ pub const Restart = struct {
     parent: ?u32,
     time: i64,
     @"resume": bool = false,
-    /// Parent tracking jobs watching this agent across the restart.
-    trackers: []const Tracker = &.{},
     /// This agent's jobs that the next core resumes from a continue step.
     jobs: []const Job = &.{},
-
-    pub const Tracker = struct {
-        owner: []const u8,
-        job_id: u32,
-        label: []const u8 = "",
-        call_id: []const u8 = "",
-    };
 
     /// A job in a continue step.
     pub const Job = struct {
@@ -334,38 +325,6 @@ pub const Restart = struct {
         state: []const u8,
     };
 };
-
-pub fn dupeTrackers(gpa: Allocator, src: []const Restart.Tracker) Allocator.Error![]Restart.Tracker {
-    if (src.len == 0) return &.{};
-    const out = try gpa.alloc(Restart.Tracker, src.len);
-    var built: usize = 0;
-    errdefer freeTrackers(gpa, out[0..built]);
-    for (src, 0..) |item, i| {
-        const owner = try gpa.dupe(u8, item.owner);
-        errdefer gpa.free(owner);
-        const label = if (item.label.len > 0) try gpa.dupe(u8, item.label) else "";
-        errdefer if (label.len > 0) gpa.free(label);
-        const call_id = if (item.call_id.len > 0) try gpa.dupe(u8, item.call_id) else "";
-        out[i] = .{
-            .owner = owner,
-            .job_id = item.job_id,
-            .label = label,
-            .call_id = call_id,
-        };
-        built += 1;
-    }
-    return out;
-}
-
-pub fn freeTrackers(gpa: Allocator, list: []const Restart.Tracker) void {
-    if (list.len == 0) return;
-    for (list) |item| {
-        gpa.free(item.owner);
-        if (item.label.len > 0) gpa.free(item.label);
-        if (item.call_id.len > 0) gpa.free(item.call_id);
-    }
-    gpa.free(list);
-}
 
 pub const Usage = struct {
     type: []const u8 = "usage",
@@ -571,8 +530,6 @@ pub const Loaded = struct {
     last_time_ms: i64 = 0,
     /// Whether the latest restart record asked the next core to resume the run.
     resume_run: bool = false,
-    /// Parent tracking jobs recorded on the latest restart record.
-    restart_trackers: []const Restart.Tracker = &.{},
     /// The jobs that the latest restart record asks the next core to resume.
     restart_jobs: []const Restart.Job = &.{},
     /// How many bytes of the text are whole lines.
@@ -592,7 +549,6 @@ pub const Loaded = struct {
         if (self.meta.agent) |a| gpa.free(a);
         if (self.meta.title) |t| gpa.free(t);
         if (self.meta.call) |call| gpa.free(call);
-        freeTrackers(gpa, self.restart_trackers);
         deep.deinit(gpa, self.restart_jobs);
         var used = self.used;
         meter.freeUsed(gpa, &used);
@@ -1500,8 +1456,6 @@ fn parseLinearReader(
     var last_request_usage: provider.Usage = .{};
     var last_time_ms: i64 = 0;
     var resume_run = false;
-    var restart_trackers: []Restart.Tracker = &.{};
-    errdefer freeTrackers(gpa, restart_trackers);
     var restart_jobs: []const Restart.Job = &.{};
     errdefer deep.deinit(gpa, restart_jobs);
     var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
@@ -1584,8 +1538,6 @@ fn parseLinearReader(
                 try appendOwned(gpa, &history, record.id, .{ .user = prompt });
                 last_time_ms = @max(last_time_ms, record.time);
                 resume_run = false;
-                freeTrackers(gpa, restart_trackers);
-                restart_trackers = &.{};
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
                 trailing_assistant = null;
@@ -1617,8 +1569,6 @@ fn parseLinearReader(
                 } });
                 last_time_ms = @max(last_time_ms, raw.time);
                 resume_run = false;
-                freeTrackers(gpa, restart_trackers);
-                restart_trackers = &.{};
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
                 trailing_assistant = history.len - 1;
@@ -1656,8 +1606,6 @@ fn parseLinearReader(
                 } });
                 last_time_ms = @max(last_time_ms, raw.time);
                 resume_run = false;
-                freeTrackers(gpa, restart_trackers);
-                restart_trackers = &.{};
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
             },
@@ -1717,8 +1665,6 @@ fn parseLinearReader(
                     .text = record.text,
                 } });
                 resume_run = false;
-                freeTrackers(gpa, restart_trackers);
-                restart_trackers = &.{};
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
                 trailing_assistant = null;
@@ -1738,8 +1684,6 @@ fn parseLinearReader(
                 };
                 try compact(gpa, &history, record);
                 resume_run = false;
-                freeTrackers(gpa, restart_trackers);
-                restart_trackers = &.{};
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
                 trailing_assistant = null;
@@ -1827,9 +1771,6 @@ fn parseLinearReader(
                     return err;
                 };
                 resume_run = record.@"resume";
-                const copied = try dupeTrackers(gpa, record.trackers);
-                freeTrackers(gpa, restart_trackers);
-                restart_trackers = copied;
                 const jobs = try deep.dupe(gpa, record.jobs);
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = jobs;
@@ -1873,7 +1814,6 @@ fn parseLinearReader(
             .leaf = leaf,
             .last_time_ms = last_time_ms,
             .resume_run = resume_run,
-            .restart_trackers = restart_trackers,
             .restart_jobs = restart_jobs,
             .valid_len = valid_len,
         },
@@ -1898,7 +1838,6 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
     errdefer deinitLoadedSurfaces(gpa, &loaded_surfaces);
     var resume_run = false;
-    var trackers_view: []const Restart.Tracker = &.{};
     var jobs_view: []const Restart.Job = &.{};
     var last_time_ms: i64 = 0;
     for (file.path) |entry| {
@@ -1922,13 +1861,11 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
         if (try recordToMessage(arena, entry)) |item| {
             try appendOwned(gpa, &history, item.id, item.message);
             resume_run = false;
-            trackers_view = &.{};
             jobs_view = &.{};
         } else switch (entry) {
             .compaction => |record| {
                 try compact(gpa, &history, record);
                 resume_run = false;
-                trackers_view = &.{};
                 jobs_view = &.{};
             },
             .selection => |record| chosen = record,
@@ -1939,7 +1876,6 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .surface_remove => |record| removeLoadedSurface(gpa, &loaded_surfaces, record.surface),
             .restart => |record| {
                 resume_run = record.@"resume";
-                trackers_view = record.trackers;
                 jobs_view = record.jobs;
             },
             else => {},
@@ -1975,8 +1911,6 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
     errdefer if (header_cwd.len > 0) gpa.free(header_cwd);
     const meta: AgentMeta = if (load_meta) try deep.dupe(gpa, file.meta) else .{};
     errdefer deep.deinit(gpa, meta);
-    const restart_trackers = try dupeTrackers(gpa, trackers_view);
-    errdefer freeTrackers(gpa, restart_trackers);
     const restart_jobs = try deep.dupe(gpa, jobs_view);
     errdefer deep.deinit(gpa, restart_jobs);
     const surfaces_slice = try loaded_surfaces.toOwnedSlice(gpa);
@@ -1996,7 +1930,6 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
         .leaf = file.leaf,
         .last_time_ms = last_time_ms,
         .resume_run = resume_run,
-        .restart_trackers = restart_trackers,
         .restart_jobs = restart_jobs,
         .valid_len = file.valid_len,
     };
@@ -3298,7 +3231,6 @@ pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void
 pub fn restart(
     self: *Journal,
     resume_run: bool,
-    trackers: []const Restart.Tracker,
     jobs: []const Restart.Job,
 ) Error!void {
     _ = try self.appendRecord(Restart{
@@ -3306,7 +3238,6 @@ pub fn restart(
         .parent = self.leaf,
         .time = self.now(),
         .@"resume" = resume_run,
-        .trackers = trackers,
         .jobs = jobs,
     });
 }
@@ -4786,7 +4717,7 @@ test "hydrateSurfaceData ignores corrupted JSON artifact files" {
     try testing.expectEqualStrings("{\"ok\":true}", good);
 }
 
-test "restart record carries resume_run, trackers, and jobs until a new message or idle restart clears them" {
+test "restart record carries resume_run and jobs until a new message or idle restart clears them" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4802,8 +4733,6 @@ test "restart record carries resume_run, trackers, and jobs until a new message 
     }, &.{}, 0);
     _ = try journal.toolResult("c1", false, .{}, &plainParts("ok"), 0);
     try journal.restart(true, &.{
-        .{ .owner = "20261202T190000-01234567", .job_id = 3, .label = "default: look", .call_id = "call-1" },
-    }, &.{
         .{ .id = 4, .tool = "fetch", .label = "fetch a page", .call_id = "call-2", .state = "{\"step\":2}" },
     });
 
@@ -4813,10 +4742,6 @@ test "restart record carries resume_run, trackers, and jobs until a new message 
         defer loaded.deinit(testing.allocator);
         try testing.expect(loaded.resume_run);
         try testing.expectEqual(3, loaded.history.len);
-        try testing.expectEqual(1, loaded.restart_trackers.len);
-        try testing.expectEqual(3, loaded.restart_trackers[0].job_id);
-        try testing.expectEqualStrings("default: look", loaded.restart_trackers[0].label);
-        try testing.expectEqualStrings("call-1", loaded.restart_trackers[0].call_id);
         try testing.expectEqual(1, loaded.restart_jobs.len);
         try testing.expectEqual(4, loaded.restart_jobs[0].id);
         try testing.expectEqualStrings("fetch", loaded.restart_jobs[0].tool);
@@ -4831,12 +4756,11 @@ test "restart record carries resume_run, trackers, and jobs until a new message 
         var loaded = try parse(testing.allocator, bytes);
         defer loaded.deinit(testing.allocator);
         try testing.expect(!loaded.resume_run);
-        try testing.expectEqual(0, loaded.restart_trackers.len);
         try testing.expectEqual(0, loaded.restart_jobs.len);
     }
 
-    try journal.restart(true, &.{}, &.{});
-    try journal.restart(false, &.{}, &.{});
+    try journal.restart(true, &.{});
+    try journal.restart(false, &.{});
     {
         const bytes = try journal.snapshot(arena);
         var loaded = try parse(testing.allocator, bytes);

@@ -4,9 +4,9 @@
 //!
 //! The module stands in for the loop. It drives each run the way the loop
 //! does when every model reply ends without tool calls. A spawn, or a
-//! message to a descendant, opens a job of the sender that tracks the
-//! recipient. The job ends when the recipient becomes quiescent, and its
-//! result is an event for the sender. Each export writes the agents and the
+//! message to a descendant, opens a job of the sender that waits for the
+//! recipient. The job ends when the recipient becomes quiescent. Its result
+//! is an event for the sender. Each export writes the agents and the
 //! result of the call as JSON to the output buffer and returns its length.
 
 const std = @import("std");
@@ -24,7 +24,7 @@ const max_agents = 32;
 /// The most jobs that the module keeps.
 const max_jobs = 64;
 
-/// A job of agent `owner` that tracks agent `target`.
+/// A job of agent `owner` that waits for agent `target`.
 const Job = struct { owner: u32, target: u32 };
 
 var tree: Tree = .init(0, 0);
@@ -142,7 +142,7 @@ fn close(owner: u32) void {
     if (closed) handle(owner, .{ .jobs_running = false });
 }
 
-/// Ends the jobs that track `target`, which became quiescent. Each owner
+/// Ends the jobs that wait for `target`, which became quiescent. Each owner
 /// receives the result as an event.
 fn finished(target: u32) void {
     var owners: [max_jobs]u32 = undefined;

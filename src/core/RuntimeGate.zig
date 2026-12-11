@@ -75,6 +75,13 @@ pub fn beginClose(self: *RuntimeGate) void {
     self.mutex.unlock(self.io);
 }
 
+/// Whether the gate accepts no new calls.
+pub fn isClosed(self: *RuntimeGate) bool {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return self.core == null;
+}
+
 /// Waits until every in-flight call guarded by `enter` has called `leave`.
 pub fn waitIdle(self: *RuntimeGate) void {
     self.mutex.lockUncancelable(self.io);
@@ -137,6 +144,7 @@ const vtable: tools.Runtime.VTable = .{
     .spawn_agent = spawnAgentFn,
     .send_agent_message = sendAgentMessageFn,
     .interrupt_agent = interruptAgentFn,
+    .wait_agent = waitAgentFn,
     .acquire_jobs = acquireJobsFn,
 };
 
@@ -437,6 +445,21 @@ fn interruptAgentFn(
     defer self.leave();
     const caller = if (agent_id.len > 0) agent_id else core.id;
     return core.interruptFrom(arena, caller, number, null);
+}
+
+fn waitAgentFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    call: tools.Call,
+    arena: Allocator,
+    number: u32,
+) tools.Result {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return tools.plainResult(arena, "agents cannot be waited on here", true);
+    defer self.leave();
+    const caller = if (agent_id.len > 0) agent_id else core.id;
+    const job = if (call.job) |handle| handle.id() else 0;
+    return core.waitAgent(arena, caller, number, job, call.abort);
 }
 
 fn acquireJobsFn(ptr: *anyopaque) ?tools.Runtime.JobsLease {

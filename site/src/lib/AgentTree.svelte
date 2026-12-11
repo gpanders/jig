@@ -19,7 +19,7 @@
       arrow: { from: "user", to: 0 },
     },
     {
-      text: "The root spawns agent 1. A job of the root tracks agent 1, and the root continues.",
+      text: "The root spawns agent 1. A job of the root waits for agent 1. The root continues.",
       call: "spawn(0)",
       run: (t) => t.spawn(0),
       arrow: { from: 0, to: 1 },
@@ -36,7 +36,7 @@
       run: (t) => t.finish(0),
     },
     {
-      text: "Agent 2 spawns agent 3, two levels below the root. A job of agent 2 tracks agent 3.",
+      text: "Agent 2 spawns agent 3, two levels below the root. A job of agent 2 waits for agent 3.",
       call: "spawn(2)",
       run: (t) => t.spawn(2),
       arrow: { from: 2, to: 3 },
@@ -63,7 +63,7 @@
       arrow: { from: 0, to: 1 },
     },
     {
-      text: "The user interrupts agent 2. Only its run ends. Agent 2 is idle, but not quiescent, because its job still tracks agent 3.",
+      text: "The user interrupts agent 2. Only its run ends. Agent 2 is idle, but not quiescent, because its job still waits for agent 3.",
       call: "interrupt(2)",
       run: (t) => t.interrupt(2),
       arrow: { from: "user", to: 2 },

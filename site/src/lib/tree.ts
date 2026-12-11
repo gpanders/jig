@@ -6,7 +6,7 @@ export type Agent = {
   state: "idle" | "starting" | "running" | "before_end" | "ending";
   stopping: boolean;
   quiescent: boolean;
-  /** The jobs of the agent that track other agents. */
+  /** The jobs of the agent that wait for other agents. */
   jobs: number;
 };
 

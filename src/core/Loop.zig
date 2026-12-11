@@ -2090,17 +2090,27 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
     self.showActivity(agent);
-    self.showTrackerProgress(agent, text orelse "");
+    self.showWaitProgress(agent, text orelse "");
 }
 
-/// Shows `text` as the progress of each job that tracks `agent`.
-fn showTrackerProgress(self: *Loop, agent: *const Node, text: []const u8) void {
-    const reply = agent.reply orelse return;
-    for (reply.trackers.items) |tracker| self.showJobProgress(tracker.job_id.load(.acquire), text);
+/// Shows `text` as the progress of each job of an agent above `agent` that
+/// waits for it.
+fn showWaitProgress(self: *Loop, agent: *const Node, text: []const u8) void {
+    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var above = agent.parent();
+    while (above) |owner| : (above = owner.parent()) {
+        const open = self.core.jobs.continuing(arena, owner.id) catch return;
+        for (open) |job| {
+            if (job.steps_ended) continue;
+            const waited = tools.agent.waitingFor(arena, job.tool, job.state);
+            if (std.mem.findScalar(u32, waited, agent.number) != null) self.showJobProgress(job.id, text);
+        }
+    }
 }
 
 fn showJobProgress(self: *Loop, jid: u32, text: []const u8) void {
-    if (jid == 0) return;
     const updated = self.core.jobs.updateProgress(self.core.gpa, jid, text) orelse return;
     if (updated.call_id.len == 0) return updated.deinit(self.core.gpa);
     if (self.core.currentRegistry().hasRenderProgress(updated.tool)) {
@@ -3391,7 +3401,7 @@ fn anyCompacting(self: *const Loop) bool {
 fn atSafePoint(self: *const Loop) bool {
     return !self.anyRuns() and
         !self.anyCompacting() and
-        self.core.jobs.runningNonAgent() == 0 and
+        self.core.jobs.runningUnresumable() == 0 and
         self.workers.idle() and
         self.functions == 0 and
         self.deliveries == 0 and
@@ -3737,7 +3747,7 @@ fn flushPendingForRestart(self: *Loop) void {
 
 fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     if (self.restart_forced) return "";
-    const blocking_jobs = self.core.jobs.runningNonAgent();
+    const blocking_jobs = self.core.jobs.runningUnresumable();
     const busy_run = self.anyRuns() or self.anyCompacting();
     if (busy_run and blocking_jobs == 0) return "end of turn";
     if (blocking_jobs > 0) {
@@ -3798,33 +3808,20 @@ fn restart(self: *Loop) void {
 }
 
 fn recordRestartJournals(self: *Loop) void {
-    var trackers: std.ArrayList(Journal.Restart.Tracker) = .empty;
-    defer trackers.deinit(self.core.gpa);
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
-        trackers.clearRetainingCapacity();
-        if (!self.restart_forced) if (agent.reply) |reply| for (reply.trackers.items) |tracker| {
-            const job_id = tracker.job_id.load(.acquire);
-            if (job_id == 0) continue;
-            trackers.append(self.core.gpa, .{
-                .owner = tracker.owner,
-                .job_id = job_id,
-                .label = tracker.label,
-                .call_id = tracker.call_id,
-            }) catch continue;
-        };
         _ = arena_state.reset(.retain_capacity);
         const jobs = self.continuingJobs(arena_state.allocator(), agent) catch &.{};
-        if (agent.parent() != null and !agent.resume_on_restart and trackers.items.len == 0 and jobs.len == 0) continue;
+        if (agent.parent() != null and !agent.resume_on_restart and jobs.len == 0) continue;
         if (!self.load(agent)) continue;
         switch (agent.session.state) {
             .owned => |session| if (session.journal) |journal| {
                 // ziglint-ignore: Z026
-                journal.restart(agent.resume_on_restart, trackers.items, jobs) catch {};
+                journal.restart(agent.resume_on_restart, jobs) catch {};
             },
             .borrowed => {},
         }
@@ -4671,31 +4668,6 @@ fn replyOf(self: *Loop, agent: *Node) Allocator.Error!*Core.Reply {
     return reply;
 }
 
-/// The tracker of `owner` for agent `number`: the one that tracks the busy
-/// agent, or a new one. The outcome holds a reference to the agent's reply.
-fn track(
-    self: *Loop,
-    owner: *const Node,
-    agent: *Node,
-    number: u32,
-    sending: *const Core.Sending,
-) Allocator.Error!Core.Sending.Outcome {
-    const fresh = agent.reply == null;
-    const reply = try self.replyOf(agent);
-    errdefer if (fresh) {
-        agent.reply = null;
-        reply.release();
-    };
-    if (reply.trackerOf(owner.id)) |tracker| {
-        reply.retain();
-        return .{ .joined = tracker };
-    }
-    const label = sending.label orelse try sending.arena.print("agent {d}", .{number});
-    const tracker = try reply.addTracker(owner.id, label, sending.call_id);
-    reply.retain();
-    return .{ .created = tracker };
-}
-
 fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     defer sending.answered.set(self.core.io);
     const arena = sending.arena;
@@ -4757,7 +4729,7 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
     var outcome: Core.Sending.Outcome = .sent;
     if (wakes_target or !was_quiescent) {
         if (sender) |by| if (isBelow(target, by)) {
-            outcome = self.track(by, target, number, sending) catch return .{ .failed = "out of memory" };
+            outcome = .{ .below = !was_quiescent };
         };
     }
 
@@ -4780,14 +4752,12 @@ fn deliverText(
 ) Core.Sending.Outcome {
     const gpa = self.core.gpa;
     const text = gpa.dupe(u8, raw_text) catch {
-        self.cancelSendOutcome(target, outcome);
         return .{ .failed = "out of memory" };
     };
     const from: []const u8 = if (sender) |by|
         if (by != target)
             gpa.dupe(u8, by.id) catch {
                 gpa.free(text);
-                self.cancelSendOutcome(target, outcome);
                 return .{ .failed = "out of memory" };
             }
         else
@@ -4797,7 +4767,6 @@ fn deliverText(
     const prompt: provider.Prompt = .{ .text = text, .from = from };
     if (!self.enqueue(target, prompt)) {
         prompt.deinit(gpa);
-        self.cancelSendOutcome(target, outcome);
         return failed("the queue of agent {d} is full", sending.arena, .{number});
     }
     self.prompted(target);
@@ -4814,12 +4783,10 @@ fn deliverSentEvent(
     outcome: Core.Sending.Outcome,
 ) Core.Sending.Outcome {
     if (sentEvents(target) >= Core.max_events) {
-        self.cancelSendOutcome(target, outcome);
         return failed("the event list is full", arena, .{});
     }
     const given: provider.Event = .{ .source = raw_event.source, .text = raw_event.text };
     const copy = given.dupe(self.core.gpa) catch {
-        self.cancelSendOutcome(target, outcome);
         return .{ .failed = "out of memory" };
     };
     self.deliverEvent(target, .{
@@ -4829,13 +4796,6 @@ fn deliverSentEvent(
     });
     if (interrupt_now and target.events.items.len > 0) _ = self.steer(target);
     return outcome;
-}
-
-fn cancelSendOutcome(self: *Loop, target: *Node, outcome: Core.Sending.Outcome) void {
-    const created = if (outcome == .created) outcome.created else null;
-    outcome.release();
-    if (created) |tracker| target.reply.?.dropLastTracker(tracker);
-    if (target.machine().quiescent()) self.finishWork(target);
 }
 
 /// Why `caller` may not run `kind` on `target`, or null when it may. A null
@@ -4921,6 +4881,7 @@ fn startWait(self: *Loop, operation: *Core.Operation, target: *Node) void {
     const reply = self.replyOf(target) catch return refuse(operation, "out of memory");
     reply.retain();
     operation.reply = reply;
+    if (operation.job != 0) if (target.activity_text) |text| self.showJobProgress(operation.job, text);
 }
 
 /// Takes the prompts out of the queue of `agent` for the caller of an
@@ -5069,8 +5030,6 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .sender = parent.id,
         .to = &.{child.number},
         .payload = .{ .text = spawn.task },
-        .label = spawn.label,
-        .call_id = spawn.call_id,
         .arena = spawn.arena,
     };
     spawn.send_outcome = self.sendOne(parent, child.number, &sending);
@@ -5090,7 +5049,6 @@ fn restoreChildren(self: *Loop, resuming: ?*Core.Resuming) void {
     defer core.gpa.free(numbers);
     for (numbers) |number| {
         const restored = core.restoreAgent(number) orelse continue;
-        defer Journal.freeTrackers(core.gpa, restored.trackers);
         defer deep.deinit(core.gpa, restored.jobs);
         const child = self.addRestored(restored.session) catch {
             restored.session.destroy();
@@ -5098,7 +5056,6 @@ fn restoreChildren(self: *Loop, resuming: ?*Core.Resuming) void {
             continue;
         };
         if (restored.resume_run) setFact(child, .restored);
-        self.restoreTrackers(child, restored.trackers);
         if (resuming) |into| self.addResuming(into, child, restored.jobs);
     }
 }
@@ -5149,25 +5106,6 @@ fn startResuming(self: *Loop, resuming: *Core.Resuming) void {
     }
     resuming.arena.deinit();
     core.gpa.destroy(resuming);
-}
-
-fn restoreTrackers(self: *Loop, child: *Node, trackers: []const Journal.Restart.Tracker) void {
-    for (trackers) |tracker| {
-        const owner = self.agentWith(tracker.owner) orelse continue;
-        const reply = self.replyOf(child) catch continue;
-        if (reply.trackerOf(owner.id) != null) continue;
-        const label = if (tracker.label.len > 0) tracker.label else child.title;
-        const restored = reply.addTracker(owner.id, label, tracker.call_id) catch continue;
-        _ = restored.start(self.core, tracker.job_id) catch {
-            reply.dropLastTracker(restored);
-            continue;
-        };
-        if (!owner.machine().has_jobs) setFact(owner, .{ .jobs_running = true });
-    }
-    if (child.reply) |reply| if (child.machine().quiescent() and reply.trackers.items.len == 0) {
-        child.reply = null;
-        reply.release();
-    };
 }
 
 fn addRestored(self: *Loop, session: *Session) !*Node {
@@ -5268,10 +5206,6 @@ fn setFact(agent: *Node, event: Agent.Event) void {
 fn finishWork(self: *Loop, agent: *Node) void {
     const reply = agent.reply orelse return;
     agent.reply = null;
-    for (reply.trackers.items) |tracker| {
-        const job_id = tracker.job_id.load(.acquire);
-        if (job_id != 0) self.core.jobs.markDelivering(job_id);
-    }
     const outcome = workOutcome(self.core.gpa, agent);
     reply.resolve(outcome.status, outcome.header, outcome.reply);
     reply.release();
@@ -5444,7 +5378,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     }
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
-    self.showTrackerProgress(agent, "");
+    self.showWaitProgress(agent, "");
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.run_started_ms = null;
