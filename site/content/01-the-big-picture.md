@@ -23,9 +23,9 @@ Each core has a runtime directory named by its session id: `$XDG_RUNTIME_DIR/jig
 
 A core's lifetime depends on how it was started. A core started with a client (the TUI socket pair or stdio) exits when its last connection closes. Quitting the TUI stops any cores it started. It never stops a core that another UI is still attached to.
 
-## Module Map
+## Module map
 
-The directory layout enforces module boundaries by strictly defining what modules may import other modules. This is enforced with lint rules. This ensures, for example, that the core does not depend on any code from the TUI (but the TUI _may_ depend on code in the core).
+The directory layout enforces module boundaries by strictly defining which modules may import other modules. Lint rules verify these boundaries. Neither `core` nor `tui` may import the other. Both depend on `protocol`.
 
 <!-- figure module-map -->
 

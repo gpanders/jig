@@ -332,7 +332,8 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     }
 
     const dialog_open = if (self.dialogs) |set| !set.isEmpty() else false;
-    if (self.key_hints.len > 0 and !dialog_open) {
+    const info_open = if (self.info) |info| info.isOpen() else false;
+    if (self.key_hints.len > 0 and !dialog_open and !info_open) {
         if (try self.drawKeyHints(ctx, size.width, hints_bottom)) |popup| {
             try children.append(ctx.arena, popup);
         }

@@ -1036,7 +1036,7 @@ pub const Tui = struct {
 
     fn onKeyHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        if (self.keymap.onHintsTick(now_ms, !self.dialogs.isEmpty())) try self.showChrome();
+        if (self.keymap.onHintsTick(now_ms, !self.dialogs.isEmpty() or self.info.isOpen())) try self.showChrome();
     }
 
     fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -1154,7 +1154,7 @@ pub const Tui = struct {
                         self.dirty = true;
                         self.urgent_frame = true;
                     }
-                } else {
+                } else if (self.info.isOpen()) {} else {
                     const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
                     const pane = try self.paneAt(mouse) orelse self.pane;
                     const going = if (self.wheel) |wheel|
@@ -1177,15 +1177,25 @@ pub const Tui = struct {
                 else => {
                     if (!self.dialogs.hasModal() and self.info.isOpen()) {
                         if (mouse.row < 0 or mouse.col < 0) return true;
+                        for (self.workspace.panes.items) |pane| {
+                            if (pane.feed.transcript.setToolActionHover(null)) self.dirty = true;
+                        }
                         const row: u16 = @intCast(mouse.row);
                         const col: u16 = @intCast(mouse.col);
                         if (mouse.type == .press and mouse.button == .left) switch (self.info.click(row, col)) {
                             .none => {},
-                            .copy => |copy| try self.copyText(copy.value, copy.name),
-                            .close => self.info.close(),
+                            .copy => |copy| {
+                                try self.copyText(copy.value, copy.name);
+                                self.dirty = true;
+                                self.urgent_frame = true;
+                            },
+                            .close => {
+                                self.info.close();
+                                self.dirty = true;
+                                self.urgent_frame = true;
+                            },
                         };
                         self.showShape(if (self.info.hover(row, col)) .pointer else .default);
-                        self.dirty = true;
                         return true;
                     }
                     if (self.dialogs.hasModal()) {
@@ -1874,6 +1884,7 @@ pub const Tui = struct {
     fn resetConnection(self: *Tui) void {
         self.attached = false;
         self.dialogs.clear();
+        self.info.close();
         self.clearPaletteEntries();
         self.clearSessionChoices();
         for (self.workspace.panes.items) |pane| {
@@ -2395,7 +2406,7 @@ pub const Tui = struct {
             else
                 null;
         }
-        if (self.keymap.hints_visible and self.dialogs.isEmpty()) {
+        if (self.keymap.hints_visible and self.dialogs.isEmpty() and !self.info.isOpen()) {
             self.screen.key_hints_prefix = if (self.keymap.pending_keys_len > 0)
                 status.keys
             else if (self.keymap.mode_depth > 0)
@@ -3030,10 +3041,7 @@ pub const Tui = struct {
             for (self.workspace.panes.items) |pane| {
                 if (self.shows(pane)) pane.view.afterMouse();
             }
-            if (self.next_shape != self.mouse_shape) {
-                self.mouse_shape = self.next_shape;
-                self.dirty = true;
-            }
+            self.showShape(self.next_shape);
         }
         const target = hits.pop() orelse return;
         self.ctx.phase = .capturing;
@@ -3848,11 +3856,14 @@ pub const Tui = struct {
 
     /// Routes `key` through dialogs, active modes, global bindings, or the editor.
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
-        const outcome = try self.dialogs.handleKey(key);
-        if (outcome == .none and self.info.isOpen()) {
-            if (key.matches(vaxis.Key.escape, .{}) or key.matches(vaxis.Key.enter, .{})) self.info.close();
+        if (!self.dialogs.hasModal() and self.info.isOpen()) {
+            if (key.matches(vaxis.Key.escape, .{}) or key.matches(vaxis.Key.enter, .{})) {
+                self.info.close();
+                self.showShape(.default);
+            }
             return .handled;
         }
+        const outcome = try self.dialogs.handleKey(key);
         switch (outcome) {
             .none, .ignored => {},
             .handled => return .handled,
@@ -5085,29 +5096,7 @@ pub const Tui = struct {
             else
                 details.model,
         });
-        if (usage) |report| {
-            if (report.context_window > 0) {
-                const pct = @as(f64, @floatFromInt(report.context_tokens)) * 100.0 /
-                    @as(f64, @floatFromInt(report.context_window));
-                try fields.append(arena, .{ .label = "Context:", .value = try arena.print("{d} / {d} ({d:.1}%)", .{
-                    report.context_tokens,
-                    report.context_window,
-                    pct,
-                }) });
-            }
-            const total = meter.totalOf(report.session);
-            try fields.append(arena, .{ .label = "Tokens:", .value = try arena.print(
-                "in {d} · out {d} · cache r {d} / w {d}",
-                .{ total.input, total.output, total.cache_read, total.cache_write },
-            ) });
-            if (total.cacheHit()) |hit| {
-                try fields.append(arena, .{ .label = "Cache hit:", .value = try arena.print("{d:.1}%", .{hit * 100}) });
-            }
-            if (report.cost.usd > 0) try fields.append(arena, .{ .label = "Cost:", .value = try arena.print(
-                "${d:.4}{s}",
-                .{ report.cost.usd, if (report.cost.unpriced > 0) "+" else "" },
-            ) });
-        }
+        if (usage) |report| try appendUsageFields(arena, &fields, report);
         try fields.append(arena, .{ .label = "Messages:", .value = try arena.print(
             "{d} prompts · {d} replies · {d} tool calls · {d} compactions",
             .{ details.user_messages, details.assistant_messages, details.tool_calls, details.compactions },
@@ -5122,6 +5111,34 @@ pub const Tui = struct {
             if (report.session.map.count() > 1) try tables.append(arena, try modelTable(arena, report));
         }
         try self.info.show("Session info", fields.items, tables.items);
+    }
+
+    fn appendUsageFields(
+        arena: std.mem.Allocator,
+        fields: *std.ArrayList(Info.Field),
+        report: protocol.UsageReport,
+    ) !void {
+        if (report.context_window > 0) {
+            const pct = @as(f64, @floatFromInt(report.context_tokens)) * 100.0 /
+                @as(f64, @floatFromInt(report.context_window));
+            try fields.append(arena, .{ .label = "Context:", .value = try arena.print("{d} / {d} ({d:.1}%)", .{
+                report.context_tokens,
+                report.context_window,
+                pct,
+            }) });
+        }
+        const total = meter.totalOf(report.session);
+        try fields.append(arena, .{ .label = "Tokens:", .value = try arena.print(
+            "in {d} · out {d} · cache r {d} / w {d}",
+            .{ total.input, total.output, total.cache_read, total.cache_write },
+        ) });
+        if (total.cacheHit()) |hit| {
+            try fields.append(arena, .{ .label = "Cache hit:", .value = try arena.print("{d:.1}%", .{hit * 100}) });
+        }
+        if (report.cost.usd > 0) try fields.append(arena, .{ .label = "Cost:", .value = try arena.print(
+            "${d:.4}{s}",
+            .{ report.cost.usd, if (report.cost.unpriced > 0) "+" else "" },
+        ) });
     }
 
     fn modelTable(arena: std.mem.Allocator, report: protocol.UsageReport) !Info.Table {
@@ -5807,6 +5824,7 @@ pub const Tui = struct {
 
     fn applyPaste(self: *Tui, text: []const u8) !void {
         self.unseen = false;
+        if (!self.dialogs.hasModal() and self.info.isOpen()) return;
         if (!self.dialogs.isEmpty()) return self.dialogs.paste(text);
         if (self.pane.feed.surface != null) return;
         const image = try clipboard.imageAtPath(self.gpa, self.io, text) orelse
@@ -12606,6 +12624,33 @@ test "tui.session_info requests the agent's status and shows its details with co
     try testing.expectEqualStrings("copied session ID", notice.content.plainText());
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
+    try testing.expect(!tui.info.isOpen());
+}
+
+test "info box blocks paste, wheel, and docked core dialog keys, and closes on disconnect" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 80;
+    tui.height = 24;
+
+    try harness.apply(try dialogOpen(.{ .id = 7, .questions = textQuestion("") }));
+    try tui.info.show("Session info", &.{
+        .{ .label = "Session:", .value = "s1", .copy = .{ .name = "session ID", .value = "s1" } },
+    }, &.{});
+
+    try tui.applyPaste("should not paste");
+    try testing.expectEqualStrings("", tui.pane.editor.text.items);
+
+    tui.showShape(.pointer);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
+    try testing.expect(!tui.info.isOpen());
+    try testing.expect(!tui.dialogs.isEmpty());
+    try testing.expectEqual(vaxis.Mouse.Shape.default, tui.mouse_shape);
+
+    try tui.info.show("Session info", &.{.{ .label = "Session:", .value = "s1" }}, &.{});
+    tui.resetConnection();
     try testing.expect(!tui.info.isOpen());
 }
 

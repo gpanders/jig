@@ -13,7 +13,8 @@ const view_text = @import("text.zig");
 
 const max_width = 96;
 const button = "Copy";
-const hint = "Click Copy \u{00b7} Esc close";
+const hint_copy = "Click Copy \u{00b7} Esc close";
+const hint_close = "Esc close";
 
 gpa: Allocator,
 /// Holds the shown title, fields and tables.
@@ -35,7 +36,7 @@ pub const Field = struct {
 
 /// A value that a button copies.
 pub const Copy = struct {
-    /// Names the value in a notice, such as "session ID".
+    /// Label shown in the copy confirmation notice, such as "session ID".
     name: []const u8,
     value: []const u8,
 };
@@ -82,8 +83,8 @@ pub fn deinit(self: *Info) void {
     self.* = undefined;
 }
 
-/// Shows a copy of `fields` and `tables` under `title`, in place of what
-/// shows.
+/// Replaces the displayed content with copies of `fields` and `tables` under
+/// `title`.
 pub fn show(self: *Info, title: []const u8, fields: []const Field, tables: []const Table) Allocator.Error!void {
     self.close();
     errdefer self.close();
@@ -102,8 +103,10 @@ pub fn show(self: *Info, title: []const u8, fields: []const Field, tables: []con
     }
     const tables_copy = try arena.alloc(Table, tables.len);
     for (tables, tables_copy) |table, *copy| {
+        const columns = if (table.rows.len > 0) table.rows[0].len else 0;
         const rows = try arena.alloc([]const []const u8, table.rows.len);
         for (table.rows, rows) |row, *row_copy| {
+            std.debug.assert(row.len == columns);
             const cells = try arena.alloc([]const u8, row.len);
             for (row, cells) |cell, *cell_copy| cell_copy.* = try arena.dupe(u8, cell);
             row_copy.* = cells;
@@ -156,27 +159,67 @@ pub fn draw(
     self.bounds = null;
     self.buttons.clearRetainingCapacity();
     if (!self.open or size.width < 16 or size.height < 6) return null;
-    const arena = ctx.arena;
     const width: u16 = @min(size.width -| 2, max_width);
     const inner = width - 4;
-
-    var label_width: u16 = 0;
-    var copies = false;
-    for (self.fields) |field| {
-        label_width = @max(label_width, @as(u16, @intCast(ctx.stringWidth(field.label))) + 1);
-        copies = copies or field.copy != null;
-    }
-    const button_width: u16 = @intCast(ctx.stringWidth(button));
-    const button_room: u16 = if (copies) button_width + 2 else 0;
-    const value_width: u16 = @max(inner -| label_width -| button_room, 1);
+    const body_max = size.height -| 4;
 
     var body: std.ArrayList(vxfw.SubSurface) = .empty;
     var hits: std.ArrayList(Button) = .empty;
+    const copies = self.hasCopies();
+    var row = try self.drawFields(ctx, theme, inner, body_max, copies, &body, &hits);
+    row = try self.drawTables(ctx, theme, inner, body_max, row, &body);
+
+    const body_height = @min(row, body_max);
+    const height = body_height + 4;
+    const surface = try self.drawFrame(ctx, owner, theme, width, height, body_height, copies, body.items);
+
+    const top: u16 = (size.height - height) / 2;
+    const left: u16 = (size.width - width) / 2;
+    errdefer self.buttons.clearRetainingCapacity();
+    for (hits.items) |hit| {
+        if (hit.rect.row >= body_height) continue;
+        var moved = hit;
+        moved.rect.row += top + 1;
+        moved.rect.col += left + 2;
+        try self.buttons.append(self.gpa, moved);
+    }
+    self.bounds = .{ .row = top, .col = left, .height = height, .width = width };
+    return .{ .origin = .{ .row = top, .col = left }, .surface = surface };
+}
+
+fn hasCopies(self: *const Info) bool {
+    for (self.fields) |field| if (field.copy != null) return true;
+    return false;
+}
+
+fn drawFields(
+    self: *const Info,
+    ctx: vxfw.DrawContext,
+    theme: *const Theme,
+    inner: u16,
+    body_max: u16,
+    copies: bool,
+    body: *std.ArrayList(vxfw.SubSurface),
+    hits: *std.ArrayList(Button),
+) Allocator.Error!u16 {
+    const arena = ctx.arena;
+    const button_width: u16 = @intCast(ctx.stringWidth(button));
+    const button_room: u16 = if (copies) button_width + 2 else 0;
+    const max_label: u16 = inner -| button_room -| 1;
+    var label_width: u16 = 0;
+    for (self.fields) |field| {
+        const w: u16 = @intCast(@min(ctx.stringWidth(field.label) + 1, max_label));
+        label_width = @max(label_width, w);
+    }
+    const value_width: u16 = @max(inner -| label_width -| button_room, 1);
+    std.debug.assert(label_width + value_width + button_room <= inner);
+
     var row: u16 = 0;
     for (self.fields, 0..) |field, index| {
+        if (row >= body_max) break;
         const label = try line(ctx, &.{.{ .text = field.label, .style = theme.role(.muted) }}, label_width);
         try body.append(arena, .{ .origin = .{ .row = row, .col = 0 }, .surface = label });
-        const value = try wrapped(ctx, &.{.{ .text = field.value }}, value_width, size.height);
+        const value = try wrapped(ctx, &.{.{ .text = field.value }}, value_width, body_max - row);
         try body.append(arena, .{ .origin = .{ .row = row, .col = label_width }, .surface = value });
         if (field.copy != null) {
             const col = inner - button_width;
@@ -189,8 +232,23 @@ pub fn draw(
         }
         row += @max(value.size.height, 1);
     }
+    return row;
+}
+
+fn drawTables(
+    self: *const Info,
+    ctx: vxfw.DrawContext,
+    theme: *const Theme,
+    inner: u16,
+    body_max: u16,
+    start_row: u16,
+    body: *std.ArrayList(vxfw.SubSurface),
+) Allocator.Error!u16 {
+    const arena = ctx.arena;
+    var row = start_row;
     for (self.tables) |table| {
         if (row > 0) row += 1;
+        if (row >= body_max) break;
         const heading = try line(ctx, &.{.{ .text = table.title, .style = theme.strong }}, inner);
         try body.append(arena, .{ .origin = .{ .row = row, .col = 0 }, .surface = heading });
         row += 1;
@@ -198,9 +256,11 @@ pub fn draw(
         const widths = try arena.alloc(usize, columns);
         @memset(widths, 0);
         for (table.rows) |cells| {
+            std.debug.assert(cells.len == columns);
             for (cells, widths) |cell, *most| most.* = @max(most.*, ctx.stringWidth(cell));
         }
         for (table.rows, 0..) |cells, index| {
+            if (row >= body_max) break;
             var text: std.ArrayList(u8) = .empty;
             for (cells, widths, 0..) |cell, most, column| {
                 const pad = most - ctx.stringWidth(cell);
@@ -214,9 +274,22 @@ pub fn draw(
             row += 1;
         }
     }
+    return row;
+}
 
-    const body_height = @min(row, size.height -| 4);
-    const height = body_height + 4;
+fn drawFrame(
+    self: *const Info,
+    ctx: vxfw.DrawContext,
+    owner: vxfw.Widget,
+    theme: *const Theme,
+    width: u16,
+    height: u16,
+    body_height: u16,
+    copies: bool,
+    body: []const vxfw.SubSurface,
+) Allocator.Error!vxfw.Surface {
+    const arena = ctx.arena;
+    const inner = width - 4;
     var surface = try vxfw.Surface.init(arena, owner, .{ .width = width, .height = height });
     @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
     view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, theme.border);
@@ -231,34 +304,24 @@ pub fn draw(
     surface.writeCell(width - 1, rule, .{ .char = .{ .grapheme = "\u{2524}", .width = 1 }, .style = theme.border });
 
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
-    for (body.items) |child| {
+    for (body) |child| {
         if (child.origin.row >= body_height) continue;
         try children.append(arena, .{
             .origin = .{ .row = child.origin.row + 1, .col = child.origin.col + 2 },
             .surface = child.surface,
         });
     }
-    const footer = try line(ctx, &.{.{ .text = hint, .style = theme.role(.hint) }}, inner);
+    const footer_text = if (copies) hint_copy else hint_close;
+    const footer = try line(ctx, &.{.{ .text = footer_text, .style = theme.role(.hint) }}, inner);
     try children.append(arena, .{ .origin = .{ .row = rule + 1, .col = 2 }, .surface = footer });
     if (self.title.len > 0) {
         const label = try arena.print(" {s} ", .{self.title});
-        const room: u16 = @intCast(@min(ctx.stringWidth(label), width - 4));
+        const room: u16 = @intCast(@min(ctx.stringWidth(label), inner));
         const drawn = try line(ctx, &.{.{ .text = label, .style = theme.strong }}, room);
         try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = drawn });
     }
     surface.children = children.items;
-
-    const top: u16 = (size.height - height) / 2;
-    const left: u16 = (size.width - width) / 2;
-    self.bounds = .{ .row = top, .col = left, .height = height, .width = width };
-    for (hits.items) |hit| {
-        if (hit.rect.row >= body_height) continue;
-        var moved = hit;
-        moved.rect.row += top + 1;
-        moved.rect.col += left + 2;
-        try self.buttons.append(self.gpa, moved);
-    }
-    return .{ .origin = .{ .row = top, .col = left }, .surface = surface };
+    return surface;
 }
 
 fn line(ctx: vxfw.DrawContext, segments: []const vaxis.Segment, width: u16) Allocator.Error!vxfw.Surface {
@@ -406,4 +469,42 @@ test "a closed box draws nothing and a tiny screen does not underflow" {
     }
     info.close();
     try testing.expect(!info.isOpen());
+}
+
+test "a short screen clips wrapped fields above the footer divider and border" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var info: Info = .init(testing.allocator);
+    defer info.deinit();
+    try info.show("Info", &.{
+        .{ .label = "Path:", .value = "/a/very/long/path/that/wraps/across/many/many/lines/beyond/the/box/height" },
+    }, &.{});
+
+    const result = try drawInfo(&info, arena, .{ .width = 24, .height = 6 });
+    try testing.expectEqual(@as(usize, 6), result.rows.len);
+    try testing.expect(std.mem.startsWith(u8, result.rows[3], "\u{251c}\u{2500}"));
+    try testing.expect(std.mem.find(u8, result.rows[4], "Esc close") != null);
+    try testing.expect(std.mem.find(u8, result.rows[4], "Click Copy") == null);
+    try testing.expect(std.mem.startsWith(u8, result.rows[5], "\u{2570}\u{2500}"));
+}
+
+test "a narrow screen keeps long labels and copy buttons inside the box without overlap" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var info: Info = .init(testing.allocator);
+    defer info.deinit();
+    try info.show("Info", &.{
+        .{ .label = "Directory:", .value = "/tmp/work", .copy = .{ .name = "directory", .value = "/tmp/work" } },
+    }, &.{});
+
+    for ([_]u16{ 16, 18, 20 }) |w| {
+        const result = try drawInfo(&info, arena, .{ .width = w, .height = 10 });
+        for (result.rows[1 .. result.rows.len - 1]) |row| {
+            const trimmed = std.mem.trimEnd(u8, row, " ");
+            try testing.expect(std.mem.endsWith(u8, trimmed, "\u{2502}") or std.mem.endsWith(u8, trimmed, "\u{2524}"));
+        }
+        try testing.expect(std.mem.find(u8, result.rows[1], "Copy") != null);
+    }
 }

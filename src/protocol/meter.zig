@@ -96,3 +96,10 @@ test "the cost is each token count at its price per million" {
     );
     try testing.expectApproxEqAbs(@as(f64, 0.000012), cost(prices, .{ .cache_read = 12 }), 1e-12);
 }
+
+test "cacheHit returns the share of prompt tokens read from a cache, or null without prompt tokens" {
+    const u: Usage = .{ .input = 500, .output = 50, .cache_read = 400, .cache_write = 100 };
+    try testing.expectApproxEqAbs(@as(f64, 0.4), u.cacheHit().?, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0), (Usage{ .input = 200, .output = 10 }).cacheHit().?, 1e-9);
+    try testing.expectEqual(@as(?f64, null), (Usage{ .output = 10 }).cacheHit());
+}
