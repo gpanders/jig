@@ -2931,6 +2931,14 @@ pub const Tui = struct {
         try feed.transcript.items.append(self.gpa, .{ .notice = notice });
     }
 
+    /// Shows `shape` as the mouse cursor from the next frame.
+    fn showShape(self: *Tui, shape: vaxis.Mouse.Shape) void {
+        self.next_shape = shape;
+        if (self.mouse_shape == shape) return;
+        self.mouse_shape = shape;
+        self.dirty = true;
+    }
+
     /// Hands a mouse event to the widgets under the pointer as vxfw does:
     /// each one from the outside in may capture it, then the innermost gets it,
     /// then it bubbles back out until one consumes it. An open dialog takes
@@ -2941,10 +2949,10 @@ pub const Tui = struct {
             for (self.workspace.panes.items) |pane| {
                 if (pane.feed.transcript.setToolActionHover(null)) self.dirty = true;
             }
-            self.next_shape = if (self.dialogs.hoverModal(@intCast(mouse.row), @intCast(mouse.col)))
+            self.showShape(if (self.dialogs.hoverModal(@intCast(mouse.row), @intCast(mouse.col)))
                 .pointer
             else
-                .default;
+                .default);
             return;
         }
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
@@ -6514,6 +6522,21 @@ fn startAgentCall(harness: *Harness, activity: []const u8, calls: u32) !void {
     if (activity.len > 0) try harness.runAgent("s/1", test_started_ms, activity);
 }
 
+/// The row and column of the first cell of `wanted` on the screen.
+fn screenFind(screen: *Fixture, arena: std.mem.Allocator, wanted: []const u8) !?struct { row: u16, col: u16 } {
+    for (0..screen.win.height) |row| {
+        if (try screenFindIn(screen, arena, @intCast(row), wanted)) |col| return .{ .row = @intCast(row), .col = col };
+    }
+    return null;
+}
+
+/// The column of the first cell of `wanted` in screen row `row`.
+fn screenFindIn(screen: *Fixture, arena: std.mem.Allocator, row: u16, wanted: []const u8) !?u16 {
+    const text = try screen.row(row, arena);
+    const at = std.mem.find(u8, text, wanted) orelse return null;
+    return @intCast(try std.unicode.utf8CountCodepoints(text[0..at]));
+}
+
 fn screenHas(screen: *Fixture, arena: std.mem.Allocator, wanted: []const u8) !bool {
     for (0..screen.win.height) |row| {
         if (std.mem.find(u8, try screen.row(@intCast(row), arena), wanted) != null) return true;
@@ -6809,6 +6832,18 @@ test "docked core dialogs keep transcript mouse active while modal pickers block
         .questions = &.{.{ .header = "Model", .options = &.{.{ .label = "a" }} }},
     }).dupe(testing.allocator), .model_picker);
     try tui.draw(screen.win);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const option = try screenFind(&screen, arena, "\u{203a} a") orelse return error.TestUnexpectedResult;
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(option.col + 2),
+        .row = @intCast(option.row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    } });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
     const modal_scroll = tui.pane.view.bars.scroll_view.scroll;
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .wheel_down, .mods = .{}, .type = .press } }),
