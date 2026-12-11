@@ -8907,12 +8907,12 @@ test "turn_start does not parse or encode untouched tool schemas" {
         }
         const offered: tools.Set = try .init(arena, names, defs);
 
-        var counting = CountingAllocator.init(testing.allocator);
-        var req_arena = std.heap.ArenaAllocator.init(counting.allocator());
+        var req_arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer req_arena.deinit();
+        var counting = CountingAllocator.init(req_arena.allocator());
 
         const shown = t.builder.registry().turnStart(
-            req_arena.allocator(),
+            counting.allocator(),
             .{ .sections = &.{}, .tools = offered },
             null,
         );
