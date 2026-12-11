@@ -1,4 +1,4 @@
-# 10. Tools and sandbox
+# 9. Tools and sandbox
 
 jig includes the following built-in tools (with agent and job tools implemented in `tools/agent.zig` and `tools/job.zig`):
 

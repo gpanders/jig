@@ -1,4 +1,4 @@
-# 13. The UIs
+# 12. The UIs
 
 Both UIs are regular clients of the same wire protocol with no special privileges. Keybindings, layout, themes, and dialog rendering belong entirely to each UI. The core sends semantic data and named values.
 

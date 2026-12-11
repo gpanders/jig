@@ -35,6 +35,11 @@ declare module "$outboxWasm?url" {
   export default url;
 }
 
+declare module "$treeWasm?url" {
+  const url: string;
+  export default url;
+}
+
 declare module "$journalWasm?url" {
   const url: string;
   export default url;

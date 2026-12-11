@@ -1,45 +1,61 @@
 # 5. Agents and jobs
 
-Agents operate through five primitives: spawn, send, wait, interrupt, and stop. The model, Lua extensions, and the user all invoke the same operations. A user prompt is a send from the user, who acts as the parent of the root agent.
+A jig session is a tree of agents. The user starts the root agent. Any agent can start child agents, send them messages and stop them. This section explains the shape of the tree and how work moves through it.
 
-## The agent tools
+## Every agent is the same
 
-The model receives three agent tools and four job tools. Tool names are namespaced. Providers use `agent__spawn` while the protocol uses `agent/spawn`.
+The root agent and its children run the same code. The only difference between them is their place in the tree. A UI can show, prompt, interrupt or compact any agent in the same way as the root. Lua extensions reach every agent through the same `ctx.agent`.
 
-| Tool | Purpose |
-| --- | --- |
-| `agent/spawn` | Creates a child agent with a title, optional agent definition name, and initial prompt. Returns immediately: `"started agent N; job M tracks it"`. |
-| `agent/message` | Sends text to one agent or a list of up to 64 agents. Setting `interrupt` ends the current turn of each running recipient so it reads the message right away. |
-| `agent/interrupt` | Ends the current run of a descendant agent without stopping its jobs. |
-| `job/status`, `job/output`, `job/wait`, `job/stop` | Inspect, wait on, or stop the caller's background jobs. |
+The same rule applies to the callers. The model, a Lua extension and the user all start and steer agents through five operations: spawn, send, wait, interrupt and stop. A user prompt is a send from the user. The user is the parent of the root agent.
 
-Spawning a child follows four steps:
+One code path for all agents keeps the core small. A feature built for the root works for every child agent with no extra work.
 
-1. [`Core.spawn`](core/core.zig:Core.spawn) creates the child's `Session` and delegates to [`Core.launchChild`](core/core.zig:Core.launchChild).
-2. [`Loop.startChild`](core/Loop.zig:startChild) validates the active child limit, registers the agent, publishes `agent_start`, and delivers the initial message in one loop turn.
-3. [`Core.launchChild`](core/core.zig:Core.launchChild) opens the tracking job for the returned work record.
-4. The tool call returns immediately: `"started agent N; job M tracks it"`.
+## Nothing waits
 
-`startChild` rejects spawns while the core is stopping, when `jig.limits.agents` active (non-quiescent) children already exist (default 64), or on allocation failure. Quiescent child agents do not count toward `jig.limits.agents`, and waking a quiescent child via `agent/message` or `send_prompt` enforces the same cap. `jig.limits.depth` caps nesting depth (default 2). `jig.limits.jobs` caps concurrent running jobs (default 64). A `nil` limit disables the cap. Each child writes its journal to `<session id>/agents/<n>.jsonl`.
+Spawning a child returns at once. The parent continues while the child runs. When the child finishes, its result arrives at the parent as an event. If the parent is idle, the event starts a new run.
 
-## Work and ownership jobs
+Jig tracks this work with jobs. A job is background work owned by one agent. It is either a child agent's run or a tool call run in the background, such as a long build. Both kinds use the same job tools: an agent can check a job, read its output, wait for it or stop it. Usually an agent does none of these. It ends its turn. The job's completion event starts its next run.
 
-Sending a message to a descendant agent makes the sender the owner of that work. The Loop tracks one `Core.Work` record per sender-recipient pair, backed by a job. Sending another message while work is still open joins the existing job. Messages from the user or to non-descendants create no ownership work.
+A model that blocks on a child loses its turn and cannot react to anything else. With background jobs, one agent can run several children at the same time and still answer the user.
 
-When the recipient becomes quiescent, `finishWork` completes every work record tracking it. The job finishes with the header `"agent N finished"` followed by the recipient's last reply or failure reason. The owner receives a completion event capped at 2048 bytes. `job/output` reads any remaining output. Calling `job/stop` on an ownership job stops the recipient agent. Prompts include `from` (the sender's agent id) so recipients and UIs can identify each sender.
+## Ownership flows down the tree
+
+An agent owns every agent below it. Only an ancestor can interrupt an agent, stop it or wait for it. Any agent can send a message to any other agent. A sibling or a cousin can message an agent, but it does not own the agent. The user is above the root, so the user owns every agent.
+
+When an agent sends a message to one of its descendants, Jig opens a job that tracks the recipient. When the recipient becomes quiescent, the job ends and the sender receives the recipient's last reply. Another message from the same sender to a busy recipient joins the open job. A message to a sibling or a cousin opens no job, and no agent waits for its result.
+
+A recipient is quiescent when it is idle with no queued input and no running jobs of its own. A child waiting for its own children has not finished. Results move up the tree one level at a time.
+
+Stopping the job that tracks a recipient stops the recipient.
 
 ## Children stay in the tree
 
-Sending a later message to a quiescent child starts a new run. A message from an ancestor opens a new ownership job whose completion event notifies the sender once the child finishes.
+A child agent does not end when it finishes. It becomes idle and keeps its place and its ID. A later message starts a new run of the same conversation. A parent can send the same child more work later, such as one more test.
 
-Children remain in the tree permanently. A quiescent child may unload its conversation history and reload it from disk on its next input without changing behavior. On session resume, `restoreChildren` registers every saved child in the tree without loading its history upfront.
+An idle child can release its conversation from memory. Jig reloads it from the journal (section 8) when the next message arrives. A large tree of idle children uses little memory.
 
-## Background jobs
+The core numbers agents in the order they start. An agent's ID never changes.
 
-`tools/job.zig` maintains one `Jobs` table per core. `jig.limits.jobs` caps running jobs (default 64). Each agent retains at most 16 finished jobs. When that limit is exceeded, the oldest job whose output has been read is evicted first, followed by unread jobs. Finished jobs require no explicit close.
+## Interrupt, send now and stop
 
-Each tool sets `Tool.background` to `always`, `allowed` (default), or `never`. Allowed tools receive a `background` boolean in their schema, which the registry strips before invocation. Tools with native background handling (such as `bash`) read `ctx.background`. Other tools run as generic background jobs on a cloned call context. `cd`, `edit`, `write`, job tools, and agent tools never run in the background. Lua tools configure `background` in `jig.tool`.
+Three operations end work early. They differ in what continues afterwards.
 
-When a background job finishes, the core posts an event to the owning agent containing a header line and up to 2048 bytes of output. `job/output` retrieves the rest.
+| Operation | Ends | Continues |
+| --- | --- | --- |
+| Interrupt | The agent's current run. Queued prompts return to the UI. | The agent's jobs and child agents. |
+| Send now | The current turn. The new message goes into the same run. | The run. |
+| Stop | The run of the agent and of every busy agent below it, and their jobs. | Nothing below the agent. |
 
-UIs track jobs through `job_start`, `job_end`, and `job_remove` messages. Background job output streams through `tool_output` on the originating tool call. Job ids are strings formatted as `<session id>/<n>`. A UI cancels a job with `stop_job`.
+Interrupt is the safe default. It is what `esc` does in the TUI. Use stop when work must not continue. Stopping the session stops every agent in it.
+
+Each run has one abort signal. Model requests, tool calls, hooks and network lookups in the run all check it, so an interrupt ends all of them promptly.
+
+The figure below runs the real tree and agent state machines, compiled to WebAssembly. It steps through spawns, a limit, a refused interrupt, an interrupt and a stop.
+
+<!-- figure agent-tree -->
+
+## Limits
+
+Jig limits the number of busy child agents, the depth of the tree and the number of running jobs. Quiescent children do not count toward the limit on agents. The tree refuses a spawn that would pass the depth limit or the agent limit. The [configuration reference](https://tangled.org/gpanders.com/jig/blob/master/docs/configuration.md) lists the defaults.
+
+The tree's rules are in [Tree](core/Tree.zig). The [Loop](core/Loop.zig) carries them out, and the work records are in [Core](core/core.zig). Jobs are in [job.zig](tools/job.zig).

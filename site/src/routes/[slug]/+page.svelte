@@ -7,6 +7,7 @@
   import JournalCrash from "#lib/JournalCrash.svelte";
   import TurnFigure from "#lib/TurnFigure.svelte";
   import OutboxFigure from "#lib/OutboxFigure.svelte";
+  import AgentTree from "#lib/AgentTree.svelte";
   import { moduleMap } from "#lib/map.ts";
 
   let { data } = $props();
@@ -54,6 +55,8 @@
         <div class="figure"><OutboxFigure /></div>
       {:else if part === "journal-crash"}
         <div class="figure"><JournalCrash /></div>
+      {:else if part === "agent-tree"}
+        <div class="figure"><AgentTree /></div>
       {/if}
     {/each}
 

@@ -1,4 +1,4 @@
-# 7. Hooks and Lua
+# 6. Hooks and Lua
 
 `init.lua` registers hooks with `jig.on(event, fn)`. Hooks for one event run in registration order. Each hook receives the changes made by earlier hooks.
 

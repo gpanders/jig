@@ -1,4 +1,4 @@
-# 11. Providers, models, and HTTP
+# 10. Providers, models, and HTTP
 
 `providers/` implements four API formats: `anthropic_messages`, `openai_responses`, `chat_completions`, and `gemini`. `providers/http.zig` streams replies over SSE. `providers/strict.zig` normalizes eligible tool parameter schemas for provider `strict: true` mode (enforcing Anthropic's 24-optional-parameter request cap with automatic fallback to non-strict) and strips synthesized `null` optional fields from OpenAI strict tool-call arguments. `anthropic_messages` enables `eager_input_streaming: true` by default so tool arguments stream incrementally. `providers/chain.zig` links follow-up requests to provider-stored responses. `providers/catalog.zig` fetches model catalogs and caches them on disk. `providers/models.zig` maintains the model registry and clamps thinking levels to the nearest level supported by a model. For `anthropic_messages`, the `off` level sets `thinking.type`.
 

@@ -1,4 +1,4 @@
-# 8. Protocol and transport
+# 7. Protocol and transport
 
 `protocol/wire.zig` frames JSON lines. `protocol/protocol.zig` defines all requests, responses, and unsolicited messages. Clients tag requests with ids. The core answers each request with a matching response and pushes unsolicited messages as events occur. The protocol version stays at `1` while jig is in v0. Namespaced tool names use a slash (`agent/spawn`). The web UI's TypeScript definitions are generated from Zig types (`web/protocol_ts.zig`) so the two stay in sync.
 
@@ -31,7 +31,7 @@ Three requests serve distinct roles:
 | `action_reply` | Return the result or error of a UI action that the core sent in `run_action`. |
 | `change_dir` | Change an idle agent's working directory. |
 | `sandbox_run` | Query the core from a shim to decide whether a sandboxed command may execute. |
-| `restart` | Replace the core process with the binary on disk while preserving the session (section 9). |
+| `restart` | Replace the core process with the binary on disk while preserving the session (section 8). |
 | `status` | Query the session id, directory, preview, and state without attaching. Optional flags (`details`, `agents`, `jobs`, `dialogs`, `models`, `usage`, `vars`) select additional fields. |
 | `stop` | Shut down the session and exit the core. |
 

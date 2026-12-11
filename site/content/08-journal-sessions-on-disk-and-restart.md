@@ -1,4 +1,4 @@
-# 9. Journal, sessions on disk, and restart
+# 8. Journal, sessions on disk, and restart
 
 ## Journal
 
