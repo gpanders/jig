@@ -70,3 +70,38 @@ pub fn cellAt(surface: vaxis.vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
     }
     return surface.readCell(col, row);
 }
+
+/// The text of `root` and its children, one line for each row.
+pub fn surfaceText(arena: std.mem.Allocator, root: vaxis.vxfw.Surface) ![]u8 {
+    var grid = try arena.alloc([]const u8, @as(usize, root.size.width) * root.size.height);
+    @memset(grid, " ");
+    const Node = struct { surf: vaxis.vxfw.Surface, row: u16, col: u16 };
+    var stack: std.ArrayList(Node) = .empty;
+    try stack.append(arena, .{ .surf = root, .row = 0, .col = 0 });
+    while (stack.items.len > 0) {
+        const node = stack.orderedRemove(0);
+        for (node.surf.buffer, 0..) |cell, idx| {
+            const w: usize = @max(node.surf.size.width, 1);
+            const r = node.row + @as(u16, @intCast(idx / w));
+            const c = node.col + @as(u16, @intCast(idx % w));
+            if (r < root.size.height and c < root.size.width and cell.char.grapheme.len > 0) {
+                grid[@as(usize, r) * root.size.width + c] = cell.char.grapheme;
+            }
+        }
+        for (node.surf.children) |child| {
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .row = node.row + @as(u16, @intCast(child.origin.row)),
+                .col = node.col + @as(u16, @intCast(child.origin.col)),
+            });
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (0..root.size.height) |r| {
+        if (r > 0) try out.append(arena, '\n');
+        for (0..root.size.width) |c| {
+            try out.appendSlice(arena, grid[r * root.size.width + c]);
+        }
+    }
+    return out.items;
+}

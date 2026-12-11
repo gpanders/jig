@@ -15,6 +15,14 @@ pub const Usage = struct {
         return self.input + self.output + self.cache_read + self.cache_write;
     }
 
+    /// The share of prompt tokens read from a cache, from 0 to 1. Null when
+    /// there are no prompt tokens.
+    pub fn cacheHit(self: Usage) ?f64 {
+        const prompt = self.input + self.cache_read + self.cache_write;
+        if (prompt == 0) return null;
+        return @as(f64, @floatFromInt(self.cache_read)) / @as(f64, @floatFromInt(prompt));
+    }
+
     pub fn add(self: *Usage, other: Usage) void {
         self.input += other.input;
         self.output += other.output;

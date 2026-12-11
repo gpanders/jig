@@ -35,6 +35,7 @@ const selections = @import("view/selection.zig");
 const tui_options = @import("options.zig");
 const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const dialog_view = @import("view/dialog.zig");
+const Info = @import("view/Info.zig");
 const Dialogs = dialog_view.Dialogs;
 const dialogs_ui = @import("../protocol/dialog.zig");
 const session_list = @import("../session/list.zig");
@@ -200,6 +201,7 @@ pub const Tui = struct {
     chrome_arena: std.heap.ArenaAllocator,
     /// The dialogs that the core and the TUI opened.
     dialogs: Dialogs,
+    info: Info,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
     attached: bool = false,
@@ -312,6 +314,7 @@ pub const Tui = struct {
                 .options_arena = .init(gpa),
                 .chrome_arena = .init(gpa),
                 .dialogs = .init(gpa),
+                .info = .init(gpa),
                 .timers = .init(gpa, io),
                 .ctx = .{
                     .io = io,
@@ -505,6 +508,7 @@ pub const Tui = struct {
         self.clearVars();
         self.vars.deinit(self.gpa);
         self.dialogs.deinit();
+        self.info.deinit();
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
         self.clearSessionChoices();
@@ -1171,6 +1175,19 @@ pub const Tui = struct {
                     self.urgent_frame = true;
                 },
                 else => {
+                    if (!self.dialogs.hasModal() and self.info.isOpen()) {
+                        if (mouse.row < 0 or mouse.col < 0) return true;
+                        const row: u16 = @intCast(mouse.row);
+                        const col: u16 = @intCast(mouse.col);
+                        if (mouse.type == .press and mouse.button == .left) switch (self.info.click(row, col)) {
+                            .none => {},
+                            .copy => |copy| try self.copyText(copy.value, copy.name),
+                            .close => self.info.close(),
+                        };
+                        self.showShape(if (self.info.hover(row, col)) .pointer else .default);
+                        self.dirty = true;
+                        return true;
+                    }
                     if (self.dialogs.hasModal()) {
                         if (mouse.type == .press and mouse.button == .left and mouse.row >= 0 and mouse.col >= 0) {
                             switch (try self.dialogs.handleModalClick(@intCast(mouse.row), @intCast(mouse.col))) {
@@ -3830,6 +3847,10 @@ pub const Tui = struct {
     /// Routes `key` through dialogs, active modes, global bindings, or the editor.
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
         const outcome = try self.dialogs.handleKey(key);
+        if (outcome == .none and self.info.isOpen()) {
+            if (key.matches(vaxis.Key.escape, .{}) or key.matches(vaxis.Key.enter, .{})) self.info.close();
+            return .handled;
+        }
         switch (outcome) {
             .none, .ignored => {},
             .handled => return .handled,
@@ -4024,18 +4045,6 @@ pub const Tui = struct {
                     self.gpa.free(agent);
                     self.gpa.free(title);
                     try self.notify(busy);
-                }
-            },
-            .session_info => {
-                const copy_id = if (answered.reply.answer.first()) |choice| choice.index == 0 else false;
-                self.dialogs.pop();
-                if (copy_id) {
-                    if (self.session) |session| {
-                        if (self.opened) {
-                            try self.vx.copyToSystemClipboard(self.tty.writer(), session.id, self.gpa);
-                        }
-                        try self.notify("copied session ID");
-                    }
                 }
             },
             .agent_picker => {
@@ -5021,88 +5030,119 @@ pub const Tui = struct {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        var out: std.Io.Writer.Allocating = .init(arena);
-        const w = &out.writer;
+        var fields: std.ArrayList(Info.Field) = .empty;
 
-        try w.print("Session:   {s}\n", .{details.id});
+        try fields.append(arena, .{
+            .label = "Session:",
+            .value = details.id,
+            .copy = .{ .name = "session ID", .value = details.id },
+        });
         if (details.agent.len > 0 and !std.mem.eql(u8, details.agent, details.id)) {
-            if (details.agent_name.len > 0) {
-                try w.print("Agent:     {s} ({s})\n", .{ details.agent, details.agent_name });
-            } else {
-                try w.print("Agent:     {s}\n", .{details.agent});
-            }
+            try fields.append(arena, .{
+                .label = "Agent:",
+                .value = if (details.agent_name.len > 0)
+                    try arena.print("{s} ({s})", .{ details.agent, details.agent_name })
+                else
+                    details.agent,
+                .copy = .{ .name = "agent ID", .value = details.agent },
+            });
         }
-        if (details.title.len > 0) try w.print("Title:     {s}\n", .{details.title});
-        if (details.cwd.len > 0) try w.print("Directory: {s}\n", .{details.cwd});
+        if (details.title.len > 0) try fields.append(arena, .{ .label = "Title:", .value = details.title });
+        if (details.cwd.len > 0) try fields.append(arena, .{
+            .label = "Directory:",
+            .value = details.cwd,
+            .copy = .{ .name = "directory", .value = details.cwd },
+        });
         if (details.journal_path.len > 0) {
-            if (details.journal_bytes) |bytes| {
-                var size_buf: [32]u8 = undefined;
-                try w.print("Journal:   {s} ({s})\n", .{ details.journal_path, formatBytes(&size_buf, bytes) });
-            } else {
-                try w.print("Journal:   {s}\n", .{details.journal_path});
-            }
+            var size_buf: [32]u8 = undefined;
+            try fields.append(arena, .{
+                .label = "Journal:",
+                .value = if (details.journal_bytes) |bytes|
+                    try arena.print("{s} ({s})", .{ details.journal_path, formatBytes(&size_buf, bytes) })
+                else
+                    details.journal_path,
+                .copy = .{ .name = "journal path", .value = details.journal_path },
+            });
         } else {
-            try w.writeAll("Journal:   unrecorded\n");
+            try fields.append(arena, .{ .label = "Journal:", .value = "unrecorded" });
         }
-        if (details.socket_path.len > 0) try w.print("Socket:    {s}\n", .{details.socket_path});
-        try w.print("Core:      pid {d} · {d} UI{s}\n", .{
+        if (details.socket_path.len > 0) try fields.append(arena, .{
+            .label = "Socket:",
+            .value = details.socket_path,
+            .copy = .{ .name = "socket path", .value = details.socket_path },
+        });
+        try fields.append(arena, .{ .label = "Core:", .value = try arena.print("pid {d} · {d} UI{s}", .{
             details.pid,
             details.clients,
             if (details.clients == 1) "" else "s",
+        }) });
+        if (details.model.len > 0) try fields.append(arena, .{
+            .label = "Model:",
+            .value = if (details.level) |level|
+                try arena.print("{s} · {t}", .{ details.model, level })
+            else
+                details.model,
         });
-        if (details.model.len > 0) {
-            if (details.level) |level| {
-                try w.print("Model:     {s} · {t}\n", .{ details.model, level });
-            } else {
-                try w.print("Model:     {s}\n", .{details.model});
-            }
-        }
         if (usage) |report| {
             if (report.context_window > 0) {
                 const pct = @as(f64, @floatFromInt(report.context_tokens)) * 100.0 /
                     @as(f64, @floatFromInt(report.context_window));
-                try w.print("Context:   {d} / {d} ({d:.1}%)\n", .{
+                try fields.append(arena, .{ .label = "Context:", .value = try arena.print("{d} / {d} ({d:.1}%)", .{
                     report.context_tokens,
                     report.context_window,
                     pct,
-                });
+                }) });
             }
             const total = meter.totalOf(report.session);
-            try w.print("Tokens:    in {d} · out {d} · cache r {d} / w {d}\n", .{
-                total.input,
-                total.output,
-                total.cache_read,
-                total.cache_write,
-            });
-            if (report.cost.usd > 0) {
-                try w.print("Cost:      ${d:.4}{s}\n", .{
-                    report.cost.usd,
-                    if (report.cost.unpriced > 0) "+" else "",
-                });
+            try fields.append(arena, .{ .label = "Tokens:", .value = try arena.print(
+                "in {d} · out {d} · cache r {d} / w {d}",
+                .{ total.input, total.output, total.cache_read, total.cache_write },
+            ) });
+            if (total.cacheHit()) |hit| {
+                try fields.append(arena, .{ .label = "Cache hit:", .value = try arena.print("{d:.1}%", .{hit * 100}) });
             }
+            if (report.cost.usd > 0) try fields.append(arena, .{ .label = "Cost:", .value = try arena.print(
+                "${d:.4}{s}",
+                .{ report.cost.usd, if (report.cost.unpriced > 0) "+" else "" },
+            ) });
         }
-        try w.print("Messages:  {d} prompts · {d} replies · {d} tool calls · {d} compactions\n", .{
-            details.user_messages,
-            details.assistant_messages,
-            details.tool_calls,
-            details.compactions,
-        });
-        try w.print("Activity:  {d} agents ({d} active) · {d} jobs ({d} running)", .{
-            details.agents,
-            details.active_agents,
-            details.total_jobs,
-            details.running_jobs,
-        });
+        try fields.append(arena, .{ .label = "Messages:", .value = try arena.print(
+            "{d} prompts · {d} replies · {d} tool calls · {d} compactions",
+            .{ details.user_messages, details.assistant_messages, details.tool_calls, details.compactions },
+        ) });
+        try fields.append(arena, .{ .label = "Activity:", .value = try arena.print(
+            "{d} agents ({d} active) · {d} jobs ({d} running)",
+            .{ details.agents, details.active_agents, details.total_jobs, details.running_jobs },
+        ) });
 
-        self.dialogs.close(.session_info, 0);
-        try self.showDialog(.{ .id = 0, .questions = &.{.{
-            .header = "Session info",
-            .text = .{ .text = out.written() },
-            .options = &.{
-                .{ .label = "Copy session ID" },
-                .{ .label = "Close" },
-            },
-        }} }, .session_info);
+        var tables: std.ArrayList(Info.Table) = .empty;
+        if (usage) |report| {
+            if (report.session.map.count() > 1) try tables.append(arena, try modelTable(arena, report));
+        }
+        try self.info.show("Session info", fields.items, tables.items);
+    }
+
+    fn modelTable(arena: std.mem.Allocator, report: protocol.UsageReport) !Info.Table {
+        var rows: std.ArrayList([]const []const u8) = .empty;
+        try rows.append(arena, &.{ "Model", "In", "Out", "Cache", "Hit", "Cost" });
+        var entries = report.session.map.iterator();
+        while (entries.next()) |entry| {
+            const used = entry.value_ptr.*;
+            try rows.append(arena, try arena.dupe([]const u8, &.{
+                entry.key_ptr.*,
+                try arena.print("{d}", .{used.input}),
+                try arena.print("{d}", .{used.output}),
+                try arena.print("{d}", .{used.cache_read}),
+                if (used.cacheHit()) |hit| try arena.print("{d:.1}%", .{hit * 100}) else "\u{2014}",
+                if (report.costs.map.get(entry.key_ptr.*)) |usd| try arena.print("${d:.4}", .{usd}) else "\u{2014}",
+            }));
+        }
+        return .{ .title = "By model", .rows = rows.items };
+    }
+
+    fn copyText(self: *Tui, text: []const u8, name: []const u8) !void {
+        if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa);
+        try self.notifyFmt("copied {s}", .{name});
     }
 
     fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
@@ -5805,6 +5845,7 @@ pub const Tui = struct {
         self.dialogs.open.lockPointers();
         defer self.dialogs.open.unlockPointers();
         self.screen.dialogs = &self.dialogs;
+        self.screen.info = &self.info;
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -12442,7 +12483,10 @@ test "Tui.run keeps its event queue open after IncompatibleCore so fallback can 
     try testing.expectEqual(1, good.count(.attach));
 }
 
-test "tui.session_info requests the agent's status and shows its details in a dialog" {
+test "tui.session_info requests the agent's status and shows its details with copy buttons" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -12476,18 +12520,91 @@ test "tui.session_info requests the agent's status and shows its details in a di
         }, .usage = .{
             .model = try dupe("fake/fake"),
             .request = .{ .input = 3 },
-            .session = .{},
+            .session = used: {
+                var used: protocol.Used = .{};
+                try used.map.put(testing.allocator, try dupe("fake/fake"), .{
+                    .input = 1_000,
+                    .output = 200,
+                    .cache_read = 3_000,
+                });
+                try used.map.put(testing.allocator, try dupe("fake/cheap"), .{
+                    .input = 500,
+                    .output = 50,
+                    .cache_read = 400,
+                    .cache_write = 100,
+                });
+                break :used used;
+            },
+            .cost = .{ .usd = 0.0123, .unpriced = 1 },
+            .costs = costs: {
+                var costs: std.json.ArrayHashMap(f64) = .{};
+                try costs.map.put(testing.allocator, try dupe("fake/fake"), 0.0123);
+                break :costs costs;
+            },
             .context_tokens = 500,
             .context_window = 1000,
         } } } },
     } });
-    const top = tui.dialogs.top() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(dialog_view.Source.session_info, top.source);
-    const text = top.dialog.questions[0].text.text;
-    try testing.expect(std.mem.find(u8, text, "s1") != null);
-    try testing.expect(std.mem.find(u8, text, "/tmp/s1.jsonl (2.0 KiB)") != null);
-    try testing.expect(std.mem.find(u8, text, "3 prompts") != null);
-    try testing.expect(std.mem.find(u8, text, "Context:   500 / 1000 (50.0%)") != null);
+    try testing.expect(tui.info.isOpen());
+
+    var screen: Fixture = undefined;
+    try screen.init(40, 100);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(try screenHas(&screen, arena, "Session:   s1"));
+    try testing.expect(!try screenHas(&screen, arena, "Copy session ID"));
+    try testing.expect(try screenHas(&screen, arena, "Esc close"));
+    try testing.expect(!try screenHas(&screen, arena, "Enter"));
+    try testing.expect(try screenHas(&screen, arena, "Directory: /tmp/work"));
+    try testing.expect(try screenHas(&screen, arena, "/tmp/s1.jsonl (2.0 KiB)"));
+    try testing.expect(try screenHas(&screen, arena, "3 prompts"));
+    try testing.expect(try screenHas(&screen, arena, "Context:   500 / 1000 (50.0%)"));
+    try testing.expect(try screenHas(&screen, arena, "Cost:      $0.0123+"));
+    try testing.expect(try screenHas(&screen, arena, "Cache hit: 68.0%"));
+    try testing.expect(try screenHas(&screen, arena, "Model         In  Out  Cache    Hit     Cost"));
+    try testing.expect(try screenHas(&screen, arena, "fake/fake   1000  200   3000  75.0%  $0.0123"));
+    try testing.expect(try screenHas(&screen, arena, "fake/cheap   500   50    400  40.0%        \u{2014}"));
+
+    for ([_][]const u8{ "Session:", "Directory:", "Journal:" }) |label| {
+        const at = try screenFind(&screen, arena, label) orelse return error.TestUnexpectedResult;
+        const row = try screen.row(at.row, arena);
+        try testing.expect(std.mem.find(u8, row, "Copy") != null);
+    }
+    const title = try screenFind(&screen, arena, "Title:") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, try screen.row(title.row, arena), "Copy") == null);
+
+    const session = try screenFind(&screen, arena, "Session:") orelse return error.TestUnexpectedResult;
+    const button = try screenFindIn(&screen, arena, session.row, "Copy") orelse return error.TestUnexpectedResult;
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(button),
+        .row = @intCast(session.row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    } });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(session.col),
+        .row = @intCast(session.row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    } });
+    try testing.expectEqual(vaxis.Mouse.Shape.default, tui.mouse_shape);
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(button),
+        .row = @intCast(session.row),
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    } }));
+    try testing.expect(tui.info.isOpen());
+    const items = tui.pane.feed.transcript.items.items;
+    const notice = items[items.len - 1].notice;
+    try testing.expectEqualStrings("copied session ID", notice.content.plainText());
+
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
+    try testing.expect(!tui.info.isOpen());
 }
 
 test "surface_update opens a companion split, reuses it, and respects manual close" {

@@ -37,7 +37,6 @@ pub const Source = enum {
     session_picker,
     compact_input,
     rename_session,
-    session_info,
     agent_picker,
     surface_picker,
 };
@@ -1884,6 +1883,7 @@ const Drawer = struct {
 };
 
 const testing = std.testing;
+const surfaceText = @import("testing.zig").surfaceText;
 
 fn owned(dialog: Dialog) !Dialog {
     return dialog.dupe(testing.allocator);
@@ -2135,40 +2135,6 @@ test "close removes only the dialog of its source" {
     try testing.expect(!set.hasModal());
 }
 
-fn flattenText(arena: Allocator, root: vxfw.Surface) ![]u8 {
-    var grid = try arena.alloc([]const u8, @as(usize, root.size.width) * root.size.height);
-    @memset(grid, " ");
-    const Node = struct { surf: vxfw.Surface, row: u16, col: u16 };
-    var stack: std.ArrayList(Node) = .empty;
-    try stack.append(arena, .{ .surf = root, .row = 0, .col = 0 });
-    while (stack.items.len > 0) {
-        const node = stack.orderedRemove(0);
-        for (node.surf.buffer, 0..) |cell, idx| {
-            const w: usize = @max(node.surf.size.width, 1);
-            const r = node.row + @as(u16, @intCast(idx / w));
-            const c = node.col + @as(u16, @intCast(idx % w));
-            if (r < root.size.height and c < root.size.width and cell.char.grapheme.len > 0) {
-                grid[@as(usize, r) * root.size.width + c] = cell.char.grapheme;
-            }
-        }
-        for (node.surf.children) |child| {
-            try stack.append(arena, .{
-                .surf = child.surface,
-                .row = node.row + @as(u16, @intCast(child.origin.row)),
-                .col = node.col + @as(u16, @intCast(child.origin.col)),
-            });
-        }
-    }
-    var out: std.ArrayList(u8) = .empty;
-    for (0..root.size.height) |r| {
-        if (r > 0) try out.append(arena, '\n');
-        for (0..root.size.width) |c| {
-            try out.appendSlice(arena, grid[r * root.size.width + c]);
-        }
-    }
-    return out.items;
-}
-
 test "docked core dialogs wrap option descriptions, show shortcuts and hints, and use dialog theme slots" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -2213,7 +2179,7 @@ test "docked core dialogs wrap option descriptions, show shortcuts and hints, an
     try testing.expectEqual(@as(usize, 0), modals.len);
     try testing.expectEqual(border_fg, docked.children[0].surface.buffer[0].style.fg);
 
-    const text = try flattenText(arena, docked);
+    const text = try surfaceText(arena, docked);
     try testing.expect(std.mem.find(u8, text, "\u{256d}") == null);
     try testing.expect(std.mem.find(u8, text, "\u{2570}") == null);
     try testing.expect(std.mem.find(u8, text, "\u{2502}") == null);
@@ -2242,7 +2208,7 @@ test "docked core dialogs wrap option descriptions, show shortcuts and hints, an
         _ = try press(&set, typed(&buf));
     }
     const after_type = (try set.drawDocked(ctx, owner, &custom, .beam_blink, 60, 18)).?;
-    const typed_text = try flattenText(arena, after_type);
+    const typed_text = try surfaceText(arena, after_type);
     try testing.expect(std.mem.find(u8, typed_text, "every word") != null);
     try testing.expect(std.mem.find(u8, typed_text, "stays visible.") != null);
 

@@ -767,6 +767,7 @@ test {
     _ = @import("tui/chrome.zig");
     _ = @import("tui/view/row.zig");
     _ = @import("tui/view/dialog.zig");
+    _ = @import("tui/view/Info.zig");
     _ = @import("tui/view/root.zig");
     _ = @import("tui/view/testing.zig");
     _ = @import("tui/view/text.zig");

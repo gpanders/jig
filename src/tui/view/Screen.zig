@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const View = @import("root.zig").View;
 const row_view = @import("row.zig");
 const dialog_view = @import("dialog.zig");
+const Info = @import("Info.zig");
 const view_text = @import("text.zig");
 const themes = @import("theme.zig");
 const editors = @import("../editor.zig");
@@ -28,6 +29,7 @@ animation: Animation,
 footer_rows: []const []const row_view.Segment = &.{},
 /// The open dialogs.
 dialogs: ?*dialog_view.Dialogs = null,
+info: ?*Info = null,
 /// Pending key prefix title and entries for the non-modal next-key popup.
 key_hints_prefix: []const u8 = "",
 key_hints: []const KeyHint = &.{},
@@ -212,10 +214,11 @@ pub fn animate(self: *Screen, interval_ms: ?u16) ?vxfw.Tick {
     return vxfw.Tick.in(self.io, ms, self.animation.widget()).tick;
 }
 
-/// Whether a modal dialog or the next-key popup covers the panes.
+/// Whether a modal dialog, an info box or the next-key popup covers the panes.
 fn overlaid(self: *const Screen) bool {
     const modal_open = if (self.dialogs) |set| set.hasModal() else false;
-    return modal_open or self.key_hints.len > 0;
+    const info_open = if (self.info) |info| info.isOpen() else false;
+    return modal_open or info_open or self.key_hints.len > 0;
 }
 
 fn drawTabBar(self: *Screen, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
@@ -333,6 +336,9 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         if (try self.drawKeyHints(ctx, size.width, hints_bottom)) |popup| {
             try children.append(ctx.arena, popup);
         }
+    }
+    if (self.info) |info| {
+        if (try info.draw(ctx, self.widget(), &self.theme, size)) |box| try children.append(ctx.arena, box);
     }
     if (self.dialogs) |set| try children.appendSlice(
         ctx.arena,
