@@ -2,6 +2,7 @@
   import type { AgentDetails, Usage, UsageReport } from "../protocol.ts";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
+  import { cacheHit, sumUsage } from "../usage.ts";
 
   let dialog: HTMLDialogElement;
   let loading = $state(false);
@@ -59,15 +60,9 @@
     return n.toLocaleString();
   }
 
-  function sumUsage(session: Record<string, Usage>): Usage {
-    const total: Usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
-    for (const u of Object.values(session)) {
-      total.input += u.input;
-      total.output += u.output;
-      total.cache_read += u.cache_read;
-      total.cache_write += u.cache_write;
-    }
-    return total;
+  function formatHit(usage: Usage): string | null {
+    const hit = cacheHit(usage);
+    return hit == null ? null : `${(hit * 100).toFixed(1)}%`;
   }
 
   async function copy(label: string, value: string) {
@@ -81,11 +76,13 @@
   }
 
   const totalUsage = $derived(report ? sumUsage(report.session) : null);
+  const totalHit = $derived(totalUsage ? formatHit(totalUsage) : null);
   const modelRows = $derived(
     report
       ? Object.entries(report.session).map(([name, usage]) => ({
           name,
           usage,
+          hit: formatHit(usage),
           cost: report?.costs[name] ?? null,
         }))
       : [],
@@ -211,6 +208,10 @@
           <dd class="nums">
             in {formatCount(totalUsage.input)} · out {formatCount(totalUsage.output)} · cache r {formatCount(totalUsage.cache_read)} / w {formatCount(totalUsage.cache_write)}
           </dd>
+          {#if totalHit}
+            <dt>Cache hit</dt>
+            <dd class="nums">{totalHit}</dd>
+          {/if}
 
           {#if report.cost.usd > 0}
             <dt>Cost</dt>
@@ -231,6 +232,7 @@
                 <th class="num">In</th>
                 <th class="num">Out</th>
                 <th class="num">Cache</th>
+                <th class="num">Hit</th>
                 <th class="num">Cost</th>
               </tr>
             </thead>
@@ -241,6 +243,7 @@
                   <td class="num">{formatCount(row.usage.input)}</td>
                   <td class="num">{formatCount(row.usage.output)}</td>
                   <td class="num">{formatCount(row.usage.cache_read)}</td>
+                  <td class="num">{row.hit ?? "—"}</td>
                   <td class="num">{row.cost != null ? `$${row.cost.toFixed(4)}` : "—"}</td>
                 </tr>
               {/each}
