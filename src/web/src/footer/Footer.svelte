@@ -1,7 +1,6 @@
 <script lang="ts">
   import Composer from "./Composer.svelte";
   import Jobs from "./Jobs.svelte";
-  import Queue from "./Queue.svelte";
   import { usePane } from "../context.ts";
   import { cancelReload, reloadAll } from "../stream.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
@@ -60,7 +59,6 @@
   {#if retry}
     <div class="retry">{retryText}</div>
   {/if}
-  <Queue />
   <div class="status {line.kind}">
     <span>{#if line.kind === "working"}<span class="spinner"></span>{/if}{line.text}</span>
   </div>

@@ -526,3 +526,60 @@ test("blocked session dialog stays on its own tab while highlighting tab bar and
   await until(`!paneAt(1)?.querySelector(".dialog")`);
   await until(`!document.querySelectorAll('[role="tablist"] .tab')[1]?.classList.contains("blocked")`);
 });
+
+test("queued prompts render in the transcript above jobs with submitted prompt layout", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ sleep 30")`);
+  await until(`document.querySelector('.tool .actions button[aria-label="Run in background"]')`);
+  await evaluate(`document.querySelector('.tool .actions button[aria-label="Run in background"]').click()`);
+  await until(`document.querySelector('.jobs .job')`);
+
+  await evaluate(`send(0, "$ sleep 30")`);
+  await until(`document.querySelector('.tool .actions button[aria-label="Stop"]')`);
+  await evaluate(`send(0, "> quoted note\\n\\nFollow up")`);
+  await until(`document.querySelector('main .list .user.queued')`);
+
+  const queued = await evaluate(`(() => {
+    const q = document.querySelector('main .list .user.queued');
+    const jobs = document.querySelector('footer .jobs');
+    const qr = q.getBoundingClientRect();
+    const jr = jobs.getBoundingClientRect();
+    return {
+      hasBlockquote: Boolean(q.querySelector("blockquote")),
+      aboveJobs: qr.bottom <= jr.top,
+      opacity: Number(getComputedStyle(q).opacity),
+      left: Math.round(qr.left),
+      right: Math.round(qr.right),
+      width: Math.round(qr.width),
+      height: Math.round(qr.height),
+    };
+  })()`);
+  assert.equal(queued.hasBlockquote, true);
+  assert.equal(queued.aboveJobs, true);
+  assert.ok(queued.opacity < 1);
+
+  await evaluate(`document.querySelector('.actions button.link').click()`);
+  await until(`!document.querySelector('main .list .user.queued') && [...document.querySelectorAll('main .list .user')].some((el) => el.textContent.includes("Follow up"))`);
+
+  const submitted = await evaluate(`(() => {
+    const el = [...document.querySelectorAll('main .list .user')].find((node) => node.textContent.includes("Follow up"));
+    const r = el.getBoundingClientRect();
+    return {
+      hasBlockquote: Boolean(el.querySelector("blockquote")),
+      opacity: Number(getComputedStyle(el).opacity),
+      left: Math.round(r.left),
+      right: Math.round(r.right),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
+  })()`);
+  assert.equal(submitted.hasBlockquote, true);
+  assert.equal(submitted.opacity, 1);
+  assert.equal(submitted.left, queued.left);
+  assert.equal(submitted.right, queued.right);
+  assert.equal(submitted.width, queued.width);
+  assert.equal(submitted.height, queued.height);
+
+  await evaluate(`document.querySelector('.jobs .job-actions button[aria-label="Stop"]').click()`);
+  await until(`!document.querySelector('.jobs .job')`);
+});

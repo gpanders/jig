@@ -3,6 +3,7 @@
   import { usePane } from "../context.ts";
   import { workspace } from "../stream.ts";
   import Item from "./Item.svelte";
+  import Queue from "./Queue.svelte";
 
   const pane = usePane();
   const transcript = $derived(pane.feed.transcript);
@@ -115,6 +116,7 @@
     {#if transcript.older >= 0}<div class="edge" bind:this={edge}></div>{/if}
     <div class="list" bind:this={list}>
       {#each transcript.items as item (item)}<Item {item} />{/each}
+      <Queue />
     </div>
   </main>
   {#if !atEnd}

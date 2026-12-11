@@ -1,11 +1,8 @@
 <script lang="ts">
   import Block from "../Block.svelte";
-  import { usePane } from "../context.ts";
-  import { agentNumber } from "../ids.ts";
   import { linkifyParts } from "../links.ts";
   import type { Block as ProtocolBlock } from "../protocol.ts";
   import { app } from "../state.svelte.ts";
-  import { workspace } from "../stream.ts";
   import Body from "./Body.svelte";
   import Markdown from "./Markdown.svelte";
   import type { Item } from "./model.svelte.ts";
@@ -13,54 +10,13 @@
   import Stamp from "./Stamp.svelte";
   import ToolCall from "./ToolCall.svelte";
   import ToolGroup from "./ToolGroup.svelte";
+  import UserPrompt from "./UserPrompt.svelte";
 
   let { item }: { item: Item } = $props();
-  const pane = usePane();
-
-  type UserPart = { kind: "text"; text: string } | { kind: "image"; image: { media_type: string; data: string } };
-
-  function splitUserContent(text: string, images: { media_type: string; data: string }[]): UserPart[] {
-    if (images.length === 0) return text ? [{ kind: "text", text }] : [];
-    const parts: UserPart[] = [];
-    const pattern = /\[image #\d+ [^\]]+\]/g;
-    let last = 0;
-    let imgIndex = 0;
-    for (const match of text.matchAll(pattern)) {
-      if (imgIndex >= images.length) break;
-      const start = match.index ?? 0;
-      let before = text.slice(last, start);
-      if (last > 0) before = before.replace(/^[ \t\r\n]+/, "");
-      before = before.replace(/[ \t\r\n]+$/, "");
-      if (before) parts.push({ kind: "text", text: before });
-      parts.push({ kind: "image", image: images[imgIndex++] });
-      last = start + match[0].length;
-    }
-    let tail = text.slice(last);
-    if (last > 0) tail = tail.replace(/^[ \t\r\n]+/, "");
-    if (tail) parts.push({ kind: "text", text: tail });
-    while (imgIndex < images.length) {
-      parts.push({ kind: "image", image: images[imgIndex++] });
-    }
-    return parts;
-  }
 </script>
 
 {#if item.kind === "user"}
-  <div class="user">
-    <Stamp time={item.time} />
-    {#if item.from}
-      <button class="from" title="Show this agent" onclick={() => workspace.show(pane, item.from)}
-        >From agent {agentNumber(item.from)}</button
-      >
-    {/if}
-    {#each splitUserContent(item.text, item.images) as part, index (index)}
-      {#if part.kind === "text"}
-        <div class="user-text"><Markdown text={part.text} breaks /></div>
-      {:else}
-        <img class="prompt-image" src={`data:${part.image.media_type};base64,${part.image.data}`} alt="" />
-      {/if}
-    {/each}
-  </div>
+  <UserPrompt text={item.text} images={item.images} from={item.from} time={item.time} />
 {:else if item.kind === "assistant"}
   <Reply {item} />
 {:else if item.kind === "thinking"}
@@ -122,36 +78,6 @@
 {/if}
 
 <style>
-  .user {
-    align-self: flex-end;
-    max-width: 80%;
-    background: var(--soft);
-    padding: 8px 13px;
-    border-radius: 14px;
-    overflow-wrap: anywhere;
-  }
-  .user-text {
-    overflow-wrap: anywhere;
-  }
-  .user-text :global(.md :is(p, ul, ol, blockquote, table)) { margin-bottom: .45em; }
-  .prompt-image {
-    max-width: 100%;
-    max-height: 40vh;
-    display: block;
-    margin-top: 8px;
-    border-radius: 6px;
-  }
-  .from {
-    display: block;
-    border: 0;
-    padding: 0;
-    margin-bottom: 4px;
-    background: none;
-    color: var(--muted);
-    font-size: var(--smaller);
-    text-decoration: underline;
-    cursor: pointer;
-  }
   .thinking { color: var(--muted); font-style: italic; overflow-wrap: anywhere; }
   .thinking > summary { cursor: pointer; font-style: normal; font-size: var(--small); }
   .thinking-body { margin-top: 4px; }
