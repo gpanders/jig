@@ -209,6 +209,7 @@ pub fn build(b: *std.Build) void {
     addWebUiImports(bench_test_module, web_ui);
     const bench_tests = b.addTest(.{ .root_module = bench_test_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(bench_tests).step);
+    test_step.dependOn(&b.addExecutable(.{ .name = "bench", .root_module = bench_test_module }).step);
 
     const lint_module = b.createModule(.{
         .root_source_file = b.path("lint/main.zig"),
