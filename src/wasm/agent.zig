@@ -71,7 +71,9 @@ export fn reset() void {
 
 /// Sets whether background jobs started by the agent still run.
 export fn setJobs(running: bool) void {
-    agent.has_jobs = running;
+    var buffer: [Agent.max_commands]Agent.Command = undefined;
+    var commands: Agent.Commands = .initBuffer(&buffer);
+    agent.handle(.{ .jobs_running = running }, &commands);
 }
 
 /// Handles sample event `index`. Writes the agent and the commands as JSON

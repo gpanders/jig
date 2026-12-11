@@ -5115,8 +5115,7 @@ fn stopJobs(self: *Loop, agent: *Node) void {
     self.dropInput(agent);
 }
 
-/// Applies an event that changes the state of an idle `agent` without
-/// commands.
+/// Applies an event to `agent` that must not emit commands.
 fn setFact(agent: *Node, event: Agent.Event) void {
     var buffer: [Agent.max_commands]Agent.Command = undefined;
     var out: Agent.Commands = .initBuffer(&buffer);

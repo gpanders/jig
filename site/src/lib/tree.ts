@@ -10,7 +10,7 @@ export type Agent = {
   jobs: number;
 };
 
-/** What the tree returned for a call. */
+/** Outcome returned by a tree operation. */
 export type Result =
   | null
   | { spawned: "started" | "stopping" | "agent_limit" | "depth_limit" }

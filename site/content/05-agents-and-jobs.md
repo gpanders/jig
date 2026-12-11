@@ -20,7 +20,7 @@ A model that blocks on a child loses its turn and cannot react to anything else.
 
 ## Ownership flows down the tree
 
-An agent owns every agent below it. Only an ancestor can interrupt an agent, stop it, or wait for it. Any agent can send a message to any other agent. A sibling or a cousin can message an agent, but it does not own the agent. The user is above the root, so the user owns every agent.
+An agent owns every agent below it. An agent can interrupt or stop itself and any agent below it. Only a strict ancestor can wait for an agent. Any agent can send a message to any other agent. A sibling or a cousin can message an agent, but it does not own the agent. The user is above the root, so the user owns every agent.
 
 When an agent sends a message to one of its descendants, Jig opens a job that tracks the recipient. When the recipient becomes quiescent, the job ends and the sender receives the recipient's last reply. Another message from the same sender to a busy recipient joins the open job. A message to a sibling or a cousin opens no job, and no agent waits for its result.
 
@@ -34,7 +34,7 @@ Stopping the job that tracks a recipient stops the recipient.
 
 A child agent does not end when it finishes. It becomes idle and keeps its place and its ID. A later message starts a new run of the same conversation. A parent can send the same child more work later, such as one more test.
 
-An idle child can release its conversation from memory. Jig reloads it from the journal (section 8) when the next message arrives. A large tree of idle children uses little memory.
+A quiescent child can release its conversation from memory. Jig reloads it from the journal (section 8) when the next message arrives. A large tree of quiescent children uses little memory.
 
 The core numbers agents in the order they start. An agent's ID never changes.
 
