@@ -8,11 +8,38 @@
   const connection = $derived(workspace.focused?.connection);
   const surfaceId = $derived(workspace.focused?.surface ?? null);
   const surface = $derived(surfaceId != null ? connection?.surfaces.get(surfaceId) ?? null : null);
-  const surfaceList = $derived(connection ? [...connection.surfaces.values()] : []);
+  const surfaceList = $derived(
+    connection ? [...connection.surfaces.values()].sort((a, b) => b.updated_ms - a.updated_ms) : [],
+  );
+  const openSurfaceIds = $derived(
+    new Set(workspace.panesOf().filter((pane) => pane.connection === connection && pane.surface != null).map((pane) => pane.surface!)),
+  );
   const agent = $derived(workspace.focused?.agent ?? "");
   const title = $derived(surfaceId != null ? (surface?.title || surfaceId) : (connection?.title(agent) ?? ""));
   const anyBlocked = $derived(hasBlockedSession(sidebar.live, sidebar.liveOverrides));
   let input = $state<HTMLInputElement>();
+  let surfacesOpen = $state(false);
+  let surfaceMenu = $state<HTMLDivElement>();
+
+  $effect(() => {
+    if (!surfacesOpen) return;
+    if (surfaceList.length === 0) {
+      surfacesOpen = false;
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      if (surfaceMenu && !surfaceMenu.contains(event.target as Node)) surfacesOpen = false;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") surfacesOpen = false;
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  });
 
   $effect(() => {
     const cwd = connection?.agents.get(rootId(agent))?.cwd || connection?.session?.cwd || "";
@@ -31,10 +58,16 @@
     if (surfaceId == null && connection?.session && connection.known(agent)) app.renaming = true;
   }
 
-  function openFirstSurface() {
-    if (!connection || surfaceList.length === 0) return;
-    const latest = [...surfaceList].sort((a, b) => b.updated_ms - a.updated_ms)[0];
-    workspace.openSurface(connection.root || agent, latest.id);
+  function pickSurface(id: string) {
+    if (!connection) return;
+    surfacesOpen = false;
+    workspace.showSurface(connection.root || agent, id);
+  }
+
+  function splitSurface(id: string) {
+    if (!connection) return;
+    surfacesOpen = false;
+    workspace.openSurface(connection.root || agent, id);
   }
 
   function keydown(event: KeyboardEvent) {
@@ -81,13 +114,56 @@
   {/if}
   <span class="grow"></span>
   {#if surfaceList.length > 0}
-    <button
-      class="surface-pill"
-      title={surfaceList.length === 1 ? `Show surface: ${surfaceList[0].title || surfaceList[0].id}` : `${surfaceList.length} surfaces in session`}
-      onclick={() => (surfaceList.length === 1 ? openFirstSurface() : (app.paletteOpen = true))}
-    >
-      Surfaces ({surfaceList.length})
-    </button>
+    <div class="surface-picker" bind:this={surfaceMenu}>
+      <button
+        class="surface-pill"
+        class:open={surfacesOpen}
+        aria-haspopup="menu"
+        aria-expanded={surfacesOpen}
+        title={surfaceList.length === 1 ? `Show surface: ${surfaceList[0].title || surfaceList[0].id}` : `${surfaceList.length} surfaces in session`}
+        onclick={() => (surfacesOpen = !surfacesOpen)}
+      >
+        Surfaces ({surfaceList.length})
+      </button>
+      {#if surfacesOpen}
+        <div class="surface-menu" role="menu" aria-label="Session surfaces">
+          {#each surfaceList as item (item.id)}
+            {@const itemOpen = openSurfaceIds.has(item.id)}
+            {@const itemCurrent = surfaceId === item.id}
+            <div class="surface-row">
+              <button
+                class="surface-item"
+                class:current={itemCurrent}
+                role="menuitem"
+                onclick={() => pickSurface(item.id)}
+              >
+                <span class="surface-item-head">
+                  <span class="surface-item-title">{item.title || item.id}</span>
+                  {#if itemCurrent}
+                    <span class="surface-badge">current</span>
+                  {:else if itemOpen}
+                    <span class="surface-badge">open</span>
+                  {/if}
+                </span>
+                <span class="surface-item-meta">{item.title && item.title !== item.id ? `${item.id} · ` : ""}v{item.version}</span>
+              </button>
+              {#if !itemOpen && !small.current}
+                <button
+                  class="icon-button surface-split"
+                  title={`Open "${item.title || item.id}" in a split`}
+                  aria-label={`Open ${item.title || item.id} in a split`}
+                  onclick={() => splitSurface(item.id)}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
+                  </svg>
+                </button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
   {/if}
   {#if workspace.focused}
     {#if !small.current}
@@ -154,6 +230,7 @@
   }
   .crumb::after { content: " ›"; }
   .crumb:hover { color: var(--fg); }
+  .surface-picker { position: relative; }
   .surface-pill {
     border: 1px solid var(--line);
     border-radius: 999px;
@@ -162,5 +239,64 @@
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 10%, transparent);
   }
-  .surface-pill:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  .surface-pill:hover, .surface-pill.open { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  .surface-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 40;
+    min-width: 240px;
+    max-width: 340px;
+    max-height: 60vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px;
+    background: var(--bg);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
+  }
+  .surface-row { display: flex; align-items: center; gap: 4px; }
+  .surface-item {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    border-radius: 7px;
+    padding: 6px 8px;
+    text-align: left;
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .surface-item:hover { background: var(--soft); }
+  .surface-item.current { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .surface-item-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .surface-item-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .surface-badge {
+    font-size: 11px;
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    border-radius: 999px;
+    padding: 0 6px;
+    flex-shrink: 0;
+  }
+  .surface-item-meta {
+    font-size: var(--smaller);
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .surface-split { flex-shrink: 0; }
 </style>

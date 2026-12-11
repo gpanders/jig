@@ -139,3 +139,26 @@ test("workspace save and restore preserves open surface panes", () => {
   assert.equal(panes.filter((pane) => pane.surface === "walkthrough").length, 1);
   assert.equal(panes.filter((pane) => pane.surface == null).length, 1);
 });
+
+test("workspace showSurface switches current-tab surface pane in place or splits when none is open", () => {
+  const workspace = makeWorkspace();
+  workspace.start("s1");
+  const conn = workspace.connection("s1");
+
+  conn.handle(surfaceMsg({ id: "walkthrough", title: "Loop.zig", version: 1, updated_ms: 1000 }));
+  conn.handle(surfaceMsg({ id: "diff-demo", title: "Diff", version: 1, updated_ms: 2000 }));
+  assert.equal(workspace.panesOf().length, 2);
+  const surfPane = workspace.panesOf().find((pane) => pane.surface != null)!;
+  assert.equal(surfPane.surface, "diff-demo");
+
+  workspace.showSurface("s1", "walkthrough");
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(surfPane.surface, "walkthrough");
+  assert.equal(workspace.focused?.id, surfPane.id);
+
+  workspace.close(surfPane.id);
+  assert.equal(workspace.panesOf().length, 1);
+  workspace.showSurface("s1", "diff-demo");
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(workspace.focused?.surface, "diff-demo");
+});

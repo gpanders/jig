@@ -111,7 +111,32 @@ export class Workspace {
     if (prevFocus != null && this.panes.has(prevFocus)) this.focus(prevFocus);
   }
 
-  /** Opens `surfaceId` of `sessionId` in a split beside `target` (or focuses/reuses an existing pane). */
+  /** Focuses `surfaceId` if open, reuses a current-tab surface pane in place, or opens a split. */
+  showSurface(sessionId: string, surfaceId: string) {
+    const sid = rootId(sessionId);
+    this.#dismissedSurfaces.delete(this.#surfaceKey(sid, surfaceId));
+    const connection = this.connection(sid);
+    const existing = [...this.panes.values()].find((pane) => pane.connection === connection && pane.surface === surfaceId);
+    if (existing) {
+      const tabIndex = model.tabOf(this.layout, existing.id);
+      if (tabIndex >= 0) {
+        this.layout.current = tabIndex;
+        this.focus(existing.id);
+      }
+      return;
+    }
+    const target =
+      (this.focused?.connection === connection && this.focused.surface != null ? this.focused : undefined) ??
+      this.panesOf().find((pane) => pane.connection === connection && pane.surface != null);
+    if (target) {
+      target.showSurface(surfaceId, connection);
+      this.focus(target.id);
+      return;
+    }
+    this.openSurface(sid, surfaceId);
+  }
+
+  /** Opens `surfaceId` of `sessionId` in a split beside `target` (or focuses an existing pane). */
   openSurface(sessionId: string, surfaceId: string, direction: Direction = "row", target = this.focused?.id) {
     const sid = rootId(sessionId);
     this.#dismissedSurfaces.delete(this.#surfaceKey(sid, surfaceId));

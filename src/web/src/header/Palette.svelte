@@ -88,7 +88,7 @@
       pick("Open surface", "Choose a surface", () => surfaces.map((surface) => ({
         label: surface.title || surface.id,
         hint: surface.title && surface.title !== surface.id ? `${surface.id} · v${surface.version}` : `v${surface.version}`,
-        run: () => workspace.openSurface(sid, surface.id),
+        run: () => workspace.showSurface(sid, surface.id),
       })));
       pick("Open surface in new tab", "Choose a surface for a new tab", () => surfaces.map((surface) => ({
         label: surface.title || surface.id,
