@@ -11016,6 +11016,14 @@ test "an interrupted compact action keeps the history" {
         try harness.script.waitForCount(2);
         try harness.interrupt();
         try harness.log.waitForRunEnds(2);
+        var last_ended: ?protocol.AgentState.Ended = null;
+        for (harness.log.events.items) |event| switch (event) {
+            .agent_update => |snapshot| if (snapshot.state.ended) |ended| {
+                last_ended = ended;
+            },
+            else => {},
+        };
+        try testing.expectEqual(protocol.AgentState.Ended.Reason.interrupted, last_ended.?.reason);
         try testing.expect(hasNotice(&harness, "interrupted"));
         try testing.expect(!hasNotice(&harness, "compact"));
         const used = harness.core.usageReport(harness.core.id).?;
@@ -24439,5 +24447,114 @@ test "a full-queue send failure from an ancestor without a tracker cleans up saf
         harness.script.release();
         try harness.waitQuiescent(child_id);
         try harness.waitQuiescent(harness.core.id);
+    }
+}
+
+test "cancelling a pending restart resumes a paused run and runs waking events" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, "20261202T190007-01234567", tmp.path());
+
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var restart: FailingRestart = .{ .io = io };
+        var options = testOptions(&.{});
+        options.session_id = "20261202T190007-01234567";
+        options.session_dir = tmp.dir;
+        options.registry = &registry;
+        options.restart = restart.hook();
+        options.journal = journal;
+
+        var allow_root_turn2: std.Io.Event = .unset;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a1", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"working"}, .hold = true, .prompt = "work" },
+            .{
+                .calls = &.{toolCall("e1", "echo", "{}")},
+                .finish = .tool_calls,
+                .gate = &allow_root_turn2,
+                .prompt = "go",
+            },
+            .{ .text = &.{"resumed"}, .prompt = "go" },
+            .{ .text = &.{"woke"}, .prompt = "go" },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = helpers.isActionState;
+        kinds.spawner = harness.core.spawner();
+
+        try harness.submit("go");
+        try harness.script.waitForCount(3);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        try harness.log.waitFor(.restart_pending, 1);
+
+        allow_root_turn2.set(io);
+        try harness.log.waitForState(harness.core.id, .idle);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .cancel } }));
+        try harness.script.waitForCount(4);
+        try harness.log.waitForState(harness.core.id, .idle);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        const ev = harness.core.sendPayloadFrom(
+            arena,
+            null,
+            &.{0},
+            .{ .event = .{ .source = "watcher", .text = "ping" } },
+            false,
+            true,
+        );
+        try testing.expect(!ev.is_error);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .cancel } }));
+        try harness.script.waitForCount(5);
+
+        harness.script.release();
+        try harness.waitQuiescent(harness.core.id);
+    }
+}
+
+test "an event held while no model is selected runs once a model is picked" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var options = testOptions(&.{});
+        options.models = &catalog_models;
+        options.model = null;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"woke"} }}, options);
+        defer harness.deinit();
+
+        const res = harness.core.sendPayloadFrom(
+            arena,
+            null,
+            &.{0},
+            .{ .event = .{ .source = "watcher", .text = "ready" } },
+            false,
+            true,
+        );
+        try testing.expect(!res.is_error);
+        _ = try harness.roundTrip(.{ .status = .{} });
+        try testing.expectEqual(@as(usize, 0), harness.script.count());
+
+        try testing.expectEqual(.ok, try harness.setModel("fake/a"));
+        try harness.log.waitForRunEnds(1);
+        try testing.expectEqual(@as(usize, 1), harness.script.count());
     }
 }

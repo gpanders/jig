@@ -189,26 +189,7 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
             self.events += 1;
             if (self.mayStart() and self.hasInput()) self.start(out);
         },
-        .hooks_ran => |hooks| switch (hooks) {
-            .start => {
-                assert(self.state == .starting);
-                if (self.interrupted or self.stopping) {
-                    out.appendAssumeCapacity(.{ .notice = .interrupted });
-                    return self.runEndHooks(out);
-                }
-                if (self.pausing) {
-                    self.paused_for_restart = true;
-                    self.state = .idle;
-                    return;
-                }
-                self.begin(false, out);
-            },
-            .before_end => |count| self.continueWith(count, out),
-            .end => {
-                assert(self.state == .ending);
-                self.settle(out);
-            },
-        },
+        .hooks_ran => |hooks| self.applyHooksRan(hooks, out),
         .run => |run_event| self.forward(run_event, out),
         .interrupt => |kind| self.interrupt(kind, out),
         .stop_requested => self.requestStop(),
@@ -245,14 +226,7 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
                 self.start(out);
             }
         },
-        .unpause => |resume_paused| {
-            const was_paused = self.paused_for_restart;
-            self.pausing = false;
-            self.paused_for_restart = false;
-            if (!self.mayStart()) return;
-            if (self.queued > 0) return self.start(out);
-            if (resume_paused and was_paused and self.mayRunAgain()) self.start(out);
-        },
+        .unpause => |resume_paused| self.unpause(resume_paused, out),
         .out_of_memory => switch (self.state) {
             .starting => {
                 self.out_of_memory = true;
@@ -263,6 +237,38 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
             else => unreachable,
         },
     }
+}
+
+fn applyHooksRan(self: *Agent, hooks: @FieldType(Event, "hooks_ran"), out: *Commands) void {
+    switch (hooks) {
+        .start => {
+            assert(self.state == .starting);
+            if (self.interrupted or self.stopping) {
+                out.appendAssumeCapacity(.{ .notice = .interrupted });
+                return self.runEndHooks(out);
+            }
+            if (self.pausing) {
+                self.paused_for_restart = true;
+                self.state = .idle;
+                return;
+            }
+            self.begin(false, out);
+        },
+        .before_end => |count| self.continueWith(count, out),
+        .end => {
+            assert(self.state == .ending);
+            self.settle(out);
+        },
+    }
+}
+
+fn unpause(self: *Agent, resume_paused: bool, out: *Commands) void {
+    const was_paused = self.paused_for_restart;
+    self.pausing = false;
+    self.paused_for_restart = false;
+    if (!self.mayStart()) return;
+    if (self.hasInput()) return self.start(out);
+    if (resume_paused and was_paused and self.mayRunAgain()) self.start(out);
 }
 
 fn requestStop(self: *Agent) void {
@@ -414,6 +420,7 @@ fn compactionEnded(self: *Agent, end: CompactionEnd, out: *Commands) void {
     if (end != .done) {
         if (self.queued > 0) out.appendAssumeCapacity(.return_prompts);
         self.queued = 0;
+        if (end == .out_of_memory) self.out_of_memory = true;
         self.waiting_for_user = true;
         return;
     }
@@ -731,6 +738,15 @@ test "compaction outside a run holds the agent's input until it ends" {
         .{ .{ .compaction_ended = .interrupted }, &([_]Command{.return_prompts} ++ quiesced) },
     });
     try testing.expect(interrupted.waiting_for_user);
+    try testing.expect(!interrupted.out_of_memory);
+
+    var oom: Agent = .{};
+    try expectSteps(&oom, &.{
+        .{ .compaction_started, &.{} },
+        .{ .{ .prompted = 1 }, &.{} },
+        .{ .{ .compaction_ended = .out_of_memory }, &([_]Command{.return_prompts} ++ quiesced) },
+    });
+    try testing.expect(oom.out_of_memory);
 }
 
 test "held input waits without starting a run and keeps the agent from being quiescent" {
@@ -782,6 +798,14 @@ test "unpausing starts a run for the prompts queued during a restart" {
         .{ .{ .unpause = false }, &started },
     });
     try testing.expect(!agent.pausing);
+
+    var waking_event: Agent = .{};
+    try expectSteps(&waking_event, &.{
+        .{ .pause_for_restart, &.{} },
+        .{ .event_added, &.{} },
+        .{ .{ .unpause = false }, &started },
+    });
+    try testing.expect(!waking_event.pausing);
 }
 
 test "a stop requested during a worker's step takes effect at the next interrupt" {

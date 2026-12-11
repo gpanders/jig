@@ -1747,6 +1747,7 @@ pub fn main(core: *Core, root: *Session) void {
                 };
                 if (selected) |now| self.announce(agent, now);
                 self.checkModelAgain();
+                self.wakeHeld();
             },
             .titled => |agent_id| {
                 defer core.gpa.free(agent_id);
@@ -3782,6 +3783,7 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
         defer self.core.status_lock.unlock(self.core.io);
         for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
     }
+    self.wakeHeld();
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
@@ -3789,7 +3791,6 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
         agent.resume_on_restart = false;
         self.advanceAgent(agent, .{ .unpause = resume_paused });
     }
-    if (resume_paused) self.wakeHeld();
 }
 
 fn selection(self: *Loop) Core.Selection {
@@ -3864,6 +3865,7 @@ fn replaceModels(
             self.clients.sendToAgent(self.core.gpa, each.id, .{ .usage = report });
         }
     }
+    self.wakeHeld();
     self.publish();
 }
 
@@ -3935,6 +3937,7 @@ fn pick(
         error.NoModel => .no_model,
     });
     self.announce(if (agent.len == 0) self.core.id else protocol.bareId(agent), selected);
+    self.wakeHeld();
     self.answer(reply, .done(method));
 }
 
@@ -4634,7 +4637,6 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
 /// Sends the message or event of `sending` from `sender` (null for the user)
 /// to the agent `number`.
 fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
-    const gpa = self.core.gpa;
     const arena = sending.arena;
     const target = self.agentNumbered(number) orelse return failed("there is no agent {d}", arena, .{number});
     const wakes_target = switch (sending.payload) {
@@ -4668,51 +4670,73 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
         };
     }
 
-    switch (sending.payload) {
-        .text => |raw_text| {
-            const text = gpa.dupe(u8, raw_text) catch {
-                self.cancelSendOutcome(target, outcome);
-                return .{ .failed = "out of memory" };
-            };
-            const from: []const u8 = if (sender) |by|
-                if (by != target)
-                    gpa.dupe(u8, by.id) catch {
-                        gpa.free(text);
-                        self.cancelSendOutcome(target, outcome);
-                        return .{ .failed = "out of memory" };
-                    }
-                else
-                    ""
-            else
-                "";
-            const prompt: provider.Prompt = .{ .text = text, .from = from };
-            if (!self.enqueue(target, prompt)) {
-                prompt.deinit(gpa);
-                self.cancelSendOutcome(target, outcome);
-                return failed("the queue of agent {d} is full", arena, .{number});
-            }
-            self.prompted(target);
-            if (sending.interrupt) _ = self.steer(target);
-        },
-        .event => |raw_event| {
-            if (sentEvents(target) >= Core.max_events) {
-                self.cancelSendOutcome(target, outcome);
-                return failed("the event list is full", arena, .{});
-            }
-            const given: provider.Event = .{ .source = raw_event.source, .text = raw_event.text };
-            const copy = given.dupe(gpa) catch {
-                self.cancelSendOutcome(target, outcome);
-                return .{ .failed = "out of memory" };
-            };
-            self.deliverEvent(target, .{
-                .event = copy,
-                .run_if_idle = raw_event.run_if_idle,
-                .visible = raw_event.visible,
-            });
-            if (sending.interrupt and target.events.items.len > 0) _ = self.steer(target);
-        },
-    }
+    const result = switch (sending.payload) {
+        .text => |raw_text| self.deliverText(sender, target, number, raw_text, sending, outcome),
+        .event => |raw_event| self.deliverSentEvent(target, raw_event, sending.interrupt, arena, outcome),
+    };
     if (target.machine().quiescent()) self.finishWork(target);
+    return result;
+}
+
+fn deliverText(
+    self: *Loop,
+    sender: ?*Node,
+    target: *Node,
+    number: u32,
+    raw_text: []const u8,
+    sending: *const Core.Sending,
+    outcome: Core.Sending.Outcome,
+) Core.Sending.Outcome {
+    const gpa = self.core.gpa;
+    const text = gpa.dupe(u8, raw_text) catch {
+        self.cancelSendOutcome(target, outcome);
+        return .{ .failed = "out of memory" };
+    };
+    const from: []const u8 = if (sender) |by|
+        if (by != target)
+            gpa.dupe(u8, by.id) catch {
+                gpa.free(text);
+                self.cancelSendOutcome(target, outcome);
+                return .{ .failed = "out of memory" };
+            }
+        else
+            ""
+    else
+        "";
+    const prompt: provider.Prompt = .{ .text = text, .from = from };
+    if (!self.enqueue(target, prompt)) {
+        prompt.deinit(gpa);
+        self.cancelSendOutcome(target, outcome);
+        return failed("the queue of agent {d} is full", sending.arena, .{number});
+    }
+    self.prompted(target);
+    if (sending.interrupt) _ = self.steer(target);
+    return outcome;
+}
+
+fn deliverSentEvent(
+    self: *Loop,
+    target: *Node,
+    raw_event: Core.Sending.EventPayload,
+    interrupt_now: bool,
+    arena: Allocator,
+    outcome: Core.Sending.Outcome,
+) Core.Sending.Outcome {
+    if (sentEvents(target) >= Core.max_events) {
+        self.cancelSendOutcome(target, outcome);
+        return failed("the event list is full", arena, .{});
+    }
+    const given: provider.Event = .{ .source = raw_event.source, .text = raw_event.text };
+    const copy = given.dupe(self.core.gpa) catch {
+        self.cancelSendOutcome(target, outcome);
+        return .{ .failed = "out of memory" };
+    };
+    self.deliverEvent(target, .{
+        .event = copy,
+        .run_if_idle = raw_event.run_if_idle,
+        .visible = raw_event.visible,
+    });
+    if (interrupt_now and target.events.items.len > 0) _ = self.steer(target);
     return outcome;
 }
 
@@ -5205,28 +5229,48 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
         self.dropInput(agent);
         first = .input_dropped;
     }
-    if (!agent.machine().held and self.holdsInput(agent)) setFact(agent, .{ .hold = true });
+    const held = self.holdsInput(agent);
+    if (first != .hold) {
+        if (held and !agent.machine().held) {
+            setFact(agent, .{ .hold = true });
+        } else if (!held and agent.machine().held and canUnholdBefore(first)) {
+            self.runAgentSteps(agent, .{ .hold = false });
+        }
+    }
+    self.runAgentSteps(agent, first);
+    if (agent.machine().has_jobs and !self.hasRunningJobs(agent)) {
+        var buffer: [Agent.max_commands]Agent.Command = undefined;
+        var out: Agent.Commands = .initBuffer(&buffer);
+        self.tree.handle(agent.number, .{ .jobs_running = false }, &out);
+        assert(self.executeAgent(agent, out.items) == null);
+    }
+    self.showState(agent);
+}
+
+fn canUnholdBefore(event: Agent.Event) bool {
+    return switch (event) {
+        .input_dropped, .unqueued, .interrupt, .stop_requested => false,
+        else => true,
+    };
+}
+
+fn runAgentSteps(self: *Loop, agent: *Node, initial: Agent.Event) void {
     var buffer: [Agent.max_commands]Agent.Command = undefined;
     var out: Agent.Commands = .initBuffer(&buffer);
-    var next: ?Agent.Event = first;
+    var next: ?Agent.Event = initial;
     while (next) |event| {
+        const was_active = agent.isActive();
         const was_busy = agent.machine().busy();
         if (!agent.machine().has_jobs and self.hasRunningJobs(agent)) setFact(agent, .{ .jobs_running = true });
         out.clearRetainingCapacity();
         self.tree.handle(agent.number, event, &out);
         if (!was_busy and agent.machine().busy()) self.startActivity(agent);
         next = self.executeAgent(agent, out.items);
-        if (was_busy and !agent.machine().busy()) {
+        if (was_active and !agent.isActive()) {
             self.stopActivity(agent);
             self.flushQuietEvents(agent);
         }
     }
-    if (agent.machine().has_jobs and !self.hasRunningJobs(agent)) {
-        out.clearRetainingCapacity();
-        self.tree.handle(agent.number, .{ .jobs_running = false }, &out);
-        assert(self.executeAgent(agent, out.items) == null);
-    }
-    self.showState(agent);
 }
 
 fn startActivity(self: *Loop, agent: *Node) void {
@@ -5268,9 +5312,11 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     agent.return_to = null;
     const reason: protocol.AgentState.Ended.Reason = if (agent.machine().paused_for_restart)
         .paused
+    else if (agent.machine().out_of_memory)
+        .failed
     else if (agent.machine().waiting_for_user or agent.machine().stopping)
         .interrupted
-    else if (agent.failure != null or agent.machine().out_of_memory)
+    else if (agent.failure != null)
         .failed
     else
         .completed;
@@ -5285,36 +5331,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
 fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Agent.Event {
     const core = self.core;
     for (commands, 0..) |command, index| switch (command) {
-        .run_hooks => |hooks| switch (hooks) {
-            .start => {
-                if (!core.currentRegistry().hasRunStart()) return .{ .hooks_ran = .start };
-                _ = ensureFreshPlace(agent);
-                const session = agent.session.require();
-                const args = .{ core, agent, session.notifier(), session.metadata() };
-                self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
-                return null;
-            },
-            .before_end => {
-                if (agent.machine().out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
-                    return .{ .hooks_ran = .{ .before_end = 0 } };
-                }
-                _ = ensureFreshPlace(agent);
-                const session = agent.session.require();
-                const run = session.metadata();
-                self.workers.start(core.io, workBeforeEnd, .{ core, agent, session.notifier(), run }) catch {
-                    return .{ .hooks_ran = .{ .before_end = 0 } };
-                };
-                return null;
-            },
-            .end => {
-                if (!core.currentRegistry().hasRunEnd()) return .{ .hooks_ran = .end };
-                _ = ensureFreshPlace(agent);
-                const session = agent.session.require();
-                const args = .{ core, agent, session.notifier(), session.metadata() };
-                self.workers.start(core.io, workEnd, args) catch return .{ .hooks_ran = .end };
-                return null;
-            },
-        },
+        .run_hooks => |hooks| return self.runHooks(agent, hooks),
         .show_prompts => {
             agent.hook_prompts.time = self.clock();
             for (agent.hook_prompts.items()) |prompt| {
@@ -5344,24 +5361,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             self.returnQueued(agent, false);
             self.publish();
         },
-        .notice => |problem| switch (problem) {
-            .continue_limit => {
-                const msg = std.fmt.comptimePrint(
-                    "before_run_end hooks continued a run {d} times in a row, so it ends",
-                    .{max_continues},
-                );
-                self.sendNoticeTo(agent, .info, msg);
-            },
-            .interrupted => {
-                const reason = agent.stop_reason;
-                agent.stop_reason = null;
-                defer if (reason) |text| core.gpa.free(text);
-                agent.session.require().notify(.warning, reason orelse "interrupted");
-            },
-            .out_of_memory => {
-                if (agent.parent() == null) self.sendNotice(.err, "out of memory");
-            },
-        },
+        .notice => |problem| self.executeNotice(agent, problem),
         .stop_jobs => self.stopJobs(agent),
         .quiesced => {
             _ = ensureFreshPlace(agent);
@@ -5373,6 +5373,61 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         },
     };
     return null;
+}
+
+fn runHooks(self: *Loop, agent: *Node, hooks: Agent.Hooks) ?Agent.Event {
+    const core = self.core;
+    switch (hooks) {
+        .start => {
+            if (!core.currentRegistry().hasRunStart()) return .{ .hooks_ran = .start };
+            _ = ensureFreshPlace(agent);
+            const session = agent.session.require();
+            const args = .{ core, agent, session.notifier(), session.metadata() };
+            self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
+            return null;
+        },
+        .before_end => {
+            if (agent.machine().out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
+                return .{ .hooks_ran = .{ .before_end = 0 } };
+            }
+            _ = ensureFreshPlace(agent);
+            const session = agent.session.require();
+            const run = session.metadata();
+            self.workers.start(core.io, workBeforeEnd, .{ core, agent, session.notifier(), run }) catch {
+                return .{ .hooks_ran = .{ .before_end = 0 } };
+            };
+            return null;
+        },
+        .end => {
+            if (!core.currentRegistry().hasRunEnd()) return .{ .hooks_ran = .end };
+            _ = ensureFreshPlace(agent);
+            const session = agent.session.require();
+            const args = .{ core, agent, session.notifier(), session.metadata() };
+            self.workers.start(core.io, workEnd, args) catch return .{ .hooks_ran = .end };
+            return null;
+        },
+    }
+}
+
+fn executeNotice(self: *Loop, agent: *Node, problem: Agent.Problem) void {
+    switch (problem) {
+        .continue_limit => {
+            const msg = std.fmt.comptimePrint(
+                "before_run_end hooks continued a run {d} times in a row, so it ends",
+                .{max_continues},
+            );
+            self.sendNoticeTo(agent, .info, msg);
+        },
+        .interrupted => {
+            const reason = agent.stop_reason;
+            agent.stop_reason = null;
+            defer if (reason) |text| self.core.gpa.free(text);
+            agent.session.require().notify(.warning, reason orelse "interrupted");
+        },
+        .out_of_memory => {
+            if (agent.parent() == null) self.sendNotice(.err, "out of memory");
+        },
+    }
 }
 
 fn executeRun(
@@ -5709,7 +5764,6 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     }
     agent.session.require().release();
     agent.streaming.clear(self.core.gpa);
-    self.stopActivity(agent);
     if (steered) agent.abort.reset();
     const end: Agent.CompactionEnd = if (oom) .out_of_memory else if (aborted and !steered) .interrupted else .done;
     self.advanceAgent(agent, .{ .compaction_ended = end });
