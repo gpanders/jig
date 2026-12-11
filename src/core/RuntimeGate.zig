@@ -7,6 +7,10 @@ const Latch = @import("../base/Latch.zig");
 const RefCounted = @import("../base/RefCounted.zig").RefCounted;
 const tools = @import("../tools/tools.zig");
 const Notice = @import("../protocol/protocol.zig").Notice;
+const ui_status = @import("../protocol/status.zig");
+const models = @import("../providers/models.zig");
+const provider = @import("../providers/provider.zig");
+const Journal = @import("../session/Journal.zig");
 const Core = @import("core.zig").Core;
 const Session = @import("Session.zig");
 
@@ -107,6 +111,21 @@ const vtable: tools.Runtime.VTable = .{
     .display = displayFn,
     .notify = notifyFn,
     .notify_bundle = notifyBundleFn,
+    .model_text = modelTextFn,
+    .model_list = modelListFn,
+    .agents_list = agentsListFn,
+    .agents_defs = agentsDefsFn,
+    .read_history = readHistoryFn,
+    .fill_usage = fillUsageFn,
+    .send = sendFn,
+    .vars_get = varsGetFn,
+    .vars_set = varsSetFn,
+    .vars_list = varsListFn,
+    .store_get = storeGetFn,
+    .store_set = storeSetFn,
+    .store_delete = storeDeleteFn,
+    .store_keys = storeKeysFn,
+    .store_clear = storeClearFn,
 };
 
 fn retainFn(ptr: *anyopaque) void {
@@ -151,6 +170,151 @@ fn notifyBundleFn(
     const core = self.enter() orelse return;
     defer self.leave();
     core.postNoticeBundle(agent_id, noticeKind(level), content_bundle, alert);
+}
+
+fn modelTextFn(
+    ptr: *anyopaque,
+    arena: Allocator,
+    req: provider.ChatRequest,
+) provider.ChatOutcome {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return .{ .err = "model calls are not available here" };
+    defer self.leave();
+    return core.chat(arena, req);
+}
+
+fn modelListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return &.{};
+    defer self.leave();
+    return core.listModels(arena);
+}
+
+fn agentsListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const tools.lua.AgentSummary {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return &.{};
+    defer self.leave();
+    return core.listAgents(arena);
+}
+
+fn agentsDefsFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    arena: Allocator,
+) Allocator.Error![]const tools.lua.AgentDefInfo {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return &.{};
+    defer self.leave();
+    return core.listAgentDefinitions(arena, agent_id);
+}
+
+fn readHistoryFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    arena: Allocator,
+    at: ?u32,
+    context: bool,
+) tools.lua.HistoryError!?[]const Journal.Snapshot {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return null;
+    defer self.leave();
+    return core.readHistory(arena, agent_id, at, context);
+}
+
+fn fillUsageFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    arena: Allocator,
+    status: *ui_status.Status,
+) Allocator.Error!bool {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return false;
+    defer self.leave();
+    return core.fillAgentUsage(arena, agent_id, status);
+}
+
+fn sendFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    arena: Allocator,
+    to: []const u32,
+    payload: tools.lua.SendPayload,
+    interrupt: bool,
+    allow_self: bool,
+) tools.Result {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return tools.plainResult(arena, "not sent: runtime unavailable", true);
+    defer self.leave();
+    const caller: ?[]const u8 = if (agent_id.len > 0) agent_id else core.id;
+    const mapped: Core.Sending.Payload = switch (payload) {
+        .text => |t| .{ .text = t },
+        .event => |ev| .{ .event = .{
+            .source = ev.source,
+            .text = ev.text,
+            .run_if_idle = ev.run_if_idle,
+            .visible = ev.visible,
+        } },
+    };
+    return core.sendPayloadFrom(arena, caller, to, mapped, interrupt, allow_self);
+}
+
+fn varsGetFn(ptr: *anyopaque, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return null;
+    defer self.leave();
+    const vars = core.currentVars() orelse return null;
+    return vars.get(arena, name);
+}
+
+fn varsSetFn(ptr: *anyopaque, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return;
+    defer self.leave();
+    const vars = core.currentVars() orelse return;
+    try vars.set(name, json, persist);
+}
+
+fn varsListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]u8 {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return &.{};
+    defer self.leave();
+    const vars = core.currentVars() orelse return &.{};
+    return vars.snapshot(arena);
+}
+
+fn storeGetFn(ptr: *anyopaque, arena: Allocator, key: []const u8) tools.Runtime.StoreReadError!?[]const u8 {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return error.Unavailable;
+    defer self.leave();
+    return core.store.get(arena, key);
+}
+
+fn storeSetFn(ptr: *anyopaque, key: []const u8, value_json: []const u8) tools.Runtime.StoreError!void {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return error.Unavailable;
+    defer self.leave();
+    return core.store.set(key, value_json);
+}
+
+fn storeDeleteFn(ptr: *anyopaque, key: []const u8) tools.Runtime.StoreError!bool {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return error.Unavailable;
+    defer self.leave();
+    return core.store.delete(key);
+}
+
+fn storeKeysFn(ptr: *anyopaque, arena: Allocator, prefix: ?[]const u8) tools.Runtime.StoreReadError![]const []const u8 {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return error.Unavailable;
+    defer self.leave();
+    return core.store.keys(arena, prefix);
+}
+
+fn storeClearFn(ptr: *anyopaque) tools.Runtime.StoreError!void {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return error.Unavailable;
+    defer self.leave();
+    return core.store.clear();
 }
 
 fn noticeKind(level: tools.Notify.Level) Notice.Kind {

@@ -2983,125 +2983,6 @@ pub const Core = struct {
         return items.items;
     }
 
-    /// Capabilities that `Core` exposes to the sandboxed `lua` tool.
-    pub fn luaRuntime(self: *Core) tools.lua.Runtime {
-        return .{
-            .ctx = self,
-            .store = &self.store,
-            .model_text = luaModelText,
-            .model_list = luaModelList,
-            .agents_list = luaAgentsList,
-            .agents_defs = luaAgentsDefs,
-            .read_history = luaReadHistory,
-            .fill_usage = luaFillUsage,
-            .send = luaSend,
-            .vars_get = luaVarsGet,
-            .vars_set = luaVarsSet,
-            .vars_list = luaVarsList,
-        };
-    }
-
-    fn luaVarsGet(ctx: *anyopaque, arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?[]u8 {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        const vars = self.currentVars() orelse return null;
-        return vars.get(arena, name);
-    }
-
-    fn luaVarsSet(
-        ctx: *anyopaque,
-        name: []const u8,
-        json: ?[]const u8,
-        persist: bool,
-    ) std.mem.Allocator.Error!void {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        const vars = self.currentVars() orelse return;
-        try vars.set(name, json, persist);
-    }
-
-    fn luaVarsList(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        const vars = self.currentVars() orelse return arena.alloc(u8, 0);
-        return vars.snapshot(arena);
-    }
-
-    fn luaSend(
-        ctx: *anyopaque,
-        arena: std.mem.Allocator,
-        agent: []const u8,
-        to: []const u32,
-        payload: tools.lua.SendPayload,
-        interrupt: bool,
-        allow_self: bool,
-    ) tools.Result {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        const caller: ?[]const u8 = if (agent.len > 0) agent else self.id;
-        const mapped: Sending.Payload = switch (payload) {
-            .text => |t| .{ .text = t },
-            .event => |ev| .{ .event = .{
-                .source = ev.source,
-                .text = ev.text,
-                .run_if_idle = ev.run_if_idle,
-                .visible = ev.visible,
-            } },
-        };
-        return self.sendPayloadFrom(arena, caller, to, mapped, interrupt, allow_self);
-    }
-
-    fn luaModelText(
-        ctx: *anyopaque,
-        arena: std.mem.Allocator,
-        req: provider.ChatRequest,
-    ) provider.ChatOutcome {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.chat(arena, req);
-    }
-
-    fn luaModelList(
-        ctx: *anyopaque,
-        arena: std.mem.Allocator,
-    ) std.mem.Allocator.Error![]const models.Info {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.listModels(arena);
-    }
-
-    fn luaAgentsList(
-        ctx: *anyopaque,
-        arena: std.mem.Allocator,
-    ) std.mem.Allocator.Error![]const tools.lua.AgentSummary {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.listAgents(arena);
-    }
-
-    fn luaAgentsDefs(
-        ctx: *anyopaque,
-        arena: std.mem.Allocator,
-        agent_id: []const u8,
-    ) std.mem.Allocator.Error![]const tools.lua.AgentDefInfo {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.listAgentDefinitions(arena, agent_id);
-    }
-
-    fn luaReadHistory(
-        ctx: *anyopaque,
-        arena: std.mem.Allocator,
-        agent: []const u8,
-        at: ?u32,
-        context: bool,
-    ) tools.lua.HistoryError!?[]const Journal.Snapshot {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.readHistory(arena, agent, at, context);
-    }
-
-    fn luaFillUsage(
-        ctx: *anyopaque,
-        arena: std.mem.Allocator,
-        agent: []const u8,
-        status: *ui_status.Status,
-    ) std.mem.Allocator.Error!bool {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.fillAgentUsage(arena, agent, status);
-    }
-
     /// Starts the child agents that `agent__spawn` asks for and delivers
     /// the messages that `agent__message` sends.
     pub fn spawner(self: *Core) tools.agent.Spawner {
@@ -6495,7 +6376,7 @@ test "lua tool description in provider request includes LuaLS types for offered 
     }
 }
 
-test "Core wires luaRuntime end to end across store, models, time, and read-only introspection" {
+test "Core wires tools.Runtime end to end across store, models, time, and read-only introspection" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23721,6 +23602,50 @@ test "concurrent tools.Runtime display and notify drain safely across core.stop"
     for (&workers) |*worker| worker.await(io);
 }
 
+test "retained tools.Runtime gates Lua runtime and Store calls safely after core.deinit" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var retained: tools.Runtime = undefined;
+    {
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, testOptions(&.{}));
+        defer harness.deinit();
+        const core = harness.core;
+        retained = try core.runtime(core.id).?.retain(arena);
+
+        try retained.storeSet("k", "{\"v\":1}");
+        try testing.expectEqualStrings("{\"v\":1}", (try retained.storeGet(arena, "k")).?);
+        try testing.expectEqual(@as(usize, 1), (try retained.storeKeys(arena, null)).len);
+        try retained.varsSet("flag", "true", false);
+        try testing.expectEqualStrings("true", (try retained.varsGet(arena, "flag")).?);
+        try testing.expect((try retained.agentsList(arena)).len >= 1);
+    }
+    defer retained.release();
+
+    try testing.expectError(error.Unavailable, retained.storeGet(arena, "k"));
+    try testing.expectError(error.Unavailable, retained.storeSet("k", "2"));
+    try testing.expectError(error.Unavailable, retained.storeDelete("k"));
+    try testing.expectError(error.Unavailable, retained.storeKeys(arena, null));
+    try testing.expectError(error.Unavailable, retained.storeClear());
+
+    try testing.expectEqual(@as(usize, 0), (try retained.modelList(arena)).len);
+    try testing.expectEqual(@as(usize, 0), (try retained.agentsList(arena)).len);
+    try testing.expectEqual(@as(usize, 0), (try retained.agentsDefs(arena)).len);
+    try testing.expectEqual(@as(?[]const Journal.Snapshot, null), try retained.readHistory(arena, null, false));
+    var status: ui_status.Status = .{ .model = "", .cwd = "" };
+    try testing.expect(!(try retained.fillUsage(arena, &status)));
+    try testing.expectEqual(@as(?[]u8, null), try retained.varsGet(arena, "flag"));
+    try retained.varsSet("flag", "false", false);
+    try testing.expectEqual(@as(usize, 0), (try retained.varsList(arena)).len);
+
+    const chat_out = retained.modelText(arena, .{ .system = "", .messages = &.{} });
+    try testing.expect(chat_out == .err);
+    const send_out = retained.send(arena, &.{0}, .{ .text = "hi" }, false, false);
+    try testing.expect(send_out.is_error);
+}
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();

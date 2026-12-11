@@ -57,67 +57,6 @@ pub const AgentDefInfo = struct {
 
 pub const HistoryError = error{ OutOfMemory, ReadFailed };
 
-/// Core capabilities exposed to the sandboxed `lua` tool without coupling it to `Core`.
-pub const Runtime = struct {
-    ctx: ?*anyopaque = null,
-    store: ?*Store = null,
-    model_text: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-        req: provider.ChatRequest,
-    ) provider.ChatOutcome = null,
-    model_list: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-    ) Allocator.Error![]const models.Info = null,
-    agents_list: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-    ) Allocator.Error![]const AgentSummary = null,
-    agents_defs: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-        agent_id: []const u8,
-    ) Allocator.Error![]const AgentDefInfo = null,
-    read_history: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-        agent: []const u8,
-        at: ?u32,
-        context: bool,
-    ) HistoryError!?[]const Journal.Snapshot = null,
-    fill_usage: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-        agent: []const u8,
-        status: *ui_status.Status,
-    ) Allocator.Error!bool = null,
-    send: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-        agent: []const u8,
-        to: []const u32,
-        payload: SendPayload,
-        interrupt: bool,
-        allow_self: bool,
-    ) tools.Result = null,
-    vars_get: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-        name: []const u8,
-    ) Allocator.Error!?[]u8 = null,
-    vars_set: ?*const fn (
-        ctx: *anyopaque,
-        name: []const u8,
-        json: ?[]const u8,
-        persist: bool,
-    ) Allocator.Error!void = null,
-    vars_list: ?*const fn (
-        ctx: *anyopaque,
-        arena: Allocator,
-    ) Allocator.Error![]u8 = null,
-};
-
 pub const SendPayload = union(enum) {
     text: []const u8,
     event: struct {
@@ -824,7 +763,7 @@ const ToolPool = struct {
                         @call(.auto, runPoolSlot, task_args);
                 },
                 .model => |raw_req| {
-                    const rt = self.runner.ctx.lua_runtime orelse {
+                    const rt = self.runner.ctx.runtime orelse {
                         self.queued_head += 1;
                         try replies.append(reply_arena, .{
                             .token = item.token,
@@ -832,7 +771,7 @@ const ToolPool = struct {
                         });
                         continue;
                     };
-                    if (rt.ctx == null or rt.model_text == null) {
+                    if (!rt.hasModelText()) {
                         self.queued_head += 1;
                         try replies.append(reply_arena, .{
                             .token = item.token,
@@ -958,8 +897,8 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
             );
         },
         .model => {
-            const rt = pool.runner.ctx.lua_runtime.?;
-            slot.model_outcome = rt.model_text.?(rt.ctx.?, slot.arena.allocator(), slot.model_req);
+            const rt = pool.runner.ctx.runtime.?;
+            slot.model_outcome = rt.modelText(slot.arena.allocator(), slot.model_req);
         },
     }
     pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
@@ -972,7 +911,6 @@ const Runner = struct {
     scratch: std.heap.ArenaAllocator,
     vm: *lua.Vm,
     limits: Limits,
-    store: ?*Store = null,
     output: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
     kept_lines: usize = 0,
@@ -1013,7 +951,7 @@ const Runner = struct {
         library.pushTimeTable(state, &self.ctx.io, luaTimeSleep, self);
         lua.c.lua_setfield(state, -2, "time");
 
-        lua_store.pushTable(state, &self.store);
+        lua_store.pushRuntimeTable(state, &self.ctx.runtime);
         lua.c.lua_setfield(state, -2, "store");
 
         lua.c.lua_createtable(state, 0, 3);
@@ -1252,20 +1190,12 @@ const Runner = struct {
     fn luaModelsList(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const rt = self.ctx.lua_runtime orelse {
-            lua.createArray(state, 0);
-            return 1;
-        };
-        const ctx_ptr = rt.ctx orelse {
-            lua.createArray(state, 0);
-            return 1;
-        };
-        const list_fn = rt.model_list orelse {
+        const rt = self.ctx.runtime orelse {
             lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
-        const items = list_fn(ctx_ptr, self.scratch.allocator()) catch return lua.outOfMemory(state);
+        const items = rt.modelList(self.scratch.allocator()) catch return lua.outOfMemory(state);
         library.pushModelList(state, items);
         return 1;
     }
@@ -1275,21 +1205,13 @@ const Runner = struct {
         const self = fromUpvalue(state);
         if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.get: name must be a string", .{});
         const name = lua.string(state, 1).?;
-        const rt = self.ctx.lua_runtime orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        const ctx_ptr = rt.ctx orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        const get_fn = rt.vars_get orelse {
+        const rt = self.ctx.runtime orelse {
             lua.c.lua_pushnil(state);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
         const arena = self.scratch.allocator();
-        const text = (get_fn(ctx_ptr, arena, name) catch return lua.outOfMemory(state)) orelse {
+        const text = (rt.varsGet(arena, name) catch return lua.outOfMemory(state)) orelse {
             lua.c.lua_pushnil(state);
             return 1;
         };
@@ -1315,31 +1237,21 @@ const Runner = struct {
             };
         };
         const persist = lua.parseVarOptions(state, 3, "jig.vars.set");
-        const rt = self.ctx.lua_runtime orelse return 0;
-        const ctx_ptr = rt.ctx orelse return 0;
-        const set_fn = rt.vars_set orelse return 0;
-        set_fn(ctx_ptr, name, json, persist) catch return lua.outOfMemory(state);
+        const rt = self.ctx.runtime orelse return 0;
+        rt.varsSet(name, json, persist) catch return lua.outOfMemory(state);
         return 0;
     }
 
     fn luaVarsList(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const rt = self.ctx.lua_runtime orelse {
-            lua.c.lua_createtable(state, 0, 0);
-            return 1;
-        };
-        const ctx_ptr = rt.ctx orelse {
-            lua.c.lua_createtable(state, 0, 0);
-            return 1;
-        };
-        const list_fn = rt.vars_list orelse {
+        const rt = self.ctx.runtime orelse {
             lua.c.lua_createtable(state, 0, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
         const arena = self.scratch.allocator();
-        const text = list_fn(ctx_ptr, arena) catch return lua.outOfMemory(state);
+        const text = rt.varsList(arena) catch return lua.outOfMemory(state);
         if (text.len == 0) {
             lua.c.lua_createtable(state, 0, 0);
             return 1;
@@ -1376,20 +1288,12 @@ const Runner = struct {
     fn luaAgentsList(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const rt = self.ctx.lua_runtime orelse {
-            lua.createArray(state, 0);
-            return 1;
-        };
-        const ctx_ptr = rt.ctx orelse {
-            lua.createArray(state, 0);
-            return 1;
-        };
-        const list_fn = rt.agents_list orelse {
+        const rt = self.ctx.runtime orelse {
             lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
-        const items = list_fn(ctx_ptr, self.scratch.allocator()) catch return lua.outOfMemory(state);
+        const items = rt.agentsList(self.scratch.allocator()) catch return lua.outOfMemory(state);
         lua.createArray(state, items.len);
         for (items, 1..) |agent, idx| {
             lua.push(state, .{
@@ -1412,20 +1316,12 @@ const Runner = struct {
     fn luaAgentsDefinitions(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const rt = self.ctx.lua_runtime orelse {
-            lua.createArray(state, 0);
-            return 1;
-        };
-        const ctx_ptr = rt.ctx orelse {
-            lua.createArray(state, 0);
-            return 1;
-        };
-        const defs_fn = rt.agents_defs orelse {
+        const rt = self.ctx.runtime orelse {
             lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
-        const items = defs_fn(ctx_ptr, self.scratch.allocator(), self.ctx.metadata.agent_id orelse "") catch
+        const items = rt.agentsDefs(self.scratch.allocator()) catch
             return lua.outOfMemory(state);
         lua.createArray(state, items.len);
         for (items, 1..) |def, idx| {
@@ -1466,19 +1362,11 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const opts = library.parseHistoryOptions(state, "jig.history");
-        const agent_id = self.ctx.metadata.agent_id orelse {
+        if (self.ctx.metadata.agent_id == null) {
             lua.c.lua_pushnil(state);
             return 1;
-        };
-        const rt = self.ctx.lua_runtime orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        const ctx_ptr = rt.ctx orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        const read_fn = rt.read_history orelse {
+        }
+        const rt = self.ctx.runtime orelse {
             lua.c.lua_pushnil(state);
             return 1;
         };
@@ -1493,7 +1381,7 @@ const Runner = struct {
 
         _ = self.scratch.reset(.retain_capacity);
         const scratch_alloc = self.scratch.allocator();
-        const branch = (read_fn(ctx_ptr, scratch_alloc, agent_id, at_id, opts.context) catch |err| switch (err) {
+        const branch = (rt.readHistory(scratch_alloc, at_id, opts.context) catch |err| switch (err) {
             error.OutOfMemory => return lua.outOfMemory(state),
             error.ReadFailed => return lua.raise(state, "jig.history: cannot read session history", .{}),
         }) orelse {
@@ -1514,25 +1402,17 @@ const Runner = struct {
     fn luaUsage(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const agent_id = self.ctx.metadata.agent_id orelse {
+        if (self.ctx.metadata.agent_id == null) {
             lua.c.lua_pushnil(state);
             return 1;
-        };
-        const rt = self.ctx.lua_runtime orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        const ctx_ptr = rt.ctx orelse {
-            lua.c.lua_pushnil(state);
-            return 1;
-        };
-        const fill_fn = rt.fill_usage orelse {
+        }
+        const rt = self.ctx.runtime orelse {
             lua.c.lua_pushnil(state);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
         var status: ui_status.Status = .{ .model = "", .cwd = "" };
-        const found = fill_fn(ctx_ptr, self.scratch.allocator(), agent_id, &status) catch
+        const found = rt.fillUsage(self.scratch.allocator(), &status) catch
             return lua.outOfMemory(state);
         if (!found) {
             lua.c.lua_pushnil(state);
@@ -1547,9 +1427,8 @@ const Runner = struct {
         call_arena: Allocator,
         raw_req: provider.ChatRequest,
     ) Allocator.Error!provider.ChatOutcome {
-        const rt = self.ctx.lua_runtime orelse return .{ .err = "model calls are not available here" };
-        const ctx_ptr = rt.ctx orelse return .{ .err = "model calls are not available here" };
-        const text_fn = rt.model_text orelse return .{ .err = "model calls are not available here" };
+        const rt = self.ctx.runtime orelse return .{ .err = "model calls are not available here" };
+        if (!rt.hasModelText()) return .{ .err = "model calls are not available here" };
         if (self.model_calls_made >= self.limits.model_calls) {
             const msg = try call_arena.print(
                 "model call limit reached ({d} calls per script)",
@@ -1562,7 +1441,7 @@ const Runner = struct {
         req.agent = self.ctx.metadata.agent_id;
         req.abort = self.ctx.abort;
         req.cancel = null;
-        return text_fn(ctx_ptr, call_arena, req);
+        return rt.modelText(call_arena, req);
     }
 
     fn luaTimeSleep(raw: ?lua.State) callconv(.c) c_int {
@@ -1615,21 +1494,17 @@ const Runner = struct {
             pushResultTriple(state, call_arena, tools.plainResult(call_arena, msg, true));
             return 3;
         }
-        const rt = self.ctx.lua_runtime orelse {
+        const rt = self.ctx.runtime orelse {
             pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
             return 3;
         };
-        const ctx_ptr = rt.ctx orelse {
-            pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: runtime unavailable", true));
-            return 3;
-        };
-        const send_fn = rt.send orelse {
+        if (!rt.hasSend()) {
             pushResultTriple(state, call_arena, tools.plainResult(call_arena, "not sent: unavailable", true));
             return 3;
-        };
+        }
         self.calls_made += 1;
         const allow_self = payload == .event;
-        const result = send_fn(ctx_ptr, call_arena, agent_id, to, payload, interrupt, allow_self);
+        const result = rt.send(call_arena, to, payload, interrupt, allow_self);
         pushResultTriple(state, call_arena, result);
         return 3;
     }
@@ -2683,7 +2558,6 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         .scratch = .init(backing_gpa),
         .vm = vm,
         .limits = limits,
-        .store = if (run_ctx.lua_runtime) |rt| rt.store else null,
         .offered_tools = try collectOfferedTools(arena, backing_gpa, run_ctx),
     };
     defer runner.scratch.deinit();
@@ -5070,8 +4944,8 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
 
         fn send(
             raw: *anyopaque,
-            call_arena: Allocator,
             agent: []const u8,
+            call_arena: Allocator,
             to: []const u32,
             payload: SendPayload,
             interrupt: bool,
@@ -5121,7 +4995,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     var ctx = dir.context();
     ctx.metadata.agent_id = "sess/2";
     ctx.lua = .{ .calls = 3, .output_bytes = 64 };
-    ctx.lua_runtime = .{ .ctx = &stub, .send = Stub.send };
+    ctx.runtime = .{ .ptr = &stub, .agent_id = "sess/2", .vtable = &.{ .send = Stub.send } };
 
     const ok_args = try std.json.Stringify.valueAlloc(arena, .{
         .script =
@@ -5284,12 +5158,12 @@ test "lua tool rejects non-finite or negative timeouts, guards backtracking patt
     try testing.expect(host_counter.peak.load(.acquire) < 128 * 1024);
     try testing.expect(gpa_counter.peak.load(.acquire) < 900 * 1024);
 
-    // 4) tools.Context.snapshot preserves lua_runtime for background lua jobs.
     var sentinel: u8 = 42;
     var snap_ctx = dir.context();
-    snap_ctx.lua_runtime = .{ .ctx = &sentinel };
-    const snap = try snap_ctx.snapshot(arena);
-    try testing.expectEqual(@as(?*anyopaque, &sentinel), snap.lua_runtime.?.ctx);
+    snap_ctx.runtime = .{ .ptr = &sentinel, .vtable = &.{} };
+    var snap = try snap_ctx.snapshot(arena);
+    defer snap.release();
+    try testing.expectEqual(@as(?*anyopaque, &sentinel), snap.runtime.?.ptr);
 }
 
 test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel interruptible sleep" {
@@ -5466,7 +5340,7 @@ test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
 
     var ctx = dir.context();
     ctx.gpa = testing.allocator;
-    ctx.lua_runtime = .{ .store = &store };
+    ctx.runtime = tools.Runtime.fromStore(&store);
 
     // Call 1 stores structured data and a reusable Lua helper string.
     const first = try execute(ctx, arena, .{
@@ -5508,7 +5382,7 @@ test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
     defer reloaded.deinit();
     var ctx2 = dir.context();
     ctx2.gpa = testing.allocator;
-    ctx2.lua_runtime = .{ .store = &reloaded };
+    ctx2.runtime = tools.Runtime.fromStore(&reloaded);
     const third = try execute(ctx2, arena, .{
         .script = .{ .value =
         \\local helper = assert(load(jig.store.get("lib/math_util"), "=lib/math_util", "t"))()
@@ -5588,11 +5462,13 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
     var ctx = dir.context();
     ctx.gpa = testing.allocator;
     ctx.lua.model_calls = 3;
-    ctx.lua.calls = 0; // model calls use model_calls budget, not tool calls budget
-    ctx.lua_runtime = .{
-        .ctx = &fake,
-        .model_text = FakeModels.text,
-        .model_list = FakeModels.list,
+    ctx.lua.calls = 0;
+    ctx.runtime = .{
+        .ptr = &fake,
+        .vtable = &.{
+            .model_text = FakeModels.text,
+            .model_list = FakeModels.list,
+        },
     };
 
     const out = try execute(ctx, arena, .{
@@ -5660,7 +5536,7 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
             return list;
         }
 
-        fn agentsDefs(_: *anyopaque, a: Allocator, _: []const u8) Allocator.Error![]const AgentDefInfo {
+        fn agentsDefs(_: *anyopaque, _: []const u8, a: Allocator) Allocator.Error![]const AgentDefInfo {
             const tools_slice = try a.alloc([]const u8, 2);
             tools_slice[0] = "read";
             tools_slice[1] = "lua";
@@ -5677,8 +5553,8 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
 
         fn readHistory(
             _: *anyopaque,
-            a: Allocator,
             _: []const u8,
+            a: Allocator,
             _: ?u32,
             _: bool,
         ) HistoryError!?[]const Journal.Snapshot {
@@ -5690,8 +5566,8 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
 
         fn fillUsage(
             _: *anyopaque,
-            _: Allocator,
             _: []const u8,
+            _: Allocator,
             status: *ui_status.Status,
         ) Allocator.Error!bool {
             status.usage = .{ .input = 100, .output = 40, .cache_read = 20 };
@@ -5726,12 +5602,15 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         .model_calls = 12,
         .store_bytes = 1024 * 1024,
     };
-    ctx.lua_runtime = .{
-        .ctx = &sentinel,
-        .agents_list = FakeRuntime.agentsList,
-        .agents_defs = FakeRuntime.agentsDefs,
-        .read_history = FakeRuntime.readHistory,
-        .fill_usage = FakeRuntime.fillUsage,
+    ctx.runtime = .{
+        .ptr = &sentinel,
+        .agent_id = "sess-1/2",
+        .vtable = &.{
+            .agents_list = FakeRuntime.agentsList,
+            .agents_defs = FakeRuntime.agentsDefs,
+            .read_history = FakeRuntime.readHistory,
+            .fill_usage = FakeRuntime.fillUsage,
+        },
     };
 
     const out = try execute(ctx, arena, .{
@@ -5843,11 +5722,13 @@ test "lua script reads, writes, persists, and lists session vars via jig.vars" {
 
     var ctx = dir.context();
     ctx.gpa = testing.allocator;
-    ctx.lua_runtime = .{
-        .ctx = &fake,
-        .vars_get = FakeVars.get,
-        .vars_set = FakeVars.set,
-        .vars_list = FakeVars.list,
+    ctx.runtime = .{
+        .ptr = &fake,
+        .vtable = &.{
+            .vars_get = FakeVars.get,
+            .vars_set = FakeVars.set,
+            .vars_list = FakeVars.list,
+        },
     };
 
     const out = try execute(ctx, arena, .{

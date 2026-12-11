@@ -1418,7 +1418,6 @@ fn callContext(
         .progress = if (hidden) null else self.progressSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),
         .lua = core.currentLua(),
-        .lua_runtime = core.luaRuntime(),
         .spill = self.core.spill,
         .metadata = run,
     };
