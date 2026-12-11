@@ -151,37 +151,61 @@ pub const Http = struct {
         };
     }
 
-    fn receiveAs(
+    const PreparedRequest = struct {
+        uri: std.Uri,
+        placement: models.CredentialHeader,
+        owned_token: ?auth.Pending.OwnedResult = null,
+        credential: ?[]const u8 = null,
+        cred_index: ?usize = null,
+        headers: std.ArrayList(std.http.Header) = .empty,
+
+        fn deinit(self: *PreparedRequest, gpa: Allocator) void {
+            self.headers.deinit(gpa);
+            if (self.credential) |value| gpa.free(value);
+            if (self.owned_token) |t| t.deinit(gpa);
+            self.* = undefined;
+        }
+    };
+
+    const SendMeta = struct {
+        started: std.Io.Timestamp,
+        ttfb_ms: i64,
+        reused: bool,
+        retry_after: ?u64,
+        status: std.http.Status,
+    };
+
+    const EventHandler = struct {
+        ctx: *anyopaque,
+        applyFn: *const fn (ctx: *anyopaque, data: []const u8, out: provider.StreamSink) provider.StreamError!bool,
+    };
+
+    fn prepareRequest(
         self: *Http,
-        comptime api: type,
         request: provider.Request,
-        out: provider.StreamSink,
+        api_headers: []const std.http.Header,
+        default_placement: models.CredentialHeader,
         abort: *Latch,
         diagnostics: *Diagnostics,
-        progress: *Progress,
-        chain: ChainOf(api),
-    ) provider.StreamError!provider.Finish {
+    ) provider.StreamError!PreparedRequest {
         const uri: std.Uri = if (request.model.url.len > 0)
             std.Uri.parse(
                 request.model.url,
             ) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
         else
             self.uri;
-        var owned_token: ?auth.Pending.OwnedResult = null;
-        defer if (owned_token) |t| t.deinit(self.gpa);
-        var credential: ?[]const u8 = null;
-        defer if (credential) |value| self.gpa.free(value);
-        var cred_index: ?usize = null;
-        var headers: std.ArrayList(std.http.Header) = .empty;
-        defer headers.deinit(self.gpa);
-        try headers.append(self.gpa, .{ .name = "accept", .value = "text/event-stream" });
-        for (api.headers) |header| {
-            if (!self.given(header.name)) try headers.append(self.gpa, header);
+        var prep: PreparedRequest = .{
+            .uri = uri,
+            .placement = self.options.credential_header orelse default_placement,
+        };
+        errdefer prep.deinit(self.gpa);
+        try prep.headers.append(self.gpa, .{ .name = "accept", .value = "text/event-stream" });
+        for (api_headers) |header| {
+            if (!self.given(header.name)) try prep.headers.append(self.gpa, header);
         }
-        const placement = self.options.credential_header orelse api.credential_header;
         const resolved_token: ?[]const u8 = if (self.options.pending_token) |pending| blk: {
-            owned_token = try pending.resolveOrAbort(self.gpa, self.io, abort);
-            switch (owned_token.?.result) {
+            prep.owned_token = try pending.resolveOrAbort(self.gpa, self.io, abort);
+            switch (prep.owned_token.?.result) {
                 .token => |tok| break :blk tok,
                 .problem => |reason| {
                     diagnostics.retryable = false;
@@ -193,38 +217,30 @@ pub const Http = struct {
             }
         } else self.options.token;
         if (resolved_token) |token| if (token.len > 0) {
-            if (!self.given(placement.name)) {
-                credential = try formatCredential(self.gpa, placement, token);
-                cred_index = headers.items.len;
-                try headers.append(self.gpa, .{ .name = placement.name, .value = credential.? });
+            if (!self.given(prep.placement.name)) {
+                prep.credential = try formatCredential(self.gpa, prep.placement, token);
+                prep.cred_index = prep.headers.items.len;
+                try prep.headers.append(self.gpa, .{ .name = prep.placement.name, .value = prep.credential.? });
             }
         };
-        try headers.appendSlice(self.gpa, self.options.headers);
+        try prep.headers.appendSlice(self.gpa, self.options.headers);
         if (self.options.session_header) |header| if (request.session_id.len > 0 and !self.given(header)) {
-            try headers.append(self.gpa, .{ .name = header, .value = request.session_id });
+            try prep.headers.append(self.gpa, .{ .name = header, .value = request.session_id });
         };
-        var body: std.Io.Writer.Allocating = .init(self.gpa);
-        defer body.deinit();
-        {
-            const span = trace.begin("http.body");
-            defer span.end();
-            var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
-            defer scratch_state.deinit();
-            const scratch = scratch_state.allocator();
-            if (comptime chains(api)) {
-                chain.identify(if (request.model.url.len > 0) request.model.url else self.options.url, headers.items);
-                api.writeChainedBody(scratch, &body.writer, request, chain) catch return error.OutOfMemory;
-                if (chain.store) for (api.chain_headers) |header| {
-                    if (!self.given(header.name)) try headers.append(self.gpa, header);
-                };
-            } else {
-                api.writeBody(scratch, &body.writer, request) catch return error.OutOfMemory;
-            }
-        }
-        trace.count("http.body_bytes", body.written().len);
+        return prep;
+    }
 
-        var req: http_client.Request = undefined;
-        var response: http_client.Response = undefined;
+    fn sendWithRefresh(
+        self: *Http,
+        req: *http_client.Request,
+        response: *http_client.Response,
+        prep: *PreparedRequest,
+        model_name: []const u8,
+        body: []u8,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError!SendMeta {
         var started = std.Io.Clock.awake.now(self.io);
         var refreshed = false;
         while (true) {
@@ -234,14 +250,14 @@ pub const Http = struct {
                 defer span.end();
                 if (abort.isSet()) return error.Aborted;
                 progress.mark(self.io);
-                log.debug("request_start model={s} body_bytes={d}", .{ request.model.name, body.written().len });
+                log.debug("request_start model={s} body_bytes={d}", .{ model_name, body.len });
                 self.send(
-                    &req,
-                    &response,
-                    uri,
-                    body.written(),
-                    headers.items,
-                ) catch |err| return logSendError(request.model.name, err, diagnostics, self.io, started);
+                    req,
+                    response,
+                    prep.uri,
+                    body,
+                    prep.headers.items,
+                ) catch |err| return logSendError(model_name, err, diagnostics, self.io, started);
                 progress.mark(self.io);
             }
             if (response.head.status != .unauthorized or refreshed) break;
@@ -249,10 +265,10 @@ pub const Http = struct {
             if (!pending.canRefresh(self.io)) break;
             refreshed = true;
             req.deinit();
-            const failed_gen = if (owned_token) |t| t.generation else 0;
+            const failed_gen = if (prep.owned_token) |t| t.generation else 0;
             const next = try pending.refreshOrAbort(self.gpa, self.io, failed_gen, abort);
-            if (owned_token) |prev| prev.deinit(self.gpa);
-            owned_token = next;
+            if (prep.owned_token) |prev| prev.deinit(self.gpa);
+            prep.owned_token = next;
             switch (next.result) {
                 .problem => |reason| {
                     diagnostics.retryable = false;
@@ -261,68 +277,198 @@ pub const Http = struct {
                         .{ pending.provider, reason },
                     );
                 },
-                .token => |tok| if (tok.len > 0 and !self.given(placement.name)) {
-                    const next_cred = try formatCredential(self.gpa, placement, tok);
-                    if (credential) |old| self.gpa.free(old);
-                    credential = next_cred;
-                    if (cred_index) |idx| {
-                        headers.items[idx].value = next_cred;
+                .token => |tok| if (tok.len > 0 and !self.given(prep.placement.name)) {
+                    const next_cred = try formatCredential(self.gpa, prep.placement, tok);
+                    if (prep.credential) |old| self.gpa.free(old);
+                    prep.credential = next_cred;
+                    if (prep.cred_index) |idx| {
+                        prep.headers.items[idx].value = next_cred;
                     } else {
-                        cred_index = headers.items.len;
-                        try headers.append(self.gpa, .{ .name = placement.name, .value = next_cred });
+                        prep.cred_index = prep.headers.items.len;
+                        try prep.headers.append(self.gpa, .{ .name = prep.placement.name, .value = next_cred });
                     }
                 },
             }
         }
+        return .{
+            .started = started,
+            .ttfb_ms = started.untilNow(self.io, .awake).toMilliseconds(),
+            .reused = req.reused,
+            .retry_after = retryAfter(response.head),
+            .status = response.head.status,
+        };
+    }
+
+    fn handleErrorResponse(
+        self: *Http,
+        req: *http_client.Request,
+        response: *http_client.Response,
+        reader: *std.Io.Reader,
+        model_name: []const u8,
+        meta: SendMeta,
+        diagnostics: *Diagnostics,
+        chain: ?*chaining.Chain,
+        rejects_previous: ?*const fn (std.http.Status, std.json.Value) bool,
+    ) provider.StreamError {
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var error_buffer: [max_error_bytes]u8 = undefined;
+        const raw = error_buffer[0 .. reader.readSliceShort(
+            &error_buffer,
+        ) catch return logSendError(model_name, bodyError(req, response), diagnostics, self.io, meta.started)];
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
+        if (chain) |c| if (rejects_previous) |rejects| if (value) |parsed| {
+            c.rejected = c.previous.len > 0 and rejects(meta.status, parsed);
+        };
+        const message = if (value) |parsed|
+            errorMessage(arena, parsed) catch return error.OutOfMemory
+        else
+            cleanErrorBody(arena, meta.status, raw) catch return error.OutOfMemory;
+        const overflow = contextOverflow(meta.status, raw);
+        diagnostics.retryable = !overflow and isRetryableStatus(meta.status);
+        const retry_after_ms: ?u64 = if (meta.retry_after) |seconds|
+            seconds *| std.time.ms_per_s
+        else
+            retryAfterFromBody(meta.status, value, message);
+        diagnostics.retry_after_ms = retry_after_ms;
+        log.warn(
+            "request_http_error model={s} status={d} retryable={} overflow={} retry_after_ms={?d}" ++
+                " ttfb_ms={d} reused={}",
+            .{
+                model_name,
+                @backingInt(meta.status),
+                diagnostics.retryable,
+                overflow,
+                retry_after_ms,
+                meta.ttfb_ms,
+                meta.reused,
+            },
+        );
+        if (meta.retry_after) |seconds| {
+            return diagnostics.fail(
+                "HTTP {d} (retry after {d}s): {s}",
+                .{ @backingInt(meta.status), seconds, message },
+            );
+        }
+        const failure = diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(meta.status), message });
+        return if (overflow) error.ContextOverflow else failure;
+    }
+
+    fn readEventStream(
+        self: *Http,
+        req: *http_client.Request,
+        response: *http_client.Response,
+        reader: *std.Io.Reader,
+        model_name: []const u8,
+        meta: SendMeta,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+        handler: EventHandler,
+        out: provider.StreamSink,
+    ) provider.StreamError!void {
+        var events: sse.Events = .{};
+        defer events.deinit(self.gpa);
+        while (true) {
+            const text = (events.readLine(
+                self.gpa,
+                reader,
+            ) catch |err| return logStreamError(
+                model_name,
+                err,
+                req,
+                response,
+                diagnostics,
+                self.io,
+                meta.started,
+                meta.reused,
+            )) orelse break;
+            progress.mark(self.io);
+            const data = (events.apply(
+                self.gpa,
+                text,
+            ) catch |err| return logStreamError(
+                model_name,
+                err,
+                req,
+                response,
+                diagnostics,
+                self.io,
+                meta.started,
+                meta.reused,
+            )) orelse continue;
+            if (data.len == 0) continue;
+            if (abort.isSet()) return error.Aborted;
+            if (try handler.applyFn(handler.ctx, data, out)) {
+                response.drainBuffered(reader);
+                break;
+            }
+        }
+        if (abort.isSet()) return error.Aborted;
+    }
+
+    fn receiveAs(
+        self: *Http,
+        comptime api: type,
+        request: provider.Request,
+        out: provider.StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+        chain: ChainOf(api),
+    ) provider.StreamError!provider.Finish {
+        var prep = try self.prepareRequest(request, api.headers, api.credential_header, abort, diagnostics);
+        defer prep.deinit(self.gpa);
+        var body: std.Io.Writer.Allocating = .init(self.gpa);
+        defer body.deinit();
+        {
+            const span = trace.begin("http.body");
+            defer span.end();
+            var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch_state.deinit();
+            const scratch = scratch_state.allocator();
+            if (comptime chains(api)) {
+                chain.identify(
+                    if (request.model.url.len > 0) request.model.url else self.options.url,
+                    prep.headers.items,
+                );
+                api.writeChainedBody(scratch, &body.writer, request, chain) catch return error.OutOfMemory;
+                if (chain.store) for (api.chain_headers) |header| {
+                    if (!self.given(header.name)) try prep.headers.append(self.gpa, header);
+                };
+            } else {
+                api.writeBody(scratch, &body.writer, request) catch return error.OutOfMemory;
+            }
+        }
+        trace.count("http.body_bytes", body.written().len);
+
+        var req: http_client.Request = undefined;
+        var response: http_client.Response = undefined;
+        const meta = try self.sendWithRefresh(
+            &req,
+            &response,
+            &prep,
+            request.model.name,
+            body.written(),
+            abort,
+            diagnostics,
+            progress,
+        );
         defer req.deinit();
-        const ttfb_ms = started.untilNow(self.io, .awake).toMilliseconds();
-        const reused = req.reused;
-        const retry_after = retryAfter(response.head);
-        const status = response.head.status;
         var transfer_buffer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
-
-        if (status.class() != .success) {
-            var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            var error_buffer: [max_error_bytes]u8 = undefined;
-            const raw = error_buffer[0 .. reader.readSliceShort(
-                &error_buffer,
-            ) catch return logSendError(request.model.name, bodyError(&req, &response), diagnostics, self.io, started)];
-            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
-            if (comptime chains(api)) if (value) |parsed| {
-                chain.rejected = chain.previous.len > 0 and api.rejectsPrevious(status, parsed);
-            };
-            const message = if (value) |parsed| try errorMessage(
-                arena,
-                parsed,
-            ) else try cleanErrorBody(arena, status, raw);
-            const overflow = contextOverflow(status, raw);
-            diagnostics.retryable = !overflow and isRetryableStatus(status);
-            const retry_after_ms: ?u64 = if (retry_after) |seconds|
-                seconds *| std.time.ms_per_s
-            else
-                retryAfterFromBody(status, value, message);
-            diagnostics.retry_after_ms = retry_after_ms;
-            log.warn(
-                "request_http_error model={s} status={d} retryable={} overflow={} retry_after_ms={?d}" ++
-                    " ttfb_ms={d} reused={}",
-                .{
-                    request.model.name,
-                    @backingInt(status),
-                    diagnostics.retryable,
-                    overflow,
-                    retry_after_ms,
-                    ttfb_ms,
-                    reused,
-                },
+        if (meta.status.class() != .success) {
+            return self.handleErrorResponse(
+                &req,
+                &response,
+                reader,
+                request.model.name,
+                meta,
+                diagnostics,
+                if (comptime chains(api)) chain else null,
+                if (comptime chains(api)) api.rejectsPrevious else null,
             );
-            if (retry_after) |seconds| {
-                return diagnostics.fail("HTTP {d} (retry after {d}s): {s}", .{ @backingInt(status), seconds, message });
-            }
-            const failure = diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
-            return if (overflow) error.ContextOverflow else failure;
         }
 
         const stream_span = trace.begin("http.stream");
@@ -333,57 +479,36 @@ pub const Http = struct {
         if (comptime @hasField(api.Parser, "strict_tools")) {
             if (api.stripsStrictNulls(request.model)) parser.strict_tools = request.tools;
         }
-        // A reply that fails or is aborted part way was billed too.
         defer parser.usage.report(out);
-        var events: sse.Events = .{};
-        defer events.deinit(self.gpa);
-        while (true) {
-            const text = (events.readLine(
-                self.gpa,
-                reader,
-            ) catch |err| return logStreamError(
-                request.model.name,
-                err,
-                &req,
-                &response,
-                diagnostics,
-                self.io,
-                started,
-                reused,
-            )) orelse break;
-            progress.mark(self.io);
-            const data = (events.apply(
-                self.gpa,
-                text,
-            ) catch |err| return logStreamError(
-                request.model.name,
-                err,
-                &req,
-                &response,
-                diagnostics,
-                self.io,
-                started,
-                reused,
-            )) orelse continue;
-            if (data.len == 0) continue;
-            if (abort.isSet()) return error.Aborted;
-            if (try parser.apply(data, out)) {
-                response.drainBuffered(reader);
-                break;
+        const Apply = struct {
+            fn call(ctx: *anyopaque, data: []const u8, sink: provider.StreamSink) provider.StreamError!bool {
+                const p: *api.Parser = @ptrCast(@alignCast(ctx));
+                return p.apply(data, sink);
             }
-        }
-        if (abort.isSet()) return error.Aborted;
+        };
+        try self.readEventStream(
+            &req,
+            &response,
+            reader,
+            request.model.name,
+            meta,
+            abort,
+            diagnostics,
+            progress,
+            .{ .ctx = &parser, .applyFn = Apply.call },
+            out,
+        );
         const finish = try parser.end(out);
         log.info(
             "request_done model={s} status={d} finish={t} ttfb_ms={d} total_ms={d} body_bytes={d} reused={}",
             .{
                 request.model.name,
-                @backingInt(status),
+                @backingInt(meta.status),
                 finish,
-                ttfb_ms,
-                started.untilNow(self.io, .awake).toMilliseconds(),
+                meta.ttfb_ms,
+                meta.started.untilNow(self.io, .awake).toMilliseconds(),
                 body.written().len,
-                reused,
+                meta.reused,
             },
         );
         return finish;

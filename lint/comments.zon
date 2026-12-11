@@ -33,7 +33,7 @@
         .{ .path = "providers/config.zig", .lines = 10 },
         .{ .path = "providers/fake.zig", .lines = 2 },
         .{ .path = "providers/gemini.zig", .lines = 5 },
-        .{ .path = "providers/http.zig", .lines = 7 },
+        .{ .path = "providers/http.zig", .lines = 6 },
         .{ .path = "providers/models.zig", .lines = 2 },
         .{ .path = "providers/openai_responses.zig", .lines = 16 },
         .{ .path = "sandbox/denials.zig", .lines = 4 },
