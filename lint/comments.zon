@@ -13,7 +13,7 @@
         .{ .path = "core/core.zig", .lines = 88 },
         .{ .path = "core/replay.zig", .lines = 4 },
         .{ .path = "lua/LuaActor.zig", .lines = 4 },
-        .{ .path = "lua/extension.zig", .lines = 50 },
+        .{ .path = "lua/extension.zig", .lines = 48 },
         .{ .path = "lua/library.zig", .lines = 6 },
         .{ .path = "lua/lua.zig", .lines = 7 },
         .{ .path = "main.zig", .lines = 7 },

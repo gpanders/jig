@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const auth = @import("../providers/auth.zig");
 const Core = @import("../core/core.zig").Core;
+const Surfaces = @import("../core/core.zig").Surfaces;
 const compaction = @import("../core/compaction.zig");
 const agents = @import("../prompt/agents.zig");
 const config = @import("../providers/config.zig");
@@ -23,6 +24,7 @@ const shims = @import("../sandbox/shims.zig");
 const runtime = @import("../runtime/runtime.zig");
 const Store = @import("../session/Store.zig");
 const lua_store = @import("store.zig");
+const lua_ui = @import("ui.zig");
 const tools = @import("../tools/tools.zig");
 const ui_status = @import("../protocol/status.zig");
 const dialogs = @import("../protocol/dialog.zig");
@@ -53,6 +55,13 @@ pub const functions = .{
     .{ "usage", usage },
     .{ "after", after },
     .{ "every", every },
+};
+
+/// The functions of the `jig.ui.surfaces` table.
+pub const ui_surfaces_functions = .{
+    .{ "set", uiSurfacesSet },
+    .{ "get", uiSurfacesGet },
+    .{ "list", uiSurfacesList },
 };
 
 /// The functions of the `jig.ui` table.
@@ -415,6 +424,20 @@ pub const Host = struct {
             handler: dialogs.Handler,
         ) Allocator.Error!u32 = null,
         close_dialog: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+        surfaces_set: ?*const fn (
+            ctx: *anyopaque,
+            id: []const u8,
+            spec: ?tools.Runtime.SurfaceSpec,
+        ) anyerror!void = null,
+        surfaces_get: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            id: []const u8,
+        ) Allocator.Error!?protocol.Surface = null,
+        surfaces_list: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+        ) Allocator.Error![]const protocol.Surface = null,
         fill_usage: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -462,6 +485,9 @@ pub const Host = struct {
                 .stop = runStop,
                 .open_dialog = runOpenDialog,
                 .close_dialog = closeDialog,
+                .surfaces_set = surfacesSet,
+                .surfaces_get = surfacesGet,
+                .surfaces_list = surfacesList,
                 .fill_usage = fillUsage,
                 .fill_agent_usage = fillAgentUsage,
                 .agent_metadata = getAgentMetadata,
@@ -610,6 +636,30 @@ pub const Host = struct {
 
         fn closeDialog(ctx: *anyopaque, id: u32) void {
             coreOf(ctx).closeDialog(id);
+        }
+
+        fn surfacesSet(ctx: *anyopaque, id: []const u8, spec: ?tools.Runtime.SurfaceSpec) anyerror!void {
+            if (spec) |s| {
+                try coreOf(ctx).setSurface(.{
+                    .id = id,
+                    .agent = "",
+                    .title = s.title,
+                    .parts = s.parts,
+                    .data = s.data,
+                    .actions = s.actions,
+                    .persist = s.persist,
+                });
+            } else {
+                _ = try coreOf(ctx).removeSurface(id);
+            }
+        }
+
+        fn surfacesGet(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+            return coreOf(ctx).getSurface(arena, id);
+        }
+
+        fn surfacesList(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const protocol.Surface {
+            return coreOf(ctx).listSurfaces(arena);
         }
 
         fn fillUsage(ctx: *anyopaque, arena: Allocator, status: *ui_status.Status) Allocator.Error!void {
@@ -785,8 +835,11 @@ pub const Host = struct {
         registerFunctions(state, self, functions);
         lua.pushJsonTable(state);
         c.lua_setfield(state, -2, "json");
-        c.lua_createtable(state, 0, ui_functions.len);
+        c.lua_createtable(state, 0, ui_functions.len + 1);
         registerFunctions(state, self, ui_functions);
+        c.lua_createtable(state, 0, ui_surfaces_functions.len);
+        registerFunctions(state, self, ui_surfaces_functions);
+        c.lua_setfield(state, -2, "surfaces");
         c.lua_setfield(state, -2, "ui");
         c.lua_createtable(state, 0, library.fs_functions.len + 1);
         registerFunctions(state, self, library.fs_functions);
@@ -2774,7 +2827,7 @@ fn returnedBody(
                 };
                 return parsed;
             }
-            const spans = readTextSegment(state, arena, abs, who);
+            const spans = lua_ui.readTextSegment(state, arena, abs, who);
             return tools.content.segmentsBody(arena, spans) catch outOfMemory(state);
         },
         else => lua.raise(state, who ++ " must return text, body parts, or nil", .{}),
@@ -2813,7 +2866,7 @@ fn returnedContent(
             const text = arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
             return tools.content.role(arena, text, role) catch outOfMemory(state);
         },
-        c.LUA_TTABLE => return readTextSegment(state, arena, c.lua_absindex(state, index), who),
+        c.LUA_TTABLE => return lua_ui.readTextSegment(state, arena, c.lua_absindex(state, index), who),
         else => lua.raise(state, who ++ " must return text or nil", .{}),
     }
 }
@@ -4149,7 +4202,7 @@ fn dialogId(state: State, index: c_int) ?u32 {
     const matches = c.lua_rawequal(state, -1, -2) != 0;
     c.lua_settop(state, -3);
     if (!matches) return null;
-    return handleId(state, index);
+    return lua_ui.handleId(state, index);
 }
 
 const CallShow = struct {
@@ -4370,31 +4423,6 @@ fn ctxUsage(state_or_null: ?State) callconv(.c) c_int {
     }
     library.pushUsage(state, status);
     return 1;
-}
-
-/// Whether the value at `index` is one span rather than a segment: a
-/// string, or `{ text, attrs }`.
-fn isSpan(state: State, index: c_int) bool {
-    switch (c.lua_type(state, index)) {
-        c.LUA_TSTRING, c.LUA_TNUMBER => return true,
-        c.LUA_TTABLE => {},
-        else => return false,
-    }
-    defer c.lua_settop(state, -3);
-    if (c.lua_rawgeti(state, index, 1) != c.LUA_TSTRING) {
-        _ = c.lua_rawgeti(state, index, 2);
-        return false;
-    }
-    return switch (c.lua_rawgeti(state, index, 2)) {
-        c.LUA_TNIL => true,
-        // Attributes, and not a second span.
-        c.LUA_TTABLE => attrs: {
-            const first = c.lua_rawgeti(state, -1, 1);
-            c.lua_settop(state, -2);
-            break :attrs first == c.LUA_TNIL;
-        },
-        else => false,
-    };
 }
 
 /// Pushes a span as Lua code writes it: a string, or `{ text, attrs }`.
@@ -5170,57 +5198,10 @@ fn readUtf8Text(state: State, arena: Allocator, index: c_int) []const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(lua.string(state, index).?)}) catch outOfMemory(state);
 }
 
-fn readTextSegment(state: State, arena: Allocator, at: c_int, who: []const u8) tools.content.Content {
-    if (isSpan(state, at)) {
-        return arena.dupe(tools.content.Span, &.{readTextSpan(state, arena, at, who)}) catch outOfMemory(state);
-    }
-    if (c.lua_type(state, at) != c.LUA_TTABLE) {
-        lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{who});
-    }
-    const spans = arena.alloc(tools.content.Span, c.lua_rawlen(state, at)) catch outOfMemory(state);
-    for (spans, 1..) |*piece, number| {
-        _ = c.lua_rawgeti(state, at, @intCast(number));
-        piece.* = readTextSpan(state, arena, -1, who);
-        c.lua_settop(state, -2);
-    }
-    return spans;
-}
-
-fn readTextSpan(state: State, arena: Allocator, index: c_int, who: []const u8) tools.content.Span {
-    const at = c.lua_absindex(state, index);
-    switch (c.lua_type(state, at)) {
-        c.LUA_TSTRING, c.LUA_TNUMBER => return .{ .text = readUtf8Text(state, arena, at) },
-        c.LUA_TTABLE => {},
-        else => lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{who}),
-    }
-    if (c.lua_rawgeti(state, at, 1) != c.LUA_TSTRING) lua.raise(state, "{s}: a span has no text", .{who});
-    var result: tools.content.Span = .{ .text = readUtf8Text(state, arena, -1) };
-    c.lua_settop(state, -2);
-    if (c.lua_rawgeti(state, at, 2) == c.LUA_TTABLE) {
-        result.style = readStyle(state, who);
-    }
-    c.lua_settop(state, -2);
-    return result;
-}
-
-/// The id of the handle at `index`.
-fn handleId(state: State, index: c_int) u32 {
-    if (c.lua_type(state, index) != c.LUA_TTABLE or c.lua_getfield(state, index, "id") != c.LUA_TNUMBER) {
-        lua.raise(state, "the handle of a dialog is needed, as in dialog:close()", .{});
-    }
-    var is_int: c_int = 0;
-    const raw = c.lua_tointegerx(state, -1, &is_int);
-    c.lua_settop(state, -2);
-    if (is_int == 0 or raw < 0 or raw > std.math.maxInt(u32)) {
-        lua.raise(state, "the handle of a dialog is needed, as in dialog:close()", .{});
-    }
-    return @intCast(raw);
-}
-
 fn dialogClose(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const id = handleId(state, 1);
+    const id = lua_ui.handleId(state, 1);
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
     if (c.lua_rawgeti(state, -1, id) != c.LUA_TTABLE) return 0;
     if (host.core.close_dialog) |close| close(host.core.ctx, id);
@@ -5234,7 +5215,7 @@ fn dialogClose(state_or_null: ?State) callconv(.c) c_int {
 fn dialogWait(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const id = handleId(state, 1);
+    const id = lua_ui.handleId(state, 1);
     c.lua_settop(state, 1);
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
     if (c.lua_rawgeti(state, 2, id) != c.LUA_TTABLE) {
@@ -5289,72 +5270,6 @@ fn dropSecond(state: State) void {
     c.lua_settop(state, -2);
 }
 
-/// Pushes the value that the function of the dialog in the entry at
-/// `entry` gets for `answer`.
-fn pushAnswer(state: State, entry: c_int, answer: dialogs.Answer) void {
-    const chosen = switch (answer) {
-        .chosen => |chosen| chosen,
-        .cancel => return c.lua_pushnil(state),
-    };
-    _ = c.lua_getfield(state, entry, "items");
-    const items = c.lua_gettop(state);
-    const count = c.lua_rawlen(state, items);
-    c.lua_createtable(state, @intCast(count), 0);
-    for (0..count) |index| {
-        _ = c.lua_rawgeti(state, items, @intCast(index + 1));
-        pushQuestionAnswer(state, if (index < chosen.len) chosen[index] else &.{});
-        dropSecond(state);
-        c.lua_rawseti(state, -2, @intCast(index + 1));
-    }
-    dropSecond(state);
-}
-
-/// Pushes the answer to the question on top of the stack: the value of
-/// the chosen option, or a list of values when the question allows more
-/// than one.
-fn pushQuestionAnswer(state: State, choices: []const dialogs.Choice) void {
-    _ = c.lua_getfield(state, -1, "multiple");
-    const multiple = c.lua_toboolean(state, -1) != 0;
-    c.lua_settop(state, -2);
-    _ = c.lua_getfield(state, -1, "options");
-    const options = c.lua_gettop(state);
-    if (multiple) {
-        c.lua_createtable(state, @intCast(choices.len), 0);
-        var count: c.lua_Integer = 0;
-        for (choices) |choice| if (pushChoice(state, options, choice)) {
-            count += 1;
-            c.lua_rawseti(state, -2, count);
-        };
-    } else if (choices.len == 0 or !pushChoice(state, options, choices[0])) {
-        c.lua_pushnil(state);
-    }
-    dropSecond(state);
-}
-
-/// Pushes the value of `choice`: the text that the user typed, or the
-/// value of the option. Pushes nothing for an option that does not exist.
-fn pushChoice(state: State, options: c_int, choice: dialogs.Choice) bool {
-    if (choice.text) |text| {
-        lua.pushString(state, text);
-        return true;
-    }
-    switch (c.lua_rawgeti(state, options, @as(c.lua_Integer, choice.index) + 1)) {
-        c.LUA_TSTRING, c.LUA_TNUMBER => return true,
-        c.LUA_TTABLE => {
-            if (c.lua_getfield(state, -1, "value") == c.LUA_TNIL) {
-                c.lua_settop(state, -2);
-                _ = c.lua_getfield(state, -1, "label");
-            }
-            dropSecond(state);
-            return true;
-        },
-        else => {
-            c.lua_settop(state, -2);
-            return false;
-        },
-    }
-}
-
 const DeliverRun = struct {
     host: *Host,
     reply: dialogs.Reply,
@@ -5367,7 +5282,7 @@ const DeliverRun = struct {
         if (c.lua_rawgeti(state, -1, self.reply.id) != c.LUA_TTABLE) return null;
         const entry = c.lua_gettop(state);
         self.found = true;
-        pushAnswer(state, entry, self.reply.answer);
+        lua_ui.pushDialogAnswer(state, entry, self.reply.answer);
         c.lua_setfield(state, entry, "answer");
         if (c.lua_getfield(state, entry, "fn") != c.LUA_TFUNCTION) {
             c.lua_settop(state, entry);
@@ -5394,31 +5309,62 @@ const DeliverRun = struct {
     }
 };
 
+fn uiSurfacesSet(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
+    const id = lua_ui.checkSurfaceId(state, 1, "jig.ui.surfaces.set");
+    const persist = lua.parseVarOptions(state, 3, "jig.ui.surfaces.set");
+    const spec: ?tools.Runtime.SurfaceSpec = if (c.lua_isnoneornil(state, 2))
+        null
+    else
+        lua_ui.readSurfaceSpec(state, arena, 2, persist);
+    const set = host.core.surfaces_set orelse lua.raise(state, "jig.ui.surfaces.set: unavailable", .{});
+    set(host.core.ctx, id, spec) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        else => lua.raise(state, "jig.ui.surfaces.set: {s}", .{@errorName(err)}),
+    };
+    return 0;
+}
+
+fn uiSurfacesGet(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) {
+        lua.raise(state, "jig.ui.surfaces.get: id must be a string", .{});
+    }
+    const id = lua.string(state, 1).?;
+    const get = host.core.surfaces_get orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    const arena = host.jobArena();
+    const surf = (get(host.core.ctx, arena, id) catch outOfMemory(state)) orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    lua_ui.pushSurface(state, arena, surf);
+    return 1;
+}
+
+fn uiSurfacesList(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const list_fn = host.core.surfaces_list orelse {
+        c.lua_createtable(state, 0, 0);
+        return 1;
+    };
+    const arena = host.jobArena();
+    const items = list_fn(host.core.ctx, arena) catch outOfMemory(state);
+    lua_ui.pushSurfaceList(state, arena, items);
+    return 1;
+}
+
 fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const arena = host.jobArena();
-    c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    c.lua_settop(state, 1);
-    const activity = textField(state, arena, 1, "jig.ui.dialog", "activity", false) orelse "";
-    const execute = c.lua_getfield(state, 1, "execute");
-    const has_fn = execute == c.LUA_TFUNCTION;
-    if (!has_fn and execute != c.LUA_TNIL) {
-        lua.raise(state, "jig.ui.dialog: execute must be a function", .{});
-    }
-    if (c.lua_getfield(state, 1, "items") != c.LUA_TTABLE) {
-        lua.raise(state, "jig.ui.dialog: items must be a list", .{});
-    }
-    const list = c.lua_gettop(state);
-    const questions = arena.alloc(dialogs.Question, c.lua_rawlen(state, list)) catch outOfMemory(state);
-    if (questions.len == 0) lua.raise(state, "jig.ui.dialog: a dialog needs an item", .{});
-    for (questions, 1..) |*question, number| {
-        if (c.lua_rawgeti(state, list, @intCast(number)) != c.LUA_TTABLE) {
-            lua.raise(state, "jig.ui.dialog: item {d} must be a table", .{number});
-        }
-        question.* = readQuestion(state, arena, c.lua_gettop(state), number);
-        c.lua_settop(state, list);
-    }
+    const spec = lua_ui.readDialogSpec(state, arena);
 
     const work = host.job();
     const running = if (work) |active| active.running else null;
@@ -5428,7 +5374,12 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         active.agent orelse ""
     else
         "";
-    const dialog: dialogs.Dialog = .{ .id = 0, .agent = asker, .activity = activity, .questions = questions };
+    const dialog: dialogs.Dialog = .{
+        .id = 0,
+        .agent = asker,
+        .activity = spec.activity,
+        .questions = spec.questions,
+    };
     const id: u32 = if (host.core.open_dialog) |open|
         open(host.core.ctx, dialog, host.dialogHandler()) catch outOfMemory(state)
     else
@@ -5442,8 +5393,7 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     const handle = c.lua_gettop(state);
 
     if (id == 0) {
-        // No UI before the core runs, so it is cancelled at once.
-        if (has_fn) {
+        if (spec.has_fn) {
             c.lua_pushvalue(state, 2);
             const meta: tools.Context.Metadata = if (running) |call|
                 call.ctx.env.metadata
@@ -5459,123 +5409,16 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
 
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
     c.lua_createtable(state, 0, 4);
-    c.lua_pushvalue(state, list);
+    c.lua_pushvalue(state, spec.items_index);
     c.lua_setfield(state, -2, "items");
     if (asker.len > 0) setString(state, "agent", asker);
-    if (has_fn) {
+    if (spec.has_fn) {
         c.lua_pushvalue(state, 2);
         c.lua_setfield(state, -2, "fn");
     }
     c.lua_rawseti(state, -2, id);
     c.lua_settop(state, handle);
     return 1;
-}
-
-/// Reads question `number` of a dialog from the table at `at`.
-fn readQuestion(state: State, arena: Allocator, at: c_int, number: usize) dialogs.Question {
-    const who = "jig.ui.dialog: an item";
-    var question: dialogs.Question = .{
-        .header = textField(state, arena, at, who, "header", false) orelse "",
-        .multiple = boolField(state, at, who, "multiple") orelse false,
-    };
-    if (c.lua_getfield(state, at, "text") != c.LUA_TNIL) {
-        const spans = readTextSegment(state, arena, c.lua_gettop(state), "jig.ui.dialog");
-        question.text = tools.content.Block.init(arena, spans) catch outOfMemory(state);
-    }
-    c.lua_settop(state, at);
-
-    if (c.lua_getfield(state, at, "options") != c.LUA_TTABLE) {
-        lua.raise(state, "jig.ui.dialog: item {d} needs a list of options", .{number});
-    }
-    const options = arena.alloc(dialogs.Option, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-    for (options, 1..) |*option, place| {
-        switch (c.lua_rawgeti(state, -1, @intCast(place))) {
-            c.LUA_TSTRING, c.LUA_TNUMBER => option.* = .{ .label = readUtf8Text(state, arena, -1) },
-            c.LUA_TTABLE => option.* = readOption(state, arena, c.lua_gettop(state)),
-            else => lua.raise(
-                state,
-                "jig.ui.dialog: option {d} of item {d} must be a string or a table with label",
-                .{ place, number },
-            ),
-        }
-        c.lua_settop(state, -2);
-    }
-    question.options = options;
-    c.lua_settop(state, at);
-
-    var selected: std.ArrayList(u32) = .empty;
-    switch (c.lua_getfield(state, at, "selected")) {
-        c.LUA_TNIL => {},
-        c.LUA_TNUMBER => if (optionIndex(state, -1, options.len)) |index| {
-            selected.append(arena, index) catch outOfMemory(state);
-        },
-        c.LUA_TTABLE => for (1..c.lua_rawlen(state, -1) + 1) |place| {
-            _ = c.lua_rawgeti(state, -1, @intCast(place));
-            if (optionIndex(state, -1, options.len)) |index| selected.append(arena, index) catch outOfMemory(state);
-            c.lua_settop(state, -2);
-        },
-        else => lua.raise(state, "jig.ui.dialog: selected must be a number or a list of numbers", .{}),
-    }
-    question.selected = selected.items;
-    c.lua_settop(state, at);
-    return question;
-}
-
-fn readOption(state: State, arena: Allocator, at: c_int) dialogs.Option {
-    const who = "jig.ui.dialog: an option";
-    var option: dialogs.Option = .{
-        .label = textField(state, arena, at, who, "label", true).?,
-        .detail = textField(state, arena, at, who, "detail", false) orelse "",
-    };
-    switch (c.lua_getfield(state, at, "input")) {
-        c.LUA_TNIL => {},
-        c.LUA_TBOOLEAN => if (c.lua_toboolean(state, -1) != 0) {
-            option.input = .{};
-        },
-        c.LUA_TTABLE => {
-            const input = c.lua_gettop(state);
-            option.input = .{
-                .value = textField(state, arena, input, who, "value", false) orelse "",
-                .placeholder = textField(state, arena, input, who, "placeholder", false) orelse "",
-            };
-        },
-        else => lua.raise(state, "{s}: input must be a boolean or a table", .{who}),
-    }
-    c.lua_settop(state, at);
-    return option;
-}
-
-/// The option that the number at `at` names, counting from 1, or null
-/// when there is no such option.
-fn optionIndex(state: State, at: c_int, count: usize) ?u32 {
-    var is_int: c_int = 0;
-    const raw = c.lua_tointegerx(state, at, &is_int);
-    if (is_int == 0 or raw < 1 or raw > @as(i64, @intCast(count))) return null;
-    return @intCast(raw - 1);
-}
-
-/// Reads the attributes of a span, on top of the stack.
-fn readStyle(state: State, who: []const u8) tools.content.Style {
-    var style: tools.content.Style = .{};
-    c.lua_pushnil(state);
-    while (c.lua_next(state, -2) != 0) : (c.lua_settop(state, -2)) {
-        const key = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
-        if (std.mem.eql(u8, key, "role")) {
-            if (c.lua_type(state, -1) != c.LUA_TSTRING) lua.raise(state, "{s}: a role must be a string", .{who});
-            const name = lua.string(state, -1).?;
-            style.role = tools.content.Role.parse(name) orelse
-                lua.raise(state, "{s}: unknown role {s}", .{ who, name });
-        } else if (std.mem.eql(u8, key, "bold")) {
-            style.bold = c.lua_toboolean(state, -1) != 0;
-        } else if (std.mem.eql(u8, key, "italic")) {
-            style.italic = c.lua_toboolean(state, -1) != 0;
-        } else if (std.mem.eql(u8, key, "prefix")) {
-            style.prefix = c.lua_toboolean(state, -1) != 0;
-        } else {
-            lua.raise(state, "{s}: a span has an unknown attribute {s}", .{ who, key });
-        }
-    }
-    return style;
 }
 
 const events = [_][:0]const u8{
@@ -6978,7 +6821,7 @@ fn readNotifyContent(state: State, arena: Allocator) tools.content.Bundle {
     return switch (c.lua_type(state, 1)) {
         c.LUA_TNIL, c.LUA_TNONE => .{},
         c.LUA_TTABLE => if (c.lua_rawlen(state, 1) > 0) blk: {
-            const spans = readTextSegment(state, arena, 1, "jig.notify");
+            const spans = lua_ui.readTextSegment(state, arena, 1, "jig.notify");
             const block = tools.content.Block.init(arena, spans) catch outOfMemory(state);
             const entries = arena.dupe(tools.content.Bundle.Entry, &.{
                 .{ .mime = tools.content.mime_segments, .value = .{ .segments = block } },
@@ -11491,6 +11334,107 @@ test "jig.vars gets, sets, lists, and marks persisted values" {
     }
 }
 
+test "jig.ui.surfaces sets, gets, lists, removes, and validates options in extension Lua" {
+    const io = testing.io;
+    var t: TestHost = undefined;
+    try t.init(io, .{});
+    defer t.deinit();
+
+    var store: Surfaces = .init(testing.allocator, io);
+    defer store.deinit();
+
+    const Hooks = struct {
+        fn set(ctx: *anyopaque, id: []const u8, spec: ?tools.Runtime.SurfaceSpec) anyerror!void {
+            const s: *Surfaces = @ptrCast(@alignCast(ctx));
+            if (spec) |given| {
+                s.commitSet(.{
+                    .id = id,
+                    .agent = "",
+                    .title = given.title,
+                    .parts = given.parts,
+                    .data = given.data,
+                    .actions = given.actions,
+                    .time = 1000,
+                    .persist = given.persist,
+                }) catch |err| switch (err) {
+                    error.Retry => unreachable,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+            } else {
+                _ = try s.remove(id, 1000);
+            }
+        }
+        fn get(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+            const s: *Surfaces = @ptrCast(@alignCast(ctx));
+            return s.get(arena, id);
+        }
+        fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const protocol.Surface {
+            const s: *Surfaces = @ptrCast(@alignCast(ctx));
+            return s.list(arena);
+        }
+    };
+    t.host.core.ctx = &store;
+    t.host.core.surfaces_set = Hooks.set;
+    t.host.core.surfaces_get = Hooks.get;
+    t.host.core.surfaces_list = Hooks.list;
+
+    try t.loadClean(
+        \\assert(jig.ui.surfaces.get("nvim") == nil)
+        \\assert(#jig.ui.surfaces.list() == 0)
+        \\jig.ui.surfaces.set("nvim", {
+        \\  title = "Neovim",
+        \\  body = { "row1\n", { "accent", { role = "accent", bold = true } } },
+        \\  data = { cursor = { 1, 2 } },
+        \\  actions = { "nvim.key" },
+        \\})
+        \\local s1 = jig.ui.surfaces.get("nvim")
+        \\assert(s1.id == "nvim" and s1.agent == "" and s1.title == "Neovim" and s1.version == 1)
+        \\assert(s1.data.cursor[2] == 2 and s1.actions[1] == "nvim.key")
+        \\assert(s1.body[1].bundle["application/vnd.jig.segments+json"].text == "row1\naccent")
+        \\jig.ui.surfaces.set("notes", { body = "plain" }, { persist = true })
+        \\local all = jig.ui.surfaces.list()
+        \\assert(#all == 2 and all[1].id == "nvim" and all[2].id == "notes")
+        \\jig.ui.surfaces.set("nvim", nil)
+        \\assert(jig.ui.surfaces.get("nvim") == nil)
+    );
+    const wrong = [_]struct { []const u8, []const u8 }{
+        .{ "jig.ui.surfaces.get(1)", "jig.ui.surfaces.get: id must be a string" },
+        .{ "jig.ui.surfaces.set('', { body = 'x' })", "jig.ui.surfaces.set: id must be a non-empty string" },
+        .{ "jig.ui.surfaces.set('   ', { body = 'x' })", "jig.ui.surfaces.set: id must be a non-empty string" },
+        .{
+            "jig.ui.surfaces.set('a\\nb', { body = 'x' })",
+            "jig.ui.surfaces.set: id must not contain control characters",
+        },
+        .{ "jig.ui.surfaces.set('\\255', { body = 'x' })", "jig.ui.surfaces.set: id must be valid UTF-8" },
+        .{ "jig.ui.surfaces.set('a', {})", "jig.ui.surfaces.set: body is required" },
+        .{
+            "jig.ui.surfaces.set('a', { title = 'hi\\0', body = 'x' })",
+            "jig.ui.surfaces.set: title must be valid UTF-8 without NUL bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = 'hi\\0' })",
+            "jig.ui.surfaces.set: body must be valid UTF-8 without NUL bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = '\\255' })",
+            "jig.ui.surfaces.set: body must be valid UTF-8 without NUL bytes",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = string.rep('x', 5 * 1024 * 1024 + 1) })",
+            "jig.ui.surfaces.set: body exceeds the 5 MB limit",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = 'x', data = string.rep('y', 5 * 1024 * 1024 + 1) })",
+            "jig.ui.surfaces.set: data exceeds the 5 MB limit",
+        },
+        .{ "jig.ui.surfaces.set('a', { body = 'x' }, { extra = true })", "jig.ui.surfaces.set: unknown option extra" },
+    };
+    for (wrong) |case| {
+        try t.load(case[0]);
+        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
+    }
+}
+
 test "an action that fails gives a notice" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -13167,6 +13111,10 @@ test "the type definitions have an entry for every function of jig" {
         inline for (ui_functions) |entry| {
             try testing.expect(std.mem.find(u8, types, "\nfunction jig.ui." ++ entry[0] ++ "(") != null);
         }
+        inline for (ui_surfaces_functions) |entry| {
+            try testing.expect(std.mem.find(u8, types, "\nfunction jig.ui.surfaces." ++ entry[0] ++ "(") != null);
+        }
+        try testing.expect(std.mem.find(u8, types, "\njig.ui.surfaces = ") != null);
         inline for (library.fs_functions) |entry| {
             try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs." ++ entry[0] ++ "(") != null);
         }
@@ -13215,6 +13163,9 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.ui) do count = count + 1 end
             \\assert(count == {d}, count)
             \\count = 0
+            \\for _ in pairs(jig.ui.surfaces) do count = count + 1 end
+            \\assert(count == {d}, count)
+            \\count = 0
             \\for _ in pairs(jig.fs) do count = count + 1 end
             \\assert(count == {d}, count)
             \\count = 0
@@ -13239,7 +13190,8 @@ test "the type definitions have an entry for every function of jig" {
         , .{
             functions.len + 13 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
             json_functions.len + 1,
-            ui_functions.len,
+            ui_functions.len + 1,
+            ui_surfaces_functions.len,
             library.fs_functions.len + 1,
             library.path_functions.len,
             library.crypto_functions.len,

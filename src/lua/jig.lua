@@ -630,8 +630,43 @@ jig.prompt = {}
 ---@return jig.Usage
 function jig.usage() end
 
--- Dialogs and UI option helpers.
+-- Dialogs, surfaces, and UI option helpers.
 jig.ui = {}
+
+jig.ui.surfaces = {}
+
+---@class jig.SurfaceSpec Surface content passed to `jig.ui.surfaces.set`.
+---@field title? string Heading shown above the surface.
+---@field body jig.Body Surface body (plain text, styled spans, or content parts).
+---@field data? any Optional JSON-encodable data payload for interactive HTML/SVG views.
+---@field actions? string[] Optional allowlist of session action names callable from this surface.
+
+---@class jig.SurfaceOptions Options for `jig.ui.surfaces.set`.
+---@field persist? boolean Keep the surface across session resume. Defaults to false.
+
+---@class jig.Surface Current state of a surface returned by `get` and `list`.
+---@field id string Surface identifier.
+---@field agent string Agent id that created or last updated the surface, or `""` for extension Lua.
+---@field title string Heading shown above the surface.
+---@field body jig.Part[] Content parts rendered for the surface.
+---@field data? any Decoded JSON data payload, or nil when absent.
+---@field actions string[] Allowed session action names.
+---@field version integer Monotonic revision number starting at 1.
+
+---Creates, updates, or removes a named surface. Passing `nil` for `surface` removes it.
+---@param id string
+---@param surface jig.SurfaceSpec?
+---@param opts? jig.SurfaceOptions
+function jig.ui.surfaces.set(id, surface, opts) end
+
+---Returns the current state of surface `id`, or nil if absent.
+---@param id string
+---@return jig.Surface?
+function jig.ui.surfaces.get(id) end
+
+---Returns all live surfaces in creation order.
+---@return jig.Surface[]
+function jig.ui.surfaces.list() end
 
 ---@class jig.Option An option of a question: a string, or a table.
 ---@field label string

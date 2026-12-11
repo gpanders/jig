@@ -151,6 +151,7 @@ pub const Core = struct {
     next_ui_call: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id.
     confirms: Pending(u32, ?u32) = .{},
+    dialog_waits: DialogWaits = .{},
     runtime_gate: ?*RuntimeGate = null,
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
@@ -1914,6 +1915,7 @@ pub const Core = struct {
     pub fn end(self: *Core) void {
         if (self.ending.isSet()) return;
         self.ending.set(self.io);
+        self.dialog_waits.cancelAll(self.io);
         if (self.on_ending) |hook| hook.run(hook.ctx);
     }
 
@@ -2095,6 +2097,7 @@ pub const Core = struct {
             self.gpa.destroy(owned);
         }
         self.confirms.deinit(self.gpa);
+        self.dialog_waits.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -2544,7 +2547,7 @@ pub const Core = struct {
     /// cancel if no UI is attached or the core is stopping.
     pub fn openDialog(self: *Core, dialog: dialogs.Dialog, handler: DialogHandler) std.mem.Allocator.Error!u32 {
         const id = self.next_dialog.fetchAdd(1, .monotonic);
-        try self.openDialogAs(id, dialog, handler);
+        if (!(try self.openDialogAs(id, dialog, handler))) return 0;
         return id;
     }
 
@@ -2553,18 +2556,185 @@ pub const Core = struct {
         id: u32,
         dialog: dialogs.Dialog,
         handler: DialogHandler,
-    ) std.mem.Allocator.Error!void {
+    ) std.mem.Allocator.Error!bool {
         var shown = dialog;
         if (shown.activity.len == 0) shown.activity = "Waiting for input";
         var copy = try shown.dupe(self.gpa);
         copy.id = id;
         const open: Event = .{ .dialog_open = .{ .dialog = copy, .handler = handler } };
-        self.events.putUncancelable(self.io, open) catch unreachable;
+        return self.postEvent(open);
     }
 
     /// Whether the loop handles the reply of a dialog itself, at once.
     pub fn native(handler: DialogHandler) bool {
-        return handler.deliver == confirmReply;
+        return handler.deliver == confirmReply or handler.deliver == dialogWaitReply;
+    }
+
+    const DialogWaits = struct {
+        lock: std.Io.Mutex = .init,
+        map: std.AutoHashMapUnmanaged(u32, *Slot) = .empty,
+
+        const Slot = struct {
+            done: std.Io.Event = .unset,
+            answer: dialogs.Answer = .cancel,
+            settled: bool = false,
+            waiters: u32 = 0,
+            removed: bool = false,
+
+            fn destroy(self: *Slot, gpa: std.mem.Allocator) void {
+                owned_mem.deinit(gpa, self.answer);
+                gpa.destroy(self);
+            }
+        };
+
+        fn deinit(self: *DialogWaits, gpa: std.mem.Allocator) void {
+            var it = self.map.valueIterator();
+            while (it.next()) |slot| slot.*.destroy(gpa);
+            self.map.deinit(gpa);
+            self.* = undefined;
+        }
+
+        fn cancelAll(self: *DialogWaits, io: std.Io) void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            var it = self.map.valueIterator();
+            while (it.next()) |slot| {
+                slot.*.settled = true;
+                slot.*.done.set(io);
+            }
+        }
+    };
+
+    /// Opens a dialog for a tool caller and tracks its reply until waited on or closed.
+    /// Returns 0 when the core is not accepting dialogs.
+    pub fn openToolDialog(self: *Core, dialog: dialogs.Dialog) std.mem.Allocator.Error!u32 {
+        if (self.ending.isSet() or !self.loop_running.load(.acquire)) return 0;
+        const id = self.next_dialog.fetchAdd(1, .monotonic);
+        const slot = try self.gpa.create(DialogWaits.Slot);
+        slot.* = .{};
+        {
+            self.dialog_waits.lock.lockUncancelable(self.io);
+            defer self.dialog_waits.lock.unlock(self.io);
+            self.dialog_waits.map.put(self.gpa, id, slot) catch |err| {
+                slot.destroy(self.gpa);
+                return err;
+            };
+        }
+        const posted = self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = dialogWaitReply }) catch |err| {
+            self.dialog_waits.lock.lockUncancelable(self.io);
+            if (self.dialog_waits.map.fetchRemove(id)) |removed| removed.value.destroy(self.gpa);
+            self.dialog_waits.lock.unlock(self.io);
+            return err;
+        };
+        if (!posted) {
+            self.dialog_waits.lock.lockUncancelable(self.io);
+            if (self.dialog_waits.map.fetchRemove(id)) |removed| removed.value.destroy(self.gpa);
+            self.dialog_waits.lock.unlock(self.io);
+            return 0;
+        }
+        return id;
+    }
+
+    /// Waits for a reply to a dialog opened by `openToolDialog`, waking on reply,
+    /// `abort`, `deadline`, or core shutdown. Closes the dialog if wait ends early.
+    pub fn waitToolDialog(
+        self: *Core,
+        arena: std.mem.Allocator,
+        id: u32,
+        abort: *const Latch,
+        deadline: ?std.Io.Timestamp,
+    ) std.mem.Allocator.Error!dialogs.Answer {
+        const slot = blk: {
+            self.dialog_waits.lock.lockUncancelable(self.io);
+            defer self.dialog_waits.lock.unlock(self.io);
+            const found = self.dialog_waits.map.get(id) orelse return .cancel;
+            if (found.waiters > 0) return .cancel;
+            if (found.settled or self.ending.isSet()) {
+                _ = self.dialog_waits.map.remove(id);
+                found.removed = true;
+                found.settled = true;
+                found.done.set(self.io);
+                const copy: std.mem.Allocator.Error!dialogs.Answer = if (!self.ending.isSet())
+                    owned_mem.dupe(arena, found.answer)
+                else
+                    .cancel;
+                if (found.waiters == 0) found.destroy(self.gpa);
+                return copy;
+            }
+            found.waiters += 1;
+            break :blk found;
+        };
+        {
+            var abort_listener: Latch.Listener = .{ .event = &slot.done };
+            abort.listen(self.io, &abort_listener);
+            defer abort.unlisten(self.io, &abort_listener);
+            if (deadline) |dl| {
+                const ts: std.Io.Clock.Timestamp = .{ .raw = dl, .clock = .awake };
+                slot.done.waitTimeout(self.io, .{ .deadline = ts }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => self.io.recancel(),
+                };
+            } else {
+                slot.done.wait(self.io) catch |err| switch (err) {
+                    error.Canceled => self.io.recancel(),
+                };
+            }
+        }
+        var should_close = false;
+        const result: std.mem.Allocator.Error!dialogs.Answer = blk: {
+            self.dialog_waits.lock.lockUncancelable(self.io);
+            defer self.dialog_waits.lock.unlock(self.io);
+            slot.waiters -= 1;
+            const ok = slot.settled and !abort.isSet() and !self.ending.isSet();
+            should_close = !slot.settled;
+            const copy: std.mem.Allocator.Error!dialogs.Answer = if (ok)
+                owned_mem.dupe(arena, slot.answer)
+            else
+                .cancel;
+            if (!slot.removed) {
+                _ = self.dialog_waits.map.remove(id);
+                slot.removed = true;
+                slot.settled = true;
+                slot.done.set(self.io);
+            }
+            if (slot.waiters == 0) slot.destroy(self.gpa);
+            break :blk copy;
+        };
+        if (should_close) self.closeDialog(id);
+        return result;
+    }
+
+    /// Closes a dialog opened by `openToolDialog` and wakes any waiter.
+    pub fn closeToolDialog(self: *Core, id: u32) void {
+        {
+            self.dialog_waits.lock.lockUncancelable(self.io);
+            defer self.dialog_waits.lock.unlock(self.io);
+            if (self.dialog_waits.map.fetchRemove(id)) |removed| {
+                const slot = removed.value;
+                slot.settled = true;
+                slot.removed = true;
+                slot.done.set(self.io);
+                if (slot.waiters == 0) slot.destroy(self.gpa);
+            }
+        }
+        self.closeDialog(id);
+    }
+
+    pub fn dialogWaitReply(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        defer ended.call();
+        const copy = try owned_mem.dupe(self.gpa, reply.answer);
+        self.dialog_waits.lock.lockUncancelable(self.io);
+        defer self.dialog_waits.lock.unlock(self.io);
+        if (self.dialog_waits.map.get(reply.id)) |slot| {
+            if (!slot.settled) {
+                slot.answer = copy;
+                slot.settled = true;
+                slot.done.set(self.io);
+                return;
+            }
+        }
+        owned_mem.deinit(self.gpa, copy);
     }
 
     /// Shows a confirmation dialog for `question` from the agent `agent`
@@ -2605,7 +2775,9 @@ pub const Core = struct {
             .options = options,
             .selected = &.{selected},
         }} };
-        self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return null;
+        if (!(self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return null)) {
+            return null;
+        }
         const result = self.confirms.wait(self.io, id, &waiter, ends);
         // An end overrides a concurrent answer.
         if (result.canceled or result.ended) {
@@ -2677,7 +2849,7 @@ pub const Core = struct {
 
     /// Closes the dialog `id`, from any task. Its handler receives nothing more.
     pub fn closeDialog(self: *Core, id: u32) void {
-        self.events.putUncancelable(self.io, .{ .dialog_close = id }) catch unreachable;
+        _ = self.postEvent(.{ .dialog_close = id });
     }
 
     /// Runs the ui_attach hooks of `attach` and sends the loop what they
@@ -23904,6 +24076,196 @@ test "tools.Runtime.JobsLease keeps owned_jobs alive until release during core.s
     lease.release();
     stopper.await(io);
     try testing.expect(stopped.isSet());
+}
+
+test "lua tool jig.ui.surfaces and jig.ui.dialog work end-to-end" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+
+    const script =
+        \\jig.ui.surfaces.set("dash", {
+        \\  title = "Live",
+        \\  body = { { bundle = { ["text/html"] = "<p>ok</p>", ["text/plain"] = "ok" } } },
+        \\  data = { step = 1 },
+        \\  actions = { "dash.go" },
+        \\}, { persist = true })
+        \\local s = jig.ui.surfaces.get("dash")
+        \\assert(s ~= nil and s.id == "dash" and s.version == 1 and s.data.step == 1)
+        \\assert(s.agent ~= "" and s.actions[1] == "dash.go")
+        \\local d = jig.ui.dialog({
+        \\  activity = "Confirm",
+        \\  items = { { text = "Ship?", options = { "Yes", "No" } } },
+        \\})
+        \\local ans = d:wait()
+        \\assert(ans ~= nil and ans[1] == "Yes")
+        \\jig.ui.surfaces.set("dash", nil)
+        \\assert(jig.ui.surfaces.get("dash") == nil)
+        \\return ans[1]
+    ;
+    var args_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer args_out.deinit();
+    var js: std.json.Stringify = .{ .writer = &args_out.writer };
+    try js.write(.{ .script = script });
+
+    const call: ToolCall = .{
+        .id = "c-ui-e2e",
+        .name = "lua",
+        .args_json = args_out.written(),
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    const reg = builder.registry();
+
+    var options = testOptions(&.{});
+    options.session_id = session_id;
+    options.journal = journal;
+    options.session_dir = tmp.dir;
+    options.registry = &reg;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .calls = &.{call} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    const core = harness.core;
+
+    var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+    defer ui_log.deinit();
+    const link = try core.connect(ui_log.deliveries(), null);
+    defer link.close();
+    const accept = try testing.allocator.alloc([]const u8, 2);
+    accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
+    accept[1] = try testing.allocator.dupe(u8, "application/json");
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept } } }));
+    try testing.expect(link.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try ui_log.waitFor(.response, 2);
+
+    try testing.expect(link.requests().send(.{
+        .id = 2,
+        .method = .{ .send_prompt = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .text = try testing.allocator.dupe(u8, "run ui"),
+        } },
+    }));
+    try ui_log.waitFor(.surface_update, 1);
+    try ui_log.waitFor(.dialog_open, 1);
+    ui_log.collect();
+
+    var dialog_id: u32 = 0;
+    for (ui_log.events.items) |ev| {
+        if (ev == .dialog_open) dialog_id = ev.dialog_open.id;
+    }
+    try testing.expect(dialog_id > 0);
+    try testing.expect(core.surfaces.allowsAction("dash", "dash.go"));
+
+    const picks = try testing.allocator.alloc([]const dialogs.Choice, 1);
+    picks[0] = try testing.allocator.dupe(dialogs.Choice, &.{.{ .index = 0 }});
+    try testing.expect(link.requests().send(.{
+        .id = 3,
+        .method = .{ .dialog_reply = .{ .id = dialog_id, .answer = .{ .chosen = picks } } },
+    }));
+
+    try ui_log.waitFor(.surface_remove, 1);
+    try ui_log.waitForRunEnds(1);
+    try testing.expect(!core.surfaces.allowsAction("dash", "dash.go"));
+}
+
+test "concurrent jig.ui.surfaces and background dialog wait drain safely across core.stop" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const script =
+        \\jig.ui.surfaces.set("bg", { title = "BG", body = "waiting" })
+        \\local d = jig.ui.dialog({ items = { { text = "Wait?", options = { "Ok" } } } })
+        \\local ans = d:wait()
+        \\return tostring(ans)
+    ;
+    var args_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer args_out.deinit();
+    var js: std.json.Stringify = .{ .writer = &args_out.writer };
+    try js.write(.{ .script = script, .background = true });
+
+    const call: ToolCall = .{
+        .id = "c-bg-dlg",
+        .name = "lua",
+        .args_json = args_out.written(),
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &reg;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .calls = &.{call} },
+        .{ .text = &.{"started"} },
+    }, options);
+    const core = harness.core;
+    const retained = try core.runtime(core.id).?.retain(arena);
+    defer retained.release();
+
+    var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+    defer ui_log.deinit();
+    const link = try core.connect(ui_log.deliveries(), null);
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(link.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try ui_log.waitFor(.response, 2);
+
+    try harness.run("start bg dialog");
+    try ui_log.waitFor(.surface_update, 1);
+    try ui_log.waitFor(.dialog_open, 1);
+
+    const Worker = struct {
+        fn run(rt: tools.Runtime, started: *std.Io.Event, run_io: std.Io) void {
+            var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local_arena.deinit();
+            started.set(run_io);
+            const parts = [_]ui_content.Part{.{
+                .bundle = .{ .entries = &.{.{ .mime = tools.content.mime_plain, .value = .{ .text = "hi" } }} },
+            }};
+            for (0..16) |_| {
+                rt.surfacesSet("race", .{ .title = "Race", .parts = &parts }) catch |err| switch (err) {
+                    error.Unavailable => {},
+                    else => std.debug.panic("unexpected surfacesSet error: {s}", .{@errorName(err)}),
+                };
+                _ = rt.surfacesList(local_arena.allocator()) catch |err| {
+                    std.debug.panic("unexpected surfacesList error: {s}", .{@errorName(err)});
+                };
+                _ = local_arena.reset(.retain_capacity);
+            }
+        }
+    };
+
+    var started: std.Io.Event = .unset;
+    var worker = try io.concurrent(Worker.run, .{ retained, &started, io });
+    started.waitUncancelable(io);
+
+    link.close();
+    harness.deinit();
+    worker.await(io);
+
+    try testing.expectError(error.Unavailable, retained.surfacesSet("after", null));
+    try testing.expectEqual(@as(?protocol.Surface, null), try retained.surfacesGet(arena, "bg"));
+    try testing.expectEqual(@as(usize, 0), (try retained.surfacesList(arena)).len);
+    var local_abort: Latch = .{};
+    try testing.expectEqual(@as(u32, 0), try retained.dialogOpen(.{ .id = 0, .questions = &.{} }));
+    try testing.expectEqual(dialogs.Answer.cancel, try retained.dialogWait(arena, 1, &local_abort, null));
+    retained.dialogClose(1);
 }
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {
     var seeds: helpers.Sim.Seeds = .selected;

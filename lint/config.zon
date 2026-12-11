@@ -25,6 +25,7 @@
             .{ .from = "tools/lua.zig", .to = "lua/lua.zig" },
             .{ .from = "tools/lua.zig", .to = "lua/library.zig" },
             .{ .from = "tools/lua.zig", .to = "lua/store.zig" },
+            .{ .from = "tools/lua.zig", .to = "lua/ui.zig" },
             .{ .from = "providers/anthropic_messages.zig", .to = "tools/tools.zig" },
             .{ .from = "providers/chat_completions.zig", .to = "tools/tools.zig" },
             .{ .from = "providers/gemini.zig", .to = "tools/tools.zig" },

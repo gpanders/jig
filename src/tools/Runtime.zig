@@ -4,6 +4,8 @@
 const std = @import("std");
 const Latch = @import("../base/Latch.zig");
 const content = @import("../protocol/content.zig");
+const dialogs = @import("../protocol/dialog.zig");
+const protocol = @import("../protocol/protocol.zig");
 const ui_status = @import("../protocol/status.zig");
 const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
@@ -19,6 +21,15 @@ const Runtime = @This();
 
 pub const StoreError = Store.SetError || error{Unavailable};
 pub const StoreReadError = Allocator.Error || error{Unavailable};
+
+/// Surface payload passed to `Runtime.surfacesSet`.
+pub const SurfaceSpec = struct {
+    title: []const u8 = "",
+    parts: content.Body = &.{},
+    data: []const u8 = "",
+    actions: []const []const u8 = &.{},
+    persist: bool = false,
+};
 
 var noop_state: u8 = 0;
 const noop_vtable: VTable = .{};
@@ -107,6 +118,37 @@ pub const VTable = struct {
         ptr: *anyopaque,
         arena: Allocator,
     ) Allocator.Error![]u8 = null,
+    surfaces_set: ?*const fn (
+        ptr: *anyopaque,
+        agent_id: []const u8,
+        id: []const u8,
+        spec: ?SurfaceSpec,
+    ) anyerror!void = null,
+    surfaces_get: ?*const fn (
+        ptr: *anyopaque,
+        arena: Allocator,
+        id: []const u8,
+    ) Allocator.Error!?protocol.Surface = null,
+    surfaces_list: ?*const fn (
+        ptr: *anyopaque,
+        arena: Allocator,
+    ) Allocator.Error![]const protocol.Surface = null,
+    dialog_open: ?*const fn (
+        ptr: *anyopaque,
+        agent_id: []const u8,
+        dialog: dialogs.Dialog,
+    ) Allocator.Error!u32 = null,
+    dialog_wait: ?*const fn (
+        ptr: *anyopaque,
+        arena: Allocator,
+        id: u32,
+        abort: *const Latch,
+        deadline: ?std.Io.Timestamp,
+    ) Allocator.Error!dialogs.Answer = null,
+    dialog_close: ?*const fn (
+        ptr: *anyopaque,
+        id: u32,
+    ) void = null,
     store_get: ?*const fn (
         ptr: *anyopaque,
         arena: Allocator,
@@ -336,6 +378,42 @@ pub fn varsSet(self: Runtime, name: []const u8, json: ?[]const u8, persist: bool
 pub fn varsList(self: Runtime, arena: Allocator) Allocator.Error![]u8 {
     const func = self.vtable.vars_list orelse return &.{};
     return func(self.ptr, arena);
+}
+
+pub fn surfacesSet(self: Runtime, id: []const u8, spec: ?SurfaceSpec) anyerror!void {
+    const func = self.vtable.surfaces_set orelse return error.Unavailable;
+    return func(self.ptr, self.agent_id, id, spec);
+}
+
+pub fn surfacesGet(self: Runtime, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+    const func = self.vtable.surfaces_get orelse return null;
+    return func(self.ptr, arena, id);
+}
+
+pub fn surfacesList(self: Runtime, arena: Allocator) Allocator.Error![]const protocol.Surface {
+    const func = self.vtable.surfaces_list orelse return &.{};
+    return func(self.ptr, arena);
+}
+
+pub fn dialogOpen(self: Runtime, dialog: dialogs.Dialog) Allocator.Error!u32 {
+    const func = self.vtable.dialog_open orelse return 0;
+    return func(self.ptr, self.agent_id, dialog);
+}
+
+pub fn dialogWait(
+    self: Runtime,
+    arena: Allocator,
+    id: u32,
+    abort: *const Latch,
+    deadline: ?std.Io.Timestamp,
+) Allocator.Error!dialogs.Answer {
+    const func = self.vtable.dialog_wait orelse return .cancel;
+    return func(self.ptr, arena, id, abort, deadline);
+}
+
+pub fn dialogClose(self: Runtime, id: u32) void {
+    const func = self.vtable.dialog_close orelse return;
+    func(self.ptr, id);
 }
 
 pub fn storeGet(self: Runtime, arena: Allocator, key: []const u8) StoreReadError!?[]const u8 {

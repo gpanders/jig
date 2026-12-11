@@ -6,7 +6,9 @@ const std = @import("std");
 const Latch = @import("../base/Latch.zig");
 const RefCounted = @import("../base/RefCounted.zig").RefCounted;
 const tools = @import("../tools/tools.zig");
-const Notice = @import("../protocol/protocol.zig").Notice;
+const dialogs = @import("../protocol/dialog.zig");
+const protocol = @import("../protocol/protocol.zig");
+const Notice = protocol.Notice;
 const ui_status = @import("../protocol/status.zig");
 const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
@@ -121,6 +123,12 @@ const vtable: tools.Runtime.VTable = .{
     .vars_get = varsGetFn,
     .vars_set = varsSetFn,
     .vars_list = varsListFn,
+    .surfaces_set = surfacesSetFn,
+    .surfaces_get = surfacesGetFn,
+    .surfaces_list = surfacesListFn,
+    .dialog_open = dialogOpenFn,
+    .dialog_wait = dialogWaitFn,
+    .dialog_close = dialogCloseFn,
     .store_get = storeGetFn,
     .store_set = storeSetFn,
     .store_delete = storeDeleteFn,
@@ -284,6 +292,73 @@ fn varsListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]u8 {
     defer self.leave();
     const vars = core.currentVars() orelse return &.{};
     return vars.snapshot(arena);
+}
+
+fn surfacesSetFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    id: []const u8,
+    spec: ?tools.Runtime.SurfaceSpec,
+) anyerror!void {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return error.Unavailable;
+    defer self.leave();
+    if (spec) |s| {
+        try core.setSurface(.{
+            .id = id,
+            .agent = agent_id,
+            .title = s.title,
+            .parts = s.parts,
+            .data = s.data,
+            .actions = s.actions,
+            .persist = s.persist,
+        });
+    } else {
+        _ = try core.removeSurface(id);
+    }
+}
+
+fn surfacesGetFn(ptr: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return null;
+    defer self.leave();
+    return core.getSurface(arena, id);
+}
+
+fn surfacesListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const protocol.Surface {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return &.{};
+    defer self.leave();
+    return core.listSurfaces(arena);
+}
+
+fn dialogOpenFn(ptr: *anyopaque, agent_id: []const u8, dialog: dialogs.Dialog) Allocator.Error!u32 {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return 0;
+    defer self.leave();
+    var scoped = dialog;
+    if (scoped.agent.len == 0) scoped.agent = agent_id;
+    return core.openToolDialog(scoped);
+}
+
+fn dialogWaitFn(
+    ptr: *anyopaque,
+    arena: Allocator,
+    id: u32,
+    abort: *const Latch,
+    deadline: ?Io.Timestamp,
+) Allocator.Error!dialogs.Answer {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return .cancel;
+    defer self.leave();
+    return core.waitToolDialog(arena, id, abort, deadline);
+}
+
+fn dialogCloseFn(ptr: *anyopaque, id: u32) void {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return;
+    defer self.leave();
+    core.closeToolDialog(id);
 }
 
 fn storeGetFn(ptr: *anyopaque, arena: Allocator, key: []const u8) tools.Runtime.StoreReadError!?[]const u8 {

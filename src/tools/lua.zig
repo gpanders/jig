@@ -6,9 +6,11 @@ const Journal = @import("../session/Journal.zig");
 const Latch = @import("../base/Latch.zig");
 const Store = @import("../session/Store.zig");
 const lua_store = @import("../lua/store.zig");
+const lua_ui = @import("../lua/ui.zig");
 const library = @import("../lua/library.zig");
 const lua = @import("../lua/lua.zig");
 const models = @import("../providers/models.zig");
+const dialogs = @import("../protocol/dialog.zig");
 const protocol = @import("../protocol/protocol.zig");
 const owned = @import("../base/owned.zig");
 const provider = @import("../providers/provider.zig");
@@ -169,7 +171,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
             "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
             "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`; JSON values), " ++
-            "`jig.vars` (`get`, `set(name, value, opts?)`, `list`; `{{ persist = true }}`), `jig.models.list()`.\n" ++
+            "`jig.vars` (`get`, `set(name, value, opts?)`, `list`; `{{ persist = true }}`), " ++
+            "`jig.ui.surfaces` (`set`, `get`, `list`), `jig.ui.dialog`, `jig.models.list()`.\n" ++
             "Introspection: `jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
             "`jig.history(opts?)`, `jig.usage()`, `jig.limits`.\n" ++
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
@@ -186,6 +189,35 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@return {{ text: string, thinking?: string, finish: string, model: string, usage: table }}? " ++
             "reply, string? err\n" ++
             "function jig.models.text(req) end\n" ++
+            "---@alias jig.Style {{ role?: 'normal'|'muted'|'accent'|'added'|'removed'|'warning'|'error'|'hint', " ++
+            "bold?: boolean, italic?: boolean, prefix?: boolean }}\n" ++
+            "---@alias jig.Span string|{{ [1]: string, [2]?: jig.Style }}\n" ++
+            "---@alias jig.Segment jig.Span|jig.Span[]\n" ++
+            "---@alias jig.Part {{ title?: string, " ++
+            "file?: {{ path: string, start?: integer, highlights?: table[] }}, bundle: table<string, any> }}\n" ++
+            "---@alias jig.Body string|jig.Segment|jig.Part[]\n" ++
+            "---@alias jig.SurfaceSpec {{ title?: string, body: jig.Body, data?: any, actions?: string[] }}\n" ++
+            "---@alias jig.Surface {{ id: string, agent: string, title: string, body: jig.Part[], " ++
+            "data?: any, actions: string[], version: integer }}\n" ++
+            "---@param id string\n" ++
+            "---@param surface jig.SurfaceSpec?\n" ++
+            "---@param opts? {{ persist?: boolean }}\n" ++
+            "function jig.ui.surfaces.set(id, surface, opts) end\n" ++
+            "---@param id string\n" ++
+            "---@return jig.Surface?\n" ++
+            "function jig.ui.surfaces.get(id) end\n" ++
+            "---@return jig.Surface[]\n" ++
+            "function jig.ui.surfaces.list() end\n" ++
+            "---@alias jig.Option string|{{ label: string, detail?: string, value?: any, " ++
+            "input?: boolean|{{ value?: string, placeholder?: string }} }}\n" ++
+            "---@alias jig.Question {{ header?: string, text?: jig.Segment, options: jig.Option[], " ++
+            "multiple?: boolean, selected?: integer|integer[] }}\n" ++
+            "---@alias jig.Dialog {{ id: integer, close: fun(self: jig.Dialog), " ++
+            "wait: fun(self: jig.Dialog): any[]? }}\n" ++
+            "---@param spec {{ items: jig.Question[], activity?: string, " ++
+            "execute?: fun(ctx: table, answer: any[]?): string? }}\n" ++
+            "---@return jig.Dialog\n" ++
+            "function jig.ui.dialog(spec) end\n" ++
             "---@param opts? {{ limit?: integer, prefix?: string }}\n" ++
             "function jig.catalog.search(query, opts) end\n" ++
             "function jig.catalog.describe(name) end\n" ++
@@ -518,6 +550,7 @@ var sleep_call_tag: u8 = 0;
 var model_call_tag: u8 = 0;
 var batch_call_tag: u8 = 0;
 var parallel_spawn_tag: u8 = 0;
+var dialog_wait_tag: u8 = 0;
 
 fn dupeChatRequest(arena: Allocator, req: provider.ChatRequest) Allocator.Error!provider.ChatRequest {
     const messages = try arena.alloc(provider.Message, req.messages.len);
@@ -924,6 +957,32 @@ const Runner = struct {
     call_seq: u32 = 0,
     calls_made: u32 = 0,
     model_calls_made: u32 = 0,
+    open_dialogs_ref: i32 = lua.c.LUA_NOREF,
+    open_dialog_ids: std.ArrayList(u32) = .empty,
+
+    fn closeOpenDialogs(self: *Runner) void {
+        if (self.ctx.runtime) |rt| {
+            for (self.open_dialog_ids.items) |id| rt.dialogClose(id);
+        }
+        self.open_dialog_ids.deinit(self.backing_gpa);
+        self.open_dialog_ids = .empty;
+    }
+
+    fn hasOpenDialogId(self: *const Runner, id: u32) bool {
+        for (self.open_dialog_ids.items) |entry| {
+            if (entry == id) return true;
+        }
+        return false;
+    }
+
+    fn removeOpenDialogId(self: *Runner, id: u32) void {
+        for (self.open_dialog_ids.items, 0..) |entry, idx| {
+            if (entry == id) {
+                _ = self.open_dialog_ids.swapRemove(idx);
+                return;
+            }
+        }
+    }
 
     fn install(self: *Runner, vm: *lua.Vm) lua.Error!void {
         try vm.protect(Runner, installProtected, self);
@@ -937,7 +996,7 @@ const Runner = struct {
 
         wrapStringPatterns(state, self);
 
-        lua.c.lua_createtable(state, 0, 16);
+        lua.c.lua_createtable(state, 0, 17);
 
         lua.pushJsonTable(state);
         lua.c.lua_setfield(state, -2, "json");
@@ -965,6 +1024,8 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaVarsList, 1);
         lua.c.lua_setfield(state, -2, "list");
         lua.c.lua_setfield(state, -2, "vars");
+
+        installUiTable(state, self);
 
         lua.c.lua_createtable(state, 0, 2);
         lua.c.lua_pushlightuserdata(state, self);
@@ -1257,6 +1318,195 @@ const Runner = struct {
             return 1;
         }
         lua.pushJsonText(state, arena, text);
+        return 1;
+    }
+
+    fn installUiTable(state: lua.State, self: *Runner) void {
+        lua.c.lua_createtable(state, 0, 0);
+        self.open_dialogs_ref = lua.c.luaL_ref(state, lua.c.LUA_REGISTRYINDEX);
+
+        _ = lua.c.luaL_newmetatable(state, lua_ui.dialog_meta);
+        lua.c.lua_createtable(state, 0, 2);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaDialogClose, 1);
+        lua.c.lua_setfield(state, -2, "close");
+
+        const wait_src =
+            \\local check_open, wait_tag = ...
+            \\local yield = coroutine.yield
+            \\return function(self)
+            \\  local id = check_open(self)
+            \\  if not id then return nil end
+            \\  local ans, fn, ctx = yield(wait_tag, id)
+            \\  if fn then fn(ctx, ans) end
+            \\  return ans
+            \\end
+        ;
+        if (lua.c.luaL_loadbufferx(state, wait_src, wait_src.len, "=jig.ui.dialog", "t") != lua.c.LUA_OK) {
+            _ = lua.c.lua_error(state);
+        }
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaDialogCheckOpen, 1);
+        lua.c.lua_pushlightuserdata(state, &dialog_wait_tag);
+        lua.c.lua_callk(state, 2, 1, 0, null);
+        lua.c.lua_setfield(state, -2, "wait");
+        lua.c.lua_setfield(state, -2, "__index");
+        lua.c.lua_settop(state, -2);
+
+        lua.c.lua_createtable(state, 0, 2);
+        lua.c.lua_createtable(state, 0, 3);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaSurfacesSet, 1);
+        lua.c.lua_setfield(state, -2, "set");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaSurfacesGet, 1);
+        lua.c.lua_setfield(state, -2, "get");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaSurfacesList, 1);
+        lua.c.lua_setfield(state, -2, "list");
+        lua.c.lua_setfield(state, -2, "surfaces");
+
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaUiDialog, 1);
+        lua.c.lua_setfield(state, -2, "dialog");
+        lua.c.lua_setfield(state, -2, "ui");
+    }
+
+    fn luaSurfacesSet(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const id = lua_ui.checkSurfaceId(state, 1, "jig.ui.surfaces.set");
+        const persist = lua.parseVarOptions(state, 3, "jig.ui.surfaces.set");
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const spec: ?tools.Runtime.SurfaceSpec = if (lua.c.lua_isnoneornil(state, 2))
+            null
+        else
+            lua_ui.readSurfaceSpec(state, arena, 2, persist);
+        const rt = self.ctx.runtime orelse lua.raise(state, "jig.ui.surfaces.set: unavailable", .{});
+        rt.surfacesSet(id, spec) catch |err| switch (err) {
+            error.OutOfMemory => lua.outOfMemory(state),
+            else => lua.raise(state, "jig.ui.surfaces.set: {s}", .{@errorName(err)}),
+        };
+        return 0;
+    }
+
+    fn luaSurfacesGet(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
+            lua.raise(state, "jig.ui.surfaces.get: id must be a string", .{});
+        }
+        const id = lua.string(state, 1).?;
+        const rt = self.ctx.runtime orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const surf = (rt.surfacesGet(arena, id) catch lua.outOfMemory(state)) orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+        lua_ui.pushSurface(state, arena, surf);
+        return 1;
+    }
+
+    fn luaSurfacesList(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const rt = self.ctx.runtime orelse {
+            lua.c.lua_createtable(state, 0, 0);
+            return 1;
+        };
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const items = rt.surfacesList(arena) catch lua.outOfMemory(state);
+        lua_ui.pushSurfaceList(state, arena, items);
+        return 1;
+    }
+
+    fn luaUiDialog(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        _ = self.scratch.reset(.retain_capacity);
+        const arena = self.scratch.allocator();
+        const spec = lua_ui.readDialogSpec(state, arena);
+        const dialog: dialogs.Dialog = .{
+            .id = 0,
+            .activity = spec.activity,
+            .questions = spec.questions,
+        };
+        const id: u32 = if (self.ctx.runtime) |rt|
+            rt.dialogOpen(dialog) catch lua.outOfMemory(state)
+        else
+            0;
+
+        lua.c.lua_createtable(state, 0, 1);
+        lua.c.lua_pushinteger(state, id);
+        lua.c.lua_setfield(state, -2, "id");
+        _ = lua.c.luaL_getmetatable(state, lua_ui.dialog_meta);
+        _ = lua.c.lua_setmetatable(state, -2);
+        const handle = lua.c.lua_gettop(state);
+
+        if (id == 0) {
+            if (spec.has_fn) {
+                lua.c.lua_pushvalue(state, 2);
+                pushAgentMetadata(state, self.ctx.env.metadata);
+                lua.c.lua_pushnil(state);
+                lua.c.lua_callk(state, 2, 0, 0, null);
+            }
+            lua.c.lua_settop(state, handle);
+            return 1;
+        }
+
+        self.open_dialog_ids.append(self.backing_gpa, id) catch {
+            if (self.ctx.runtime) |rt| rt.dialogClose(id);
+            lua.outOfMemory(state);
+        };
+        _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, self.open_dialogs_ref);
+        lua.c.lua_createtable(state, 0, 2);
+        lua.c.lua_pushvalue(state, spec.items_index);
+        lua.c.lua_setfield(state, -2, "items");
+        if (spec.has_fn) {
+            lua.c.lua_pushvalue(state, 2);
+            lua.c.lua_setfield(state, -2, "fn");
+        }
+        lua.c.lua_rawseti(state, -2, id);
+        lua.c.lua_settop(state, handle);
+        return 1;
+    }
+
+    fn luaDialogClose(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const id = lua_ui.handleId(state, 1);
+        if (id == 0) return 0;
+        _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, self.open_dialogs_ref);
+        lua.c.lua_pushnil(state);
+        lua.c.lua_rawseti(state, -2, id);
+        lua.c.lua_settop(state, -2);
+        self.removeOpenDialogId(id);
+        if (self.ctx.runtime) |rt| rt.dialogClose(id);
+        return 0;
+    }
+
+    fn luaDialogCheckOpen(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        const id = lua_ui.handleId(state, 1);
+        if (id == 0 or !self.hasOpenDialogId(id)) {
+            lua.c.lua_pushnil(state);
+            return 1;
+        }
+        _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, self.open_dialogs_ref);
+        const kind = lua.c.lua_rawgeti(state, -1, id);
+        lua.c.lua_settop(state, -3);
+        if (kind != lua.c.LUA_TTABLE) {
+            lua.c.lua_pushnil(state);
+            return 1;
+        }
+        lua.c.lua_pushinteger(state, id);
         return 1;
     }
 
@@ -2564,6 +2814,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         .offered_tools = try collectOfferedTools(arena, backing_gpa, run_ctx),
     };
     defer runner.scratch.deinit();
+    defer runner.closeOpenDialogs();
     var pool: ToolPool = undefined;
     pool.init(&runner, if (watch != null) &child_abort else null);
     defer pool.deinit();
@@ -2638,6 +2889,10 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
                     lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &batch_call_tag) and
                     lua.c.lua_type(thread.state, -1) == lua.c.LUA_TTABLE;
+                const is_dialog_wait = yielded == 2 and
+                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
+                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &dialog_wait_tag) and
+                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TNUMBER;
                 if (is_tool_call) {
                     var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
                     defer call_scratch.deinit();
@@ -2715,6 +2970,30 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                         return failProtected(vm, &runner, thread.state);
                     };
                     resume_args = 1;
+                } else if (is_dialog_wait) {
+                    var is_int: c_int = 0;
+                    const raw = lua.c.lua_tointegerx(thread.state, -1, &is_int);
+                    lua.c.lua_settop(thread.state, -3);
+                    if (is_int == 0 or raw <= 0 or raw > std.math.maxInt(u32)) {
+                        return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
+                    }
+                    const id: u32 = @intCast(raw);
+                    if (!runner.hasOpenDialogId(id)) {
+                        return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
+                    }
+                    const early = try runDialogWaitStep(
+                        vm,
+                        &runner,
+                        thread.state,
+                        backing_gpa,
+                        id,
+                        ctx.call.abort,
+                        &timed_out,
+                        deadline,
+                        ctx.env.io,
+                    );
+                    if (early) |out| return out;
+                    resume_args = 3;
                 } else {
                     return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
                 }
@@ -2736,6 +3015,77 @@ fn failProtected(vm: *lua.Vm, runner: *Runner, thread: lua.State) Allocator.Erro
     const msg = try runner.arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
     lua.c.lua_settop(vm.main, 0);
     return failScript(vm, runner, thread, msg);
+}
+
+const PushDialogWait = struct {
+    runner: *Runner,
+    thread: lua.State,
+    id: u32,
+    answer: dialogs.Answer,
+};
+
+fn pushDialogWaitProtected(vm: *lua.Vm, payload: *PushDialogWait) void {
+    const state = vm.state;
+    if (lua.c.lua_checkstack(state, 16) == 0 or lua.c.lua_checkstack(payload.thread, 3) == 0) {
+        lua.outOfMemory(state);
+    }
+    const base = lua.c.lua_gettop(state);
+    _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, payload.runner.open_dialogs_ref);
+    const open = lua.c.lua_gettop(state);
+    if (lua.c.lua_rawgeti(state, open, payload.id) != lua.c.LUA_TTABLE) {
+        lua.c.lua_settop(state, base);
+        lua.c.lua_pushnil(state);
+        lua.c.lua_pushnil(state);
+        lua.c.lua_pushnil(state);
+        lua.c.lua_xmove(state, payload.thread, 3);
+        return;
+    }
+    const entry = lua.c.lua_gettop(state);
+    lua.c.lua_pushnil(state);
+    lua.c.lua_rawseti(state, open, payload.id);
+
+    lua_ui.pushDialogAnswer(state, entry, payload.answer);
+    _ = lua.c.lua_getfield(state, entry, "fn");
+    Runner.pushAgentMetadata(state, payload.runner.ctx.env.metadata);
+
+    lua.c.lua_xmove(state, payload.thread, 3);
+    lua.c.lua_settop(state, base);
+}
+
+fn runDialogWaitStep(
+    vm: *lua.Vm,
+    runner: *Runner,
+    thread: lua.State,
+    backing_gpa: Allocator,
+    id: u32,
+    abort: *const Latch,
+    timed_out: *const std.atomic.Value(bool),
+    deadline: ?std.Io.Timestamp,
+    io: std.Io,
+) Allocator.Error!?Output {
+    var wait_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
+    defer wait_scratch.deinit();
+    const wait_alloc = wait_scratch.allocator();
+
+    const answer: dialogs.Answer = if (runner.ctx.runtime) |rt|
+        try rt.dialogWait(wait_alloc, id, runner.ctx.call.abort, deadline)
+    else
+        .cancel;
+    runner.removeOpenDialogId(id);
+
+    if (stopMessage(abort, vm.stopped, timed_out, deadline, io)) |reason| {
+        return try failScript(vm, runner, thread, reason);
+    }
+    var payload: PushDialogWait = .{
+        .runner = runner,
+        .thread = thread,
+        .id = id,
+        .answer = answer,
+    };
+    vm.protect(PushDialogWait, pushDialogWaitProtected, &payload) catch {
+        return try failProtected(vm, runner, thread);
+    };
+    return null;
 }
 
 fn isValidationError(text: []const u8) bool {
@@ -3960,7 +4310,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     const many_desc = try describe(arena, many, .{});
     try testing.expect(std.mem.find(u8, many_desc, "- portal (60 tools)") != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal__tool_0") == null);
-    try testing.expect(many_desc.len < 2200);
+    try testing.expect(many_desc.len < 3800);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -4021,7 +4371,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 4200);
+    try testing.expect(desc.len < 5700);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -5620,7 +5970,8 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\assert(io == nil and os == nil and debug == nil)
         \\assert(require == nil and dofile == nil and loadfile == nil)
         \\assert(jig.fs == nil and jig.exec == nil and jig.auth == nil)
-        \\assert(jig.on == nil and jig.tool == nil and jig.ui == nil and jig.model == nil)
+        \\assert(jig.on == nil and jig.tool == nil and jig.model == nil)
+        \\assert(jig.ui.action == nil and jig.ui.list == nil)
         \\-- jig.agent
         \\assert(jig.agent.id == "sess-1/2" and jig.agent.session == "sess-1")
         \\assert(jig.agent.number == 2 and jig.agent.parent == "sess-1")
@@ -5753,4 +6104,280 @@ test "lua script reads, writes, persists, and lists session vars via jig.vars" {
     try testing.expectEqualStrings("\"CC-42\"", fake.map.get("ticket").?.json);
     try testing.expect(fake.map.get("ticket").?.persist);
     try testing.expectEqual(@as(?@TypeOf(fake.map.get("step").?), null), fake.map.get("step"));
+}
+
+test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.ui.dialog" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const FakeUi = struct {
+        const Self = @This();
+        gpa: Allocator,
+        list: std.ArrayList(protocol.Surface) = .empty,
+        persisted: std.ArrayList(bool) = .empty,
+        opened: u32 = 0,
+        closed: u32 = 0,
+        last_activity: []const u8 = "",
+
+        fn deinit(self: *Self) void {
+            for (self.list.items) |surf| surf.deinit(self.gpa);
+            self.list.deinit(self.gpa);
+            self.persisted.deinit(self.gpa);
+            if (self.last_activity.len > 0) self.gpa.free(self.last_activity);
+            self.* = undefined;
+        }
+
+        fn setSurface(
+            ptr: *anyopaque,
+            agent_id: []const u8,
+            id: []const u8,
+            spec: ?tools.Runtime.SurfaceSpec,
+        ) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            for (self.list.items, 0..) |*existing, idx| {
+                if (!std.mem.eql(u8, existing.id, id)) continue;
+                if (spec) |s| {
+                    const next_ver = existing.version + 1;
+                    const copy = try (protocol.Surface{
+                        .id = id,
+                        .agent = agent_id,
+                        .title = s.title,
+                        .parts = s.parts,
+                        .data = .{ .text = s.data },
+                        .actions = s.actions,
+                        .version = next_ver,
+                        .updated_ms = 1000,
+                    }).dupe(self.gpa);
+                    existing.deinit(self.gpa);
+                    existing.* = copy;
+                    self.persisted.items[idx] = s.persist;
+                } else {
+                    existing.deinit(self.gpa);
+                    _ = self.list.orderedRemove(idx);
+                    _ = self.persisted.orderedRemove(idx);
+                }
+                return;
+            }
+            const s = spec orelse return;
+            const copy = try (protocol.Surface{
+                .id = id,
+                .agent = agent_id,
+                .title = s.title,
+                .parts = s.parts,
+                .data = .{ .text = s.data },
+                .actions = s.actions,
+                .version = 1,
+                .updated_ms = 1000,
+            }).dupe(self.gpa);
+            try self.list.append(self.gpa, copy);
+            try self.persisted.append(self.gpa, s.persist);
+        }
+
+        fn getSurface(ptr: *anyopaque, alloc: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            for (self.list.items) |surf| {
+                if (std.mem.eql(u8, surf.id, id)) return try surf.dupe(alloc);
+            }
+            return null;
+        }
+
+        fn listSurfaces(ptr: *anyopaque, alloc: Allocator) Allocator.Error![]const protocol.Surface {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const out = try alloc.alloc(protocol.Surface, self.list.items.len);
+            for (self.list.items, 0..) |surf, i| out[i] = try surf.dupe(alloc);
+            return out;
+        }
+
+        fn openDialog(ptr: *anyopaque, _: []const u8, dialog: dialogs.Dialog) Allocator.Error!u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.opened += 1;
+            if (dialog.activity.len > 0) {
+                if (self.last_activity.len > 0) self.gpa.free(self.last_activity);
+                self.last_activity = try self.gpa.dupe(u8, dialog.activity);
+            }
+            return self.opened;
+        }
+
+        fn waitDialog(
+            _: *anyopaque,
+            alloc: Allocator,
+            id: u32,
+            _: *const Latch,
+            _: ?std.Io.Timestamp,
+        ) Allocator.Error!dialogs.Answer {
+            if (id == 1) {
+                const picks = try alloc.alloc([]const dialogs.Choice, 2);
+                picks[0] = try alloc.dupe(dialogs.Choice, &.{.{ .index = 1 }});
+                picks[1] = try alloc.dupe(dialogs.Choice, &.{.{ .index = 0, .text = try alloc.dupe(u8, "custom") }});
+                return .{ .chosen = picks };
+            }
+            return .cancel;
+        }
+
+        fn closeDialog(ptr: *anyopaque, _: u32) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.closed += 1;
+        }
+    };
+
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    var fake: FakeUi = .{ .gpa = testing.allocator };
+    defer fake.deinit();
+
+    var ctx = dir.context();
+    ctx.env.gpa = testing.allocator;
+    ctx.runtime = .{
+        .ptr = &fake,
+        .agent_id = "sess/2",
+        .vtable = &.{
+            .surfaces_set = FakeUi.setSurface,
+            .surfaces_get = FakeUi.getSurface,
+            .surfaces_list = FakeUi.listSurfaces,
+            .dialog_open = FakeUi.openDialog,
+            .dialog_wait = FakeUi.waitDialog,
+            .dialog_close = FakeUi.closeDialog,
+        },
+    };
+
+    const out = try execute(ctx, arena, .{
+        .script = .{ .value =
+        \\assert(jig.ui.surfaces.get("dash") == nil)
+        \\assert(#jig.ui.surfaces.list() == 0)
+        \\jig.ui.surfaces.set("dash", {
+        \\  title = "Dashboard",
+        \\  body = { { bundle = { ["text/html"] = "<div/>", ["text/plain"] = "dash" } } },
+        \\  data = { count = 1 },
+        \\  actions = { "dash.refresh" },
+        \\}, { persist = true })
+        \\jig.ui.surfaces.set("rows", {
+        \\  body = { "ok ", { "now", { role = "accent", bold = true } } },
+        \\})
+        \\local s = jig.ui.surfaces.get("dash")
+        \\assert(s.id == "dash" and s.agent == "sess/2" and s.version == 1)
+        \\assert(s.title == "Dashboard" and s.data.count == 1 and s.actions[1] == "dash.refresh")
+        \\assert(s.body[1].bundle["text/html"] == "<div/>")
+        \\local list = jig.ui.surfaces.list()
+        \\assert(#list == 2 and list[1].id == "dash" and list[2].id == "rows")
+        \\jig.ui.surfaces.set("rows", nil)
+        \\assert(jig.ui.surfaces.get("rows") == nil)
+        \\local ran = nil
+        \\local d = jig.ui.dialog({
+        \\  activity = "Approve deploy",
+        \\  items = {
+        \\    { text = "Target?", options = {
+        \\      { label = "Staging", value = "stg" },
+        \\      { label = "Prod", value = "prd" },
+        \\    } },
+        \\    { text = "Reason?", options = { { label = "Note", input = true } } },
+        \\  },
+        \\  execute = function(_, ans) ran = ans[1] end,
+        \\})
+        \\local ans = d:wait()
+        \\assert(ans[1] == "prd" and ans[2] == "custom" and ran == "prd")
+        \\local leaked = jig.ui.dialog({ items = { { options = { "Ok" } } } })
+        \\assert(leaked.id == 2)
+        \\return "ok"
+        },
+    });
+    try testing.expect(!out.is_error);
+    try testing.expectEqualStrings("ok", out.text);
+    try testing.expectEqual(@as(usize, 1), fake.list.items.len);
+    try testing.expect(fake.persisted.items[0]);
+    try testing.expectEqualStrings("Approve deploy", fake.last_activity);
+    try testing.expectEqual(@as(u32, 1), fake.closed);
+}
+
+test "lua tool describe includes full jig.ui.surfaces and jig.ui.dialog API docs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const desc = try describe(arena, .{}, .{});
+    try testing.expect(std.mem.find(u8, desc, "function jig.ui.surfaces.set(id, surface, opts) end") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.ui.surfaces.get(id) end") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.ui.surfaces.list() end") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.ui.dialog(spec) end") != null);
+    try testing.expect(std.mem.find(u8, desc, "@alias jig.SurfaceSpec") != null);
+    try testing.expect(std.mem.find(u8, desc, "@alias jig.Dialog") != null);
+    const expected_roles = "'normal'|'muted'|'accent'|'added'|'removed'|'warning'|'error'|'hint'";
+    const expected_file = "file?: { path: string, start?: integer, highlights?: table[] }";
+    try testing.expect(std.mem.find(u8, desc, expected_roles) != null);
+    try testing.expect(std.mem.find(u8, desc, expected_file) != null);
+}
+
+test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Tracker = struct {
+        const Self = @This();
+        waited: u32 = 0,
+        opened: u32 = 0,
+        closed: u32 = 0,
+
+        fn open(ptr: *anyopaque, _: []const u8, _: dialogs.Dialog) Allocator.Error!u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.opened += 1;
+            return self.opened;
+        }
+        fn wait(
+            ptr: *anyopaque,
+            _: Allocator,
+            _: u32,
+            _: *const Latch,
+            _: ?std.Io.Timestamp,
+        ) Allocator.Error!dialogs.Answer {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.waited += 1;
+            return .cancel;
+        }
+        fn close(ptr: *anyopaque, _: u32) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.closed += 1;
+        }
+    };
+
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    var tracker: Tracker = .{};
+    var ctx = dir.context();
+    ctx.env.gpa = testing.allocator;
+    ctx.runtime = .{
+        .ptr = &tracker,
+        .vtable = &.{
+            .dialog_open = Tracker.open,
+            .dialog_wait = Tracker.wait,
+            .dialog_close = Tracker.close,
+        },
+    };
+
+    const cases = [_][]const u8{
+        \\local d = jig.ui.dialog({ items = { { options = { "Ok" } } } })
+        \\local co = coroutine.create(function() return d:wait() end)
+        \\local ok, tag = coroutine.resume(co)
+        \\assert(ok and tag ~= nil)
+        \\coroutine.yield(tag, -1)
+        ,
+        \\local d = jig.ui.dialog({ items = { { options = { "Ok" } } } })
+        \\local co = coroutine.create(function() return d:wait() end)
+        \\local ok, tag = coroutine.resume(co)
+        \\assert(ok and tag ~= nil)
+        \\coroutine.yield(tag, 1.5)
+        ,
+        \\local d = jig.ui.dialog({ items = { { options = { "Ok" } } } })
+        \\local co = coroutine.create(function() return d:wait() end)
+        \\local ok, tag = coroutine.resume(co)
+        \\assert(ok and tag ~= nil)
+        \\coroutine.yield(tag, 999999)
+        ,
+    };
+    for (cases) |script| {
+        const out = try execute(ctx, arena, .{ .script = .{ .value = script } });
+        try testing.expect(out.is_error);
+        try testing.expect(std.mem.startsWith(u8, out.text, "cannot yield from top-level script"));
+    }
+    try testing.expectEqual(@as(u32, 0), tracker.waited);
+    try testing.expectEqual(@as(u32, 3), tracker.closed);
 }
