@@ -333,11 +333,11 @@ fn environOf(
 ) ![*:null]const ?[*:0]const u8 {
     const names = [_][]const u8{ "JIG_SESSION_ID", "JIG_MODEL", "JIG_THINKING" };
     const values = [_]?[]const u8{
-        ctx.metadata.session,
-        ctx.metadata.model,
-        ctx.metadata.thinking,
+        ctx.env.metadata.session,
+        ctx.env.metadata.model,
+        ctx.env.metadata.thinking,
     };
-    const given = ctx.environ.block.slice;
+    const given = ctx.env.environ.block.slice;
     var out: std.ArrayList(?[*:0]const u8) = try .initCapacity(arena, given.len + names.len + 1);
     next: for (given) |entry| {
         const text = std.mem.span(entry.?);
@@ -373,11 +373,11 @@ fn spawnSession(
     output: std.posix.fd_t,
     call: u64,
 ) !std.posix.pid_t {
-    const shell = try findBash(arena, ctx.io, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
+    const shell = try findBash(arena, ctx.env.io, ctx.env.environ.getPosix("PATH") orelse "/usr/bin:/bin");
     const script = try arena.dupeSentinel(u8, command, 0);
     var exe = shell;
     var argv_buffer: [4:null]?[*:0]const u8 = @splat(null);
-    const launcher = if (ctx.sandbox) |limits| limits.launcher else null;
+    const launcher = if (ctx.env.sandbox) |limits| limits.launcher else null;
     if (launcher) |jig| {
         // Only the process that asks for a sandbox gets one, so jig asks and then becomes bash.
         exe = jig;
@@ -390,7 +390,7 @@ fn spawnSession(
     var profile_text: []const u8 = "";
     if (launcher != null) {
         var tag_buffer: [denials.max_tag]u8 = undefined;
-        const limits = ctx.sandbox.?;
+        const limits = ctx.env.sandbox.?;
         const pid = if (limits.watch) |watch| watch.pid else std.c.getpid();
         profile_text = try sandbox.tagged(
             arena,
@@ -398,15 +398,15 @@ fn spawnSession(
             denials.tag(&tag_buffer, pid, call),
         );
     }
-    var dir = std.Io.Dir.cwd().openDir(ctx.io, cwd, .{}) catch |err| {
+    var dir = std.Io.Dir.cwd().openDir(ctx.env.io, cwd, .{}) catch |err| {
         return tools.pathError(ctx, arena, cwd, err);
     };
-    defer dir.close(ctx.io);
-    const null_file = try std.Io.Dir.cwd().openFile(ctx.io, "/dev/null", .{});
-    defer null_file.close(ctx.io);
+    defer dir.close(ctx.env.io);
+    const null_file = try std.Io.Dir.cwd().openFile(ctx.env.io, "/dev/null", .{});
+    defer null_file.close(ctx.env.io);
 
     if (builtin.os.tag.isDarwin()) {
-        return sandbox.spawnDarwin(ctx.io, .{
+        return sandbox.spawnDarwin(ctx.env.io, .{
             .exe = exe,
             .argv = argv,
             .envp = envp,
@@ -424,17 +424,17 @@ fn spawnSession(
     // Closes when the child runs bash or fails, and so after setsid: until then
     // the pid is no process group, and a kill of the group would miss it.
     const started = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    defer std.Io.File.close(.{ .handle = started[0], .flags = .{ .nonblocking = false } }, ctx.io);
+    defer std.Io.File.close(.{ .handle = started[0], .flags = .{ .nonblocking = false } }, ctx.env.io);
     const rc = system.fork();
     switch (std.posix.errno(rc)) {
         .SUCCESS => {},
         else => |err| {
-            std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.io);
+            std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.env.io);
             return std.posix.unexpectedErrno(err);
         },
     }
     if (rc != 0) {
-        std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.io);
+        std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.env.io);
         var byte: [1]u8 = undefined;
         while (true) {
             const got = system.read(started[0], &byte, 1);
@@ -462,7 +462,7 @@ fn spawnSession(
 
 /// Fails the call with `text` as the reason.
 pub fn invalid(ctx: tools.Context, text: []const u8) error{InvalidArguments} {
-    if (ctx.detail) |slot| slot.* = text;
+    if (ctx.call.detail) |slot| slot.* = text;
     return error.InvalidArguments;
 }
 
@@ -528,8 +528,8 @@ pub fn shape(
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const command = args.command.value;
     const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
-    if (ctx.background) {
-        const job_handle = ctx.job orelse return invalid(ctx, "background jobs are not available here");
+    if (ctx.call.background) {
+        const job_handle = ctx.call.job orelse return invalid(ctx, "background jobs are not available here");
         return handoffJob(ctx, arena, job_handle, command, cwd);
     }
     const timeout = if (args.timeout) |given| given.value else default_timeout;
@@ -547,7 +547,7 @@ pub fn explain(
     denied: []const denials.Denial,
 ) std.mem.Allocator.Error![]const []const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
-    const render: tools.RenderContext = .{ .cwd = if (ctx.sandbox) |limits| limits.cwd else "" };
+    const render: tools.RenderContext = .{ .cwd = if (ctx.env.sandbox) |limits| limits.cwd else "" };
     for (denied[0..@min(denied.len, max_explained)]) |denial| {
         const access: ?sandbox.Access = if (std.mem.startsWith(u8, denial.operation, "file-write"))
             .write
@@ -571,9 +571,9 @@ pub fn explain(
             "sandbox denied {s}{s}{s} by {s}",
             .{ what, if (target.len == 0) "" else " ", target, denial.process },
         );
-        const hints = if (ctx.sandbox) |limits| limits.hints else null;
+        const hints = if (ctx.env.sandbox) |limits| limits.hints else null;
         if (access != null and hints != null and denial.target.len > 0) {
-            const names = try hints.?.may(hints.?.ctx, arena, ctx.sandbox.?.places, access.?, denial.target);
+            const names = try hints.?.may(hints.?.ctx, arena, ctx.env.sandbox.?.places, access.?, denial.target);
             if (names.len > 0) {
                 try out.print(
                     arena,
@@ -642,17 +642,17 @@ fn spawn(
     command: []const u8,
     cwd: []const u8,
 ) !Spawned {
-    const calls = if (ctx.sandbox) |limits| limits.calls else null;
+    const calls = if (ctx.env.sandbox) |limits| limits.calls else null;
     const call: sandbox.Call = if (calls) |found|
-        .{ .calls = found, .id = try found.start(ctx.io, ctx.sandbox, ctx.metadata.agent_id orelse "") }
+        .{ .calls = found, .id = try found.start(ctx.env.io, ctx.env.sandbox, ctx.env.metadata.agent_id orelse "") }
     else
         .{};
-    errdefer call.end(ctx.io);
+    errdefer call.end(ctx.env.io);
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const output: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
-    errdefer output.close(ctx.io);
+    errdefer output.close(ctx.env.io);
     const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
-    defer write_end.close(ctx.io);
+    defer write_end.close(ctx.env.io);
     const pid = try spawnSession(ctx, arena, command, cwd, write_end.handle, call.id);
     return .{ .pid = pid, .output = output, .call = call };
 }
@@ -846,21 +846,21 @@ fn handoffJob(
     command: []const u8,
     cwd: []const u8,
 ) !Output {
-    const file: ?OutputFile = if (ctx.spill) |spill|
-        try .init(arena, spill, ctx.call_id)
+    const file: ?OutputFile = if (ctx.env.spill) |spill|
+        try .init(arena, spill, ctx.call.call_id)
     else
         null;
     const spawned = try spawn(ctx, arena, command, cwd);
     const state = DetachedProcess.create(handle.gpa(), spawned, "", 0, file) catch |err| {
         killGroup(spawned.pid);
         var child = spawned.child();
-        child.kill(ctx.io);
-        spawned.output.close(ctx.io);
-        spawned.call.end(ctx.io);
+        child.kill(ctx.env.io);
+        spawned.output.close(ctx.env.io);
+        spawned.call.end(ctx.env.io);
         return err;
     };
     handle.handoff(.{
-        .label = if (ctx.call_summary.len > 0) ctx.call_summary else command,
+        .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else command,
         .sandbox_call = spawned.call.id,
         .spill_fn = DetachedProcess.readSpill,
         .state = state,
@@ -869,10 +869,10 @@ fn handoffJob(
     }) catch |err| {
         killGroup(spawned.pid);
         var child = spawned.child();
-        child.kill(ctx.io);
-        spawned.output.close(ctx.io);
-        spawned.call.end(ctx.io);
-        DetachedProcess.deinit(handle.gpa(), ctx.io, state);
+        child.kill(ctx.env.io);
+        spawned.output.close(ctx.env.io);
+        spawned.call.end(ctx.env.io);
+        DetachedProcess.deinit(handle.gpa(), ctx.env.io, state);
         return err;
     };
     return .{ .text = "" };
@@ -890,24 +890,24 @@ fn runCommand(
     const stdout = spawned.output;
     // Both go to the jobs when the command moves to the background.
     var handed = false;
-    defer if (!handed) stdout.close(ctx.io);
-    defer if (!handed) spawned.call.end(ctx.io);
+    defer if (!handed) stdout.close(ctx.env.io);
+    defer if (!handed) spawned.call.end(ctx.env.io);
     var child = spawned.child();
     defer if (!handed and child.id != null) {
-        child.kill(ctx.io);
+        child.kill(ctx.env.io);
     };
 
-    const start = std.Io.Clock.awake.now(ctx.io);
+    const start = std.Io.Clock.awake.now(ctx.env.io);
     var tail: Tail = .{
         .buffer = try arena.alloc(u8, 2 * tools.max_output_bytes),
-        .context = if (ctx.output != null) &ctx else null,
-        .scratch = if (ctx.output != null)
+        .context = if (ctx.call.output != null) &ctx else null,
+        .scratch = if (ctx.call.output != null)
             try arena.alloc(u8, 2 * 2 * tools.max_output_bytes)
         else
             &.{},
-        .file = if (ctx.spill) |spill| try .init(arena, spill, ctx.call_id) else null,
+        .file = if (ctx.env.spill) |spill| try .init(arena, spill, ctx.call.call_id) else null,
     };
-    defer if (tail.file) |*file| file.close(ctx.io);
+    defer if (tail.file) |*file| file.close(ctx.env.io);
     const timeout: std.Io.Timeout = .{
         .duration = .{
             .raw = .fromSeconds(timeout_seconds),
@@ -923,7 +923,7 @@ fn runCommand(
         detach: bool,
     };
     var done_buffer: [5]Done = undefined;
-    var select: std.Io.Select(Done) = .init(ctx.io, &done_buffer);
+    var select: std.Io.Select(Done) = .init(ctx.env.io, &done_buffer);
     defer select.cancelDiscard();
     var read: ?std.Io.File.Reader.Error!void = null;
     var exited: ?std.process.Child.WaitError!std.process.Child.Term = null;
@@ -943,12 +943,13 @@ fn runCommand(
         }
     };
     const can_detach = if (ctx.runtime) |rt| rt.hasJobs() else false;
-    try select.concurrent(.output, Tail.fill, .{ &tail, ctx.io, stdout });
-    try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, ctx.stopped, timeout });
-    try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.io });
+    try select.concurrent(.output, Tail.fill, .{ &tail, ctx.env.io, stdout });
+    try select.concurrent(.stop, waitForStop, .{ ctx.env.io, ctx.call.abort, ctx.call.stopped, timeout });
+    try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.env.io });
     waiting = true;
-    if (ctx.detach) |detach| {
-        if (can_detach) try select.concurrent(.detach, waitForDetach, .{ ctx.io, detach });
+    const detach_latch = if (ctx.turn) |turn| turn.detach else null;
+    if (detach_latch) |detach| {
+        if (can_detach) try select.concurrent(.detach, waitForDetach, .{ ctx.env.io, detach });
     }
 
     // A background job can hold the pipe open after the command exits, so the
@@ -962,7 +963,7 @@ fn runCommand(
                     try select.concurrent(
                         .grace,
                         std.Io.sleep,
-                        .{ ctx.io, .fromMilliseconds(200), .awake },
+                        .{ ctx.env.io, .fromMilliseconds(200), .awake },
                     );
                 }
             },
@@ -989,30 +990,30 @@ fn runCommand(
     };
 
     waiting = false;
-    const elapsed_ns: u64 = @intCast(start.untilNow(ctx.io, .awake).nanoseconds);
+    const elapsed_ns: u64 = @intCast(start.untilNow(ctx.env.io, .awake).nanoseconds);
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
     if (exited == null) {
         child = spawned.child();
         const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
         if (tail.file) |*file| {
             if (std.mem.countScalar(u8, tail.buffer[0..tail.length], '\n') > tools.max_output_lines) {
-                file.save(ctx.io, tail.buffer[0..tail.length], "", tail.total, true);
+                file.save(ctx.env.io, tail.buffer[0..tail.length], "", tail.total, true);
             }
         }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
         const jobs_lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
             killGroup(pid);
             // ziglint-ignore: Z026: best-effort reap after killing process group
-            _ = child.wait(ctx.io) catch {};
+            _ = child.wait(ctx.env.io) catch {};
             handed = true;
             return invalid(ctx, "background jobs are not available here");
         };
         defer jobs_lease.release();
         const id = DetachedProcess.start(
             jobs_lease.jobs,
-            ctx.metadata.agent_id orelse "",
-            ctx.call_id,
-            if (ctx.call_summary.len > 0) ctx.call_summary else command,
+            ctx.env.metadata.agent_id orelse "",
+            ctx.call.call_id,
+            if (ctx.call.call_summary.len > 0) ctx.call.call_summary else command,
             spawned,
             seen,
             tail.total,
@@ -1022,7 +1023,7 @@ fn runCommand(
             error.TooManyJobs => {
                 killGroup(pid);
                 // ziglint-ignore: Z026
-                _ = child.wait(ctx.io) catch {};
+                _ = child.wait(ctx.env.io) catch {};
                 handed = true;
                 return invalid(ctx, "cannot move command to background: maximum running jobs reached");
             },
@@ -1075,7 +1076,7 @@ fn runCommand(
             .{ code, seconds, if (read == null) Jobs.incomplete_note else "" },
         ),
     };
-    const watch = if (ctx.sandbox) |limits| limits.watch else null;
+    const watch = if (ctx.env.sandbox) |limits| limits.watch else null;
     const shown = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
     // What a command prints when the sandbox denies it something.
     const expected = std.mem.find(u8, shown, "Operation not permitted") != null;
@@ -1085,7 +1086,7 @@ fn runCommand(
     // Lines that the text left out of a short output are all in the buffer.
     if (tail.file) |*file| {
         if (shaped.omitted > 0) {
-            file.save(ctx.io, tail.buffer[0..tail.length], "", tail.total, true);
+            file.save(ctx.env.io, tail.buffer[0..tail.length], "", tail.total, true);
         }
     }
 
@@ -1901,7 +1902,10 @@ test "explain formats process-exec denials as running" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var abort: Latch = .{};
-    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
     const lines = try explain(ctx, arena, &.{.{
         .process = "bash",
         .operation = "process-exec",
@@ -1997,9 +2001,9 @@ test "failed job startup reaps the command without publishing a job" {
     var vtable = testing.io.vtable.*;
     vtable.childKill = Reap.kill;
     var ctx = dir.context();
-    ctx.io.vtable = &vtable;
+    ctx.env.io.vtable = &vtable;
     var detach: Latch = .{};
-    ctx.detach = &detach;
+    ctx.turn = .{ .detach = &detach };
 
     var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
     defer threaded.deinit();
@@ -2007,7 +2011,7 @@ test "failed job startup reaps the command without publishing a job" {
     defer jobs.deinit();
     ctx.runtime.?.direct_jobs = &jobs;
     Reap.pid = null;
-    detach.set(ctx.io);
+    detach.set(ctx.env.io);
     const result = runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60);
     try testing.expectError(error.ConcurrencyUnavailable, result);
     try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
@@ -2243,19 +2247,23 @@ test "background bash handoff spills output after CallState.arena is freed" {
         .{},
     );
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
-        .runtime = .{ .direct_jobs = &jobs },
-        .call_id = try spill_dir.dupe(u8, "call/handoff"),
-        .call_summary = try spill_dir.dupe(u8, "seq 1 15000"),
-        .spill = .{
-            .dir = dir.tmp.dir,
-            .sub_path = try spill_dir.dupe(u8, "session/output"),
-            .path = try spill_dir.dupe(u8, spill_path),
-            .max_bytes = 1000,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .spill = .{
+                .dir = dir.tmp.dir,
+                .sub_path = try spill_dir.dupe(u8, "session/output"),
+                .path = try spill_dir.dupe(u8, spill_path),
+                .max_bytes = 1000,
+            },
         },
+        .call = .{
+            .abort = &abort,
+            .call_id = try spill_dir.dupe(u8, "call/handoff"),
+            .call_summary = try spill_dir.dupe(u8, "seq 1 15000"),
+        },
+        .runtime = .{ .direct_jobs = &jobs },
     };
     const bash_tool = dir.registry.find("bash").?;
     const job_id = try jobs.startCall(ctx, bash_tool, args_json);

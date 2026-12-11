@@ -81,13 +81,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     try tools.permit(ctx, arena, .read, path);
     const cwd = std.Io.Dir.cwd();
     // Opening a FIFO for reading blocks until it has a writer.
-    const stat = cwd.statFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
+    const stat = cwd.statFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
     if (stat.kind != .file) {
         return fail(ctx, arena, "{s}: not a regular file", .{path});
     }
-    const file = cwd.openFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer file.close(ctx.io);
-    var reader = file.reader(ctx.io, try arena.alloc(u8, tools.max_output_bytes));
+    const file = cwd.openFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
+    defer file.close(ctx.env.io);
+    var reader = file.reader(ctx.env.io, try arena.alloc(u8, tools.max_output_bytes));
     const in = &reader.interface;
     in.fill(8192) catch |err| switch (err) {
         error.EndOfStream => {},
@@ -175,7 +175,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
     // ziglint-ignore: Z026
-    if (ctx.seen) |seen| seen.record(ctx.io, path, stat) catch {};
+    if (ctx.call.seen) |seen| seen.record(ctx.env.io, path, stat) catch {};
     return .{
         .text = out.items,
         .details = .{ .path = path, .first = first, .last = last, .newline = newline, .truncated = cut or more },
@@ -222,7 +222,7 @@ fn fail(
     comptime fmt: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) error{ReadFailed} {
-    if (ctx.detail) |slot| {
+    if (ctx.call.detail) |slot| {
         slot.* = arena.print(fmt, args) catch null;
     }
     return error.ReadFailed;

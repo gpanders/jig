@@ -3444,11 +3444,12 @@ pub const Core = struct {
     pub fn spawnAgent(
         self: *Core,
         agent_id: []const u8,
-        tool_ctx: tools.Context,
+        env: tools.Env,
+        call: tools.Call,
         arena: std.mem.Allocator,
         req: tools.agent.SpawnRequest,
     ) tools.Result {
-        const parent = tool_ctx.metadata;
+        const parent = env.metadata;
         const caller_id = if (agent_id.len > 0) agent_id else (parent.agent_id orelse self.id);
         const caller_place = self.enterPlaceOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
@@ -3459,7 +3460,7 @@ pub const Core = struct {
             caller_id,
             caller_place,
             req.cwd,
-            &.{tool_ctx.abort},
+            &.{call.abort},
         )) {
             .ok => |p| p,
             .err => |msg| return tools.plainResult(arena, msg, true),
@@ -3473,9 +3474,9 @@ pub const Core = struct {
 
         const session = switch (self.createChildSession(arena, .{
             .caller_id = caller_id,
-            .call_id = tool_ctx.call_id,
-            .depth = tool_ctx.depth,
-            .quiet = tool_ctx.hidden,
+            .call_id = call.call_id,
+            .depth = env.depth,
+            .quiet = call.hidden,
             .title = req.title,
             .parent = parent,
             .definition = definition,
@@ -3484,8 +3485,8 @@ pub const Core = struct {
             .ok => |s| s,
             .err => |msg| return tools.plainResult(arena, msg, true),
         };
-        const label = if (tool_ctx.call_summary.len > 0) tool_ctx.call_summary else req.title;
-        return switch (self.launchChild(arena, caller_id, tool_ctx.call_id, label, session, req.task)) {
+        const label = if (call.call_summary.len > 0) call.call_summary else req.title;
+        return switch (self.launchChild(arena, caller_id, call.call_id, label, session, req.task)) {
             .ok => |started| startedResult(arena, started.agent, started.number, started.job),
             .err => |msg| tools.plainResult(arena, msg, true),
         };
@@ -3494,14 +3495,15 @@ pub const Core = struct {
     pub fn sendAgentMessage(
         self: *Core,
         agent_id: []const u8,
-        tool_ctx: tools.Context,
+        env: tools.Env,
+        call: tools.Call,
         arena: std.mem.Allocator,
         to: []const u32,
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
-        const sender = if (agent_id.len > 0) agent_id else (tool_ctx.metadata.agent_id orelse self.id);
-        return self.sendInternal(arena, sender, tool_ctx.call_id, to, .{ .text = text }, interrupt, false);
+        const sender = if (agent_id.len > 0) agent_id else (env.metadata.agent_id orelse self.id);
+        return self.sendInternal(arena, sender, call.call_id, to, .{ .text = text }, interrupt, false);
     }
 
     fn sendInternal(
@@ -6552,7 +6554,7 @@ test "a client that only subscribes gets dialogs but cannot answer them" {
 
 fn noteTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     if (ctx.runtime) |rt| rt.notify(.warning, "careful");
-    if (ctx.output) |output| output.send(output.ctx, ctx.call_id, "partial");
+    if (ctx.call.output) |output| output.send(output.ctx, ctx.call.call_id, "partial");
     return tools.plainResult(arena, "noted", false);
 }
 
@@ -8241,7 +8243,7 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
 }
 
 fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-    const about = ctx.metadata;
+    const about = ctx.env.metadata;
     const text = arena.print(
         "{s} {s} {s} {s} {s} {s}",
         .{
@@ -8343,7 +8345,7 @@ test "a child agent's calls name its id and the agent that started it" {
 
 fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     ctx.show("hi\n");
-    return tools.plainResult(arena, if (ctx.spill) |spill| spill.path else "none", false);
+    return tools.plainResult(arena, if (ctx.env.spill) |spill| spill.path else "none", false);
 }
 
 test "the calls of the session and of its child agents keep long output in the directory of the session" {
@@ -10442,7 +10444,7 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
             gate: *std.Io.Event,
             fn run(tool: *const tools.Tool, ctx: tools.Context, out: std.mem.Allocator, _: []const u8) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                if (ctx.background) self.gate.waitUncancelable(ctx.io);
+                if (ctx.call.background) self.gate.waitUncancelable(ctx.env.io);
                 return tools.plainResult(out, "ok", false);
             }
         };
@@ -10545,11 +10547,11 @@ fn waitForAction(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.All
         stop: bool,
     };
     var buffer: [2]Done = undefined;
-    var select: std.Io.Select(Done) = .init(ctx.io, &buffer);
+    var select: std.Io.Select(Done) = .init(ctx.env.io, &buffer);
     defer select.cancelDiscard();
-    select.concurrent(.action, tools.Actions.getOne, .{ ctx.actions.?, ctx.io }) catch
+    select.concurrent(.action, tools.Actions.getOne, .{ ctx.turn.?.actions.?, ctx.env.io }) catch
         return tools.fail(arena, "no action", .{});
-    select.concurrent(.stop, Latch.wait, .{ ctx.abort, ctx.io, .none }) catch
+    select.concurrent(.stop, Latch.wait, .{ ctx.call.abort, ctx.env.io, .none }) catch
         return tools.fail(arena, "no action", .{});
     const done = select.await() catch return tools.fail(arena, "no action", .{});
     const index = switch (done) {
@@ -15567,7 +15569,7 @@ test "any allowed tool called with background=true wakes its agent with its resu
 
             fn run(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                self.gate.waitUncancelable(ctx.io);
+                self.gate.waitUncancelable(ctx.env.io);
                 return tools.plainResult(arena, "finished remote call", false);
             }
         };
@@ -17872,11 +17874,12 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
             const first_batch = std.mem.find(u8, args_json, "1") != null;
             const arrived = if (first_batch) &self.batch1_arrived else &self.batch2_arrived;
             const ready = if (first_batch) &self.batch1_ready else &self.batch2_ready;
-            self.record(ctx.io, if (first_batch) '1' else '2');
+            self.record(ctx.env.io, if (first_batch) '1' else '2');
             if (arrived.fetchAdd(1, .acq_rel) + 1 == 2) {
-                ready.set(ctx.io);
+                ready.set(ctx.env.io);
             } else {
-                ready.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch
+                const wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } };
+                ready.waitTimeout(ctx.env.io, wait_limit) catch
                     return tools.plainResult(arena, "timed out waiting for peer", true);
             }
             return tools.plainResult(arena, arena.dupe(u8, args_json) catch "", false);
@@ -17891,7 +17894,7 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
             if (self.active.fetchAdd(1, .acq_rel) != 0) self.overlap_during_mutate.store(true, .release);
             defer _ = self.active.fetchSub(1, .acq_rel);
-            self.record(ctx.io, 'm');
+            self.record(ctx.env.io, 'm');
             return tools.plainResult(arena, arena.dupe(u8, args_json) catch "", false);
         }
     };
@@ -17979,7 +17982,7 @@ test "parallel read calls record known files for stale-edit detection" {
                 _: []const u8,
             ) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = self.path, .data = "changed!\n" }) catch
+                std.Io.Dir.cwd().writeFile(ctx.env.io, .{ .sub_path = self.path, .data = "changed!\n" }) catch
                     return tools.plainResult(out_arena, "write failed", true);
                 return tools.plainResult(out_arena, "touched", false);
             }
@@ -18035,7 +18038,9 @@ test "read-only tool with interactive actions runs serially with action queue" {
                 const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
                 if (self.active.fetchAdd(1, .acq_rel) != 0) self.overlapped.store(true, .release);
                 defer _ = self.active.fetchSub(1, .acq_rel);
-                if (ctx.actions != null) _ = self.saw_queue.fetchAdd(1, .acq_rel);
+                if (ctx.turn) |turn| {
+                    if (turn.actions != null) _ = self.saw_queue.fetchAdd(1, .acq_rel);
+                }
                 return tools.plainResult(arena, "ok", false);
             }
         };
@@ -20857,7 +20862,7 @@ const Stating = struct {
 
     fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
         const self: *Stating = @ptrCast(@alignCast(tool.ctx.?));
-        if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
+        if (ctx.turn) |turn| if (turn.activity) |activity| activity.set(activity.ctx, "Reading tests");
         self.entered.set(self.io);
         self.go.waitUncancelable(self.io);
         return tools.plainResult(arena, "ok", false);
@@ -20935,9 +20940,9 @@ test "a UI that attaches during a run gets the activity, and a repeated activity
                 _: []const u8,
             ) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
+                if (ctx.turn) |turn| if (turn.activity) |activity| activity.set(activity.ctx, "Reading tests");
                 self.go.waitUncancelable(self.io);
-                if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
+                if (ctx.turn) |turn| if (turn.activity) |activity| activity.set(activity.ctx, "Reading tests");
                 return tools.plainResult(arena, "ok", false);
             }
         };
@@ -21196,11 +21201,11 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
                 const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
                 var wake: std.Io.Event = .unset;
                 var listener: Latch.Listener = .{ .event = &wake };
-                ctx.abort.listen(ctx.io, &listener);
-                defer ctx.abort.unlisten(ctx.io, &listener);
-                self.entered.set(ctx.io);
-                while (!ctx.abort.isSet()) {
-                    wake.waitUncancelable(ctx.io);
+                ctx.call.abort.listen(ctx.env.io, &listener);
+                defer ctx.call.abort.unlisten(ctx.env.io, &listener);
+                self.entered.set(ctx.env.io);
+                while (!ctx.call.abort.isSet()) {
+                    wake.waitUncancelable(ctx.env.io);
                     wake.reset();
                 }
                 return tools.plainResult(a, "aborted by user", true);
@@ -23526,13 +23531,16 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
     try testing.expect(send_out.is_error);
 
     var abort: Latch = .{};
-    const dummy_ctx: tools.Context = .{ .io = io, .environ = .empty, .abort = &abort };
-    try testing.expect(retained.spawnAgent(dummy_ctx, arena, .{
+    const dummy_ctx: tools.Context = .{
+        .env = .{ .io = io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    try testing.expect(retained.spawnAgent(dummy_ctx.env, dummy_ctx.call, arena, .{
         .title = "after",
         .agent = "default",
         .task = "noop",
     }).is_error);
-    try testing.expect(retained.sendAgentMessage(dummy_ctx, arena, &.{0}, "hi", false).is_error);
+    try testing.expect(retained.sendAgentMessage(dummy_ctx.env, dummy_ctx.call, arena, &.{0}, "hi", false).is_error);
     try testing.expect(retained.interruptAgent(arena, 0).is_error);
     try testing.expect(retained.acquireJobs() == null);
     try testing.expect(!retained.hasJobs());
@@ -23677,7 +23685,7 @@ test "core emits tool_progress for foreground, background, and custom render_pro
             fn exec(tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
                 ctx.setProgress(tool.name, "building 1/2");
-                self.gate.waitUncancelable(ctx.io);
+                self.gate.waitUncancelable(ctx.env.io);
                 return tools.plainResult(a, "done", false);
             }
 
@@ -23770,8 +23778,8 @@ test "tool.stop and tool.background work generically for running tools and respe
 
             fn exec(tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
                 const st: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                st.started.set(ctx.io);
-                st.release.waitUncancelable(ctx.io);
+                st.started.set(ctx.env.io);
+                st.release.waitUncancelable(ctx.env.io);
                 return tools.plainResult(a, "bg done", false);
             }
         };
@@ -23782,8 +23790,8 @@ test "tool.stop and tool.background work generically for running tools and respe
 
             fn exec(tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
                 const st: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                st.started.set(ctx.io);
-                _ = ctx.abort.wait(ctx.io, .none);
+                st.started.set(ctx.env.io);
+                _ = ctx.call.abort.wait(ctx.env.io, .none);
                 return tools.plainResult(a, "never stopped", true);
             }
         };

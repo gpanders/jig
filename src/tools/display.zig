@@ -154,7 +154,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     else
         default_caption;
 
-    rt.display(ctx.metadata, ctx.abort, .{
+    rt.display(ctx.env.metadata, ctx.call.abort, .{
         .surface = surface,
         .title = title,
         .mime = payload.mime,
@@ -287,7 +287,7 @@ fn loadPathPayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Re
 
 fn readFileBytes(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const stat = cwd.statFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
+    const stat = cwd.statFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
     if (stat.kind != .file) return fail("{s}: not a regular file", ctx, arena, .{path});
     if (stat.size > max_bytes) {
         const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
@@ -298,9 +298,9 @@ fn readFileBytes(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8)
             .{ path, megabytes, max_bytes / (1024 * 1024) },
         );
     }
-    const file = cwd.openFile(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer file.close(ctx.io);
-    var reader = file.reader(ctx.io, try arena.alloc(u8, 16384));
+    const file = cwd.openFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
+    defer file.close(ctx.env.io);
+    var reader = file.reader(ctx.env.io, try arena.alloc(u8, 16384));
     const data = reader.interface.allocRemaining(arena, .limited(max_bytes + 1)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return fail(
@@ -567,7 +567,7 @@ fn fail(
     arena: std.mem.Allocator,
     fmt_args: anytype,
 ) error{ OutOfMemory, InvalidDisplay } {
-    if (ctx.detail) |slot| slot.* = try arena.print(fmt, fmt_args);
+    if (ctx.call.detail) |slot| slot.* = try arena.print(fmt, fmt_args);
     return error.InvalidDisplay;
 }
 
@@ -654,11 +654,13 @@ test "display emits inline HTML and detects PNG from disk" {
     const arena = arena_state.allocator();
 
     const ctx: tools.Context = .{
-        .io = io,
-        .environ = .empty,
-        .abort = &latch,
+        .env = .{
+            .io = io,
+            .environ = .empty,
+            .metadata = .{ .cwd = root },
+        },
+        .call = .{ .abort = &latch },
         .runtime = rec.runtime(),
-        .metadata = .{ .cwd = root },
     };
 
     const html_out = try execute(ctx, arena, .{
@@ -694,10 +696,8 @@ test "display rejects missing or conflicting inputs" {
     const arena = arena_state.allocator();
 
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .environ = .empty,
-        .abort = &latch,
-        .detail = &detail,
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &latch, .detail = &detail },
         .runtime = rec.runtime(),
     };
 
@@ -758,11 +758,13 @@ test "display emits code slices with annotations on a named surface" {
     const arena = arena_state.allocator();
 
     const ctx: tools.Context = .{
-        .io = io,
-        .environ = .empty,
-        .abort = &latch,
+        .env = .{
+            .io = io,
+            .environ = .empty,
+            .metadata = .{ .cwd = root },
+        },
+        .call = .{ .abort = &latch },
         .runtime = rec.runtime(),
-        .metadata = .{ .cwd = root },
     };
 
     const anns = [_]Annotation{
@@ -807,10 +809,8 @@ test "display emits json data and deduplicated actions allowlist on a named surf
     const arena = arena_state.allocator();
 
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .environ = .empty,
-        .abort = &latch,
-        .detail = &detail,
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &latch, .detail = &detail },
         .runtime = rec.runtime(),
     };
 

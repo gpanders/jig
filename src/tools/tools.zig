@@ -42,157 +42,32 @@ pub fn sizeText(arena: Allocator, bytes: u64) Allocator.Error![]const u8 {
 /// The largest file that edit changes.
 pub const max_file_bytes = 64 * 1024 * 1024;
 
-pub const Context = struct {
+/// Pure OS handles and static agent/session configuration. Holds no live Core
+/// pointers or mutable runtime services.
+pub const Env = struct {
     io: std.Io,
     /// General-purpose allocator for tools that allocate and free dynamically.
     /// Null falls back to the call arena.
     gpa: ?Allocator = null,
     /// The environment of child processes.
-    environ: std.process.Environ,
-    abort: *Latch,
-    /// Set when this call is stopped individually via `tool.stop` (in addition to `abort`).
-    stopped: ?*const Latch = null,
-    /// Set when the user requests moving this running foreground call to a background job.
-    detach: ?*Latch = null,
-    /// Shared restart yield signal propagated down tool call chains so leaf wait
-    /// primitives can unwind cleanly at safe points on graceful restart.
-    restart: ?*RestartPoint = null,
-    /// Receives the detail of a failed call; the shared layer prefers it over the error name.
-    detail: ?*?[]const u8 = null,
-    /// Agent-scoped core runtime capabilities (`display`, `notify`, Lua runtime,
-    /// store, agents, jobs, and tools registry). Null when unavailable.
-    runtime: ?Runtime = null,
-    /// Sets the text of the activity that a UI shows while the run goes on.
-    /// Null when the call cannot.
-    activity: ?Activity = null,
-    /// Sandbox limits for the call. Null disables sandboxing.
-    sandbox: ?*const sandbox.Sandbox = null,
-    /// Interactive action queue for a running call. Null when actions are unavailable.
-    actions: ?*Actions = null,
-    /// Set when this call runs in the background (`background = true` or a
-    /// `.always` tool).
-    background: bool = false,
-    /// Controls whether `.always` background tools detach by default or only
-    /// when `background = true` is passed explicitly.
-    background_mode: BackgroundMode = .tool_default,
-    /// Active background job handle for this call, allowing a tool to hand off
-    /// the job to a specialized task via `handoff`. Null in the foreground or
-    /// in sub-tool calls.
-    job: ?Jobs.Handle = null,
-    /// Changes the working directory of the agent that made the call. Null
-    /// when the call cannot.
-    cd: ?Cd = null,
-    /// The id of the call. Empty when the caller is not a model.
-    call_id: []const u8 = "",
-    /// Rendered one-line summary of the call, for background job labels. Empty when none.
-    call_summary: []const u8 = "",
-    /// Whether a UI shows nothing of the call.
-    hidden: bool = false,
-    /// The depth of the calling agent in the agent tree. The root agent is at 0.
-    depth: u32 = 0,
-    /// The files whose contents went to the model. Null when nothing tracks them.
-    seen: ?*Seen = null,
-    /// Skill directories and cache for the `skill` tool. Null disables skill loading.
-    skills: ?Skills = null,
-    /// Shows the output of the call to the user while it runs. Null when
-    /// nothing shows it.
-    output: ?Output = null,
-    /// Reports live one-line progress for this running call. Null when
-    /// nothing tracks it.
-    progress: ?Progress = null,
-    /// Where a call can keep all of a long output. Null when it cannot.
-    spill: ?Spill = null,
-    /// Reports nested tool calls made inside a tool. Null when nested calls
-    /// are not streamed to UIs.
-    nested: ?Nested = null,
-    /// Resource limits for the `lua` tool.
-    lua: lua.Limits = .{},
+    environ: std.process.Environ = .empty,
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
-
-    pub const RestartPoint = struct {
-        pending: *const Latch,
-        on_safe_wait: ?WaitHook = null,
-        lock: std.Io.Mutex = .init,
-        safe_waits: std.atomic.Value(u32) = .init(0),
-        yielded: std.atomic.Value(bool) = .init(false),
-        where_buf: [64]u8 = undefined,
-        where_len: usize = 0,
-
-        pub const WaitHook = struct {
-            ctx: *anyopaque,
-            notify: *const fn (ctx: *anyopaque) void,
-        };
-
-        pub fn isPending(self: *const RestartPoint) bool {
-            return self.pending.isSet();
-        }
-
-        pub fn enterSafeWait(self: *RestartPoint) void {
-            _ = self.safe_waits.fetchAdd(1, .acq_rel);
-            if (self.on_safe_wait) |hook| hook.notify(hook.ctx);
-        }
-
-        pub fn leaveSafeWait(self: *RestartPoint) void {
-            const prev = self.safe_waits.fetchSub(1, .acq_rel);
-            std.debug.assert(prev > 0);
-        }
-
-        pub fn inSafeWait(self: *const RestartPoint) bool {
-            return self.safe_waits.load(.acquire) > 0;
-        }
-
-        pub fn didYield(self: *const RestartPoint) bool {
-            return self.yielded.load(.acquire);
-        }
-
-        pub fn markYielded(self: *RestartPoint, io: std.Io, label: []const u8) void {
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            if (self.where_len == 0 and label.len > 0) {
-                const len = @min(label.len, self.where_buf.len);
-                @memcpy(self.where_buf[0..len], label[0..len]);
-                self.where_len = len;
-            }
-            self.yielded.store(true, .release);
-        }
-
-        pub fn where(self: *RestartPoint, io: std.Io, buf: *[64]u8) []const u8 {
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            @memcpy(buf[0..self.where_len], self.where_buf[0..self.where_len]);
-            return buf[0..self.where_len];
-        }
-    };
+    /// Sandbox limits for the call. Null disables sandboxing.
+    sandbox: ?*const sandbox.Sandbox = null,
+    /// Skill directories and cache for the `skill` tool. Null disables skill loading.
+    skills: ?Skills = null,
+    /// Where a call can keep all of a long output. Null when it cannot.
+    spill: ?Spill = null,
+    /// Resource limits for the `lua` tool.
+    lua: lua.Limits = .{},
+    /// The depth of the calling agent in the agent tree. The root agent is at 0.
+    depth: u32 = 0,
 
     pub const Skills = struct {
         dirs: []const []const u8,
         cache: *FileCache,
     };
-
-    pub const BackgroundMode = enum {
-        /// Honor each tool's `.background` policy (`.always` detaches by default).
-        tool_default,
-        /// Treat `.always` tools as `.allowed`: synchronous by default, detaching only on `background = true`.
-        explicit,
-    };
-
-    /// Resolves `path`, expanding a leading `~` or `~/` from `HOME` and
-    /// joining relative paths onto the agent's working directory.
-    pub fn resolve(self: Context, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-        if (std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/")) {
-            if (self.environ.getPosix("HOME")) |home| {
-                if (home.len > 0) {
-                    const rest = if (path.len > 2) path[2..] else "";
-                    if (rest.len == 0) return std.Io.Dir.path.resolveAlloc(arena, &.{home});
-                    return std.Io.Dir.path.resolveAlloc(arena, &.{ home, rest });
-                }
-            }
-        }
-        const cwd = self.metadata.cwd orelse return path;
-        if (std.Io.Dir.path.isAbsolute(path)) return path;
-        return std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, path });
-    }
 
     pub const Metadata = struct {
         /// The id of the session. Null when the session is not recorded.
@@ -269,39 +144,30 @@ pub const Context = struct {
         }
     };
 
-    /// Copies `self` into `arena` for background execution, clearing
-    /// turn-/session-scoped callbacks, retaining `runtime`, and deep-copying
-    /// borrowed data. Pair a successful snapshot with `release`.
-    pub fn snapshot(self: Context, arena: Allocator) Allocator.Error!Context {
-        var out: Context = undefined;
-        var retained_runtime: ?Runtime = null;
-        errdefer if (retained_runtime) |rt| rt.release();
-        inline for (comptime std.meta.tags(std.meta.FieldEnum(Context))) |tag| {
+    /// Resolves `path`, expanding a leading `~` or `~/` from `HOME` and
+    /// joining relative paths onto the agent's working directory.
+    pub fn resolve(self: Env, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        if (std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/")) {
+            if (self.environ.getPosix("HOME")) |home| {
+                if (home.len > 0) {
+                    const rest = if (path.len > 2) path[2..] else "";
+                    if (rest.len == 0) return std.Io.Dir.path.resolveAlloc(arena, &.{home});
+                    return std.Io.Dir.path.resolveAlloc(arena, &.{ home, rest });
+                }
+            }
+        }
+        const cwd = self.metadata.cwd orelse return path;
+        if (std.Io.Dir.path.isAbsolute(path)) return path;
+        return std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, path });
+    }
+
+    /// Deep-copies borrowed slices and nested configs into `arena`.
+    pub fn dupe(self: Env, arena: Allocator) Allocator.Error!Env {
+        var out: Env = undefined;
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(Env))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
-                .detail,
-                .activity,
-                .actions,
-                .stopped,
-                .detach,
-                .restart,
-                .cd,
-                .seen,
-                .nested,
-                .output,
-                .progress,
-                .job,
-                => null,
-                .io, .gpa, .environ, .abort, .hidden, .depth, .lua => @field(self, name),
-                .runtime => blk: {
-                    const rt = if (self.runtime) |r| try r.retain(arena) else null;
-                    retained_runtime = rt;
-                    break :blk rt;
-                },
-                .background => true,
-                .background_mode => .tool_default,
-                .call_id => try arena.dupe(u8, self.call_id),
-                .call_summary => try arena.dupe(u8, self.call_summary),
+                .io, .gpa, .environ, .depth, .lua => @field(self, name),
                 .sandbox => if (self.sandbox) |sb| blk: {
                     const cloned = try arena.create(sandbox.Sandbox);
                     cloned.* = try sb.dupe(arena);
@@ -318,6 +184,197 @@ pub const Context = struct {
         }
         return out;
     }
+};
+
+/// Per-invocation execution channel: identity, cancellation, streaming, and
+/// nested-call tracking.
+pub const Call = struct {
+    /// The id of the call. Empty when the caller is not a model.
+    call_id: []const u8 = "",
+    /// Rendered one-line summary of the call, for background job labels. Empty when none.
+    call_summary: []const u8 = "",
+    /// Whether a UI shows nothing of the call.
+    hidden: bool = false,
+    abort: *Latch,
+    /// Set when this call is stopped individually via `tool.stop` (in addition to `abort`).
+    stopped: ?*const Latch = null,
+    /// Shared restart yield signal propagated down tool call chains so leaf wait
+    /// primitives can unwind cleanly at safe points on graceful restart.
+    restart: ?*RestartPoint = null,
+    /// Set when this call runs in the background (`background = true` or a
+    /// `.always` tool).
+    background: bool = false,
+    /// Controls whether `.always` background tools detach by default or only
+    /// when `background = true` is passed explicitly.
+    background_mode: BackgroundMode = .tool_default,
+    /// Active background job handle for this call, allowing a tool to hand off
+    /// the job to a specialized task via `handoff`. Null in the foreground or
+    /// in sub-tool calls.
+    job: ?Jobs.Handle = null,
+    /// Receives the detail of a failed call; the shared layer prefers it over the error name.
+    detail: ?*?[]const u8 = null,
+    /// Shows the output of the call to the user while it runs. Null when
+    /// nothing shows it.
+    output: ?Output = null,
+    /// Reports live one-line progress for this running call. Null when
+    /// nothing tracks it.
+    progress: ?Progress = null,
+    /// Reports nested tool calls made inside a tool. Null when nested calls
+    /// are not streamed to UIs.
+    nested: ?Nested = null,
+    /// The files whose contents went to the model. Null when nothing tracks them.
+    seen: ?*Seen = null,
+
+    pub const RestartPoint = struct {
+        pending: *const Latch,
+        on_safe_wait: ?WaitHook = null,
+        lock: std.Io.Mutex = .init,
+        safe_waits: std.atomic.Value(u32) = .init(0),
+        yielded: std.atomic.Value(bool) = .init(false),
+        where_buf: [64]u8 = undefined,
+        where_len: usize = 0,
+
+        pub const WaitHook = struct {
+            ctx: *anyopaque,
+            notify: *const fn (ctx: *anyopaque) void,
+        };
+
+        pub fn isPending(self: *const RestartPoint) bool {
+            return self.pending.isSet();
+        }
+
+        pub fn enterSafeWait(self: *RestartPoint) void {
+            _ = self.safe_waits.fetchAdd(1, .acq_rel);
+            if (self.on_safe_wait) |hook| hook.notify(hook.ctx);
+        }
+
+        pub fn leaveSafeWait(self: *RestartPoint) void {
+            const prev = self.safe_waits.fetchSub(1, .acq_rel);
+            std.debug.assert(prev > 0);
+        }
+
+        pub fn inSafeWait(self: *const RestartPoint) bool {
+            return self.safe_waits.load(.acquire) > 0;
+        }
+
+        pub fn didYield(self: *const RestartPoint) bool {
+            return self.yielded.load(.acquire);
+        }
+
+        pub fn markYielded(self: *RestartPoint, io: std.Io, label: []const u8) void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            if (self.where_len == 0 and label.len > 0) {
+                const len = @min(label.len, self.where_buf.len);
+                @memcpy(self.where_buf[0..len], label[0..len]);
+                self.where_len = len;
+            }
+            self.yielded.store(true, .release);
+        }
+
+        pub fn where(self: *RestartPoint, io: std.Io, buf: *[64]u8) []const u8 {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            @memcpy(buf[0..self.where_len], self.where_buf[0..self.where_len]);
+            return buf[0..self.where_len];
+        }
+    };
+
+    pub const BackgroundMode = enum {
+        /// Honor each tool's `.background` policy (`.always` detaches by default).
+        tool_default,
+        /// Treat `.always` tools as `.allowed`: synchronous by default, detaching only on `background = true`.
+        explicit,
+    };
+
+    /// Shows `text` after the output that the call showed before. It ends
+    /// at the end of a line.
+    pub fn show(self: Call, text: []const u8) void {
+        const output = self.output orelse return;
+        output.send(output.ctx, self.call_id, text);
+    }
+
+    /// Reports live one-line progress for this running call.
+    pub fn setProgress(self: Call, tool: []const u8, text: []const u8) void {
+        const progress = self.progress orelse return;
+        progress.set(progress.ctx, self.call_id, tool, self.call_summary, text);
+    }
+
+    /// Copies call identity into `arena` for background execution and clears
+    /// foreground-scoped pointers and sinks.
+    pub fn backgroundCopy(self: Call, arena: Allocator) Allocator.Error!Call {
+        var out: Call = undefined;
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(Call))) |tag| {
+            const name = @tagName(tag);
+            @field(out, name) = switch (tag) {
+                .abort, .hidden => @field(self, name),
+                .background => true,
+                .background_mode => .tool_default,
+                .call_id => try arena.dupe(u8, self.call_id),
+                .call_summary => try arena.dupe(u8, self.call_summary),
+                .stopped, .restart, .job, .detail, .output, .progress, .nested, .seen => null,
+            };
+        }
+        return out;
+    }
+};
+
+/// Foreground-turn-exclusive capabilities. Always null in background jobs and
+/// revoked as a unit when a foreground call detaches.
+pub const Turn = struct {
+    /// Changes the working directory of the agent that made the call. Null
+    /// when the call cannot.
+    cd: ?Cd = null,
+    /// Sets the text of the activity that a UI shows while the run goes on.
+    /// Null when the call cannot.
+    activity: ?Activity = null,
+    /// Interactive action queue for a running call. Null when actions are unavailable.
+    actions: ?*Actions = null,
+    /// Set when the user requests moving this running foreground call to a background job.
+    detach: ?*Latch = null,
+};
+
+pub const Context = struct {
+    env: Env,
+    call: Call,
+    /// Agent-scoped core runtime capabilities (`display`, `notify`, Lua runtime,
+    /// store, agents, jobs, and tools registry). Null when unavailable.
+    runtime: ?Runtime = null,
+    /// Foreground-turn-exclusive capabilities. Null in background jobs.
+    turn: ?Turn = null,
+
+    pub const Metadata = Env.Metadata;
+    pub const Skills = Env.Skills;
+    pub const Spill = Env.Spill;
+    pub const RestartPoint = Call.RestartPoint;
+    pub const BackgroundMode = Call.BackgroundMode;
+
+    /// Resolves `path`, expanding a leading `~` or `~/` from `HOME` and
+    /// joining relative paths onto the agent's working directory.
+    pub fn resolve(self: Context, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        return self.env.resolve(arena, path);
+    }
+
+    /// Copies `self` into `arena` for background execution: deep-copies `env`,
+    /// creates a background `call`, retains `runtime`, and drops `turn`.
+    /// Pair a successful snapshot with `release`.
+    pub fn snapshot(self: Context, arena: Allocator) Allocator.Error!Context {
+        var out: Context = undefined;
+        var retained_runtime = false;
+        errdefer if (retained_runtime) out.runtime.?.release();
+        inline for (@typeInfo(Context).@"struct".field_names) |name| {
+            switch (@field(std.meta.FieldEnum(Context), name)) {
+                .env => out.env = try self.env.dupe(arena),
+                .call => out.call = try self.call.backgroundCopy(arena),
+                .runtime => {
+                    out.runtime = if (self.runtime) |rt| try rt.retain(arena) else null;
+                    retained_runtime = out.runtime != null;
+                },
+                .turn => out.turn = null,
+            }
+        }
+        return out;
+    }
 
     /// Releases retained runtime resources owned by a snapshot context.
     pub fn release(self: *Context) void {
@@ -330,14 +387,12 @@ pub const Context = struct {
     /// Shows `text` after the output that the call showed before. It ends
     /// at the end of a line.
     pub fn show(self: Context, text: []const u8) void {
-        const output = self.output orelse return;
-        output.send(output.ctx, self.call_id, text);
+        self.call.show(text);
     }
 
     /// Reports live one-line progress for this running call.
     pub fn setProgress(self: Context, tool: []const u8, text: []const u8) void {
-        const progress = self.progress orelse return;
-        progress.set(progress.ctx, self.call_id, tool, self.call_summary, text);
+        self.call.setProgress(tool, text);
     }
 };
 
@@ -619,7 +674,7 @@ pub const Tool = struct {
     concurrent: bool = false,
     /// Whether calls of this tool may run as background jobs.
     background: Background = .allowed,
-    /// Whether this tool handles `Context.detach` directly instead of wrapping
+    /// Whether this tool handles `Turn.detach` directly instead of wrapping
     /// foreground execution in a detachable background task.
     handles_detach: bool = false,
     /// Where this tool is offered to the model.
@@ -895,7 +950,7 @@ fn executeTool(
     const tool = module.definition;
     var detail: ?[]const u8 = null;
     var inner = ctx;
-    inner.detail = &detail;
+    inner.call.detail = &detail;
 
     const args = std.json.parseFromSliceLeaky(
         tool.Args,
@@ -1018,7 +1073,7 @@ fn argumentError(
 
 /// Records `path` as the detail of a failed call and returns `err`.
 pub fn pathError(ctx: Context, arena: Allocator, path: []const u8, err: anytype) @TypeOf(err) {
-    if (ctx.detail) |slot| {
+    if (ctx.call.detail) |slot| {
         slot.* = arena.print("{s}: {s}", .{ path, @errorName(err) }) catch null;
     }
     return err;
@@ -1026,13 +1081,13 @@ pub fn pathError(ctx: Context, arena: Allocator, path: []const u8, err: anytype)
 
 /// Why the sandbox refuses `access` to `path`, or null when it allows it.
 pub fn refusal(
-    ctx: Context,
+    env: Env,
     arena: Allocator,
     access: sandbox.Access,
     path: []const u8,
 ) Allocator.Error!?[]const u8 {
-    const limits = ctx.sandbox orelse return null;
-    const allowed = limits.permits(arena, ctx.io, access, path) catch |err| switch (err) {
+    const limits = env.sandbox orelse return null;
+    const allowed = limits.permits(arena, env.io, access, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A path that cannot be resolved cannot be checked.
         else => return @errorName(err),
@@ -1053,8 +1108,8 @@ pub fn permit(
     access: sandbox.Access,
     path: []const u8,
 ) error{ OutOfMemory, SandboxDenied }!void {
-    const reason = try refusal(ctx, arena, access, path) orelse return;
-    if (ctx.detail) |slot| {
+    const reason = try refusal(ctx.env, arena, access, path) orelse return;
+    if (ctx.call.detail) |slot| {
         slot.* = try arena.print("{s}: {s}", .{ path, reason });
     }
     return error.SandboxDenied;
@@ -1279,22 +1334,28 @@ pub const TestDir = struct {
 
     pub fn context(self: *TestDir) Context {
         return .{
-            .io = self.tmp.io,
-            .gpa = testing.allocator,
-            .environ = self.environ,
-            .abort = &self.abort,
-            .stopped = self.stopped,
-            .detach = self.detach,
-            .sandbox = self.sandbox,
-            .actions = self.actions,
+            .env = .{
+                .io = self.tmp.io,
+                .gpa = testing.allocator,
+                .environ = self.environ,
+                .sandbox = self.sandbox,
+                .spill = self.spill,
+                .metadata = self.metadata,
+            },
+            .call = .{
+                .abort = &self.abort,
+                .stopped = self.stopped,
+                .output = self.output,
+                .call_id = self.call_id,
+            },
             .runtime = .{
                 .tools = .{ .registry = &self.registry },
                 .direct_jobs = self.jobs,
             },
-            .output = self.output,
-            .spill = self.spill,
-            .call_id = self.call_id,
-            .metadata = self.metadata,
+            .turn = if (self.actions != null or self.detach != null) .{
+                .actions = self.actions,
+                .detach = self.detach,
+            } else null,
         };
     }
 };
@@ -1461,73 +1522,77 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
         var action_buf: [1]u8 = undefined;
         var actions: Actions = .init(&action_buf);
         const ctx: Context = .{
-            .io = testing.io,
-            .gpa = testing.allocator,
-            .environ = .empty,
-            .abort = &abort,
-            .detail = &detail_slot,
+            .env = .{
+                .io = testing.io,
+                .gpa = testing.allocator,
+                .environ = .empty,
+                .sandbox = sb,
+                .spill = .{
+                    .dir = std.Io.Dir.cwd(),
+                    .sub_path = try caller.dupe(u8, "spills"),
+                    .path = try caller.dupe(u8, "/tmp/spills"),
+                },
+                .metadata = .{
+                    .session = try caller.dupe(u8, "s1"),
+                    .model = try caller.dupe(u8, "p/m"),
+                    .thinking = try caller.dupe(u8, "high"),
+                    .agent = def,
+                    .agent_id = try caller.dupe(u8, "s1/1"),
+                    .cwd = try caller.dupe(u8, "/work"),
+                    .parent = try caller.dupe(u8, "s1"),
+                },
+            },
+            .call = .{
+                .abort = &abort,
+                .detail = &detail_slot,
+                .call_id = try caller.dupe(u8, "call-1"),
+                .call_summary = try caller.dupe(u8, "echo hi"),
+                .seen = &seen,
+                .output = .{ .ctx = @ptrFromInt(8), .send = Stubs.output },
+                .nested = .{
+                    .ctx = @ptrFromInt(8),
+                    .on_call = Stubs.onCall,
+                    .on_start = Stubs.onStart,
+                    .on_result = Stubs.onResult,
+                },
+            },
             .runtime = .{
                 .ptr = &rt_spy,
                 .agent_id = try caller.dupe(u8, "s1/1"),
                 .vtable = &.{ .retain = RuntimeSpy.retain, .release = RuntimeSpy.release },
             },
-            .activity = .{ .ctx = @ptrFromInt(8), .set = Stubs.activity },
-            .sandbox = sb,
-            .actions = &actions,
-            .cd = .{ .ctx = @ptrFromInt(8), .change = Stubs.cd },
-            .call_id = try caller.dupe(u8, "call-1"),
-            .call_summary = try caller.dupe(u8, "echo hi"),
-            .seen = &seen,
-            .output = .{ .ctx = @ptrFromInt(8), .send = Stubs.output },
-            .nested = .{
-                .ctx = @ptrFromInt(8),
-                .on_call = Stubs.onCall,
-                .on_start = Stubs.onStart,
-                .on_result = Stubs.onResult,
-            },
-            .spill = .{
-                .dir = std.Io.Dir.cwd(),
-                .sub_path = try caller.dupe(u8, "spills"),
-                .path = try caller.dupe(u8, "/tmp/spills"),
-            },
-            .metadata = .{
-                .session = try caller.dupe(u8, "s1"),
-                .model = try caller.dupe(u8, "p/m"),
-                .thinking = try caller.dupe(u8, "high"),
-                .agent = def,
-                .agent_id = try caller.dupe(u8, "s1/1"),
-                .cwd = try caller.dupe(u8, "/work"),
-                .parent = try caller.dupe(u8, "s1"),
+            .turn = .{
+                .activity = .{ .ctx = @ptrFromInt(8), .set = Stubs.activity },
+                .actions = &actions,
+                .cd = .{ .ctx = @ptrFromInt(8), .change = Stubs.cd },
             },
         };
         snap = try ctx.snapshot(snap_arena.allocator());
     }
     defer snap.release();
 
-    try testing.expect(snap.background);
+    try testing.expect(snap.call.background);
     try testing.expectEqual(@as(usize, 1), rt_spy.refs);
     try testing.expectEqualStrings("s1/1", snap.runtime.?.agent_id);
-    try testing.expectEqual(null, snap.detail);
-    try testing.expectEqual(null, snap.activity);
-    try testing.expectEqual(null, snap.actions);
-    try testing.expectEqual(null, snap.cd);
-    try testing.expectEqual(null, snap.seen);
-    try testing.expectEqual(null, snap.nested);
-    try testing.expectEqual(null, snap.output);
-    try testing.expectEqual(null, snap.progress);
-    try testing.expectEqual(null, snap.job);
-    try testing.expectEqualStrings("call-1", snap.call_id);
-    try testing.expectEqualStrings("echo hi", snap.call_summary);
-    try testing.expectEqualStrings("/work", snap.sandbox.?.cwd);
-    try testing.expectEqualStrings("spills", snap.spill.?.sub_path);
-    try testing.expectEqualStrings("/tmp/spills", snap.spill.?.path);
-    try testing.expectEqualStrings("s1", snap.metadata.session.?);
-    try testing.expectEqualStrings("p/m", snap.metadata.model.?);
-    try testing.expectEqualStrings("high", snap.metadata.thinking.?);
-    try testing.expectEqualStrings("helper", snap.metadata.agent.?.name);
-    try testing.expectEqualStrings("s1/1", snap.metadata.agent_id.?);
-    try testing.expectEqualStrings("/work", snap.metadata.cwd.?);
-    try testing.expectEqualStrings("s1", snap.metadata.parent.?);
+    try testing.expectEqual(null, snap.turn);
+    try testing.expectEqual(null, snap.call.detail);
+    try testing.expectEqual(null, snap.call.seen);
+    try testing.expectEqual(null, snap.call.nested);
+    try testing.expectEqual(null, snap.call.output);
+    try testing.expectEqual(null, snap.call.progress);
+    try testing.expectEqual(null, snap.call.job);
+    try testing.expectEqualStrings("call-1", snap.call.call_id);
+    try testing.expectEqualStrings("echo hi", snap.call.call_summary);
+    try testing.expectEqualStrings("/work", snap.env.sandbox.?.cwd);
+    try testing.expectEqualStrings("spills", snap.env.spill.?.sub_path);
+    try testing.expectEqualStrings("/tmp/spills", snap.env.spill.?.path);
+    try testing.expectEqualStrings("s1", snap.env.metadata.session.?);
+    try testing.expectEqualStrings("p/m", snap.env.metadata.model.?);
+    try testing.expectEqualStrings("high", snap.env.metadata.thinking.?);
+    try testing.expectEqualStrings("helper", snap.env.metadata.agent.?.name);
+    try testing.expectEqualStrings("s1/1", snap.env.metadata.agent_id.?);
+    try testing.expectEqualStrings("/work", snap.env.metadata.cwd.?);
+    try testing.expectEqualStrings("s1", snap.env.metadata.parent.?);
 
     snap.release();
     try testing.expectEqual(@as(usize, 0), rt_spy.refs);
@@ -1965,8 +2030,8 @@ test "Context.resolve expands leading tilde from HOME" {
     const block = try env_map.createPosixBlock(arena, .{});
 
     var ctx = dir.context();
-    ctx.environ = .{ .block = block };
-    ctx.metadata.cwd = "/other/work";
+    ctx.env.environ = .{ .block = block };
+    ctx.env.metadata.cwd = "/other/work";
 
     try testing.expectEqualStrings(dir.root, try ctx.resolve(arena, "~"));
     const expected = try std.Io.Dir.path.join(arena, &.{ dir.root, "cfg/init.lua" });
@@ -1977,6 +2042,6 @@ test "Context.resolve expands leading tilde from HOME" {
     // Empty HOME falls back to cwd resolution.
     var empty_map: std.process.Environ.Map = .init(arena);
     try empty_map.put("HOME", "");
-    ctx.environ = .{ .block = try empty_map.createPosixBlock(arena, .{}) };
+    ctx.env.environ = .{ .block = try empty_map.createPosixBlock(arena, .{}) };
     try testing.expectEqualStrings("/other/work/~/cfg", try ctx.resolve(arena, "~/cfg"));
 }

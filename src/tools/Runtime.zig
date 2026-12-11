@@ -132,14 +132,16 @@ pub const VTable = struct {
     spawn_agent: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
-        ctx: tool_mod.Context,
+        env: tool_mod.Env,
+        call: tool_mod.Call,
         arena: Allocator,
         req: agent.SpawnRequest,
     ) tool_mod.Result = null,
     send_agent_message: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
-        ctx: tool_mod.Context,
+        env: tool_mod.Env,
+        call: tool_mod.Call,
         arena: Allocator,
         to: []const u32,
         text: []const u8,
@@ -170,17 +172,28 @@ fn noopRetain(_: *anyopaque) void {}
 fn noopRelease(_: *anyopaque) void {}
 
 /// Retains a reference to the backing runtime and copies `agent_id` into
-/// `arena`. Pair every successful `retain` with `release`.
+/// `arena`. Pair every successful `retain` with `release`. Any `tools` handle
+/// carrying a borrowed allowlist closure (`ctx` or `allows`) is stripped so a
+/// bare snapshot cannot retain a dangling closure or bypass tool restrictions.
 pub fn retain(self: Runtime, arena: Allocator) Allocator.Error!Runtime {
-    const owned_agent: []const u8 = if (self.agent_id.len > 0) try arena.dupe(u8, self.agent_id) else "";
+    var out: Runtime = undefined;
+    var retained = false;
+    errdefer if (retained) self.vtable.release(self.ptr);
+    inline for (@typeInfo(Runtime).@"struct".field_names) |name| {
+        switch (@field(std.meta.FieldEnum(Runtime), name)) {
+            .ptr => out.ptr = self.ptr,
+            .vtable => out.vtable = self.vtable,
+            .agent_id => out.agent_id = if (self.agent_id.len > 0) try arena.dupe(u8, self.agent_id) else "",
+            .tools => out.tools = if (self.tools) |given|
+                if (given.ctx != null or given.allows != null) null else given
+            else
+                null,
+            .direct_jobs => out.direct_jobs = self.direct_jobs,
+        }
+    }
     self.vtable.retain(self.ptr);
-    return .{
-        .ptr = self.ptr,
-        .agent_id = owned_agent,
-        .vtable = self.vtable,
-        .tools = self.tools,
-        .direct_jobs = self.direct_jobs,
-    };
+    retained = true;
+    return out;
 }
 
 /// Releases one retained reference to the backing runtime.
@@ -353,19 +366,21 @@ pub fn storeClear(self: Runtime) StoreError!void {
 /// Starts a child agent on the calling agent's runtime.
 pub fn spawnAgent(
     self: Runtime,
-    ctx: tool_mod.Context,
+    env: tool_mod.Env,
+    call: tool_mod.Call,
     arena: Allocator,
     req: agent.SpawnRequest,
 ) tool_mod.Result {
     const func = self.vtable.spawn_agent orelse
         return tool_mod.plainResult(arena, "child agents cannot run here", true);
-    return func(self.ptr, self.agent_id, ctx, arena, req);
+    return func(self.ptr, self.agent_id, env, call, arena, req);
 }
 
 /// Sends a message to one or more agents on the calling agent's runtime.
 pub fn sendAgentMessage(
     self: Runtime,
-    ctx: tool_mod.Context,
+    env: tool_mod.Env,
+    call: tool_mod.Call,
     arena: Allocator,
     to: []const u32,
     text: []const u8,
@@ -373,7 +388,7 @@ pub fn sendAgentMessage(
 ) tool_mod.Result {
     const func = self.vtable.send_agent_message orelse
         return tool_mod.plainResult(arena, "messages cannot be sent here", true);
-    return func(self.ptr, self.agent_id, ctx, arena, to, text, interrupt);
+    return func(self.ptr, self.agent_id, env, call, arena, to, text, interrupt);
 }
 
 /// Ends the current run of the agent identified by `number`.

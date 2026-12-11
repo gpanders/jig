@@ -253,7 +253,7 @@ fn executeMessage(
     }
     if (args.text.len == 0) return tools.plainResult(arena, invalid_message, true);
     const rt = ctx.runtime orelse return tools.plainResult(arena, "messages cannot be sent here", true);
-    return rt.sendAgentMessage(ctx, arena, to, args.text, args.interrupt);
+    return rt.sendAgentMessage(ctx.env, ctx.call, arena, to, args.text, args.interrupt);
 }
 
 fn renderMessage(
@@ -326,7 +326,7 @@ fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json
     const cwd = if (args.cwd) |dir| dir.value else null;
     const task = arena.print("{s}\n\n{s}", .{ preamble, args.prompt.value }) catch
         return tools.plainResult(arena, "the child agent ran out of memory", true);
-    return rt.spawnAgent(ctx, arena, .{
+    return rt.spawnAgent(ctx.env, ctx.call, arena, .{
         .title = title,
         .agent = name,
         .task = task,
@@ -369,7 +369,8 @@ const Started = struct {
     fn run(
         ctx: *anyopaque,
         _: []const u8,
-        _: tools.Context,
+        _: tools.Env,
+        _: tools.Call,
         _: Allocator,
         req: SpawnRequest,
     ) tools.Result {
@@ -388,9 +389,8 @@ test "agent__spawn starts the default agent with the task after the preamble" {
     var started: Started = .{};
     var abort: Latch = .{};
     _ = spawn_tool.execute(&spawn_tool, .{
-        .io = testing.io,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
         .runtime = .{ .ptr = &started, .vtable = &.{ .spawn_agent = Started.run } },
     }, arena, "{\"title\":\"d\",\"prompt\":\"find x\"}");
     try testing.expectEqualStrings("default", started.name);
@@ -406,9 +406,8 @@ test "agent__spawn forwards optional cwd and includes it in the call summary" {
     var abort: Latch = .{};
     const args = "{\"title\":\"d\",\"prompt\":\"find x\",\"agent\":\"scout\",\"cwd\":\"../other\"}";
     _ = spawn_tool.execute(&spawn_tool, .{
-        .io = testing.io,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
         .runtime = .{ .ptr = &started, .vtable = &.{ .spawn_agent = Started.run } },
     }, arena, args);
     try testing.expectEqualStrings("scout", started.name);
@@ -438,7 +437,8 @@ const Sent = struct {
     fn send(
         ctx: *anyopaque,
         _: []const u8,
-        _: tools.Context,
+        _: tools.Env,
+        _: tools.Call,
         _: Allocator,
         to: []const u32,
         text: []const u8,
@@ -455,9 +455,8 @@ const Sent = struct {
 fn sendMessage(io: std.Io, sent: *Sent, args_json: []const u8) tools.Result {
     var abort: Latch = .{};
     return message_tool.execute(&message_tool, .{
-        .io = io,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{ .io = io, .environ = .empty },
+        .call = .{ .abort = &abort },
         .runtime = .{ .ptr = sent, .vtable = &.{ .send_agent_message = Sent.send } },
     }, sent.arena, args_json);
 }
@@ -551,9 +550,8 @@ test "agent__interrupt validates agent number, calls runtime.interruptAgent, and
     var tracker: Tracker = .{};
     var abort: Latch = .{};
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
         .runtime = .{ .ptr = &tracker, .vtable = &.{ .interrupt_agent = Tracker.interrupt } },
     };
 

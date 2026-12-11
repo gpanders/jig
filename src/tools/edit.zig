@@ -78,15 +78,15 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const edits = args.edits.items;
     try tools.permit(ctx, arena, .read, path);
     try tools.permit(ctx, arena, .write, path);
-    var target = tools.Target.init(arena, ctx.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer target.deinit(ctx.io);
+    var target = tools.Target.init(arena, ctx.env.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
+    defer target.deinit(ctx.env.io);
     try tools.permit(ctx, arena, .read, target.path);
     try tools.permit(ctx, arena, .write, target.path);
-    target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
+    target.open(ctx.env.io) catch |err| return tools.pathError(ctx, arena, path, err);
     if (target.old == null) return tools.pathError(ctx, arena, path, error.FileNotFound);
     const data = target.read(
         arena,
-        ctx.io,
+        ctx.env.io,
         .limited(tools.max_file_bytes),
     ) catch |err| return tools.pathError(ctx, arena, path, err);
 
@@ -139,9 +139,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     content.appendSliceAssumeCapacity(data[cursor..]);
     const hunks = try hunksOf(arena, data, edits, starts, order);
 
-    target.replace(ctx.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
+    target.replace(ctx.env.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
     // ziglint-ignore: Z026
-    if (ctx.seen) |seen| seen.recordNow(ctx.io, path) catch {};
+    if (ctx.call.seen) |seen| seen.recordNow(ctx.env.io, path) catch {};
     return .{
         .text = try arena.print("edited {s}: {d} edit(s)", .{ path, edits.len }),
         .path = path,
@@ -289,7 +289,7 @@ fn fail(
     comptime fmt: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) error{InvalidEdit} {
-    if (ctx.detail) |slot| {
+    if (ctx.call.detail) |slot| {
         slot.* = arena.print(fmt, args) catch null;
     }
     return error.InvalidEdit;

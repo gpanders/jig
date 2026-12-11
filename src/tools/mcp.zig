@@ -1912,7 +1912,7 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
         arena,
         "tools/call",
         .{ .name = remote.name, .arguments = arguments },
-        ctx.abort,
+        ctx.call.abort,
         &diagnostics,
     ) catch |err| switch (err) {
         error.Aborted => return tools.plainResult(arena, "aborted by user", true),
@@ -2422,7 +2422,10 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(Tool.Concurrency.serial, listed[1].concurrency());
 
     var abort: Latch = .{};
-    const context: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const context: tools.Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
     const found = listed[0].execute(listed[0], context, arena, "{\"q\":\"cats\"}");
     try testing.expect(!found.is_error);
     const plain = listed[0].execute(listed[0], context, arena, "{\"q\":\"plain\"}");
@@ -2569,7 +2572,7 @@ test "an interrupt ends a call that waits for its server" {
     defer interrupting.cancel(testing.io);
     const result = tool.execute(
         tool,
-        .{ .io = testing.io, .environ = .empty, .abort = &abort },
+        .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } },
         arena,
         "{\"q\":\"wait\"}",
     );
@@ -2697,7 +2700,7 @@ test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
             var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer local_arena.deinit();
             var abort: Latch = .{};
-            const ctx: tools.Context = .{ .io = io, .environ = .empty, .abort = &abort };
+            const ctx: tools.Context = .{ .env = .{ .io = io, .environ = .empty }, .call = .{ .abort = &abort } };
             const res = t.execute(t, ctx, local_arena.allocator(), "{\"q\":\"ok\"}");
             std.debug.assert(!res.is_error);
         }
@@ -2729,7 +2732,7 @@ test "MCP starts a new session and retries once when the server answers 404 for 
     const arena = arena_state.allocator();
     const tool = (try servers.dynamic().list(servers, arena))[0];
     var abort: Latch = .{};
-    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
     const listed_len = fake.requests().len;
 
     fake.expireSession();
@@ -2851,7 +2854,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         fake.lock.unlock(testing.io);
     }
     var abort: Latch = .{};
-    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
     const refreshed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"cats\"}");
     try testing.expect(!refreshed_call.is_error);
     try testing.expectEqualStrings("found cats\n[image left out]", refreshed_call.text);
@@ -2962,7 +2965,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
             var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer local_arena.deinit();
             var abort: Latch = .{};
-            const ctx: tools.Context = .{ .io = io, .environ = .empty, .abort = &abort };
+            const ctx: tools.Context = .{ .env = .{ .io = io, .environ = .empty }, .call = .{ .abort = &abort } };
             const res = tool.execute(tool, ctx, local_arena.allocator(), "{\"q\":\"sync\"}");
             return !res.is_error and std.mem.eql(u8, res.text, "found sync\n[image left out]");
         }
@@ -2992,7 +2995,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), .{ .kind = .{ .oauth = external } });
 
     var abort: Latch = .{};
-    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
     const adopted = tools_a[0].execute(tools_a[0], ctx, arena, "{\"q\":\"disk\"}");
     try testing.expect(!adopted.is_error);
     try testing.expectEqualStrings("found disk\n[image left out]", adopted.text);
@@ -3054,7 +3057,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
     try testing.expectEqual(0, notices.texts.items.len);
 
     var abort: Latch = .{};
-    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
     const first = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"ok\"}");
     try testing.expect(!first.is_error);
     try testing.expect(std.mem.find(u8, first.text, "env=hello42") != null);
@@ -3244,7 +3247,7 @@ test "MCP stdio server filters inherited env under sandbox, passes explicit env,
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(@as(usize, 1), listed.len);
     var abort: Latch = .{};
-    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
     const result = listed[0].execute(listed[0], ctx, arena, "{}");
     try testing.expect(!result.is_error);
     const expected_cwd = try Io.Dir.path.join(arena, &.{ root, "sub" });

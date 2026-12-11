@@ -610,13 +610,13 @@ const ToolPool = struct {
         self.* = .{
             .runner = runner,
             .cancel_abort = cancel_abort,
-            .gpa = runner.ctx.gpa,
+            .gpa = runner.ctx.env.gpa,
         };
         self.done_queue = .init(&self.done_buf);
     }
 
     fn deinit(self: *ToolPool) void {
-        const io = self.runner.ctx.io;
+        const io = self.runner.ctx.env.io;
         if (self.active > 0) {
             if (self.cancel_abort) |abort| abort.set(io);
             self.group.cancel(io);
@@ -677,9 +677,9 @@ const ToolPool = struct {
         replies: *std.ArrayList(PoolReply),
     ) Allocator.Error!void {
         while (self.queued_head < self.queued.items.len) {
-            if (self.runner.ctx.restart) |rp| if (rp.didYield()) break;
+            if (self.runner.ctx.call.restart) |rp| if (rp.didYield()) break;
             const item = self.queued.items[self.queued_head];
-            if (self.runner.ctx.abort.isSet()) {
+            if (self.runner.ctx.call.abort.isSet()) {
                 self.queued_head += 1;
                 try replies.append(reply_arena, .{
                     .token = item.token,
@@ -731,17 +731,17 @@ const ToolPool = struct {
                     self.slot_used[idx] = true;
                     self.active += 1;
                     const task_args = .{ self, idx };
-                    self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
+                    self.group.concurrent(self.runner.ctx.env.io, runPoolSlot, task_args) catch
                         @call(.auto, runPoolSlot, task_args);
                 },
                 .sleep => |seconds| {
                     const gpa = self.gpa orelse {
                         self.queued_head += 1;
                         const ok = sleepAtRestartPoint(
-                            self.runner.ctx.io,
+                            self.runner.ctx.env.io,
                             seconds,
-                            self.runner.ctx.abort,
-                            self.runner.ctx.restart,
+                            self.runner.ctx.call.abort,
+                            self.runner.ctx.call.restart,
                         );
                         try replies.append(reply_arena, .{ .token = item.token, .payload = .{ .sleep = ok } });
                         break;
@@ -759,7 +759,7 @@ const ToolPool = struct {
                     self.slot_used[idx] = true;
                     self.active += 1;
                     const task_args = .{ self, idx };
-                    self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
+                    self.group.concurrent(self.runner.ctx.env.io, runPoolSlot, task_args) catch
                         @call(.auto, runPoolSlot, task_args);
                 },
                 .model => |raw_req| {
@@ -805,8 +805,8 @@ const ToolPool = struct {
                     var slot_arena: std.heap.ArenaAllocator = .init(gpa);
                     errdefer slot_arena.deinit();
                     var req = try dupeChatRequest(slot_arena.allocator(), raw_req);
-                    req.agent = self.runner.ctx.metadata.agent_id;
-                    req.abort = self.runner.ctx.abort;
+                    req.agent = self.runner.ctx.env.metadata.agent_id;
+                    req.abort = self.runner.ctx.call.abort;
                     req.cancel = null;
                     self.slots[idx] = .{
                         .token = item.token,
@@ -817,7 +817,7 @@ const ToolPool = struct {
                     self.slot_used[idx] = true;
                     self.active += 1;
                     const task_args = .{ self, idx };
-                    self.group.concurrent(self.runner.ctx.io, runPoolSlot, task_args) catch
+                    self.group.concurrent(self.runner.ctx.env.io, runPoolSlot, task_args) catch
                         @call(.auto, runPoolSlot, task_args);
                 },
             }
@@ -831,7 +831,7 @@ const ToolPool = struct {
         min: usize,
     ) Allocator.Error!void {
         var indices: [max_concurrent_calls]u8 = undefined;
-        const count = self.done_queue.getUncancelable(self.runner.ctx.io, &indices, min) catch unreachable;
+        const count = self.done_queue.getUncancelable(self.runner.ctx.env.io, &indices, min) catch unreachable;
         const persist_arena = self.runner.arena;
         for (indices[0..count]) |idx| {
             std.debug.assert(self.slot_used[idx]);
@@ -871,7 +871,7 @@ const ToolPool = struct {
 
 fn runPoolSlot(pool: *ToolPool, idx: u8) void {
     const slot = &pool.slots[idx];
-    const io = pool.runner.ctx.io;
+    const io = pool.runner.ctx.env.io;
     switch (slot.kind) {
         .tool => {
             const outcome = executeNestedCall(
@@ -892,8 +892,8 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
             slot.sleep_ok = sleepAtRestartPoint(
                 io,
                 slot.sleep_seconds,
-                pool.runner.ctx.abort,
-                pool.runner.ctx.restart,
+                pool.runner.ctx.call.abort,
+                pool.runner.ctx.call.restart,
             );
         },
         .model => {
@@ -945,10 +945,10 @@ const Runner = struct {
         library.pushPlatformTable(state);
         lua.c.lua_setfield(state, -2, "platform");
 
-        library.pushCryptoTable(state, &self.ctx.io);
+        library.pushCryptoTable(state, &self.ctx.env.io);
         lua.c.lua_setfield(state, -2, "crypto");
 
-        library.pushTimeTable(state, &self.ctx.io, luaTimeSleep, self);
+        library.pushTimeTable(state, &self.ctx.env.io, luaTimeSleep, self);
         lua.c.lua_setfield(state, -2, "time");
 
         lua_store.pushRuntimeTable(state, &self.ctx.runtime);
@@ -975,7 +975,7 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "list");
         lua.c.lua_setfield(state, -2, "models");
 
-        pushAgentMetadata(state, self.ctx.metadata);
+        pushAgentMetadata(state, self.ctx.env.metadata);
         lua.c.lua_setfield(state, -2, "agent");
 
         lua.c.lua_createtable(state, 0, 2);
@@ -1344,7 +1344,7 @@ const Runner = struct {
             lua.createArray(state, 0);
             return 1;
         };
-        const agent_id = self.ctx.metadata.agent_id orelse {
+        const agent_id = self.ctx.env.metadata.agent_id orelse {
             lease.release();
             lua.createArray(state, 0);
             return 1;
@@ -1365,7 +1365,7 @@ const Runner = struct {
         const state = raw.?;
         const self = fromUpvalue(state);
         const opts = library.parseHistoryOptions(state, "jig.history");
-        if (self.ctx.metadata.agent_id == null) {
+        if (self.ctx.env.metadata.agent_id == null) {
             lua.c.lua_pushnil(state);
             return 1;
         }
@@ -1405,7 +1405,7 @@ const Runner = struct {
     fn luaUsage(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        if (self.ctx.metadata.agent_id == null) {
+        if (self.ctx.env.metadata.agent_id == null) {
             lua.c.lua_pushnil(state);
             return 1;
         }
@@ -1441,8 +1441,8 @@ const Runner = struct {
         }
         self.model_calls_made += 1;
         var req = raw_req;
-        req.agent = self.ctx.metadata.agent_id;
-        req.abort = self.ctx.abort;
+        req.agent = self.ctx.env.metadata.agent_id;
+        req.abort = self.ctx.call.abort;
         req.cancel = null;
         return rt.modelText(call_arena, req);
     }
@@ -1488,7 +1488,7 @@ const Runner = struct {
         parseSendRunIfIdle(state, &payload);
         parseSendVisible(state, &payload);
         const interrupt = parseSendInterrupt(state);
-        const agent_id = self.ctx.metadata.agent_id orelse "";
+        const agent_id = self.ctx.env.metadata.agent_id orelse "";
         const to = parseSendRecipients(state, call_arena, agent_id);
 
         if (self.calls_made >= self.limits.calls) {
@@ -1541,7 +1541,7 @@ const Runner = struct {
     fn parseSendEvent(self: *const Runner, state: lua.State, arena: Allocator) SendPayload {
         const source_type = lua.c.lua_getfield(state, -1, "source");
         const source: []const u8 = switch (source_type) {
-            lua.c.LUA_TNIL => if (self.ctx.job) |job|
+            lua.c.LUA_TNIL => if (self.ctx.call.job) |job|
                 arena.print("job #{d}", .{job.id()}) catch lua.raise(state, "out of memory", .{})
             else
                 "lua",
@@ -1682,9 +1682,9 @@ const Runner = struct {
     fn luaGuardedPattern(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        if (self.ctx.abort.isSet()) return lua.raise(state, "interrupted", .{});
+        if (self.ctx.call.abort.isSet()) return lua.raise(state, "interrupted", .{});
         if (self.vm.deadline) |limit| {
-            if (std.Io.Timestamp.now(self.ctx.io, .awake).compare(.gte, limit)) {
+            if (std.Io.Timestamp.now(self.ctx.env.io, .awake).compare(.gte, limit)) {
                 return lua.raise(state, "stopped: time limit", .{});
             }
         }
@@ -1781,8 +1781,8 @@ const Runner = struct {
 
     fn nextChildId(self: *Runner, alloc: Allocator) Allocator.Error![]const u8 {
         self.call_seq += 1;
-        return if (self.ctx.call_id.len > 0)
-            alloc.print("{s}/{d}", .{ self.ctx.call_id, self.call_seq })
+        return if (self.ctx.call.call_id.len > 0)
+            alloc.print("{s}/{d}", .{ self.ctx.call.call_id, self.call_seq })
         else
             alloc.print("{d}", .{self.call_seq});
     }
@@ -1849,7 +1849,7 @@ const Runner = struct {
         len: usize = 0,
 
         fn write(self: *StreamBuffer, bytes: []const u8) void {
-            if (self.runner.ctx.output == null or bytes.len == 0) return;
+            if (self.runner.ctx.call.output == null or bytes.len == 0) return;
             if (bytes.len > self.buf.len - self.len) self.flush();
             if (bytes.len >= self.buf.len) {
                 self.runner.emitStream(bytes);
@@ -2132,31 +2132,31 @@ fn executeNestedCall(
     }
     const found = available.find(name);
     const render_ctx: tools.RenderContext = .{
-        .cwd = ctx.metadata.cwd orelse "",
-        .session = ctx.metadata.session,
+        .cwd = ctx.env.metadata.cwd orelse "",
+        .session = ctx.env.metadata.session,
         .tools = available,
     };
     const rendered = try available.registry.renderCall(arena, render_ctx, name, args_json);
-    const hidden = ctx.hidden or rendered == null;
-    const emitted = !hidden and ctx.nested != null;
-    const started = std.Io.Timestamp.now(ctx.io, .awake);
+    const hidden = ctx.call.hidden or rendered == null;
+    const emitted = !hidden and ctx.call.nested != null;
+    const started = std.Io.Timestamp.now(ctx.env.io, .awake);
     if (emitted) {
-        const nested = ctx.nested.?;
-        nested.on_call(nested.ctx, child_id, ctx.call_id, name, rendered.?);
-        const started_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
+        const nested = ctx.call.nested.?;
+        nested.on_call(nested.ctx, child_id, ctx.call.call_id, name, rendered.?);
+        const started_ms = std.Io.Clock.real.now(ctx.env.io).toMilliseconds();
         nested.on_start(nested.ctx, child_id, started_ms, &.{});
     }
 
     var child_ctx = ctx;
-    child_ctx.call_id = if (emitted) child_id else ctx.call_id;
-    child_ctx.call_summary = "";
-    child_ctx.hidden = hidden;
-    child_ctx.actions = null;
-    child_ctx.output = null;
-    child_ctx.progress = null;
-    child_ctx.background = false;
-    child_ctx.background_mode = .explicit;
-    child_ctx.job = null;
+    child_ctx.call.call_id = if (emitted) child_id else ctx.call.call_id;
+    child_ctx.call.call_summary = "";
+    child_ctx.call.hidden = hidden;
+    if (child_ctx.turn) |*turn| turn.actions = null;
+    child_ctx.call.output = null;
+    child_ctx.call.progress = null;
+    child_ctx.call.background = false;
+    child_ctx.call.background_mode = .explicit;
+    child_ctx.call.job = null;
     child_ctx.runtime = child_ctx.runtime.?.withTools(.{
         .registry = available.registry,
         .ctx = available.ctx,
@@ -2179,11 +2179,11 @@ fn executeNestedCall(
         }
     }
 
-    const elapsed_ns = started.untilNow(ctx.io, .awake).nanoseconds;
+    const elapsed_ns = started.untilNow(ctx.env.io, .awake).nanoseconds;
     const elapsed_ms: u64 = @intCast(@divTrunc(@max(elapsed_ns, 0), std.time.ns_per_ms));
-    const finished_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
+    const finished_ms = std.Io.Clock.real.now(ctx.env.io).toMilliseconds();
     if (!hidden) {
-        if (ctx.nested) |nested| {
+        if (ctx.call.nested) |nested| {
             nested.on_result(nested.ctx, child_id, result, finished_ms, elapsed_ms);
         }
     }
@@ -2196,7 +2196,7 @@ fn executeNestedCall(
         .result = result,
         .nested = .{
             .call_id = child_id,
-            .parent_call_id = ctx.call_id,
+            .parent_call_id = ctx.call.call_id,
             .name = name,
             .display_name = display_name,
             .call_summary = if (hidden) &.{} else if (rendered) |shown| shown.summary else &.{},
@@ -2500,11 +2500,11 @@ const Watchdog = struct {
 };
 
 pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
-    if (ctx.abort.isSet()) return .{ .text = "interrupted", .is_error = true };
-    const limits = ctx.lua;
+    if (ctx.call.abort.isSet()) return .{ .text = "interrupted", .is_error = true };
+    const limits = ctx.env.lua;
     const vm = lua.Vm.createSandboxed(
-        ctx.gpa orelse arena,
-        ctx.io,
+        ctx.env.gpa orelse arena,
+        ctx.env.io,
         limits.memory,
         default_hook_instructions,
     ) catch |err| switch (err) {
@@ -2517,7 +2517,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         return .{ .text = "invalid timeout: must be a finite non-negative number", .is_error = true };
     }
     const deadline: ?std.Io.Timestamp = if (timeoutMs(timeout_seconds)) |ms|
-        std.Io.Timestamp.now(ctx.io, .awake).addDuration(.fromMilliseconds(ms))
+        std.Io.Timestamp.now(ctx.env.io, .awake).addDuration(.fromMilliseconds(ms))
     else
         null;
     var child_abort: Latch = .{};
@@ -2526,16 +2526,16 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
 
     var wake_watchdog: Latch.Listener = .{ .event = &done_event };
     if (deadline != null) {
-        ctx.abort.listen(ctx.io, &wake_watchdog);
+        ctx.call.abort.listen(ctx.env.io, &wake_watchdog);
     }
-    defer if (deadline != null) ctx.abort.unlisten(ctx.io, &wake_watchdog);
-    if (ctx.abort.isSet()) child_abort.set(ctx.io);
+    defer if (deadline != null) ctx.call.abort.unlisten(ctx.env.io, &wake_watchdog);
+    if (ctx.call.abort.isSet()) child_abort.set(ctx.env.io);
 
     var watch: ?std.Io.Future(void) = null;
     if (deadline != null) {
-        watch = ctx.io.concurrent(Watchdog.run, .{Watchdog{
-            .io = ctx.io,
-            .parent_abort = ctx.abort,
+        watch = ctx.env.io.concurrent(Watchdog.run, .{Watchdog{
+            .io = ctx.env.io,
+            .parent_abort = ctx.call.abort,
             .child_abort = &child_abort,
             .done = &done_event,
             .timed_out = &timed_out,
@@ -2543,17 +2543,17 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         }}) catch return .{ .text = "cannot start timeout watchdog", .is_error = true };
     }
     defer {
-        done_event.set(ctx.io);
-        if (watch) |*future| future.await(ctx.io);
+        done_event.set(ctx.env.io);
+        if (watch) |*future| future.await(ctx.env.io);
     }
 
     var run_ctx = ctx;
-    if (watch != null) run_ctx.abort = &child_abort;
-    // Point `vm.abort` directly at `ctx.abort` so Esc interrupts `__gc` finalizers during `vm.destroy()`.
-    vm.abort = ctx.abort;
+    if (watch != null) run_ctx.call.abort = &child_abort;
+    // Point `vm.abort` directly at `ctx.call.abort` so Esc interrupts `__gc` finalizers during `vm.destroy()`.
+    vm.abort = ctx.call.abort;
     vm.deadline = deadline;
 
-    const backing_gpa = ctx.gpa orelse arena;
+    const backing_gpa = ctx.env.gpa orelse arena;
     var runner: Runner = .{
         .ctx = run_ctx,
         .arena = arena,
@@ -2590,7 +2590,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     while (true) {
         switch (vm.resumeRaw(thread, resume_args)) {
             .finished => |count| {
-                const bg_stream = ctx.background and ctx.output != null;
+                const bg_stream = ctx.call.background and ctx.call.output != null;
                 const ret_budget = if (bg_stream)
                     limits.output_bytes +| 1
                 else
@@ -2648,10 +2648,10 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_settop(thread.state, -4);
 
                     const result = try runner.runToolCall(call_alloc, name, args_json);
-                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
-                    if (run_ctx.restart) |rp| if (rp.didYield()) {
+                    if (run_ctx.call.restart) |rp| if (rp.didYield()) {
                         return yieldScriptForRestart(&runner);
                     };
                     var payload: PushResult = .{ .thread = thread.state, .arena = call_alloc, .result = result };
@@ -2662,11 +2662,11 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                 } else if (is_sleep_call) {
                     const seconds = lua.c.lua_tonumberx(thread.state, -1, null);
                     lua.c.lua_settop(thread.state, -3);
-                    const ok = sleepAtRestartPoint(run_ctx.io, seconds, run_ctx.abort, run_ctx.restart);
-                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                    const ok = sleepAtRestartPoint(run_ctx.env.io, seconds, run_ctx.call.abort, run_ctx.call.restart);
+                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
-                    if (run_ctx.restart) |rp| if (rp.didYield()) {
+                    if (run_ctx.call.restart) |rp| if (rp.didYield()) {
                         return yieldScriptForRestart(&runner);
                     };
                     lua.c.lua_pushboolean(thread.state, @intFromBool(ok));
@@ -2683,7 +2683,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_settop(thread.state, -2);
 
                     const outcome = try runner.runModelText(call_alloc, read_req.req);
-                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
                     var payload: PushModelOutcome = .{ .thread = thread.state, .outcome = outcome };
@@ -2703,10 +2703,10 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_settop(thread.state, -2);
 
                     const replies = try pool.step(step_alloc, read_submit.calls);
-                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
                         return failScript(vm, &runner, thread.state, reason);
                     }
-                    if (run_ctx.restart) |rp| if (rp.didYield()) {
+                    if (run_ctx.call.restart) |rp| if (rp.didYield()) {
                         try pool.drainActive(step_alloc);
                         return yieldScriptForRestart(&runner);
                     };
@@ -2720,7 +2720,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                 }
             },
             .err => |status| {
-                const msg = if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason|
+                const msg = if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason|
                     reason
                 else if (status == lua.c.LUA_ERRMEM)
                     "not enough memory"
@@ -2822,7 +2822,7 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
     const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, message);
-    if (runner.ctx.background and runner.ctx.output != null) {
+    if (runner.ctx.call.background and runner.ctx.call.output != null) {
         const err_only = try formatError(vm, runner.arena, "", detailed, thread);
         if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
         runner.emitStream(err_only);
@@ -3449,8 +3449,8 @@ test "lua tool parallel runs read-only calls concurrently and preserves result o
 
         fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            if (self.entered.fetchAdd(1, .acq_rel) + 1 >= 3) self.ready.set(ctx.io);
-            self.ready.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+            if (self.entered.fetchAdd(1, .acq_rel) + 1 >= 3) self.ready.set(ctx.env.io);
+            self.ready.waitTimeout(ctx.env.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
                 return tools.plainResult(arena, "timed out waiting for concurrent peers", true);
             };
             return tools.plainResult(arena, args_json, false);
@@ -3544,8 +3544,8 @@ test "lua tool parallel runs mutating tools concurrently" {
 
         fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            if (self.entered.fetchAdd(1, .acq_rel) + 1 >= 2) self.ready.set(ctx.io);
-            self.ready.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+            if (self.entered.fetchAdd(1, .acq_rel) + 1 >= 2) self.ready.set(ctx.env.io);
+            self.ready.waitTimeout(ctx.env.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
                 return tools.plainResult(arena, "timed out waiting for peer", true);
             };
             return tools.plainResult(arena, "ok", false);
@@ -3618,7 +3618,7 @@ test "lua tool enforces memory limit and reports not enough memory" {
 
     var ctx = dir.context();
     // Small cap so the test runs fast under std.testing.allocator.
-    ctx.lua.memory = 512 * 1024;
+    ctx.env.lua.memory = 512 * 1024;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\local t = {}
@@ -3638,8 +3638,8 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
     defer dir.deinit();
 
     var ctx = dir.context();
-    ctx.lua.output_bytes = 64;
-    ctx.lua.output_lines = 10;
+    ctx.env.lua.output_bytes = 64;
+    ctx.env.lua.output_lines = 10;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\for i = 1, 200 do
@@ -3653,8 +3653,8 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
     try testing.expect(std.mem.find(u8, capped.text, "omitted") != null);
 
     var line_ctx = dir.context();
-    line_ctx.lua.output_bytes = 4096;
-    line_ctx.lua.output_lines = 3;
+    line_ctx.env.lua.output_bytes = 4096;
+    line_ctx.env.lua.output_lines = 3;
     const line_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\for i = 1, 3 do
@@ -3706,7 +3706,7 @@ test "lua tool fails nested calls past the per-script call limit while letting t
     const registry = builder.registry();
     var ctx = dir.context();
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
-    ctx.lua.calls = 3;
+    ctx.env.lua.calls = 3;
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
@@ -3736,8 +3736,8 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
 
         fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            self.started.set(ctx.io);
-            if (ctx.abort.wait(ctx.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
+            self.started.set(ctx.env.io);
+            if (ctx.call.abort.wait(ctx.env.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
                 self.aborted.store(true, .release);
                 return tools.plainResult(arena, "aborted", true);
             }
@@ -3812,7 +3812,7 @@ test "lua tool bounds shared DAG return formatting and simultaneous byte+line tr
     defer dir.deinit();
 
     var ctx = dir.context();
-    ctx.lua.output_bytes = 256;
+    ctx.env.lua.output_bytes = 256;
     const dag_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\local t = { "leaf-value-padding" }
@@ -3830,8 +3830,8 @@ test "lua tool bounds shared DAG return formatting and simultaneous byte+line tr
     try testing.expect(std.mem.find(u8, dag.text, "output truncated") != null);
 
     var both_ctx = dir.context();
-    both_ctx.lua.output_lines = 2;
-    both_ctx.lua.output_bytes = 5;
+    both_ctx.env.lua.output_lines = 2;
+    both_ctx.env.lua.output_bytes = 5;
     const both_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script = "print('abcdef')\nprint('ghi')",
     }, .{});
@@ -4265,7 +4265,7 @@ test "lua tool exposes jig.json encode, decode, array, and null within the VM me
 
     // Repeated encode/decode loops must not accumulate memory outside the VM cap.
     var capped_ctx = dir.context();
-    capped_ctx.lua.memory = 512 * 1024;
+    capped_ctx.env.lua.memory = 512 * 1024;
     const loop_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\local payload = string.rep("x", 16 * 1024)
@@ -4309,10 +4309,10 @@ test "lua tool runs .always background tools synchronously by default and detach
         fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
             self.calls += 1;
-            self.last_background = ctx.background;
-            self.saw_output = ctx.output != null;
+            self.last_background = ctx.call.background;
+            self.saw_output = ctx.call.output != null;
             ctx.show("nested-noise\n");
-            const bg = if (ctx.background) "true" else "false";
+            const bg = if (ctx.call.background) "true" else "false";
             const text = arena.print("bg={s} args={s}", .{ bg, args_json }) catch "";
             return tools.plainResult(arena, text, false);
         }
@@ -4342,7 +4342,7 @@ test "lua tool runs .always background tools synchronously by default and detach
 
     var ctx = dir.context();
     ctx.runtime = .{ .tools = .{ .registry = &registry }, .direct_jobs = &jobs };
-    ctx.output = .{ .ctx = &probe, .send = Sink.send };
+    ctx.call.output = .{ .ctx = &probe, .send = Sink.send };
 
     // Default call inside lua runs synchronously, even for .background = .always tools,
     // and does not leak nested ctx.show into the parent lua output stream.
@@ -4394,8 +4394,8 @@ test "lua tool streams print live and avoids duplicating output in background jo
 
         fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            self.entered.set(ctx.io);
-            self.release.waitUncancelable(ctx.io);
+            self.entered.set(ctx.env.io);
+            self.release.waitUncancelable(ctx.env.io);
             return tools.plainResult(arena, "go", false);
         }
     };
@@ -4465,7 +4465,7 @@ test "lua tool streams print live and avoids duplicating output in background jo
     // Background script that prints past output_bytes still streams its full return value,
     // and oversized return values emit a truncation marker.
     var small_ctx = ctx;
-    small_ctx.lua.output_bytes = 64;
+    small_ctx.env.lua.output_bytes = 64;
     const after_big_print = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\print(string.rep("p", 128))
@@ -4501,7 +4501,7 @@ test "lua tool parallel resumes fast coroutines without waiting for slower sibli
         fn slowExec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
             const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
-            self.fast_step2_done.waitTimeout(ctx.io, timeout) catch {
+            self.fast_step2_done.waitTimeout(ctx.env.io, timeout) catch {
                 return tools.plainResult(arena, "blocked on lockstep wave", true);
             };
             return tools.plainResult(arena, "slow-ok", false);
@@ -4510,7 +4510,7 @@ test "lua tool parallel resumes fast coroutines without waiting for slower sibli
         fn fastExec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
             if (std.mem.find(u8, args_json, "\"step\":2") != null) {
-                self.fast_step2_done.set(ctx.io);
+                self.fast_step2_done.set(ctx.env.io);
                 return tools.plainResult(arena, "fast-2", false);
             }
             return tools.plainResult(arena, "fast-1", false);
@@ -4573,9 +4573,9 @@ test "lua tool parallel shares concurrency pool across nested parallel and queue
 
         fn peerExec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            if (self.barrier_count.fetchAdd(1, .acq_rel) + 1 >= 3) self.barrier_ready.set(ctx.io);
+            if (self.barrier_count.fetchAdd(1, .acq_rel) + 1 >= 3) self.barrier_ready.set(ctx.env.io);
             const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
-            self.barrier_ready.waitTimeout(ctx.io, timeout) catch {
+            self.barrier_ready.waitTimeout(ctx.env.io, timeout) catch {
                 return tools.plainResult(arena, "nested parallel did not run concurrently with outer sibling", true);
             };
             return tools.plainResult(arena, args_json, false);
@@ -4675,9 +4675,9 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
 
         fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            self.started.set(ctx.io);
+            self.started.set(ctx.env.io);
             const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
-            if (ctx.abort.wait(ctx.io, timeout)) {
+            if (ctx.call.abort.wait(ctx.env.io, timeout)) {
                 self.aborted.store(true, .release);
                 return tools.plainResult(arena, "aborted", true);
             }
@@ -4778,7 +4778,7 @@ test "lua tool keeps parent call_id on child calls when no nested reporter is at
         seen_id: []const u8 = "",
         fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            self.seen_id = arena.dupe(u8, ctx.call_id) catch "";
+            self.seen_id = arena.dupe(u8, ctx.call.call_id) catch "";
             return tools.plainResult(arena, self.seen_id, false);
         }
     };
@@ -4786,7 +4786,7 @@ test "lua tool keeps parent call_id on child calls when no nested reporter is at
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(.{
         .name = "probe_id",
-        .description = "Returns ctx.call_id.",
+        .description = "Returns ctx.call.call_id.",
         .parameters_json = "{\"type\":\"object\"}",
         .ctx = &probe,
         .execute = Probe.exec,
@@ -4794,9 +4794,9 @@ test "lua tool keeps parent call_id on child calls when no nested reporter is at
     const registry = builder.registry();
 
     var ctx = dir.context();
-    ctx.call_id = "lua-parent";
+    ctx.call.call_id = "lua-parent";
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
-    ctx.nested = null;
+    ctx.call.nested = null;
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script = "local _, err, text = jig.tools.probe_id{} assert(err == nil) return text",
@@ -4895,8 +4895,8 @@ test "lua tool jig.progress reports live progress, clears on nil, and ignores ne
 
     var ctx = dir.context();
     ctx.runtime = .{ .tools = .{ .registry = &reg } };
-    ctx.call_id = "call-lua-1";
-    ctx.progress = .{ .ctx = &recorder, .set = Recorder.set };
+    ctx.call.call_id = "call-lua-1";
+    ctx.call.progress = .{ .ctx = &recorder, .set = Recorder.set };
 
     const args = try std.json.Stringify.valueAlloc(arena, .{
         .script =
@@ -4994,8 +4994,8 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     const reg = builder.registry();
 
     var ctx = dir.context();
-    ctx.metadata.agent_id = "sess/2";
-    ctx.lua = .{ .calls = 3, .output_bytes = 64 };
+    ctx.env.metadata.agent_id = "sess/2";
+    ctx.env.lua = .{ .calls = 3, .output_bytes = 64 };
     ctx.runtime = .{ .ptr = &stub, .agent_id = "sess/2", .vtable = &.{ .send = Stub.send } };
 
     const ok_args = try std.json.Stringify.valueAlloc(arena, .{
@@ -5137,8 +5137,8 @@ test "lua tool rejects non-finite or negative timeouts, guards backtracking patt
 
     var gpa_counter: CountingAllocator = .init(testing.allocator);
     var ctx = dir.context();
-    ctx.gpa = gpa_counter.allocator();
-    ctx.lua.memory = 512 * 1024;
+    ctx.env.gpa = gpa_counter.allocator();
+    ctx.env.lua.memory = 512 * 1024;
     ctx.runtime = .{ .tools = .{ .registry = &reg } };
 
     // 80 calls x (16 KiB text + 8 KiB details + 4 KiB arg) = ~2.2 MiB of transient payloads;
@@ -5173,8 +5173,8 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     const arena = dir.arena();
 
     var ctx = dir.context();
-    ctx.gpa = testing.allocator;
-    ctx.lua.calls = 1;
+    ctx.env.gpa = testing.allocator;
+    ctx.env.lua.calls = 1;
 
     const out = try execute(ctx, arena, .{
         .script = .{ .value =
@@ -5220,7 +5220,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     // Abort interrupts parallel jig.time.sleep promptly.
     var abort: Latch = .{};
     var abort_ctx = ctx;
-    abort_ctx.abort = &abort;
+    abort_ctx.call.abort = &abort;
     const Setter = struct {
         fn run(io: std.Io, target: *Latch) void {
             io.sleep(.fromMilliseconds(30), .awake) catch return;
@@ -5243,7 +5243,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     var restart_latch: Latch = .{};
     var restart_point: tools.Context.RestartPoint = .{ .pending = &restart_latch };
     var restart_ctx = ctx;
-    restart_ctx.restart = &restart_point;
+    restart_ctx.call.restart = &restart_point;
     var rsetter = try testing.io.concurrent(Setter.run, .{ testing.io, &restart_latch });
     defer rsetter.cancel(testing.io);
     const yielded = try execute(restart_ctx, arena, .{
@@ -5266,9 +5266,9 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
         release: *std.Io.Event,
         completed: *std.atomic.Value(bool),
         fn run(self: *const Self, c: tools.Context, _: Allocator, _: []const u8) tools.Result {
-            self.entered.set(c.io);
-            self.release.waitUncancelable(c.io);
-            if (!c.abort.isSet()) self.completed.store(true, .release);
+            self.entered.set(c.env.io);
+            self.release.waitUncancelable(c.env.io);
+            if (!c.call.abort.isSet()) self.completed.store(true, .release);
             return .{ .text = "sibling-ok" };
         }
     };
@@ -5295,7 +5295,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     var par_restart_latch: Latch = .{};
     var par_restart_point: tools.Context.RestartPoint = .{ .pending = &par_restart_latch };
     var par_ctx = ctx;
-    par_ctx.restart = &par_restart_point;
+    par_ctx.call.restart = &par_restart_point;
     par_ctx.runtime = .{ .tools = .{ .registry = &par_registry } };
     const Coordinator = struct {
         fn run(
@@ -5340,7 +5340,7 @@ test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
     defer store.deinit();
 
     var ctx = dir.context();
-    ctx.gpa = testing.allocator;
+    ctx.env.gpa = testing.allocator;
     ctx.runtime = tools.Runtime.fromStore(&store);
 
     // Call 1 stores structured data and a reusable Lua helper string.
@@ -5382,7 +5382,7 @@ test "lua tool persists JSON data and reusable Lua helpers via jig.store" {
     var reloaded: Store = try .init(testing.allocator, testing.io, 512, dir.tmp.dir, "sess-lua");
     defer reloaded.deinit();
     var ctx2 = dir.context();
-    ctx2.gpa = testing.allocator;
+    ctx2.env.gpa = testing.allocator;
     ctx2.runtime = tools.Runtime.fromStore(&reloaded);
     const third = try execute(ctx2, arena, .{
         .script = .{ .value =
@@ -5461,9 +5461,9 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
 
     var fake: FakeModels = .{ .io = testing.io };
     var ctx = dir.context();
-    ctx.gpa = testing.allocator;
-    ctx.lua.model_calls = 3;
-    ctx.lua.calls = 0;
+    ctx.env.gpa = testing.allocator;
+    ctx.env.lua.model_calls = 3;
+    ctx.env.lua.calls = 0;
     ctx.runtime = .{
         .ptr = &fake,
         .vtable = &.{
@@ -5584,8 +5584,8 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
     const def: agents.Definition = .{ .name = "reviewer", .description = "Reviews diffs." };
     var sentinel: u8 = 0;
     var ctx = dir.context();
-    ctx.gpa = testing.allocator;
-    ctx.metadata = .{
+    ctx.env.gpa = testing.allocator;
+    ctx.env.metadata = .{
         .session = "sess-1",
         .agent_id = "sess-1/2",
         .parent = "sess-1",
@@ -5594,7 +5594,7 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         .thinking = "high",
         .cwd = "/repo",
     };
-    ctx.lua = .{
+    ctx.env.lua = .{
         .memory = 16 * 1024 * 1024,
         .output_bytes = 32 * 1024,
         .output_lines = 500,
@@ -5722,7 +5722,7 @@ test "lua script reads, writes, persists, and lists session vars via jig.vars" {
     defer fake.deinit();
 
     var ctx = dir.context();
-    ctx.gpa = testing.allocator;
+    ctx.env.gpa = testing.allocator;
     ctx.runtime = .{
         .ptr = &fake,
         .vtable = &.{

@@ -68,7 +68,7 @@ pub const status_tool = struct {
     pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
         const lease = try acquireJobs(ctx);
         defer lease.release();
-        const agent_id = ctx.metadata.agent_id orelse "";
+        const agent_id = ctx.env.metadata.agent_id orelse "";
         const given = args.id orelse return formatList(arena, try lease.jobs.list(arena, agent_id));
         const id: u32 = @intCast(given.value);
         const info = try lease.jobs.statusOf(arena, agent_id, id) orelse return missing(ctx, arena, id);
@@ -103,8 +103,8 @@ pub const output_tool = struct {
         const lease = try acquireJobs(ctx);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
-        const report = try lease.jobs.read(arena, ctx.metadata.agent_id orelse "", id) orelse
-            return missing(ctx, arena, id);
+        const owner = ctx.env.metadata.agent_id orelse "";
+        const report = try lease.jobs.read(arena, owner, id) orelse return missing(ctx, arena, id);
         return formatReport(ctx, arena, id, report, null);
     }
 
@@ -144,8 +144,8 @@ pub const wait_tool = struct {
         const id: u32 = @intCast(args.id.value);
         const seconds = if (args.timeout) |given| given.value else default_seconds;
         const timeout_ms: u64 = @intCast(seconds * std.time.ms_per_s);
-        const agent_id = ctx.metadata.agent_id orelse "";
-        const outcome = try lease.jobs.wait(arena, agent_id, id, timeout_ms, ctx.abort, ctx.restart) orelse
+        const agent_id = ctx.env.metadata.agent_id orelse "";
+        const outcome = try lease.jobs.wait(arena, agent_id, id, timeout_ms, ctx.call.abort, ctx.call.restart) orelse
             return missing(ctx, arena, id);
         const note: ?[]const u8 = if (outcome.aborted)
             try arena.print("[wait interrupted; job {d} is still running]", .{id})
@@ -183,7 +183,7 @@ pub const stop_tool = struct {
         const lease = try acquireJobs(ctx);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
-        return switch (lease.jobs.stop(ctx.metadata.agent_id orelse "", id)) {
+        return switch (lease.jobs.stop(ctx.env.metadata.agent_id orelse "", id)) {
             .stopped => .{
                 .text = try arena.print("stopped job {d}", .{id}),
                 .job = .{ .id = id, .state = .{ .ended = .stopped } },
@@ -265,7 +265,7 @@ fn formatReport(
         })
     else
         try arena.print("[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
-    const watch = if (report.call != 0) if (ctx.sandbox) |limits| limits.watch else null else null;
+    const watch = if (report.call != 0) if (ctx.env.sandbox) |limits| limits.watch else null else null;
     const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
     const lines = try bash.explain(ctx, arena, denied);
     const shaped = try bash.shape(arena, report.text, report.text.len + report.omitted, lines, line, report.file);
@@ -626,7 +626,7 @@ pub const Jobs = struct {
         tool: *const tools.Tool,
         args_json: []const u8,
     ) Error!u32 {
-        const agent_id = ctx.metadata.agent_id orelse "";
+        const agent_id = ctx.env.metadata.agent_id orelse "";
         const state = try self.gpa.create(CallState);
         errdefer self.gpa.destroy(state);
         state.* = .{
@@ -640,14 +640,14 @@ pub const Jobs = struct {
             },
         };
         errdefer state.arena.deinit();
-        try snapshotCall(self.io, state, ctx, args_json);
+        try snapshotCall(state, ctx, args_json);
         errdefer state.ctx.release();
 
         return self.startTask(agent_id, .{
             .restart_point = &state.restart_point,
             .tool = tool.name,
-            .label = if (ctx.call_summary.len > 0) ctx.call_summary else tool.name,
-            .call_id = ctx.call_id,
+            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
+            .call_id = ctx.call.call_id,
             .started = Io.Clock.awake.now(self.io),
             .state = state,
             .run = CallState.run,
@@ -655,7 +655,7 @@ pub const Jobs = struct {
         });
     }
 
-    /// Runs `tool` in the foreground while allowing `ctx.detach` to move the
+    /// Runs `tool` in the foreground while allowing `ctx.turn.?.detach` to move the
     /// in-flight call into a background job without restarting it.
     pub fn runDetachable(
         self: *Jobs,
@@ -664,7 +664,8 @@ pub const Jobs = struct {
         tool: *const tools.Tool,
         args_json: []const u8,
     ) tools.Result {
-        const detach = ctx.detach orelse return tool.execute(tool, ctx, arena, args_json);
+        const turn = ctx.turn orelse return tool.execute(tool, ctx, arena, args_json);
+        const detach = turn.detach orelse return tool.execute(tool, ctx, arena, args_json);
         const state = self.gpa.create(DetachState) catch return tools.fail(arena, "out of memory", .{});
         const started = Io.Clock.awake.now(self.io);
         state.init(self, tool, ctx, args_json, &self.restart_yield, .{
@@ -682,7 +683,7 @@ pub const Jobs = struct {
         };
         state.has_worker = true;
 
-        var actions_forwarder: ?Io.Future(void) = if (ctx.actions) |fg_actions|
+        var actions_forwarder: ?Io.Future(void) = if (turn.actions) |fg_actions|
             self.io.concurrent(DetachState.forwardActions, .{ self.io, fg_actions, &state.actions }) catch null
         else
             null;
@@ -694,19 +695,19 @@ pub const Jobs = struct {
         var detach_listener: Latch.Listener = .{ .event = &wake };
         state.done.listen(self.io, &done_listener);
         defer state.done.unlisten(self.io, &done_listener);
-        ctx.abort.listen(self.io, &abort_listener);
-        defer ctx.abort.unlisten(self.io, &abort_listener);
+        ctx.call.abort.listen(self.io, &abort_listener);
+        defer ctx.call.abort.unlisten(self.io, &abort_listener);
         detach.listen(self.io, &detach_listener);
         defer detach.unlisten(self.io, &detach_listener);
 
         var detach_failed = false;
         while (!state.done.isSet()) {
-            if (ctx.abort.isSet()) {
-                if (ctx.stopped) |stopped| if (stopped.isSet()) state.stopped.set(self.io);
+            if (ctx.call.abort.isSet()) {
+                if (ctx.call.stopped) |stopped| if (stopped.isSet()) state.stopped.set(self.io);
                 state.abort.set(self.io);
             }
-            if (detach.isSet() and !detach_failed and !ctx.abort.isSet()) {
-                const moved = self.attachRunning(state, ctx, arena, tool, started);
+            if (detach.isSet() and !detach_failed and !ctx.call.abort.isSet()) {
+                const moved = self.attachRunning(state, &actions_forwarder, ctx, arena, tool, started);
                 if (moved) |result| {
                     handed = true;
                     return result;
@@ -724,14 +725,14 @@ pub const Jobs = struct {
             }
             wake.reset();
             if (state.done.isSet()) break;
-            if (ctx.abort.isSet() and !state.abort.isSet()) continue;
-            if (detach.isSet() and !detach_failed and !ctx.abort.isSet()) continue;
+            if (ctx.call.abort.isSet() and !state.abort.isSet()) continue;
+            if (detach.isSet() and !detach_failed and !ctx.call.abort.isSet()) continue;
             wake.waitUncancelable(self.io);
         }
 
         state.worker.await(self.io);
         state.has_worker = false;
-        if (ctx.seen) |target_seen| {
+        if (ctx.call.seen) |target_seen| {
             if (state.local_seen) |*local_seen| {
                 // ziglint-ignore: Z026
                 target_seen.merge(self.io, local_seen) catch {};
@@ -744,23 +745,36 @@ pub const Jobs = struct {
     fn attachRunning(
         self: *Jobs,
         state: *DetachState,
+        actions_forwarder: *?Io.Future(void),
         ctx: tools.Context,
         arena: Allocator,
         tool: *const tools.Tool,
         started: Io.Timestamp,
     ) Error!tools.Result {
-        state.endForeground();
+        if (!self.hasCapacity()) return error.TooManyJobs;
+        if (actions_forwarder.*) |*fwd| {
+            fwd.cancel(self.io);
+            actions_forwarder.* = null;
+        }
+        errdefer if (ctx.turn) |turn| if (turn.actions) |fg_actions| {
+            actions_forwarder.* = self.io.concurrent(
+                DetachState.forwardActions,
+                .{ self.io, fg_actions, &state.actions },
+            ) catch null;
+        };
+        state.pauseForeground();
+        errdefer state.resumeForeground();
         state.mutex.lockUncancelable(self.io);
         const seen_copy = try self.gpa.dupe(u8, state.seen.items);
         const total = state.total;
         state.mutex.unlock(self.io);
         defer self.gpa.free(seen_copy);
 
-        const id = try self.startTask(ctx.metadata.agent_id orelse "", .{
+        const id = try self.startTask(ctx.env.metadata.agent_id orelse "", .{
             .restart_point = &state.call.restart_point,
             .tool = tool.name,
-            .label = if (ctx.call_summary.len > 0) ctx.call_summary else tool.name,
-            .call_id = ctx.call_id,
+            .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
+            .call_id = ctx.call.call_id,
             .started = started,
             .seen = seen_copy,
             .total = total,
@@ -773,7 +787,7 @@ pub const Jobs = struct {
         const text = arena.print(
             "[moved job {d} ({s}) to the background after {d:.2}s; check or stop it with the job__* tools]",
             .{ id, tool.name, seconds },
-        ) catch return error.OutOfMemory;
+        ) catch "[moved to the background; check or stop it with the job__* tools]";
         const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";
         const summary = content.role(arena, arena.print("job {d}", .{id}) catch "", .muted) catch &.{};
         return .{
@@ -1351,12 +1365,12 @@ const CallState = struct {
     tool: *const tools.Tool,
     ctx: tools.Context,
     args_json: []const u8,
-    allowed: []const []const u8 = &.{},
+    allowed: ?[]const []const u8 = null,
     restart_point: tools.Context.RestartPoint,
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
         const self: *const CallState = @ptrCast(@alignCast(ctx.?));
-        for (self.allowed) |entry| {
+        for (self.allowed.?) |entry| {
             if (std.mem.eql(u8, entry, name)) return true;
         }
         return false;
@@ -1364,25 +1378,19 @@ const CallState = struct {
 
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *CallState = @ptrCast(@alignCast(raw));
-        self.ctx.abort = handle.abort();
-        self.ctx.restart = &self.restart_point;
-        self.ctx.background = true;
-        self.ctx.job = handle;
-        self.ctx.output = .{ .ctx = handle.job, .send = Job.sendOutput };
-        self.ctx.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
-        if (!self.ctx.hidden) {
-            self.ctx.nested = .{
+        self.ctx.call.abort = handle.abort();
+        self.ctx.call.restart = &self.restart_point;
+        self.ctx.call.background = true;
+        self.ctx.call.job = handle;
+        self.ctx.call.output = .{ .ctx = handle.job, .send = Job.sendOutput };
+        self.ctx.call.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
+        if (!self.ctx.call.hidden) {
+            self.ctx.call.nested = .{
                 .ctx = handle.job,
                 .on_call = Job.sendNestedCall,
                 .on_start = Job.sendNestedStart,
                 .on_result = Job.sendNestedResult,
             };
-        }
-        if (self.ctx.runtime) |*rt| {
-            if (rt.tools != null and self.allowed.len > 0) {
-                rt.tools.?.ctx = self;
-                rt.tools.?.allows = allows;
-            }
         }
         const result = self.tool.execute(self.tool, self.ctx, self.arena.allocator(), self.args_json);
         return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
@@ -1442,8 +1450,7 @@ const DetachState = struct {
     fg_output: ?tools.Output = null,
     fg_progress: ?tools.Progress = null,
     fg_nested: ?tools.Nested = null,
-    fg_activity: ?tools.Activity = null,
-    fg_cd: ?tools.Cd = null,
+    fg_turn: ?tools.Turn = null,
     job: ?*Job = null,
     seen: std.ArrayList(u8) = .empty,
     pending_after_snapshot: std.ArrayList(u8) = .empty,
@@ -1475,47 +1482,44 @@ const DetachState = struct {
                     .on_safe_wait = on_safe_wait,
                 },
             },
-            .fg_output = ctx.output,
-            .fg_progress = ctx.progress,
-            .fg_nested = ctx.nested,
-            .fg_activity = ctx.activity,
-            .fg_cd = ctx.cd,
+            .fg_output = ctx.call.output,
+            .fg_progress = ctx.call.progress,
+            .fg_nested = ctx.call.nested,
+            .fg_turn = ctx.turn,
         };
         errdefer self.call.arena.deinit();
-        try snapshotCall(io, &self.call, ctx, args_json);
+        try snapshotCall(&self.call, ctx, args_json);
         errdefer self.call.ctx.release();
-        self.call.ctx.background = false;
-        self.call.ctx.background_mode = ctx.background_mode;
-        self.call.ctx.abort = &self.abort;
-        self.call.ctx.stopped = &self.stopped;
-        self.call.ctx.restart = &self.call.restart_point;
-        if (ctx.actions != null) {
-            self.actions = .init(&self.actions_buf);
-            self.has_actions = true;
-            self.call.ctx.actions = &self.actions;
+        self.call.ctx.call.background = false;
+        self.call.ctx.call.background_mode = ctx.call.background_mode;
+        self.call.ctx.call.abort = &self.abort;
+        self.call.ctx.call.stopped = &self.stopped;
+        self.call.ctx.call.restart = &self.call.restart_point;
+        if (ctx.turn) |turn| {
+            var proxied: tools.Turn = .{};
+            if (turn.actions != null) {
+                self.actions = .init(&self.actions_buf);
+                self.has_actions = true;
+                proxied.actions = &self.actions;
+            }
+            if (turn.activity != null) proxied.activity = .{ .ctx = self, .set = setActivity };
+            if (turn.cd != null) proxied.cd = .{ .ctx = self, .change = changeCd };
+            self.call.ctx.turn = proxied;
         }
-        self.call.ctx.output = .{ .ctx = self, .send = sendOutput };
-        self.call.ctx.progress = .{ .ctx = self, .set = sendProgress };
-        if (ctx.nested != null or !self.call.ctx.hidden) {
-            self.call.ctx.nested = .{
+        self.call.ctx.call.output = .{ .ctx = self, .send = sendOutput };
+        self.call.ctx.call.progress = .{ .ctx = self, .set = sendProgress };
+        if (ctx.call.nested != null or !self.call.ctx.call.hidden) {
+            self.call.ctx.call.nested = .{
                 .ctx = self,
                 .on_call = sendNestedCall,
                 .on_start = sendNestedStart,
                 .on_result = sendNestedResult,
             };
         }
-        if (ctx.activity != null) self.call.ctx.activity = .{ .ctx = self, .set = setActivity };
-        if (ctx.cd != null) self.call.ctx.cd = .{ .ctx = self, .change = changeCd };
-        if (ctx.seen) |given_seen| {
+        if (ctx.call.seen) |given_seen| {
             const cwd = try self.call.arena.allocator().dupe(u8, given_seen.cwd);
             self.local_seen = .init(gpa, cwd);
-            self.call.ctx.seen = &self.local_seen.?;
-        }
-        if (self.call.ctx.runtime) |*rt| {
-            if (rt.tools != null and self.call.allowed.len > 0) {
-                rt.tools.?.ctx = &self.call;
-                rt.tools.?.allows = CallState.allows;
-            }
+            self.call.ctx.call.seen = &self.local_seen.?;
         }
     }
 
@@ -1548,8 +1552,7 @@ const DetachState = struct {
         self.done.set(self.io);
     }
 
-    fn endForeground(self: *DetachState) void {
-        if (self.has_actions) self.actions.close(self.io);
+    fn pauseForeground(self: *DetachState) void {
         self.mutex.lockUncancelable(self.io);
         self.fg_alive = false;
         self.snapshotted = true;
@@ -1558,17 +1561,28 @@ const DetachState = struct {
             self.fg_idle.waitUncancelable(self.io);
             self.mutex.lockUncancelable(self.io);
         }
-        self.fg_output = null;
-        self.fg_progress = null;
-        self.fg_nested = null;
-        self.fg_activity = null;
-        self.fg_cd = null;
         self.mutex.unlock(self.io);
+    }
+
+    fn resumeForeground(self: *DetachState) void {
+        self.mutex.lockUncancelable(self.io);
+        const buffered = self.pending_after_snapshot.toOwnedSlice(self.gpa) catch &.{};
+        const out = self.fg_output;
+        self.snapshotted = false;
+        self.fg_alive = true;
+        self.mutex.unlock(self.io);
+        defer if (buffered.len > 0) self.gpa.free(buffered);
+        if (buffered.len > 0) {
+            if (out) |sink| sink.send(sink.ctx, self.call.ctx.call.call_id, buffered);
+        }
     }
 
     fn forwardActions(io: Io, src: *tools.Actions, dst: *tools.Actions) void {
         while (true) {
-            const index = src.getOne(io) catch return;
+            const index = src.getOne(io) catch |err| {
+                if (err == error.Closed) dst.close(io);
+                return;
+            };
             dst.putOne(io, index) catch return;
         }
     }
@@ -1591,12 +1605,17 @@ const DetachState = struct {
 
     fn finishInJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *DetachState = @ptrCast(@alignCast(raw));
+        if (self.has_actions) self.actions.close(self.io);
         self.mutex.lockUncancelable(self.io);
+        self.fg_output = null;
+        self.fg_progress = null;
+        self.fg_nested = null;
+        self.fg_turn = null;
         self.job = handle.job;
         const buffered = self.pending_after_snapshot.toOwnedSlice(self.gpa) catch &.{};
         self.mutex.unlock(self.io);
         defer if (buffered.len > 0) self.gpa.free(buffered);
-        if (buffered.len > 0) Job.sendOutput(handle.job, self.call.ctx.call_id, buffered);
+        if (buffered.len > 0) Job.sendOutput(handle.job, self.call.ctx.call.call_id, buffered);
 
         var wake: Io.Event = .unset;
         var done_listener: Latch.Listener = .{ .event = &wake };
@@ -1695,7 +1714,7 @@ const DetachState = struct {
         self.mutex.lockUncancelable(self.io);
         if (self.job) |job| {
             self.mutex.unlock(self.io);
-            if (!self.call.ctx.hidden) Job.sendNestedCall(job, call_id, parent_call_id, name, rendered);
+            if (!self.call.ctx.call.hidden) Job.sendNestedCall(job, call_id, parent_call_id, name, rendered);
             return;
         }
         if (!self.fg_alive) {
@@ -1719,7 +1738,7 @@ const DetachState = struct {
         self.mutex.lockUncancelable(self.io);
         if (self.job) |job| {
             self.mutex.unlock(self.io);
-            if (!self.call.ctx.hidden) Job.sendNestedStart(job, call_id, started_ms, actions);
+            if (!self.call.ctx.call.hidden) Job.sendNestedStart(job, call_id, started_ms, actions);
             return;
         }
         if (!self.fg_alive) {
@@ -1749,7 +1768,7 @@ const DetachState = struct {
         self.mutex.lockUncancelable(self.io);
         if (self.job) |job| {
             self.mutex.unlock(self.io);
-            if (!self.call.ctx.hidden) Job.sendNestedResult(job, call_id, result, time, elapsed_ms);
+            if (!self.call.ctx.call.hidden) Job.sendNestedResult(job, call_id, result, time, elapsed_ms);
             return;
         }
         if (!self.fg_alive) {
@@ -1772,14 +1791,17 @@ const DetachState = struct {
         const self: *DetachState = @ptrCast(@alignCast(raw));
         if (!self.enterForeground()) return;
         defer self.leaveForeground();
-        if (self.fg_activity) |activity| activity.set(activity.ctx, text);
+        if (self.fg_turn) |turn| {
+            if (turn.activity) |activity| activity.set(activity.ctx, text);
+        }
     }
 
     fn changeCd(raw: *anyopaque, cwd: []const u8) anyerror!void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
         if (!self.enterForeground()) return error.Unavailable;
         defer self.leaveForeground();
-        const cd = self.fg_cd orelse return error.Unavailable;
+        const turn = self.fg_turn orelse return error.Unavailable;
+        const cd = turn.cd orelse return error.Unavailable;
         return cd.change(cd.ctx, cwd);
     }
 
@@ -2263,8 +2285,7 @@ const Job = struct {
     }
 };
 
-fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []const u8) Allocator.Error!void {
-    _ = io;
+fn snapshotCall(target: *CallState, ctx: tools.Context, args_json: []const u8) Allocator.Error!void {
     const arena = target.arena.allocator();
     target.args_json = try arena.dupe(u8, args_json);
     var copy = try ctx.snapshot(arena);
@@ -2278,7 +2299,17 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
                     if (allows_fn(given.ctx, name)) try kept.append(arena, try arena.dupe(u8, name));
                 }
                 target.allowed = kept.items;
-                copy.runtime.?.tools = .{ .registry = given.registry, .depth = given.depth };
+                copy.runtime.?.tools = .{
+                    .registry = given.registry,
+                    .ctx = target,
+                    .allows = CallState.allows,
+                    .depth = given.depth,
+                };
+            } else {
+                copy.runtime.?.tools = .{
+                    .registry = given.registry,
+                    .depth = given.depth,
+                };
             }
         }
     }
@@ -2473,8 +2504,8 @@ test "allowed, always, and never background modes control schema and execution" 
         fn run(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
             ctx.show("streamed\n");
-            self.gate.waitUncancelable(ctx.io);
-            if (ctx.abort.isSet()) return tools.plainResult(arena, "cancelled", true);
+            self.gate.waitUncancelable(ctx.env.io);
+            if (ctx.call.abort.isSet()) return tools.plainResult(arena, "cancelled", true);
             return tools.plainResult(arena, arena.print("args={s}", .{args_json}) catch "", false);
         }
     };
@@ -2529,12 +2560,14 @@ test "allowed, always, and never background modes control schema and execution" 
     defer jobs.deinit();
     var abort: Latch = .{};
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "agent-a" },
+        },
+        .call = .{ .abort = &abort },
         .runtime = .{ .direct_jobs = &jobs },
-        .metadata = .{ .agent_id = "agent-a" },
     };
 
     // background = false runs in foreground and strips the background key.
@@ -2552,7 +2585,7 @@ test "allowed, always, and never background modes control schema and execution" 
 
     // Another agent cannot see or manage job 1.
     var other_ctx = ctx;
-    other_ctx.metadata.agent_id = "agent-b";
+    other_ctx.env.metadata.agent_id = "agent-b";
     try testing.expect(reg.call(other_ctx, arena, "job__output", "{\"id\":1}").is_error);
     try testing.expect(reg.call(other_ctx, arena, "job__status", "{\"id\":1}").is_error);
     try testing.expect(reg.call(other_ctx, arena, "job__stop", "{\"id\":1}").is_error);
@@ -2642,12 +2675,14 @@ test "tools that define their own background parameter keep it untouched" {
     defer jobs.deinit();
     var abort: Latch = .{};
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "agent-a" },
+        },
+        .call = .{ .abort = &abort },
         .runtime = .{ .direct_jobs = &jobs },
-        .metadata = .{ .agent_id = "agent-a" },
     };
 
     // String background parameter passes through unchanged in the foreground.
@@ -2680,9 +2715,9 @@ test "a wait on a running job times out and job__stop ends it" {
         fn run(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             var wake: Io.Event = .unset;
             var on_abort: Latch.Listener = .{ .event = &wake };
-            ctx.abort.listen(ctx.io, &on_abort);
-            defer ctx.abort.unlisten(ctx.io, &on_abort);
-            if (!ctx.abort.isSet()) wake.waitUncancelable(ctx.io);
+            ctx.call.abort.listen(ctx.env.io, &on_abort);
+            defer ctx.call.abort.unlisten(ctx.env.io, &on_abort);
+            if (!ctx.call.abort.isSet()) wake.waitUncancelable(ctx.env.io);
             return tools.plainResult(arena, "stopped", true);
         }
     };
@@ -2703,12 +2738,14 @@ test "a wait on a running job times out and job__stop ends it" {
     defer jobs.deinit();
     var abort: Latch = .{};
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "s" },
+        },
+        .call = .{ .abort = &abort },
         .runtime = .{ .direct_jobs = &jobs },
-        .metadata = .{ .agent_id = "s" },
     };
 
     try testing.expect(!reg.call(ctx, arena, "hold", "{\"background\":true}").is_error);
@@ -2848,12 +2885,12 @@ test "Jobs.Handle.handoff transfers a running call to a replacement task without
         gate: Latch = .{},
         fn exec(tool: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            _ = self.gate.wait(ctx.io, .none);
-            const handle = ctx.job orelse return tools.plainResult(a, "no job", true);
+            _ = self.gate.wait(ctx.env.io, .none);
+            const handle = ctx.call.job orelse return tools.plainResult(a, "no job", true);
             const state = handle.gpa().create(Replacement) catch return tools.plainResult(a, "oom", true);
             state.* = .{};
             handle.handoff(.{
-                .label = ctx.call_summary,
+                .label = ctx.call.call_summary,
                 .state = state,
                 .run = Replacement.run,
                 .deinit = Replacement.deinit,
@@ -2882,13 +2919,14 @@ test "Jobs.Handle.handoff transfers a running call to a replacement task without
     var abort: Latch = .{};
     const ephemeral_summary = try testing.allocator.dupe(u8, "handed label");
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "s" },
+        },
+        .call = .{ .abort = &abort, .call_summary = ephemeral_summary },
         .runtime = .{ .direct_jobs = &jobs },
-        .call_summary = ephemeral_summary,
-        .metadata = .{ .agent_id = "s" },
     };
 
     const started = reg.call(ctx, arena, "handoff_tool", "{\"background\":true}");
@@ -2980,12 +3018,14 @@ test "job output and wait forward the underlying tool's rich MIME body" {
     defer jobs.deinit();
     var abort: Latch = .{};
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "s" },
+        },
+        .call = .{ .abort = &abort },
         .runtime = .{ .direct_jobs = &jobs },
-        .metadata = .{ .agent_id = "s" },
     };
 
     try testing.expect(!reg.call(ctx, arena, "md", "{\"background\":true}").is_error);
@@ -3252,14 +3292,18 @@ test "Jobs.runDetachable returns the foreground result directly without creating
     defer cap.buf.deinit(testing.allocator);
 
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
-        .detach = &detach,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "s" },
+        },
+        .call = .{
+            .abort = &abort,
+            .output = .{ .ctx = &cap, .send = Capture.send },
+        },
         .runtime = .{ .direct_jobs = &jobs },
-        .output = .{ .ctx = &cap, .send = Capture.send },
-        .metadata = .{ .agent_id = "s" },
+        .turn = .{ .detach = &detach },
     };
 
     const result = jobs.runDetachable(ctx, arena, &FastTool.tool, "{}");
@@ -3285,8 +3329,8 @@ test "Jobs.runDetachable moves a running tool to a background job with its outpu
         fn exec(self_tool: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
             const st: *State = @ptrCast(@alignCast(self_tool.ctx.?));
             ctx.show("before\n");
-            st.started.set(ctx.io);
-            st.release.waitUncancelable(ctx.io);
+            st.started.set(ctx.env.io);
+            st.release.waitUncancelable(ctx.env.io);
             ctx.show("after\n");
             return tools.plainResult(a, "finished in background", false);
         }
@@ -3314,15 +3358,19 @@ test "Jobs.runDetachable moves a running tool to a background job with its outpu
 
     const ephemeral_summary = try testing.allocator.dupe(u8, "slow run");
     const ctx: tools.Context = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .environ = .empty,
-        .abort = &abort,
-        .detach = &detach,
+        .env = .{
+            .io = testing.io,
+            .gpa = testing.allocator,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "s" },
+        },
+        .call = .{
+            .abort = &abort,
+            .call_id = "c1",
+            .call_summary = ephemeral_summary,
+        },
         .runtime = .{ .direct_jobs = &jobs },
-        .call_id = "c1",
-        .call_summary = ephemeral_summary,
-        .metadata = .{ .agent_id = "s" },
+        .turn = .{ .detach = &detach },
     };
 
     const moved = jobs.runDetachable(ctx, arena, &tool, "{}");
@@ -3349,8 +3397,8 @@ test "Jobs.runDetachable stops a running tool before detach and after detach" {
     const WaitTool = struct {
         fn exec(self_tool: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
             const st: *WaitState = @ptrCast(@alignCast(self_tool.ctx.?));
-            st.started.set(ctx.io);
-            _ = ctx.abort.wait(ctx.io, .none);
+            st.started.set(ctx.env.io);
+            _ = ctx.call.abort.wait(ctx.env.io, .none);
             return tools.plainResult(a, "stopped", true);
         }
     };
@@ -3378,13 +3426,15 @@ test "Jobs.runDetachable stops a running tool before detach and after detach" {
         var stopper = try testing.io.concurrent(Stopper.run, .{ testing.io, &st, &abort });
         defer stopper.await(testing.io);
         const ctx: tools.Context = .{
-            .io = testing.io,
-            .gpa = testing.allocator,
-            .environ = .empty,
-            .abort = &abort,
-            .detach = &detach,
+            .env = .{
+                .io = testing.io,
+                .gpa = testing.allocator,
+                .environ = .empty,
+                .metadata = .{ .agent_id = "s" },
+            },
+            .call = .{ .abort = &abort },
             .runtime = .{ .direct_jobs = &jobs },
-            .metadata = .{ .agent_id = "s" },
+            .turn = .{ .detach = &detach },
         };
         const res = jobs.runDetachable(ctx, arena, &tool, "{}");
         try testing.expect(res.is_error);
@@ -3412,13 +3462,15 @@ test "Jobs.runDetachable stops a running tool before detach and after detach" {
         var detacher = try testing.io.concurrent(Detacher.run, .{ testing.io, &st, &detach });
         defer detacher.await(testing.io);
         const ctx: tools.Context = .{
-            .io = testing.io,
-            .gpa = testing.allocator,
-            .environ = .empty,
-            .abort = &abort,
-            .detach = &detach,
+            .env = .{
+                .io = testing.io,
+                .gpa = testing.allocator,
+                .environ = .empty,
+                .metadata = .{ .agent_id = "s" },
+            },
+            .call = .{ .abort = &abort },
             .runtime = .{ .direct_jobs = &jobs },
-            .metadata = .{ .agent_id = "s" },
+            .turn = .{ .detach = &detach },
         };
         const res = jobs.runDetachable(ctx, arena, &tool, "{}");
         try testing.expect(!res.is_error);
@@ -3517,7 +3569,7 @@ test "background and detached jobs route display and notify through Runtime with
         const BgEmit = struct {
             fn exec(_: *const tools.Tool, ctx: tools.Context, _: Allocator, _: []const u8) tools.Result {
                 const rt = ctx.runtime orelse return .{ .text = "missing", .is_error = true };
-                rt.display(ctx.metadata, ctx.abort, .{
+                rt.display(ctx.env.metadata, ctx.call.abort, .{
                     .surface = "bg",
                     .mime = tools.content.mime_plain,
                     .data = "hello",
@@ -3534,12 +3586,14 @@ test "background and detached jobs route display and notify through Runtime with
         };
         var abort: Latch = .{};
         const bg_ctx: tools.Context = .{
-            .io = io,
-            .gpa = gpa,
-            .environ = .empty,
-            .abort = &abort,
+            .env = .{
+                .io = io,
+                .gpa = gpa,
+                .environ = .empty,
+                .metadata = .{ .agent_id = "s1" },
+            },
+            .call = .{ .abort = &abort },
             .runtime = rec.runtime("s1").withJobs(&jobs),
-            .metadata = .{ .agent_id = "s1" },
         };
         const bg_id = try jobs.startCall(bg_ctx, &bg_tool, "{}");
         const bg_done = (try jobs.wait(arena, "s1", bg_id, 5000, &abort, null)).?;
@@ -3557,10 +3611,10 @@ test "background and detached jobs route display and notify through Runtime with
         const DetachEmit = struct {
             fn exec(tool: *const tools.Tool, ctx: tools.Context, _: Allocator, _: []const u8) tools.Result {
                 const st: *DetachEmitState = @ptrCast(@alignCast(tool.ctx.?));
-                st.started.set(ctx.io);
-                st.proceed.waitUncancelable(ctx.io);
+                st.started.set(ctx.env.io);
+                st.proceed.waitUncancelable(ctx.env.io);
                 const rt = ctx.runtime orelse return .{ .text = "missing", .is_error = true };
-                rt.display(ctx.metadata, ctx.abort, .{
+                rt.display(ctx.env.metadata, ctx.call.abort, .{
                     .surface = "det",
                     .mime = tools.content.mime_plain,
                     .data = "after detach",
@@ -3587,13 +3641,15 @@ test "background and detached jobs route display and notify through Runtime with
         var detacher = try io.concurrent(Detacher.run, .{ io, &st, &detach });
         defer detacher.await(io);
         const det_ctx: tools.Context = .{
-            .io = io,
-            .gpa = gpa,
-            .environ = .empty,
-            .abort = &abort,
-            .detach = &detach,
+            .env = .{
+                .io = io,
+                .gpa = gpa,
+                .environ = .empty,
+                .metadata = .{ .agent_id = "s2" },
+            },
+            .call = .{ .abort = &abort },
             .runtime = rec.runtime("s2").withJobs(&jobs),
-            .metadata = .{ .agent_id = "s2" },
+            .turn = .{ .detach = &detach },
         };
         const det_res = jobs.runDetachable(det_ctx, arena, &det_tool, "{}");
         try testing.expect(!det_res.is_error);
@@ -3607,4 +3663,221 @@ test "background and detached jobs route display and notify through Runtime with
         try testing.expectEqualStrings("s2", rec.last_agent[0..rec.last_agent_len]);
     }
     try testing.expectEqual(@as(usize, 0), rec.refs);
+}
+
+test "snapshotCall preserves an empty tool allowlist instead of granting unrestricted access" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Dummy = struct {
+        fn exec(_: *const tools.Tool, _: tools.Context, _: Allocator, _: []const u8) tools.Result {
+            return .{ .text = "ok" };
+        }
+        const tool: tools.Tool = .{
+            .name = "probe",
+            .description = "probe",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = exec,
+        };
+        fn denyAll(_: ?*const anyopaque, _: []const u8) bool {
+            return false;
+        }
+    };
+
+    const Registry = @import("registry.zig").Registry;
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(Dummy.tool);
+    const reg = builder.registry();
+
+    var abort: Latch = .{};
+    const restricted_ctx: tools.Context = .{
+        .env = .{ .io = io, .gpa = gpa, .environ = .empty },
+        .call = .{ .abort = &abort },
+        .runtime = .{
+            .tools = .{
+                .registry = &reg,
+                .allows = Dummy.denyAll,
+            },
+        },
+    };
+
+    var bare = try restricted_ctx.snapshot(arena);
+    defer bare.release();
+    try testing.expect(bare.runtime.?.tools == null);
+
+    var pending_latch: Latch = .{};
+    var state: CallState = .{
+        .arena = .init(gpa),
+        .tool = &Dummy.tool,
+        .ctx = undefined,
+        .args_json = "",
+        .restart_point = .{ .pending = &pending_latch },
+    };
+    defer {
+        state.ctx.release();
+        state.arena.deinit();
+    }
+    try snapshotCall(&state, restricted_ctx, "{}");
+    const snap_tools = state.ctx.runtime.?.tools.?;
+    try testing.expect(snap_tools.find("probe") == null);
+}
+
+test "Jobs.runDetachable revokes Turn capabilities after detach and preserves foreground on TooManyJobs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var jobs = Jobs.init(gpa, io);
+    defer jobs.deinit();
+
+    const TurnProbe = struct {
+        const Self = @This();
+        started: Io.Event = .unset,
+        proceed: Io.Event = .unset,
+        cd_calls: usize = 0,
+        activity_calls: usize = 0,
+        before_cd_ok: bool = false,
+        post_detach_cd_err: bool = false,
+        post_detach_actions_closed: bool = false,
+
+        fn onCd(raw: *anyopaque, _: []const u8) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.cd_calls += 1;
+        }
+        fn onActivity(raw: *anyopaque, _: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.activity_calls += 1;
+        }
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, _: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            const turn = ctx.turn.?;
+            self.before_cd_ok = if (turn.cd.?.change(turn.cd.?.ctx, "/before")) true else |_| false;
+            turn.activity.?.set(turn.activity.?.ctx, "before");
+            self.started.set(ctx.env.io);
+            self.proceed.waitUncancelable(ctx.env.io);
+            if (turn.cd.?.change(turn.cd.?.ctx, "/after")) |_| {} else |_| {
+                self.post_detach_cd_err = true;
+            }
+            turn.activity.?.set(turn.activity.?.ctx, "after");
+            if (turn.actions.?.getOne(ctx.env.io)) |_| {} else |_| {
+                self.post_detach_actions_closed = true;
+            }
+            return .{ .text = "done" };
+        }
+    };
+
+    var probe: TurnProbe = .{};
+    const tool: tools.Tool = .{
+        .name = "turn_probe",
+        .description = "checks Turn revocation on detach",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .ctx = &probe,
+        .execute = TurnProbe.exec,
+    };
+    var abort: Latch = .{};
+    var detach: Latch = .{};
+    var actions_buf: [2]u8 = undefined;
+    var fg_actions: tools.Actions = .init(&actions_buf);
+
+    const Detacher = struct {
+        fn run(run_io: Io, p: *TurnProbe, d: *Latch) void {
+            p.started.waitUncancelable(run_io);
+            d.set(run_io);
+        }
+    };
+    var detacher = try io.concurrent(Detacher.run, .{ io, &probe, &detach });
+    defer detacher.await(io);
+
+    const ctx: tools.Context = .{
+        .env = .{
+            .io = io,
+            .gpa = gpa,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "s" },
+        },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .direct_jobs = &jobs },
+        .turn = .{
+            .cd = .{ .ctx = &probe, .change = TurnProbe.onCd },
+            .activity = .{ .ctx = &probe, .set = TurnProbe.onActivity },
+            .actions = &fg_actions,
+            .detach = &detach,
+        },
+    };
+    const moved = jobs.runDetachable(ctx, arena, &tool, "{}");
+    try testing.expect(!moved.is_error);
+    try testing.expectEqual(@as(usize, 1), probe.cd_calls);
+    try testing.expectEqual(@as(usize, 1), probe.activity_calls);
+
+    probe.proceed.set(io);
+    const done = (try jobs.wait(arena, "s", 1, 5000, &abort, null)).?;
+    try testing.expectEqual(Jobs.Status.completed, done.report.status.?);
+    try testing.expect(probe.before_cd_ok);
+    try testing.expect(probe.post_detach_cd_err);
+    try testing.expect(probe.post_detach_actions_closed);
+    try testing.expectEqual(@as(usize, 1), probe.cd_calls);
+    try testing.expectEqual(@as(usize, 1), probe.activity_calls);
+
+    jobs.setMaxRunning(0);
+    var full_probe: TurnProbe = .{};
+    const full_tool: tools.Tool = .{
+        .name = "turn_probe_full",
+        .description = "checks foreground survives TooManyJobs",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .ctx = &full_probe,
+        .execute = TurnProbe.exec,
+    };
+    var full_detach: Latch = .{};
+    const NotifyGate = struct {
+        const Self = @This();
+        io: Io,
+        hit: Io.Event = .unset,
+
+        fn onNotify(raw: *anyopaque, _: []const u8, _: tools.Notify.Level, _: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.hit.set(self.io);
+        }
+    };
+    var notify_gate: NotifyGate = .{ .io = io };
+    const notify_vtable: tools.Runtime.VTable = .{ .notify = NotifyGate.onNotify };
+    const FullDetacher = struct {
+        fn run(run_io: Io, p: *TurnProbe, d: *Latch, gate: *NotifyGate, actions: *tools.Actions) void {
+            p.started.waitUncancelable(run_io);
+            d.set(run_io);
+            gate.hit.waitUncancelable(run_io);
+            p.proceed.set(run_io);
+            actions.close(run_io);
+        }
+    };
+    var full_actions_buf: [2]u8 = undefined;
+    var full_actions: tools.Actions = .init(&full_actions_buf);
+    var full_detacher = try io.concurrent(
+        FullDetacher.run,
+        .{ io, &full_probe, &full_detach, &notify_gate, &full_actions },
+    );
+    defer full_detacher.await(io);
+    const full_ctx: tools.Context = .{
+        .env = .{ .io = io, .gpa = gpa, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .ptr = &notify_gate, .vtable = &notify_vtable, .direct_jobs = &jobs },
+        .turn = .{
+            .cd = .{ .ctx = &full_probe, .change = TurnProbe.onCd },
+            .activity = .{ .ctx = &full_probe, .set = TurnProbe.onActivity },
+            .actions = &full_actions,
+            .detach = &full_detach,
+        },
+    };
+    const stayed = jobs.runDetachable(full_ctx, arena, &full_tool, "{}");
+    try testing.expect(notify_gate.hit.isSet());
+    try testing.expect(!stayed.is_error);
+    try testing.expectEqualStrings("done", stayed.text);
+    try testing.expectEqual(@as(usize, 2), full_probe.cd_calls);
+    try testing.expectEqual(@as(usize, 2), full_probe.activity_calls);
 }

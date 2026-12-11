@@ -296,7 +296,7 @@ pub const Host = struct {
         if (self.job()) |work| {
             if (work.rendering) |rendering| return rendering.ctx;
             if (work.running) |running| {
-                const run = running.ctx.metadata;
+                const run = running.ctx.env.metadata;
                 return .{ .cwd = run.cwd orelse self.cwd, .session = run.session };
             }
         }
@@ -2619,9 +2619,9 @@ const ToolRun = struct {
             return null;
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute.?);
-        pushBase(state, self.host, self.running.ctx.metadata, 3);
+        pushBase(state, self.host, self.running.ctx.env.metadata, 3);
         setTools(state, self.host, self.exec_of, .execute);
-        c.lua_pushboolean(state, @intFromBool(self.running.ctx.background));
+        c.lua_pushboolean(state, @intFromBool(self.running.ctx.call.background));
         c.lua_setfield(state, -2, "background");
         self.running.run_id = self.host.next_tool_run_id;
         self.host.next_tool_run_id +%= 1;
@@ -2868,7 +2868,7 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
                 .running = .{ .ctx = ctx, .arena = arena },
             };
             var work: Host.Job = undefined;
-            work.init(host, .task, ctx.abort);
+            work.init(host, .task, ctx.call.abort);
             defer work.deinit();
             work.running = &run.running;
             work.request.ctx = &run;
@@ -2876,7 +2876,7 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
             work.request.finish = ToolRun.finish;
             host.lua_actor.call(&work.request);
             // The model gets the traceback too: it may have written the tool.
-            var result = if (ctx.restart != null and ctx.restart.?.didYield())
+            var result = if (ctx.call.restart != null and ctx.call.restart.?.didYield())
                 tools.Result{ .text = "" }
             else if (work.request.failure) |failure|
                 tools.fail(arena, "{s}", .{failure})
@@ -2901,8 +2901,8 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
                 .text = result.text,
                 .details_json = result.details_json,
                 .ctx = .{
-                    .cwd = ctx.metadata.cwd orelse "",
-                    .session = ctx.metadata.session,
+                    .cwd = ctx.env.metadata.cwd orelse "",
+                    .session = ctx.env.metadata.session,
                     .tools = if (ctx.runtime) |rt| rt.tools else null,
                 },
             };
@@ -3181,7 +3181,7 @@ fn ctxWait(state_or_null: ?State) callconv(.c) c_int {
     };
     if (host.job()) |work| {
         if (work.running) |running| {
-            run.abort = running.ctx.abort;
+            run.abort = running.ctx.call.abort;
             run.cancel = &work.request.cancel;
         } else if (work.request.abort) |hook_abort| {
             run.abort = hook_abort;
@@ -3467,7 +3467,9 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
             set_activity(host.core.ctx, agent orelse lua.raise(state, no_agent, .{}), text);
         } else if (host.job()) |work| {
             if (work.running) |running| {
-                if (running.ctx.activity) |activity| activity.set(activity.ctx, text);
+                if (running.ctx.turn) |turn| {
+                    if (turn.activity) |activity| activity.set(activity.ctx, text);
+                }
             }
         }
         return 0;
@@ -3881,10 +3883,10 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     };
     nested.ctx.runtime = rt.withTools(available);
     if (!replaced) {
-        nested.ctx.hidden = true;
-        nested.ctx.call_summary = "";
-        nested.ctx.background = false;
-        nested.ctx.job = null;
+        nested.ctx.call.hidden = true;
+        nested.ctx.call.call_summary = "";
+        nested.ctx.call.background = false;
+        nested.ctx.call.job = null;
     }
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
@@ -3913,7 +3915,7 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     const state = state_or_null.?;
     const nested: *NestedCall = @ptrFromInt(@as(usize, @intCast(context)));
     if (nested.replaced != .itself) {
-        if (nested.ctx.restart) |rp| if (rp.didYield()) {
+        if (nested.ctx.call.restart) |rp| if (rp.didYield()) {
             return lua.raise(state, "restarting", .{});
         };
     }
@@ -4909,7 +4911,7 @@ fn uiAction(state_or_null: ?State) callconv(.c) c_int {
 
     const running = if (work) |active| active.running else null;
     const asker = if (running) |active_call|
-        active_call.ctx.metadata.agent_id orelse ""
+        active_call.ctx.env.metadata.agent_id orelse ""
     else if (work) |active|
         active.agent orelse ""
     else
@@ -5421,7 +5423,7 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     const work = host.job();
     const running = if (work) |active| active.running else null;
     const asker = if (running) |call|
-        call.ctx.metadata.agent_id orelse ""
+        call.ctx.env.metadata.agent_id orelse ""
     else if (work) |active|
         active.agent orelse ""
     else
@@ -5444,7 +5446,7 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         if (has_fn) {
             c.lua_pushvalue(state, 2);
             const meta: tools.Context.Metadata = if (running) |call|
-                call.ctx.metadata
+                call.ctx.env.metadata
             else
                 host.metadataOf(arena, asker) catch outOfMemory(state);
             pushBase(state, host, meta, 0);
@@ -7587,8 +7589,8 @@ test "the output of a tool that a Lua tool runs shows in the call of the Lua too
         t.made = t.builder.registry();
         var ctx = t.dir.context();
         ctx.runtime.?.tools = .{ .registry = &t.made };
-        ctx.output = shown.output();
-        ctx.call_id = "call-outer";
+        ctx.call.output = shown.output();
+        ctx.call.call_id = "call-outer";
         const result = t.made.call(ctx, t.dir.arena(), "outer", "{}");
         try testing.expectEqualStrings("said", result.text);
         try testing.expectEqualStrings("call-outer: part\n", shown.calls.items);
@@ -7867,9 +7869,9 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
         };
         var rec: Recorder = .{};
         var ctx = t.dir.context();
-        ctx.call_id = "call-wrap";
+        ctx.call.call_id = "call-wrap";
         ctx.runtime.?.tools = .{ .registry = &made };
-        ctx.nested = .{
+        ctx.call.nested = .{
             .ctx = &rec,
             .on_call = Recorder.onCall,
             .on_start = Recorder.onStart,
@@ -7904,7 +7906,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
             fn seen(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
                 return tools.plainResult(
                     arena,
-                    arena.print("{s} {s}", .{ if (ctx.hidden) "hidden" else "shown", args_json }) catch "",
+                    arena.print("{s} {s}", .{ if (ctx.call.hidden) "hidden" else "shown", args_json }) catch "",
                     false,
                 );
             }
@@ -7934,7 +7936,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
         defer seen.deinit();
         var ctx = t.dir.context();
         ctx.runtime.?.tools = .{ .registry = &made, .allows = Native.allows };
-        ctx.seen = &seen;
+        ctx.call.seen = &seen;
         const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
         try testing.expectEqualStrings("ok", result.text);
         try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
@@ -7997,7 +7999,7 @@ test "ctx.set activity updates agent activity in tools and hooks and clears with
         var tool_rec: Recorder = .{};
         defer tool_rec.deinit();
         var ctx = t.dir.context();
-        ctx.activity = .{ .ctx = &tool_rec, .set = Recorder.setTool };
+        ctx.turn = .{ .activity = .{ .ctx = &tool_rec, .set = Recorder.setTool } };
         try testing.expectEqualStrings(
             "ok",
             made.call(ctx, t.dir.arena(), "busy", "{\"text\":\"Reading tests\"}").text,
@@ -8462,8 +8464,9 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
             var made: registry.Registry = undefined;
             fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
                 const here = made.call(ctx, arena, "leaf", "{}");
-                var task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
-                const there = task.await(ctx.io);
+                var task = ctx.env.io.concurrent(elsewhere, .{ctx}) catch
+                    return tools.plainResult(arena, "no task", true);
+                const there = task.await(ctx.env.io);
                 return tools.plainResult(arena, arena.print("{s}, {s}", .{ here.text, there }) catch "", false);
             }
             fn elsewhere(ctx: tools.Context) []const u8 {
@@ -8503,8 +8506,8 @@ test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes 
             var open: Io.Event = .unset;
 
             fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-                started.set(ctx.io);
-                open.waitUncancelable(ctx.io);
+                started.set(ctx.env.io);
+                open.waitUncancelable(ctx.env.io);
                 return tools.plainResult(arena, "read", false);
             }
         };
@@ -8541,12 +8544,12 @@ test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
             var task: Io.Future(void) = undefined;
             var done: std.atomic.Value(bool) = .init(false);
             fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-                task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
+                task = ctx.env.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
                 var waited: usize = 0;
                 while (!done.load(.acquire)) : (waited += 1) {
                     if (waited == 2000) return tools.plainResult(arena, "the hook of another task waits", true);
                     // ziglint-ignore: Z026
-                    Io.sleep(ctx.io, .fromMilliseconds(1), .awake) catch {};
+                    Io.sleep(ctx.env.io, .fromMilliseconds(1), .awake) catch {};
                 }
                 return made.call(ctx, arena, "leaf", "{}");
             }
@@ -9129,7 +9132,7 @@ test "a Lua tool_call hook that fails keeps the call from running" {
 
 fn interruptAndLeak(tool_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
     const abort: *Latch = @ptrCast(@alignCast(tool_.ctx.?));
-    abort.set(ctx.io);
+    abort.set(ctx.env.io);
     return tools.plainResult(arena, "partial output sk-1", true);
 }
 
@@ -10542,7 +10545,7 @@ test "Lua tools declare background mode, run in background as coroutines, and re
 
         var ctx = t.dir.context();
         ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
-        ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+        ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
 
         const hello_path = try t.dir.path("hello.txt");
         const started = made.call(
@@ -10570,7 +10573,7 @@ test "Lua tools declare background mode, run in background as coroutines, and re
         try testing.expect(std.mem.find(u8, one.get("output").?.string, "read:1│ world") != null);
 
         var other = ctx;
-        other.metadata.agent_id = "agent-b";
+        other.env.metadata.agent_id = "agent-b";
         const other_res = made.call(other, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
         try testing.expect(!other_res.is_error);
         const other_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), other_res.text, .{});
@@ -10610,7 +10613,7 @@ test "Lua tool sees ctx.background and does not leak background to sub-tool call
 
         var ctx = t.dir.context();
         ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
-        ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+        ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
 
         const fg = made.call(ctx, t.dir.arena(), "probe_bg", "{}");
         try testing.expect(!fg.is_error);
@@ -10658,7 +10661,7 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
 
     var ctx = t.dir.context();
     ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
-    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+    ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
 
     const args_json = try std.json.Stringify.valueAlloc(t.dir.arena(), .{
         .command = "sleep 1.2; echo done; exit 7",
@@ -14595,7 +14598,7 @@ test "ctx.interrupt parses agent and reason and rejects invalid options" {
 
         th.made = th.builder.registry();
         var ctx = th.dir.context();
-        ctx.metadata.agent_id = "s/2";
+        ctx.env.metadata.agent_id = "s/2";
 
         try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"stop\"}").is_error);
         try testing.expectEqualStrings("s/2", cap.caller.?);
@@ -15637,8 +15640,8 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
 
         var ctx = t.dir.context();
         ctx.runtime.?.tools = .{ .registry = &reg };
-        ctx.call_id = "call-1";
-        ctx.progress = .{ .ctx = &recorder, .set = Recorder.set };
+        ctx.call.call_id = "call-1";
+        ctx.call.progress = .{ .ctx = &recorder, .set = Recorder.set };
 
         const res = reg.call(ctx, t.dir.arena(), "stepper", "{}");
         try testing.expect(!res.is_error);
@@ -15647,7 +15650,10 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
         try testing.expectEqualStrings("call-1:stepper:step 1", recorder.events.items[0]);
         try testing.expectEqualStrings("call-1:stepper:", recorder.events.items[1]);
 
-        const render_ctx: tools.RenderContext = .{ .cwd = ctx.metadata.cwd orelse "", .tools = .{ .registry = &reg } };
+        const render_ctx: tools.RenderContext = .{
+            .cwd = ctx.env.metadata.cwd orelse "",
+            .tools = .{ .registry = &reg },
+        };
         const shown = (try reg.renderProgress(t.dir.arena(), render_ctx, "stepper_child", .{
             .summary = "work",
             .progress = "halfway",
@@ -15816,7 +15822,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             }
         };
         var wait_ctx = t.dir.context();
-        wait_ctx.metadata = .{ .agent_id = "s", .agent = &box.def };
+        wait_ctx.env.metadata = .{ .agent_id = "s", .agent = &box.def };
         var out: []const u8 = "";
         defer testing.allocator.free(out);
         var task = try io.concurrent(Run.callWait, .{ &made, wait_ctx, &box, &out });
@@ -16302,12 +16308,13 @@ test "extension tool calling ctx.tools.job__wait unwinds cleanly on restart yiel
     defer arena_state.deinit();
     const ext = reg.find("ext_waiter").?;
     const result = ext.execute(ext, .{
-        .io = testing.io,
-        .environ = .empty,
-        .abort = &abort,
-        .restart = &restart_point,
+        .env = .{
+            .io = testing.io,
+            .environ = .empty,
+            .metadata = .{ .agent_id = "a", .cwd = t.dir.root },
+        },
+        .call = .{ .abort = &abort, .restart = &restart_point },
         .runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &reg } },
-        .metadata = .{ .agent_id = "a", .cwd = t.dir.root },
     }, arena_state.allocator(), "{}");
     blocker.gate.set(testing.io);
 

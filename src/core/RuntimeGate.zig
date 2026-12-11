@@ -324,20 +324,22 @@ fn storeClearFn(ptr: *anyopaque) tools.Runtime.StoreError!void {
 fn spawnAgentFn(
     ptr: *anyopaque,
     agent_id: []const u8,
-    ctx: tools.Context,
+    env: tools.Env,
+    call: tools.Call,
     arena: Allocator,
     req: tools.agent.SpawnRequest,
 ) tools.Result {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return tools.plainResult(arena, "child agents cannot run here", true);
     defer self.leave();
-    return core.spawnAgent(agent_id, ctx, arena, req);
+    return core.spawnAgent(agent_id, env, call, arena, req);
 }
 
 fn sendAgentMessageFn(
     ptr: *anyopaque,
     agent_id: []const u8,
-    ctx: tools.Context,
+    env: tools.Env,
+    call: tools.Call,
     arena: Allocator,
     to: []const u32,
     text: []const u8,
@@ -346,7 +348,7 @@ fn sendAgentMessageFn(
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return tools.plainResult(arena, "messages cannot be sent here", true);
     defer self.leave();
-    return core.sendAgentMessage(agent_id, ctx, arena, to, text, interrupt);
+    return core.sendAgentMessage(agent_id, env, call, arena, to, text, interrupt);
 }
 
 fn interruptAgentFn(

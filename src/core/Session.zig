@@ -1396,31 +1396,37 @@ fn callContext(
     const hidden = self.hides(batch.stream, call.id);
     const scoped_id = if (self.isRoot()) call.id else try arena.print("{s}/{s}", .{ self.id, call.id });
     return .{
-        .io = core.io,
-        .gpa = core.gpa,
-        .environ = core.environ,
-        .abort = &self.abort,
+        .env = .{
+            .io = core.io,
+            .gpa = core.gpa,
+            .environ = core.environ,
+            .sandbox = self.place.sandbox,
+            .skills = if (self.place.prompt) |src| .{ .dirs = src.skills, .cache = src.skill_cache } else null,
+            .spill = self.core.spill,
+            .lua = core.currentLua(),
+            .depth = self.depth,
+            .metadata = run,
+        },
+        .call = .{
+            .abort = &self.abort,
+            .call_id = scoped_id,
+            .call_summary = callSummary(batch.stream, call.id),
+            .hidden = hidden,
+            .seen = &self.seen,
+            .output = if (hidden) null else self.outputSender(),
+            .progress = if (hidden) null else self.progressSender(),
+            .nested = if (hidden or self.quiet) null else self.nestedReporter(),
+        },
         .runtime = if (core.runtime(self.id)) |rt| rt.withTools(.{
             .registry = core.currentRegistry(),
             .ctx = batch,
             .allows = batchAllows,
         }) else null,
-        .activity = .{ .ctx = self, .set = setActivity },
-        .sandbox = self.place.sandbox,
-        .actions = queue,
-        .cd = .{ .ctx = self, .change = changeDir },
-        .call_id = scoped_id,
-        .call_summary = callSummary(batch.stream, call.id),
-        .hidden = hidden,
-        .depth = self.depth,
-        .seen = &self.seen,
-        .skills = if (self.place.prompt) |src| .{ .dirs = src.skills, .cache = src.skill_cache } else null,
-        .output = if (hidden) null else self.outputSender(),
-        .progress = if (hidden) null else self.progressSender(),
-        .nested = if (hidden or self.quiet) null else self.nestedReporter(),
-        .lua = core.currentLua(),
-        .spill = self.core.spill,
-        .metadata = run,
+        .turn = .{
+            .cd = .{ .ctx = self, .change = changeDir },
+            .activity = .{ .ctx = self, .set = setActivity },
+            .actions = queue,
+        },
     };
 }
 
@@ -2050,8 +2056,8 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
     const made: HookCall = .{
         .name = call.name,
         .args_json = call.args_json,
-        .run = ctx.metadata,
-        .abort = ctx.abort,
+        .run = ctx.env.metadata,
+        .abort = ctx.call.abort,
     };
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
     if (self.core.currentRegistry().checkCall(notice_sink, arena, made)) |blocked| return .{ .done = blocked };
@@ -2171,9 +2177,11 @@ fn runCall(
     const control: ?*CallControl = if (index < self.call_controls.items.len) &self.call_controls.items[index] else null;
     defer if (control) |ctrl| ctrl.done.store(true, .release);
     if (control) |ctrl| {
-        ctx.abort = &ctrl.abort;
-        ctx.stopped = &ctrl.stopped;
-        if (ctrl.can_background) ctx.detach = &ctrl.detach;
+        ctx.call.abort = &ctrl.abort;
+        ctx.call.stopped = &ctrl.stopped;
+        if (ctrl.can_background) {
+            if (ctx.turn) |*turn| turn.detach = &ctrl.detach;
+        }
     }
     if (self.abort.isSet()) return .allowed;
     if (control) |ctrl| if (ctrl.stopped.isSet()) {
@@ -2198,8 +2206,8 @@ fn changeResult(
     const made: HookCall = .{
         .name = call.name,
         .args_json = call.args_json,
-        .run = ctx.metadata,
-        .abort = ctx.abort,
+        .run = ctx.env.metadata,
+        .abort = ctx.call.abort,
     };
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
     return .{ .ran = self.core.currentRegistry().changeResult(notice_sink, arena, made, result) };

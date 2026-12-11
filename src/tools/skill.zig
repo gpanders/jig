@@ -43,22 +43,24 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const source = ctx.skills orelse return fail("skills are not available here", ctx, arena, .{});
-    const found = try skills.find(arena, ctx.io, source.cache, source.dirs);
+    const source = ctx.env.skills orelse return fail("skills are not available here", ctx, arena, .{});
+    const found = try skills.find(arena, ctx.env.io, source.cache, source.dirs);
     const match = for (found.skills) |entry| {
         if (std.mem.eql(u8, entry.name, args.name.value)) break entry;
     } else return notFound(ctx, arena, args.name.value, found.skills);
 
     try tools.permit(ctx, arena, .read, match.path);
     const cwd = std.Io.Dir.cwd();
-    const stat = cwd.statFile(ctx.io, match.path, .{}) catch |err| return tools.pathError(ctx, arena, match.path, err);
+    const stat = cwd.statFile(ctx.env.io, match.path, .{}) catch |err|
+        return tools.pathError(ctx, arena, match.path, err);
     if (stat.kind != .file) return fail("{s}: not a regular file", ctx, arena, .{match.path});
     if (stat.size > max_skill_bytes) {
         return fail("{s}: skill exceeds {d} KB limit", ctx, arena, .{ match.path, max_skill_bytes / 1024 });
     }
-    const file = cwd.openFile(ctx.io, match.path, .{}) catch |err| return tools.pathError(ctx, arena, match.path, err);
-    defer file.close(ctx.io);
-    var reader = file.reader(ctx.io, try arena.alloc(u8, 8192));
+    const file = cwd.openFile(ctx.env.io, match.path, .{}) catch |err|
+        return tools.pathError(ctx, arena, match.path, err);
+    defer file.close(ctx.env.io);
+    var reader = file.reader(ctx.env.io, try arena.alloc(u8, 8192));
     const raw = reader.interface.allocRemaining(arena, .limited(max_skill_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return fail(
@@ -125,13 +127,13 @@ fn notFound(
     available: []const skills.Skill,
 ) error{ OutOfMemory, NotFound } {
     if (available.len == 0) {
-        if (ctx.detail) |slot| slot.* = try arena.print("unknown skill '{s}'", .{name});
+        if (ctx.call.detail) |slot| slot.* = try arena.print("unknown skill '{s}'", .{name});
         return error.NotFound;
     }
     var names: std.ArrayList([]const u8) = try .initCapacity(arena, available.len);
     for (available) |entry| names.appendAssumeCapacity(entry.name);
     const joined = try std.mem.join(arena, ", ", names.items);
-    if (ctx.detail) |slot| slot.* = try arena.print("unknown skill '{s}' (available: {s})", .{ name, joined });
+    if (ctx.call.detail) |slot| slot.* = try arena.print("unknown skill '{s}' (available: {s})", .{ name, joined });
     return error.NotFound;
 }
 
@@ -141,7 +143,7 @@ fn fail(
     arena: std.mem.Allocator,
     args: anytype,
 ) error{ OutOfMemory, Failed } {
-    if (ctx.detail) |slot| slot.* = try arena.print(fmt, args);
+    if (ctx.call.detail) |slot| slot.* = try arena.print(fmt, args);
     return error.Failed;
 }
 
@@ -172,7 +174,7 @@ test "skill loads matching SKILL.md with base directory and respects priority or
     defer cache.deinit();
 
     var ctx = dir.context();
-    ctx.skills = .{ .dirs = &.{ project, global }, .cache = &cache };
+    ctx.env.skills = .{ .dirs = &.{ project, global }, .cache = &cache };
 
     const res = dir.registry.call(ctx, arena, "skill", "{\"name\":\"pdf\"}");
     try testing.expect(!res.is_error);
@@ -215,8 +217,8 @@ test "skill respects sandbox read deny rules and fails when skills are unavailab
         }}, .{ .cwd = dir.root }, &problems),
     };
     var ctx = dir.context();
-    ctx.skills = .{ .dirs = &.{skills_dir}, .cache = &cache };
-    ctx.sandbox = &sb;
+    ctx.env.skills = .{ .dirs = &.{skills_dir}, .cache = &cache };
+    ctx.env.sandbox = &sb;
 
     const denied = dir.registry.call(ctx, arena, "skill", "{\"name\":\"secret\"}");
     try testing.expect(denied.is_error);

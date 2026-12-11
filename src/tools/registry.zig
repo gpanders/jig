@@ -282,10 +282,10 @@ pub const Registry = struct {
         found: ?*const Tool,
         args_json: []const u8,
     ) tools.Result {
-        const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata, .abort = ctx.abort };
+        const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.env.metadata, .abort = ctx.call.abort };
         const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
         if (self.checkCall(notify, arena, made)) |blocked| return blocked;
-        if (ctx.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
+        if (ctx.call.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
         const result = execute(ctx, arena, name, found, args_json);
         return self.changeResult(notify, arena, made, result);
     }
@@ -314,7 +314,7 @@ pub const Registry = struct {
     ) tools.Result {
         const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
         var run_args = args_json;
-        const effective_bg = tool.effectiveBackground(ctx.background_mode);
+        const effective_bg = tool.effectiveBackground(ctx.call.background_mode);
         var run_bg = effective_bg == .always;
         if (effective_bg == .allowed and std.mem.find(u8, args_json, "\"background\"") != null) {
             const strip = if (tool.background_parameters_json != null)
@@ -336,7 +336,8 @@ pub const Registry = struct {
             }
         }
         if (run_bg) return startGenericJob(ctx, arena, tool, run_args);
-        if (ctx.detach != null and effective_bg != .never and !tool.handles_detach) {
+        const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
+        if (can_detach and effective_bg != .never and !tool.handles_detach) {
             if (ctx.runtime) |rt| {
                 if (rt.acquireJobs()) |lease| {
                     defer lease.release();

@@ -53,13 +53,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         error.SandboxDenied => return err,
         else => return tools.pathError(ctx, arena, path, err),
     };
-    var target = tools.Target.init(arena, ctx.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer target.deinit(ctx.io);
+    var target = tools.Target.init(arena, ctx.env.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
+    defer target.deinit(ctx.env.io);
     try tools.permit(ctx, arena, .write, target.path);
-    target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
-    target.replace(ctx.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
+    target.open(ctx.env.io) catch |err| return tools.pathError(ctx, arena, path, err);
+    target.replace(ctx.env.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
     // ziglint-ignore: Z026
-    if (ctx.seen) |seen| seen.recordNow(ctx.io, path) catch {};
+    if (ctx.call.seen) |seen| seen.recordNow(ctx.env.io, path) catch {};
 
     const text = try arena.print("wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text, .path = path, .bytes = args.content.value.len };
@@ -69,7 +69,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 /// one, so it makes no directory that the path does not name. Each new
 /// directory must be open to writes in the sandbox.
 fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !void {
-    const io = ctx.io;
+    const io = ctx.env.io;
     const root_len = if (std.Io.Dir.path.isAbsolute(path)) std.Io.Dir.path.parsePath(path).root.len else 0;
     var dir = if (root_len > 0) try std.Io.Dir.openDirAbsolute(io, path[0..root_len], .{}) else std.Io.Dir.cwd();
     var owned = root_len > 0;
