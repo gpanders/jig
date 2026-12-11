@@ -89,6 +89,9 @@ pub const Event = union(enum) {
     interrupt: Run.Interrupt,
     /// The loop set the agent's latch and dropped its queued prompts.
     stop,
+    /// As `stop`, while a worker holds the agent's session. The run ends at
+    /// the next `interrupt`.
+    stop_requested,
     /// Whether background jobs started by the agent still run.
     jobs_running: bool,
     /// Whether input waits without starting a run.
@@ -113,6 +116,9 @@ pub const Event = union(enum) {
     /// `take_input` failed for lack of memory. The loop skipped the commands
     /// after it.
     out_of_memory,
+    /// A command after the run's end failed for lack of memory. The loop ran
+    /// the commands after it.
+    run_ended_out_of_memory,
 };
 
 pub const Command = union(enum) {
@@ -206,13 +212,11 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
         .run => |run_event| self.forward(run_event, out),
         .interrupt => |kind| self.interrupt(kind, out),
         .stop => {
-            self.stopping = true;
-            self.out_of_memory = false;
-            self.queued = 0;
-            self.events = 0;
-            self.waiting_for_user = true;
+            self.requestStop();
             self.interrupt(.stop, out);
         },
+        .stop_requested => self.requestStop(),
+        .run_ended_out_of_memory => self.out_of_memory = true,
         .jobs_running => |running| self.has_jobs = running,
         .hold => |held| {
             self.held = held;
@@ -263,6 +267,14 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
             else => unreachable,
         },
     }
+}
+
+fn requestStop(self: *Agent) void {
+    self.stopping = true;
+    self.out_of_memory = false;
+    self.queued = 0;
+    self.events = 0;
+    self.waiting_for_user = true;
 }
 
 /// Whether the input that waits may start a run.
@@ -767,4 +779,42 @@ test "unpausing starts a run for the prompts queued during a restart" {
         .{ .{ .unpause = false }, &started },
     });
     try testing.expect(!agent.pausing);
+}
+
+test "a stop requested during a worker's step takes effect at the next interrupt" {
+    var agent: Agent = .{};
+    try expectSteps(&agent, &.{
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
+        .{ .{ .prompted = 1 }, &.{} },
+        .{ .stop_requested, &.{} },
+    });
+    try testing.expect(agent.stopping);
+    try testing.expectEqual(0, agent.queued);
+    try expectSteps(&agent, &.{
+        .{
+            .{ .interrupt = .stop },
+            &.{
+                .{ .run = .record_interrupted },
+                .{ .run = .{ .notice = .interrupted } },
+                .{ .run = .{ .end = .done } },
+                .{ .run_hooks = .end },
+            },
+        },
+        .{ .{ .hooks_ran = .end }, &([_]Command{.stop_jobs} ++ quiesced) },
+    });
+}
+
+test "running out of memory after the run ended leaves the agent waiting for the user" {
+    var agent: Agent = .{};
+    try expectSteps(&agent, &.{
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
+        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
+        .{ .run_ended_out_of_memory, &.{} },
+        .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
+        .{ .event_added, &.{} },
+        .{ .{ .hooks_ran = .end }, &quiesced },
+    });
+    try testing.expect(agent.waiting_for_user);
 }

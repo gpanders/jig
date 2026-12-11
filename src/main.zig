@@ -705,6 +705,7 @@ test {
     _ = @import("core/Outbox.zig");
     _ = @import("core/Loop.zig");
     _ = @import("core/Agent.zig");
+    _ = @import("core/Tree.zig");
     _ = @import("core/Run.zig");
     _ = @import("app/attach.zig");
     _ = @import("app/child.zig");

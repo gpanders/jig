@@ -34,6 +34,7 @@ const connection = @import("connection.zig");
 const Peer = connection.Peer;
 const Session = @import("Session.zig");
 const Agent = @import("Agent.zig");
+const Tree = @import("Tree.zig");
 const Run = @import("Run.zig");
 
 const Loop = @This();
@@ -60,6 +61,8 @@ restart_broadcast_state: protocol.RestartPending.State = .none,
 restart_reason_buf: [128]u8 = undefined,
 restart_reason_len: usize = 0,
 /// Every agent of the tree, the root first.
+nodes: Nodes = undefined,
+/// The parent and state machine of each agent.
 tree: Tree = undefined,
 stopping: bool = false,
 /// The core stops. The loop ends once its work ended.
@@ -1217,7 +1220,6 @@ pub const Node = struct {
     loop: *Loop,
     /// Owned by the loop except while borrowed by a worker task.
     session: Borrowed(*Session),
-    machine: Agent = .{},
     /// Its id, as `Session.id` holds it.
     id: []const u8,
     /// Its number in the tree. The root is 0.
@@ -1280,9 +1282,14 @@ pub const Node = struct {
 
     const Ended = struct { reason: protocol.AgentState.Ended.Reason, time: i64 };
 
+    /// Its state machine.
+    fn machine(self: *const Node) *const Agent {
+        return self.loop.tree.agent(self.number);
+    }
+
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
-        return self.machine.busy() or self.machine.compacting;
+        return self.machine().busy() or self.machine().compacting;
     }
 
     fn flushDisplays(self: *Node) void {
@@ -1308,7 +1315,7 @@ pub const Node = struct {
     }
 
     fn currentRunConst(self: *const Node) ?*const Run {
-        return switch (self.machine.state) {
+        return switch (self.machine().state) {
             .running => |*run| run,
             else => null,
         };
@@ -1319,7 +1326,6 @@ pub const Node = struct {
         return .{
             .loop = loop,
             .session = .init(session),
-            .machine = .{ .max_retries = loop.core.retry.max_retries },
             .id = session.id,
             .number = session.number,
             .call = session.call_id,
@@ -1446,7 +1452,7 @@ pub const Answer = struct { returned: Returned, event: Run.Event };
 
 /// The agents of a tree, the root first. The first few take no heap memory,
 /// so the list can always hold the root.
-const Tree = struct {
+const Nodes = struct {
     const inline_count = 8;
 
     first: [inline_count]*Node,
@@ -1454,11 +1460,11 @@ const Tree = struct {
     list: std.ArrayList(*Node),
     /// The list's memory can be in `first`, so the value must stay where `init`
     /// put it.
-    pinned: *const Tree,
+    pinned: *const Nodes,
 
     /// Starts the list with the root, `first_agent`. The list takes more memory from `fallback`
     /// once it holds more than fit inline.
-    fn init(self: *Tree, fallback: Allocator, first_agent: *Node) void {
+    fn init(self: *Nodes, fallback: Allocator, first_agent: *Node) void {
         self.* = .{ .first = undefined, .storage = undefined, .list = .empty, .pinned = self };
         self.storage = .init(std.mem.sliceAsBytes(&self.first), fallback);
         self.list.ensureTotalCapacityPrecise(self.allocator(), inline_count) catch unreachable;
@@ -1466,26 +1472,26 @@ const Tree = struct {
         self.list.appendAssumeCapacity(first_agent);
     }
 
-    fn deinit(self: *Tree) void {
+    fn deinit(self: *Nodes) void {
         self.list.deinit(self.allocator());
         self.* = undefined;
     }
 
     /// All agents in the order that they started.
-    fn all(self: *const Tree) []const *Node {
+    fn all(self: *const Nodes) []const *Node {
         assert(self.pinned == self);
         assert(self.list.items.len > 0);
         return self.list.items;
     }
 
-    fn add(self: *Tree, agent: *Node) Allocator.Error!void {
+    fn add(self: *Nodes, agent: *Node) Allocator.Error!void {
         assert(std.mem.findScalar(*Node, self.list.items, agent) == null);
         try self.list.append(self.allocator(), agent);
     }
 
     /// The only allocator for `list`. Passing any other allocator would free
     /// memory in `first` on the heap.
-    fn allocator(self: *Tree) Allocator {
+    fn allocator(self: *Nodes) Allocator {
         assert(self.pinned == self);
         return self.storage.allocator();
     }
@@ -1593,8 +1599,10 @@ pub fn main(core: *Core, root: *Session) void {
     defer core.gpa.free(root_agent.title);
     defer core.gpa.free(root_agent.cwd);
     root.out = root_agent.directSink();
-    self.tree.init(core.gpa, &root_agent);
-    defer self.tree.deinit();
+    self.nodes.init(core.gpa, &root_agent);
+    defer self.nodes.deinit();
+    self.tree = .init(core.retry.max_retries);
+    defer self.tree.deinit(core.gpa);
     self.restoreChildren();
     for (core.startup_events) |event| {
         const copy = wire.own(Notice, core.gpa, event) catch {
@@ -1713,7 +1721,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 const member = ending.agent;
                 assert(member.hook_prompts.len == 0);
-                if (!member.machine.interrupted and !self.stopping and member.pending_interrupt != .stop) {
+                if (!member.machine().interrupted and !self.stopping and member.pending_interrupt != .stop) {
                     member.abort.reset();
                 }
                 member.hook_prompts = ending.prompts;
@@ -1799,15 +1807,15 @@ pub fn main(core: *Core, root: *Session) void {
                     if (resume_root and shouldResumeAgent(self.rootAgent())) {
                         self.advanceAgent(self.rootAgent(), .{ .resume_run = true });
                     }
-                    self.tree.list.lockPointers();
-                    defer self.tree.list.unlockPointers();
-                    for (self.tree.all()[1..]) |agent| {
-                        if (!agent.machine.resume_pending) continue;
+                    self.nodes.list.lockPointers();
+                    defer self.nodes.list.unlockPointers();
+                    for (self.nodes.all()[1..]) |agent| {
+                        if (!agent.machine().resume_pending) continue;
                         const run = self.load(agent) and shouldResumeAgent(agent);
                         self.advanceAgent(agent, .{ .resume_run = run });
                     }
-                    for (self.tree.all()[1..]) |agent| {
-                        if (agent.machine.quiescent()) self.finishWork(agent);
+                    for (self.nodes.all()[1..]) |agent| {
+                        if (agent.machine().quiescent()) self.finishWork(agent);
                     }
                 }
             },
@@ -1844,9 +1852,9 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .catalog => |state| {
                 self.catalog = state;
-                self.tree.list.lockPointers();
-                defer self.tree.list.unlockPointers();
-                for (self.tree.all()) |agent| self.showActivity(agent);
+                self.nodes.list.lockPointers();
+                defer self.nodes.list.unlockPointers();
+                for (self.nodes.all()) |agent| self.showActivity(agent);
             },
             .inspect => |seen| self.inspect(seen),
             .list_agents => |snap| self.listAgents(snap),
@@ -1886,7 +1894,7 @@ pub fn main(core: *Core, root: *Session) void {
     }
     self.workers.await(core.io);
     assert(!self.anyRuns());
-    for (self.tree.all()[1..]) |child| self.freeChild(child);
+    for (self.nodes.all()[1..]) |child| self.freeChild(child);
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
@@ -1913,7 +1921,7 @@ fn shouldContinue(self: *Loop) bool {
 
 fn drop(self: *Loop, serial: u32) void {
     self.clients.drop(self.core.gpa, serial);
-    for (self.tree.all()) |agent| {
+    for (self.nodes.all()) |agent| {
         if (agent.return_to == serial) agent.return_to = null;
     }
     self.syncAttachedUis();
@@ -1999,7 +2007,7 @@ fn inspect(self: *Loop, seen: *Inspect) void {
     const agent = self.agentWith(seen.agent) orelse return;
     seen.running = agent.isActive();
     seen.started = agent.run_started_ms != null;
-    seen.quiescent = agent.machine.quiescent();
+    seen.quiescent = agent.machine().quiescent();
     seen.waiting_model = if (agent.currentRunConst()) |run| run.state == .waiting_model else false;
     const text = agent.streaming.text.items;
     seen.text_len = @min(text.len, seen.text.len);
@@ -2010,14 +2018,14 @@ fn listAgents(self: *Loop, snap: *Core.AgentsSnapshot) void {
     defer snap.done.set(self.core.io);
     const arena = snap.arena;
     var items: std.ArrayList(tools.lua.AgentSummary) = .empty;
-    for (self.tree.all()) |node| {
+    for (self.nodes.all()) |node| {
         const meta = self.core.agentMetadata(arena, node.id) catch {
             snap.oom = true;
             return;
         };
         const state_name: []const u8 = if (node.isActive())
             "running"
-        else if (node.machine.quiescent())
+        else if (node.machine().quiescent())
             "quiescent"
         else
             "idle";
@@ -2054,7 +2062,7 @@ fn listAgents(self: *Loop, snap: *Core.AgentsSnapshot) void {
 
 /// Whether any agent runs or compacts.
 fn anyRuns(self: *const Loop) bool {
-    for (self.tree.all()) |agent| {
+    for (self.nodes.all()) |agent| {
         if (agent.isActive()) return true;
     }
     return false;
@@ -2124,9 +2132,9 @@ fn sendAgent(self: *Loop, agent: *const Node) void {
 
 /// Sends an update of each agent in the tree.
 fn sendAgents(self: *Loop) void {
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| self.sendAgent(agent);
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| self.sendAgent(agent);
 }
 
 /// Updates `agent.reported` and returns whether it changed.
@@ -2152,7 +2160,7 @@ fn showActivity(self: *Loop, agent: *Node) void {
 
 /// The first agent of the tree that runs, or the root when none runs.
 fn runningAgent(self: *Loop) *Node {
-    for (self.tree.all()) |agent| {
+    for (self.nodes.all()) |agent| {
         if (agent.run_started_ms != null) return agent;
     }
     return self.rootAgent();
@@ -2242,7 +2250,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     }
 
     var active_agents: u32 = 0;
-    for (self.tree.all()) |node| {
+    for (self.nodes.all()) |node| {
         if (node.run_started_ms != null or self.open_dialogs.holds(node.id)) active_agents += 1;
     }
 
@@ -2272,7 +2280,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
         .model = model,
         .level = described.level,
         .clients = @intCast(self.clients.uis.items.len),
-        .agents = @intCast(self.tree.all().len),
+        .agents = @intCast(self.nodes.all().len),
         .active_agents = active_agents,
         .running_jobs = running_jobs,
         .total_jobs = total_jobs,
@@ -2454,7 +2462,7 @@ fn describeJobs(self: *Loop, accept: []const []const u8) Allocator.Error![]const
 /// each child agent in the order it started.
 fn describeAgents(self: *Loop) Allocator.Error![]const protocol.AgentSnapshot {
     const gpa = self.core.gpa;
-    const all = self.tree.all();
+    const all = self.nodes.all();
     const list = try gpa.alloc(protocol.AgentSnapshot, all.len);
     var made: usize = 0;
     errdefer {
@@ -2711,7 +2719,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
             buffer[count] = actions.recall;
             count += 1;
         }
-        if (agent.isActive() and !self.stopping and !agent.machine.interrupted and agent.pending_interrupt != .stop) {
+        if (agent.isActive() and !self.stopping and !agent.machine().interrupted and agent.pending_interrupt != .stop) {
             buffer[count] = actions.send_now;
             count += 1;
         }
@@ -2723,7 +2731,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         buffer[count] = actions.compact;
         count += 1;
     }
-    if (!agent.machine.quiescent()) {
+    if (!agent.machine().quiescent()) {
         buffer[count] = actions.stop;
         count += 1;
     }
@@ -2731,15 +2739,15 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
 }
 
 fn publish(self: *Loop) void {
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| self.publishFor(agent, false);
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| self.publishFor(agent, false);
 }
 
 fn publishForced(self: *Loop) void {
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| self.publishFor(agent, true);
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| self.publishFor(agent, true);
 }
 
 fn publishFor(self: *Loop, agent: *Node, force: bool) void {
@@ -2840,7 +2848,7 @@ fn runAction(
         return ran;
     }
     if (std.mem.eql(u8, name, actions.stop.name)) {
-        if (agent.machine.quiescent()) return false;
+        if (agent.machine().quiescent()) return false;
         agent.return_to = caller_serial;
         self.stopAgent(agent);
         return true;
@@ -2894,7 +2902,7 @@ fn runAction(
 }
 
 fn rootAgent(self: *const Loop) *Node {
-    for (self.tree.all()) |agent| {
+    for (self.nodes.all()) |agent| {
         if (agent.parent == null) return agent;
     }
     unreachable;
@@ -2903,8 +2911,8 @@ fn rootAgent(self: *const Loop) *Node {
 /// The child agents that are not quiescent.
 fn childCount(self: *const Loop) usize {
     var count: usize = 0;
-    for (self.tree.all()) |agent| {
-        count += @intFromBool(agent.parent != null and !agent.machine.quiescent());
+    for (self.nodes.all()) |agent| {
+        count += @intFromBool(agent.parent != null and !agent.machine().quiescent());
     }
     return count;
 }
@@ -2929,7 +2937,7 @@ fn stateOf(agent: *const Node) Node.State {
 /// quiescence changed.
 fn showState(self: *Loop, agent: *Node) void {
     const now = stateOf(agent);
-    const now_quiescent = agent.machine.quiescent();
+    const now_quiescent = agent.machine().quiescent();
     const state_changed = now != agent.state;
     const quiescence_changed = now_quiescent != agent.quiescent;
     const activity_changed = self.syncActivity(agent);
@@ -2941,11 +2949,11 @@ fn showState(self: *Loop, agent: *Node) void {
 }
 
 fn showStates(self: *Loop) void {
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| {
         const running = self.hasRunningJobs(agent);
-        if (running != agent.machine.has_jobs) {
+        if (running != agent.machine().has_jobs) {
             self.advanceAgent(agent, .{ .jobs_running = running });
         } else {
             self.showState(agent);
@@ -2970,20 +2978,19 @@ fn interrupt(self: *Loop, agent: *Node) bool {
 /// Ends `agent`'s run and stops its jobs. The agent becomes quiescent and
 /// runs again only for a new prompt.
 fn stopAgent(self: *Loop, agent: *Node) void {
-    if (agent.machine.stopping or agent.machine.quiescent()) return;
+    if (agent.machine().stopping or agent.machine().quiescent()) return;
     agent.abort.set(self.core.io);
     if (agent.session.isOwned()) return self.advanceAgent(agent, .stop);
-    agent.machine.stopping = true;
-    agent.machine.queued = 0;
-    agent.machine.waiting_for_user = true;
+    setFact(agent, .stop_requested);
     agent.pending_interrupt = .stop;
 }
 
 /// Interrupts `agent`'s active turn without a notice so newly queued input runs
 /// immediately in the same run. False when `agent` is idle or already stopping.
 fn steer(self: *Loop, agent: *Node) bool {
-    if (!isBusy(agent) or self.stopping or agent.machine.interrupted or agent.pending_interrupt == .stop) return false;
-    const steerable = agent.machine.compacting or agent.machine.state == .running or agent.machine.state == .before_end;
+    const machine = agent.machine();
+    if (!isBusy(agent) or self.stopping or machine.interrupted or agent.pending_interrupt == .stop) return false;
+    const steerable = machine.compacting or machine.state == .running or machine.state == .before_end;
     if (!steerable) return false;
     agent.abort.set(self.core.io);
     if (agent.session.isOwned()) {
@@ -3339,8 +3346,8 @@ fn busy(self: *Loop) bool {
 }
 
 fn anyCompacting(self: *const Loop) bool {
-    for (self.tree.all()) |agent| {
-        if (agent.machine.compacting) return true;
+    for (self.nodes.all()) |agent| {
+        if (agent.machine().compacting) return true;
     }
     return false;
 }
@@ -3359,7 +3366,7 @@ fn atSafePoint(self: *const Loop) bool {
 }
 
 fn rootAgentConst(self: *const Loop) *const Node {
-    return self.tree.list.items[0];
+    return self.nodes.list.items[0];
 }
 
 fn shouldResumeAgent(agent: *const Node) bool {
@@ -3413,9 +3420,9 @@ fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (force) {
         self.forceForRestart();
     } else {
-        self.tree.list.lockPointers();
-        defer self.tree.list.unlockPointers();
-        for (self.tree.all()) |agent| {
+        self.nodes.list.lockPointers();
+        defer self.nodes.list.unlockPointers();
+        for (self.nodes.all()) |agent| {
             self.advanceAgent(agent, .pause_for_restart);
         }
         self.core.jobs.setWatchSafeWait(true);
@@ -3473,9 +3480,9 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     reload.activate(reload.ctx, ready.token);
     self.has_retired_reload = true;
 
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| {
         if (agent.session.isOwned() and !agent.isActive() and !agent.compacting and self.moving != agent) {
             _ = ensureFreshPlace(agent);
         }
@@ -3489,7 +3496,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
         self.send(.{ .notice = .{ .kind = notice.kind, .content = copy } });
     }
     if (self.refreshCustomActions()) {
-        for (self.tree.all()) |agent| self.sendActions(agent);
+        for (self.nodes.all()) |agent| self.sendActions(agent);
     }
     if (Vars.diff(core.gpa, old_vars, core.currentVars())) |changed| {
         if (changed.len > 0) self.send(.{ .vars = .{ .text = changed } }) else core.gpa.free(changed);
@@ -3519,9 +3526,9 @@ fn maybeReclaimReload(self: *Loop) void {
         self.has_retired_reload = false;
         return;
     };
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| {
         const session = switch (agent.session.state) {
             .owned => |s| s,
             .borrowed => return,
@@ -3596,9 +3603,9 @@ fn forceForRestart(self: *Loop) void {
     }
     core.jobs.stopAll();
     {
-        self.tree.list.lockPointers();
-        defer self.tree.list.unlockPointers();
-        for (self.tree.all()) |agent| {
+        self.nodes.list.lockPointers();
+        defer self.nodes.list.unlockPointers();
+        for (self.nodes.all()) |agent| {
             if (agent.isActive() or agent.queued.items.len > 0 or wakingEvents(agent) > 0) {
                 agent.resume_on_restart = true;
             }
@@ -3608,7 +3615,7 @@ fn forceForRestart(self: *Loop) void {
                 self.advanceAgent(agent, .pause_for_restart);
                 self.advanceAgent(agent, .{ .interrupt = .stop });
             } else {
-                agent.machine.pausing = true;
+                setFact(agent, .pause_for_restart);
                 agent.pending_interrupt = .stop;
             }
         }
@@ -3675,10 +3682,10 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
 }
 
 fn flushPendingForRestart(self: *Loop) void {
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
-        if (agent.machine.paused_for_restart) agent.resume_on_restart = true;
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| {
+        if (agent.machine().paused_for_restart) agent.resume_on_restart = true;
         if (agent.events.items.len == 0 and agent.queued.items.len == 0) continue;
         if (!self.load(agent)) continue;
         const should_resume = agent.queued.items.len > 0 or wakingEvents(agent) > 0;
@@ -3753,9 +3760,9 @@ fn restart(self: *Loop) void {
 fn recordRestartJournals(self: *Loop) void {
     var trackers: std.ArrayList(Journal.Restart.Tracker) = .empty;
     defer trackers.deinit(self.core.gpa);
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| {
         trackers.clearRetainingCapacity();
         if (!self.restart_forced) {
             for (self.works.items) |owned| {
@@ -3795,9 +3802,9 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
         defer self.core.status_lock.unlock(self.core.io);
         for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
     }
-    self.tree.list.lockPointers();
-    defer self.tree.list.unlockPointers();
-    for (self.tree.all()) |agent| {
+    self.nodes.list.lockPointers();
+    defer self.nodes.list.unlockPointers();
+    for (self.nodes.all()) |agent| {
         agent.resume_on_restart = false;
         self.advanceAgent(agent, .{ .unpause = resume_paused });
     }
@@ -3867,9 +3874,9 @@ fn replaceModels(
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
     {
-        self.tree.list.lockPointers();
-        defer self.tree.list.unlockPointers();
-        for (self.tree.all()) |each| {
+        self.nodes.list.lockPointers();
+        defer self.nodes.list.unlockPointers();
+        for (self.nodes.all()) |each| {
             if (self.core.selectionWith(each.id)) |sel| self.announce(each.id, sel);
             const report = self.core.usageReport(each.id) orelse continue;
             self.clients.sendToAgent(self.core.gpa, each.id, .{ .usage = report });
@@ -4485,8 +4492,8 @@ fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_e
     for (sent.agents, targets, 0..) |id, *target, index| {
         target.* = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
         for (targets[0..index]) |before| if (before == target.*) return self.fail(reply, .invalid);
-        if (target.*.machine.stopping or sentEvents(target.*) >= Core.max_events) return self.fail(reply, .busy);
-        if (sent.run_if_idle and target.*.parent != null and target.*.machine.quiescent()) waking += 1;
+        if (target.*.machine().stopping or sentEvents(target.*) >= Core.max_events) return self.fail(reply, .busy);
+        if (sent.run_if_idle and target.*.parent != null and target.*.machine().quiescent()) waking += 1;
     }
     if (self.core.currentLimits().agents) |limit| {
         if (waking > 0 and self.childCount() + waking > limit) return self.fail(reply, .busy);
@@ -4553,7 +4560,7 @@ fn flushQuietEvents(self: *Loop, agent: *Node) void {
         self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
         return;
     };
-    if (agent.parent != null and agent.machine.quiescent()) self.unload_pending = true;
+    if (agent.parent != null and agent.machine().quiescent()) self.unload_pending = true;
 }
 
 fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
@@ -4571,7 +4578,7 @@ fn numberOf(_: *const Loop, agent: *const Node) u32 {
 }
 
 fn agentNumbered(self: *Loop, number: u32) ?*Node {
-    for (self.tree.all()) |agent| {
+    for (self.nodes.all()) |agent| {
         if (agent.number == number) return agent;
     }
     return null;
@@ -4645,19 +4652,19 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
             return failed("not allowed: agent {d} is not below agent {d}", arena, .{ number, self.numberOf(by) });
         }
     }
-    if (self.stopping or target.machine.stopping) return failed("agent {d} is stopping", arena, .{number});
+    if (self.stopping or target.machine().stopping) return failed("agent {d} is stopping", arena, .{number});
     const wakes_target = switch (sending.payload) {
         .text => true,
         .event => |raw| raw.run_if_idle,
     };
-    const was_quiescent = target.machine.quiescent();
+    const was_quiescent = target.machine().quiescent();
     if (wakes_target and target.parent != null and was_quiescent and self.atAgentLimit()) {
         return .{ .failed = "maximum active agents reached" };
     }
     if (sending.payload == .text and self.selectionOf(target).isNone()) {
         return failed("no model is selected", arena, .{});
     }
-    if (!target.machine.busy() and !self.load(target)) {
+    if (!target.machine().busy() and !self.load(target)) {
         return failed("could not load agent {d}", arena, .{number});
     }
 
@@ -4724,7 +4731,7 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
             if (sending.interrupt and target.events.items.len > 0) _ = self.steer(target);
         },
     }
-    if (target.machine.quiescent()) self.finishWork(target);
+    if (target.machine().quiescent()) self.finishWork(target);
     return outcome;
 }
 
@@ -4804,7 +4811,7 @@ fn refuse(operation: *Core.Operation, reason: []const u8) void {
 
 fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *Node) void {
     const arena = operation.arena;
-    if (target.machine.quiescent()) {
+    if (target.machine().quiescent()) {
         if (!self.load(target)) return refuse(operation, "cannot read the history of the agent");
         if (target.parent != null) self.unload_pending = true;
         const outcome = workOutcome(self.core.gpa, target);
@@ -4888,9 +4895,9 @@ fn holdsInput(self: *Loop, agent: *const Node) bool {
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
     {
-        self.tree.list.lockPointers();
-        defer self.tree.list.unlockPointers();
-        for (self.tree.all()) |agent| self.wakeHeldAgent(agent);
+        self.nodes.list.lockPointers();
+        defer self.nodes.list.unlockPointers();
+        for (self.nodes.all()) |agent| self.wakeHeldAgent(agent);
     }
 }
 
@@ -4898,7 +4905,7 @@ fn wakeHeld(self: *Loop) void {
 /// events.
 fn wakeHeldAgent(self: *Loop, agent: *Node) void {
     const held = self.holdsInput(agent);
-    if (held != agent.machine.held) self.advanceAgent(agent, .{ .hold = held });
+    if (held != agent.machine().held) self.advanceAgent(agent, .{ .hold = held });
     if (held or isBusy(agent) or wakingEvents(agent) > 0) return;
     self.flushQuietEvents(agent);
     self.showState(agent);
@@ -4961,7 +4968,6 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         return answerSpawn(core, spawn, .out_of_memory);
     };
     child.* = .init(self, session, parent);
-    if (self.restart_pending) setFact(child, .pause_for_restart);
     child.title = child_title;
     child.cwd = child_cwd;
     child.active_ms = std.Io.Clock.real.now(core.io).toMilliseconds();
@@ -4973,13 +4979,14 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
-    self.tree.add(child) catch {
+    self.addChild(child) catch {
         added.deinit(core.gpa);
         core.gpa.free(child.title);
         core.gpa.free(child.cwd);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
+    if (self.restart_pending) setFact(child, .pause_for_restart);
     self.send(.{ .agent_start = added });
     const sending: Core.Sending = .{
         .sender = parent.id,
@@ -5039,7 +5046,7 @@ fn restoreTrackers(self: *Loop, child: *Node, trackers: []const Journal.Restart.
             continue;
         };
         owned.setJob(job_id);
-        if (!owner.machine.has_jobs) setFact(owner, .{ .jobs_running = true });
+        if (!owner.machine().has_jobs) setFact(owner, .{ .jobs_running = true });
     }
 }
 
@@ -5053,9 +5060,16 @@ fn addRestored(self: *Loop, session: *Session) !*Node {
     errdefer gpa.free(child.title);
     child.cwd = try gpa.dupe(u8, session.place.cwd);
     errdefer gpa.free(child.cwd);
-    try self.tree.add(child);
+    try self.addChild(child);
     session.out = child.directSink();
     return child;
+}
+
+/// Adds `child` to the tree below its parent.
+fn addChild(self: *Loop, child: *Node) Allocator.Error!void {
+    try self.tree.reserve(self.core.gpa);
+    try self.nodes.add(child);
+    self.tree.add(child.number, child.parent.?.number, self.core.retry.max_retries);
 }
 
 fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
@@ -5067,7 +5081,7 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
 fn agentWith(self: *Loop, id: []const u8) ?*Node {
     if (id.len == 0) return self.rootAgent();
     const bare = protocol.bareId(id);
-    for (self.tree.all()) |agent| {
+    for (self.nodes.all()) |agent| {
         if (std.mem.eql(u8, agent.id, bare)) return agent;
     }
     return null;
@@ -5106,7 +5120,7 @@ fn stopJobs(self: *Loop, agent: *Node) void {
 fn setFact(agent: *Node, event: Agent.Event) void {
     var buffer: [Agent.max_commands]Agent.Command = undefined;
     var out: Agent.Commands = .initBuffer(&buffer);
-    agent.machine.handle(event, &out);
+    agent.loop.tree.handle(agent.number, event, &out);
     assert(out.items.len == 0);
 }
 
@@ -5149,12 +5163,12 @@ fn unloadQuiescent(self: *Loop) void {
     if (!self.unload_pending) return;
     self.unload_pending = false;
     if (self.core.unload_quiescent == .never or self.stopping) return;
-    for (self.tree.all()[1..]) |agent| {
+    for (self.nodes.all()[1..]) |agent| {
         const session = switch (agent.session.state) {
             .owned => |s| s,
             .borrowed => continue,
         };
-        if (!session.canUnload() or !agent.machine.quiescent()) continue;
+        if (!session.canUnload() or !agent.machine().quiescent()) continue;
         session.unload();
     }
 }
@@ -5175,7 +5189,7 @@ const WorkOutcome = struct {
 /// The result of the work on `agent`: a header, then its last reply or why
 /// its run ended.
 fn workOutcome(gpa: Allocator, agent: *const Node) WorkOutcome {
-    const oom = agent.machine.out_of_memory;
+    const oom = agent.machine().out_of_memory;
     const session = agent.session.require();
     const reply = lastText(session);
     const ending: []const u8 = if (oom)
@@ -5216,29 +5230,29 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
         else => false,
     };
     var first = initial;
-    if (loads and !agent.machine.busy() and !self.load(agent)) {
+    if (loads and !agent.machine().busy() and !self.load(agent)) {
         self.dropInput(agent);
         first = .input_dropped;
     }
-    if (!agent.machine.held and self.holdsInput(agent)) setFact(agent, .{ .hold = true });
+    if (!agent.machine().held and self.holdsInput(agent)) setFact(agent, .{ .hold = true });
     var buffer: [Agent.max_commands]Agent.Command = undefined;
     var out: Agent.Commands = .initBuffer(&buffer);
     var next: ?Agent.Event = first;
     while (next) |event| {
-        const was_busy = agent.machine.busy();
-        if (!agent.machine.has_jobs and self.hasRunningJobs(agent)) setFact(agent, .{ .jobs_running = true });
+        const was_busy = agent.machine().busy();
+        if (!agent.machine().has_jobs and self.hasRunningJobs(agent)) setFact(agent, .{ .jobs_running = true });
         out.clearRetainingCapacity();
-        agent.machine.handle(event, &out);
-        if (!was_busy and agent.machine.busy()) self.startActivity(agent);
+        self.tree.handle(agent.number, event, &out);
+        if (!was_busy and agent.machine().busy()) self.startActivity(agent);
         next = self.executeAgent(agent, out.items);
-        if (was_busy and !agent.machine.busy()) {
+        if (was_busy and !agent.machine().busy()) {
             self.stopActivity(agent);
             self.flushQuietEvents(agent);
         }
     }
-    if (agent.machine.has_jobs and !self.hasRunningJobs(agent)) {
+    if (agent.machine().has_jobs and !self.hasRunningJobs(agent)) {
         out.clearRetainingCapacity();
-        agent.machine.handle(.{ .jobs_running = false }, &out);
+        self.tree.handle(agent.number, .{ .jobs_running = false }, &out);
         assert(self.executeAgent(agent, out.items) == null);
     }
     self.showState(agent);
@@ -5284,11 +5298,11 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     agent.run_started_ms = null;
     agent.active_ms = std.Io.Clock.real.now(self.core.io).toMilliseconds();
     agent.return_to = null;
-    const reason: protocol.AgentState.Ended.Reason = if (agent.machine.paused_for_restart)
+    const reason: protocol.AgentState.Ended.Reason = if (agent.machine().paused_for_restart)
         .paused
-    else if (agent.machine.waiting_for_user or agent.machine.stopping)
+    else if (agent.machine().waiting_for_user or agent.machine().stopping)
         .interrupted
-    else if (agent.failure != null or agent.machine.out_of_memory)
+    else if (agent.failure != null or agent.machine().out_of_memory)
         .failed
     else
         .completed;
@@ -5313,7 +5327,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 return null;
             },
             .before_end => {
-                if (agent.machine.out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
+                if (agent.machine().out_of_memory or !core.currentRegistry().hasBeforeRunEnd()) {
                     return .{ .hooks_ran = .{ .before_end = 0 } };
                 }
                 _ = ensureFreshPlace(agent);
@@ -5351,7 +5365,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             if (session.run_context == null) {
                 session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
             }
-            if (agent.machine.out_of_memory) {
+            if (agent.machine().out_of_memory) {
                 for (hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
                 return .out_of_memory;
             }
@@ -5512,7 +5526,7 @@ fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
 fn runOutOfMemory(self: *Loop, agent: *Node, remaining: []const Agent.Command) ?Agent.Event {
     for (remaining) |later| {
         if (later == .run and later.run == .end) {
-            agent.machine.out_of_memory = true;
+            setFact(agent, .run_ended_out_of_memory);
             if (agent.parent == null) self.sendNotice(.err, "out of memory");
             return null;
         }
@@ -5676,28 +5690,27 @@ fn stepEnded(agent: *Node) Run.Event {
 
 fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
     defer if (event == .streamed) agent.streaming.clear(self.core.gpa);
-    if (agent.machine.compacting) return self.compacted(agent, event);
-    if (self.stopping and !agent.machine.stopping) {
+    if (agent.machine().compacting) return self.compacted(agent, event);
+    if (self.stopping and !agent.machine().stopping) {
         if (event == .out_of_memory) {
-            agent.machine.stopping = true;
-            agent.machine.queued = 0;
+            setFact(agent, .stop_requested);
         } else {
             self.advanceAgent(agent, .stop);
-            if (agent.machine.state != .running) return;
+            if (agent.machine().state != .running) return;
         }
     } else if (agent.pending_interrupt) |kind| {
         agent.pending_interrupt = null;
         if (event != .out_of_memory) {
             self.advanceAgent(agent, .{ .interrupt = kind });
-            if (agent.machine.state != .running) return;
+            if (agent.machine().state != .running) return;
         }
     } else if (agent.session.require().abort.isSet() and
-        !agent.machine.interrupted and
+        !agent.machine().interrupted and
         !(if (agent.currentRunConst()) |run| run.interrupted != null else false) and
         event != .out_of_memory)
     {
         self.advanceAgent(agent, .{ .interrupt = .stop });
-        if (agent.machine.state != .running) return;
+        if (agent.machine().state != .running) return;
     }
     var next = event;
     if (next == .streamed and next.streamed == .finished) {
@@ -5737,9 +5750,9 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
 
 fn checkModelAgain(self: *Loop) void {
     {
-        self.tree.list.lockPointers();
-        defer self.tree.list.unlockPointers();
-        for (self.tree.all()) |agent| {
+        self.nodes.list.lockPointers();
+        defer self.nodes.list.unlockPointers();
+        for (self.nodes.all()) |agent| {
             const run = agent.currentRunConst() orelse continue;
             if (run.state != .waiting_model) continue;
             self.advanceAgent(agent, .{ .run = .{ .model = agent.session.require().checkModel() } });
@@ -5788,7 +5801,7 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
 }
 
 fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, interrupt_now: bool) void {
-    if (self.stopping or agent.machine.stopping) {
+    if (self.stopping or agent.machine().stopping) {
         prompt.deinit(self.core.gpa);
         return self.fail(reply, .refused);
     }
@@ -5796,7 +5809,7 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, inte
         prompt.deinit(self.core.gpa);
         return self.fail(reply, .no_model);
     }
-    if (agent.parent != null and agent.machine.quiescent() and self.atAgentLimit()) {
+    if (agent.parent != null and agent.machine().quiescent() and self.atAgentLimit()) {
         prompt.deinit(self.core.gpa);
         return self.failMessage(reply, .refused, "maximum active agents reached");
     }
@@ -5836,7 +5849,7 @@ fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
     if (queuedPrompt(gpa, queued)) |message| {
         self.sendTo(agent, message);
     } else |_| self.lose(agent, .queued_prompt);
-    if (agent.isActive() or agent.machine.pausing) self.publish();
+    if (agent.isActive() or agent.machine().pausing) self.publish();
     return true;
 }
 
@@ -5865,7 +5878,7 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
 fn stop(self: *Loop) void {
     const core = self.core;
     self.stopping = true;
-    for (self.tree.all()) |agent| {
+    for (self.nodes.all()) |agent| {
         for (agent.queued.items) |queued| queued.prompt.deinit(core.gpa);
         agent.queued.clearRetainingCapacity();
         for (agent.events.items) |event| event.deinit(core.gpa);
@@ -5877,9 +5890,9 @@ fn stop(self: *Loop) void {
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
     {
-        self.tree.list.lockPointers();
-        defer self.tree.list.unlockPointers();
-        for (self.tree.all()) |agent| {
+        self.nodes.list.lockPointers();
+        defer self.nodes.list.unlockPointers();
+        for (self.nodes.all()) |agent| {
             if (agent.session.isBorrowed()) continue;
             self.advanceAgent(agent, .stop);
         }
@@ -6118,9 +6131,9 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
     if (!self.clients.isAttached(peer)) {
         if (self.core.selectionWith(agent.id)) |selected| self.announce(agent.id, selected);
         {
-            self.tree.list.lockPointers();
-            defer self.tree.list.unlockPointers();
-            for (self.tree.all()) |each| {
+            self.nodes.list.lockPointers();
+            defer self.nodes.list.unlockPointers();
+            for (self.nodes.all()) |each| {
                 if (each != agent and !isBelow(each, agent)) continue;
                 self.sendCopy(self.rootAgent(), .agent_start, snapshotOf(each));
             }
@@ -6199,10 +6212,10 @@ test "the root takes no heap memory" {
         .call_controls = undefined,
         .call_actions = undefined,
     };
-    var tree: Tree = undefined;
-    tree.init(testing.failing_allocator, &root_agent);
-    defer tree.deinit();
-    try testing.expectEqual(&root_agent, tree.all()[0]);
+    var nodes_list: Nodes = undefined;
+    nodes_list.init(testing.failing_allocator, &root_agent);
+    defer nodes_list.deinit();
+    try testing.expectEqual(&root_agent, nodes_list.all()[0]);
 }
 
 test "agents keep the order that they started in" {
@@ -6214,12 +6227,12 @@ test "agents keep the order that they started in" {
         .call_controls = undefined,
         .call_actions = undefined,
     });
-    var tree: Tree = undefined;
-    tree.init(testing.allocator, &nodes[0]);
-    defer tree.deinit();
-    for (nodes[1..]) |*node| try tree.add(node);
-    try testing.expectEqual(nodes.len, tree.all().len);
-    for (tree.all(), &nodes) |listed, *node| try testing.expectEqual(node, listed);
+    var nodes_list: Nodes = undefined;
+    nodes_list.init(testing.allocator, &nodes[0]);
+    defer nodes_list.deinit();
+    for (nodes[1..]) |*node| try nodes_list.add(node);
+    try testing.expectEqual(nodes.len, nodes_list.all().len);
+    for (nodes_list.all(), &nodes) |listed, *node| try testing.expectEqual(node, listed);
 }
 
 test "a full inline list reports running out of memory" {
@@ -6231,12 +6244,12 @@ test "a full inline list reports running out of memory" {
         .call_controls = undefined,
         .call_actions = undefined,
     });
-    var tree: Tree = undefined;
-    tree.init(testing.failing_allocator, &nodes[0]);
-    defer tree.deinit();
-    for (nodes[1..8]) |*node| try tree.add(node);
-    try testing.expectError(error.OutOfMemory, tree.add(&nodes[8]));
-    try testing.expectEqual(8, tree.all().len);
+    var nodes_list: Nodes = undefined;
+    nodes_list.init(testing.failing_allocator, &nodes[0]);
+    defer nodes_list.deinit();
+    for (nodes[1..8]) |*node| try nodes_list.add(node);
+    try testing.expectError(error.OutOfMemory, nodes_list.add(&nodes[8]));
+    try testing.expectEqual(8, nodes_list.all().len);
 }
 
 fn work(io: std.Io, done: *std.Io.Event) void {

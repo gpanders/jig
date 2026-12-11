@@ -1,13 +1,14 @@
 # 3. The Loop and the agent state machine
 
-Three state machines are nested inside each other. The Loop owns every agent. Each agent keeps an `Agent` state machine for its lifetime. Each run of that agent creates a `Run` state machine. `Agent` and `Run` make pure state transitions without I/O. The Loop and its workers carry out their commands.
+Three state machines are nested inside each other. The Loop owns every agent. Each agent keeps an `Agent` state machine for its lifetime in the Loop's `Tree`. Each run of that agent creates a `Run` state machine. `Agent` and `Run` make pure state transitions without I/O. The Loop and its workers carry out their commands.
 
 ## Loop
 
 `core/Loop.zig` runs as a single task and manages:
 
 - Clients: open connections, attached UIs, pending attaches, and per-agent subscriptions.
-- Agents: every node in the tree, starting with the root. Each `Loop.Node` holds the agent's `Session` (null while handed off to a worker), its `Agent` state machine, parent link, waiting events, queued prompts, title, activity, failure state, and abort latch.
+- Agents: every node in the tree, starting with the root. Each `Loop.Node` holds the agent's `Session` (null while handed off to a worker), parent link, waiting events, queued prompts, title, activity, failure state, and abort latch.
+- Tree: `core/Tree.zig` holds each agent's number, parent, and `Agent` state machine. It finds an agent by its number.
 - Workers: tasks running blocking operations for one agent.
 - Dialogs: pending user prompts, such as sandbox and directory-change approvals.
 - Calls: active tool calls.
@@ -18,7 +19,7 @@ The Loop sleeps on a `Doorbell`. [`Doorbell.select`](core/core.zig:Doorbell.sele
 
 ## Agent
 
-`core/Agent.zig` manages one agent across runs. It starts a run when input arrives, coordinates run hooks around it, and signals when the agent becomes quiescent. Like `Run`, it performs no I/O. Each `Loop.Node` embeds one `Agent`. The Loop drives every lifecycle transition through `advanceAgent`.
+`core/Agent.zig` manages one agent across runs. It starts a run when input arrives, coordinates run hooks around it, and signals when the agent becomes quiescent. Like `Run`, it performs no I/O. The Loop's `Tree` holds one `Agent` for each agent. The Loop drives every lifecycle transition through `advanceAgent`.
 
 | State | Meaning |
 | --- | --- |
@@ -28,7 +29,15 @@ The Loop sleeps on a `Doorbell`. [`Doorbell.select`](core/core.zig:Doorbell.sele
 | `before_end` | Waiting for `before_run_end` hooks, which can continue the run up to 8 consecutive times. |
 | `ending` | Waiting for `run_end` hooks to complete. |
 
-Its events are `prompted`, `event_added`, `hooks_ran`, `run` (for the nested `Run`), `interrupt`, `stop`, `pause_for_restart`, `resume_run`, and `out_of_memory`. Its commands are `run_hooks`, `take_input`, `run` (delegated to `Run`), `return_prompts`, `show_prompts`, `notice`, and `quiesced`. The machine tracks waiting input counts (queued prompts and events) and `has_jobs`, while the Loop stores the input payloads.
+Its events report:
+
+- input: `prompted`, `event_added`, `unqueued`, and `input_dropped`
+- hooks and the nested `Run`: `hooks_ran` and `run`
+- interrupts and stops: `interrupt`, `stop`, and `stop_requested`
+- restarts: `pause_for_restart`, `unpause`, `restored`, and `resume_run`
+- conditions that the Loop observes: `jobs_running`, `hold`, `compaction_started`, `compaction_ended`, `out_of_memory`, and `run_ended_out_of_memory`
+
+Its commands are `run_hooks`, `take_input`, `run` (delegated to `Run`), `return_prompts`, `show_prompts`, `notice`, `stop_jobs`, and `quiesced`. The machine counts the waiting input (queued prompts and events) and records running jobs and holds. The Loop stores the input payloads.
 
 The [state machine page](machine) runs `Agent.handle` compiled to WebAssembly. It charts the states reached from a new agent and the transitions between them. Each event that the agent accepts in its current state steps it, and the page shows the commands that the event returns.
 

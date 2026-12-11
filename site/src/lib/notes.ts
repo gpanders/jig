@@ -59,6 +59,7 @@ export const events: Record<string, string> = {
   "run.out_of_memory": "A command of the run failed for lack of memory. The run ends.",
   interrupt: "The user interrupted the agent. stop ends the run. steer redirects it to a prompt that the user just sent.",
   stop: "jig stops the agent. Its queued prompts are dropped, and no new run starts.",
+  stop_requested: "As stop, while a tool call holds the agent's session. The run ends at the next interrupt.",
   jobs_running: "Whether background jobs that the agent started still run. An agent with running jobs is not quiescent.",
   hold: "Whether input waits without starting a run.",
   unqueued: "jig removed this many queued prompts.",
@@ -70,6 +71,7 @@ export const events: Record<string, string> = {
   pause_for_restart: "A restart of jig is pending. The current run pauses at the next turn boundary.",
   resume_run: "Start a run on the existing conversation without a new prompt, for example after a restart.",
   out_of_memory: "Moving the waiting input into the conversation failed for lack of memory.",
+  run_ended_out_of_memory: "A command after the run ended failed for lack of memory. The agent waits for the user.",
 };
 
 /** Plain descriptions of the command groups, keyed by `group`. */

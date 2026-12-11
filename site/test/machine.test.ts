@@ -51,7 +51,7 @@ test("the search reaches every agent state and places every state it reaches", (
 
 test("the descriptions name exactly the states, events and commands that the search finds", () => {
   const machine = new Machine(module);
-  const graph = explore(machine, 2000);
+  const graph = explore(machine, 3000);
   const names = (described: Record<string, string>) => Object.keys(described).toSorted();
   assert.deepEqual(names(notes.states), graph.nodes.toSorted());
   assert.deepEqual(names(notes.events), [...new Set(machine.events.map(group))].toSorted());
