@@ -79,10 +79,7 @@ fn toolCall(arena: Allocator, random: std.Random) !Call {
             .args = args,
             .shown = .{
                 .summary = try .init(arena, &.{.{ .text = command }}),
-                .body = try arena.dupe(content.Part, &.{try content.codePart(arena, .{
-                    .language = "bash",
-                    .text = command,
-                })}),
+                .body = try arena.dupe(content.Part, &.{try content.textPart(arena, "text/x-shellscript", command)}),
             },
             .result = output,
             .summary = try .init(arena, &.{.{ .text = "0.81s", .style = .{ .role = .muted } }}),
@@ -105,11 +102,11 @@ fn toolCall(arena: Allocator, random: std.Random) !Call {
             .shown = .{ .summary = try .init(arena, &.{.{ .text = "src/tui/transcript.zig" }}) },
             .result = numbered.items,
             .summary = try .init(arena, &.{.{ .text = "120 lines", .style = .{ .role = .muted } }}),
-            .body = try arena.dupe(content.Part, &.{try content.codePart(arena, .{
-                .language = "zig",
-                .start = 1,
-                .text = text,
-            })}),
+            .body = try arena.dupe(content.Part, &.{try content.filePart(
+                arena,
+                .{ .path = "/work/src/tui/transcript.zig", .start = 1 },
+                text,
+            )}),
         };
     }
     const old = try lines(arena, random, 4);
@@ -119,21 +116,20 @@ fn toolCall(arena: Allocator, random: std.Random) !Call {
         .edits = &.{.{ .old = old, .new = new }},
     }, .{});
     var diff: std.ArrayList(u8) = .empty;
+    try diff.appendSlice(arena, "@@ -10,4 +10,5 @@\n");
     var old_lines = std.mem.splitScalar(u8, old, '\n');
     while (old_lines.next()) |line| try diff.print(arena, "-{s}\n", .{line});
     var new_lines = std.mem.splitScalar(u8, new, '\n');
     while (new_lines.next()) |line| try diff.print(arena, "+{s}\n", .{line});
+    var part = try content.diffPart(arena, diff.items);
+    part.file = .{ .path = "/work/src/tui/transcript.zig" };
     return .{
         .name = "edit",
         .args = args,
         .shown = .{ .summary = try .init(arena, &.{.{ .text = "src/tui/transcript.zig" }}) },
         .result = "edited src/tui/transcript.zig",
         .summary = try .init(arena, &.{.{ .text = "+5 -4", .style = .{ .role = .muted } }}),
-        .body = try arena.dupe(content.Part, &.{try content.codePart(arena, .{
-            .language = "zig",
-            .diff = .{ .old_start = 10, .new_start = 10 },
-            .text = diff.items,
-        })}),
+        .body = try arena.dupe(content.Part, &.{part}),
     };
 }
 

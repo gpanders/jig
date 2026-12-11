@@ -66,8 +66,8 @@ fn tuiRun(ctx: *Context) !void {
     defer core.deinit();
     try ui.attach(core.sink());
     try core.answer(.{ .result = .{ .attach = .{
-        .session = .{ .model = try gpa.dupe(u8, "bench/model"), .cwd = try gpa.dupe(u8, "/work") },
         .options = .{ .text = try gpa.dupe(u8, ctx.options) },
+        .snapshot = .{ .session = .{ .model = try gpa.dupe(u8, "bench/model"), .cwd = try gpa.dupe(u8, "/work") } },
     } } });
     while (core.answered < core.requests.items.len) {
         try core.answer(.{ .result = .done(core.requests.items[core.answered].method) });
