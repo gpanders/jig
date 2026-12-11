@@ -2229,7 +2229,7 @@ pub const Tui = struct {
         self.workspace.focusPane(pane);
         self.pane = pane;
         if (self.hasActiveMode("jobs")) {
-            const count = self.agentJobsCount(self.agentOf(pane.feed));
+            const count = self.feedJobsCount(pane.feed);
             if (count == 0) {
                 self.jobs_selected = 0;
                 self.popModeNamed("jobs");
@@ -2396,7 +2396,7 @@ pub const Tui = struct {
                 try chrome.expandRow(arena, editor.top, shown),
                 try chrome.expandRow(arena, editor.bottom, shown),
             };
-            pane.view.queued_hint = try self.formatQueuedHints(arena, pane.feed);
+            pane.view.queued_hint = if (pane.feed.surface != null) "" else try self.formatQueuedHints(arena, pane.feed);
             pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
             pane.bar = try self.paneBar(arena, pane.feed, status.now_ms, &changes_at);
             pane.view.retry_text = if (self.restart_state != .none)
@@ -3166,7 +3166,8 @@ pub const Tui = struct {
             return self.note(self.pane.feed, .err, "too many active modes");
         }
         if (std.mem.eql(u8, found.name, "jobs")) {
-            if (self.agentJobsCount(self.agentOf(self.pane.feed)) == 0) {
+            if (self.pane.feed.surface != null) return;
+            if (self.feedJobsCount(self.pane.feed) == 0) {
                 try self.notify("No background jobs");
                 return;
             }
@@ -3194,7 +3195,9 @@ pub const Tui = struct {
         }
     }
 
-    fn agentJobsCount(self: *const Tui, agent: []const u8) usize {
+    fn feedJobsCount(self: *const Tui, feed: *const Feed) usize {
+        if (feed.surface != null) return 0;
+        const agent = self.agentOf(feed);
         var count: usize = 0;
         for (self.jobs.items) |job| {
             count += @intFromBool(std.mem.eql(u8, job.agent, agent));
@@ -3282,7 +3285,7 @@ pub const Tui = struct {
             self.jobs.orderedRemove(index).deinit(self.gpa);
             break;
         }
-        const visible_jobs = self.agentJobsCount(self.agentOf(self.pane.feed));
+        const visible_jobs = self.feedJobsCount(self.pane.feed);
         if (visible_jobs == 0) {
             self.jobs_selected = 0;
             if (self.hasActiveMode("jobs")) self.popModeNamed("jobs");
@@ -3341,14 +3344,16 @@ pub const Tui = struct {
         }
     }
 
-    /// The indices of the jobs that `agent` started, running jobs first.
+    /// The indices of the jobs for `feed`, running jobs first.
     fn orderedJobIndices(
         self: *const Tui,
         arena: std.mem.Allocator,
-        agent: []const u8,
+        feed: *const Feed,
         in_jobs_mode: bool,
         now_ms: i64,
     ) std.mem.Allocator.Error![]usize {
+        if (feed.surface != null) return &.{};
+        const agent = self.agentOf(feed);
         var list: std.ArrayList(usize) = .empty;
         for (self.jobs.items, 0..) |job, idx| {
             if (!std.mem.eql(u8, job.agent, agent)) continue;
@@ -3436,7 +3441,7 @@ pub const Tui = struct {
             pane.jobs_expanded = false;
             return &.{};
         }
-        const ordered = try self.orderedJobIndices(arena, self.agentOf(pane.feed), in_jobs_mode, now_ms);
+        const ordered = try self.orderedJobIndices(arena, pane.feed, in_jobs_mode, now_ms);
         if (ordered.len == 0) {
             if (!in_jobs_mode) pane.jobs_expanded = false;
             return &.{};
@@ -3712,7 +3717,7 @@ pub const Tui = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const ordered = self.orderedJobIndices(arena, self.agentOf(self.pane.feed), true, 0) catch return null;
+        const ordered = self.orderedJobIndices(arena, self.pane.feed, true, 0) catch return null;
         if (ordered.len == 0) return null;
         const idx = ordered[@min(self.jobs_selected, ordered.len - 1)];
         return &self.jobs.items[idx];
@@ -5771,12 +5776,12 @@ pub const Tui = struct {
                 if (!self.pane.view.scrollFocused(&self.pane.feed.transcript, -lines)) return .passed;
             },
             .job_next => {
-                const count = self.agentJobsCount(self.agentOf(self.pane.feed));
+                const count = self.feedJobsCount(self.pane.feed);
                 if (count == 0) return .passed;
                 if (self.jobs_selected + 1 < count) self.jobs_selected += 1;
             },
             .job_prev => {
-                if (self.agentJobsCount(self.agentOf(self.pane.feed)) == 0) return .passed;
+                if (self.feedJobsCount(self.pane.feed) == 0) return .passed;
                 self.jobs_selected -|= 1;
             },
             .job_open => try self.jobOpen(),
@@ -12798,6 +12803,48 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
     );
     try testing.expectEqual(@as(usize, 3), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("walkthrough", tui.pane.feed.surface.?);
+}
+
+test "surface panes do not show background jobs strip" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 160;
+    tui.height = 40;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+
+    const parts = try content.dupeBody(testing.allocator, &.{.{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "step 1" } }} },
+    }});
+    try harness.apply(.{ .surface_update = .{
+        .id = try testing.allocator.dupe(u8, "walkthrough"),
+        .agent = try testing.allocator.dupe(u8, "s1"),
+        .title = try testing.allocator.dupe(u8, "Loop.zig"),
+        .parts = parts,
+        .version = 1,
+        .updated_ms = 1000,
+    } });
+    const surf_pane = tui.workspace.currentTabSurfacePane() orelse return error.TestUnexpectedResult;
+    const transcript_pane = tui.pane;
+    try testing.expect(transcript_pane != surf_pane);
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "lua", "watcher", now_ms - 500) });
+    try tui.showChrome();
+
+    try testing.expectEqual(@as(usize, 1), transcript_pane.view.job_rows.len);
+    try testing.expectEqual(@as(usize, 0), surf_pane.view.job_rows.len);
+
+    try testing.expectEqual(KeyResult.handled, try tui.runUiAction("enter_mode", "{\"name\":\"jobs\"}"));
+    try testing.expect(tui.hasActiveMode("jobs"));
+
+    try tui.focusPane(surf_pane);
+    try testing.expect(!tui.hasActiveMode("jobs"));
+    const items_before = surf_pane.feed.transcript.items.items.len;
+    try testing.expectEqual(KeyResult.handled, try tui.runUiAction("enter_mode", "{\"name\":\"jobs\"}"));
+    try testing.expect(!tui.hasActiveMode("jobs"));
+    try testing.expectEqual(items_before, surf_pane.feed.transcript.items.items.len);
 }
 
 test {
