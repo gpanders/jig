@@ -243,18 +243,35 @@ pub fn Enum(comptime E: type, comptime options: Options) type {
 
 /// JSON schema for a type, built at comptime.
 pub fn schemaJson(comptime T: type) []const u8 {
+    return buildSchemaJson(T, false);
+}
+
+/// JSON schema for a struct type with an optional `background` boolean property
+/// added at comptime, or null when `T` already declares a `background` field.
+pub fn schemaJsonWithBackground(comptime T: type) ?[]const u8 {
+    if (@typeInfo(T) != .@"struct") return null;
+    if (@hasDecl(T, "writeSchema") or @hasDecl(T, "jsonStringify")) return null;
+    if (@hasField(T, "background")) return null;
+    return buildSchemaJson(T, true);
+}
+
+fn buildSchemaJson(comptime T: type, comptime add_background: bool) []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(200_000);
         var buffer: [16 * 1024]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
         var jw: Stringify = .{ .writer = &writer };
-        writeJson(&jw, T) catch unreachable;
+        writeJsonOptions(&jw, T, add_background) catch unreachable;
         const text: [writer.end]u8 = buffer[0..writer.end].*;
         break :blk &text;
     };
 }
 
 fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
+    return writeJsonOptions(jw, T, false);
+}
+
+fn writeJsonOptions(jw: *Stringify, comptime T: type, comptime add_background: bool) WriterError!void {
     switch (@typeInfo(T)) {
         .optional => |info| try writeJson(jw, info.child),
         .@"struct" => |info| {
@@ -274,6 +291,15 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
             inline for (info.field_names, info.field_types) |name, FieldType| {
                 try jw.objectField(name);
                 try writeJson(jw, FieldType);
+            }
+            if (add_background) {
+                try jw.objectField("background");
+                try jw.beginObject();
+                try jw.objectField("type");
+                try jw.write("boolean");
+                try jw.objectField("description");
+                try jw.write(background_description);
+                try jw.endObject();
             }
             try jw.endObject();
             try jw.objectField("required");

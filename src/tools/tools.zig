@@ -563,6 +563,8 @@ pub const Tool = struct {
     name: []const u8,
     description: []const u8,
     parameters_json: []const u8,
+    /// Precomputed parameters schema with the `background` property added.
+    background_parameters_json: ?[]const u8 = null,
     /// JSON Schema for Lua call results, or empty.
     result_json: []const u8 = "",
     /// Markdown guideline lines added to the system prompt while registered.
@@ -663,12 +665,13 @@ pub const Tool = struct {
     /// and strips it from arguments at execution and render time.
     pub fn hasBackgroundFlag(self: *const Tool, arena: Allocator) Allocator.Error!bool {
         if (self.background != .allowed) return false;
+        if (self.background_parameters_json != null) return true;
         return schema.canAddBackground(arena, self.parameters_json);
     }
 
     pub fn definition(self: *const Tool, arena: Allocator) Allocator.Error!Definition {
         const params = if (self.background == .allowed)
-            try schema.withBackground(arena, self.parameters_json)
+            self.background_parameters_json orelse try schema.withBackground(arena, self.parameters_json)
         else
             self.parameters_json;
         return .{
@@ -703,11 +706,19 @@ fn ResultData(comptime module: type) type {
 }
 
 fn Builtin(comptime module: type) type {
+    const background: Tool.Background = if (@hasField(@TypeOf(module.definition), "background"))
+        module.definition.background
+    else
+        .allowed;
     return struct {
         const tool: Tool = .{
             .name = module.definition.name,
             .description = module.definition.description,
             .parameters_json = schema.schemaJson(module.definition.Args),
+            .background_parameters_json = if (background != .never)
+                schema.schemaJsonWithBackground(module.definition.Args)
+            else
+                null,
             .result_json = if (hasResultData(module)) schema.schemaJson(ResultData(module)) else "",
             .prompt = if (@hasField(@TypeOf(module.definition), "prompt")) module.definition.prompt else &.{},
             .prompt_for = if (@hasDecl(module, "promptFor")) module.promptFor else null,
@@ -716,10 +727,7 @@ fn Builtin(comptime module: type) type {
                 module.definition.annotations
             else
                 .{},
-            .background = if (@hasField(@TypeOf(module.definition), "background"))
-                module.definition.background
-            else
-                .allowed,
+            .background = background,
             .handles_detach = if (@hasField(@TypeOf(module.definition), "handles_detach"))
                 module.definition.handles_detach
             else
@@ -1297,6 +1305,22 @@ test "the read schema matches its expected JSON" {
             "lines to read. Default: 2000.\",\"minimum\":1}},\"required\":[\"path\"]}",
         builtin[0].parameters_json,
     );
+}
+
+test "builtin comptime background schemas match schema.withBackground" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (builtin) |tool| {
+        const def = try tool.definition(arena);
+        if (tool.background == .allowed) {
+            const expected = try schema.withBackground(arena, tool.parameters_json);
+            try testing.expectEqualStrings(expected, def.parameters_json);
+        } else {
+            try testing.expectEqualStrings(tool.parameters_json, def.parameters_json);
+        }
+    }
 }
 
 test "each schema lists the tool's arguments and requires those without a default" {
