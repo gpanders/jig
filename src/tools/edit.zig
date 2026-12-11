@@ -73,33 +73,39 @@ pub const Hunk = struct {
 /// How many lines a hunk shows around its changes.
 const context_lines = 3;
 
-pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const path = try ctx.resolve(arena, args.path.value);
+pub fn execute(
+    env: tools.Env,
+    seen: ?*tools.Seen,
+    detail: tools.Detail,
+    arena: std.mem.Allocator,
+    args: Args,
+) !Output {
+    const path = try env.resolve(arena, args.path.value);
     const edits = args.edits.items;
-    try tools.permit(ctx, arena, .read, path);
-    try tools.permit(ctx, arena, .write, path);
-    var target = tools.Target.init(arena, ctx.env.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer target.deinit(ctx.env.io);
-    try tools.permit(ctx, arena, .read, target.path);
-    try tools.permit(ctx, arena, .write, target.path);
-    target.open(ctx.env.io) catch |err| return tools.pathError(ctx, arena, path, err);
-    if (target.old == null) return tools.pathError(ctx, arena, path, error.FileNotFound);
+    try tools.permit(env, detail, arena, .read, path);
+    try tools.permit(env, detail, arena, .write, path);
+    var target = tools.Target.init(arena, env.io, path) catch |err| return tools.pathError(detail, arena, path, err);
+    defer target.deinit(env.io);
+    try tools.permit(env, detail, arena, .read, target.path);
+    try tools.permit(env, detail, arena, .write, target.path);
+    target.open(env.io) catch |err| return tools.pathError(detail, arena, path, err);
+    if (target.old == null) return tools.pathError(detail, arena, path, error.FileNotFound);
     const data = target.read(
         arena,
-        ctx.env.io,
+        env.io,
         .limited(tools.max_file_bytes),
-    ) catch |err| return tools.pathError(ctx, arena, path, err);
+    ) catch |err| return tools.pathError(detail, arena, path, err);
 
     const starts = try arena.alloc(usize, edits.len);
     for (edits, starts, 1..) |edit, *start, number| {
         const old = edit.old.value;
         start.* = std.mem.find(u8, data, old) orelse {
             const msg = try formatNotFoundError(arena, number, data, old);
-            return fail(ctx, arena, "{s}", .{msg});
+            return fail(detail, arena, "{s}", .{msg});
         };
         if (std.mem.findPos(u8, data, start.* + 1, old) != null) {
             const msg = try formatDuplicateError(arena, number, data, old, start.*);
-            return fail(ctx, arena, "{s}", .{msg});
+            return fail(detail, arena, "{s}", .{msg});
         }
     }
 
@@ -118,7 +124,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             const before = order[rank - 1];
             if (starts[before] + edits[before].old.value.len > starts[index]) {
                 return fail(
-                    ctx,
+                    detail,
                     arena,
                     "edits {d} and {d} overlap",
                     .{ @min(before, index) + 1, @max(before, index) + 1 },
@@ -139,9 +145,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     content.appendSliceAssumeCapacity(data[cursor..]);
     const hunks = try hunksOf(arena, data, edits, starts, order);
 
-    target.replace(ctx.env.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
+    target.replace(env.io, content.items) catch |err| return tools.pathError(detail, arena, path, err);
     // ziglint-ignore: Z026
-    if (ctx.call.seen) |seen| seen.recordNow(ctx.env.io, path) catch {};
+    if (seen) |tracker| tracker.recordNow(env.io, path) catch {};
     return .{
         .text = try arena.print("edited {s}: {d} edit(s)", .{ path, edits.len }),
         .path = path,
@@ -284,12 +290,12 @@ fn contextEnd(data: []const u8, end: usize) usize {
 }
 
 fn fail(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     comptime fmt: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) error{InvalidEdit} {
-    if (ctx.call.detail) |slot| {
+    if (detail.slot) |slot| {
         slot.* = arena.print(fmt, args) catch null;
     }
     return error.InvalidEdit;

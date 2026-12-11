@@ -65,13 +65,19 @@ pub const status_tool = struct {
         };
     }
 
-    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const lease = try acquireJobs(ctx);
+    pub fn execute(
+        env: tools.Env,
+        rt: tools.Runtime,
+        detail: tools.Detail,
+        arena: Allocator,
+        args: Args,
+    ) !bash.Output {
+        const lease = try acquireJobs(rt, detail);
         defer lease.release();
-        const agent_id = ctx.env.metadata.agent_id orelse "";
+        const agent_id = env.metadata.agent_id orelse "";
         const given = args.id orelse return formatList(arena, try lease.jobs.list(arena, agent_id));
         const id: u32 = @intCast(given.value);
-        const info = try lease.jobs.statusOf(arena, agent_id, id) orelse return missing(ctx, arena, id);
+        const info = try lease.jobs.statusOf(arena, agent_id, id) orelse return missing(detail, arena, id);
         return formatStatus(arena, info);
     }
 
@@ -99,13 +105,19 @@ pub const output_tool = struct {
     pub const resultData = bash.resultData;
     pub const renderResult = bash.renderResult;
 
-    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const lease = try acquireJobs(ctx);
+    pub fn execute(
+        env: tools.Env,
+        rt: tools.Runtime,
+        detail: tools.Detail,
+        arena: Allocator,
+        args: Args,
+    ) !bash.Output {
+        const lease = try acquireJobs(rt, detail);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
-        const owner = ctx.env.metadata.agent_id orelse "";
-        const report = try lease.jobs.read(arena, owner, id) orelse return missing(ctx, arena, id);
-        return formatReport(ctx, arena, id, report, null);
+        const owner = env.metadata.agent_id orelse "";
+        const report = try lease.jobs.read(arena, owner, id) orelse return missing(detail, arena, id);
+        return formatReport(env, arena, id, report, null);
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
@@ -138,22 +150,29 @@ pub const wait_tool = struct {
     pub const resultData = bash.resultData;
     pub const renderResult = bash.renderResult;
 
-    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const lease = try acquireJobs(ctx);
+    pub fn execute(
+        env: tools.Env,
+        call: tools.Call,
+        rt: tools.Runtime,
+        detail: tools.Detail,
+        arena: Allocator,
+        args: Args,
+    ) !bash.Output {
+        const lease = try acquireJobs(rt, detail);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
         const seconds = if (args.timeout) |given| given.value else default_seconds;
         const timeout_ms: u64 = @intCast(seconds * std.time.ms_per_s);
-        const agent_id = ctx.env.metadata.agent_id orelse "";
-        const outcome = try lease.jobs.wait(arena, agent_id, id, timeout_ms, ctx.call.abort, ctx.call.restart) orelse
-            return missing(ctx, arena, id);
+        const agent_id = env.metadata.agent_id orelse "";
+        const outcome = try lease.jobs.wait(arena, agent_id, id, timeout_ms, call.abort, call.restart) orelse
+            return missing(detail, arena, id);
         const note: ?[]const u8 = if (outcome.aborted)
             try arena.print("[wait interrupted; job {d} is still running]", .{id})
         else if (outcome.timed_out)
             try arena.print("[job {d} is still running after waiting {d}s]", .{ id, seconds })
         else
             null;
-        return formatReport(ctx, arena, id, outcome.report, note);
+        return formatReport(env, arena, id, outcome.report, note);
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
@@ -179,17 +198,23 @@ pub const stop_tool = struct {
     pub const resultData = bash.resultData;
     pub const renderResult = bash.renderResult;
 
-    pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const lease = try acquireJobs(ctx);
+    pub fn execute(
+        env: tools.Env,
+        rt: tools.Runtime,
+        detail: tools.Detail,
+        arena: Allocator,
+        args: Args,
+    ) !bash.Output {
+        const lease = try acquireJobs(rt, detail);
         defer lease.release();
         const id: u32 = @intCast(args.id.value);
-        return switch (lease.jobs.stop(ctx.env.metadata.agent_id orelse "", id)) {
+        return switch (lease.jobs.stop(env.metadata.agent_id orelse "", id)) {
             .stopped => .{
                 .text = try arena.print("stopped job {d}", .{id}),
                 .job = .{ .id = id, .state = .{ .ended = .stopped } },
             },
-            .not_found => missing(ctx, arena, id),
-            .not_running => bash.invalid(ctx, try arena.print("job {d} is not running", .{id})),
+            .not_found => missing(detail, arena, id),
+            .not_running => bash.invalid(detail, try arena.print("job {d} is not running", .{id})),
         };
     }
 
@@ -198,13 +223,12 @@ pub const stop_tool = struct {
     }
 };
 
-fn acquireJobs(ctx: tools.Context) !tools.Runtime.JobsLease {
-    const rt = ctx.runtime orelse return bash.invalid(ctx, "background jobs are not available here");
-    return rt.acquireJobs() orelse return bash.invalid(ctx, "background jobs are not available here");
+fn acquireJobs(rt: tools.Runtime, detail: tools.Detail) !tools.Runtime.JobsLease {
+    return rt.acquireJobs() orelse return bash.invalid(detail, "background jobs are not available here");
 }
 
-fn missing(ctx: tools.Context, arena: Allocator, id: u32) !bash.Output {
-    return bash.invalid(ctx, try arena.print("there is no job {d}", .{id}));
+fn missing(detail: tools.Detail, arena: Allocator, id: u32) !bash.Output {
+    return bash.invalid(detail, try arena.print("there is no job {d}", .{id}));
 }
 
 fn summarize(arena: Allocator, verb: []const u8, id: i64) Allocator.Error!tools.RenderedCall {
@@ -250,7 +274,7 @@ fn formatList(arena: Allocator, listed: []const Jobs.Summary) !bash.Output {
 }
 
 fn formatReport(
-    ctx: tools.Context,
+    env: tools.Env,
     arena: Allocator,
     id: u32,
     report: Jobs.Report,
@@ -265,9 +289,9 @@ fn formatReport(
         })
     else
         try arena.print("[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
-    const watch = if (report.call != 0) if (ctx.env.sandbox) |limits| limits.watch else null else null;
+    const watch = if (report.call != 0) if (env.sandbox) |limits| limits.watch else null else null;
     const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
-    const lines = try bash.explain(ctx, arena, denied);
+    const lines = try bash.explain(env, arena, denied);
     const shaped = try bash.shape(arena, report.text, report.text.len + report.omitted, lines, line, report.file);
     const file = report.file orelse bash.Spilled{};
     return .{

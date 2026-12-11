@@ -43,23 +43,29 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
     return .{ .path = output.path, .bytes = output.bytes };
 }
 
-pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const path = try ctx.resolve(arena, args.path.value);
+pub fn execute(
+    env: tools.Env,
+    seen: ?*tools.Seen,
+    detail: tools.Detail,
+    arena: std.mem.Allocator,
+    args: Args,
+) !Output {
+    const path = try env.resolve(arena, args.path.value);
     if (path.len > 0 and std.Io.Dir.path.isSep(path[path.len - 1])) {
-        return tools.pathError(ctx, arena, path, error.IsDir);
+        return tools.pathError(detail, arena, path, error.IsDir);
     }
-    try tools.permit(ctx, arena, .write, path);
-    makeParents(ctx, arena, std.Io.Dir.path.dirname(path) orelse ".") catch |err| switch (err) {
+    try tools.permit(env, detail, arena, .write, path);
+    makeParents(env, detail, arena, std.Io.Dir.path.dirname(path) orelse ".") catch |err| switch (err) {
         error.SandboxDenied => return err,
-        else => return tools.pathError(ctx, arena, path, err),
+        else => return tools.pathError(detail, arena, path, err),
     };
-    var target = tools.Target.init(arena, ctx.env.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer target.deinit(ctx.env.io);
-    try tools.permit(ctx, arena, .write, target.path);
-    target.open(ctx.env.io) catch |err| return tools.pathError(ctx, arena, path, err);
-    target.replace(ctx.env.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
+    var target = tools.Target.init(arena, env.io, path) catch |err| return tools.pathError(detail, arena, path, err);
+    defer target.deinit(env.io);
+    try tools.permit(env, detail, arena, .write, target.path);
+    target.open(env.io) catch |err| return tools.pathError(detail, arena, path, err);
+    target.replace(env.io, args.content.value) catch |err| return tools.pathError(detail, arena, path, err);
     // ziglint-ignore: Z026
-    if (ctx.call.seen) |seen| seen.recordNow(ctx.env.io, path) catch {};
+    if (seen) |tracker| tracker.recordNow(env.io, path) catch {};
 
     const text = try arena.print("wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text, .path = path, .bytes = args.content.value.len };
@@ -68,8 +74,8 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 /// it follows symlinked directories and fails when a `..` follows a missing
 /// one, so it makes no directory that the path does not name. Each new
 /// directory must be open to writes in the sandbox.
-fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !void {
-    const io = ctx.env.io;
+fn makeParents(env: tools.Env, detail: tools.Detail, arena: std.mem.Allocator, path: []const u8) !void {
+    const io = env.io;
     const root_len = if (std.Io.Dir.path.isAbsolute(path)) std.Io.Dir.path.parsePath(path).root.len else 0;
     var dir = if (root_len > 0) try std.Io.Dir.openDirAbsolute(io, path[0..root_len], .{}) else std.Io.Dir.cwd();
     var owned = root_len > 0;
@@ -85,7 +91,7 @@ fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !
                 }
                 var buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const parent = buffer[0..try dir.realPath(io, &buffer)];
-                try tools.permit(ctx, arena, .write, try std.Io.Dir.path.join(arena, &.{ parent, part }));
+                try tools.permit(env, detail, arena, .write, try std.Io.Dir.path.join(arena, &.{ parent, part }));
                 dir.createDir(io, part, .default_dir) catch |e| switch (e) {
                     error.PathAlreadyExists => {},
                     else => return e,

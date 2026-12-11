@@ -126,25 +126,31 @@ const ResolvedPayload = struct {
     default_caption: ?[]const u8 = null,
 };
 
-pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const rt = ctx.runtime orelse return fail("display is not available here", ctx, arena, .{});
-    const surface = try parseSurfaceId(ctx, arena, args.surface);
+pub fn execute(
+    env: tools.Env,
+    call: tools.Call,
+    rt: tools.Runtime,
+    detail: tools.Detail,
+    arena: std.mem.Allocator,
+    args: Args,
+) !Output {
+    const surface = try parseSurfaceId(detail, arena, args.surface);
     const has_path = args.path != null and args.path.?.value.len > 0;
     const has_content = args.content != null and args.content.?.value.len > 0;
     if (has_path == has_content) {
-        return fail("provide either path or content, not both", ctx, arena, .{});
+        return fail("provide either path or content, not both", detail, arena, .{});
     }
     const has_slice_args = args.start_line != null or args.end_line != null or args.annotations != null;
     if (has_slice_args and !has_path) {
-        return fail("start_line, end_line, and annotations require path", ctx, arena, .{});
+        return fail("start_line, end_line, and annotations require path", detail, arena, .{});
     }
-    const json_data = try parseJsonData(ctx, arena, surface, args.data);
-    const surface_actions = try parseActions(ctx, arena, surface, args.actions);
+    const json_data = try parseJsonData(detail, arena, surface, args.data);
+    const surface_actions = try parseActions(detail, arena, surface, args.actions);
 
     const payload = if (has_path)
-        try loadPathPayload(ctx, arena, args)
+        try loadPathPayload(env, detail, arena, args)
     else
-        try loadInlinePayload(ctx, arena, args);
+        try loadInlinePayload(detail, arena, args);
 
     const explicit_title: ?[]const u8 = if (args.title) |t| (if (t.value.len > 0) t.value else null) else null;
     const title: ?[]const u8 = explicit_title orelse payload.default_title;
@@ -154,7 +160,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     else
         default_caption;
 
-    rt.display(ctx.env.metadata, ctx.call.abort, .{
+    rt.display(env.metadata, call.abort, .{
         .surface = surface,
         .title = title,
         .mime = payload.mime,
@@ -165,7 +171,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         .file = payload.file,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return fail("display failed: {s}", ctx, arena, .{@errorName(err)}),
+        else => return fail("display failed: {s}", detail, arena, .{@errorName(err)}),
     };
 
     const size = try tools.sizeText(arena, payload.data.len);
@@ -184,62 +190,62 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 }
 
 fn parseSurfaceId(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     raw: ?SurfaceArg,
 ) !?[]const u8 {
     const field = raw orelse return null;
     const trimmed = std.mem.trim(u8, field.value, &std.ascii.whitespace);
-    if (trimmed.len == 0) return fail("surface id must not be empty", ctx, arena, .{});
+    if (trimmed.len == 0) return fail("surface id must not be empty", detail, arena, .{});
     if (trimmed.len > max_surface_id_bytes) {
-        return fail("surface id exceeds {d} bytes", ctx, arena, .{max_surface_id_bytes});
+        return fail("surface id exceeds {d} bytes", detail, arena, .{max_surface_id_bytes});
     }
     for (trimmed) |c| {
-        if (c < 0x20 or c == 0x7f) return fail("surface id must not contain control characters", ctx, arena, .{});
+        if (c < 0x20 or c == 0x7f) return fail("surface id must not contain control characters", detail, arena, .{});
     }
     return trimmed;
 }
 
 fn parseJsonData(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     surface: ?[]const u8,
     raw: ?DataArg,
 ) !?[]const u8 {
     const field = raw orelse return null;
-    if (surface == null) return fail("data requires surface", ctx, arena, .{});
+    if (surface == null) return fail("data requires surface", detail, arena, .{});
     if (field.text.len == 0) return null;
     if (field.text.len > max_bytes) {
-        return fail("data exceeds the {d} MB display limit", ctx, arena, .{max_bytes / (1024 * 1024)});
+        return fail("data exceeds the {d} MB display limit", detail, arena, .{max_bytes / (1024 * 1024)});
     }
     if (!isValidTextPayload(field.text)) {
-        return fail("data must be valid UTF-8 without NUL bytes", ctx, arena, .{});
+        return fail("data must be valid UTF-8 without NUL bytes", detail, arena, .{});
     }
     return field.text;
 }
 
 fn parseActions(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     surface: ?[]const u8,
     raw: ?ActionsArg,
 ) ![]const []const u8 {
     const field = raw orelse return &.{};
-    if (surface == null) return fail("actions requires surface", ctx, arena, .{});
+    if (surface == null) return fail("actions requires surface", detail, arena, .{});
     if (field.items.len == 0) return &.{};
     if (field.items.len > max_surface_actions) {
-        return fail("actions exceeds maximum of {d} entries", ctx, arena, .{max_surface_actions});
+        return fail("actions exceeds maximum of {d} entries", detail, arena, .{max_surface_actions});
     }
     var out: std.ArrayList([]const u8) = .empty;
     for (field.items) |entry| {
         const name = std.mem.trim(u8, entry.value, &std.ascii.whitespace);
-        if (name.len == 0) return fail("action name must not be empty", ctx, arena, .{});
+        if (name.len == 0) return fail("action name must not be empty", detail, arena, .{});
         if (name.len > max_action_name_bytes) {
-            return fail("action name exceeds {d} bytes", ctx, arena, .{max_action_name_bytes});
+            return fail("action name exceeds {d} bytes", detail, arena, .{max_action_name_bytes});
         }
         for (name) |c| {
             if (c <= 0x20 or c == 0x7f) {
-                return fail("action name must not contain whitespace or control characters", ctx, arena, .{});
+                return fail("action name must not contain whitespace or control characters", detail, arena, .{});
             }
         }
         const dup = for (out.items) |existing| {
@@ -250,33 +256,38 @@ fn parseActions(
     return out.items;
 }
 
-fn loadPathPayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !ResolvedPayload {
+fn loadPathPayload(
+    env: tools.Env,
+    detail: tools.Detail,
+    arena: std.mem.Allocator,
+    args: Args,
+) !ResolvedPayload {
     const raw_path = args.path.?.value;
-    const path = try ctx.resolve(arena, raw_path);
-    try tools.permit(ctx, arena, .read, path);
-    const raw_bytes = try readFileBytes(ctx, arena, path);
+    const path = try env.resolve(arena, raw_path);
+    try tools.permit(env, detail, arena, .read, path);
+    const raw_bytes = try readFileBytes(env, detail, arena, path);
 
     const explicit_mime: []const u8 = if (args.mime) |m| m.value else "";
     const has_slice_args = args.start_line != null or args.end_line != null or args.annotations != null;
     if (has_slice_args) {
         if (explicit_mime.len > 0) {
-            return fail("start_line, end_line, and annotations show the file as text; omit mime", ctx, arena, .{});
+            return fail("start_line, end_line, and annotations show the file as text; omit mime", detail, arena, .{});
         }
-        return try buildCodePayload(ctx, arena, raw_path, path, raw_bytes, args);
+        return try buildCodePayload(detail, arena, raw_path, path, raw_bytes, args);
     }
 
     const detected = detectMime(path, raw_bytes);
     if (explicit_mime.len == 0 and detected == null) {
         if (detectCodeLanguage(path) != null) {
-            return try buildCodePayload(ctx, arena, raw_path, path, raw_bytes, args);
+            return try buildCodePayload(detail, arena, raw_path, path, raw_bytes, args);
         }
-        return fail("{s}: could not determine MIME type; specify mime", ctx, arena, .{path});
+        return fail("{s}: could not determine MIME type; specify mime", detail, arena, .{path});
     }
 
     const mime = if (explicit_mime.len > 0) explicit_mime else detected.?;
-    if (!isValidMime(mime)) return fail("invalid MIME type: {s}", ctx, arena, .{mime});
+    if (!isValidMime(mime)) return fail("invalid MIME type: {s}", detail, arena, .{mime});
     if (!isBinaryImageMime(mime) and !isValidTextPayload(raw_bytes)) {
-        return fail("{s}: binary content requires an image MIME type", ctx, arena, .{path});
+        return fail("{s}: binary content requires an image MIME type", detail, arena, .{path});
     }
     return .{
         .mime = mime,
@@ -285,40 +296,40 @@ fn loadPathPayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Re
     };
 }
 
-fn readFileBytes(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+fn readFileBytes(env: tools.Env, detail: tools.Detail, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const stat = cwd.statFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-    if (stat.kind != .file) return fail("{s}: not a regular file", ctx, arena, .{path});
+    const stat = cwd.statFile(env.io, path, .{}) catch |err| return tools.pathError(detail, arena, path, err);
+    if (stat.kind != .file) return fail("{s}: not a regular file", detail, arena, .{path});
     if (stat.size > max_bytes) {
         const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
         return fail(
             "{s}: file is {d:.1} MB, exceeding the {d} MB display limit",
-            ctx,
+            detail,
             arena,
             .{ path, megabytes, max_bytes / (1024 * 1024) },
         );
     }
-    const file = cwd.openFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer file.close(ctx.env.io);
-    var reader = file.reader(ctx.env.io, try arena.alloc(u8, 16384));
+    const file = cwd.openFile(env.io, path, .{}) catch |err| return tools.pathError(detail, arena, path, err);
+    defer file.close(env.io);
+    var reader = file.reader(env.io, try arena.alloc(u8, 16384));
     const data = reader.interface.allocRemaining(arena, .limited(max_bytes + 1)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return fail(
             "{s}: file grew past the {d} MB display limit",
-            ctx,
+            detail,
             arena,
             .{ path, max_bytes / (1024 * 1024) },
         ),
-        error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err orelse error.ReadFailed),
+        error.ReadFailed => return tools.pathError(detail, arena, path, reader.err orelse error.ReadFailed),
     };
     if (data.len > max_bytes) {
-        return fail("{s}: file exceeds the {d} MB display limit", ctx, arena, .{ path, max_bytes / (1024 * 1024) });
+        return fail("{s}: file exceeds the {d} MB display limit", detail, arena, .{ path, max_bytes / (1024 * 1024) });
     }
     return data;
 }
 
 fn buildCodePayload(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     raw_path: []const u8,
     resolved_path: []const u8,
@@ -326,10 +337,10 @@ fn buildCodePayload(
     args: Args,
 ) !ResolvedPayload {
     if (!isValidTextPayload(raw_bytes)) {
-        return fail("{s}: binary files cannot be displayed as text", ctx, arena, .{resolved_path});
+        return fail("{s}: binary files cannot be displayed as text", detail, arena, .{resolved_path});
     }
-    const sliced = try sliceLines(ctx, arena, resolved_path, raw_bytes, args.start_line, args.end_line);
-    const highlights = try buildHighlights(ctx, arena, args.annotations);
+    const sliced = try sliceLines(detail, arena, resolved_path, raw_bytes, args.start_line, args.end_line);
+    const highlights = try buildHighlights(detail, arena, args.annotations);
     const label = if (args.start_line != null or args.end_line != null)
         try arena.print("{s}:{d}-{d}", .{ raw_path, sliced.start_line, sliced.end_line })
     else
@@ -350,7 +361,7 @@ const LineSlice = struct {
 };
 
 fn sliceLines(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     path: []const u8,
     raw_bytes: []const u8,
@@ -359,12 +370,12 @@ fn sliceLines(
 ) !LineSlice {
     const start_raw: i64 = if (start_opt) |s| s.value else 1;
     if (start_raw < 1 or start_raw > std.math.maxInt(u32)) {
-        return fail("start_line must be a positive integer", ctx, arena, .{});
+        return fail("start_line must be a positive integer", detail, arena, .{});
     }
     const start_line: u32 = @intCast(start_raw);
     const end_limit: ?u32 = if (end_opt) |e| blk: {
         if (e.value < start_raw or e.value > std.math.maxInt(u32)) {
-            return fail("end_line must be >= start_line", ctx, arena, .{});
+            return fail("end_line must be >= start_line", detail, arena, .{});
         }
         break :blk @intCast(e.value);
     } else null;
@@ -390,18 +401,23 @@ fn sliceLines(
 
     if (line_no == 0) {
         if (start_line > 1) {
-            return fail("{s}: start_line {d} exceeds file length (0 lines)", ctx, arena, .{ path, start_line });
+            return fail("{s}: start_line {d} exceeds file length (0 lines)", detail, arena, .{ path, start_line });
         }
         return .{ .start_line = 1, .end_line = 1, .text = "" };
     }
     if (matched_end == 0) {
-        return fail("{s}: start_line {d} exceeds file length ({d} lines)", ctx, arena, .{ path, start_line, line_no });
+        return fail(
+            "{s}: start_line {d} exceeds file length ({d} lines)",
+            detail,
+            arena,
+            .{ path, start_line, line_no },
+        );
     }
     return .{ .start_line = start_line, .end_line = matched_end, .text = out.items };
 }
 
 fn buildHighlights(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     raw: ?AnnotationsArg,
 ) ![]const tools.content.File.Highlight {
@@ -410,12 +426,12 @@ fn buildHighlights(
     const list = try arena.alloc(tools.content.File.Highlight, field.items.len);
     for (field.items, 0..) |ann, idx| {
         if (ann.start_line.value < 1 or ann.start_line.value > std.math.maxInt(u32)) {
-            return fail("annotation start_line must be a positive integer", ctx, arena, .{});
+            return fail("annotation start_line must be a positive integer", detail, arena, .{});
         }
         const start_l: u32 = @intCast(ann.start_line.value);
         const end_l: ?u32 = if (ann.end_line) |e| blk: {
             if (e.value < ann.start_line.value or e.value > std.math.maxInt(u32)) {
-                return fail("annotation end_line must be >= start_line", ctx, arena, .{});
+                return fail("annotation end_line must be >= start_line", detail, arena, .{});
             }
             break :blk @intCast(e.value);
         } else null;
@@ -425,19 +441,19 @@ fn buildHighlights(
     return list;
 }
 
-fn loadInlinePayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !ResolvedPayload {
+fn loadInlinePayload(detail: tools.Detail, arena: std.mem.Allocator, args: Args) !ResolvedPayload {
     const data = args.content.?.value;
     if (data.len > max_bytes) {
-        return fail("content exceeds the {d} MB display limit", ctx, arena, .{max_bytes / (1024 * 1024)});
+        return fail("content exceeds the {d} MB display limit", detail, arena, .{max_bytes / (1024 * 1024)});
     }
     const mime = if (args.mime) |m| m.value else "";
-    if (mime.len == 0) return fail("mime is required when displaying inline content", ctx, arena, .{});
-    if (!isValidMime(mime)) return fail("invalid MIME type: {s}", ctx, arena, .{mime});
+    if (mime.len == 0) return fail("mime is required when displaying inline content", detail, arena, .{});
+    if (!isValidMime(mime)) return fail("invalid MIME type: {s}", detail, arena, .{mime});
     if (isBinaryImageMime(mime)) {
-        return fail("binary image MIME types require path instead of inline content", ctx, arena, .{});
+        return fail("binary image MIME types require path instead of inline content", detail, arena, .{});
     }
     if (!isValidTextPayload(data)) {
-        return fail("inline content must be valid UTF-8 without NUL bytes", ctx, arena, .{});
+        return fail("inline content must be valid UTF-8 without NUL bytes", detail, arena, .{});
     }
     return .{ .mime = mime, .data = data };
 }
@@ -563,11 +579,11 @@ fn detectCodeLanguage(path: []const u8) ?[]const u8 {
 
 fn fail(
     comptime fmt: []const u8,
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     fmt_args: anytype,
 ) error{ OutOfMemory, InvalidDisplay } {
-    if (ctx.call.detail) |slot| slot.* = try arena.print(fmt, fmt_args);
+    try detail.print(fmt, arena, fmt_args);
     return error.InvalidDisplay;
 }
 
@@ -653,17 +669,15 @@ test "display emits inline HTML and detects PNG from disk" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const ctx: tools.Context = .{
-        .env = .{
-            .io = io,
-            .environ = .empty,
-            .metadata = .{ .cwd = root },
-        },
-        .call = .{ .abort = &latch },
-        .runtime = rec.runtime(),
+    const env: tools.Env = .{
+        .io = io,
+        .environ = .empty,
+        .metadata = .{ .cwd = root },
     };
+    const call: tools.Call = .{ .abort = &latch };
+    const rt = rec.runtime();
 
-    const html_out = try execute(ctx, arena, .{
+    const html_out = try execute(env, call, rt, .{}, arena, .{
         .title = .{ .value = "Call Graph" },
         .content = .{ .value = "<h1>Graph</h1>" },
         .mime = .{ .value = "text/html" },
@@ -675,7 +689,7 @@ test "display emits inline HTML and detects PNG from disk" {
     try testing.expectEqualStrings("Call Graph", rec.caption.?);
     try testing.expect(std.mem.find(u8, html_out.text, "Call Graph") != null);
 
-    const png_out = try execute(ctx, arena, .{
+    const png_out = try execute(env, call, rt, .{}, arena, .{
         .path = .{ .value = "shot.bin" },
     });
     try testing.expectEqual(@as(usize, 2), rec.calls);
@@ -695,42 +709,41 @@ test "display rejects missing or conflicting inputs" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const ctx: tools.Context = .{
-        .env = .{ .io = testing.io, .environ = .empty },
-        .call = .{ .abort = &latch, .detail = &detail },
-        .runtime = rec.runtime(),
-    };
+    const env: tools.Env = .{ .io = testing.io, .environ = .empty };
+    const call: tools.Call = .{ .abort = &latch };
+    const rt = rec.runtime();
+    const det: tools.Detail = .{ .slot = &detail };
 
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{}));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{}));
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .path = .{ .value = "a.png" },
         .content = .{ .value = "<svg/>" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .content = .{ .value = "<h1>Hi</h1>" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .content = .{ .value = "<h1>Hi</h1>" },
         .mime = .{ .value = "not a mime" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .content = .{ .value = "fake-png" },
         .mime = .{ .value = "image/png" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .content = .{ .value = "bad\x00nul" },
         .mime = .{ .value = "text/plain" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .content = .{ .value = "\xff\xfe" },
         .mime = .{ .value = "text/plain" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .surface = .{ .value = "   " },
         .content = .{ .value = "hi" },
         .mime = .{ .value = "text/plain" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .content = .{ .value = "hi" },
         .mime = .{ .value = "text/plain" },
         .start_line = .{ .value = 1 },
@@ -757,15 +770,12 @@ test "display emits code slices with annotations on a named surface" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const ctx: tools.Context = .{
-        .env = .{
-            .io = io,
-            .environ = .empty,
-            .metadata = .{ .cwd = root },
-        },
-        .call = .{ .abort = &latch },
-        .runtime = rec.runtime(),
+    const env: tools.Env = .{
+        .io = io,
+        .environ = .empty,
+        .metadata = .{ .cwd = root },
     };
+    const call: tools.Call = .{ .abort = &latch };
 
     const anns = [_]Annotation{
         .{
@@ -774,7 +784,7 @@ test "display emits code slices with annotations on a named surface" {
             .note = .{ .value = "Core values" },
         },
     };
-    const out = try execute(ctx, arena, .{
+    const out = try execute(env, call, rec.runtime(), .{}, arena, .{
         .surface = .{ .value = "walkthrough" },
         .path = .{ .value = "demo.zig" },
         .start_line = .{ .value = 2 },
@@ -808,18 +818,17 @@ test "display emits json data and deduplicated actions allowlist on a named surf
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const ctx: tools.Context = .{
-        .env = .{ .io = testing.io, .environ = .empty },
-        .call = .{ .abort = &latch, .detail = &detail },
-        .runtime = rec.runtime(),
-    };
+    const env: tools.Env = .{ .io = testing.io, .environ = .empty };
+    const call: tools.Call = .{ .abort = &latch };
+    const rt = rec.runtime();
+    const det: tools.Detail = .{ .slot = &detail };
 
     const raw_actions = [_]ActionArg{
         .{ .value = "  dash.refresh " },
         .{ .value = "dash.reset" },
         .{ .value = "dash.refresh" },
     };
-    const out = try execute(ctx, arena, .{
+    const out = try execute(env, call, rt, det, arena, .{
         .surface = .{ .value = "dash" },
         .title = .{ .value = "Dashboard" },
         .mime = .{ .value = "text/html" },
@@ -834,18 +843,18 @@ test "display emits json data and deduplicated actions allowlist on a named surf
     try testing.expectEqualStrings("dash.refresh", rec.actions.items[0]);
     try testing.expectEqualStrings("dash.reset", rec.actions.items[1]);
 
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .mime = .{ .value = "text/html" },
         .content = .{ .value = "<div/>" },
         .data = .{ .text = "{\"ok\":true}" },
     }));
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .mime = .{ .value = "text/html" },
         .content = .{ .value = "<div/>" },
         .actions = .{ .items = raw_actions[0..1] },
     }));
     const blank_action = [_]ActionArg{.{ .value = "   " }};
-    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+    try testing.expectError(error.InvalidDisplay, execute(env, call, rt, det, arena, .{
         .surface = .{ .value = "dash" },
         .mime = .{ .value = "text/html" },
         .content = .{ .value = "<div/>" },

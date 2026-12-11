@@ -19,6 +19,17 @@ jig includes the following built-in tools (with agent and job tools implemented 
 
 `together()` groups consecutive tool calls in a reply that can run concurrently: consecutive read-only calls or consecutive calls to tools that opt into concurrency, capped at 16 per batch. Tools declaring interactive actions always execute alone. A tool's `visibility` field determines how the model can invoke it: `both`, `direct`, `lua`, or `deferred`.
 
+## Tool capabilities
+
+Tool execution separates capabilities into four types on `tools.Context`:
+
+- `Env`: OS handles and static call configuration (`io`, `gpa`, `environ`, `metadata`, `sandbox`, `skills`, `spill`, `lua`, and `depth`). `Env` holds no live `Core` pointers.
+- `Call`: Per-invocation execution channel (`abort`, `stopped`, `call_id`, `call_summary`, `detail`, `hidden`, `seen`, `output`, `progress`, `nested`, `restart`, `background`, `background_mode`, and `job`).
+- `Runtime`: Agent-scoped, reference-counted handle to live core services (`display`, `notify`, Lua model and introspection operations, `Store`, agent spawning and messaging, `Jobs`, and the `Tools` registry). `Core` backs `Runtime` with `RuntimeGate` using `RefCounted`. `Jobs` access acquires a scoped `JobsLease` through the gate so in-flight calls drain before `Core.deinit()`. After `Core.stop()`, calls return an unavailable error or no-op.
+- `Turn`: Foreground-turn-exclusive capabilities (`cd`, `activity`, `actions`, and `detach`). Background snapshots set `turn` to `null`. Detaching a foreground tool revokes `Turn` before the turn exits.
+
+`Builtin(module)` inspects `module.definition.execute` at compile time and projects only its declared parameter types (`Context`, `Env`, `Call`, `Runtime`, `?Runtime`, `Turn`, `?Turn`, `?*Seen`, `Detail`, `Allocator`, and `Args`). A tool declaring non-optional `Runtime` or `Turn` returns an error result when that capability is absent. `Builtin` rejects at compile time any tool that requires `Turn` without setting `.background = .never`.
+
 ## Sandbox
 
 The sandbox is disabled unless `jig.sandbox` is configured. Reads are permitted by default while writes are denied outside `/dev/null`. Access to jig's credential file is always denied. On macOS, the kernel sandbox enforces rules for `read`, `write`, `edit`, `display` (when reading a `path`), `skill`, and `bash`, including network and per-command rules. On Linux, jig checks file access for `read`, `write`, `edit`, `display` (when reading a `path`), and `skill`, and filters the environment passed to `bash`.

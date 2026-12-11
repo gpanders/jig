@@ -74,30 +74,36 @@ pub const Output = struct {
     images: []const tools.Image = &.{},
 };
 
-pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const path = try ctx.resolve(arena, args.path.value);
+pub fn execute(
+    env: tools.Env,
+    seen: ?*tools.Seen,
+    detail: tools.Detail,
+    arena: std.mem.Allocator,
+    args: Args,
+) !Output {
+    const path = try env.resolve(arena, args.path.value);
     const first: usize = if (args.offset) |offset| @intCast(offset.value) else 1;
     const end = first +| if (args.limit) |limit| @as(usize, @intCast(limit.value)) else default_limit;
-    try tools.permit(ctx, arena, .read, path);
+    try tools.permit(env, detail, arena, .read, path);
     const cwd = std.Io.Dir.cwd();
     // Opening a FIFO for reading blocks until it has a writer.
-    const stat = cwd.statFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
+    const stat = cwd.statFile(env.io, path, .{}) catch |err| return tools.pathError(detail, arena, path, err);
     if (stat.kind != .file) {
-        return fail(ctx, arena, "{s}: not a regular file", .{path});
+        return fail(detail, arena, "{s}: not a regular file", .{path});
     }
-    const file = cwd.openFile(ctx.env.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer file.close(ctx.env.io);
-    var reader = file.reader(ctx.env.io, try arena.alloc(u8, tools.max_output_bytes));
+    const file = cwd.openFile(env.io, path, .{}) catch |err| return tools.pathError(detail, arena, path, err);
+    defer file.close(env.io);
+    var reader = file.reader(env.io, try arena.alloc(u8, tools.max_output_bytes));
     const in = &reader.interface;
     in.fill(8192) catch |err| switch (err) {
         error.EndOfStream => {},
-        error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err.?),
+        error.ReadFailed => return tools.pathError(detail, arena, path, reader.err.?),
     };
     if (imageType(in.buffered())) |media_type| {
         if (stat.size > max_image_bytes) {
             const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
             return fail(
-                ctx,
+                detail,
                 arena,
                 "{s}: the image has {d:.1} MB, more than the {d} MB a model takes; make it smaller first",
                 .{ path, megabytes, max_image_bytes / (1024 * 1024) },
@@ -106,12 +112,12 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         const bytes = in.allocRemaining(arena, .limited(max_image_bytes + 1)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return fail(
-                ctx,
+                detail,
                 arena,
                 "{s}: the image grew past {d} MB while it was read",
                 .{ path, max_image_bytes / (1024 * 1024) },
             ),
-            error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err orelse error.ReadFailed),
+            error.ReadFailed => return tools.pathError(detail, arena, path, reader.err orelse error.ReadFailed),
         };
         const encoder = std.base64.standard.Encoder;
         const data = try arena.alloc(u8, encoder.calcSize(bytes.len));
@@ -124,7 +130,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         };
     }
     if (std.mem.findScalar(u8, in.buffered()[0..@min(8192, in.bufferedLen())], 0) != null) {
-        return fail(ctx, arena, "{s}: binary file", .{path});
+        return fail(detail, arena, "{s}: binary file", .{path});
     }
 
     var line: usize = 1;
@@ -156,11 +162,11 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     }
     const more = if (in.peekByte()) |_| true else |_| false;
     if (reader.err) |err| {
-        return tools.pathError(ctx, arena, path, err);
+        return tools.pathError(detail, arena, path, err);
     }
     const last = line - 1;
     if (last < first and first > 1) {
-        return fail(ctx, arena, "{s}: offset {d} is past the last line {d}", .{ path, first, last });
+        return fail(detail, arena, "{s}: offset {d} is past the last line {d}", .{ path, first, last });
     }
 
     if (last < first) {
@@ -175,7 +181,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
     // ziglint-ignore: Z026
-    if (ctx.call.seen) |seen| seen.record(ctx.env.io, path, stat) catch {};
+    if (seen) |tracker| tracker.record(env.io, path, stat) catch {};
     return .{
         .text = out.items,
         .details = .{ .path = path, .first = first, .last = last, .newline = newline, .truncated = cut or more },
@@ -217,12 +223,12 @@ fn reserve(line: usize) usize {
 }
 
 fn fail(
-    ctx: tools.Context,
+    detail: tools.Detail,
     arena: std.mem.Allocator,
     comptime fmt: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) error{ReadFailed} {
-    if (ctx.call.detail) |slot| {
+    if (detail.slot) |slot| {
         slot.* = arena.print(fmt, args) catch null;
     }
     return error.ReadFailed;

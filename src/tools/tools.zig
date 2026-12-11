@@ -334,6 +334,20 @@ pub const Turn = struct {
     detach: ?*Latch = null,
 };
 
+/// Error-detail slot for a built-in tool call.
+pub const Detail = struct {
+    slot: ?*?[]const u8 = null,
+
+    pub fn set(self: Detail, text: []const u8) void {
+        if (self.slot) |slot| slot.* = text;
+    }
+
+    pub fn print(self: Detail, comptime fmt: []const u8, arena: Allocator, args: anytype) Allocator.Error!void {
+        const text = try arena.print(fmt, args);
+        self.set(text);
+    }
+};
+
 pub const Context = struct {
     env: Env,
     call: Call,
@@ -393,6 +407,11 @@ pub const Context = struct {
     /// Reports live one-line progress for this running call.
     pub fn setProgress(self: Context, tool: []const u8, text: []const u8) void {
         self.call.setProgress(tool, text);
+    }
+
+    /// Returns the error-detail slot for this call.
+    pub fn detail(self: Context) Detail {
+        return .{ .slot = self.call.detail };
     }
 };
 
@@ -762,11 +781,26 @@ fn ResultData(comptime module: type) type {
     return @typeInfo(@typeInfo(@TypeOf(module.resultData)).@"fn".return_type.?).error_union.payload;
 }
 
+fn validateExecuteParams(comptime Fn: type, comptime Args: type, comptime background: Tool.Background) void {
+    const info = @typeInfo(Fn).@"fn";
+    inline for (info.param_types) |maybe_type| {
+        const param_type = maybe_type orelse @compileError("builtin execute parameters must have concrete types");
+        if (param_type == Turn and background != .never) {
+            @compileError("tools requiring Turn must set .background = .never");
+        }
+        switch (param_type) {
+            Context, Env, Call, Runtime, ?Runtime, Turn, ?Turn, ?*Seen, Detail, Allocator, Args => {},
+            else => @compileError("unsupported builtin execute parameter type: " ++ @typeName(param_type)),
+        }
+    }
+}
+
 fn Builtin(comptime module: type) type {
     const background: Tool.Background = if (@hasField(@TypeOf(module.definition), "background"))
         module.definition.background
     else
         .allowed;
+    comptime validateExecuteParams(@TypeOf(module.definition.execute), module.definition.Args, background);
     return struct {
         const tool: Tool = .{
             .name = module.definition.name,
@@ -941,6 +975,42 @@ pub fn definitionsOf(arena: Allocator, list: []const *const Tool) Allocator.Erro
     return set;
 }
 
+fn invokeExecute(
+    comptime module: type,
+    ctx: Context,
+    detail_slot: *?[]const u8,
+    arena: Allocator,
+    args: module.definition.Args,
+) !@typeInfo(@typeInfo(@TypeOf(module.definition.execute)).@"fn".return_type.?).error_union.payload {
+    const tool = module.definition;
+    const ExecuteFn = @TypeOf(tool.execute);
+    var call_args: std.meta.ArgsTuple(ExecuteFn) = undefined;
+    inline for (@typeInfo(ExecuteFn).@"fn".param_types, 0..) |maybe_type, i| {
+        const param_type = maybe_type.?;
+        call_args[i] = switch (param_type) {
+            Context => ctx,
+            Env => ctx.env,
+            Call => ctx.call,
+            Runtime => ctx.runtime orelse {
+                detail_slot.* = try arena.print("{s} is not available here", .{tool.name});
+                return error.Unavailable;
+            },
+            ?Runtime => ctx.runtime,
+            Turn => ctx.turn orelse {
+                detail_slot.* = try arena.print("{s} is not available here", .{tool.name});
+                return error.Unavailable;
+            },
+            ?Turn => ctx.turn,
+            ?*Seen => ctx.call.seen,
+            Detail => Detail{ .slot = detail_slot },
+            Allocator => arena,
+            tool.Args => args,
+            else => unreachable,
+        };
+    }
+    return @call(.auto, tool.execute, call_args);
+}
+
 fn executeTool(
     comptime module: type,
     ctx: Context,
@@ -974,7 +1044,7 @@ fn executeTool(
         return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, text });
     };
 
-    const output = tool.execute(inner, arena, args) catch |err| {
+    const output = invokeExecute(module, inner, &detail, arena, args) catch |err| {
         if (detail) |text| {
             return fail(arena, "{s}", .{text});
         }
@@ -1072,8 +1142,8 @@ fn argumentError(
 }
 
 /// Records `path` as the detail of a failed call and returns `err`.
-pub fn pathError(ctx: Context, arena: Allocator, path: []const u8, err: anytype) @TypeOf(err) {
-    if (ctx.call.detail) |slot| {
+pub fn pathError(detail: Detail, arena: Allocator, path: []const u8, err: anytype) @TypeOf(err) {
+    if (detail.slot) |slot| {
         slot.* = arena.print("{s}: {s}", .{ path, @errorName(err) }) catch null;
     }
     return err;
@@ -1103,15 +1173,14 @@ pub fn refusal(
 
 /// Fails, with the reason as the detail of the call, when the sandbox refuses `access` to `path`.
 pub fn permit(
-    ctx: Context,
+    env: Env,
+    detail: Detail,
     arena: Allocator,
     access: sandbox.Access,
     path: []const u8,
 ) error{ OutOfMemory, SandboxDenied }!void {
-    const reason = try refusal(ctx.env, arena, access, path) orelse return;
-    if (ctx.call.detail) |slot| {
-        slot.* = try arena.print("{s}: {s}", .{ path, reason });
-    }
+    const reason = try refusal(env, arena, access, path) orelse return;
+    try detail.print("{s}: {s}", arena, .{ path, reason });
     return error.SandboxDenied;
 }
 
@@ -2044,4 +2113,157 @@ test "Context.resolve expands leading tilde from HOME" {
     try empty_map.put("HOME", "");
     ctx.env.environ = .{ .block = try empty_map.createPosixBlock(arena, .{}) };
     try testing.expectEqualStrings("/other/work/~/cfg", try ctx.resolve(arena, "~/cfg"));
+}
+
+test "Builtin projects Env, Detail, Seen, Runtime, and Turn capabilities" {
+    const EmptyArgs = struct {};
+    const TextOut = struct { text: []const u8 };
+    const noopRender = struct {
+        fn call(_: Allocator, _: RenderContext, _: EmptyArgs) Allocator.Error!RenderedCall {
+            return .{ .summary = &.{} };
+        }
+        fn result(_: Allocator, _: []const u8, _: struct {}) Allocator.Error!RenderedResult {
+            return .{};
+        }
+    };
+
+    const EnvDetailMod = struct {
+        pub const definition = .{
+            .name = "env_only",
+            .description = "Uses Env and Detail.",
+            .Args = EmptyArgs,
+            .execute = execute,
+        };
+        pub const renderCall = noopRender.call;
+        pub const renderResult = noopRender.result;
+        fn execute(env: Env, seen: ?*Seen, detail: Detail, arena: Allocator, _: EmptyArgs) !TextOut {
+            if (env.metadata.cwd == null) {
+                detail.set("missing cwd");
+                return error.MissingCwd;
+            }
+            const tag = if (seen != null) "seen" else "none";
+            return .{ .text = try arena.print("{s}:{s}", .{ env.metadata.cwd.?, tag }) };
+        }
+    };
+
+    const TurnMod = struct {
+        pub const definition = .{
+            .name = "fg_only",
+            .description = "Requires foreground Turn.",
+            .background = .never,
+            .Args = EmptyArgs,
+            .execute = execute,
+        };
+        pub const renderCall = noopRender.call;
+        pub const renderResult = noopRender.result;
+        fn execute(turn: Turn, _: Allocator, _: EmptyArgs) !TextOut {
+            return .{ .text = if (turn.cd != null) "has-cd" else "no-cd" };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var abort: Latch = .{};
+    var seen: Seen = .init(testing.allocator, "/work");
+    defer seen.deinit();
+
+    const env_tool = &Builtin(EnvDetailMod).tool;
+    const base_ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty, .metadata = .{ .cwd = "/work" } },
+        .call = .{ .abort = &abort, .seen = &seen },
+    };
+    const ok = env_tool.execute(env_tool, base_ctx, arena, "{}");
+    try testing.expect(!ok.is_error);
+    try testing.expectEqualStrings("/work:seen", ok.text);
+
+    var no_cwd = base_ctx;
+    no_cwd.env.metadata.cwd = null;
+    const err_res = env_tool.execute(env_tool, no_cwd, arena, "{}");
+    try testing.expect(err_res.is_error);
+    try testing.expectEqualStrings("missing cwd", err_res.text);
+
+    const turn_tool = &Builtin(TurnMod).tool;
+    const missing_turn = turn_tool.execute(turn_tool, base_ctx, arena, "{}");
+    try testing.expect(missing_turn.is_error);
+    try testing.expectEqualStrings("fg_only is not available here", missing_turn.text);
+
+    var with_turn = base_ctx;
+    with_turn.turn = .{};
+    const has_turn = turn_tool.execute(turn_tool, with_turn, arena, "{}");
+    try testing.expect(!has_turn.is_error);
+    try testing.expectEqualStrings("no-cd", has_turn.text);
+}
+
+test "Builtin rejects missing required Runtime and permits optional capabilities" {
+    const EmptyArgs = struct {};
+    const TextOut = struct { text: []const u8 };
+    const noopRender = struct {
+        fn call(_: Allocator, _: RenderContext, _: EmptyArgs) Allocator.Error!RenderedCall {
+            return .{ .summary = &.{} };
+        }
+        fn result(_: Allocator, _: []const u8, _: struct {}) Allocator.Error!RenderedResult {
+            return .{};
+        }
+    };
+
+    const RuntimeMod = struct {
+        pub const definition = .{
+            .name = "need_rt",
+            .description = "Requires Runtime.",
+            .Args = EmptyArgs,
+            .execute = execute,
+        };
+        pub const renderCall = noopRender.call;
+        pub const renderResult = noopRender.result;
+        fn execute(rt: Runtime, _: Allocator, _: EmptyArgs) !TextOut {
+            return .{ .text = rt.agent_id };
+        }
+    };
+
+    const OptionalMod = struct {
+        pub const definition = .{
+            .name = "opt_caps",
+            .description = "Accepts optional Runtime and Turn.",
+            .background = .allowed,
+            .Args = EmptyArgs,
+            .execute = execute,
+        };
+        pub const renderCall = noopRender.call;
+        pub const renderResult = noopRender.result;
+        fn execute(rt: ?Runtime, turn: ?Turn, arena: Allocator, _: EmptyArgs) !TextOut {
+            return .{ .text = try arena.print("{any}:{any}", .{ rt != null, turn != null }) };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var abort: Latch = .{};
+
+    const rt_tool = &Builtin(RuntimeMod).tool;
+    const bare_ctx: Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const missing_rt = rt_tool.execute(rt_tool, bare_ctx, arena, "{}");
+    try testing.expect(missing_rt.is_error);
+    try testing.expectEqualStrings("need_rt is not available here", missing_rt.text);
+
+    var with_rt = bare_ctx;
+    with_rt.runtime = .{ .agent_id = "agent-7" };
+    const got_rt = rt_tool.execute(rt_tool, with_rt, arena, "{}");
+    try testing.expect(!got_rt.is_error);
+    try testing.expectEqualStrings("agent-7", got_rt.text);
+
+    const opt_tool = &Builtin(OptionalMod).tool;
+    const none = opt_tool.execute(opt_tool, bare_ctx, arena, "{}");
+    try testing.expect(!none.is_error);
+    try testing.expectEqualStrings("false:false", none.text);
+
+    var both = with_rt;
+    both.turn = .{};
+    const some = opt_tool.execute(opt_tool, both, arena, "{}");
+    try testing.expect(!some.is_error);
+    try testing.expectEqualStrings("true:true", some.text);
 }

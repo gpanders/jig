@@ -399,7 +399,7 @@ fn spawnSession(
         );
     }
     var dir = std.Io.Dir.cwd().openDir(ctx.env.io, cwd, .{}) catch |err| {
-        return tools.pathError(ctx, arena, cwd, err);
+        return tools.pathError(ctx.detail(), arena, cwd, err);
     };
     defer dir.close(ctx.env.io);
     const null_file = try std.Io.Dir.cwd().openFile(ctx.env.io, "/dev/null", .{});
@@ -461,8 +461,8 @@ fn spawnSession(
 }
 
 /// Fails the call with `text` as the reason.
-pub fn invalid(ctx: tools.Context, text: []const u8) error{InvalidArguments} {
-    if (ctx.call.detail) |slot| slot.* = text;
+pub fn invalid(detail: tools.Detail, text: []const u8) error{InvalidArguments} {
+    detail.set(text);
     return error.InvalidArguments;
 }
 
@@ -529,7 +529,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const command = args.command.value;
     const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
     if (ctx.call.background) {
-        const job_handle = ctx.call.job orelse return invalid(ctx, "background jobs are not available here");
+        const job_handle = ctx.call.job orelse return invalid(ctx.detail(), "background jobs are not available here");
         return handoffJob(ctx, arena, job_handle, command, cwd);
     }
     const timeout = if (args.timeout) |given| given.value else default_timeout;
@@ -542,12 +542,12 @@ const max_explained = 8;
 
 /// A line for each thing that the sandbox denied.
 pub fn explain(
-    ctx: tools.Context,
+    env: tools.Env,
     arena: std.mem.Allocator,
     denied: []const denials.Denial,
 ) std.mem.Allocator.Error![]const []const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
-    const render: tools.RenderContext = .{ .cwd = if (ctx.env.sandbox) |limits| limits.cwd else "" };
+    const render: tools.RenderContext = .{ .cwd = if (env.sandbox) |limits| limits.cwd else "" };
     for (denied[0..@min(denied.len, max_explained)]) |denial| {
         const access: ?sandbox.Access = if (std.mem.startsWith(u8, denial.operation, "file-write"))
             .write
@@ -571,9 +571,9 @@ pub fn explain(
             "sandbox denied {s}{s}{s} by {s}",
             .{ what, if (target.len == 0) "" else " ", target, denial.process },
         );
-        const hints = if (ctx.env.sandbox) |limits| limits.hints else null;
+        const hints = if (env.sandbox) |limits| limits.hints else null;
         if (access != null and hints != null and denial.target.len > 0) {
-            const names = try hints.?.may(hints.?.ctx, arena, ctx.env.sandbox.?.places, access.?, denial.target);
+            const names = try hints.?.may(hints.?.ctx, arena, env.sandbox.?.places, access.?, denial.target);
             if (names.len > 0) {
                 try out.print(
                     arena,
@@ -1006,7 +1006,7 @@ fn runCommand(
             // ziglint-ignore: Z026: best-effort reap after killing process group
             _ = child.wait(ctx.env.io) catch {};
             handed = true;
-            return invalid(ctx, "background jobs are not available here");
+            return invalid(ctx.detail(), "background jobs are not available here");
         };
         defer jobs_lease.release();
         const id = DetachedProcess.start(
@@ -1025,7 +1025,7 @@ fn runCommand(
                 // ziglint-ignore: Z026
                 _ = child.wait(ctx.env.io) catch {};
                 handed = true;
-                return invalid(ctx, "cannot move command to background: maximum running jobs reached");
+                return invalid(ctx.detail(), "cannot move command to background: maximum running jobs reached");
             },
             else => |e| return e,
         };
@@ -1081,7 +1081,7 @@ fn runCommand(
     // What a command prints when the sandbox denies it something.
     const expected = std.mem.find(u8, shown, "Operation not permitted") != null;
     const denied = if (watch) |found| try found.take(arena, spawned.call.id, expected) else &.{};
-    const lines = try explain(ctx, arena, denied);
+    const lines = try explain(ctx.env, arena, denied);
     var shaped = try shape(arena, shown, tail.total, lines, ended, null);
     // Lines that the text left out of a short output are all in the buffer.
     if (tail.file) |*file| {
@@ -1901,12 +1901,8 @@ test "explain formats process-exec denials as running" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var abort: Latch = .{};
-    const ctx: tools.Context = .{
-        .env = .{ .io = testing.io, .environ = .empty },
-        .call = .{ .abort = &abort },
-    };
-    const lines = try explain(ctx, arena, &.{.{
+    const env: tools.Env = .{ .io = testing.io, .environ = .empty };
+    const lines = try explain(env, arena, &.{.{
         .process = "bash",
         .operation = "process-exec",
         .target = "/usr/bin/curl",

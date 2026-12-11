@@ -30,22 +30,29 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
     return .{ .cwd = output.cwd };
 }
 
-pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const cd = (if (ctx.turn) |turn| turn.cd else null) orelse {
-        if (ctx.call.detail) |slot| slot.* = "cd is not available here";
+pub fn execute(
+    env: tools.Env,
+    turn: tools.Turn,
+    detail: tools.Detail,
+    arena: std.mem.Allocator,
+    args: Args,
+) !Output {
+    const cd = turn.cd orelse {
+        detail.set("cd is not available here");
         return error.Unavailable;
     };
-    const resolved = try ctx.resolve(arena, args.path.value);
-    const dir = std.Io.Dir.cwd().openDir(ctx.env.io, resolved, .{}) catch |err| {
-        return tools.pathError(ctx, arena, resolved, err);
+    const resolved = try env.resolve(arena, args.path.value);
+    const dir = std.Io.Dir.cwd().openDir(env.io, resolved, .{}) catch |err| {
+        return tools.pathError(detail, arena, resolved, err);
     };
-    defer dir.close(ctx.env.io);
+    defer dir.close(env.io);
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const real_len = dir.realPath(ctx.env.io, &real_buf) catch |err| return tools.pathError(ctx, arena, resolved, err);
+    const real_len = dir.realPath(env.io, &real_buf) catch |err|
+        return tools.pathError(detail, arena, resolved, err);
     const path = try arena.dupe(u8, real_buf[0..real_len]);
     cd.change(cd.ctx, path) catch |err| {
-        if (err != error.NotAllowed) return tools.pathError(ctx, arena, path, err);
-        if (ctx.call.detail) |slot| slot.* = try arena.print("{s}: the user did not allow it", .{path});
+        if (err != error.NotAllowed) return tools.pathError(detail, arena, path, err);
+        try detail.print("{s}: the user did not allow it", arena, .{path});
         return err;
     };
     return .{ .text = try arena.print("The working directory is now {s}.", .{path}), .cwd = path };
