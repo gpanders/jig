@@ -12,6 +12,7 @@ const protocol = @import("../../protocol/protocol.zig");
 const Memo = @import("Memo.zig");
 const trace = @import("../../base/trace.zig");
 const view_tool = @import("tool.zig");
+const body_view = @import("body.zig");
 const view_text = @import("text.zig");
 const view_picture = @import("picture.zig");
 const gutters = @import("gutter.zig");
@@ -324,7 +325,15 @@ pub const Heights = struct {
             .compaction => .{ "", true },
             .event => |*event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
             .display => |*disp| .{ if (disp.expanded.text.len > 0) disp.expanded.text else disp.title, disp.open },
-            .tool => |tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
+            .tool => |tool| .{
+                if (tool.streams())
+                    tool.output.items
+                else if (tool.expanded.text.len > 0)
+                    tool.expanded.text
+                else
+                    body_view.estimateText(tool.source),
+                tool.open,
+            },
         };
     }
 
@@ -332,17 +341,17 @@ pub const Heights = struct {
     /// open tool calls at `limit` rows.
     fn estimate(item: *const transcripts.Transcript.Item, width: u16, limit: u16) u32 {
         const text, const open = shown(item);
+        if (!open) return 2;
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
         const rows: u32 = switch (item.*) {
-            .thinking => if (open) lines else 1,
-            .event => if (!open) 1 else if (item.event.expanded.runs.len > 0) 3 + lines else lines,
+            .thinking => lines,
+            .event => if (item.event.expanded.runs.len > 0) 3 + lines else lines,
             .display => blk: {
-                if (!open or !item.display.expandable()) break :blk 1;
+                if (!item.display.expandable()) break :blk 1;
                 const body_lines: u32 = if (item.display.expanded.text.len > 0) lines else 0;
                 break :blk 4 + body_lines + @as(u32, @intCast(item.display.pictures.len)) * 12;
             },
-            // Open tool bodies render inside a box (2 border rows plus the call row).
-            .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
+            .tool => if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
             else => lines,
         };
         return 1 + rows;

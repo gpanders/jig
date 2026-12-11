@@ -50,6 +50,48 @@ const Out = struct {
     }
 };
 
+/// Reports whether `render` produces at least one displayable span for `body`.
+pub fn hasContent(body: content.Body) bool {
+    for (body) |part| {
+        if (part.title) |title| if (title.len > 0) return true;
+        const bundle = part.bundle;
+        if (bundle.diff()) |diff_text| {
+            if (diff_text.len > 0) return true;
+            continue;
+        }
+        if (bundle.segments()) |seg| {
+            for (seg.runs) |run| if (run.len > 0) return true;
+            continue;
+        }
+        for (bundle.entries) |entry| {
+            if (std.mem.startsWith(u8, entry.mime, "image/") or
+                std.mem.eql(u8, entry.mime, content.mime_html))
+                return true;
+            const len = switch (entry.value) {
+                .text => |value| value.len,
+                .segments => |block| block.text.len,
+                .json => |raw| raw.len,
+            };
+            if (len > 0) return true;
+        }
+    }
+    return false;
+}
+
+/// First non-empty text slice in `body`, for height estimates before `render`.
+pub fn estimateText(body: content.Body) []const u8 {
+    for (body) |part| {
+        for (part.bundle.entries) |entry| {
+            switch (entry.value) {
+                .text => |value| if (value.len > 0) return value,
+                .segments => |block| if (block.text.len > 0) return block.text,
+                .json => |raw| if (raw.len > 0) return raw,
+            }
+        }
+    }
+    return "";
+}
+
 /// Renders `body` into one owned `Rendered` block. Returns an empty block when `body`
 /// has no displayable content.
 pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body) Allocator.Error!Rendered {

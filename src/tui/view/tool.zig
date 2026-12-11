@@ -680,7 +680,8 @@ fn longCall(tool: *const transcripts.ToolResult) bool {
 
 /// Whether opening the call shows more than its row.
 pub fn expandable(tool: *const transcripts.ToolResult) bool {
-    return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0 or tool.streams();
+    return tool.call_expanded.runs.len > 0 or tool.call_source.len > 0 or
+        longCall(tool) or tool.expanded.runs.len > 0 or tool.source.len > 0 or tool.streams();
 }
 
 fn stack(

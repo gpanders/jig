@@ -67,8 +67,8 @@ pub const ToolResult = struct {
     markdown: bool = false,
     /// Counts the changes of `output` and of the highlighting.
     revision: u32 = 0,
-    /// The bodies of the call and of its result that wait to be highlighted.
-    /// A call highlights them when it first shows open.
+    /// Bodies of the call and its result waiting to be rendered (and highlighted)
+    /// when the call first shows open.
     call_source: ui_content.Body = &.{},
     source: ui_content.Body = &.{},
 
@@ -427,24 +427,19 @@ pub const Transcript = struct {
                     self.release();
                 }
                 const pos = if (nested) placed else self.items.items.len;
-                const rendered = body_view.render(self.gpa, null, call.body) catch body_view.Rendered{};
                 self.insertTool(pos, .{
                     .id = call.id,
                     .parent = call.parent,
                     .name = call.name,
                     .streaming = call.streaming,
                     .call = call.summary,
-                    .call_expanded = rendered.block,
-                    .call_tokens = rendered.tokens,
-                    .call_markdown = rendered.markdown,
                     .open = self.tools == .expanded,
                     .scroll = std.math.maxInt(u32),
                 }) catch {
-                    rendered.deinit(self.gpa);
                     event.deinit(self.gpa);
                     return;
                 };
-                self.items.items[pos].tool.call_source = self.toHighlight(call.body);
+                self.items.items[pos].tool.call_source = self.keepBody(call.body);
             },
             .tool_start => |start| {
                 const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
@@ -494,14 +489,13 @@ pub const Transcript = struct {
                 tool.ended_ms = result.time;
                 tool.elapsed_ms = result.elapsed_ms;
                 tool.summary = result.summary;
-                const rendered = body_view.render(self.gpa, null, result.body) catch body_view.Rendered{};
                 self.gpa.free(tool.pictures);
                 tool.pictures = self.pictures(result.body) catch &.{};
                 ui_content.deinitBody(self.gpa, tool.source);
-                tool.source = self.toHighlight(result.body);
-                tool.expanded = rendered.block;
-                tool.tokens = rendered.tokens;
-                tool.markdown = rendered.markdown;
+                tool.source = self.keepBody(result.body);
+                tool.expanded = .{};
+                tool.tokens = &.{};
+                tool.markdown = false;
             },
             .event => |happened| {
                 const rendered = body_view.render(self.gpa, self.languages, happened.body) catch body_view.Rendered{};
@@ -685,9 +679,9 @@ pub const Transcript = struct {
         }
     }
 
-    /// `body` when it can be highlighted later. Frees it otherwise.
-    fn toHighlight(self: *Transcript, body: ui_content.Body) ui_content.Body {
-        if (self.languages != null) return body;
+    /// Keeps `body` for lazy rendering when it has displayable content; frees it otherwise.
+    fn keepBody(self: *Transcript, body: ui_content.Body) ui_content.Body {
+        if (body_view.hasContent(body)) return body;
         ui_content.deinitBody(self.gpa, body);
         return &.{};
     }
@@ -759,18 +753,17 @@ pub const Transcript = struct {
     ) void {
         self.gpa.free(call.id);
         if (call.parent) |parent| self.gpa.free(parent);
-        const rendered = body_view.render(self.gpa, null, call.body) catch body_view.Rendered{};
         self.gpa.free(tool.name);
         tool.name = call.name;
         tool.call.deinit(self.gpa);
         tool.call = call.summary;
         tool.call_expanded.deinit(self.gpa);
-        tool.call_expanded = rendered.block;
+        tool.call_expanded = .{};
         if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
-        tool.call_tokens = rendered.tokens;
-        tool.call_markdown = rendered.markdown;
+        tool.call_tokens = &.{};
+        tool.call_markdown = false;
         ui_content.deinitBody(self.gpa, tool.call_source);
-        tool.call_source = self.toHighlight(call.body);
+        tool.call_source = self.keepBody(call.body);
         tool.streaming = call.streaming;
         if (!call.streaming) self.clearToolProgress(tool);
         tool.revision +%= 1;
@@ -1580,6 +1573,8 @@ test "a call's result keeps its PNG images, and clearing the transcript drops th
     transcript.apply(result);
 
     const tool = transcript.items.items[0].tool;
+    try testing.expectEqual(@as(usize, 0), tool.expanded.text.len);
+    transcript.highlight(0);
     try testing.expectEqualStrings("shot.png", tool.expanded.text);
     try testing.expectEqual(1, tool.pictures.len);
     try testing.expectEqual(2, tool.pictures[0].width);
@@ -1875,6 +1870,8 @@ test "a tool result finds its call and sets the state" {
     try testing.expectEqualStrings("call-1", tool.call.text);
     try testing.expectEqualStrings("bash", tool.name);
     try testing.expectEqualStrings("exit 0", tool.summary.text);
+    try testing.expectEqual(@as(usize, 0), tool.expanded.text.len);
+    transcript.highlight(0);
     try testing.expectEqualStrings("output", tool.expanded.text);
     try testing.expect(!tool.open);
 }
@@ -2192,6 +2189,7 @@ test "a result with no call and a repeated result free their strings" {
     }
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
+    transcript.highlight(0);
     try testing.expectEqualStrings("second", transcript.items.items[0].tool.expanded.text);
 }
 
