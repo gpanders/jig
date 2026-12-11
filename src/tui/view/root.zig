@@ -991,8 +991,6 @@ pub const View = struct {
     pub fn afterMouse(self: *View) void {
         if (!self.bars.is_dragging_vertical_thumb) return;
         self.follow = false;
-        // The thumb picks the top item, which then shows from its first row.
-        self.bars.scroll_view.scroll.vertical_offset = 0;
     }
 
     /// True when the last transcript row is on screen, so new output stays visible.
