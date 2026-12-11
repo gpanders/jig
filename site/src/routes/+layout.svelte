@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { afterNavigate } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import { commit, repo } from "#lib/repo.ts";
@@ -13,11 +14,16 @@
   ];
 
   let { children } = $props();
+  let menuOpen = $state(false);
+
+  afterNavigate(() => {
+    menuOpen = false;
+  });
 </script>
 
 <header>
   <a class="title" href={resolve("/")}>jig</a>
-  <nav>
+  <nav id="site-nav" class:open={menuOpen}>
     {#each links as link (link.href)}
       <a href={link.href} aria-current={link.match(page.route.id ?? "") ? "page" : undefined}>{link.label}</a>
     {/each}
@@ -26,6 +32,17 @@
     built at <a href={commit === "master" ? `${repo}/tree/master` : `${repo}/commit/${commit}`}><code>{commit.slice(0, 8)}</code></a>
     · <a href="{repo}/tree/master">master</a>
   </span>
+  <button
+    class="menu icon"
+    aria-label="Menu"
+    aria-controls="site-nav"
+    aria-expanded={menuOpen}
+    onclick={() => (menuOpen = !menuOpen)}
+  >
+    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+      <path d="M2 4.5h14M2 9h14M2 13.5h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+    </svg>
+  </button>
 </header>
 
 <main>
@@ -206,6 +223,10 @@
     font-size: 0.85rem;
   }
 
+  .menu {
+    display: none;
+  }
+
   main {
     max-width: var(--page-width, 72rem);
     margin: 0 auto 0 max(0px, (100% - 75rem) / 2);
@@ -214,16 +235,34 @@
 
   @media (max-width: 600px) {
     header {
+      align-items: center;
       padding: 1rem 1rem 0;
     }
 
     header nav {
+      display: none;
       order: 1;
       flex-basis: 100%;
+      flex-direction: column;
+      gap: 0;
+    }
+
+    header nav.open {
+      display: flex;
+    }
+
+    header nav a {
+      padding: 0.6rem 0;
+      border-bottom: 1px solid var(--line);
     }
 
     .built {
       margin-left: auto;
+    }
+
+    .menu {
+      display: inline-flex;
+      padding: 0.4rem 0.5rem;
     }
 
     main {
