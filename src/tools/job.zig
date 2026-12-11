@@ -488,7 +488,7 @@ pub const Jobs = struct {
     pub const Task = struct {
         /// Optional preserved job id (used when restoring jobs across restart).
         id: ?u32 = null,
-        /// True when this job only tracks a child agent (`Core.Work`) whose
+        /// True when this job only tracks a child agent (`Core.Tracker`) whose
         /// state persists across restarts.
         agent_tracker: bool = false,
         /// Optional restart yield point checked dynamically for safe waits.

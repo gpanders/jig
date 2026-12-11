@@ -67,9 +67,6 @@ tree: Tree = undefined,
 ending: bool = false,
 /// A child agent became quiescent since the loop last unloaded agents.
 unload_pending: bool = false,
-/// The work that owners gave agents below them, until each recipient is
-/// quiescent. The loop holds a reference to each.
-works: std.ArrayList(*Core.Work) = .empty,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
 /// The agent whose `change_directory` hooks for a UI `change_dir` run.
@@ -1273,6 +1270,9 @@ pub const Node = struct {
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
     stop_reason: ?[]const u8 = null,
+    /// The reply of the agent's current work, while an owner tracks it or a
+    /// caller waits for it. The loop holds a reference.
+    reply: ?*Core.Reply = null,
 
     const State = enum { idle, running };
 
@@ -1855,13 +1855,17 @@ pub fn main(core: *Core, root: *Session) void {
     }
     self.workers.await(core.io);
     assert(!self.anyRuns());
-    var all = self.tree.iterateChildren();
+    var all = self.tree.iterate();
+    while (all.next()) |agent| if (agent.reply) |reply| {
+        agent.reply = null;
+        reply.resolve(.stopped, "", "");
+        reply.release();
+    };
+    all = self.tree.iterateChildren();
     while (all.next()) |child| self.freeChild(child);
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
-    for (self.works.items) |owned| owned.complete(.stopped, "", "");
-    self.works.deinit(core.gpa);
     for (root_agent.hook_prompts.items()) |prompt| prompt.deinit(core.gpa);
     if (root_agent.activity_text) |text| core.gpa.free(text);
     if (root_agent.failure) |text| core.gpa.free(text);
@@ -2052,14 +2056,16 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
     self.showActivity(agent);
-    for (self.works.items) |owned| {
-        if (!std.mem.eql(u8, owned.agent_id, agent.id)) continue;
-        self.showWorkProgress(owned, text orelse "");
-    }
+    self.showTrackerProgress(agent, text orelse "");
 }
 
-fn showWorkProgress(self: *Loop, owned: *Core.Work, text: []const u8) void {
-    const jid = owned.job_id.load(.acquire);
+/// Shows `text` as the progress of each job that tracks `agent`.
+fn showTrackerProgress(self: *Loop, agent: *const Node, text: []const u8) void {
+    const reply = agent.reply orelse return;
+    for (reply.trackers.items) |tracker| self.showJobProgress(tracker.job_id.load(.acquire), text);
+}
+
+fn showJobProgress(self: *Loop, jid: u32, text: []const u8) void {
     if (jid == 0) return;
     const updated = self.core.jobs.updateProgress(self.core.gpa, jid, text) orelse return;
     if (updated.call_id.len == 0) return updated.deinit(self.core.gpa);
@@ -3747,20 +3753,16 @@ fn recordRestartJournals(self: *Loop) void {
     var all = self.tree.iterate();
     while (all.next()) |agent| {
         trackers.clearRetainingCapacity();
-        if (!self.restart_forced) {
-            for (self.works.items) |owned| {
-                if (!owned.joinable or owned.done.isSet()) continue;
-                if (!std.mem.eql(u8, owned.agent_id, agent.id)) continue;
-                const job_id = owned.job_id.load(.acquire);
-                if (job_id == 0) continue;
-                trackers.append(self.core.gpa, .{
-                    .owner = owned.owner,
-                    .job_id = job_id,
-                    .label = owned.label,
-                    .call_id = owned.call_id,
-                }) catch continue;
-            }
-        }
+        if (!self.restart_forced) if (agent.reply) |reply| for (reply.trackers.items) |tracker| {
+            const job_id = tracker.job_id.load(.acquire);
+            if (job_id == 0) continue;
+            trackers.append(self.core.gpa, .{
+                .owner = tracker.owner,
+                .job_id = job_id,
+                .label = tracker.label,
+                .call_id = tracker.call_id,
+            }) catch continue;
+        };
         if (agent.parent() != null and !agent.resume_on_restart and trackers.items.len == 0) continue;
         if (!self.load(agent)) continue;
         switch (agent.session.state) {
@@ -4575,13 +4577,33 @@ fn isBelow(agent: *const Node, above: *const Node) bool {
     return agent.loop.tree.isBelow(agent.number, above.number);
 }
 
-/// The active work of `owner` on `agent`.
-fn workOf(self: *Loop, owner: *const Node, agent: *const Node) ?*Core.Work {
-    for (self.works.items) |owned| {
-        if (!owned.joinable) continue;
-        if (std.mem.eql(u8, owned.owner, owner.id) and std.mem.eql(u8, owned.agent_id, agent.id)) return owned;
+/// The reply of the current work of `agent`. Creates it for the first owner
+/// or waiter.
+fn replyOf(self: *Loop, agent: *Node) Allocator.Error!*Core.Reply {
+    if (agent.reply) |reply| return reply;
+    const reply = try Core.Reply.create(self.core.gpa, self.core.io, agent.id);
+    agent.reply = reply;
+    return reply;
+}
+
+/// The tracker of `owner` for agent `number`: the one that tracks the busy
+/// agent, or a new one. The outcome holds a reference to the agent's reply.
+fn track(
+    self: *Loop,
+    owner: *const Node,
+    agent: *Node,
+    number: u32,
+    sending: *const Core.Sending,
+) Allocator.Error!Core.Sending.Outcome {
+    const reply = try self.replyOf(agent);
+    if (reply.trackerOf(owner.id)) |tracker| {
+        reply.retain();
+        return .{ .joined = tracker };
     }
-    return null;
+    const label = sending.label orelse try sending.arena.print("agent {d}", .{number});
+    const tracker = try reply.addTracker(owner.id, label, sending.call_id);
+    reply.retain();
+    return .{ .created = tracker };
 }
 
 fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
@@ -4646,31 +4668,21 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
     var outcome: Core.Sending.Outcome = .sent;
     if (wakes_target or !was_quiescent) {
         if (sender) |by| if (isBelow(target, by)) {
-            if (self.workOf(by, target)) |owned| {
-                owned.retain();
-                outcome = .{ .joined = owned };
-            } else {
-                const owned = Core.Work.create(self.core, by.id, target.id) catch return .{ .failed = "out of memory" };
-                self.works.append(gpa, owned) catch {
-                    owned.release();
-                    return .{ .failed = "out of memory" };
-                };
-                outcome = .{ .created = owned };
-            }
+            outcome = self.track(by, target, number, sending) catch return .{ .failed = "out of memory" };
         };
     }
 
     switch (sending.payload) {
         .text => |raw_text| {
             const text = gpa.dupe(u8, raw_text) catch {
-                self.cancelSendOutcome(outcome);
+                self.cancelSendOutcome(target, outcome);
                 return .{ .failed = "out of memory" };
             };
             const from: []const u8 = if (sender) |by|
                 if (by != target)
                     gpa.dupe(u8, by.id) catch {
                         gpa.free(text);
-                        self.cancelSendOutcome(outcome);
+                        self.cancelSendOutcome(target, outcome);
                         return .{ .failed = "out of memory" };
                     }
                 else
@@ -4680,24 +4692,22 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
             const prompt: provider.Prompt = .{ .text = text, .from = from };
             if (!self.enqueue(target, prompt)) {
                 prompt.deinit(gpa);
-                self.cancelSendOutcome(outcome);
+                self.cancelSendOutcome(target, outcome);
                 return failed("the queue of agent {d} is full", arena, .{number});
             }
-            if (outcome == .created) outcome.created.retain();
             self.prompted(target);
             if (sending.interrupt) _ = self.steer(target);
         },
         .event => |raw_event| {
             if (sentEvents(target) >= Core.max_events) {
-                self.cancelSendOutcome(outcome);
+                self.cancelSendOutcome(target, outcome);
                 return failed("the event list is full", arena, .{});
             }
             const given: provider.Event = .{ .source = raw_event.source, .text = raw_event.text };
             const copy = given.dupe(gpa) catch {
-                self.cancelSendOutcome(outcome);
+                self.cancelSendOutcome(target, outcome);
                 return .{ .failed = "out of memory" };
             };
-            if (outcome == .created) outcome.created.retain();
             self.deliverEvent(target, .{
                 .event = copy,
                 .run_if_idle = raw_event.run_if_idle,
@@ -4710,16 +4720,10 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
     return outcome;
 }
 
-fn cancelSendOutcome(self: *Loop, outcome: Core.Sending.Outcome) void {
-    switch (outcome) {
-        .joined => |owned| owned.release(),
-        .created => |owned| {
-            const popped = self.works.pop().?;
-            assert(popped == owned);
-            owned.release();
-        },
-        else => {},
-    }
+fn cancelSendOutcome(self: *Loop, target: *Node, outcome: Core.Sending.Outcome) void {
+    if (outcome == .created) target.reply.?.dropLastTracker(outcome.created);
+    outcome.release();
+    if (target.machine().quiescent()) self.finishWork(target);
 }
 
 /// Why `caller` may not run `kind` on `target`, or null when it may. A null
@@ -4759,7 +4763,7 @@ fn operate(self: *Loop, operation: *Core.Operation) void {
         return refuse(operation, arena.print("there is no agent {d}", .{number}) catch "there is no such agent");
     if (self.refusal(arena, caller, target, operation.kind)) |reason| return refuse(operation, reason);
     switch (operation.kind) {
-        .wait => self.startWait(operation, caller, target),
+        .wait => self.startWait(operation, target),
         .interrupt => {
             if (!isBusy(target)) {
                 operation.text = arena.print("agent {d} has no run", .{number}) catch "the agent has no run";
@@ -4787,7 +4791,7 @@ fn refuse(operation: *Core.Operation, reason: []const u8) void {
     operation.is_error = true;
 }
 
-fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *Node) void {
+fn startWait(self: *Loop, operation: *Core.Operation, target: *Node) void {
     const arena = operation.arena;
     if (target.machine().quiescent()) {
         if (!self.load(target)) return refuse(operation, "cannot read the history of the agent");
@@ -4802,16 +4806,9 @@ fn startWait(self: *Loop, operation: *Core.Operation, caller: ?*Node, target: *N
         operation.is_error = outcome.status != .completed;
         return;
     }
-    const owner = if (caller) |by| by.id else "";
-    const waited = Core.Work.create(self.core, owner, target.id) catch return refuse(operation, "out of memory");
-    waited.joinable = false;
-    waited.setJob(0);
-    self.works.append(self.core.gpa, waited) catch {
-        waited.release();
-        return refuse(operation, "out of memory");
-    };
-    waited.retain();
-    operation.work = waited;
+    const reply = self.replyOf(target) catch return refuse(operation, "out of memory");
+    reply.retain();
+    operation.reply = reply;
 }
 
 /// Takes the prompts out of the queue of `agent` for the caller of an
@@ -4958,6 +4955,8 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .sender = parent.id,
         .to = &.{child.number},
         .payload = .{ .text = spawn.task },
+        .label = spawn.label,
+        .call_id = spawn.call_id,
         .arena = spawn.arena,
     };
     spawn.send_outcome = self.sendOne(parent, child.number, &sending);
@@ -4989,29 +4988,13 @@ fn restoreChildren(self: *Loop) void {
 }
 
 fn restoreTrackers(self: *Loop, child: *Node, trackers: []const Journal.Restart.Tracker) void {
-    const core = self.core;
-    const gpa = core.gpa;
     for (trackers) |tracker| {
         const owner = self.agentWith(tracker.owner) orelse continue;
-        const owned = Core.Work.create(core, owner.id, child.id) catch continue;
-        owned.setMeta(tracker.label, tracker.call_id);
-        self.works.append(gpa, owned) catch {
-            owned.release();
-            continue;
-        };
-        owned.retain();
+        const reply = self.replyOf(child) catch continue;
+        if (reply.trackerOf(owner.id) != null) continue;
         const label = if (tracker.label.len > 0) tracker.label else child.title;
-        const job_id = core.jobs.startTask(
-            owner.id,
-            owned.taskWithId(tracker.job_id, label, tracker.call_id),
-        ) catch {
-            owned.setJob(0);
-            owned.release();
-            _ = self.works.pop();
-            owned.release();
-            continue;
-        };
-        owned.setJob(job_id);
+        const restored = reply.addTracker(owner.id, label, tracker.call_id) catch continue;
+        _ = restored.start(self.core, tracker.job_id) catch continue;
         if (!owner.machine().has_jobs) setFact(owner, .{ .jobs_running = true });
     }
 }
@@ -5078,6 +5061,7 @@ fn freeChild(self: *Loop, agent: *Node) void {
     assert(agent.parent() != null);
     assert(agent.activity_text == null);
     assert(agent.retry == null);
+    assert(agent.reply == null);
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
     for (agent.queued.items) |queued| queued.prompt.deinit(gpa);
@@ -5110,23 +5094,17 @@ fn setFact(agent: *Node, event: Agent.Event) void {
     assert(out.items.len == 0);
 }
 
-/// Completes the work that tracks `agent`, which is quiescent.
+/// Resolves the reply of `agent`, which is quiescent.
 fn finishWork(self: *Loop, agent: *Node) void {
-    var index: usize = 0;
-    while (index < self.works.items.len) {
-        const owned = self.works.items[index];
-        if (!std.mem.eql(u8, owned.agent_id, agent.id)) {
-            index += 1;
-            continue;
-        }
-        _ = self.works.orderedRemove(index);
-        if (owned.joinable) {
-            const job_id = owned.job_id.load(.acquire);
-            if (job_id != 0) self.core.jobs.markDelivering(job_id);
-        }
-        const outcome = workOutcome(self.core.gpa, agent);
-        owned.complete(outcome.status, outcome.header, outcome.reply);
+    const reply = agent.reply orelse return;
+    agent.reply = null;
+    for (reply.trackers.items) |tracker| {
+        const job_id = tracker.job_id.load(.acquire);
+        if (job_id != 0) self.core.jobs.markDelivering(job_id);
     }
+    const outcome = workOutcome(self.core.gpa, agent);
+    reply.resolve(outcome.status, outcome.header, outcome.reply);
+    reply.release();
 }
 
 fn load(self: *Loop, agent: *Node) bool {
@@ -5276,10 +5254,7 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     }
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
-    for (self.works.items) |owned| {
-        if (!std.mem.eql(u8, owned.agent_id, agent.id)) continue;
-        self.showWorkProgress(owned, "");
-    }
+    self.showTrackerProgress(agent, "");
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.run_started_ms = null;

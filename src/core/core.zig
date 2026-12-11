@@ -3033,136 +3033,96 @@ pub const Core = struct {
         return self.interruptFrom(arena, tool_ctx.metadata.agent_id orelse self.id, number, null);
     }
 
-    /// The work that an owner gave one of the agents below it. The loop
-    /// keeps it until the recipient is quiescent, then completes it. The
-    /// owner's job or blocking call waits for it.
-    pub const Work = struct {
-        core: *Core,
-        owner: []const u8,
+    /// The result of a busy agent's work, shared by everything that waits for
+    /// the agent to become quiescent. The loop resolves it once. Each holder
+    /// keeps a reference.
+    pub const Reply = struct {
+        gpa: std.mem.Allocator,
+        io: std.Io,
         agent_id: []const u8,
-        label: []const u8 = "",
-        call_id: []const u8 = "",
-        job_id: std.atomic.Value(u32) = .init(0),
-        /// Set once `job_id` is final. A job id of 0 means no job tracks it.
-        job_known: std.Io.Event = .unset,
-        /// Whether a later message from the owner joins it. False for a wait.
-        joinable: bool = true,
         lock: std.Io.Mutex = .init,
         refs: u32 = 1,
         done: Latch = .{},
         status: Jobs.Status = .completed,
         header: []const u8 = "",
-        reply: []const u8 = "",
-        body: tools.content.Body = &.{},
+        text: []const u8 = "",
+        /// The jobs that track the agent, one for each owner. Only the loop
+        /// reads or changes the list.
+        trackers: std.ArrayList(*Tracker) = .empty,
 
-        pub fn create(core: *Core, owner: []const u8, agent_id: []const u8) std.mem.Allocator.Error!*Work {
-            const self = try core.gpa.create(Work);
-            errdefer core.gpa.destroy(self);
-            const owner_copy = try core.gpa.dupe(u8, owner);
-            errdefer core.gpa.free(owner_copy);
-            self.* = .{
-                .core = core,
-                .owner = owner_copy,
-                .agent_id = try core.gpa.dupe(u8, agent_id),
-            };
+        pub fn create(gpa: std.mem.Allocator, io: std.Io, agent_id: []const u8) std.mem.Allocator.Error!*Reply {
+            const self = try gpa.create(Reply);
+            errdefer gpa.destroy(self);
+            self.* = .{ .gpa = gpa, .io = io, .agent_id = try gpa.dupe(u8, agent_id) };
             return self;
         }
 
-        pub fn retain(self: *Work) void {
-            const io = self.core.io;
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
+        pub fn retain(self: *Reply) void {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
             std.debug.assert(self.refs > 0);
             self.refs += 1;
         }
 
-        /// Stores the job label and call id for persistence across restart.
-        /// Must be called before `setJob`.
-        pub fn setMeta(self: *Work, label: []const u8, call_id: []const u8) void {
-            const gpa = self.core.gpa;
-            if (self.label.len > 0) {
-                gpa.free(self.label);
-                self.label = "";
-            }
-            if (self.call_id.len > 0) {
-                gpa.free(self.call_id);
-                self.call_id = "";
-            }
-            if (label.len > 0) self.label = gpa.dupe(u8, label) catch "";
-            if (call_id.len > 0) self.call_id = gpa.dupe(u8, call_id) catch "";
-        }
-
-        /// Sets the job that tracks the work, or 0 for none.
-        pub fn setJob(self: *Work, id: u32) void {
-            self.job_id.store(id, .release);
-            self.job_known.set(self.core.io);
-        }
-
-        pub fn jobId(self: *Work) u32 {
-            self.job_known.waitUncancelable(self.core.io);
-            return self.job_id.load(.acquire);
-        }
-
-        pub fn complete(
-            self: *Work,
-            status: Jobs.Status,
-            header: []const u8,
-            reply: []const u8,
-        ) void {
-            std.debug.assert(!self.done.isSet());
-            const core = self.core;
-            self.status = status;
-            self.header = header;
-            self.reply = reply;
-            self.done.set(core.io);
-            self.release();
-        }
-
-        pub fn release(self: *Work) void {
-            const core = self.core;
-            self.lock.lockUncancelable(core.io);
+        /// Frees the reply and its trackers when this was the last reference.
+        pub fn release(self: *Reply) void {
+            self.lock.lockUncancelable(self.io);
             std.debug.assert(self.refs > 0);
             self.refs -= 1;
             const last = self.refs == 0;
-            self.lock.unlock(core.io);
+            self.lock.unlock(self.io);
             if (!last) return;
-            core.gpa.free(self.owner);
-            core.gpa.free(self.agent_id);
-            if (self.label.len > 0) core.gpa.free(self.label);
-            if (self.call_id.len > 0) core.gpa.free(self.call_id);
-            if (self.header.len > 0) core.gpa.free(self.header);
-            if (self.reply.len > 0) core.gpa.free(self.reply);
-            tools.content.deinitBody(core.gpa, self.body);
-            core.gpa.destroy(self);
+            const gpa = self.gpa;
+            for (self.trackers.items) |tracker| tracker.destroy(gpa);
+            self.trackers.deinit(gpa);
+            gpa.free(self.agent_id);
+            if (self.header.len > 0) gpa.free(self.header);
+            if (self.text.len > 0) gpa.free(self.text);
+            gpa.destroy(self);
         }
 
-        /// Blocks until the work completes. If `abort` is set first, stops
-        /// the recipient and waits for it to wind down.
-        pub fn wait(self: *Work, abort: *Latch) void {
-            const io = self.core.io;
-            var wake: std.Io.Event = .unset;
-            var on_done: Latch.Listener = .{ .event = &wake };
-            var on_abort: Latch.Listener = .{ .event = &wake };
-            self.done.listen(io, &on_done);
-            defer self.done.unlisten(io, &on_done);
-            abort.listen(io, &on_abort);
-            defer abort.unlisten(io, &on_abort);
+        /// Sets the result and wakes the waiters. Takes `header` and `text`.
+        pub fn resolve(self: *Reply, status: Jobs.Status, header: []const u8, text: []const u8) void {
+            std.debug.assert(!self.done.isSet());
+            self.status = status;
+            self.header = header;
+            self.text = text;
+            self.done.set(self.io);
+        }
 
-            var interrupted = false;
-            while (!self.done.isSet()) {
-                if (!interrupted and abort.isSet()) {
-                    interrupted = true;
-                    self.core.stopAgent(self.agent_id);
-                }
-                wake.waitUncancelable(io);
-                wake.reset();
+        /// The tracker of `owner`, if one tracks the agent.
+        pub fn trackerOf(self: *const Reply, owner: []const u8) ?*Tracker {
+            for (self.trackers.items) |tracker| {
+                if (std.mem.eql(u8, tracker.owner, owner)) return tracker;
             }
+            return null;
         }
 
-        /// Blocks until the work completes or `abort`/`cancel` is set. True when
-        /// it completed.
-        pub fn waitDone(self: *Work, abort: *const Latch, cancel: ?*const Latch) bool {
-            const io = self.core.io;
+        /// Adds a tracker for `owner`. Its job starts later.
+        pub fn addTracker(
+            self: *Reply,
+            owner: []const u8,
+            label: []const u8,
+            call_id: []const u8,
+        ) std.mem.Allocator.Error!*Tracker {
+            std.debug.assert(self.trackerOf(owner) == null);
+            try self.trackers.ensureUnusedCapacity(self.gpa, 1);
+            const tracker = try Tracker.create(self, owner, label, call_id);
+            self.trackers.appendAssumeCapacity(tracker);
+            return tracker;
+        }
+
+        /// Removes `tracker`, the last one added. Its job never started.
+        pub fn dropLastTracker(self: *Reply, tracker: *Tracker) void {
+            std.debug.assert(self.trackers.pop().? == tracker);
+            std.debug.assert(!tracker.job_known.isSet());
+            tracker.destroy(self.gpa);
+        }
+
+        /// Blocks until the reply is resolved or `abort` or `cancel` is set.
+        /// Returns true when it was resolved.
+        pub fn waitDone(self: *Reply, abort: *const Latch, cancel: ?*const Latch) bool {
+            const io = self.io;
             var wake: std.Io.Event = .unset;
             var on_done: Latch.Listener = .{ .event = &wake };
             var on_abort: Latch.Listener = .{ .event = &wake };
@@ -3179,49 +3139,127 @@ pub const Core = struct {
             }
             return self.done.isSet();
         }
+    };
 
-        /// The job that tracks the work, for `Jobs.startTask`.
-        pub fn task(self: *Work, label: []const u8, call_id: []const u8) Jobs.Task {
-            return self.taskWithId(null, label, call_id);
+    /// The state of a job that tracks an agent for its owner. Its reply owns
+    /// it. Stopping the job stops the agent.
+    pub const Tracker = struct {
+        reply: *Reply,
+        owner: []const u8,
+        label: []const u8,
+        call_id: []const u8,
+        job_id: std.atomic.Value(u32) = .init(0),
+        /// Set once `job_id` is final. A job id of 0 means no job started.
+        job_known: std.Io.Event = .unset,
+        body: tools.content.Body = &.{},
+
+        fn create(
+            reply: *Reply,
+            owner: []const u8,
+            label: []const u8,
+            call_id: []const u8,
+        ) std.mem.Allocator.Error!*Tracker {
+            const gpa = reply.gpa;
+            const self = try gpa.create(Tracker);
+            errdefer gpa.destroy(self);
+            const owner_copy = try gpa.dupe(u8, owner);
+            errdefer gpa.free(owner_copy);
+            const label_copy = try gpa.dupe(u8, label);
+            errdefer gpa.free(label_copy);
+            self.* = .{
+                .reply = reply,
+                .owner = owner_copy,
+                .label = label_copy,
+                .call_id = try gpa.dupe(u8, call_id),
+            };
+            return self;
         }
 
-        /// The job that tracks the work, preserving `id` when non-null.
-        pub fn taskWithId(self: *Work, id: ?u32, label: []const u8, call_id: []const u8) Jobs.Task {
-            return .{
+        fn destroy(self: *Tracker, gpa: std.mem.Allocator) void {
+            gpa.free(self.owner);
+            gpa.free(self.label);
+            gpa.free(self.call_id);
+            tools.content.deinitBody(gpa, self.body);
+            gpa.destroy(self);
+        }
+
+        /// Sets the job that tracks the agent, or 0 for none.
+        pub fn setJob(self: *Tracker, id: u32) void {
+            self.job_id.store(id, .release);
+            self.job_known.set(self.reply.io);
+        }
+
+        /// The job id, once it is final.
+        pub fn jobId(self: *Tracker) u32 {
+            self.job_known.waitUncancelable(self.reply.io);
+            return self.job_id.load(.acquire);
+        }
+
+        /// Starts the tracking job for the owner, with job id `id` when it is
+        /// not null. Sets the job id to 0 when the job cannot start.
+        pub fn start(self: *Tracker, core: *Core, id: ?u32) Jobs.Error!u32 {
+            self.reply.retain();
+            const state = core.gpa.create(Job) catch {
+                self.reply.release();
+                self.setJob(0);
+                return error.OutOfMemory;
+            };
+            state.* = .{ .core = core, .tracker = self };
+            const job_id = core.jobs.startTask(self.owner, .{
                 .id = id,
                 .agent_tracker = true,
                 .tool = tools.agent.tool_name,
-                .label = label,
-                .call_id = call_id,
-                .started = std.Io.Clock.awake.now(self.core.io),
-                .state = self,
-                .run = runJob,
-                .deinit = deinitJob,
+                .label = self.label,
+                .call_id = self.call_id,
+                .started = std.Io.Clock.awake.now(core.io),
+                .state = state,
+                .run = Job.run,
+                .deinit = Job.deinit,
+            }) catch |err| {
+                core.gpa.destroy(state);
+                self.reply.release();
+                self.setJob(0);
+                return err;
             };
+            self.setJob(job_id);
+            return job_id;
         }
 
-        fn runJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
-            const self: *Work = @ptrCast(@alignCast(raw));
-            self.wait(handle.abort());
-            if (self.status == .completed and self.reply.len > 0) {
-                var body_arena: std.heap.ArenaAllocator = .init(self.core.gpa);
-                defer body_arena.deinit();
-                if (tools.content.markdownBody(body_arena.allocator(), self.reply)) |md_body| {
-                    self.body = tools.content.dupeBody(self.core.gpa, md_body) catch &.{};
-                } else |_| {}
+        const Job = struct {
+            core: *Core,
+            tracker: *Tracker,
+
+            fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+                const self: *Job = @ptrCast(@alignCast(raw));
+                const tracker = self.tracker;
+                const reply = tracker.reply;
+                var never: Latch = .{};
+                if (!reply.waitDone(handle.abort(), null)) {
+                    self.core.stopAgent(reply.agent_id);
+                    _ = reply.waitDone(&never, null);
+                }
+                if (reply.status == .completed and reply.text.len > 0) {
+                    var body_arena: std.heap.ArenaAllocator = .init(self.core.gpa);
+                    defer body_arena.deinit();
+                    if (tools.content.markdownBody(body_arena.allocator(), reply.text)) |md_body| {
+                        tracker.body = tools.content.dupeBody(self.core.gpa, md_body) catch &.{};
+                    } else |_| {}
+                }
+                return .{
+                    .status = reply.status,
+                    .text = reply.text,
+                    .body = tracker.body,
+                    .event_header = if (reply.header.len > 0) reply.header else null,
+                };
             }
-            return .{
-                .status = self.status,
-                .text = self.reply,
-                .body = self.body,
-                .event_header = if (self.header.len > 0) self.header else null,
-            };
-        }
 
-        fn deinitJob(_: std.mem.Allocator, _: std.Io, raw: *anyopaque) void {
-            const self: *Work = @ptrCast(@alignCast(raw));
-            self.release();
-        }
+            fn deinit(gpa: std.mem.Allocator, _: std.Io, raw: *anyopaque) void {
+                const self: *Job = @ptrCast(@alignCast(raw));
+                const reply = self.tracker.reply;
+                gpa.destroy(self);
+                reply.release();
+            }
+        };
     };
 
     pub const Spawned = struct {
@@ -3546,27 +3584,20 @@ pub const Core = struct {
             .payload = payload,
             .interrupt = interrupt,
             .allow_self = allow_self,
+            .call_id = call_id,
             .arena = arena,
         };
         if (self.postEvent(.{ .send = &sending })) sending.answered.waitUncancelable(self.io);
         if (sending.failure) |failure| return tools.plainResult(arena, failure, true);
-        return self.reportSent(call_id, arena, &sending) catch
+        return self.reportSent(arena, &sending) catch
             tools.plainResult(arena, "the message ran out of memory", true);
     }
 
-    fn reportSent(
-        self: *Core,
-        call_id: []const u8,
-        arena: std.mem.Allocator,
-        sending: *const Sending,
-    ) !tools.Result {
+    fn reportSent(self: *Core, arena: std.mem.Allocator, sending: *const Sending) !tools.Result {
         std.debug.assert(sending.lines.len > 0);
-        defer for (sending.lines) |line| switch (line.outcome) {
-            .created, .joined => |work| work.release(),
-            else => {},
-        };
+        defer for (sending.lines) |line| line.outcome.release();
         for (sending.lines) |line| switch (line.outcome) {
-            .created => |work| self.startWork(call_id, arena, work, line.number),
+            .created => |tracker| _ = tracker.start(self, null) catch 0,
             else => {},
         };
         const details = try arena.alloc(tools.agent.RecipientResult, sending.lines.len);
@@ -3586,8 +3617,8 @@ pub const Core = struct {
                     try writer.print("sent to agent {d}", .{line.number});
                     detail.* = .{ .number = line.number, .agent = agent_id, .sent = true };
                 },
-                .created, .joined => |work| {
-                    const job = work.jobId();
+                .created, .joined => |tracker| {
+                    const job = tracker.jobId();
                     if (job == 0) {
                         try writer.print("sent to agent {d}; no job tracks it", .{line.number});
                     } else {
@@ -3615,19 +3646,6 @@ pub const Core = struct {
             .{ .emit_null_optional_fields = false },
         ) catch "";
         return result;
-    }
-
-    /// Starts the job that tracks `work` for its owner. Caller keeps its own reference to `work`.
-    fn startWork(self: *Core, call_id: []const u8, arena: std.mem.Allocator, work: *Work, number: u32) void {
-        const label = arena.print("agent {d}", .{number}) catch "agent";
-        work.setMeta(label, call_id);
-        work.retain();
-        const job_id = self.jobs.startTask(work.owner, work.task(label, call_id)) catch {
-            work.setJob(0);
-            work.release();
-            return;
-        };
-        work.setJob(job_id);
     }
 
     /// Sends `text` from `caller` (an agent id, or null for the user) to `to`,
@@ -3681,16 +3699,16 @@ pub const Core = struct {
     ) tools.Result {
         var operation: Operation = .{ .kind = .wait, .caller = caller, .number = number, .arena = arena };
         self.operate(&operation);
-        const work = operation.work orelse return tools.plainResult(arena, operation.text, operation.is_error);
-        defer work.release();
-        if (!work.waitDone(abort, cancel)) {
+        const reply = operation.reply orelse return tools.plainResult(arena, operation.text, operation.is_error);
+        defer reply.release();
+        if (!reply.waitDone(abort, cancel)) {
             const text = arena.print("the wait ended before agent {d} was quiescent", .{number}) catch
                 "the wait ended before the agent was quiescent";
             return tools.plainResult(arena, text, true);
         }
-        const text = workText(arena, work.header, work.reply) catch
+        const text = workText(arena, reply.header, reply.text) catch
             return tools.plainResult(arena, "out of memory", true);
-        return tools.plainResult(arena, text, work.status != .completed);
+        return tools.plainResult(arena, text, reply.status != .completed);
     }
 
     /// Ends the run of the agent `number` as `caller` (an agent id, or null
@@ -3751,9 +3769,9 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         text: []const u8 = "",
         is_error: bool = false,
-        /// For a wait on an agent that is not quiescent: the work to wait
-        /// for. The operation holds a reference.
-        work: ?*Work = null,
+        /// For a wait on an agent that is not quiescent: its reply. The
+        /// operation holds a reference.
+        reply: ?*Reply = null,
         answered: std.Io.Event = .unset,
 
         pub const Kind = enum { wait, interrupt, stop };
@@ -3767,6 +3785,10 @@ pub const Core = struct {
         payload: Payload,
         interrupt: bool = false,
         allow_self: bool = false,
+        /// The label of a job that starts to track a recipient. Null for
+        /// "agent N".
+        label: ?[]const u8 = null,
+        call_id: []const u8 = "",
         arena: std.mem.Allocator,
         /// One line for each recipient, in the order of `to`.
         lines: []const Line = &.{},
@@ -3790,13 +3812,22 @@ pub const Core = struct {
 
         pub const Line = struct { number: u32, outcome: Outcome };
 
+        /// A tracker outcome holds a reference to the tracker's reply.
         pub const Outcome = union(enum) {
             sent,
-            /// New work for the sender. Its job is for the sender to start.
-            created: *Work,
-            /// Work of the sender that was active. The line holds a reference.
-            joined: *Work,
+            /// A new tracker of the sender. Its job is for the sender to start.
+            created: *Tracker,
+            /// The sender's tracker of a busy recipient.
+            joined: *Tracker,
             failed: []const u8,
+
+            /// Releases the reference to the tracker's reply.
+            pub fn release(self: Outcome) void {
+                switch (self) {
+                    .created, .joined => |tracker| tracker.reply.release(),
+                    .sent, .failed => {},
+                }
+            }
         };
     };
 
@@ -3821,13 +3852,16 @@ pub const Core = struct {
             session.destroy();
             return .{ .err = "not run: maximum running jobs reached" };
         }
-        var spawned: Spawn = .{ .session = session, .task = task, .arena = arena };
-        if (self.registerChild(arena, &spawned)) |err| return .{ .err = err };
-        defer switch (spawned.send_outcome) {
-            .created, .joined => |work| work.release(),
-            else => {},
+        var spawned: Spawn = .{
+            .session = session,
+            .task = task,
+            .label = label,
+            .call_id = call_id,
+            .arena = arena,
         };
-        const work = switch (spawned.send_outcome) {
+        if (self.registerChild(arena, &spawned)) |err| return .{ .err = err };
+        defer spawned.send_outcome.release();
+        const tracker = switch (spawned.send_outcome) {
             .created => |created| created,
             .joined => |existing| {
                 const job_id = existing.jobId();
@@ -3836,19 +3870,14 @@ pub const Core = struct {
             .sent => return .{ .ok = .{ .agent = agent_id, .number = number, .job = null } },
             .failed => |reason| return .{ .err = reason },
         };
-
-        work.setMeta(label, call_id);
-        work.retain();
-        const job_id = self.jobs.startTask(caller_id, work.task(label, call_id)) catch |err| {
-            work.setJob(0);
+        std.debug.assert(std.mem.eql(u8, tracker.owner, caller_id));
+        const job_id = tracker.start(self, null) catch |err| {
             self.stopAgent(agent_id);
-            work.release();
             return .{ .err = switch (err) {
                 error.TooManyJobs => "not run: maximum running jobs reached",
                 else => "cannot start a job for the child agent",
             } };
         };
-        work.setJob(job_id);
         return .{ .ok = .{ .agent = agent_id, .number = number, .job = job_id } };
     }
 
@@ -4019,6 +4048,9 @@ pub const Core = struct {
     pub const Spawn = struct {
         session: *Session,
         task: []const u8,
+        /// The label of the job that tracks the child.
+        label: []const u8,
+        call_id: []const u8,
         arena: std.mem.Allocator,
         outcome: Outcome = .stopping,
         send_outcome: Sending.Outcome = .{ .failed = "not run: jig is stopping" },
@@ -24310,4 +24342,40 @@ test "random requests and model replies get one response each and leave no run r
         "\x05\x00\x00\x00\x01\x02",
         "\xff\xff\xff\xff\xff\xff\xff\xff",
     } });
+}
+
+test "a reply gives every waiter the same result" {
+    const reply = try Core.Reply.create(testing.allocator, testing.io, "agent");
+    reply.retain();
+    reply.retain();
+    reply.resolve(.completed, try testing.allocator.dupe(u8, "header"), try testing.allocator.dupe(u8, "text"));
+    var never: Latch = .{};
+    for (0..2) |_| {
+        try testing.expect(reply.waitDone(&never, null));
+        try testing.expectEqual(Jobs.Status.completed, reply.status);
+        try testing.expectEqualStrings("header", reply.header);
+        try testing.expectEqualStrings("text", reply.text);
+        reply.release();
+    }
+    reply.release();
+}
+
+test "a wait on a reply ends when its waiter aborts" {
+    const reply = try Core.Reply.create(testing.allocator, testing.io, "agent");
+    defer reply.release();
+    var abort: Latch = .{};
+    abort.set(testing.io);
+    try testing.expect(!reply.waitDone(&abort, null));
+}
+
+test "a reply frees its trackers with its last reference" {
+    const reply = try Core.Reply.create(testing.allocator, testing.io, "agent");
+    const first = try reply.addTracker("owner", "agent 1", "call");
+    _ = try reply.addTracker("other", "", "");
+    try testing.expectEqual(first, reply.trackerOf("owner").?);
+    try testing.expectEqual(null, reply.trackerOf("nobody"));
+    reply.retain();
+    reply.resolve(.stopped, "", "");
+    reply.release();
+    reply.release();
 }
