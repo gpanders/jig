@@ -5998,7 +5998,9 @@ pub const Tui = struct {
         defer self.dialogs.open.unlockPointers();
         self.screen.dialogs = &self.dialogs;
         self.screen.info = &self.info;
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        var stack_buf: [2048]u8 = undefined;
+        var fba: std.heap.BufferFirstAllocator = .init(&stack_buf, self.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(fba.allocator());
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const placed = try self.placementIn(arena, win.width, win.height);
@@ -12732,6 +12734,36 @@ test "Tui.run keeps its event queue open after IncompatibleCore so fallback can 
     const outcome = try tui.run(good.sink());
     try testing.expectEqual(.core_failed, outcome);
     try testing.expectEqual(1, good.count(.attach));
+}
+
+test "steady-state Tui.draw makes zero heap allocations" {
+    const CountingAllocator = @import("../base/CountingAllocator.zig");
+    var counting = CountingAllocator.init(testing.allocator);
+    const gpa = counting.allocator();
+    const tui = try Tui.init(gpa, testing.io);
+    defer tui.deinit();
+    tui.width = 80;
+    tui.height = 24;
+    tui.pane.feed.transcript.apply(.{ .reply = .{ .time = 1, .thinking = "", .text = try gpa.dupe(u8, "world") } });
+
+    var screen = try vaxis.Screen.init(testing.allocator, .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(testing.allocator);
+    const win: vaxis.Window = .{
+        .x_off = 0,
+        .y_off = 0,
+        .parent_x_off = 0,
+        .parent_y_off = 0,
+        .width = 80,
+        .height = 24,
+        .screen = &screen,
+    };
+
+    try tui.draw(win);
+    try tui.draw(win);
+    const before = counting.counts();
+    try tui.draw(win);
+    const after = counting.counts();
+    try testing.expectEqual(@as(u64, 0), after.allocations - before.allocations);
 }
 
 test "tui.session_info requests the agent's status and shows its details with copy buttons" {
