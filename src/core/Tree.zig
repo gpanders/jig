@@ -1,6 +1,6 @@
 //! The agents of one core. Each agent has a number, a parent and a state
-//! machine. The root is agent 0 and has no parent. Agents stay in the tree
-//! until the core ends.
+//! machine. The root is agent 0. The user is above the root, so every agent is
+//! below the user. Agents stay in the tree until the core ends.
 
 const std = @import("std");
 
@@ -9,112 +9,299 @@ const Agent = @import("Agent.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-const Tree = @This();
-
-root: Agent,
-/// Every agent but the root, sorted by number.
-children: std.ArrayList(Entry) = .empty,
-
-const Entry = struct {
-    number: u32,
-    parent: u32,
-    machine: Agent = .{},
+/// The limits on the agents of a tree. Null means no limit.
+pub const Limits = struct {
+    /// The most children that may be busy at once.
+    agents: ?u32 = null,
+    /// The greatest depth of an agent. The root's depth is 0.
+    depth: ?u32 = null,
 };
 
-/// A tree with only the root. Each agent retries a request at most
-/// `max_retries` times.
-pub fn init(max_retries: u8) Tree {
-    return .{ .root = .{ .max_retries = max_retries } };
-}
+pub const Spawned = enum {
+    started,
+    /// As many children as `Limits.agents` allows are busy.
+    agent_limit,
+    /// The new agent would be deeper than `Limits.depth` allows.
+    depth_limit,
+};
 
-pub fn deinit(self: *Tree, gpa: Allocator) void {
-    self.children.deinit(gpa);
-    self.* = undefined;
-}
+/// A tree of agents. Each agent holds a `Node`, which the tree stores and
+/// returns but never reads.
+pub fn Tree(comptime Node: type) type {
+    return struct {
+        root: Entry,
+        /// Every agent but the root, sorted by number.
+        children: std.ArrayList(Entry) = .empty,
 
-/// Makes room for one more agent.
-pub fn reserve(self: *Tree, gpa: Allocator) Allocator.Error!void {
-    try self.children.ensureUnusedCapacity(gpa, 1);
-}
+        const Self = @This();
 
-/// Adds agent `number` below agent `above`. It retries a request at most
-/// `max_retries` times. Needs the room that `reserve` makes.
-pub fn add(self: *Tree, number: u32, above: u32, max_retries: u8) void {
-    assert(number != 0);
-    assert(above == 0 or self.find(above) != null);
-    const at = std.sort.lowerBound(Entry, self.children.items, number, orderEntry);
-    assert(at == self.children.items.len or self.children.items[at].number != number);
-    self.children.insertAssumeCapacity(at, .{
-        .number = number,
-        .parent = above,
-        .machine = .{ .max_retries = max_retries },
-    });
-}
+        const Entry = struct {
+            number: u32,
+            parent: ?u32,
+            machine: Agent,
+            node: Node,
+        };
 
-/// The state machine of agent `number`.
-pub fn agent(self: *const Tree, number: u32) *const Agent {
-    if (number == 0) return &self.root;
-    return &self.children.items[self.find(number).?].machine;
-}
+        /// A tree with only the root, which holds `root`. The root retries a
+        /// request at most `max_retries` times.
+        pub fn init(root: Node, max_retries: u8) Self {
+            return .{ .root = .{
+                .number = 0,
+                .parent = null,
+                .machine = .{ .max_retries = max_retries },
+                .node = root,
+            } };
+        }
 
-/// The number of the agent that started agent `number`. Null for the root.
-pub fn parent(self: *const Tree, number: u32) ?u32 {
-    if (number == 0) return null;
-    return self.children.items[self.find(number).?].parent;
-}
+        pub fn deinit(self: *Self, gpa: Allocator) void {
+            self.children.deinit(gpa);
+            self.* = undefined;
+        }
 
-/// Advances agent `number` through `event` and appends its commands to `out`.
-pub fn handle(self: *Tree, number: u32, event: Agent.Event, out: *Agent.Commands) void {
-    self.machine(number).handle(event, out);
-}
+        /// Makes room for one more agent.
+        pub fn reserve(self: *Self, gpa: Allocator) Allocator.Error!void {
+            try self.children.ensureUnusedCapacity(gpa, 1);
+        }
 
-fn machine(self: *Tree, number: u32) *Agent {
-    if (number == 0) return &self.root;
-    return &self.children.items[self.find(number).?].machine;
-}
+        /// Adds agent `number`, which holds `held`, below agent `above`, unless
+        /// `limits` refuse it. The agent retries a request at most
+        /// `max_retries` times. Needs the room that `reserve` makes.
+        pub fn spawn(self: *Self, number: u32, above: u32, held: Node, limits: Limits, max_retries: u8) Spawned {
+            if (limits.depth) |limit| if (self.depth(above) >= limit) return .depth_limit;
+            if (self.atAgentLimit(limits)) return .agent_limit;
+            self.add(number, above, held, max_retries);
+            return .started;
+        }
 
-fn find(self: *const Tree, number: u32) ?usize {
-    return std.sort.binarySearch(Entry, self.children.items, number, orderEntry);
-}
+        /// Adds agent `number`, which holds `held`, below agent `above`
+        /// without checking limits. Needs the room that `reserve` makes.
+        pub fn restore(self: *Self, number: u32, above: u32, held: Node, max_retries: u8) void {
+            self.add(number, above, held, max_retries);
+        }
 
-fn orderEntry(number: u32, entry: Entry) std.math.Order {
-    return std.math.order(number, entry.number);
+        /// Whether as many children as `limits` allow are busy.
+        pub fn atAgentLimit(self: *const Self, limits: Limits) bool {
+            const limit = limits.agents orelse return false;
+            return self.busyChildren() >= limit;
+        }
+
+        /// The number of agents other than the root that are not quiescent.
+        pub fn busyChildren(self: *const Self) u32 {
+            var busy: u32 = 0;
+            for (self.children.items) |*child| busy += @intFromBool(!child.machine.quiescent());
+            return busy;
+        }
+
+        /// The number of agents other than the root.
+        pub fn count(self: *const Self) u32 {
+            return @intCast(self.children.items.len);
+        }
+
+        /// The node of agent `number`.
+        pub fn node(self: *const Self, number: u32) Node {
+            return self.entry(number).node;
+        }
+
+        /// The state machine of agent `number`.
+        pub fn agent(self: *const Self, number: u32) *const Agent {
+            return &self.entry(number).machine;
+        }
+
+        /// The number of the agent that started agent `number`. Null for the
+        /// root.
+        pub fn parent(self: *const Self, number: u32) ?u32 {
+            return self.entry(number).parent;
+        }
+
+        /// The number of agents above agent `number`.
+        pub fn depth(self: *const Self, number: u32) u32 {
+            var result: u32 = 0;
+            var each = self.parent(number);
+            while (each) |above| : (each = self.parent(above)) result += 1;
+            return result;
+        }
+
+        /// Whether agent `number` is below `above`. A null `above` is the user,
+        /// who is above every agent.
+        pub fn isBelow(self: *const Self, number: u32, above: ?u32) bool {
+            const ancestor = above orelse return true;
+            var each = self.parent(number);
+            while (each) |candidate| : (each = self.parent(candidate)) {
+                if (candidate == ancestor) return true;
+            }
+            return false;
+        }
+
+        /// Advances agent `number` through `event` and appends its commands
+        /// to `out`.
+        pub fn handle(self: *Self, number: u32, event: Agent.Event, out: *Agent.Commands) void {
+            self.entryMut(number).machine.handle(event, out);
+        }
+
+        /// The nodes of every agent, the root first, then by number.
+        pub fn iterate(self: *const Self) Iterator {
+            return .{ .tree = self, .index = 0 };
+        }
+
+        /// The nodes of every agent but the root, by number.
+        pub fn iterateChildren(self: *const Self) Iterator {
+            return .{ .tree = self, .index = 1 };
+        }
+
+        /// Guards against adding agents while their entries are borrowed.
+        pub fn lockPointers(self: *Self) void {
+            self.children.lockPointers();
+        }
+
+        pub fn unlockPointers(self: *Self) void {
+            self.children.unlockPointers();
+        }
+
+        pub const Iterator = struct {
+            tree: *const Self,
+            index: usize,
+
+            pub fn next(self: *Iterator) ?Node {
+                const at = self.index;
+                if (at == 0) {
+                    self.index = 1;
+                    return self.tree.root.node;
+                }
+                if (at > self.tree.children.items.len) return null;
+                self.index += 1;
+                return self.tree.children.items[at - 1].node;
+            }
+        };
+
+        fn add(self: *Self, number: u32, above: u32, held: Node, max_retries: u8) void {
+            assert(number != 0);
+            assert(above == 0 or self.find(above) != null);
+            const at = std.sort.lowerBound(Entry, self.children.items, number, orderEntry);
+            assert(at == self.children.items.len or self.children.items[at].number != number);
+            self.children.insertAssumeCapacity(at, .{
+                .number = number,
+                .parent = above,
+                .machine = .{ .max_retries = max_retries },
+                .node = held,
+            });
+        }
+
+        fn entry(self: *const Self, number: u32) *const Entry {
+            if (number == 0) return &self.root;
+            return &self.children.items[self.find(number).?];
+        }
+
+        fn entryMut(self: *Self, number: u32) *Entry {
+            if (number == 0) return &self.root;
+            return &self.children.items[self.find(number).?];
+        }
+
+        fn find(self: *const Self, number: u32) ?usize {
+            return std.sort.binarySearch(Entry, self.children.items, number, orderEntry);
+        }
+
+        fn orderEntry(number: u32, each: Entry) std.math.Order {
+            return std.math.order(number, each.number);
+        }
+    };
 }
 
 const testing = std.testing;
 
-test "agents are found by number whatever order they were added in" {
-    var tree: Tree = .init(3);
-    defer tree.deinit(testing.allocator);
+const Test = Tree(u8);
+
+fn spawnBusy(tree: *Test, number: u32, above: u32, limits: Limits) !Spawned {
     try tree.reserve(testing.allocator);
-    tree.add(2, 0, 3);
-    try tree.reserve(testing.allocator);
-    tree.add(1, 0, 3);
-    try tree.reserve(testing.allocator);
-    tree.add(3, 2, 3);
-    try testing.expectEqual(null, tree.parent(0));
-    try testing.expectEqual(0, tree.parent(1));
-    try testing.expectEqual(0, tree.parent(2));
-    try testing.expectEqual(2, tree.parent(3));
+    const spawned = tree.spawn(number, above, @intCast(number), limits, 3);
+    if (spawned == .started) {
+        var buffer: [Agent.max_commands]Agent.Command = undefined;
+        var out: Agent.Commands = .initBuffer(&buffer);
+        tree.handle(number, .{ .prompted = 1 }, &out);
+    }
+    return spawned;
 }
 
 test "the root takes no heap memory" {
-    var tree: Tree = .init(3);
+    var tree: Test = .init(0, 3);
     defer tree.deinit(testing.failing_allocator);
-    try testing.expect(tree.agent(0).quiescent());
+    try testing.expectEqual(0, tree.node(0));
     try testing.expectEqual(null, tree.parent(0));
+    try testing.expect(tree.agent(0).quiescent());
+}
+
+test "agents are found by number whatever order they were added in" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 2, 0, .{});
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 3, 2, .{});
+    try testing.expectEqual(0, tree.parent(2));
+    try testing.expectEqual(2, tree.parent(3));
+    try testing.expectEqual(3, tree.node(3));
+    var each = tree.iterate();
+    for ([_]u8{ 0, 1, 2, 3 }) |expected| try testing.expectEqual(expected, each.next().?);
+    try testing.expectEqual(null, each.next());
 }
 
 test "an event advances only the state machine of the agent it names" {
-    var tree: Tree = .init(3);
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    try testing.expect(tree.agent(1).busy());
+    try testing.expect(tree.agent(0).quiescent());
+}
+
+test "the user is above every agent, and an agent is below only its ancestors" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 2, 1, .{});
+    _ = try spawnBusy(&tree, 3, 0, .{});
+    for ([_]u32{ 0, 1, 2, 3 }) |number| try testing.expect(tree.isBelow(number, null));
+    try testing.expect(tree.isBelow(2, 0));
+    try testing.expect(tree.isBelow(2, 1));
+    try testing.expect(!tree.isBelow(1, 1));
+    try testing.expect(!tree.isBelow(1, 2));
+    try testing.expect(!tree.isBelow(2, 3));
+    try testing.expect(!tree.isBelow(0, 1));
+}
+
+test "an agent's depth is the number of agents above it" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 2, 1, .{});
+    try testing.expectEqual(0, tree.depth(0));
+    try testing.expectEqual(1, tree.depth(1));
+    try testing.expectEqual(2, tree.depth(2));
+}
+
+test "a spawn below an agent at the depth limit is refused" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(.started, try spawnBusy(&tree, 1, 0, .{ .depth = 1 }));
+    try testing.expectEqual(.depth_limit, try spawnBusy(&tree, 2, 1, .{ .depth = 1 }));
+    try testing.expectEqual(1, tree.count());
+}
+
+test "a spawn is refused while as many children as the agent limit are busy" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(.started, try spawnBusy(&tree, 1, 0, .{ .agents = 2 }));
+    try testing.expectEqual(.started, try spawnBusy(&tree, 2, 1, .{ .agents = 2 }));
+    try testing.expect(tree.atAgentLimit(.{ .agents = 2 }));
+    try testing.expectEqual(.agent_limit, try spawnBusy(&tree, 3, 0, .{ .agents = 2 }));
+    try testing.expect(!tree.atAgentLimit(.{ .agents = 3 }));
+    try testing.expect(!tree.atAgentLimit(.{}));
+}
+
+test "a restored agent is added without checking limits" {
+    var tree: Test = .init(0, 3);
     defer tree.deinit(testing.allocator);
     try tree.reserve(testing.allocator);
-    tree.add(1, 0, 3);
-    var buffer: [Agent.max_commands]Agent.Command = undefined;
-    var out: Agent.Commands = .initBuffer(&buffer);
-    tree.handle(1, .{ .prompted = 1 }, &out);
-    try testing.expect(out.items.len > 0);
-    try testing.expect(tree.agent(1).busy());
-    try testing.expect(!tree.agent(0).busy());
-    try testing.expect(tree.agent(0).quiescent());
+    tree.restore(1, 0, 1, 3);
+    try tree.reserve(testing.allocator);
+    tree.restore(2, 1, 2, 3);
+    try testing.expectEqual(2, tree.depth(2));
+    try testing.expectEqual(2, tree.count());
 }

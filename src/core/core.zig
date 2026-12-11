@@ -3253,10 +3253,6 @@ pub const Core = struct {
 
     fn createChildSession(self: *Core, arena: std.mem.Allocator, opts: ChildSessionOptions) ChildSession {
         const out_of_memory = "the child agent ran out of memory";
-        const limits = self.currentLimits();
-        if (limits.depth) |limit| {
-            if (opts.depth >= limit) return .{ .err = "not run: maximum agent depth reached" };
-        }
         var above = (opts.parent.agent orelse if (opts.place.agents) |set| set.root() else &agents.default).*;
         if (opts.parent.model) |name| above.model = name;
         if (opts.parent.thinking) |text| {
@@ -3305,6 +3301,10 @@ pub const Core = struct {
             .agent_limit => {
                 session.destroy();
                 return "not run: maximum active agents reached";
+            },
+            .depth_limit => {
+                session.destroy();
+                return "not run: maximum agent depth reached";
             },
             .already_running => {
                 session.destroy();
@@ -4030,6 +4030,7 @@ pub const Core = struct {
             out_of_memory,
             already_running,
             agent_limit,
+            depth_limit,
             stopping,
         };
     };

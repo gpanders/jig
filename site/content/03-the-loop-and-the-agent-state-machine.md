@@ -7,8 +7,7 @@ Three state machines are nested inside each other. The Loop owns every agent. Ea
 `core/Loop.zig` runs as a single task and manages:
 
 - Clients: open connections, attached UIs, pending attaches, and per-agent subscriptions.
-- Agents: every node in the tree, starting with the root. Each `Loop.Node` holds the agent's `Session` (null while handed off to a worker), parent link, waiting events, queued prompts, title, activity, failure state, and abort latch.
-- Tree: `core/Tree.zig` holds each agent's number, parent, and `Agent` state machine. It finds an agent by its number.
+- Agents: the `Tree` in `core/Tree.zig`. It holds each agent's number, parent, `Agent` state machine, and `Loop.Node`, and it finds an agent by its number. The root is agent 0, and the user is above the root. The tree computes an agent's depth from its parents and refuses a spawn past `jig.limits.depth` or `jig.limits.agents`. Each `Loop.Node` holds the agent's `Session` (null while handed off to a worker), waiting events, queued prompts, title, activity, failure state, and abort latch.
 - Workers: tasks running blocking operations for one agent.
 - Dialogs: pending user prompts, such as sandbox and directory-change approvals.
 - Calls: active tool calls.
